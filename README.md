@@ -44,3 +44,5 @@ The [ingestion timer](packaging/t3shepard-ingest.timer) finds native Codex sessi
 Serve the loopback desk through the approved Tailscale HTTPS origin and use the `/desk/` bookmark. An SSH local port forward over Tailscale also supports a browser pilot before HTTPS is available. Mobile push requires T3 Connect enrollment on the owner's device. T3 0.1.10 supports the embedded environment and native questions. The 0.1.11 nightly from 2026-11-17 adds the native Issues capability tested by this adapter.
 
 The pilot preserves DS dispatch and the installed runtime. Complete the team workflow with independent review identities, reconcile the handoff inventory, verify game hosting and phone notifications, and have the owner accept the new desk before transferring production scheduling. Test browser load time on the owner's laptop over Tailscale.
+
+For backlog review, run `node scripts/handoff.mjs <new-private-directory>` from a DS-authorized account. It writes the visible task snapshot and a CSV for recording disposition, destination issue, recipient and next action. Reconcile visibility with project coordinators before treating it as a fleet inventory.

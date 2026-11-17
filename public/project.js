@@ -9,7 +9,6 @@ export async function ownerIssues() {
   do {
     const page = await rpc("issues.list", {
       state: "open",
-      query: '"[Owner decision]" in:title',
       limit: 100,
       ...(cursors ? { cursors } : {}),
     });

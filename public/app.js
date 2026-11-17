@@ -338,7 +338,13 @@ async function questionView(project) {
             dispatchMode: { type: "queue_after_active" },
           });
           await rpc("issues.setState", { ...key, state: completed.name });
-          issueCacheTime = 0;
+          // T3 can briefly return the pre-close list from its tracker cache.
+          // The successful state mutation is authoritative for this render.
+          if (issueQueue)
+            issueQueue.entries = issueQueue.entries.filter(
+              (entry) => entry.url !== issue.url,
+            );
+          issueCacheTime = Date.now();
           feedback("Decision recorded and sent");
           await refresh();
         }),
