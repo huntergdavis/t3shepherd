@@ -1,0 +1,13 @@
+[Unit]
+Description=t3shepard owner desk and T3 workspace proxy
+After=t3shepard-t3.service sheep-recall-pilot.service
+[Service]
+WorkingDirectory=%h/workspace/t3shepard
+ExecStart=/usr/bin/node server.mjs
+EnvironmentFile=%h/.config/t3shepard/desk.env
+EnvironmentFile=-%h/.config/sheep-recall/service.env
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+[Install]
+WantedBy=default.target

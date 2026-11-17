@@ -1,0 +1,7 @@
+[Unit]
+Description=Check for new T3 pilot session history
+[Timer]
+OnStartupSec=30s
+OnUnitInactiveSec=1min
+[Install]
+WantedBy=timers.target

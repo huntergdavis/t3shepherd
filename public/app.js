@@ -1,0 +1,826 @@
+import {
+  decisionMessage,
+  issueDecision,
+  ownerIssues,
+  projectWork,
+  ref,
+} from "./project.js";
+import { api, dispatch, readDesk, rpc } from "./t3.js";
+const content = document.querySelector("#content"),
+  nav = document.querySelector("nav"),
+  notice = document.querySelector("#notice");
+let state,
+  version = 0,
+  noticeTimer;
+let issueQueue,
+  issueCacheTime = 0;
+let currentIssueLoad;
+const issueQuestions = (project) =>
+  (issueQueue?.entries || []).filter(
+    (i) => !project || i.projectId === project,
+  );
+function countLabel(project) {
+  const native = state.questions.filter(
+    (q) => !project || q.thread.projectId === project,
+  ).length;
+  if (!state.env.capabilities.issues) return native;
+  return !issueQueue || issueQueue.errors.length
+    ? native
+      ? native + "+"
+      : "…"
+    : native + issueQuestions(project).length;
+}
+const views = ["Inbox", "Questions", "Projects", "Workspace", "Memory", "Play"];
+const tag = (name, text = "", cls = "") =>
+  Object.assign(document.createElement(name), {
+    textContent: text,
+    className: cls,
+  });
+function link(text, href) {
+  const a = tag("a", text);
+  a.href = href;
+  return a;
+}
+function external(text, href) {
+  try {
+    const u = new URL(href);
+    if (!["http:", "https:"].includes(u.protocol)) return tag("span", text);
+    const a = link(text, u.href);
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  } catch {
+    return tag("span", text);
+  }
+}
+const row = (...nodes) => {
+  const e = tag("div", "", "actions");
+  e.append(...nodes);
+  return e;
+};
+const h = (view, id = "") =>
+  "#" + view + (id ? "/" + encodeURIComponent(id) : "");
+function scope() {
+  const [view = "inbox", id = ""] = (location.hash.slice(1) || "inbox").split(
+    "/",
+  );
+  return [view, decodeURIComponent(id)];
+}
+function feedback(text) {
+  notice.textContent = text;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (notice.textContent = ""), 6000);
+}
+function action(label, fn) {
+  const b = tag("button", label);
+  b.type = "button";
+  b.onclick = async () => {
+    b.disabled = true;
+    try {
+      await fn();
+    } catch (e) {
+      feedback(e.message);
+    } finally {
+      b.disabled = false;
+    }
+  };
+  return b;
+}
+function card() {
+  const e = tag("article", "", "card");
+  content.append(e);
+  return e;
+}
+const projectName = (id) =>
+  state.projects.find((p) => p.id === id)?.title || "Project";
+const address = (t) =>
+  state.desk.roles
+    .filter((r) => r.thread === t.id)
+    .map((r) => r.role)
+    .join(", ") || t.title;
+const threadUrl = (t) =>
+  "/" +
+  encodeURIComponent(state.env.environmentId) +
+  "/" +
+  encodeURIComponent(t);
+function input(label, type = "text") {
+  const x = tag("input");
+  x.type = type;
+  x.setAttribute("aria-label", label);
+  x.placeholder = label;
+  return x;
+}
+function navBar(view) {
+  nav.replaceChildren(
+    ...views.map((v) => {
+      const key = v.toLowerCase(),
+        a = link(
+          v + (v === "Questions" && state ? " (" + countLabel() + ")" : ""),
+          h(key),
+        );
+      if (view === key) a.setAttribute("aria-current", "page");
+      return a;
+    }),
+  );
+}
+function compose(thread) {
+  const text = tag("textarea");
+  text.rows = 2;
+  text.placeholder = "Message";
+  text.setAttribute("aria-label", "Message");
+  const select = tag("select");
+  select.setAttribute("aria-label", "Recipient");
+  const bind = new Map(state.desk.roles.map((r) => [r.thread, r.role]));
+  for (const t of state.threads) {
+    const o = tag(
+      "option",
+      projectName(t.projectId) + " · " + (bind.get(t.id) || t.title),
+    );
+    o.value = t.id;
+    select.append(o);
+  }
+  if (thread) select.value = thread;
+  const form = tag("div");
+  form.append(
+    select,
+    text,
+    action("Send", async () => {
+      const recipient = state.threads.find((t) => t.id === select.value);
+      if (!recipient || !text.value.trim())
+        throw new Error("Choose a thread and enter a message.");
+      await dispatch({
+        type: "message.dispatch",
+        threadId: recipient.id,
+        messageId: crypto.randomUUID(),
+        text: text.value.trim(),
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: {
+          type: recipient.activeRunId
+            ? "queue_after_active"
+            : "start_immediately",
+        },
+      });
+      feedback("Sent to " + address(recipient));
+      await refresh();
+    }),
+  );
+  return form;
+}
+function inbox() {
+  if (state.threads.length) {
+    const details = tag("details");
+    details.append(tag("summary", "Compose"), compose());
+    content.append(details);
+  } else
+    content.append(
+      tag(
+        "p",
+        "There are no threads yet. Open Workspace to start a conversation.",
+      ),
+      link("Open Workspace", h("workspace")),
+    );
+  for (const t of [...state.threads].sort((a, b) =>
+    b.updatedAt.localeCompare(a.updatedAt),
+  )) {
+    const c = card();
+    c.append(
+      tag("small", projectName(t.projectId) + " · " + t.status, "meta"),
+      tag("h2", address(t)),
+    );
+    const msg = t.latestVisibleMessage;
+    if (msg) c.append(tag("p", msg.text.slice(0, 650)));
+    if (t.lastError) c.append(tag("p", t.lastError));
+    if (
+      t.pendingRuntimeRequest &&
+      t.pendingRuntimeRequest.kind !== "user_input"
+    )
+      c.append(link("Review approval in T3", h("workspace", t.id)));
+    if (t.latestRunId) {
+      const history = tag("details");
+      history.append(tag("summary", "Recent messages"));
+      c.append(history);
+      history.ontoggle = async () => {
+        if (!history.open || history.childElementCount > 1) return;
+        try {
+          const { projection } = await api(
+            "/api/orchestration/threads/" +
+              encodeURIComponent(t.id) +
+              "/bounded",
+          );
+          for (const m of projection.messages.slice(-8))
+            history.append(tag("small", m.role), tag("p", m.text));
+        } catch (e) {
+          feedback(e.message);
+        }
+      };
+    }
+    const reply = tag("details");
+    reply.append(tag("summary", "Reply"), compose(t.id));
+    c.append(
+      row(
+        link("Open conversation", h("workspace", t.id)),
+        ...(state.questions.some((q) => q.thread.id === t.id)
+          ? [link("Answer questions", h("questions", t.projectId))]
+          : []),
+      ),
+      reply,
+    );
+  }
+}
+async function questionView(project) {
+  const questions = state.questions.filter(
+    (q) => !project || q.thread.projectId === project,
+  );
+  if (project)
+    content.append(
+      row(
+        link(projectName(project), h("projects", project)),
+        link("All questions (" + countLabel() + ")", h("questions")),
+      ),
+    );
+  if (!questions.length && issueQuestions(project).length) {
+    const issue = issueQuestions(project)[0],
+      generation = version,
+      c = card();
+    c.append(
+      tag("small", projectName(issue.projectId) + " · GitHub decision", "meta"),
+      external(issue.displayKey, issue.url),
+    );
+    try {
+      const { detail, field } = await issueDecision(issue);
+      if (generation !== version) return;
+      c.append(
+        tag("h2", field.question),
+        tag(
+          "p",
+          detail.body
+            .split("\n")
+            .filter((s) => !s.startsWith("- [ ]"))
+            .join("\n")
+            .trim(),
+        ),
+      );
+      const target = state.desk.roles.find(
+        (r) =>
+          r.project === issue.projectId &&
+          r.role.toLowerCase() === "coordinator",
+      );
+      if (!target) {
+        c.append(
+          tag("p", "Bind a Coordinator in Projects to receive this answer."),
+        );
+        return;
+      }
+      const text = tag("textarea");
+      text.placeholder = "Your answer";
+      text.setAttribute("aria-label", "Your answer");
+      for (const o of field.options)
+        c.append(
+          action(o.label, () => {
+            text.value = o.label;
+          }),
+        );
+      const completed =
+        detail.states.find((s) => s.closeReason === "completed") ||
+        detail.states.find((s) => s.category === "closed");
+      const marker = "<!-- t3shepard-owner-answer -->";
+      let previous = detail.comments.findLast(
+        (m) =>
+          m.author?.login === detail.viewer && m.body.startsWith(marker + "\n"),
+      );
+      if (previous) {
+        text.value = previous.body.slice(marker.length + 1);
+        text.readOnly = true;
+      }
+      c.append(
+        text,
+        action(previous ? "Finish handoff" : "Submit answer", async () => {
+          const answer = text.value.trim();
+          if (!answer) throw new Error("Enter an answer.");
+          if (
+            !detail.viewerPermissions.comment ||
+            !detail.viewerPermissions.setState ||
+            !completed
+          )
+            throw new Error("This issue requires write access.");
+          const key = ref(issue);
+          if (!previous) {
+            await rpc("issues.comment", {
+              ...key,
+              body: marker + "\n" + answer,
+            });
+            text.readOnly = true;
+            previous = true;
+          }
+          // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
+          const bytes = new Uint8Array(
+            await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(
+                issue.url + "\n" + issue.createdAt + "\n" + answer,
+              ),
+            ),
+          );
+          const id = Array.from(bytes.slice(0, 16), (b) =>
+            b.toString(16).padStart(2, "0"),
+          ).join("");
+          await dispatch({
+            type: "message.dispatch",
+            commandId: "decision-" + id,
+            messageId: "owner-" + id,
+            threadId: target.thread,
+            text: decisionMessage(answer, issue),
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "queue_after_active" },
+          });
+          await rpc("issues.setState", { ...key, state: completed.name });
+          issueCacheTime = 0;
+          feedback("Decision recorded and sent");
+          await refresh();
+        }),
+      );
+      return;
+    } catch (e) {
+      c.append(tag("p", e.message));
+      return;
+    }
+  }
+  if (
+    !questions.length &&
+    state.env.capabilities.issues &&
+    (!issueQueue || issueQueue.errors.length)
+  ) {
+    content.append(
+      tag("p", issueQueue?.errors.join(" · ") || "Loading issue decisions…"),
+    );
+    return;
+  }
+  if (!questions.length) {
+    if (!state.env.capabilities.issues)
+      content.append(
+        tag(
+          "small",
+          "T3 thread questions only. GitHub decisions require a T3 release with Issues support.",
+        ),
+      );
+    content.append(
+      tag(
+        "p",
+        project
+          ? "You're caught up for " + projectName(project) + "."
+          : "You're caught up.",
+      ),
+    );
+    return;
+  }
+  const q = questions[0],
+    c = card();
+  c.append(
+    tag(
+      "small",
+      questions.length +
+        " pending · " +
+        projectName(q.thread.projectId) +
+        " · " +
+        address(q.thread),
+      "meta",
+    ),
+  );
+  const form = tag("form");
+  c.append(form);
+  const fields = [];
+  for (const field of q.fields) {
+    const box = tag("fieldset");
+    box.append(tag("legend", field.question));
+    const choices = [];
+    for (const o of field.options || []) {
+      const l = tag("label"),
+        i = input(o.label, field.multiSelect ? "checkbox" : "radio");
+      i.name = field.id;
+      i.value = o.value ?? o.label;
+      l.append(i, document.createTextNode(o.label));
+      if (o.description) l.append(tag("small", " · " + o.description));
+      box.append(l);
+      choices.push(i);
+    }
+    let custom;
+    if (!choices.length || field.allowCustomAnswer) {
+      custom = input("Your answer");
+      custom.value = field.initialAnswer || "";
+      box.append(custom);
+    }
+    fields.push({ field, choices, custom });
+    form.append(box);
+  }
+  if (!q.nativeOnly && fields.length)
+    form.append(
+      action("Submit answer", async () => {
+        const answers = {};
+        for (const { field, choices, custom } of fields) {
+          const selected = choices.filter((x) => x.checked).map((x) => x.value);
+          const value = custom?.value.trim();
+          if (value && selected.length && !field.multiSelect)
+            throw new Error("Choose an option or enter a custom answer.");
+          if (value) selected.push(value);
+          if (field.required !== false && !selected.length)
+            throw new Error("Answer " + field.question);
+          if (selected.length)
+            answers[field.id] = field.multiSelect ? selected : selected[0];
+        }
+        await dispatch({
+          type: "runtime-request.respond",
+          threadId: q.thread.id,
+          requestId: q.id,
+          answers,
+        });
+        feedback("Answer submitted");
+        await refresh();
+      }),
+    );
+  else
+    c.append(
+      tag("p", "Open the request in T3 to review the available actions."),
+    );
+  form.onsubmit = (e) => e.preventDefault();
+  c.append(link("Open thread", h("workspace", q.thread.id)));
+}
+function projects(selected) {
+  if (selected) content.append(link("All projects", h("projects")));
+  const host = state.desk.host;
+  content.append(
+    tag(
+      "p",
+      host.name +
+        " · host load " +
+        host.load.toFixed(2) +
+        " · " +
+        Math.round((host.free / host.total) * 100) +
+        "% memory free",
+      "meta",
+    ),
+  );
+  if (!state.projects.length)
+    content.append(
+      tag("p", "No active T3 projects."),
+      link("Open Workspace", h("workspace")),
+    );
+  for (const p of state.projects.filter(
+    (p) => !selected || p.id === selected,
+  )) {
+    const c = card(),
+      ts = state.threads.filter((t) => t.projectId === p.id);
+    c.append(
+      tag("h2", p.title),
+      row(
+        link(countLabel(p.id) + " pending questions", h("questions", p.id)),
+        link("Project details", h("projects", p.id)),
+      ),
+      tag(
+        "p",
+        ts.length +
+          " threads · " +
+          ts.filter((t) => t.activeRunId).length +
+          " running",
+        "meta",
+      ),
+    );
+    if (!selected) continue;
+    c.append(tag("p", p.workspaceRoot, "muted"), tag("h3", "Team"));
+    for (const r of state.desk.roles.filter((r) => r.project === p.id))
+      c.append(
+        row(
+          tag("strong", r.role),
+          link(
+            ts.find((t) => t.id === r.thread)?.title || "Previous thread",
+            h("workspace", r.thread),
+          ),
+        ),
+      );
+    if (ts.length) {
+      const role = input("Role, e.g. Coordinator");
+      const select = tag("select");
+      select.setAttribute("aria-label", "Role thread");
+      for (const t of ts) {
+        const o = tag("option", t.title);
+        o.value = t.id;
+        select.append(o);
+      }
+      c.append(
+        row(
+          role,
+          select,
+          action("Assign role", async () => {
+            await api("/desk/api/role", {
+              project: p.id,
+              role: role.value.trim(),
+              thread: select.value,
+            });
+            await refresh();
+          }),
+        ),
+      );
+    }
+    const modelSelection = p.defaultModelSelection || ts[0]?.modelSelection;
+    const slots = [
+      "Coordinator",
+      "Researcher",
+      "Writer",
+      "Reviewer 1",
+      "Reviewer 2",
+    ];
+    if (!state.desk.roles.some((r) => r.role.toLowerCase() === "vp"))
+      slots.unshift("VP");
+    const missing = slots.filter(
+      (role) =>
+        !state.desk.roles.some(
+          (r) =>
+            r.project === p.id && r.role.toLowerCase() === role.toLowerCase(),
+        ),
+    );
+    if (missing.length && modelSelection) {
+      c.append(
+        action("Set up missing team roles", async () => {
+          for (const role of missing) {
+            const seed = await crypto.subtle.digest(
+              "SHA-256",
+              new TextEncoder().encode(p.id + "/" + role),
+            );
+            const id =
+              "team-" +
+              Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
+                x.toString(16).padStart(2, "0"),
+              ).join("");
+            const prior = state.threads.find((t) => t.id === id);
+            if (!prior)
+              await dispatch({
+                type: "thread.create",
+                commandId: "create-" + id,
+                createdBy: "user",
+                creationSource: "web",
+                threadId: id,
+                projectId: p.id,
+                title: role,
+                modelSelection,
+                runtimeMode: "approval-required",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+              });
+            await api("/desk/api/role", { project: p.id, role, thread: id });
+          }
+          await refresh();
+        }),
+      );
+    } else if (missing.length) {
+      c.append(
+        tag(
+          "small",
+          "Choose a default project model in T3 to set up the team.",
+        ),
+      );
+    }
+    for (const t of ts) {
+      c.append(
+        row(
+          link(t.title, h("workspace", t.id)),
+          tag("small", t.status, "meta"),
+        ),
+      );
+      for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
+        const url = item.url || item.pullRequest?.url;
+        if (url)
+          c.append(row(external(item.displayKey || item.title || url, url)));
+      }
+    }
+    const work = tag("section");
+    c.append(work);
+    const identity = p.repositoryIdentity;
+    if (identity?.provider === "github" && identity.owner && identity.name)
+      c.append(
+        external(
+          "Repository knowledge",
+          "https://github.com/" +
+            encodeURIComponent(identity.owner) +
+            "/" +
+            encodeURIComponent(identity.name) +
+            "#readme",
+        ),
+      );
+    if (!state.env.capabilities.issues && identity?.provider === "github")
+      work.append(
+        external(
+          "Open GitHub Issues",
+          "https://github.com/" +
+            encodeURIComponent(identity.owner) +
+            "/" +
+            encodeURIComponent(identity.name) +
+            "/issues",
+        ),
+      );
+    projectWork(p.id, state.env.capabilities.issues).then((groups) => {
+      for (const g of groups) {
+        work.append(tag("h3", g.title));
+        for (const msg of g.errors) work.append(tag("p", msg, "muted"));
+        for (const i of g.entries)
+          work.append(
+            row(
+              external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
+              tag(
+                "small",
+                i.reviewDecision ||
+                  i.checksState ||
+                  i.assignees?.map((a) => a.login).join(", ") ||
+                  "",
+              ),
+            ),
+          );
+        if (!g.entries.length && !g.errors.length)
+          work.append(tag("p", "None open.", "muted"));
+      }
+    });
+    c.append(tag("small", "Project cost attribution unavailable."));
+  }
+}
+function workspace(id) {
+  const path = id ? threadUrl(id) : "/";
+  const f = tag("iframe");
+  f.title = "T3 Code workspace";
+  f.src = path;
+  content.append(row(external("Open T3 in a tab", location.origin + path)), f);
+}
+const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
+async function memoryView(id, generation) {
+  const search = input("Search historical sessions"),
+    results = tag("section");
+  content.append(row(search, action("Search", run)), results);
+  search.onkeydown = (e) => {
+    if (e.key === "Enter") run().catch((err) => feedback(err.message));
+  };
+  async function run() {
+    const data = await memory("search", { query: search.value, limit: 20 });
+    results.replaceChildren();
+    for (const hit of data.hits || []) {
+      const e = tag("article", "", "card");
+      e.append(
+        tag("small", hit.project || hit.harness || "Session"),
+        tag("p", hit.text || hit.snippet || ""),
+        link(hit.citation, h("memory", String(hit.chunk_id))),
+      );
+      results.append(e);
+    }
+    if (!results.childElementCount)
+      results.append(tag("p", "No matching passages."));
+  }
+  if (id && !id.startsWith("page-")) {
+    const data = await memory("passage", { chunk_id: Number(id) });
+    if (generation !== version) return;
+    results.append(link("Recent sessions", h("memory")));
+    for (const c of data.chunks)
+      results.append(tag("p", c.citation, "meta"), tag("pre", c.text));
+    return;
+  }
+  const [data, health] = await Promise.all([
+    memory("sessions", {
+      limit: 20,
+      offset: Number(id.replace("page-", "")) || 0,
+    }),
+    memory("status"),
+  ]);
+  if (generation !== version) return;
+  results.append(
+    tag(
+      "p",
+      health.sessions +
+        " sessions · " +
+        health.chunks +
+        " chunks · " +
+        health.queue_depth +
+        " queued",
+      "meta",
+    ),
+  );
+  for (const s of data.sessions) {
+    const d = tag("details");
+    d.append(tag("summary", s.title || s.id));
+    results.append(d);
+    d.ontoggle = async () => {
+      if (!d.open || d.childElementCount > 1) return;
+      try {
+        const detail = await memory("session", { session_id: s.id, limit: 20 });
+        for (const c of detail.chunks)
+          d.append(
+            link(c.citation, h("memory", String(c.chunk_id))),
+            tag("p", c.text),
+          );
+      } catch (err) {
+        feedback(err.message);
+      }
+    };
+  }
+  const offset = Number(id.replace("page-", "")) || 0;
+  if (offset || data.sessions.length === 20)
+    results.append(
+      row(
+        ...(offset
+          ? [
+              link(
+                "Newer sessions",
+                h("memory", "page-" + Math.max(0, offset - 20)),
+              ),
+            ]
+          : []),
+        ...(data.sessions.length === 20
+          ? [link("Older sessions", h("memory", "page-" + (offset + 20)))]
+          : []),
+      ),
+    );
+}
+function pairing() {
+  content.replaceChildren(
+    tag("h1", "Connect to your desk"),
+    tag("p", "Enter a pairing code from this T3 environment."),
+  );
+  const code = input("T3 pairing code", "password");
+  code.autocomplete = "off";
+  content.append(
+    row(
+      code,
+      action("Connect", async () => {
+        await api("/api/auth/browser-session", {
+          credential: code.value.trim(),
+        });
+        code.value = "";
+        await refresh();
+      }),
+    ),
+  );
+}
+async function refresh() {
+  const generation = ++version,
+    [view, id] = scope();
+  navBar(view);
+  try {
+    const next = await readDesk();
+    if (generation !== version) return;
+    if (!next) {
+      state = null;
+      issueQueue = null;
+      issueCacheTime = 0;
+      navBar(view);
+      return pairing();
+    }
+    state = next;
+    navBar(view);
+    content.replaceChildren();
+    if (view !== "workspace")
+      content.append(
+        tag("h1", views.find((v) => v.toLowerCase() === view) || "Inbox"),
+      );
+    if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
+      currentIssueLoad ??= ownerIssues()
+        .catch((e) => ({ entries: [], errors: [e.message] }))
+        .finally(() => {
+          currentIssueLoad = null;
+        });
+      const update = currentIssueLoad.then((queue) => {
+        issueQueue = queue;
+        issueCacheTime = Date.now();
+        if (generation === version) navBar(view);
+      });
+      if (view === "projects" || view === "questions") await update;
+      if (generation !== version) return;
+    }
+    if (view === "questions") await questionView(id);
+    else if (view === "projects") projects(id);
+    else if (view === "workspace") workspace(id);
+    else if (view === "memory") await memoryView(id, generation);
+    else if (view === "play") {
+      content.append(
+        state.desk.play
+          ? external("Open Pool of Radiance", state.desk.play)
+          : tag("p", "Play has no configured game address."),
+      );
+    } else inbox();
+    if (view === "inbox") performance.mark("inbox-ready");
+    if (view !== "workspace" && view !== "memory")
+      content.append(row(action("Refresh", refresh)));
+  } catch (error) {
+    if (generation !== version) return;
+    state = null;
+    navBar(view);
+    content.replaceChildren(
+      tag("h1", "Desk unavailable"),
+      tag("p", error.message),
+      row(
+        action("Refresh", refresh),
+        external("Open T3", location.origin + "/"),
+      ),
+    );
+  }
+}
+window.addEventListener("hashchange", refresh);
+refresh();

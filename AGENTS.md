@@ -1,0 +1,9 @@
+# t3shepard pilot
+
+Use Sheep Recall to consult project history before debugging or retrying. Cite the session or passage you reuse. The owner and project coordinator decide which work has transferred from DS. Keep one execution owner for each job.
+
+The VP coordinates project coordinators. The project coordinator assigns research, writing and independent review. Preserve the author's identity on each change. Authors propose changes, reviewers accept them, and authors never approve or merge their own work. Use only credentials assigned to your role. Route questions requiring an owner decision to the owner.
+
+Keep production DS installed during the pilot. Preserve active work, use project-specific paths under the workspace for scratch, and keep credentials out of source and logs.
+
+Resolve current role addresses with the read-only team_directory tool, then use your own native T3 thread tools for delivery. Keep the issue and PR links with the assignment. An owner decision belongs in Questions. An approval of a command applies only to the request the owner approved.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Sheep Recall pilot on a consistent DS snapshot
+[Service]
+ExecStart=%h/.local/bin/sheep-recall --db %h/.local/share/sheep-recall/pilot.db serve
+EnvironmentFile=%h/.config/sheep-recall/service.env
+UMask=0077
+Restart=on-failure
+NoNewPrivileges=yes
+[Install]
+WantedBy=default.target
