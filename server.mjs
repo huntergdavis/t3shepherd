@@ -24,7 +24,13 @@ mkdirSync(dir, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(path.join(dir, "roles.db"));
 db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TEXT NOT NULL,
   role TEXT NOT NULL, thread TEXT NOT NULL, since TEXT DEFAULT CURRENT_TIMESTAMP, until TEXT);
-  CREATE UNIQUE INDEX IF NOT EXISTS current_role ON bindings(project,role) WHERE until IS NULL;`);
+  CREATE UNIQUE INDEX IF NOT EXISTS current_role ON bindings(project,role) WHERE until IS NULL;
+  CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);`);
+const rememberProject = db.prepare(
+  `INSERT INTO project_names(id,title,repository,canonical) VALUES(?,?,?,?)
+   ON CONFLICT(id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
+   WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
+);
 const assets = new Map(
   ["index.html", "app.js", "t3.js", "project.js", "style.css"].map((name) => [
     name,
@@ -105,11 +111,21 @@ async function api(req, res, route) {
     ]);
     if (!response.ok)
       fail(response.status, "T3 project access is unavailable.");
+    const shell = await response.json();
+    for (const p of shell.projects || []) {
+      const repo = p.repositoryIdentity;
+      rememberProject.run(
+        p.id,
+        p.title ?? null,
+        repo?.displayName ?? null,
+        repo?.canonicalKey ?? null,
+      );
+    }
     return json(res, {
       paired: true,
       desk,
       env: environment,
-      shell: await response.json(),
+      shell,
     });
   }
   if (

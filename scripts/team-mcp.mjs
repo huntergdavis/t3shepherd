@@ -19,7 +19,13 @@ const tool = {
     "Resolve current VP or project team role addresses for use with your native T3 thread tools.",
   inputSchema: {
     type: "object",
-    properties: { project: { type: "string" }, role: { type: "string" } },
+    properties: {
+      project: {
+        type: "string",
+        description: "Project ID, title, or repository name (owner/name).",
+      },
+      role: { type: "string" },
+    },
     additionalProperties: false,
   },
 };
@@ -49,9 +55,15 @@ for await (const line of lines) {
         const { project = null, role = null } = req.params.arguments || {};
         const rows = db
           .prepare(
-            "SELECT project,role,thread FROM bindings WHERE until IS NULL AND (? IS NULL OR project=?) AND (? IS NULL OR lower(role)=lower(?)) ORDER BY project,role",
+            `SELECT b.project, p.title, p.repository, b.role, b.thread
+             FROM bindings b LEFT JOIN project_names p ON p.id=b.project
+             WHERE b.until IS NULL AND ($project IS NULL OR b.project=$project
+               OR p.title=$project COLLATE NOCASE OR p.repository=$project COLLATE NOCASE
+               OR p.canonical=$project COLLATE NOCASE)
+             AND ($role IS NULL OR b.role=$role COLLATE NOCASE)
+             ORDER BY b.project,b.role`,
           )
-          .all(project, project, role, role);
+          .all({ $project: project, $role: role });
         result = { content: [{ type: "text", text: JSON.stringify(rows) }] };
         break;
       }
