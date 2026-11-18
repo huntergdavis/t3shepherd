@@ -236,7 +236,7 @@ function decisionIssueReport(issue, detail) {
     !detail.author?.login ||
     !Number.isFinite(Date.parse(detail.createdAt))
   ) {
-    throw new Error("Coordinator report provenance unavailable.");
+    throw new Error("Reported need provenance unavailable.");
   }
   let reference = null;
   if (marker[1]) {

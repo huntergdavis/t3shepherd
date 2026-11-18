@@ -141,7 +141,11 @@ function decisionIssue(number, title, body = "") {
   };
 }
 
-async function mountDecisionIssues(t, issues, { failedDetail } = {}) {
+async function mountDecisionIssues(
+  t,
+  issues,
+  { failedDetail, listErrors = [], getDetail = (issue) => issue } = {},
+) {
   const httpReads = [];
   t.mock.method(globalThis, "fetch", async (route) => {
     httpReads.push(route);
@@ -163,7 +167,7 @@ async function mountDecisionIssues(t, issues, { failedDetail } = {}) {
       queueMicrotask(() => this.onopen());
     }
     close() {}
-    send(message) {
+    async send(message) {
       const { tag, payload } = JSON.parse(message);
       assert.equal(payload.projectId, "project");
       let exit;
@@ -171,16 +175,15 @@ async function mountDecisionIssues(t, issues, { failedDetail } = {}) {
         exit = { _tag: "Success", value: {
           entries: issues,
           trackers: [{ tracker: "github", configured: true }],
-          errors: [],
+          errors: listErrors,
           nextCursors: {},
         } };
       } else {
         assert.equal(tag, "issues.detail");
         const issue = issues.find(({ key }) => key === payload.key);
         assert.ok(issue);
-        exit = issue.key === failedDetail
-          ? { _tag: "Failure" }
-          : { _tag: "Success", value: issue };
+        const detail = issue.key === failedDetail ? null : await getDetail(issue);
+        exit = detail ? { _tag: "Success", value: detail } : { _tag: "Failure" };
       }
       this.onmessage({ data: JSON.stringify({ _tag: "Exit", requestId: "1", exit }) });
     }
@@ -238,6 +241,48 @@ test("a linked target's unavailable details leave the filing's own decision acti
   assert.match(view.text(), /Reported needs Unavailable in part/);
   assert.match(view.text(card), /Filed on GitHub by tracker-author/);
   assert.doesNotMatch(view.text(view.card("Linked target")), /Filed on GitHub by/);
+  const review = findControl(card, "Review decision");
+  assert.ok(review && !review.hidden);
+  await review.onclick();
+  assert.ok(findControl(card, "Submit answer"));
+});
+
+test("an older Reported needs success arriving after a newer GitHub decisions failure cannot hide the filing action", { timeout: 5000 }, async (t) => {
+  const target = decisionIssue(2, "Linked target");
+  const filing = decisionIssue(1, "Actionable filing",
+    '<!-- t3shepherd-owner-need {"source":"github","host":"github.com","repository":"owner/repo","number":2} -->');
+  const olderRequested = Promise.withResolvers();
+  const olderResponse = Promise.withResolvers();
+  const newerRequested = Promise.withResolvers();
+  let phase = "initial";
+  const view = await mountDecisionIssues(t, [filing, target], {
+    listErrors: [{ message: "Partial tracker results" }],
+    getDetail(issue) {
+      if (issue.key !== target.key) return issue;
+      if (phase === "older") {
+        olderRequested.resolve();
+        return olderResponse.promise;
+      }
+      if (phase === "newer") newerRequested.resolve();
+      return null;
+    },
+  });
+
+  phase = "older";
+  const olderRetry = findControl(view.content, "Retry Reported needs").onclick();
+  await olderRequested.promise;
+  phase = "newer";
+  const newerRetry = findControl(view.content, "Retry GitHub decisions").onclick();
+  await newerRequested.promise;
+  await newerRetry;
+  assert.ok(view.card("Actionable filing"));
+
+  olderResponse.resolve(target);
+  await olderRetry;
+  assert.match(view.text(), /Reported needs Unavailable in part/);
+  assert.doesNotMatch(view.text(view.card("Linked target")), /Filed on GitHub by/);
+  const card = view.card("Actionable filing");
+  assert.ok(card);
   const review = findControl(card, "Review decision");
   assert.ok(review && !review.hidden);
   await review.onclick();

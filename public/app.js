@@ -253,13 +253,14 @@ async function questionView(project, generation) {
   const cards = new Map();
   const resolvedIssues = new Set();
   let verifiedIssueDetails = new Set();
+  let issueLoad = 0;
 
   function render() {
     if (generation !== version) return;
     status.replaceChildren(
       sourceStatus("Native T3 requests", sources.native, loadNative),
       sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
-      sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? loadReports : refresh),
+      sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? retryReports : refresh),
     );
     empty.textContent = caughtUp(Object.values(sources))
       ? project ? "You're caught up for " + projectName(project) + "." : "You're caught up."
@@ -340,25 +341,30 @@ async function questionView(project, generation) {
   }
 
   async function loadIssues() {
+    const load = ++issueLoad;
     sources.issues = loadingQuestions(sources.issues.entries);
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
     const queue = await decisionQuestions(selected, env.capabilities.issues);
-    if (generation !== version) return;
+    if (generation !== version || load !== issueLoad) return;
     sources.issues = questionSource(
       queue.entries.filter((entry) => !resolvedIssues.has(entry.url)),
       queue.errors,
     );
-    await loadReports();
+    await loadReports(load);
   }
 
-  async function loadReports() {
+  function retryReports() {
+    return loadReports(++issueLoad);
+  }
+
+  async function loadReports(load) {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
     const reports = await coordinatorQuestions(sources.issues);
-    if (generation !== version) return;
+    if (generation !== version || load !== issueLoad) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
     const stale = new Set(reports.stale.map(({ url }) => url));
     sources.issues = questionSource(
