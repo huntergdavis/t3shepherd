@@ -254,6 +254,7 @@ async function questionView(project, generation) {
   const resolvedIssues = new Set();
   let verifiedIssueDetails = new Set();
   let issueLoad = 0;
+  let nativeLoad = 0;
 
   function render() {
     if (generation !== version) return;
@@ -334,9 +335,12 @@ async function questionView(project, generation) {
   }
 
   async function loadNative() {
+    const load = ++nativeLoad;
     sources.native = loadingQuestions(sources.native.entries);
     render();
-    sources.native = await nativeQuestions(threads, project);
+    const queue = await nativeQuestions(threads, project);
+    if (generation !== version || load !== nativeLoad) return;
+    sources.native = queue;
     render();
   }
 

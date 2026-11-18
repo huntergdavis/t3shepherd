@@ -144,7 +144,7 @@ function decisionIssue(number, title, body = "") {
 async function mountDecisionIssues(
   t,
   issues,
-  { failedDetail, listErrors = [], getDetail = (issue) => issue } = {},
+  { failedDetail, listErrors = [], getDetail = (issue) => issue, threads = [], getProjection } = {},
 ) {
   const httpReads = [];
   t.mock.method(globalThis, "fetch", async (route) => {
@@ -153,8 +153,10 @@ async function mountDecisionIssues(
       paired: true,
       env: { orchestrationProtocolVersion: 2, capabilities: { issues: true } },
       desk: { roles: [{ project: "project", role: "Coordinator", thread: "bound" }] },
-      shell: { projects: [{ id: "project", title: "Project" }], threads: [] },
+      shell: { projects: [{ id: "project", title: "Project" }], threads },
     });
+    if (getProjection && route === "/api/orchestration/threads/worker")
+      return getProjection();
     if (route === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     assert.equal(route, "/desk/api/decision/read");
@@ -287,4 +289,129 @@ test("an older Reported needs success arriving after a newer GitHub decisions fa
   assert.ok(review && !review.hidden);
   await review.onclick();
   assert.ok(findControl(card, "Submit answer"));
+});
+
+for (const newerSucceeds of [false, true]) {
+  const name = newerSucceeds
+    ? "an older native failure arriving after a newer success cannot hide the answer form"
+    : "an older native success arriving after a newer failure cannot restore the answer form";
+  test(name, { timeout: 5000 }, async (t) => {
+    const request = { id: "request", kind: "user_input", status: "pending", createdAt };
+    const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: request };
+    const success = () => Response.json({
+      projection: {
+        thread,
+        runtimeRequests: [request],
+        turnItems: [{
+          type: "user_input_request",
+          requestId: request.id,
+          questions: [{ id: "question", question: "Proceed?" }],
+        }],
+      },
+    });
+    const failure = () => Response.json({ error: "Projection unavailable" }, { status: 503 });
+    const olderRequested = Promise.withResolvers();
+    const olderResponse = Promise.withResolvers();
+    const newerRequested = Promise.withResolvers();
+    const newerResponse = Promise.withResolvers();
+    const listErrors = [{ message: "Partial tracker results" }];
+    let phase = "initial";
+    const view = await mountDecisionIssues(t, [], {
+      threads: [thread],
+      listErrors,
+      getProjection() {
+        if (phase === "older") {
+          olderRequested.resolve();
+          return olderResponse.promise;
+        }
+        if (phase === "newer") {
+          newerRequested.resolve();
+          return newerResponse.promise;
+        }
+        return failure();
+      },
+    });
+
+    // Capture the handler to drive two same-view loads without a route refresh.
+    const retryNative = findControl(view.content, "Retry Native T3 requests").onclick;
+    phase = "older";
+    const olderRetry = retryNative();
+    await olderRequested.promise;
+    phase = "newer";
+    const newerRetry = retryNative();
+    await newerRequested.promise;
+
+    listErrors.length = 0;
+    await findControl(view.content, "Retry GitHub decisions").onclick();
+    assert.match(view.text(), /Native T3 requests Loading/);
+    assert.match(view.text(), /GitHub decisions Confirmed empty/);
+
+    function assertNewestNativeResult() {
+      if (newerSucceeds) {
+        assert.match(view.text(), /Native T3 requests 1 unresolved/);
+        assert.ok(findControl(view.content, "Submit answer"));
+      } else {
+        assert.match(view.text(), /Native T3 requests Unavailable in part/);
+        assert.match(view.text(), /Request not verified/);
+        assert.equal(findControl(view.content, "Submit answer"), undefined);
+      }
+    }
+
+    newerResponse.resolve(newerSucceeds ? success() : failure());
+    await newerRetry;
+    assertNewestNativeResult();
+    olderResponse.resolve(newerSucceeds ? failure() : success());
+    await olderRetry;
+    assertNewestNativeResult();
+  });
+}
+
+test("an older Reported needs failure arriving after a newer GitHub decisions success cannot undo deduplication", { timeout: 5000 }, async (t) => {
+  const target = decisionIssue(2, "Linked target");
+  const filing = decisionIssue(1, "Actionable filing",
+    '<!-- t3shepherd-owner-need {"source":"github","host":"github.com","repository":"owner/repo","number":2} -->');
+  const olderRequested = Promise.withResolvers();
+  const olderResponse = Promise.withResolvers();
+  const newerRequested = Promise.withResolvers();
+  const listErrors = [{ message: "Partial tracker results" }];
+  let phase = "initial";
+  const view = await mountDecisionIssues(t, [filing, target], {
+    listErrors,
+    getDetail(issue) {
+      if (issue.key !== target.key) return issue;
+      if (phase === "older") {
+        olderRequested.resolve();
+        return olderResponse.promise;
+      }
+      if (phase === "newer") {
+        newerRequested.resolve();
+        return target;
+      }
+      return null;
+    },
+  });
+
+  phase = "older";
+  const olderRetry = findControl(view.content, "Retry Reported needs").onclick();
+  await olderRequested.promise;
+
+  phase = "newer";
+  listErrors.length = 0;
+  const newerRetry = findControl(view.content, "Retry GitHub decisions").onclick();
+  await newerRequested.promise;
+  await newerRetry;
+
+  function assertVerifiedTarget() {
+    assert.match(view.text(), /Reported needs 1 unresolved/);
+    assert.equal(view.card("Actionable filing"), undefined);
+    const card = view.card("Linked target");
+    assert.match(view.text(card), /Filed on GitHub by tracker-author/);
+    const review = findControl(card, "Review decision");
+    assert.ok(review && !review.hidden);
+  }
+
+  assertVerifiedTarget();
+  olderResponse.resolve(null);
+  await olderRetry;
+  assertVerifiedTarget();
 });
