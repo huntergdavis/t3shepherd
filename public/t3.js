@@ -87,7 +87,7 @@ export function requestsFor(thread, projection) {
         items.get(r.id)?.questionAnswer != null,
     }));
 }
-export async function readDesk() {
+export async function readDesk({ deferQuestions = false } = {}) {
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
   if (!paired) return null;
   if (env.orchestrationProtocolVersion !== 2)
@@ -101,22 +101,25 @@ export async function readDesk() {
   const pending = threads.filter(
     (t) => ownerThreads.has(t.id) && t.pendingRuntimeRequest,
   );
-  const groups = await Promise.all(
-    pending.map(async (thread) => {
-      const { projection } = await api(
-        "/api/orchestration/threads/" + encodeURIComponent(thread.id),
-      );
-      return requestsFor(thread, projection);
-    }),
-  );
+  const loadQuestions = async () => {
+    const groups = await Promise.all(
+      pending.map(async (thread) => {
+        const { projection } = await api(
+          "/api/orchestration/threads/" + encodeURIComponent(thread.id),
+        );
+        return requestsFor(thread, projection);
+      }),
+    );
+    return groups.flat().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  };
+  const loadAfterRender = deferQuestions && pending.length > 0;
   return {
     sequence: shell.snapshotSequence,
     threads,
     projects: shell.projects.filter((p) => !p.archivedAt),
     desk,
     env,
-    questions: groups
-      .flat()
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    questions: loadAfterRender ? [] : await loadQuestions(),
+    loadQuestions: loadAfterRender ? loadQuestions : null,
   };
 }

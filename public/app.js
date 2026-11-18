@@ -20,6 +20,7 @@ const issueQuestions = (project) =>
     (i) => !project || i.projectId === project,
   );
 function countLabel(project) {
+  if (state.loadQuestions) return "…";
   const native = state.questions.filter(
     (q) => !project || q.thread.projectId === project,
   ).length;
@@ -218,13 +219,11 @@ function inbox() {
     }
     const reply = tag("details");
     reply.append(tag("summary", "Reply"), compose(t.id));
+    const questionsLink = link("Answer questions", h("questions", t.projectId));
+    questionsLink.dataset.questionThread = t.id;
+    questionsLink.hidden = !state.questions.some((q) => q.thread.id === t.id);
     c.append(
-      row(
-        link("Open conversation", h("workspace", t.id)),
-        ...(state.questions.some((q) => q.thread.id === t.id)
-          ? [link("Answer questions", h("questions", t.projectId))]
-          : []),
-      ),
+      row(link("Open conversation", h("workspace", t.id)), questionsLink),
       reply,
     );
   }
@@ -805,7 +804,7 @@ async function refresh() {
     [view, id] = scope();
   navBar(view);
   try {
-    const next = await readDesk();
+    const next = await readDesk({ deferQuestions: view === "inbox" });
     if (generation !== version) return;
     if (!next) {
       state = null;
@@ -846,7 +845,24 @@ async function refresh() {
           : tag("p", "Play has no configured game address."),
       );
     } else inbox();
-    if (view === "inbox") performance.mark("inbox-ready");
+    if (view === "inbox") {
+      performance.mark("inbox-ready");
+      if (state.loadQuestions)
+        state
+          .loadQuestions()
+          .then((questions) => {
+            if (generation !== version) return;
+            state.questions = questions;
+            state.loadQuestions = null;
+            const asking = new Set(questions.map((q) => q.thread.id));
+            for (const a of content.querySelectorAll("[data-question-thread]"))
+              a.hidden = !asking.has(a.dataset.questionThread);
+            navBar(view);
+          })
+          .catch((error) => {
+            if (generation === version) feedback(error.message);
+          });
+    }
     if (view !== "workspace" && view !== "memory")
       content.append(row(action("Refresh", refresh)));
   } catch (error) {
