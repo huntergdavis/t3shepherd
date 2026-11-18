@@ -33,6 +33,33 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 - On a T3 build advertising the **Issues** capability, a dedicated open GitHub issue titled `[Owner decision] Which format should we target?` also enters Questions. Put the context in the issue body and optional choices on Markdown task-list lines. Use a separate issue for the implementation work. The answer is recorded as a comment, delivered to the project's Coordinator, and the decision issue is closed. On older T3 releases, Projects links directly to the repository's Issues page.
 - **Workspace** loads the entire upstream app when selected. **Memory** browses recent sessions, searches historical passages and opens a citation with context. **Play** opens the configured game host.
 
+## Filing a Coordinator need in Questions
+
+Use your existing GitHub account to file an open issue in the project's
+configured GitHub tracker. Prefix the title with `[Owner decision]`, describe
+the owner action, and add this line to identify it as a Coordinator filing.
+
+```html
+<!-- t3shepherd-owner-need -->
+```
+
+If the ask already has an open decision issue or pending native request in the
+same project, use the matching reference below in place of the plain marker.
+Copy the exact IDs from the originating request or the GitHub issue.
+
+```html
+<!-- t3shepherd-owner-need {"source":"github","host":"github.com","repository":"owner/repo","number":123} -->
+<!-- t3shepherd-owner-need {"source":"native","projectId":"project-id","threadId":"thread-id","requestId":"request-id"} -->
+```
+
+Questions attributes the report to the GitHub issue author and shows the filing
+date and link. A matched original request or issue keeps its existing action.
+If the referenced item cannot be confirmed open in that project, the filing
+remains an actionable decision issue. Close a linked filing in GitHub once
+the original action resolves the need. Decisions from the desk retain their
+existing owner authorization. GitHub's tracker and permissions govern filing.
+There is no separate Coordinator record or desk write endpoint.
+
 ## Host services and ingestion
 
 The [user service units](packaging/) describe the pilot installation under `~/workspace/t3shepard`. Install a checksum-verified upstream T3 release with its adjacent assets. The T3 unit selects a dedicated `T3CODE_HOME`. Generate pairing codes for that environment with `t3 auth pairing create --base-dir ~/.local/share/t3shepard/t3 --ttl 5m`. Keep the returned credential private.

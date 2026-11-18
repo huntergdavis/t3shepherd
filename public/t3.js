@@ -87,6 +87,60 @@ export function requestsFor(thread, projection) {
         items.get(r.id)?.questionAnswer != null,
     }));
 }
+export function questionSource(entries = [], errors = []) {
+  return {
+    entries,
+    errors,
+    status: errors.length ? "unavailable" : entries.length ? "available" : "empty",
+  };
+}
+
+const approvalKinds = new Set([
+  "command", "file-read", "file-change", "mcp-elicitation", "permission",
+]);
+
+export async function nativeQuestions(threads, project, get = api) {
+  const results = await Promise.all(
+    threads.filter((thread) =>
+      (!project || thread.projectId === project) && thread.pendingRuntimeRequest,
+    ).map(async (thread) => {
+      try {
+        const { projection } = await get(
+          "/api/orchestration/threads/" + encodeURIComponent(thread.id),
+        );
+        if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId)
+          throw new Error("Native request scope changed.");
+        return {
+          entries: [
+            ...requestsFor(thread, projection),
+            ...projection.runtimeRequests
+              .filter((r) => r.status === "pending" && approvalKinds.has(r.kind))
+              .map((r) => ({ thread, id: r.id, approval: true, createdAt: r.createdAt })),
+          ],
+        };
+      } catch (error) {
+        const pending = thread.pendingRuntimeRequest;
+        const entries = pending.kind === "user_input" || approvalKinds.has(pending.kind)
+          ? [{
+              thread,
+              id: pending.id,
+              approval: approvalKinds.has(pending.kind),
+              fields: [],
+              nativeOnly: true,
+              unverified: true,
+              createdAt: pending.createdAt,
+            }]
+          : [];
+        return { entries, error: thread.title + ": " + error.message };
+      }
+    }),
+  );
+  return questionSource(
+    results.flatMap(({ entries }) => entries).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+    results.flatMap(({ error }) => error ? [error] : []),
+  );
+}
+
 export async function readDesk({ deferQuestions = false } = {}) {
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
   if (!paired) return null;
