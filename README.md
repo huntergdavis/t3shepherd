@@ -39,7 +39,7 @@ The [user service units](packaging/) describe the pilot installation under `~/wo
 
 The Sheep Recall pilot unit serves an **online backup** at `~/.local/share/sheep-recall/pilot.db`. The [Codex MCP launcher](scripts/recall-mcp) reads the private service environment. The [Codex wrapper](packaging/codex-with-recall) belongs in the pilot service's private bin directory under the name `codex`. Set the pilot T3 Codex provider instance’s binary path explicitly to that wrapper. T3 can start agent processes in their own systemd scopes with a separate PATH. The wrapper also registers the read-only team directory MCP so a coordinator can resolve a role to its current native thread. Other Codex launches keep their existing configuration.
 
-The [ingestion timer](packaging/t3shepard-ingest.timer) uses the T3 environment’s native transcript references. It resolves Codex rollouts, Claude project transcripts and Pi session paths under their configured roots. It checkpoints each accepted source so another failure in the same pass preserves progress. For OpenCode it opens the source database read-only and materializes just the session named by T3 in a private SQLite file for Sheep Recall’s native reader. Codex, Claude, Pi and OpenCode each produced a fresh pilot citation. The [project shell client](scripts/recall) serves reads for providers without a configured memory MCP. Check the Sheep Recall queue for ingestion failures. Rotate its read-only T3 session before expiration. Other retained providers need their own capture verification before moving those agents.
+The [ingestion timer](packaging/t3shepherd-ingest.timer) uses the T3 environment’s native transcript references. It resolves Codex rollouts, Claude project transcripts and Pi session paths under their configured roots. It checkpoints each accepted source so another failure in the same pass preserves progress. For OpenCode it opens the source database read-only and materializes just the session named by T3 in a private SQLite file for Sheep Recall’s native reader. Codex, Claude, Pi and OpenCode each produced a fresh pilot citation. The [project shell client](scripts/recall) serves reads for providers without a configured memory MCP. Check the Sheep Recall queue for ingestion failures. Rotate its read-only T3 session before expiration. Other retained providers need their own capture verification before moving those agents.
 
 ## Deployment and acceptance
 
@@ -51,30 +51,9 @@ For backlog review, run `node scripts/handoff.mjs <new-private-directory>` from 
 
 For knowledge handoff, run `node scripts/snapshot-knowledge.mjs <new-private-directory>` from each source project. The output preserves the active session digest and the Markdown articles with their original provenance and supersession links. Keep the global material in a private owner-controlled Git repository. Refresh the snapshot at transfer and reconcile later edits before changing which copy agents use.
 
-## t3shepherd naming migration
-
-The display and private package now use **t3shepherd**. Existing GitHub URLs,
-historical citations, T3 environment/project/thread IDs, MCP server names, roles,
-and transcript identifiers keep their original values.
-
-| Surface | Compatibility mapping |
-| --- | --- |
-| Desk, ingestion and team directory settings | For each currently supported key, read `T3SHEPHERD_<KEY>`, then `T3SHEPARD_<KEY>`, then the existing bare key. An explicitly empty value masks lower-priority names and uses that setting's normal empty-value behavior. |
-| Desk keys | `PORT`, `DESK_ORIGINS`, `T3_URL`, `RECALL_URL`, `DESK_DATA`, `DESK_PLAY_URL`, `SHEEP_RECALL_TOKEN` |
-| Ingestion keys | `T3_URL`, `RECALL_URL`, `DESK_DATA`, `T3_READER_TOKEN`, `SHEEP_RECALL_TOKEN`, `T3_CODEX_SESSIONS`, `T3_CLAUDE_PROJECTS`, `T3_PI_SESSIONS`, `T3_OPENCODE_DB` |
-| Team directory key | `DESK_DATA` uses the same resolution as desk and ingestion. |
-| Upstream settings | `T3CODE_HOME` and the Sheep Recall service configuration retain their upstream names. |
-| Unit aliases | `t3shepherd.service`, `t3shepherd-t3.service`, and `t3shepherd-ingest.timer` alias the corresponding `t3shepard*` units via systemd's install metadata. Install the packaged `t3shepherd-ingest.service` symlink alongside its existing target. Preserve symlinks when installing. The timer continues to invoke `t3shepard-ingest.service`. |
-| Workspace | `~/workspace/t3shepherd` may be an optional symlink to `~/workspace/t3shepard`. Units and the Codex launcher keep using the original path. |
-| Configuration | `~/.config/t3shepherd` may be an optional symlink to `~/.config/t3shepard`. Units keep reading the original `desk.env` and `ingest.env`. |
-| State | `~/.local/share/t3shepherd` may be an optional symlink to `~/.local/share/t3shepard`. The default desk, T3 home, and pilot binaries continue to use the original path, preserving bindings, pairing state, and ingestion checkpoints. |
-
-Deployment, repository rename, role changes, and credential changes require VP
-approval. During any approved rollout keep one unit and one state directory per
-service. Apply unit aliases using the existing unit names when re-enabling units.
-Path aliases are optional and should point at the existing directories.
-
-For rollback, restore the previous revision and unit files, remove only aliases
-introduced by the rollout, and reload the user unit manager. Before restarting
-the original units, ensure all required settings are present under their bare
-names and use the same state paths. Preserve existing credentials and state.
+The repository ships units named `t3shepherd*`. The live pilot still uses the
+`t3shepard*` unit names, and the VP coordinates that rename. The shipped units
+and launcher retain the pilot's existing workspace, config and data paths.
+The MCP registration and server names and the stored owner-answer marker keep
+their original spelling so existing registrations and recorded answers remain
+valid. Historical links retain their original URLs.

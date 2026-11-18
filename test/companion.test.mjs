@@ -81,12 +81,12 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   const port = reserve.address().port;
   await new Promise((resolve) => reserve.close(resolve));
   const origin = "http://127.0.0.1:" + port,
-    dir = await mkdtemp(path.join(os.tmpdir(), "t3shepard-test-"));
+    dir = await mkdtemp(path.join(os.tmpdir(), "t3shepherd-test-"));
   const child = spawn(process.execPath, ["server.mjs"], {
     env: {
       ...process.env,
       T3_URL: "http://127.0.0.1:" + upstream.address().port,
-      T3SHEPHERD_PORT: String(port),
+      PORT: String(port),
       DESK_DATA: dir,
     },
     stdio: "ignore",
@@ -198,7 +198,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     );
     const lookup = spawnSync(process.execPath, ["scripts/team-mcp.mjs"], {
       encoding: "utf8",
-      env: { ...process.env, T3SHEPARD_DESK_DATA: dir },
+      env: { ...process.env, DESK_DATA: dir },
       input: queries.join("\n") + "\n",
     });
     assert.equal(lookup.status, 0, lookup.stderr);

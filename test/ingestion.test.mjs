@@ -84,7 +84,7 @@ test("capture resumes after a failed ingest and only accepts Pi files inside its
           ...process.env,
           T3_URL: base,
           RECALL_URL: base,
-          T3SHEPHERD_DESK_DATA: path.join(scratch, "desk"),
+          DESK_DATA: path.join(scratch, "desk"),
           T3_CODEX_SESSIONS: path.join(scratch, "codex"),
           T3_CLAUDE_PROJECTS: path.join(scratch, "claude"),
           T3_PI_SESSIONS: piDir,

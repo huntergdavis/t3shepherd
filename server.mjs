@@ -1,25 +1,26 @@
-import { deskData, pilotEnv } from "./lib/pilot-config.mjs";
 import http from "node:http";
+import os from "node:os";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { mkdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 
-const port = Number(pilotEnv("PORT") || 3774);
+const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
 const origins = new Set([
   local,
-  ...String(pilotEnv("DESK_ORIGINS") || "")
+  ...String(process.env.DESK_ORIGINS || "")
     .split(",")
     .filter(Boolean)
     .map((s) => new URL(s).origin),
 ]);
 const hosts = new Set([...origins].map((origin) => new URL(origin).host));
-const t3 = new URL(pilotEnv("T3_URL") || "http://127.0.0.1:3773");
-const recall = new URL(pilotEnv("RECALL_URL") || "http://127.0.0.1:7433");
+const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
+const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
 const dir =
-  deskData();
+  process.env.DESK_DATA ||
+  path.join(os.homedir(), ".local/share/t3shepard/desk");
 mkdirSync(dir, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(path.join(dir, "roles.db"));
 db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TEXT NOT NULL,
@@ -103,7 +104,7 @@ async function api(req, res, route) {
         free: os.freemem(),
         total: os.totalmem(),
       },
-      play: pilotEnv("DESK_PLAY_URL") || null,
+      play: process.env.DESK_PLAY_URL || null,
     };
     if (route === "status") return json(res, desk);
     const [environment, response] = await Promise.all([
@@ -246,12 +247,12 @@ async function api(req, res, route) {
       ].includes(op)
     )
       fail(404, "Unknown memory operation.");
-    if (!pilotEnv("SHEEP_RECALL_TOKEN"))
+    if (!process.env.SHEEP_RECALL_TOKEN)
       fail(503, "Sheep Recall is unconfigured.");
     const response = await fetch(new URL("/v1/" + op, recall), {
       method: "POST",
       headers: {
-        authorization: "Bearer " + pilotEnv("SHEEP_RECALL_TOKEN"),
+        authorization: "Bearer " + process.env.SHEEP_RECALL_TOKEN,
         "content-type": "application/json",
       },
       body: JSON.stringify(input),

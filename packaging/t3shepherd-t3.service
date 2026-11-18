@@ -9,4 +9,3 @@ UMask=0077
 Restart=on-failure
 [Install]
 WantedBy=default.target
-Alias=t3shepherd-t3.service

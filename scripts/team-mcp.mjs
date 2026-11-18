@@ -1,13 +1,14 @@
 #!/usr/bin/env node
-import { deskData } from "../lib/pilot-config.mjs";
 import { createInterface } from "node:readline";
+import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 // Agents resolve addresses here, then send through their own T3 session.
 const db = new DatabaseSync(
   path.join(
-    deskData(),
+    process.env.DESK_DATA ||
+      path.join(homedir(), ".local/share/t3shepard/desk"),
     "roles.db",
   ),
   { readOnly: true },

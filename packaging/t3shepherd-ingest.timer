@@ -1,9 +1,7 @@
 [Unit]
 Description=Check for new T3 pilot session history
 [Timer]
-Unit=t3shepard-ingest.service
 OnStartupSec=30s
 OnUnitInactiveSec=1min
 [Install]
 WantedBy=timers.target
-Alias=t3shepherd-ingest.timer

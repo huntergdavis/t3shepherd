@@ -1,4 +1,4 @@
-# t3shepard pilot
+# t3shepherd pilot
 
 Read the private owner rules in `~/.local/share/t3shepard/knowledge/SESSION-DIGEST.md` on the pilot host. During the handoff, also follow the live owner rules in the DS digest. The versioned snapshot records which instructions transferred and retains their original sources.
 

@@ -1,6 +1,6 @@
 [Unit]
 Description=t3shepherd owner desk and T3 workspace proxy
-After=t3shepard-t3.service sheep-recall-pilot.service
+After=t3shepherd-t3.service sheep-recall-pilot.service
 [Service]
 WorkingDirectory=%h/workspace/t3shepard
 ExecStart=/usr/bin/node server.mjs
@@ -11,4 +11,3 @@ NoNewPrivileges=yes
 Restart=on-failure
 [Install]
 WantedBy=default.target
-Alias=t3shepherd.service
