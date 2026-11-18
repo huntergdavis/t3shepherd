@@ -86,7 +86,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     env: {
       ...process.env,
       T3_URL: "http://127.0.0.1:" + upstream.address().port,
-      PORT: String(port),
+      T3SHEPHERD_PORT: String(port),
       DESK_DATA: dir,
     },
     stdio: "ignore",
@@ -198,7 +198,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     );
     const lookup = spawnSync(process.execPath, ["scripts/team-mcp.mjs"], {
       encoding: "utf8",
-      env: { ...process.env, DESK_DATA: dir },
+      env: { ...process.env, T3SHEPARD_DESK_DATA: dir },
       input: queries.join("\n") + "\n",
     });
     assert.equal(lookup.status, 0, lookup.stderr);

@@ -1,5 +1,5 @@
 [Unit]
-Description=T3 Code environment for the t3shepard pilot
+Description=T3 Code environment for the t3shepherd pilot
 [Service]
 WorkingDirectory=%h/workspace/t3shepard
 Environment=T3CODE_HOME=%h/.local/share/t3shepard/t3
@@ -9,3 +9,4 @@ UMask=0077
 Restart=on-failure
 [Install]
 WantedBy=default.target
+Alias=t3shepherd-t3.service

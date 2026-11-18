@@ -1,4 +1,5 @@
 // Only ingest transcripts named by this pilot T3 environment. DS owns the rest of the fleet.
+import { deskData, pilotEnv } from "../lib/pilot-config.mjs";
 import {
   readdir,
   realpath,
@@ -12,9 +13,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { opencodeSource } from "../lib/opencode-source.mjs";
 const codexRoot =
-  process.env.T3_CODEX_SESSIONS || path.join(homedir(), ".codex/sessions");
+  pilotEnv("T3_CODEX_SESSIONS") || path.join(homedir(), ".codex/sessions");
 const cacheDir =
-  process.env.DESK_DATA || path.join(homedir(), ".local/share/t3shepard/desk");
+  deskData();
 const marker = path.join(cacheDir, "codex-sources.json");
 async function request(url, options) {
   const r = await fetch(url, {
@@ -32,10 +33,10 @@ async function request(url, options) {
 }
 function t3(route) {
   return request(
-    new URL(route, process.env.T3_URL || "http://127.0.0.1:3773"),
+    new URL(route, pilotEnv("T3_URL") || "http://127.0.0.1:3773"),
     {
       headers: {
-        authorization: "Bearer " + process.env.T3_READER_TOKEN,
+        authorization: "Bearer " + pilotEnv("T3_READER_TOKEN"),
         "x-t3-orchestration-protocol": "2",
       },
     },
@@ -43,11 +44,11 @@ function t3(route) {
 }
 function recall(op, data) {
   return request(
-    new URL("/v1/" + op, process.env.RECALL_URL || "http://127.0.0.1:7433"),
+    new URL("/v1/" + op, pilotEnv("RECALL_URL") || "http://127.0.0.1:7433"),
     {
       method: "POST",
       headers: {
-        authorization: "Bearer " + process.env.SHEEP_RECALL_TOKEN,
+        authorization: "Bearer " + pilotEnv("SHEEP_RECALL_TOKEN"),
         "content-type": "application/json",
       },
       body: JSON.stringify(data),
@@ -75,9 +76,9 @@ async function locateCodex(id) {
   }
 }
 const claudeRoot =
-  process.env.T3_CLAUDE_PROJECTS || path.join(homedir(), ".claude/projects");
+  pilotEnv("T3_CLAUDE_PROJECTS") || path.join(homedir(), ".claude/projects");
 const piRoot =
-  process.env.T3_PI_SESSIONS || path.join(homedir(), ".pi/agent/sessions");
+  pilotEnv("T3_PI_SESSIONS") || path.join(homedir(), ".pi/agent/sessions");
 async function insideRoot(root, file) {
   if (!file || !path.isAbsolute(file) || path.extname(file) !== ".jsonl")
     return;
@@ -97,7 +98,7 @@ async function transcript(ref, cwd) {
   if (ref.driver === "pi") return insideRoot(piRoot, id);
   if (ref.driver === "opencode")
     return opencodeSource(
-      process.env.T3_OPENCODE_DB ||
+      pilotEnv("T3_OPENCODE_DB") ||
         path.join(homedir(), ".local/share/opencode/opencode.db"),
       path.join(cacheDir, "opencode-sessions"),
       id,
