@@ -165,7 +165,7 @@ iframe {
   border: 1px solid #53645c;
   border-radius: 0.4em;
 }
-body:has(iframe) main {
+main:has(> #workspace:not([hidden])) {
   max-width: none;
   padding: 0.4em 1vw;
 }

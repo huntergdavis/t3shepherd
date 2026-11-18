@@ -6,7 +6,9 @@ import {
   ref,
 } from "./project.js";
 import { api, dispatch, readDesk, rpc } from "./t3.js";
+import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
+  workspacePanel = document.querySelector("#workspace"),
   nav = document.querySelector("nav"),
   notice = document.querySelector("#notice");
 let state,
@@ -99,11 +101,6 @@ const address = (t) =>
     .filter((r) => r.thread === t.id)
     .map((r) => r.role)
     .join(", ") || t.title;
-const threadUrl = (t) =>
-  "/" +
-  encodeURIComponent(state.env.environmentId) +
-  "/" +
-  encodeURIComponent(t);
 function input(label, type = "text") {
   const x = tag("input");
   x.type = type;
@@ -685,12 +682,50 @@ function projects(selected) {
     c.append(tag("small", "Project cost attribution unavailable."));
   }
 }
+function liveWorkspacePath(frame) {
+  try {
+    const path = frame.contentWindow.location.pathname;
+    return path.startsWith("/") ? path : null;
+  } catch {
+    // A cross-origin or unavailable frame can still use its assigned src.
+    return null;
+  }
+}
+
 function workspace(id) {
-  const path = id ? threadUrl(id) : "/";
-  const f = tag("iframe");
-  f.title = "T3 Code workspace";
-  f.src = path;
-  content.append(row(external("Open T3 in a tab", location.origin + path)), f);
+  let frame = workspacePanel.querySelector("iframe");
+  let openLink = workspacePanel.querySelector("#workspace-external");
+  const requested = id ? workspaceThreadPath(state.env.environmentId, id) : null;
+  const route = workspaceRoute(
+    requested,
+    frame && liveWorkspacePath(frame),
+    frame?.getAttribute("src"),
+  );
+  if (!frame) {
+    frame = tag("iframe");
+    frame.title = "T3 Code workspace";
+    openLink = external("Open T3 in a tab", location.origin + route.path);
+    openLink.id = "workspace-external";
+    const syncLink = () => {
+      const { path } = workspaceRoute(null, liveWorkspacePath(frame), frame.getAttribute("src"));
+      openLink.href = location.origin + path;
+    };
+    frame.addEventListener("load", () => {
+      syncLink();
+      if (!liveWorkspacePath(frame)) return;
+      // Same-document T3 navigation does not fire the iframe's load event.
+      frame.contentWindow.navigation?.addEventListener("currententrychange", syncLink);
+    });
+    for (const event of ["focus", "click", "pointerdown", "contextmenu"])
+      openLink.addEventListener(event, syncLink);
+    frame.src = route.path;
+    workspacePanel.append(row(openLink), frame);
+  } else if (route.load) {
+    frame.src = route.path;
+  }
+  openLink.href = location.origin + route.path;
+  content.hidden = true;
+  workspacePanel.hidden = false;
 }
 const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
 async function memoryView(id, generation) {
@@ -806,7 +841,10 @@ async function refresh() {
   try {
     const next = await readDesk({ deferQuestions: view === "inbox" });
     if (generation !== version) return;
+    workspacePanel.hidden = true;
+    content.hidden = false;
     if (!next) {
+      workspacePanel.replaceChildren();
       state = null;
       issueQueue = null;
       issueCacheTime = 0;
@@ -868,6 +906,8 @@ async function refresh() {
   } catch (error) {
     if (generation !== version) return;
     state = null;
+    workspacePanel.hidden = true;
+    content.hidden = false;
     navBar(view);
     content.replaceChildren(
       tag("h1", "Desk unavailable"),
