@@ -2,9 +2,19 @@
 
 **Outcome.** The owner can open one Tailscale address, direct the VP, see every project's work and attention items, and follow a result through independent review. Agents can recall history and operate the fleet with the Dunking Sheep (DS) runtime stopped. T3 Code stays independently upgradeable. The companion owns the web interface and the small amount of routing state needed to make that workflow possible.
 
-## Pilot status on 2026-11-17
+## Production cutover on November 17, 2026
 
-The pilot runs merged builds of t3shepard (`2d4b3ed2`) and Sheep Recall (`721305bf`). The migration coordinator owns pilot verification, the handoff inventory and this plan. The outgoing project coordinators own execution until they release their work. The owner has authorized preparation and has reserved the decision to transfer production. Dunking Sheep still owns production dispatch. [Original plan review](https://github.com/huntergdavis/t3shepard/pull/1) · [Companion merge](https://github.com/huntergdavis/t3shepard/pull/2) · [Sheep Recall merge](https://github.com/huntergdavis/sheep-recall/pull/2)
+The owner accepted production transfer and directed the migration coordinator to proceed while device and interface follow-ups remained open. At 21:27 Pacific, T3 took new production dispatch. The old DS dispatch and review timers were disabled. At 21:28 the original dashboard port began redirecting legacy bookmarks to the private T3 desk. Four legacy read routes reached the new desk. The old port returns HTTP 410 for writes.
+
+The receiving T3 coordinators acknowledged the LookingGlassNX, Poolrad and Monkeydluffy handoffs. Alice’s existing writer finishes the in-flight build and the VP controls installation. Poolrad stays paused. Monkeydluffy’s existing remote jobs continue. The Fleet handoff project holds the private task index. At cutover the index accounted for 125 distinct DS task IDs, including 79 untagged items for triage. The 127 DS-tagged rows stayed on DS, including the three trace tickets for these new T3 issues. Keep Memory and Projects as the base for the interface work. [Play](https://github.com/huntergdavis/t3shepard/issues/5) · [Workspace tab state](https://github.com/huntergdavis/t3shepard/issues/6) · [Inbox review](https://github.com/huntergdavis/t3shepard/issues/7)
+
+The rollback window runs through **November 24, 2026 at 22:00 Pacific**. The migration coordinator holds the host runbook and five verified online database backups. To revert, freeze T3 assignments, preserve post-cutover messages and work, reconcile each item to one owner, then restore the original dashboard and dispatch timers. Keep the DS binaries, database history and recovery files through the window. The DS daemon continues serving retained records and historical dependencies.
+
+A fresh paired Chromium session on the host reached the desk over private HTTPS after the switch. Its three cold Inbox loads took 380, 362 and 292 ms. Questions loaded at a phone-sized viewport, the full upstream Workspace rendered, and the native issue query returned zero errors. The physical laptop and phone checks remain open.
+
+## Pilot evidence before acceptance
+
+The pilot ran merged builds of t3shepard (`2d4b3ed2`) and Sheep Recall (`721305bf`). The migration coordinator owns pilot verification, the handoff inventory and this plan. During the pilot, outgoing project coordinators retained execution until release and DS handled production dispatch. [Original plan review](https://github.com/huntergdavis/t3shepard/pull/1) · [Companion merge](https://github.com/huntergdavis/t3shepard/pull/2) · [Sheep Recall merge](https://github.com/huntergdavis/sheep-recall/pull/2)
 
 | Workflow | Observed result |
 |---|---|
@@ -77,7 +87,7 @@ The Inbox pilot exercises an ordinary send, reply and thread reopen. The owner c
 
 ## Execution at cutover
 
-Before freezing or transferring production, the migration coordinator verifies the front door with the owner on the actual devices. On the laptop, open the private desk and measure cold Inbox load against the one-second target. On the phone, enable T3 Connect device notifications under the linked account, background the app, receive a real VP question and answer it. Confirm that Questions clears and that the originating VP thread receives the answer. The coordinator then sends the owner one report with the device results and any remaining decisions. Production transfer starts only after the owner explicitly accepts it.
+The original plan placed the laptop and phone checks before transfer. The owner explicitly accepted the transfer with those checks outstanding. On the owner’s laptop, measure cold Inbox load against the one-second target. On the phone, enable notifications, background the app, receive a real VP question and answer it. Confirm that Questions clears and the originating thread receives the answer. Record both results with the migration coordinator.
 
 1. **Prepare the handoff.** The migration coordinator records the project, DS task and agent, GitHub issue or PR, T3 role/thread, last completed action, next action and new owner. Include outstanding reviews, unread owner requests and each unanswered DS task question. Preserve its choices, issue and recipient in Questions; reconcile the pending list before turning off DS. Record the destination or retirement decision for recurring jobs, credentials and hooks. Keep historical messages browsable and out of live delivery.
 2. **Freeze and reconcile each project.** The DS coordinator stops taking new work for the batch, accounts for in-flight jobs, and captures final task, inbox, knowledge, memory and configuration state. Finish an active job in DS or explicitly hand it off. Preserve private archives and verify restoration on a copy.
