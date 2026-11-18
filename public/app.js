@@ -6,6 +6,7 @@ import {
   ref,
 } from "./project.js";
 import { api, dispatch, readDesk, rpc } from "./t3.js";
+import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
   nav = document.querySelector("nav"),
@@ -100,11 +101,6 @@ const address = (t) =>
     .filter((r) => r.thread === t.id)
     .map((r) => r.role)
     .join(", ") || t.title;
-const threadUrl = (t) =>
-  "/" +
-  encodeURIComponent(state.env.environmentId) +
-  "/" +
-  encodeURIComponent(t);
 function input(label, type = "text") {
   const x = tag("input");
   x.type = type;
@@ -686,19 +682,48 @@ function projects(selected) {
     c.append(tag("small", "Project cost attribution unavailable."));
   }
 }
+function liveWorkspacePath(frame) {
+  try {
+    const path = frame.contentWindow.location.pathname;
+    return path.startsWith("/") ? path : null;
+  } catch {
+    // A cross-origin or unavailable frame can still use its assigned src.
+    return null;
+  }
+}
+
 function workspace(id) {
   let frame = workspacePanel.querySelector("iframe");
+  let openLink = workspacePanel.querySelector("#workspace-external");
+  const requested = id ? workspaceThreadPath(state.env.environmentId, id) : null;
+  const route = workspaceRoute(
+    requested,
+    frame && liveWorkspacePath(frame),
+    frame?.getAttribute("src"),
+  );
   if (!frame) {
     frame = tag("iframe");
     frame.title = "T3 Code workspace";
-    workspacePanel.append(row(external("Open T3 in a tab", location.origin)), frame);
+    openLink = external("Open T3 in a tab", location.origin + route.path);
+    openLink.id = "workspace-external";
+    const syncLink = () => {
+      const { path } = workspaceRoute(null, liveWorkspacePath(frame), frame.getAttribute("src"));
+      openLink.href = location.origin + path;
+    };
+    frame.addEventListener("load", () => {
+      syncLink();
+      if (!liveWorkspacePath(frame)) return;
+      // Same-document T3 navigation does not fire the iframe's load event.
+      frame.contentWindow.navigation?.addEventListener("currententrychange", syncLink);
+    });
+    for (const event of ["focus", "click", "pointerdown", "contextmenu"])
+      openLink.addEventListener(event, syncLink);
+    frame.src = route.path;
+    workspacePanel.append(row(openLink), frame);
+  } else if (route.load) {
+    frame.src = route.path;
   }
-  // The bare Workspace route resumes the active browsing context.
-  const path = id ? threadUrl(id) : frame.getAttribute("src") || "/";
-  if (frame.getAttribute("src") !== path) {
-    frame.src = path;
-    workspacePanel.querySelector("a").href = location.origin + path;
-  }
+  openLink.href = location.origin + route.path;
   content.hidden = true;
   workspacePanel.hidden = false;
 }
