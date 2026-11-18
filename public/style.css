@@ -1,0 +1,206 @@
+:root {
+  font:
+    16px/1.5 "Inter",
+    system-ui,
+    sans-serif;
+  color: #ecefe8;
+  background: #172023;
+  color-scheme: dark;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 3rem;
+  padding: 0.85rem 4vw;
+  border-bottom: 1px solid #46534f;
+  background: #10191a;
+}
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+a {
+  color: #acdec7;
+  text-underline-offset: 0.22em;
+}
+nav a,
+.brand {
+  text-decoration: none;
+}
+.brand {
+  font-size: 1.5rem;
+  font-weight: 750;
+  letter-spacing: -0.07em;
+  color: #e2edbd;
+}
+nav a {
+  padding: 0.35em 0.7em;
+  color: #bfccc5;
+}
+nav a[aria-current] {
+  background: #344741;
+  color: #f7fff6;
+  border-radius: 0.35rem;
+}
+main {
+  max-width: 1180px;
+  margin: auto;
+  padding: 2rem 4vw;
+}
+h1,
+h2,
+h3 {
+  line-height: 1.2;
+  letter-spacing: -0.035em;
+}
+h1 {
+  font-size: 2.25rem;
+  margin: 0.3em 0 0.7em;
+}
+h2 {
+  font-size: 1.38rem;
+  margin: 1.3em 0 0.6em;
+}
+h3 {
+  margin: 0.3em 0;
+}
+p {
+  margin: 0.55em 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.muted,
+small {
+  color: #b1c2bb;
+}
+.card,
+fieldset,
+details {
+  border: 1px solid #42534d;
+  border-radius: 0.65rem;
+  padding: 1.1rem;
+  background: #1e2a2a;
+  margin: 0.7rem 0;
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 0.9em;
+  flex-wrap: wrap;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8em;
+  align-items: center;
+  margin: 0.7em 0;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  border-radius: 0.35rem;
+  padding: 0.48rem 0.65rem;
+  border: 1px solid #64756e;
+}
+button {
+  background: #c7e6aa;
+  color: #17241d;
+  font-weight: 650;
+  cursor: pointer;
+}
+button:disabled {
+  opacity: 0.55;
+}
+input,
+textarea,
+select {
+  color: inherit;
+  background: #14201f;
+  max-width: 100%;
+}
+textarea {
+  display: block;
+  width: 100%;
+  margin: 0.6em 0;
+}
+label {
+  display: block;
+  margin: 0.4em 0;
+}
+input[type="checkbox"],
+input[type="radio"] {
+  margin-right: 0.5em;
+}
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 3px solid #ffc883;
+}
+#notice:not(:empty) {
+  position: fixed;
+  bottom: 0.9rem;
+  left: 4vw;
+  max-width: 92vw;
+  padding: 0.7rem 1rem;
+  background: #e2edbd;
+  color: #17241d;
+  border-radius: 0.4rem;
+  box-shadow: 0 3px 16px #131a17;
+}
+iframe {
+  display: block;
+  width: 100%;
+  height: calc(100dvh - 145px);
+  border: 1px solid #53645c;
+  border-radius: 0.4em;
+}
+body:has(iframe) main {
+  max-width: none;
+  padding: 0.4em 1vw;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+summary {
+  cursor: pointer;
+}
+.meta {
+  font:
+    0.85rem/1.5 "IBM Plex Mono",
+    monospace;
+  color: #bad0bf;
+}
+@media (max-width: 700px) {
+  header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.3em;
+  }
+  nav {
+    gap: 0;
+  }
+  nav a {
+    padding: 0.25em 0.48em;
+  }
+  main {
+    padding: 1.2rem 4vw;
+  }
+  h1 {
+    font-size: 1.85rem;
+  }
+  iframe {
+    height: calc(100dvh - 180px);
+  }
+}

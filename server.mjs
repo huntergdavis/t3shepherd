@@ -1,0 +1,329 @@
+import http from "node:http";
+import os from "node:os";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { mkdirSync, readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
+
+const port = Number(process.env.PORT || 3774);
+const local = "http://127.0.0.1:" + port;
+const origins = new Set([
+  local,
+  ...String(process.env.DESK_ORIGINS || "")
+    .split(",")
+    .filter(Boolean)
+    .map((s) => new URL(s).origin),
+]);
+const hosts = new Set([...origins].map((origin) => new URL(origin).host));
+const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
+const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
+const dir =
+  process.env.DESK_DATA ||
+  path.join(os.homedir(), ".local/share/t3shepard/desk");
+mkdirSync(dir, { recursive: true, mode: 0o700 });
+const db = new DatabaseSync(path.join(dir, "roles.db"));
+db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TEXT NOT NULL,
+  role TEXT NOT NULL, thread TEXT NOT NULL, since TEXT DEFAULT CURRENT_TIMESTAMP, until TEXT);
+  CREATE UNIQUE INDEX IF NOT EXISTS current_role ON bindings(project,role) WHERE until IS NULL;
+  CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);
+  CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);`);
+const rememberProject = db.prepare(
+  `INSERT INTO project_names(id,title,repository,canonical) VALUES(?,?,?,?)
+   ON CONFLICT(id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
+   WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
+);
+const assets = new Map(
+  ["index.html", "app.js", "t3.js", "project.js", "style.css"].map((name) => [
+    name,
+    readFileSync(new URL("./public/" + name, import.meta.url)),
+  ]),
+);
+let environmentId,
+  environment,
+  environmentChecked = 0;
+async function descriptor() {
+  if (environment && Date.now() - environmentChecked < 30000)
+    return environment;
+  const response = await fetch(new URL("/.well-known/t3/environment", t3), {
+    signal: AbortSignal.timeout(4000),
+  });
+  if (!response.ok) fail(503, "T3 environment is unavailable.");
+  environment = await response.json();
+  environmentId = environment.environmentId;
+  environmentChecked = Date.now();
+  return environment;
+}
+function fail(status, message) {
+  throw Object.assign(new Error(message), { status });
+}
+function json(res, body) {
+  res.setHeader("Content-Type", "application/json");
+  res.end(JSON.stringify(body));
+}
+async function payload(req) {
+  req.setEncoding("utf8");
+  let body = "",
+    size = 0;
+  for await (const chunk of req) {
+    size += Buffer.byteLength(chunk);
+    body += chunk;
+    if (size > 16_384) fail(413, "Request too large.");
+  }
+  try {
+    return JSON.parse(body);
+  } catch {
+    fail(400, "Invalid JSON.");
+  }
+}
+async function api(req, res, route) {
+  const sessionHeaders = { cookie: req.headers.cookie || "" };
+  const auth = await fetch(new URL("/api/auth/session", t3), {
+    headers: sessionHeaders,
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!auth.ok) fail(503, "T3 sign-in is unavailable.");
+  const session = await auth.json();
+  if (!session.authenticated && route === "bootstrap")
+    return json(res, { paired: false });
+  if (!session.authenticated) fail(401, "Pair this browser with T3.");
+  // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
+  if (!(session.permissions || []).includes("access:write"))
+    fail(403, "An owner desk session is required.");
+  if (["status", "bootstrap"].includes(route) && req.method === "GET") {
+    const desk = {
+      roles: db
+        .prepare(
+          "SELECT project,role,thread FROM bindings WHERE until IS NULL ORDER BY project,role",
+        )
+        .all(),
+      host: {
+        name: os.hostname(),
+        load: os.loadavg()[0],
+        cpus: os.availableParallelism(),
+        free: os.freemem(),
+        total: os.totalmem(),
+      },
+      play: process.env.DESK_PLAY_URL || null,
+    };
+    if (route === "status") return json(res, desk);
+    const [environment, response] = await Promise.all([
+      descriptor(),
+      fetch(new URL("/api/orchestration/shell", t3), {
+        headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
+        signal: AbortSignal.timeout(6000),
+      }),
+    ]);
+    if (!response.ok)
+      fail(response.status, "T3 project access is unavailable.");
+    const shell = await response.json();
+    for (const p of shell.projects || []) {
+      const repo = p.repositoryIdentity;
+      rememberProject.run(
+        p.id,
+        p.title ?? null,
+        repo?.displayName ?? null,
+        repo?.canonicalKey ?? null,
+      );
+    }
+    return json(res, {
+      paired: true,
+      desk,
+      env: environment,
+      shell,
+    });
+  }
+  if (
+    req.method !== "POST" ||
+    !origins.has(req.headers.origin) ||
+    !req.headers["content-type"]?.startsWith("application/json")
+  )
+    fail(403, "Use the signed-in desk for this operation.");
+  const input = await payload(req);
+  if (route.startsWith("decision/")) {
+    const issue = input?.issue;
+    if (typeof issue !== "string" || !issue || issue.length > 2048)
+      fail(400, "Choose a decision issue.");
+    const row = db
+      .prepare("SELECT answer FROM decisions WHERE issue=?")
+      .get(issue);
+    if (route === "decision/read")
+      return json(res, { answer: row?.answer ?? null });
+    if (route === "decision/release" && typeof input.lease === "string") {
+      db.prepare(
+        "UPDATE decisions SET lease=NULL,deadline=NULL WHERE issue=? AND lease=?",
+      ).run(issue, input.lease);
+      return json(res, { released: true });
+    }
+    if (route !== "decision/claim") fail(404, "Unknown decision operation.");
+    const answer = input.answer;
+    if (typeof answer !== "string" || !answer.trim())
+      fail(400, "Enter an answer.");
+    const lease = randomUUID(),
+      now = Date.now();
+    const claimed = db
+      .prepare(
+        `INSERT INTO decisions(issue,answer,lease,deadline) VALUES(?,?,?,?)
+      ON CONFLICT(issue) DO UPDATE SET lease=excluded.lease,deadline=excluded.deadline
+      WHERE decisions.answer=excluded.answer AND (decisions.lease IS NULL OR decisions.deadline<=?)`,
+      )
+      .run(issue, answer, lease, now + 120_000, now);
+    if (!claimed.changes)
+      fail(
+        409,
+        row?.answer !== answer
+          ? "An answer has already been recorded. Refresh Questions to see it."
+          : "This answer is being delivered. Refresh Questions shortly.",
+      );
+    return json(res, { lease });
+  }
+  if (route === "role") {
+    const { project, thread } = input;
+    const role = typeof input.role === "string" ? input.role.trim() : "";
+    if (
+      ![project, role, thread].every(
+        (s) => typeof s === "string" && s.trim().length && s.length < 200,
+      )
+    )
+      fail(400, "Choose a role and a thread.");
+    const r = await fetch(
+      new URL("/api/orchestration/threads/" + encodeURIComponent(thread), t3),
+      {
+        headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
+        signal: AbortSignal.timeout(6000),
+      },
+    );
+    if (!r.ok) fail(400, "Thread is unavailable.");
+    const record = (await r.json()).projection?.thread;
+    if (!record || record.archivedAt || record.projectId !== project)
+      fail(400, "Choose an active thread in this project.");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const occupied = db
+        .prepare(
+          "SELECT project,role FROM bindings WHERE thread=? AND until IS NULL",
+        )
+        .get(thread);
+      if (
+        occupied &&
+        (occupied.project !== project ||
+          occupied.role.toLowerCase() !== role.toLowerCase())
+      )
+        fail(409, "This thread already fills another team role.");
+      if (
+        role.toLowerCase() === "vp" &&
+        db
+          .prepare(
+            "SELECT 1 FROM bindings WHERE lower(role)='vp' AND project<>? AND until IS NULL",
+          )
+          .get(project)
+      )
+        fail(409, "A VP is already assigned in another project.");
+      db.prepare(
+        "UPDATE bindings SET until=CURRENT_TIMESTAMP WHERE project=? AND lower(role)=lower(?) AND until IS NULL",
+      ).run(project, role);
+      db.prepare("INSERT INTO bindings(project,role,thread) VALUES(?,?,?)").run(
+        project,
+        role.trim(),
+        thread,
+      );
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+    return json(res, { saved: true });
+  }
+  if (route.startsWith("memory/")) {
+    const op = route.slice(7);
+    if (
+      ![
+        "search",
+        "sessions",
+        "session",
+        "passage",
+        "status",
+        "projects",
+      ].includes(op)
+    )
+      fail(404, "Unknown memory operation.");
+    if (!process.env.SHEEP_RECALL_TOKEN)
+      fail(503, "Sheep Recall is unconfigured.");
+    const response = await fetch(new URL("/v1/" + op, recall), {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + process.env.SHEEP_RECALL_TOKEN,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(input),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok)
+      fail(
+        response.status >= 500 ? 503 : 400,
+        "Sheep Recall could not complete the request.",
+      );
+    return json(res, await response.json());
+  }
+  fail(404, "Unknown operation.");
+}
+function valid(req) {
+  return (
+    hosts.has(req.headers.host) &&
+    req.url.startsWith("/") &&
+    !req.url.startsWith("//") &&
+    !req.url.includes("\\")
+  );
+}
+const server = http.createServer(async (req, res) => {
+  try {
+    if (!valid(req)) fail(400, "Unknown desk address.");
+    const pathname = new URL(req.url, local).pathname;
+    if (pathname === "/desk") {
+      res.writeHead(302, { location: "/desk/" });
+      return res.end();
+    }
+    if (!pathname.startsWith("/desk/")) {
+      if (
+        !environmentId &&
+        (pathname === "/" || req.headers.accept?.includes("text/html"))
+      )
+        await descriptor();
+      return proxyWorkspace(req, res, t3, environmentId);
+    }
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "same-origin");
+    res.setHeader(
+      "Content-Security-Policy",
+      "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    );
+    if (pathname.startsWith("/desk/api/"))
+      return await api(req, res, pathname.slice(10));
+    const name = pathname.slice(6) || "index.html";
+    if (req.method !== "GET" || !assets.has(name))
+      fail(404, "Page unavailable.");
+    res.setHeader(
+      "Content-Type",
+      name.endsWith(".js")
+        ? "text/javascript"
+        : name.endsWith(".css")
+          ? "text/css"
+          : "text/html; charset=utf-8",
+    );
+    res.end(assets.get(name));
+  } catch (error) {
+    res.statusCode = error.status || 503;
+    json(res, { error: error.status ? error.message : "Service unavailable." });
+  }
+});
+server.on("upgrade", (req, socket, head) => {
+  if (
+    !valid(req) ||
+    req.headers.upgrade?.toLowerCase() !== "websocket" ||
+    !origins.has(req.headers.origin)
+  )
+    return socket.destroy();
+  proxyUpgrade(req, socket, head, t3);
+});
+server.listen(port, "127.0.0.1");

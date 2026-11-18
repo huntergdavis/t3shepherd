@@ -1,0 +1,6 @@
+#!/bin/sh
+# Select this executable in the T3 provider-instance configuration.
+set -eu
+exec "$HOME/.local/bin/codex" \
+  -c "mcp_servers.sheep-recall.command=\"$HOME/workspace/t3shepard/scripts/recall-mcp\"" \
+  -c "mcp_servers.t3shepard-team.command=\"$HOME/workspace/t3shepard/scripts/team-mcp.mjs\"" "$@"

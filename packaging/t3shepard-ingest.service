@@ -1,0 +1,11 @@
+[Unit]
+Description=Index transcripts owned by the T3 pilot
+After=sheep-recall-pilot.service t3shepard-t3.service
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/t3shepard
+ExecStart=/usr/bin/node scripts/sync-codex.mjs
+EnvironmentFile=%h/.config/t3shepard/ingest.env
+EnvironmentFile=%h/.config/sheep-recall/service.env
+UMask=0077
+NoNewPrivileges=yes
