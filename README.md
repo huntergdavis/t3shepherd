@@ -46,3 +46,5 @@ Serve the loopback desk through the approved Tailscale HTTPS origin and use the 
 The pilot preserves DS dispatch and the installed runtime. Complete the team workflow with independent review identities, reconcile the handoff inventory, verify game hosting and phone notifications, and have the owner accept the new desk before transferring production scheduling. Test browser load time on the owner's laptop over Tailscale.
 
 For backlog review, run `node scripts/handoff.mjs <new-private-directory>` from a DS-authorized account. It writes the visible task snapshot and a CSV for recording disposition, destination issue, recipient and next action. Reconcile visibility with project coordinators before treating it as a fleet inventory.
+
+For knowledge handoff, run `node scripts/snapshot-knowledge.mjs <new-private-directory>` from each source project. The output preserves the active session digest and the Markdown articles with their original provenance and supersession links. Keep the global material in a private owner-controlled Git repository. Refresh the snapshot at transfer and reconcile later edits before changing which copy agents use.

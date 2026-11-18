@@ -1,5 +1,6 @@
 import http from "node:http";
 import os from "node:os";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { mkdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -25,7 +26,8 @@ const db = new DatabaseSync(path.join(dir, "roles.db"));
 db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TEXT NOT NULL,
   role TEXT NOT NULL, thread TEXT NOT NULL, since TEXT DEFAULT CURRENT_TIMESTAMP, until TEXT);
   CREATE UNIQUE INDEX IF NOT EXISTS current_role ON bindings(project,role) WHERE until IS NULL;
-  CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);`);
+  CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);
+  CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);`);
 const rememberProject = db.prepare(
   `INSERT INTO project_names(id,title,repository,canonical) VALUES(?,?,?,?)
    ON CONFLICT(id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
@@ -60,10 +62,13 @@ function json(res, body) {
   res.end(JSON.stringify(body));
 }
 async function payload(req) {
-  let body = "";
+  req.setEncoding("utf8");
+  let body = "",
+    size = 0;
   for await (const chunk of req) {
+    size += Buffer.byteLength(chunk);
     body += chunk;
-    if (body.length > 16_384) fail(413, "Request too large.");
+    if (size > 16_384) fail(413, "Request too large.");
   }
   try {
     return JSON.parse(body);
@@ -135,6 +140,43 @@ async function api(req, res, route) {
   )
     fail(403, "Use the signed-in desk for this operation.");
   const input = await payload(req);
+  if (route.startsWith("decision/")) {
+    const issue = input?.issue;
+    if (typeof issue !== "string" || !issue || issue.length > 2048)
+      fail(400, "Choose a decision issue.");
+    const row = db
+      .prepare("SELECT answer FROM decisions WHERE issue=?")
+      .get(issue);
+    if (route === "decision/read")
+      return json(res, { answer: row?.answer ?? null });
+    if (route === "decision/release" && typeof input.lease === "string") {
+      db.prepare(
+        "UPDATE decisions SET lease=NULL,deadline=NULL WHERE issue=? AND lease=?",
+      ).run(issue, input.lease);
+      return json(res, { released: true });
+    }
+    if (route !== "decision/claim") fail(404, "Unknown decision operation.");
+    const answer = input.answer;
+    if (typeof answer !== "string" || !answer.trim())
+      fail(400, "Enter an answer.");
+    const lease = randomUUID(),
+      now = Date.now();
+    const claimed = db
+      .prepare(
+        `INSERT INTO decisions(issue,answer,lease,deadline) VALUES(?,?,?,?)
+      ON CONFLICT(issue) DO UPDATE SET lease=excluded.lease,deadline=excluded.deadline
+      WHERE decisions.answer=excluded.answer AND (decisions.lease IS NULL OR decisions.deadline<=?)`,
+      )
+      .run(issue, answer, lease, now + 120_000, now);
+    if (!claimed.changes)
+      fail(
+        409,
+        row?.answer !== answer
+          ? "An answer has already been recorded. Refresh Questions to see it."
+          : "This answer is being delivered. Refresh Questions shortly.",
+      );
+    return json(res, { lease });
+  }
   if (route === "role") {
     const { project, thread } = input;
     const role = typeof input.role === "string" ? input.role.trim() : "";

@@ -249,7 +249,10 @@ async function questionView(project) {
       external(issue.displayKey, issue.url),
     );
     try {
-      const { detail, field } = await issueDecision(issue);
+      const [{ detail, field }, reservation] = await Promise.all([
+        issueDecision(issue),
+        api("/desk/api/decision/read", { issue: issue.url }),
+      ]);
       if (generation !== version) return;
       c.append(
         tag("h2", field.question),
@@ -276,28 +279,38 @@ async function questionView(project) {
       const text = tag("textarea");
       text.placeholder = "Your answer";
       text.setAttribute("aria-label", "Your answer");
-      for (const o of field.options)
-        c.append(
-          action(o.label, () => {
-            text.value = o.label;
-          }),
-        );
       const completed =
         detail.states.find((s) => s.closeReason === "completed") ||
         detail.states.find((s) => s.category === "closed");
       const marker = "<!-- t3shepard-owner-answer -->";
-      let previous = detail.comments.findLast(
+      const previous = detail.comments.findLast(
         (m) =>
-          m.author?.login === detail.viewer && m.body.startsWith(marker + "\n"),
+          detail.viewer &&
+          m.author?.login === detail.viewer &&
+          m.body.startsWith(marker + "\n"),
       );
-      if (previous) {
-        text.value = previous.body.slice(marker.length + 1);
+      let recorded =
+        previous?.body.slice(marker.length + 1) ??
+        reservation.answer ??
+        undefined;
+      const choices = tag("div");
+      for (const option of field.options)
+        choices.append(
+          action(option.label, () => {
+            text.value = option.label;
+          }),
+        );
+      const showRecorded = () => {
+        choices.hidden = true;
+        text.value = recorded;
         text.readOnly = true;
-      }
+      };
+      if (recorded !== undefined) showRecorded();
+      c.append(choices);
       c.append(
         text,
         action(previous ? "Finish handoff" : "Submit answer", async () => {
-          const answer = text.value.trim();
+          const answer = recorded ?? text.value.trim();
           if (!answer) throw new Error("Enter an answer.");
           if (
             !detail.viewerPermissions.comment ||
@@ -306,40 +319,62 @@ async function questionView(project) {
           )
             throw new Error("This issue requires write access.");
           const key = ref(issue);
-          if (!previous) {
-            await rpc("issues.comment", {
-              ...key,
-              body: marker + "\n" + answer,
-            });
-            text.readOnly = true;
-            previous = true;
-          }
-          // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
-          const bytes = new Uint8Array(
-            await crypto.subtle.digest(
-              "SHA-256",
-              new TextEncoder().encode(
-                issue.url + "\n" + issue.createdAt + "\n" + answer,
-              ),
-            ),
-          );
-          const id = Array.from(bytes.slice(0, 16), (b) =>
-            b.toString(16).padStart(2, "0"),
-          ).join("");
-          await dispatch({
-            type: "message.dispatch",
-            commandId: "decision-" + id,
-            messageId: "owner-" + id,
-            threadId: target.thread,
-            text: decisionMessage(answer, issue),
-            attachments: [],
-            createdBy: "user",
-            creationSource: "web",
-            dispatchMode: { type: "queue_after_active" },
+          const { lease } = await api("/desk/api/decision/claim", {
+            issue: issue.url,
+            answer,
           });
-          await rpc("issues.setState", { ...key, state: completed.name });
-          // T3 can briefly return the pre-close list from its tracker cache.
-          // The successful state mutation is authoritative for this render.
+          recorded = answer;
+          showRecorded();
+          try {
+            const fresh = await issueDecision(issue);
+            const comment = fresh.detail.comments.findLast(
+              (m) =>
+                fresh.detail.viewer &&
+                m.author?.login === fresh.detail.viewer &&
+                m.body.startsWith(marker + "\n"),
+            );
+            if (comment && comment.body.slice(marker.length + 1) !== recorded)
+              throw new Error(
+                "The GitHub answer differs from the saved decision. Review the issue before continuing.",
+              );
+            if (!comment) {
+              await rpc("issues.comment", {
+                ...key,
+                body: marker + "\n" + answer,
+              });
+            }
+            // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
+            const bytes = new Uint8Array(
+              await crypto.subtle.digest(
+                "SHA-256",
+                new TextEncoder().encode(
+                  issue.url + "\n" + issue.createdAt + "\n" + answer,
+                ),
+              ),
+            );
+            const id = Array.from(bytes.slice(0, 16), (b) =>
+              b.toString(16).padStart(2, "0"),
+            ).join("");
+            await dispatch({
+              type: "message.dispatch",
+              commandId: "decision-" + id,
+              messageId: "owner-" + id,
+              threadId: target.thread,
+              text: decisionMessage(answer, issue),
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+              dispatchMode: { type: "queue_after_active" },
+            });
+            await rpc("issues.setState", { ...key, state: completed.name });
+            // T3 can briefly return the pre-close list from its tracker cache.
+            // The successful state mutation is authoritative for this render.
+          } finally {
+            await api("/desk/api/decision/release", {
+              issue: issue.url,
+              lease,
+            });
+          }
           if (issueQueue)
             issueQueue.entries = issueQueue.entries.filter(
               (entry) => entry.url !== issue.url,

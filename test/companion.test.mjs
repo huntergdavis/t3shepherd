@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -35,7 +35,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       const paired = req.headers.cookie === "paired";
       res.end(
         JSON.stringify({
-          authenticated: paired,
+          authenticated: paired || req.headers.cookie === "reader",
           permissions: paired ? ["access:write"] : [],
         }),
       );
@@ -43,6 +43,23 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     }
     if (req.url === "/.well-known/t3/environment") {
       res.end(JSON.stringify({ environmentId: envId }));
+      return;
+    }
+    if (req.url === "/api/orchestration/shell") {
+      res.end(
+        JSON.stringify({
+          projects: [
+            {
+              id: "p",
+              title: "Pilot",
+              repositoryIdentity: {
+                displayName: "test/pilot",
+                canonicalKey: "github.com/test/pilot",
+              },
+            },
+          ],
+        }),
+      );
       return;
     }
     if (req.url.startsWith("/api/orchestration/threads/")) {
@@ -91,6 +108,14 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       assert.equal(res.headers.get("content-security-policy"), policy);
     }
     assert.equal((await fetch(origin + "/desk/api/status")).status, 401);
+    assert.equal(
+      (
+        await fetch(origin + "/desk/api/status", {
+          headers: { cookie: "reader" },
+        })
+      ).status,
+      403,
+    );
     async function bind(role, thread, from = origin) {
       return fetch(origin + "/desk/api/role", {
         method: "POST",
@@ -116,6 +141,81 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     ).json();
     assert.deepEqual(state.roles, [
       { role: "coordinator", project: "p", thread: "replacement" },
+    ]);
+    assert.equal(
+      (
+        await fetch(origin + "/desk/api/bootstrap", {
+          headers: { cookie: "paired" },
+        })
+      ).status,
+      200,
+    );
+    async function decision(operation, fields) {
+      return fetch(origin + "/desk/api/decision/" + operation, {
+        method: "POST",
+        headers: {
+          cookie: "paired",
+          origin,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          issue: "https://github.com/test/pilot/issues/1",
+          ...fields,
+        }),
+      });
+    }
+    const contenders = await Promise.all(
+      ["first", "second"].map((answer) => decision("claim", { answer })),
+    );
+    assert.deepEqual(contenders.map((r) => r.status).sort(), [200, 409]);
+    const index = contenders.findIndex((r) => r.ok);
+    const { lease } = await contenders[index].json();
+    const answer = ["first", "second"][index];
+    assert.deepEqual(await (await decision("read", {})).json(), { answer });
+    assert.equal((await decision("claim", { answer })).status, 409);
+    await decision("release", { lease });
+    assert.equal(
+      (await decision("claim", { answer: "different" })).status,
+      409,
+    );
+    assert.equal((await decision("claim", { answer })).status, 200);
+    const queries = [
+      "p",
+      "Pilot",
+      "test/pilot",
+      "github.com/test/pilot",
+      "another",
+    ].map((project, id) =>
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: {
+          name: "team_directory",
+          arguments: { project, role: "Coordinator" },
+        },
+      }),
+    );
+    const lookup = spawnSync(process.execPath, ["scripts/team-mcp.mjs"], {
+      encoding: "utf8",
+      env: { ...process.env, DESK_DATA: dir },
+      input: queries.join("\n") + "\n",
+    });
+    assert.equal(lookup.status, 0, lookup.stderr);
+    const results = lookup.stdout
+      .trim()
+      .split("\n")
+      .map((line) =>
+        JSON.parse(JSON.parse(line).result.content[0].text).map(
+          (r) => r.thread,
+        ),
+      );
+    assert.deepEqual(results, [
+      ["replacement"],
+      ["replacement"],
+      ["replacement"],
+      ["replacement"],
+      [],
     ]);
   } finally {
     const stopped = once(child, "exit");

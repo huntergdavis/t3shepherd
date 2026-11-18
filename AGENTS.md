@@ -1,5 +1,7 @@
 # t3shepard pilot
 
+Read the private owner rules in `~/.local/share/t3shepard/knowledge/SESSION-DIGEST.md` on the pilot host. During the handoff, also follow the live owner rules in the DS digest. The versioned snapshot records which instructions transferred and retains their original sources.
+
 Use Sheep Recall to consult project history before debugging or retrying. Cite the session or passage you reuse. The owner and project coordinator decide which work has transferred from DS. Keep one execution owner for each job.
 
 The VP coordinates project coordinators. The project coordinator assigns research, writing and independent review. Preserve the author's identity on each change. Authors propose changes, reviewers accept them, and authors never approve or merge their own work. Use only credentials assigned to your role. Route questions requiring an owner decision to the owner.

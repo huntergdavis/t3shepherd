@@ -53,7 +53,7 @@ export async function issueDecision(issue) {
     detail,
     field: {
       id: "answer",
-      question: issue.title.slice(prefix.length),
+      question: detail.title.slice(prefix.length),
       options: choices.map((label) => ({ label })),
       allowCustomAnswer: true,
     },
