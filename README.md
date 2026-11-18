@@ -1,4 +1,4 @@
-# t3shepard
+# t3shepherd
 
 A companion workspace for T3 Code, the successor to Dunking Sheep. The owner desk runs alongside the upstream T3 server and standalone Sheep Recall. The [cutover plan](IMPLEMENTATION_AND_CUTOVER.md) describes fleet acceptance and rollback, and the [interface brief](docs/companion-design.md) describes the owner workflows.
 
@@ -39,7 +39,7 @@ The [user service units](packaging/) describe the pilot installation under `~/wo
 
 The Sheep Recall pilot unit serves an **online backup** at `~/.local/share/sheep-recall/pilot.db`. The [Codex MCP launcher](scripts/recall-mcp) reads the private service environment. The [Codex wrapper](packaging/codex-with-recall) belongs in the pilot service's private bin directory under the name `codex`. Set the pilot T3 Codex provider instance’s binary path explicitly to that wrapper. T3 can start agent processes in their own systemd scopes with a separate PATH. The wrapper also registers the read-only team directory MCP so a coordinator can resolve a role to its current native thread. Other Codex launches keep their existing configuration.
 
-The [ingestion timer](packaging/t3shepard-ingest.timer) uses the T3 environment’s native transcript references. It resolves Codex rollouts, Claude project transcripts and Pi session paths under their configured roots. It checkpoints each accepted source so another failure in the same pass preserves progress. For OpenCode it opens the source database read-only and materializes just the session named by T3 in a private SQLite file for Sheep Recall’s native reader. Codex, Claude, Pi and OpenCode each produced a fresh pilot citation. The [project shell client](scripts/recall) serves reads for providers without a configured memory MCP. Check the Sheep Recall queue for ingestion failures. Rotate its read-only T3 session before expiration. Other retained providers need their own capture verification before moving those agents.
+The [ingestion timer](packaging/t3shepherd-ingest.timer) uses the T3 environment’s native transcript references. It resolves Codex rollouts, Claude project transcripts and Pi session paths under their configured roots. It checkpoints each accepted source so another failure in the same pass preserves progress. For OpenCode it opens the source database read-only and materializes just the session named by T3 in a private SQLite file for Sheep Recall’s native reader. Codex, Claude, Pi and OpenCode each produced a fresh pilot citation. The [project shell client](scripts/recall) serves reads for providers without a configured memory MCP. Check the Sheep Recall queue for ingestion failures. Rotate its read-only T3 session before expiration. Other retained providers need their own capture verification before moving those agents.
 
 ## Deployment and acceptance
 
@@ -50,3 +50,10 @@ The pilot preserves DS dispatch and the installed runtime. Complete the team wor
 For backlog review, run `node scripts/handoff.mjs <new-private-directory>` from a DS-authorized account. It writes the visible task snapshot and a CSV for recording disposition, destination issue, recipient and next action. It also preserves the context and reason for each blocked owner question, the schedules visible to the operator, and DS user-service and timer names and enablement. Record each schedule’s successor and ownership in `dispatch-handoff.csv`. Reconcile visibility with project coordinators before treating it as a fleet inventory.
 
 For knowledge handoff, run `node scripts/snapshot-knowledge.mjs <new-private-directory>` from each source project. The output preserves the active session digest and the Markdown articles with their original provenance and supersession links. Keep the global material in a private owner-controlled Git repository. Refresh the snapshot at transfer and reconcile later edits before changing which copy agents use.
+
+The repository ships units named `t3shepherd*`. The live pilot still uses the
+`t3shepard*` unit names, and the VP coordinates that rename. The shipped units
+and launcher retain the pilot's existing workspace, config and data paths.
+The MCP registration and server names and the stored owner-answer marker keep
+their original spelling so existing registrations and recorded answers remain
+valid. Historical links retain their original URLs.

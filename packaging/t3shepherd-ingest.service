@@ -1,6 +1,6 @@
 [Unit]
 Description=Index transcripts owned by the T3 pilot
-After=sheep-recall-pilot.service t3shepard-t3.service
+After=sheep-recall-pilot.service t3shepherd-t3.service
 [Service]
 Type=oneshot
 WorkingDirectory=%h/workspace/t3shepard

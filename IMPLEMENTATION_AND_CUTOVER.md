@@ -1,4 +1,4 @@
-# Dunking Sheep to t3shepard implementation and cutover
+# Dunking Sheep to t3shepherd implementation and cutover
 
 **Outcome.** The owner can open one Tailscale address, direct the VP, see every project's work and attention items, and follow a result through independent review. Agents can recall history and operate the fleet with the Dunking Sheep (DS) runtime stopped. T3 Code stays independently upgradeable. The companion owns the web interface and the small amount of routing state needed to make that workflow possible.
 
@@ -22,7 +22,7 @@ The plan review closed in [PR 1](https://github.com/huntergdavis/t3shepard/pull/
 | Owner operations | One front desk routes owner requests and preserves the conversation. The named VP coordinates project coordinators, resolves cross-project priorities and returns decisions to the owner. Keep a direct route to the VP. |
 | Project teams | A project coordinator owns intake, assignment, blockers and reporting. Configure one researcher, one or more writers and two distinct reviewer slots per team. Keep the roster independent of whichever thread currently fills a slot. |
 | Agent execution | T3 owns provider sessions, threads, terminals and delegated execution. Use long-lived, independently addressable threads for the VP and project coordinators. Delegate bounded research, writing and review work from the project coordinator. |
-| Addressing and continuity | Store a small roster in t3shepard with project, role, slot, current T3 environment/thread and allowed operations. Preserve prior bindings for history. A coordinator replacement inherits the issue links and role instructions, then receives the role address. |
+| Addressing and continuity | Store a small roster in t3shepherd with project, role, slot, current T3 environment/thread and allowed operations. Preserve prior bindings for history. A coordinator replacement inherits the issue links and role instructions, then receives the role address. |
 | Backlog and evidence | GitHub Issues own retained work, assignment and blockers. Link the issue, T3 thread, PR and review evidence. The researcher records findings, writers propose changes, reviewers return attributable verdicts, and the coordinator reports the outcome. |
 | Review authority | Preserve each repository's actual review policy. Two staffed reviewer slots give coverage. Repositories requiring two approvals must be able to distinguish the two reviewers and enforce the rule on the current revision. Keep author, review and owner privileges separate. |
 | Knowledge and history | Git-backed Markdown holds standing instructions, global knowledge and project knowledge. Sheep Recall holds historical sessions and citations. Load applicable owner rules at agent startup and retain the instruction to consult memory before debugging or retrying. |

@@ -81,7 +81,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   const port = reserve.address().port;
   await new Promise((resolve) => reserve.close(resolve));
   const origin = "http://127.0.0.1:" + port,
-    dir = await mkdtemp(path.join(os.tmpdir(), "t3shepard-test-"));
+    dir = await mkdtemp(path.join(os.tmpdir(), "t3shepherd-test-"));
   const child = spawn(process.execPath, ["server.mjs"], {
     env: {
       ...process.env,
