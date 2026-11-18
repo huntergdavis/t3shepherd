@@ -10,7 +10,7 @@ import {
   questionRows,
   ref,
 } from "./project.js";
-import { api, dispatch, nativeQuestions, questionSource, readDesk, rpc } from "./t3.js";
+import { api, dispatch, nativeQuestions, questionSource, readDesk, respondToQuestion, rpc } from "./t3.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
@@ -252,6 +252,8 @@ async function questionView(project, generation) {
   content.append(status, entries, empty, row(action("Refresh Questions", refresh)));
   const cards = new Map();
   const resolvedIssues = new Set();
+  const answeredRequests = new Set();
+  const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
   let verifiedIssueDetails = new Set();
   let issueLoad = 0;
 
@@ -282,7 +284,7 @@ async function questionView(project, generation) {
         const attribution = tag("div");
         panel.append(attribution);
         if (source === "native") {
-          nativeQuestionCard(entry, panel);
+          nativeQuestionCard(entry, panel, () => answerRecorded(entry));
           cards.set(key, { panel, attribution, unverified: entry.unverified });
         } else {
           const heading = tag("h2", entry.title.slice("[Owner decision] ".length));
@@ -333,10 +335,23 @@ async function questionView(project, generation) {
     render();
   }
 
+  async function answerRecorded(request) {
+    if (generation !== version) return;
+    answeredRequests.add(requestKey(request));
+    const remaining = sources.native.entries.filter((entry) => !answeredRequests.has(requestKey(entry)));
+    sources.native = questionSource(remaining, sources.native.errors);
+    render();
+    await loadNative();
+  }
+
   async function loadNative() {
     sources.native = loadingQuestions(sources.native.entries);
     render();
-    sources.native = await nativeQuestions(threads, project);
+    const queue = await nativeQuestions(threads, project);
+    sources.native = questionSource(
+      queue.entries.filter((entry) => !answeredRequests.has(requestKey(entry))),
+      queue.errors,
+    );
     render();
   }
 
@@ -449,81 +464,97 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
         text.value = option.label;
       }),
     );
-  const showRecorded = () => {
+  const problem = tag("p");
+  problem.setAttribute("role", "alert");
+  const submit = action("Submit answer", async () => {
+    problem.textContent = "";
+    try {
+      await submitDecision();
+    } catch (error) {
+      problem.textContent = error.message;
+    }
+  });
+  function showRecorded() {
     choices.hidden = true;
     text.value = recorded;
     text.readOnly = true;
-  };
+    submit.textContent = "Finish handoff";
+  }
   if (recorded !== undefined) showRecorded();
-  c.append(choices);
-  c.append(
-    text,
-    action(previous ? "Finish handoff" : "Submit answer", async () => {
-      const answer = recorded ?? text.value.trim();
-      if (!answer) throw new Error("Enter an answer.");
-      if (
-        !detail.viewerPermissions.comment ||
-        !detail.viewerPermissions.setState ||
-        !completed
-      )
-        throw new Error("This issue requires write access.");
-      const key = ref(issue);
-      const { lease } = await api("/desk/api/decision/claim", {
+  c.append(choices, text, submit, problem);
+
+  async function submitDecision() {
+    const answer = recorded ?? text.value.trim();
+    if (!answer) throw new Error("Enter an answer.");
+    if (
+      !detail.viewerPermissions.comment ||
+      !detail.viewerPermissions.setState ||
+      !completed
+    )
+      throw new Error("This issue requires write access.");
+    const key = ref(issue);
+    let lease;
+    try {
+      ({ lease } = await api("/desk/api/decision/claim", {
         issue: issue.url,
         answer,
-      });
-      recorded = answer;
+      }));
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      const latest = await api("/desk/api/decision/read", { issue: issue.url });
+      if (typeof latest.answer !== "string") throw error;
+      recorded = latest.answer;
       showRecorded();
-      try {
-        const fresh = await issueDecision(issue);
-        const comment = fresh.detail.comments.findLast(
-          (m) =>
-            fresh.detail.viewer &&
-            m.author?.login === fresh.detail.viewer &&
-            m.body.startsWith(marker + "\n"),
+      if (recorded === answer) throw error;
+      throw new Error("An answer is already recorded. Review it, then choose Finish handoff.");
+    }
+    recorded = answer;
+    showRecorded();
+    try {
+      const fresh = await issueDecision(issue);
+      const comment = fresh.detail.comments.findLast(
+        (m) =>
+          fresh.detail.viewer &&
+          m.author?.login === fresh.detail.viewer &&
+          m.body.startsWith(marker + "\n"),
+      );
+      if (comment && comment.body.slice(marker.length + 1) !== recorded)
+        throw new Error(
+          "The GitHub answer differs from the saved decision. Review the issue before continuing.",
         );
-        if (comment && comment.body.slice(marker.length + 1) !== recorded)
-          throw new Error(
-            "The GitHub answer differs from the saved decision. Review the issue before continuing.",
-          );
-        if (!comment) {
-          await rpc("issues.comment", {
-            ...key,
-            body: marker + "\n" + answer,
-          });
-        }
-        // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
-        const bytes = new Uint8Array(
-          await crypto.subtle.digest(
-            "SHA-256",
-            new TextEncoder().encode(
-              issue.url + "\n" + issue.createdAt + "\n" + answer,
-            ),
-          ),
-        );
-        const id = Array.from(bytes.slice(0, 16), (b) =>
-          b.toString(16).padStart(2, "0"),
-        ).join("");
-        await dispatch({
-          type: "message.dispatch",
-          commandId: "decision-" + id,
-          messageId: "owner-" + id,
-          threadId: target.thread,
-          text: decisionMessage(answer, issue),
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-          dispatchMode: { type: "queue_after_active" },
-        });
-        await rpc("issues.setState", { ...key, state: completed.name });
-        // T3 can briefly return the pre-close list from its tracker cache.
-        // The successful state mutation is authoritative for this render.
-      } finally {
-        await api("/desk/api/decision/release", {
-          issue: issue.url,
-          lease,
+      if (!comment) {
+        await rpc("issues.comment", {
+          ...key,
+          body: marker + "\n" + answer,
         });
       }
+      // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
+      const bytes = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(
+            issue.url + "\n" + issue.createdAt + "\n" + answer,
+          ),
+        ),
+      );
+      const id = Array.from(bytes.slice(0, 16), (b) =>
+        b.toString(16).padStart(2, "0"),
+      ).join("");
+      await dispatch({
+        type: "message.dispatch",
+        commandId: "decision-" + id,
+        messageId: "owner-" + id,
+        threadId: target.thread,
+        text: decisionMessage(answer, issue),
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: { type: "queue_after_active" },
+      });
+      await rpc("issues.setState", { ...key, state: completed.name });
+      // T3 can briefly return the pre-close list from its tracker cache.
+      // The successful state mutation is authoritative for this render.
+      if (generation === version) onResolved();
       if (issueQueue) {
         issueQueue.entries = issueQueue.entries.filter(
           (entry) => entry.url !== issue.url,
@@ -531,12 +562,17 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
         issueCacheTime = Date.now();
       }
       feedback("Decision recorded and sent");
-      if (generation === version) onResolved();
-    }),
-  );
+    } finally {
+      // A cleanup failure cannot undo delivery or replace its outcome.
+      await api("/desk/api/decision/release", {
+        issue: issue.url,
+        lease,
+      }).catch(() => {});
+    }
+  }
 }
 
-function nativeQuestionCard(q, c) {
+function nativeQuestionCard(q, c, onAnswered) {
   c.append(tag("small", projectName(q.thread.projectId) + " · " + address(q.thread), "meta"));
   if (q.unverified) c.append(tag("small", "Request not verified", "meta"));
   if (q.approval) {
@@ -584,14 +620,9 @@ function nativeQuestionCard(q, c) {
           if (selected.length)
             answers[field.id] = field.multiSelect ? selected : selected[0];
         }
-        await dispatch({
-          type: "runtime-request.respond",
-          threadId: q.thread.id,
-          requestId: q.id,
-          answers,
-        });
+        await respondToQuestion(q.thread.id, q.id, answers);
         feedback("Answer submitted");
-        await refresh();
+        await onAnswered();
       }),
     );
   else
