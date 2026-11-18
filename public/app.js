@@ -7,6 +7,7 @@ import {
 } from "./project.js";
 import { api, dispatch, readDesk, rpc } from "./t3.js";
 const content = document.querySelector("#content"),
+  workspacePanel = document.querySelector("#workspace"),
   nav = document.querySelector("nav"),
   notice = document.querySelector("#notice");
 let state,
@@ -686,11 +687,20 @@ function projects(selected) {
   }
 }
 function workspace(id) {
-  const path = id ? threadUrl(id) : "/";
-  const f = tag("iframe");
-  f.title = "T3 Code workspace";
-  f.src = path;
-  content.append(row(external("Open T3 in a tab", location.origin + path)), f);
+  let frame = workspacePanel.querySelector("iframe");
+  if (!frame) {
+    frame = tag("iframe");
+    frame.title = "T3 Code workspace";
+    workspacePanel.append(row(external("Open T3 in a tab", location.origin)), frame);
+  }
+  // The bare Workspace route resumes the active browsing context.
+  const path = id ? threadUrl(id) : frame.getAttribute("src") || "/";
+  if (frame.getAttribute("src") !== path) {
+    frame.src = path;
+    workspacePanel.querySelector("a").href = location.origin + path;
+  }
+  content.hidden = true;
+  workspacePanel.hidden = false;
 }
 const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
 async function memoryView(id, generation) {
@@ -806,7 +816,10 @@ async function refresh() {
   try {
     const next = await readDesk({ deferQuestions: view === "inbox" });
     if (generation !== version) return;
+    workspacePanel.hidden = true;
+    content.hidden = false;
     if (!next) {
+      workspacePanel.replaceChildren();
       state = null;
       issueQueue = null;
       issueCacheTime = 0;
@@ -868,6 +881,8 @@ async function refresh() {
   } catch (error) {
     if (generation !== version) return;
     state = null;
+    workspacePanel.hidden = true;
+    content.hidden = false;
     navBar(view);
     content.replaceChildren(
       tag("h1", "Desk unavailable"),
