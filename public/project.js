@@ -86,7 +86,10 @@ export async function coordinatorQuestions(decisions, get = rpc) {
         throw new Error("GitHub returned a different issue or project.");
       if (detail.state.category !== "open" || !detail.title.startsWith(prefix))
         return { stale: issue };
-      return { report: decisionIssueReport(issue, detail) };
+      const key = issueReference(issue);
+      if (key && key !== issueReference(detail))
+        throw new Error("GitHub returned a different issue reference.");
+      return { verifiedIssueDetail: key, report: decisionIssueReport(issue, detail) };
     } catch (error) {
       return { error: issue.displayKey + ": " + error.message };
     }
@@ -97,6 +100,9 @@ export async function coordinatorQuestions(decisions, get = rpc) {
       [...decisions.errors, ...results.flatMap(({ error }) => error ? [error] : [])],
     ),
     stale: results.flatMap(({ stale }) => stale ? [stale] : []),
+    verifiedIssueDetails: new Set(
+      results.flatMap(({ verifiedIssueDetail }) => verifiedIssueDetail ? [verifiedIssueDetail] : []),
+    ),
   };
 }
 
@@ -251,7 +257,7 @@ function decisionIssueReport(issue, detail) {
   };
 }
 
-export function questionRows(native, issues, reports) {
+export function questionRows(native, issues, reports, verifiedIssueDetails) {
   const rows = new Map();
   for (const entry of native) {
     rows.set(nativeKey(entry.thread.projectId, entry.thread.id, entry.id), { entry, source: "native", reports: [] });
@@ -267,7 +273,10 @@ export function questionRows(native, issues, reports) {
     // Keep the filing actionable when its target is unavailable, or when
     // following a link would require interpreting another link.
     const target = !linkedFilings.has(report.target) && rows.get(report.target);
-    if (target && !target.entry.unverified) {
+    const targetVerified = target?.source === "github"
+      ? verifiedIssueDetails.has(report.target)
+      : target && !target.entry.unverified;
+    if (targetVerified) {
       target.reports.push(report);
       rows.delete(report.key);
     } else {

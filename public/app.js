@@ -255,13 +255,14 @@ async function questionView(project, generation) {
   content.append(status, entries, empty, row(action("Refresh Questions", refresh)));
   const cards = new Map();
   const resolvedIssues = new Set();
+  let verifiedIssueDetails = new Set();
 
   function render() {
     if (generation !== version) return;
     status.replaceChildren(
       sourceStatus("Native T3 requests", sources.native, loadNative),
       sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
-      sourceStatus("Coordinator needs", sources.coordinator, env.capabilities.issues ? loadReports : refresh),
+      sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? loadReports : refresh),
     );
     empty.textContent = caughtUp(Object.values(sources))
       ? project ? "You're caught up for " + projectName(project) + "." : "You're caught up."
@@ -270,6 +271,7 @@ async function questionView(project, generation) {
       sources.native.entries,
       sources.issues.entries,
       sources.coordinator.entries,
+      verifiedIssueDetails,
     );
     for (const { key, entry, source, reports } of rows) {
       const previous = cards.get(key);
@@ -308,7 +310,7 @@ async function questionView(project, generation) {
       if (card.reportKey !== reportKey) {
         card.reportKey = reportKey;
         card.attribution.replaceChildren(...reports.map((report) => row(
-          tag("small", "Coordinator filing by " + report.actor + " · " + report.filedAt, "meta"),
+          tag("small", "Filed on GitHub by " + report.actor + " · " + report.filedAt, "meta"),
           external(report.label, report.url),
         )));
       }
@@ -343,6 +345,7 @@ async function questionView(project, generation) {
   async function loadIssues() {
     sources.issues = loadingQuestions(sources.issues.entries);
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
+    verifiedIssueDetails = new Set();
     render();
     const queue = await decisionQuestions(selected, env.capabilities.issues);
     if (generation !== version) return;
@@ -355,9 +358,11 @@ async function questionView(project, generation) {
 
   async function loadReports() {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
+    verifiedIssueDetails = new Set();
     render();
     const reports = await coordinatorQuestions(sources.issues);
     if (generation !== version) return;
+    verifiedIssueDetails = reports.verifiedIssueDetails;
     const stale = new Set(reports.stale.map(({ url }) => url));
     sources.issues = questionSource(
       sources.issues.entries.filter((entry) => !stale.has(entry.url)),
@@ -530,6 +535,7 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
 
 function nativeQuestionCard(q, c) {
   c.append(tag("small", projectName(q.thread.projectId) + " · " + address(q.thread), "meta"));
+  if (q.unverified) c.append(tag("small", "Request not verified", "meta"));
   if (q.approval) {
     c.append(tag("h2", "Native approval"), link("Review approval in T3", h("workspace", q.thread.id)));
     return;

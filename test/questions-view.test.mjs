@@ -33,7 +33,8 @@ class Element {
   }
 }
 
-test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
+let viewNumber = 0;
+async function mountQuestions(t) {
   const content = new Element("section");
   const elements = new Map([
     ["#content", content], ["nav", new Element("nav")], ["#notice", new Element("p")],
@@ -41,8 +42,27 @@ test("Questions shows a non-owner approval and distinguishes disabled Issues fro
   const events = new Map();
   const href = {
     origin: "http://desk.test",
+    href: "http://desk.test/desk/#questions/project",
     hash: "#questions/project",
   };
+  Object.assign(globalThis, {
+    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag) },
+    location: href,
+    window: { addEventListener: (event, listener) => events.set(event, listener) },
+  });
+  t.after(() => {
+    delete globalThis.document;
+    delete globalThis.location;
+    delete globalThis.window;
+  });
+
+  const text = (element = content) =>
+    Array.from(element.descendants(), (node) => node.textContent).join(" ");
+  await import("../public/app.js?fixture=" + ++viewNumber);
+  return { content, refresh: events.get("hashchange"), text };
+}
+
+test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
   const createdAt = "2026-11-18T00:00:00Z";
   const approval = { id: "request", kind: "permission", status: "pending", createdAt };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
@@ -68,23 +88,11 @@ test("Questions shows a non-owner approval and distinguishes disabled Issues fro
     if (failProjection) throw new Error("projection offline");
     return Response.json({ projection: { thread, runtimeRequests: [approval], turnItems: [] } });
   });
-  Object.assign(globalThis, {
-    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag) },
-    location: href,
-    window: { addEventListener: (event, listener) => events.set(event, listener) },
-  });
-  t.after(() => {
-    delete globalThis.document;
-    delete globalThis.location;
-    delete globalThis.window;
-  });
-
-  const text = () => Array.from(content.descendants(), (node) => node.textContent).join(" ");
-  await import("../public/app.js");
+  const { content, refresh, text } = await mountQuestions(t);
   const started = new Promise((resolve) => { notifyProjection = resolve; });
   let finishProjection;
   pendingProjection = new Promise((resolve) => { finishProjection = resolve; });
-  const render = events.get("hashchange")();
+  const render = refresh();
   await started;
   assert.match(text(), /Native T3 requests Loading/);
   assert.doesNotMatch(text(), /caught up/i);
@@ -92,18 +100,145 @@ test("Questions shows a non-owner approval and distinguishes disabled Issues fro
   await render;
   assert.match(text(), /Native T3 requests Unavailable in part/);
   assert.match(text(), /GitHub decisions Unavailable/);
-  assert.match(text(), /Coordinator needs Unavailable/);
-  assert.match(text(), /Native approval/);
+  assert.match(text(), /Reported needs Unavailable/);
+  const approvalCard = [...content.descendants()].find((node) => node.tag === "article");
+  assert.match(text(approvalCard), /Native approval/);
+  assert.match(text(approvalCard), /Request not verified/);
   const retry = Array.from(content.descendants()).find((node) => node.textContent === "Retry Native T3 requests");
   failProjection = false;
   await retry.onclick();
   assert.match(text(), /Native T3 requests 1 unresolved/);
+  assert.doesNotMatch(text(), /Request not verified/);
   const approvalLink = Array.from(content.descendants()).find((node) => node.textContent === "Review approval in T3");
   assert.equal(approvalLink.href, "#workspace/worker");
 
   includeApproval = false;
-  await events.get("hashchange")();
+  await refresh();
   assert.match(text(), /Native T3 requests Confirmed empty/);
   assert.match(text(), /GitHub decisions Unavailable/);
   assert.doesNotMatch(text(), /caught up/i);
+});
+
+const createdAt = "2026-11-18T00:00:00Z";
+function decisionIssue(number, title, body = "") {
+  return {
+    projectId: "project",
+    tracker: "github",
+    host: "github.com",
+    scope: "owner/repo",
+    key: String(number),
+    displayKey: "#" + number,
+    title: "[Owner decision] " + title,
+    url: "https://github.com/owner/repo/issues/" + number,
+    state: { category: "open" },
+    author: { login: "tracker-author" },
+    createdAt,
+    body,
+    states: [{ category: "closed", closeReason: "completed", name: "closed" }],
+    comments: [],
+    viewerPermissions: { comment: true, setState: true },
+  };
+}
+
+async function mountDecisionIssues(t, issues, { failedDetail } = {}) {
+  const httpReads = [];
+  t.mock.method(globalThis, "fetch", async (route) => {
+    httpReads.push(route);
+    if (route === "/desk/api/bootstrap") return Response.json({
+      paired: true,
+      env: { orchestrationProtocolVersion: 2, capabilities: { issues: true } },
+      desk: { roles: [{ project: "project", role: "Coordinator", thread: "bound" }] },
+      shell: { projects: [{ id: "project", title: "Project" }], threads: [] },
+    });
+    if (route === "/api/auth/websocket-ticket/rpc")
+      return Response.json({ ticket: "fixture" });
+    assert.equal(route, "/desk/api/decision/read");
+    return Response.json({ answer: null });
+  });
+
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    constructor() {
+      queueMicrotask(() => this.onopen());
+    }
+    close() {}
+    send(message) {
+      const { tag, payload } = JSON.parse(message);
+      assert.equal(payload.projectId, "project");
+      let exit;
+      if (tag === "issues.list") {
+        exit = { _tag: "Success", value: {
+          entries: issues,
+          trackers: [{ tracker: "github", configured: true }],
+          errors: [],
+          nextCursors: {},
+        } };
+      } else {
+        assert.equal(tag, "issues.detail");
+        const issue = issues.find(({ key }) => key === payload.key);
+        assert.ok(issue);
+        exit = issue.key === failedDetail
+          ? { _tag: "Failure" }
+          : { _tag: "Success", value: issue };
+      }
+      this.onmessage({ data: JSON.stringify({ _tag: "Exit", requestId: "1", exit }) });
+    }
+  };
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  const view = await mountQuestions(t);
+  await view.refresh();
+  return {
+    ...view,
+    httpReads,
+    card: (title) => [...view.content.descendants()].find((node) =>
+      node.tag === "article" && node.children.some((child) => child.tag === "h2" && child.textContent === title),
+    ),
+  };
+}
+
+const findControl = (card, label) =>
+  [...card.descendants()].find((node) => node.tag === "button" && node.textContent === label);
+
+test("the sole marked filing is actionable with zero native requests and zero other decision issues", async (t) => {
+  // Under #21, zero decision issues means zero besides the filing itself.
+  const filing = decisionIssue(1, "Owner input", "Please decide.\n<!-- t3shepherd-owner-need -->");
+  const view = await mountDecisionIssues(t, [filing]);
+  const card = view.card("Owner input");
+  assert.ok(card);
+  assert.match(view.text(), /Native T3 requests Confirmed empty/);
+  assert.match(view.text(), /Reported needs 1 unresolved/);
+  assert.match(view.text(card), /Filed on GitHub by tracker-author/);
+  assert.doesNotMatch(view.text(card), /Coordinator filing by/);
+  assert.doesNotMatch(view.text(), /caught up/i);
+  const review = findControl(card, "Review decision");
+  assert.ok(review && !review.hidden);
+  await review.onclick();
+  assert.ok(findControl(card, "Submit answer"));
+  assert.ok(view.httpReads.includes("/desk/api/decision/read"));
+});
+
+test("a filing's own unavailable details retain its GitHub link and prevent caught up", async (t) => {
+  const filing = decisionIssue(1, "Known filing", "<!-- t3shepherd-owner-need -->");
+  const view = await mountDecisionIssues(t, [filing], { failedDetail: filing.key });
+  const card = view.card("Known filing");
+  assert.ok(card);
+  assert.ok([...card.descendants()].some((node) => node.href === filing.url));
+  assert.match(view.text(), /Reported needs Unavailable/);
+  assert.doesNotMatch(view.text(), /Filed on GitHub by|caught up/i);
+});
+
+test("a linked target's unavailable details leave the filing's own decision action usable", async (t) => {
+  const target = decisionIssue(2, "Linked target");
+  const filing = decisionIssue(1, "Actionable filing",
+    '<!-- t3shepherd-owner-need {"source":"github","host":"github.com","repository":"owner/repo","number":2} -->');
+  const view = await mountDecisionIssues(t, [filing, target], { failedDetail: target.key });
+  const card = view.card("Actionable filing");
+  assert.ok(card);
+  assert.match(view.text(), /Reported needs Unavailable in part/);
+  assert.match(view.text(card), /Filed on GitHub by tracker-author/);
+  assert.doesNotMatch(view.text(view.card("Linked target")), /Filed on GitHub by/);
+  const review = findControl(card, "Review decision");
+  assert.ok(review && !review.hidden);
+  await review.onclick();
+  assert.ok(findControl(card, "Submit answer"));
 });

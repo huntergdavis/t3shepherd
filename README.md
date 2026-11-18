@@ -33,11 +33,14 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 - On a T3 build advertising the **Issues** capability, a dedicated open GitHub issue titled `[Owner decision] Which format should we target?` also enters Questions. Put the context in the issue body and optional choices on Markdown task-list lines. Use a separate issue for the implementation work. The answer is recorded as a comment, delivered to the project's Coordinator, and the decision issue is closed. On older T3 releases, Projects links directly to the repository's Issues page.
 - **Workspace** loads the entire upstream app when selected. **Memory** browses recent sessions, searches historical passages and opens a citation with context. **Play** opens the configured game host.
 
-## Filing a Coordinator need in Questions
+## Reporting an owner need in Questions
 
 Use your existing GitHub account to file an open issue in the project's
 configured GitHub tracker. Prefix the title with `[Owner decision]`, describe
-the owner action, and add this line to identify it as a Coordinator filing.
+the owner action, and add this advisory marker to include it under Reported
+needs. The marker leaves the issue actionable as a GitHub decision and does
+not verify anyone's role. Put it on its own line. A marker inside a fenced
+example also matches, and trailing whitespace after `-->` prevents a match.
 
 ```html
 <!-- t3shepherd-owner-need -->
@@ -53,10 +56,14 @@ Copy the exact IDs from the originating request or the GitHub issue.
 ```
 
 Questions attributes the report to the GitHub issue author and shows the filing
-date and link. A matched original request or issue keeps its existing action.
-If the referenced item cannot be confirmed open in that project, the filing
-remains an actionable decision issue. Close a linked filing in GitHub once
-the original action resolves the need. Decisions from the desk retain their
+date and link. This is the issue author recorded by GitHub, even if someone
+else edited the marker. A linked request or issue keeps its existing action
+after its details are fetched and verified in the same project. If the target
+cannot be verified, the filing keeps its own decision action. If the filing's
+own details are unavailable, Questions still shows the known GitHub link and
+reports that Reported needs is unavailable or partially unavailable. Close a
+linked filing in GitHub once the original action resolves the need. Decisions
+from the desk retain their
 existing owner authorization. GitHub's tracker and permissions govern filing.
 There is no separate Coordinator record or desk write endpoint.
 

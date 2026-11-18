@@ -107,13 +107,13 @@ test("only verified references deduplicate within the same project", async () =>
   const reports = await coordinatorQuestions(questionSource(issues), async (_tag, { key }) => ({
     ...issues[Number(key) - 1], body: bodies[Number(key) - 1],
   }));
-  const rows = questionRows([request], issues, reports.entries);
+  const rows = questionRows([request], issues, reports.entries, reports.verifiedIssueDetails);
   assert.deepEqual(rows.map(({ entry }) => entry.id ?? entry.key), ["request", "2", "4", "5", "6"]);
   assert.deepEqual(rows[0].reports.map(({ actor, projectId, filedAt, url }) => [actor, projectId, filedAt, url]), [
     ["filing-account", "p", createdAt, issues[0].url],
   ]);
   assert.equal(rows[1].reports[0].label, "#3");
-  const unresolved = questionRows([{ ...request, unverified: true }], issues, reports.entries);
+  const unresolved = questionRows([{ ...request, unverified: true }], issues, reports.entries, reports.verifiedIssueDetails);
   assert.ok(unresolved.some(({ entry }) => entry.key === "1"));
 });
 
