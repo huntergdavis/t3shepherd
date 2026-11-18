@@ -37,7 +37,8 @@ let viewNumber = 0;
 async function mountQuestions(t) {
   const content = new Element("section");
   const elements = new Map([
-    ["#content", content], ["nav", new Element("nav")], ["#notice", new Element("p")],
+    ["#content", content], ["#workspace", new Element("section")],
+    ["nav", new Element("nav")], ["#notice", new Element("p")],
   ]);
   const events = new Map();
   const href = {
