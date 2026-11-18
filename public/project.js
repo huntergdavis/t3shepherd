@@ -1,5 +1,6 @@
 // GitHub operations use the paired browser's T3 permissions and the project's configured tracker.
-import { rpc } from "./t3.js";
+import { questionSource, rpc } from "./t3.js";
+
 const prefix = "[Owner decision] ";
 export async function ownerIssues() {
   const entries = [],
@@ -31,6 +32,80 @@ export async function ownerIssues() {
   } while (cursors && Object.keys(cursors).length);
   return { entries, errors };
 }
+// Query each project independently so one failed tracker cannot hide healthy rows
+// or prevent another project's empty queue from being confirmed.
+export async function decisionQuestions(projects, supportsIssues, get = rpc) {
+  if (!supportsIssues)
+    return questionSource([], ["This T3 environment does not expose Issues."]);
+  const results = await Promise.all(projects.map(async (project) => {
+    const entries = new Map();
+    const errors = new Set();
+    const seen = new Set();
+    let cursors;
+    try {
+      do {
+        const page = await get("issues.list", {
+          projectId: project.id, state: "open", limit: 100,
+          ...(cursors ? { cursors } : {}),
+        });
+        for (const entry of page.entries) {
+          if (entry.projectId === project.id && entry.tracker === "github" &&
+              entry.state.category === "open" && entry.title.startsWith(prefix)) {
+            entries.set(entry.url, entry);
+          }
+        }
+        for (const error of page.errors)
+          errors.add(project.title + ": " + error.message);
+        if (!page.trackers.some((tracker) => tracker.tracker === "github" && tracker.configured))
+          errors.add(project.title + ": GitHub tracker unavailable.");
+        for (const tracker of page.trackers.filter((t) => t.tracker === "github" && !t.configured))
+          errors.add(project.title + ": " + (tracker.detail || "GitHub tracker unavailable."));
+        cursors = page.nextCursors;
+        const key = JSON.stringify(Object.entries(cursors || {}).sort());
+        if (cursors && Object.keys(cursors).length && seen.has(key))
+          throw new Error("Issue tracker pagination did not advance.");
+        seen.add(key);
+      } while (cursors && Object.keys(cursors).length);
+    } catch (error) {
+      errors.add(project.title + ": " + error.message);
+    }
+    return { entries: [...entries.values()], errors: [...errors] };
+  }));
+  return questionSource(
+    results.flatMap(({ entries }) => entries),
+    results.flatMap(({ errors }) => errors),
+  );
+}
+
+// The fallback is read-only. GitHub owns filing permissions, author, and time.
+export async function coordinatorQuestions(decisions, get = rpc) {
+  const results = await Promise.all(decisions.entries.map(async (issue) => {
+    try {
+      const detail = await get("issues.detail", ref(issue));
+      if (!sameIssue(issue, detail))
+        throw new Error("GitHub returned a different issue or project.");
+      if (detail.state.category !== "open" || !detail.title.startsWith(prefix))
+        return { stale: issue };
+      const key = issueReference(issue);
+      if (key && key !== issueReference(detail))
+        throw new Error("GitHub returned a different issue reference.");
+      return { verifiedIssueDetail: key, report: decisionIssueReport(issue, detail) };
+    } catch (error) {
+      return { error: issue.displayKey + ": " + error.message };
+    }
+  }));
+  return {
+    ...questionSource(
+      results.flatMap(({ report }) => report ? [report] : []),
+      [...decisions.errors, ...results.flatMap(({ error }) => error ? [error] : [])],
+    ),
+    stale: results.flatMap(({ stale }) => stale ? [stale] : []),
+    verifiedIssueDetails: new Set(
+      results.flatMap(({ verifiedIssueDetail }) => verifiedIssueDetail ? [verifiedIssueDetail] : []),
+    ),
+  };
+}
+
 export function ref(issue) {
   return {
     projectId: issue.projectId,
@@ -42,7 +117,7 @@ export function ref(issue) {
 }
 export async function issueDecision(issue) {
   const detail = await rpc("issues.detail", ref(issue));
-  if (!detail.title.startsWith(prefix) || detail.state.category !== "open")
+  if (!sameIssue(issue, detail) || !detail.title.startsWith(prefix) || detail.state.category !== "open")
     throw new Error("This decision has changed. Refresh Questions.");
   // Dedicated decision issues use the first paragraph for context and optional Markdown task-list choices.
   const choices = detail.body
@@ -90,4 +165,123 @@ export async function projectWork(id, issuesAvailable = true) {
       }
     }),
   );
+}
+
+// The Coordinator fallback consumes read-only reports through this model.
+export const loadingQuestions = (entries = []) => ({
+  entries, errors: [], status: "loading",
+});
+
+export function caughtUp(sources) {
+  return sources.every((source) => source.status === "empty");
+}
+
+function sameIssue(issue, detail) {
+  return issue.projectId === detail.projectId &&
+    issue.tracker === detail.tracker &&
+    issue.host?.toLowerCase() === detail.host?.toLowerCase() &&
+    issue.scope?.toLowerCase() === detail.scope?.toLowerCase() &&
+    issue.key === detail.key;
+}
+
+function issueReference(issue) {
+  let url;
+  try {
+    url = new URL(issue.url);
+  } catch {
+    return null;
+  }
+  const match = url.pathname.match(/^\/([^/]+\/[^/]+)\/issues\/([1-9]\d*)$/);
+  if (
+    issue.tracker !== "github" ||
+    url.protocol !== "https:" ||
+    url.username || url.password ||
+    url.host.toLowerCase() !== issue.host?.toLowerCase() ||
+    !match ||
+    match[1].toLowerCase() !== issue.scope?.toLowerCase()
+  ) return null;
+  return githubKey(issue.projectId, url.host, match[1], match[2]);
+}
+
+const githubKey = (projectId, host, repository, number) =>
+  JSON.stringify(["github", projectId, host.toLowerCase(), repository.toLowerCase(), String(number)]);
+const nativeKey = (projectId, threadId, requestId) =>
+  JSON.stringify(["native", projectId, threadId, requestId]);
+
+function linkedReference(projectId, reference) {
+  if (!reference || typeof reference !== "object") return null;
+  if (
+    reference.source === "native" &&
+    reference.projectId === projectId &&
+    typeof reference.threadId === "string" &&
+    typeof reference.requestId === "string"
+  ) return nativeKey(projectId, reference.threadId, reference.requestId);
+  if (
+    reference.source === "github" &&
+    typeof reference.host === "string" &&
+    typeof reference.repository === "string" &&
+    Number.isSafeInteger(reference.number) &&
+    reference.number > 0
+  ) return githubKey(projectId, reference.host, reference.repository, reference.number);
+  return null;
+}
+
+function decisionIssueReport(issue, detail) {
+  const marker = detail.body.match(/^<!-- t3shepherd-owner-need(?: (.*))? -->$/m);
+  if (!marker) return null;
+  const key = issueReference(issue);
+  if (
+    !key ||
+    key !== issueReference(detail) ||
+    !detail.author?.login ||
+    !Number.isFinite(Date.parse(detail.createdAt))
+  ) {
+    throw new Error("Reported need provenance unavailable.");
+  }
+  let reference = null;
+  if (marker[1]) {
+    try {
+      reference = linkedReference(issue.projectId, JSON.parse(marker[1]));
+    } catch {
+      // The filing stays actionable as a decision issue.
+    }
+  }
+  return {
+    key,
+    target: reference,
+    actor: detail.author.login,
+    projectId: issue.projectId,
+    filedAt: detail.createdAt,
+    url: issue.url,
+    label: issue.displayKey,
+  };
+}
+
+export function questionRows(native, issues, reports, verifiedIssueDetails) {
+  const rows = new Map();
+  for (const entry of native) {
+    rows.set(nativeKey(entry.thread.projectId, entry.thread.id, entry.id), { entry, source: "native", reports: [] });
+  }
+  for (const entry of issues) {
+    const key = issueReference(entry) ?? JSON.stringify(["issue", entry.projectId, entry.url]);
+    rows.set(key, { entry, source: "github", reports: [] });
+  }
+  const linkedFilings = new Set(reports.filter((report) => report.target).map((report) => report.key));
+  for (const report of reports) {
+    const filing = rows.get(report.key);
+    if (!filing) continue;
+    // Keep the filing actionable when its target is unavailable, or when
+    // following a link would require interpreting another link.
+    const target = !linkedFilings.has(report.target) && rows.get(report.target);
+    const targetVerified = target?.source === "github"
+      ? verifiedIssueDetails.has(report.target)
+      : target && !target.entry.unverified;
+    if (targetVerified) {
+      target.reports.push(report);
+      rows.delete(report.key);
+    } else {
+      filing.reports.push(report);
+    }
+  }
+  return [...rows].map(([key, row]) => ({ key, ...row }));
 }

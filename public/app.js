@@ -1,11 +1,16 @@
 import {
+  caughtUp,
+  coordinatorQuestions,
   decisionMessage,
+  decisionQuestions,
   issueDecision,
+  loadingQuestions,
   ownerIssues,
   projectWork,
+  questionRows,
   ref,
 } from "./project.js";
-import { api, dispatch, readDesk, rpc } from "./t3.js";
+import { api, dispatch, nativeQuestions, questionSource, readDesk, rpc } from "./t3.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
@@ -26,7 +31,7 @@ function countLabel(project) {
   const native = state.questions.filter(
     (q) => !project || q.thread.projectId === project,
   ).length;
-  if (!state.env.capabilities.issues) return native;
+  if (!state.env.capabilities.issues) return native ? native + "+" : "…";
   return !issueQueue || issueQueue.errors.length
     ? native
       ? native + "+"
@@ -225,208 +230,319 @@ function inbox() {
     );
   }
 }
-async function questionView(project) {
-  const questions = state.questions.filter(
-    (q) => !project || q.thread.projectId === project,
-  );
+async function questionView(project, generation) {
+  const { threads, projects, env } = state;
+  const selected = projects.filter((p) => !project || p.id === project);
   if (project)
-    content.append(
-      row(
-        link(projectName(project), h("projects", project)),
-        link("All questions (" + countLabel() + ")", h("questions")),
-      ),
+    content.append(row(
+      link(projectName(project), h("projects", project)),
+      link("All questions", h("questions")),
+    ));
+  if (project && !selected.length) {
+    content.append(tag("p", "This project is unavailable. Choose All questions."));
+    return;
+  }
+
+  const sources = {
+    native: loadingQuestions(),
+    issues: loadingQuestions(),
+    coordinator: loadingQuestions(),
+  };
+  const status = tag("section"), entries = tag("section"), empty = tag("p");
+  content.append(status, entries, empty, row(action("Refresh Questions", refresh)));
+  const cards = new Map();
+  const resolvedIssues = new Set();
+  let verifiedIssueDetails = new Set();
+  let issueLoad = 0;
+
+  function render() {
+    if (generation !== version) return;
+    status.replaceChildren(
+      sourceStatus("Native T3 requests", sources.native, loadNative),
+      sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
+      sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? retryReports : refresh),
     );
-  if (!questions.length && issueQuestions(project).length) {
-    const issue = issueQuestions(project)[0],
-      generation = version,
-      c = card();
-    c.append(
-      tag("small", projectName(issue.projectId) + " · GitHub decision", "meta"),
-      external(issue.displayKey, issue.url),
+    empty.textContent = caughtUp(Object.values(sources))
+      ? project ? "You're caught up for " + projectName(project) + "." : "You're caught up."
+      : "";
+    const rows = questionRows(
+      sources.native.entries,
+      sources.issues.entries,
+      sources.coordinator.entries,
+      verifiedIssueDetails,
     );
-    try {
-      const [{ detail, field }, reservation] = await Promise.all([
-        issueDecision(issue),
-        api("/desk/api/decision/read", { issue: issue.url }),
-      ]);
-      if (generation !== version) return;
-      c.append(
-        tag("h2", field.question),
-        tag(
-          "p",
-          detail.body
-            .split("\n")
-            .filter((s) => !s.startsWith("- [ ]"))
-            .join("\n")
-            .trim(),
-        ),
-      );
-      const target = state.desk.roles.find(
-        (r) =>
-          r.project === issue.projectId &&
-          r.role.toLowerCase() === "coordinator",
-      );
-      if (!target) {
-        c.append(
-          tag("p", "Bind a Coordinator in Projects to receive this answer."),
-        );
-        return;
+    for (const { key, entry, source, reports } of rows) {
+      const previous = cards.get(key);
+      if (previous && previous.unverified !== entry.unverified) {
+        previous.panel.remove();
+        cards.delete(key);
       }
-      const text = tag("textarea");
-      text.placeholder = "Your answer";
-      text.setAttribute("aria-label", "Your answer");
-      const completed =
-        detail.states.find((s) => s.closeReason === "completed") ||
-        detail.states.find((s) => s.category === "closed");
-      const marker = "<!-- t3shepard-owner-answer -->";
-      const previous = detail.comments.findLast(
-        (m) =>
-          detail.viewer &&
-          m.author?.login === detail.viewer &&
-          m.body.startsWith(marker + "\n"),
-      );
-      let recorded =
-        previous?.body.slice(marker.length + 1) ??
-        reservation.answer ??
-        undefined;
-      const choices = tag("div");
-      for (const option of field.options)
-        choices.append(
-          action(option.label, () => {
-            text.value = option.label;
-          }),
-        );
-      const showRecorded = () => {
-        choices.hidden = true;
-        text.value = recorded;
-        text.readOnly = true;
-      };
-      if (recorded !== undefined) showRecorded();
-      c.append(choices);
-      c.append(
-        text,
-        action(previous ? "Finish handoff" : "Submit answer", async () => {
-          const answer = recorded ?? text.value.trim();
-          if (!answer) throw new Error("Enter an answer.");
-          if (
-            !detail.viewerPermissions.comment ||
-            !detail.viewerPermissions.setState ||
-            !completed
-          )
-            throw new Error("This issue requires write access.");
-          const key = ref(issue);
-          const { lease } = await api("/desk/api/decision/claim", {
-            issue: issue.url,
-            answer,
+      if (!cards.has(key)) {
+        const panel = tag("article", "", "card");
+        const attribution = tag("div");
+        panel.append(attribution);
+        if (source === "native") {
+          nativeQuestionCard(entry, panel);
+          cards.set(key, { panel, attribution, unverified: entry.unverified });
+        } else {
+          const heading = tag("h2", entry.title.slice("[Owner decision] ".length));
+          panel.append(
+            tag("small", projectName(entry.projectId) + " · GitHub decision", "meta"),
+            heading,
+            external(entry.displayKey, entry.url),
+          );
+          const form = tag("section");
+          const review = action("Review decision", async () => {
+            form.replaceChildren();
+            await decisionCard(entry, heading, form, generation, () => resolveIssue(entry));
+            review.remove();
           });
-          recorded = answer;
-          showRecorded();
-          try {
-            const fresh = await issueDecision(issue);
-            const comment = fresh.detail.comments.findLast(
-              (m) =>
-                fresh.detail.viewer &&
-                m.author?.login === fresh.detail.viewer &&
-                m.body.startsWith(marker + "\n"),
-            );
-            if (comment && comment.body.slice(marker.length + 1) !== recorded)
-              throw new Error(
-                "The GitHub answer differs from the saved decision. Review the issue before continuing.",
-              );
-            if (!comment) {
-              await rpc("issues.comment", {
-                ...key,
-                body: marker + "\n" + answer,
-              });
-            }
-            // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
-            const bytes = new Uint8Array(
-              await crypto.subtle.digest(
-                "SHA-256",
-                new TextEncoder().encode(
-                  issue.url + "\n" + issue.createdAt + "\n" + answer,
-                ),
-              ),
-            );
-            const id = Array.from(bytes.slice(0, 16), (b) =>
-              b.toString(16).padStart(2, "0"),
-            ).join("");
-            await dispatch({
-              type: "message.dispatch",
-              commandId: "decision-" + id,
-              messageId: "owner-" + id,
-              threadId: target.thread,
-              text: decisionMessage(answer, issue),
-              attachments: [],
-              createdBy: "user",
-              creationSource: "web",
-              dispatchMode: { type: "queue_after_active" },
-            });
-            await rpc("issues.setState", { ...key, state: completed.name });
-            // T3 can briefly return the pre-close list from its tracker cache.
-            // The successful state mutation is authoritative for this render.
-          } finally {
-            await api("/desk/api/decision/release", {
-              issue: issue.url,
-              lease,
-            });
-          }
-          if (issueQueue)
-            issueQueue.entries = issueQueue.entries.filter(
-              (entry) => entry.url !== issue.url,
-            );
-          issueCacheTime = Date.now();
-          feedback("Decision recorded and sent");
-          await refresh();
-        }),
-      );
-      return;
-    } catch (e) {
-      c.append(tag("p", e.message));
-      return;
+          panel.append(row(review), form);
+          cards.set(key, { panel, attribution, review });
+        }
+        entries.append(panel);
+      }
+      const card = cards.get(key);
+      if (card.review) card.review.hidden = sources.coordinator.status === "loading";
+      const reportKey = JSON.stringify(reports);
+      if (card.reportKey !== reportKey) {
+        card.reportKey = reportKey;
+        card.attribution.replaceChildren(...reports.map((report) => row(
+          tag("small", "Filed on GitHub by " + report.actor + " · " + report.filedAt, "meta"),
+          external(report.label, report.url),
+        )));
+      }
+    }
+    const visible = new Set(rows.map(({ key }) => key));
+    for (const [key, card] of cards) {
+      if (visible.has(key)) continue;
+      card.panel.remove();
+      cards.delete(key);
     }
   }
-  if (
-    !questions.length &&
-    state.env.capabilities.issues &&
-    (!issueQueue || issueQueue.errors.length)
-  ) {
-    content.append(
-      tag("p", issueQueue?.errors.join(" · ") || "Loading issue decisions…"),
-    );
-    return;
+
+  function resolveIssue(issue) {
+    resolvedIssues.add(issue.url);
+    for (const key of ["issues", "coordinator"]) {
+      const source = sources[key];
+      const entries = source.entries.filter((entry) => entry.url !== issue.url);
+      sources[key] = source.status === "loading"
+        ? loadingQuestions(entries)
+        : questionSource(entries, source.errors);
+    }
+    render();
   }
-  if (!questions.length) {
-    if (!state.env.capabilities.issues)
-      content.append(
-        tag(
-          "small",
-          "T3 thread questions only. GitHub decisions require a T3 release with Issues support.",
-        ),
-      );
-    content.append(
-      tag(
-        "p",
-        project
-          ? "You're caught up for " + projectName(project) + "."
-          : "You're caught up.",
-      ),
-    );
-    return;
+
+  async function loadNative() {
+    sources.native = loadingQuestions(sources.native.entries);
+    render();
+    sources.native = await nativeQuestions(threads, project);
+    render();
   }
-  const q = questions[0],
-    c = card();
+
+  async function loadIssues() {
+    const load = ++issueLoad;
+    sources.issues = loadingQuestions(sources.issues.entries);
+    sources.coordinator = loadingQuestions(sources.coordinator.entries);
+    verifiedIssueDetails = new Set();
+    render();
+    const queue = await decisionQuestions(selected, env.capabilities.issues);
+    if (generation !== version || load !== issueLoad) return;
+    sources.issues = questionSource(
+      queue.entries.filter((entry) => !resolvedIssues.has(entry.url)),
+      queue.errors,
+    );
+    await loadReports(load);
+  }
+
+  function retryReports() {
+    return loadReports(++issueLoad);
+  }
+
+  async function loadReports(load) {
+    sources.coordinator = loadingQuestions(sources.coordinator.entries);
+    verifiedIssueDetails = new Set();
+    render();
+    const reports = await coordinatorQuestions(sources.issues);
+    if (generation !== version || load !== issueLoad) return;
+    verifiedIssueDetails = reports.verifiedIssueDetails;
+    const stale = new Set(reports.stale.map(({ url }) => url));
+    sources.issues = questionSource(
+      sources.issues.entries.filter((entry) => !stale.has(entry.url)),
+      sources.issues.errors,
+    );
+    sources.coordinator = questionSource(
+      reports.entries.filter((entry) => !resolvedIssues.has(entry.url)),
+      reports.errors,
+    );
+    render();
+  }
+
+  await Promise.all([loadNative(), loadIssues()]);
+}
+
+function sourceStatus(label, source, retry) {
+  const summary = {
+    loading: "Loading…",
+    available: source.entries.length + " unresolved",
+    empty: "Confirmed empty",
+    unavailable: source.entries.length
+      ? "Unavailable in part · " + source.entries.length + " known"
+      : "Unavailable",
+  };
+  const item = tag("div");
+  item.append(row(tag("strong", label), tag("span", summary[source.status])));
+  if (source.status === "unavailable")
+    item.append(row(tag("small", source.errors.join(" · ")), action("Retry " + label, retry)));
+  return item;
+}
+
+async function decisionCard(issue, heading, c, generation, onResolved) {
+  const [{ detail, field }, reservation] = await Promise.all([
+    issueDecision(issue),
+    api("/desk/api/decision/read", { issue: issue.url }),
+  ]);
+  if (generation !== version) return;
+  heading.textContent = field.question;
   c.append(
     tag(
-      "small",
-      questions.length +
-        " pending · " +
-        projectName(q.thread.projectId) +
-        " · " +
-        address(q.thread),
-      "meta",
+      "p",
+      detail.body
+        .split("\n")
+        .filter((s) => !s.startsWith("- [ ]") && !s.startsWith("<!-- t3shepherd-owner-need"))
+        .join("\n")
+        .trim(),
     ),
   );
+  const target = state.desk.roles.find(
+    (r) =>
+      r.project === issue.projectId &&
+      r.role.toLowerCase() === "coordinator",
+  );
+  if (!target) {
+    c.append(
+      tag("p", "Bind a Coordinator in Projects to receive this answer."),
+    );
+    return;
+  }
+  const text = tag("textarea");
+  text.placeholder = "Your answer";
+  text.setAttribute("aria-label", "Your answer");
+  const completed =
+    detail.states.find((s) => s.closeReason === "completed") ||
+    detail.states.find((s) => s.category === "closed");
+  const marker = "<!-- t3shepard-owner-answer -->";
+  const previous = detail.comments.findLast(
+    (m) =>
+      detail.viewer &&
+      m.author?.login === detail.viewer &&
+      m.body.startsWith(marker + "\n"),
+  );
+  let recorded =
+    previous?.body.slice(marker.length + 1) ??
+    reservation.answer ??
+    undefined;
+  const choices = tag("div");
+  for (const option of field.options)
+    choices.append(
+      action(option.label, () => {
+        text.value = option.label;
+      }),
+    );
+  const showRecorded = () => {
+    choices.hidden = true;
+    text.value = recorded;
+    text.readOnly = true;
+  };
+  if (recorded !== undefined) showRecorded();
+  c.append(choices);
+  c.append(
+    text,
+    action(previous ? "Finish handoff" : "Submit answer", async () => {
+      const answer = recorded ?? text.value.trim();
+      if (!answer) throw new Error("Enter an answer.");
+      if (
+        !detail.viewerPermissions.comment ||
+        !detail.viewerPermissions.setState ||
+        !completed
+      )
+        throw new Error("This issue requires write access.");
+      const key = ref(issue);
+      const { lease } = await api("/desk/api/decision/claim", {
+        issue: issue.url,
+        answer,
+      });
+      recorded = answer;
+      showRecorded();
+      try {
+        const fresh = await issueDecision(issue);
+        const comment = fresh.detail.comments.findLast(
+          (m) =>
+            fresh.detail.viewer &&
+            m.author?.login === fresh.detail.viewer &&
+            m.body.startsWith(marker + "\n"),
+        );
+        if (comment && comment.body.slice(marker.length + 1) !== recorded)
+          throw new Error(
+            "The GitHub answer differs from the saved decision. Review the issue before continuing.",
+          );
+        if (!comment) {
+          await rpc("issues.comment", {
+            ...key,
+            body: marker + "\n" + answer,
+          });
+        }
+        // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
+        const bytes = new Uint8Array(
+          await crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(
+              issue.url + "\n" + issue.createdAt + "\n" + answer,
+            ),
+          ),
+        );
+        const id = Array.from(bytes.slice(0, 16), (b) =>
+          b.toString(16).padStart(2, "0"),
+        ).join("");
+        await dispatch({
+          type: "message.dispatch",
+          commandId: "decision-" + id,
+          messageId: "owner-" + id,
+          threadId: target.thread,
+          text: decisionMessage(answer, issue),
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: { type: "queue_after_active" },
+        });
+        await rpc("issues.setState", { ...key, state: completed.name });
+        // T3 can briefly return the pre-close list from its tracker cache.
+        // The successful state mutation is authoritative for this render.
+      } finally {
+        await api("/desk/api/decision/release", {
+          issue: issue.url,
+          lease,
+        });
+      }
+      if (issueQueue) {
+        issueQueue.entries = issueQueue.entries.filter(
+          (entry) => entry.url !== issue.url,
+        );
+        issueCacheTime = Date.now();
+      }
+      feedback("Decision recorded and sent");
+      if (generation === version) onResolved();
+    }),
+  );
+}
+
+function nativeQuestionCard(q, c) {
+  c.append(tag("small", projectName(q.thread.projectId) + " · " + address(q.thread), "meta"));
+  if (q.unverified) c.append(tag("small", "Request not verified", "meta"));
+  if (q.approval) {
+    c.append(tag("h2", "Native approval"), link("Review approval in T3", h("workspace", q.thread.id)));
+    return;
+  }
   const form = tag("form");
   c.append(form);
   const fields = [];
@@ -839,7 +955,7 @@ async function refresh() {
     [view, id] = scope();
   navBar(view);
   try {
-    const next = await readDesk({ deferQuestions: view === "inbox" });
+    const next = await readDesk({ deferQuestions: view === "inbox" || view === "questions" });
     if (generation !== version) return;
     workspacePanel.hidden = true;
     content.hidden = false;
@@ -858,6 +974,7 @@ async function refresh() {
       content.append(
         tag("h1", views.find((v) => v.toLowerCase() === view) || "Inbox"),
       );
+    if (view === "questions") return await questionView(id, generation);
     if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
       currentIssueLoad ??= ownerIssues()
         .catch((e) => ({ entries: [], errors: [e.message] }))
@@ -869,11 +986,10 @@ async function refresh() {
         issueCacheTime = Date.now();
         if (generation === version) navBar(view);
       });
-      if (view === "projects" || view === "questions") await update;
+      if (view === "projects") await update;
       if (generation !== version) return;
     }
-    if (view === "questions") await questionView(id);
-    else if (view === "projects") projects(id);
+    if (view === "projects") projects(id);
     else if (view === "workspace") workspace(id);
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {
