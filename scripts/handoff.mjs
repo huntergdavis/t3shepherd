@@ -135,7 +135,7 @@ const dependencies = [
     .filter(Boolean)
     .map((line) => {
       const [name, state] = line.trim().split(/\s+/);
-      return ["User unit", name, state, "", "", ""];
+      return ["User unit", name, state, "", "", "", ""];
     }),
 ];
 save(

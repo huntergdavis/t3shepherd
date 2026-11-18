@@ -1,6 +1,3 @@
 #!/bin/sh
 set -eu
-set -a
-. "${XDG_CONFIG_HOME:-$HOME/.config}/sheep-recall/service.env"
-set +a
-exec "$HOME/.local/bin/sheep-recall" --server http://127.0.0.1:7433 mcp
+exec "$(dirname "$0")/recall" mcp

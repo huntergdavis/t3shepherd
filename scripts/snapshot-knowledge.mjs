@@ -25,7 +25,14 @@ for (const scope of ["global", "project"]) {
   if (!root) continue;
   for (const category of ["ground-truth", "fact", "provisional", "history"]) {
     const source = path.join(root, category);
-    const entries = await readdir(source, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await readdir(source, { withFileTypes: true });
+    } catch (error) {
+      if (error.code === "ENOENT" && !stores[scope].counts?.[category])
+        continue;
+      throw error;
+    }
     for (const entry of entries.filter(
       (e) => e.isFile() && e.name.endsWith(".md"),
     )) {

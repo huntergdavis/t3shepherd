@@ -1,0 +1,11 @@
+#!/bin/sh
+# Access the standalone pilot from a provider's project shell.
+set -eu
+case "${1:-}" in
+  search|recall|context|passage|sessions|session|projects|status|mcp) ;;
+  *) echo "Choose search, recall, context, passage, sessions, session, projects, status or mcp." >&2; exit 2 ;;
+esac
+set -a
+. "${XDG_CONFIG_HOME:-$HOME/.config}/sheep-recall/service.env"
+set +a
+exec "$HOME/.local/bin/sheep-recall" --server http://127.0.0.1:7433 "$@"

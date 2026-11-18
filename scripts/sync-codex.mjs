@@ -1,6 +1,7 @@
 // Only ingest transcripts named by this pilot T3 environment. DS owns the rest of the fleet.
 import {
   readdir,
+  realpath,
   readFile,
   writeFile,
   rename,
@@ -9,7 +10,8 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-const root =
+import { opencodeSource } from "../lib/opencode-source.mjs";
+const codexRoot =
   process.env.T3_CODEX_SESSIONS || path.join(homedir(), ".codex/sessions");
 const cacheDir =
   process.env.DESK_DATA || path.join(homedir(), ".local/share/t3shepard/desk");
@@ -52,7 +54,7 @@ function recall(op, data) {
     },
   );
 }
-async function locate(id) {
+async function locateCodex(id) {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f-]{17}$/i.test(id)) return;
   const ms = parseInt(id.replaceAll("-", "").slice(0, 12), 16);
   for (const delta of [0, -1, 1]) {
@@ -60,7 +62,7 @@ async function locate(id) {
       .toISOString()
       .slice(0, 10)
       .replaceAll("-", "/");
-    const dir = path.join(root, day);
+    const dir = path.join(codexRoot, day);
     let names;
     try {
       names = await readdir(dir);
@@ -72,6 +74,58 @@ async function locate(id) {
     if (name) return path.join(dir, name);
   }
 }
+const claudeRoot =
+  process.env.T3_CLAUDE_PROJECTS || path.join(homedir(), ".claude/projects");
+const piRoot =
+  process.env.T3_PI_SESSIONS || path.join(homedir(), ".pi/agent/sessions");
+async function insideRoot(root, file) {
+  if (!file || !path.isAbsolute(file) || path.extname(file) !== ".jsonl")
+    return;
+  try {
+    const base = await realpath(root);
+    const target = await realpath(file);
+    if (target.startsWith(base + path.sep) && (await stat(target)).isFile())
+      return target;
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  }
+}
+async function transcript(ref, cwd) {
+  const id = ref.nativeId;
+  if (ref.driver === "codex")
+    return insideRoot(codexRoot, await locateCodex(id));
+  if (ref.driver === "pi") return insideRoot(piRoot, id);
+  if (ref.driver === "opencode")
+    return opencodeSource(
+      process.env.T3_OPENCODE_DB ||
+        path.join(homedir(), ".local/share/opencode/opencode.db"),
+      path.join(cacheDir, "opencode-sessions"),
+      id,
+    );
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)) return;
+  if (cwd) {
+    const direct = await insideRoot(
+      claudeRoot,
+      path.join(claudeRoot, cwd.replace(/[^a-zA-Z0-9]/g, "-"), id + ".jsonl"),
+    );
+    if (direct) return direct;
+  }
+  // Claude can keep a resumed session under its original project directory.
+  let dirs;
+  try {
+    dirs = await readdir(claudeRoot, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw error;
+  }
+  for (const dir of dirs.filter((d) => d.isDirectory())) {
+    const match = await insideRoot(
+      claudeRoot,
+      path.join(claudeRoot, dir.name, id + ".jsonl"),
+    );
+    if (match) return match;
+  }
+}
 await mkdir(cacheDir, { recursive: true, mode: 0o700 });
 let cache = {};
 try {
@@ -80,7 +134,7 @@ try {
   if (e.code !== "ENOENT") throw e;
 }
 const shell = await t3("/api/orchestration/shell");
-const projects = new Map(shell.projects.map((p) => [p.id, p.title]));
+const projects = new Map(shell.projects.map((p) => [p.id, p]));
 let accepted = 0;
 for (const thread of [...shell.threads, ...shell.archivedThreads]) {
   if (!thread.latestRunId) continue;
@@ -89,10 +143,22 @@ for (const thread of [...shell.threads, ...shell.archivedThreads]) {
   );
   for (const provider of detail.projection.providerThreads) {
     const ref = provider.nativeThreadRef;
-    if (ref?.driver !== "codex") continue;
-    const file = await locate(ref.nativeId);
+    const harness = {
+      codex: "codex",
+      claudeAgent: "claude",
+      pi: "pi",
+      opencode: "opencode",
+    }[ref?.driver];
+    if (!harness || typeof ref.nativeId !== "string") continue;
+    const project = projects.get(thread.projectId);
+    const file = await transcript(
+      ref,
+      thread.worktreePath || project?.workspaceRoot,
+    );
     if (!file) {
-      console.warn("Codex transcript unavailable for T3 thread " + thread.id);
+      console.warn(
+        harness + " transcript unavailable for T3 thread " + thread.id,
+      );
       continue;
     }
     const info = await stat(file),
@@ -100,13 +166,13 @@ for (const thread of [...shell.threads, ...shell.archivedThreads]) {
     if (cache[file] === signature) continue;
     await recall("ingest", {
       path: file,
-      harness: "codex",
-      project: projects.get(thread.projectId) || thread.projectId,
+      harness,
+      project: project?.title || thread.projectId,
     });
     cache[file] = signature;
+    await writeFile(marker + ".new", JSON.stringify(cache), { mode: 0o600 });
+    await rename(marker + ".new", marker);
     accepted++;
   }
 }
-await writeFile(marker + ".new", JSON.stringify(cache), { mode: 0o600 });
-await rename(marker + ".new", marker);
-console.log("Codex sources accepted for ingestion: " + accepted);
+console.log("Native transcripts accepted for ingestion: " + accepted);

@@ -21,7 +21,9 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 | `DESK_DATA` | Directory for the role registry and binding history; defaults to `~/.local/share/t3shepard/desk` |
 | `RECALL_URL`, `SHEEP_RECALL_TOKEN` | Server-side Sheep Recall connection for Memory; its bearer credential belongs in the service environment |
 | `DESK_PLAY_URL` | Address of the existing Pool of Radiance game interface |
-| `T3_READER_TOKEN`, `T3_CODEX_SESSIONS` | Ingestion timer's T3 orchestration-read credential and optional Codex transcript root |
+| `T3_READER_TOKEN` | Ingestion timer’s T3 orchestration-read credential |
+| `T3_CODEX_SESSIONS`, `T3_CLAUDE_PROJECTS`, `T3_PI_SESSIONS` | Optional native transcript roots for their respective providers |
+| `T3_OPENCODE_DB` | OpenCode source database opened read-only, defaults to `~/.local/share/opencode/opencode.db` |
 
 ## Use the pilot
 
@@ -37,7 +39,7 @@ The [user service units](packaging/) describe the pilot installation under `~/wo
 
 The Sheep Recall pilot unit serves an **online backup** at `~/.local/share/sheep-recall/pilot.db`. The [Codex MCP launcher](scripts/recall-mcp) reads the private service environment. The [Codex wrapper](packaging/codex-with-recall) belongs in the pilot service's private bin directory under the name `codex`. Set the pilot T3 Codex provider instance’s binary path explicitly to that wrapper. T3 can start agent processes in their own systemd scopes with a separate PATH. The wrapper also registers the read-only team directory MCP so a coordinator can resolve a role to its current native thread. Other Codex launches keep their existing configuration.
 
-The [ingestion timer](packaging/t3shepard-ingest.timer) finds native Codex session IDs from this T3 environment, posts changed transcripts and remembers accepted source signatures. Check the Sheep Recall queue for ingestion failures. Rotate its read-only T3 session before expiration. Other retained providers need their own capture verification before moving those agents.
+The [ingestion timer](packaging/t3shepard-ingest.timer) uses the T3 environment’s native transcript references. It resolves Codex rollouts, Claude project transcripts and Pi session paths under their configured roots. It checkpoints each accepted source so another failure in the same pass preserves progress. For OpenCode it opens the source database read-only and materializes just the session named by T3 in a private SQLite file for Sheep Recall’s native reader. Codex, Claude, Pi and OpenCode each produced a fresh pilot citation. The [project shell client](scripts/recall) serves reads for providers without a configured memory MCP. Check the Sheep Recall queue for ingestion failures. Rotate its read-only T3 session before expiration. Other retained providers need their own capture verification before moving those agents.
 
 ## Deployment and acceptance
 
