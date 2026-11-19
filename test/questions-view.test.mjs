@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { setImmediate as settle } from "node:timers/promises";
+import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
 class Element {
@@ -865,9 +866,9 @@ function nativeRetry(view) {
 
 function mockFetchAbort(t) {
   t.mock.method(AbortSignal, "timeout", (ms) => {
-    assert.equal(ms, 15000);
+    assert.equal(ms, DESK_FETCH_ABORT_MS);
     const controller = new AbortController();
-    setTimeout(() => controller.abort(new DOMException("aborted (15s fetch)", "TimeoutError")), ms);
+    setTimeout(() => controller.abort(new DOMException("fetch aborted", "TimeoutError")), ms);
     return controller.signal;
   });
   return (signal) => new Promise((_, reject) => {
@@ -885,15 +886,15 @@ test("a hung native Questions load shows a timeout and Retry restores the approv
     return retrySucceeds ? Response.json({ projection }) : hungProjection;
   });
   assert.match(view.text(), /Native T3 requests Loading/);
-  t.mock.timers.tick(15000);
+  t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
   assert.ok(signals.length > 0 && signals.every((signal) => signal.aborted));
   assert.match(view.text(), /Native T3 requests Loading/);
-  t.mock.timers.tick(5000);
+  t.mock.timers.tick(NATIVE_QUESTIONS_DEADLINE_MS - DESK_FETCH_ABORT_MS);
   await settle();
 
   assert.match(view.text(), /Native T3 requests Unavailable/);
-  assert.match(view.text(), /Native T3 requests timed out after 20 seconds/);
+  assert.ok(view.text().includes(`Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`));
   assert.doesNotMatch(view.text(), /Native T3 requests Loading/);
   await view.rendering;
   const retry = nativeRetry(view);
@@ -907,11 +908,11 @@ test("a hung native Questions load shows a timeout and Retry restores the approv
 test("a fetch abort shows the thread error and keeps the unverified pending approval", async (t) => {
   const abortProjection = mockFetchAbort(t);
   const view = await mountNativeTimeout(t, abortProjection);
-  t.mock.timers.tick(15000);
+  t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
 
   assert.match(view.text(), /Native T3 requests Unavailable in part · 1 known/);
-  assert.match(view.text(), /Worker: aborted \(15s fetch\)/);
+  assert.match(view.text(), /Worker: fetch aborted/);
   assert.match(view.text(), /Native approval/);
   assert.match(view.text(), /Request not verified/);
   assert.doesNotMatch(view.text(), /Native T3 requests timed out/);
@@ -926,7 +927,7 @@ test("a hung native Retry keeps the known approval and shows a partial timeout",
   const view = await mountNativeTimeout(t, (signal) =>
     hang ? hungProjection : abortProjection(signal),
   );
-  t.mock.timers.tick(15000);
+  t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
   assert.match(view.text(), /Native approval/);
 
@@ -934,10 +935,10 @@ test("a hung native Retry keeps the known approval and shows a partial timeout",
   const retry = nativeRetry(view).onclick();
   await settle();
   assert.match(view.text(), /Native T3 requests Loading/);
-  t.mock.timers.tick(20000);
+  t.mock.timers.tick(NATIVE_QUESTIONS_DEADLINE_MS);
   await settle();
   assert.match(view.text(), /Native T3 requests Unavailable in part · 1 known/);
-  assert.match(view.text(), /Native T3 requests timed out after 20 seconds/);
+  assert.ok(view.text().includes(`Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`));
   assert.match(view.text(), /Native approval/);
   assert.match(view.text(), /Request not verified/);
   nativeRetry(view);

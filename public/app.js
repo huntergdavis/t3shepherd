@@ -10,7 +10,10 @@ import {
   questionRows,
   ref,
 } from "./project.js";
-import { api, dispatch, nativeQuestions, questionSource, readDesk, respondToQuestion, rpc, subscribeShell } from "./t3.js";
+import {
+  api, dispatch, nativeQuestions, NATIVE_QUESTIONS_DEADLINE_MS, questionSource,
+  readDesk, respondToQuestion, rpc, subscribeShell,
+} from "./t3.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
@@ -352,12 +355,12 @@ async function questionView(project, generation) {
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
-    // Let the 15-second fetch abort report its per-thread error first.
+    // The source deadline follows the fetch abort so thread errors win.
     let timer;
     const timeout = new Promise((resolve) => {
       timer = setTimeout(() => resolve(questionSource(entries, [
-        "Native T3 requests timed out after 20 seconds.",
-      ])), 20000);
+        `Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`,
+      ])), NATIVE_QUESTIONS_DEADLINE_MS);
     });
     const queue = await Promise.race([nativeQuestions(threads, project), timeout])
       .finally(() => clearTimeout(timer));

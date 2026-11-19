@@ -1,3 +1,8 @@
+export const DESK_FETCH_ABORT_MS = 15000;
+// Give nativeQuestions time after the fetch abort to report per-thread errors
+// and retain unverified rows before the desk uses its source backstop.
+export const NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS + 5000;
+
 export async function api(path, body) {
   const res = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
@@ -6,7 +11,7 @@ export async function api(path, body) {
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(DESK_FETCH_ABORT_MS),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
