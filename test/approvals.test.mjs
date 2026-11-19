@@ -188,6 +188,34 @@ test("a second decision for the same request while one is in flight is refused, 
   assert.equal(later.length, 1);
 });
 
+test("a second decision while the first is still resolving the thread is refused", async (t) => {
+  // The resolver and the scope read are live T3 calls. A guard claimed only around
+  // the dispatch lets two presses both pass the check during that window.
+  let release;
+  const resolving = new Promise((resolve) => (release = resolve));
+  const { approvals, dispatched, rows } = setup();
+  let calls = 0;
+  const resolveThread = async (id) => {
+    if (calls++ === 0) await resolving;
+    return thread;
+  };
+  const first = decide(approvals, { resolveThread });
+  const second = await decide(approvals);
+  assert.equal(second.outcome, "refused");
+  assert.match(second.detail, /already in flight/);
+  assert.equal(dispatched.length, 0, "nothing is dispatched while the first resolves");
+  assert.deepEqual(rows().map((row) => row.outcome), ["refused"]);
+  assert.equal(rows()[0].attempt, null);
+  release();
+  assert.equal((await first).outcome, "accepted");
+  assert.equal(dispatched.length, 1, "the first press dispatches exactly once");
+  assert.deepEqual(rows().map((row) => row.outcome), [
+    "refused",
+    "dispatching",
+    "accepted",
+  ]);
+});
+
 test("every attempt writes its own rows and nothing else does", async (t) => {
   const { approvals, rows } = setup();
   const attempts = [

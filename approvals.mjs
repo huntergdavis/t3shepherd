@@ -150,6 +150,12 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         project,
         auditId: record({ ...base, project, outcome: "refused", detail }),
       });
+      const fail = (detail, project = null) => ({
+        outcome: "failed",
+        detail,
+        project,
+        auditId: record({ ...base, project, outcome: "failed", detail }),
+      });
 
       if (!PER_REQUEST_DECISIONS.has(decision))
         return refuse(
@@ -162,81 +168,79 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         return refuse(
           "A decision for this request is already in flight; its outcome is recorded when it settles.",
         );
-
-      let thread;
-      try {
-        thread = await resolveThread(threadId);
-      } catch (error) {
-        const detail = "Could not resolve the thread: " + (error?.message || "unknown error");
-        return {
-          outcome: "failed",
-          detail,
-          auditId: record({ ...base, outcome: "failed", detail }),
-        };
-      }
-      if (!thread)
-        return refuse("That thread is not in this desk's thread list.");
-      const project = thread.projectId ?? null;
-      let allowed;
-      try {
-        allowed = typeof scope === "function" ? await scope() : scope;
-      } catch (error) {
-        // The scope read is a live T3 call; an outage here must still be audited.
-        const detail =
-          "Could not confirm the acting identity's project scope: " +
-          (error?.message || "unknown error");
-        return {
-          outcome: "failed",
-          detail,
-          project,
-          auditId: record({ ...base, project, outcome: "failed", detail }),
-        };
-      }
-      if (!project || !(allowed instanceof Set) || !allowed.has(project))
-        return refuse(
-          "That thread's project is outside the acting identity's project scope.",
-          project,
-        );
-
-      // The intent row is written before the dispatch, so an action that happened
-      // can never be missing from the trail; the outcome row follows it and both
-      // carry the attempt id. Append-only: no row is ever updated.
-      const attempt = randomUUID();
-      record({ ...base, project, outcome: "dispatching", attempt });
+      // Claimed before any T3 round trip. The resolver and scope reads are live T3
+      // calls, so a guard added only around the dispatch lets two presses both
+      // pass the check during that window.
       inFlight.add(key);
-      const command = {
-        type: "runtime-request.respond",
-        commandId: randomUUID(),
-        threadId,
-        requestId,
-        decision,
-      };
       try {
-        const result = await dispatch(command, cookie);
-        const sequence = Number.isSafeInteger(result?.sequence) ? result.sequence : null;
-        return {
-          outcome: "accepted",
-          decision,
-          project,
-          attempt,
-          sequence,
-          auditId: record({
-            ...base,
+        let thread;
+        try {
+          thread = await resolveThread(threadId);
+        } catch (error) {
+          return fail(
+            "Could not resolve the thread: " + (error?.message || "unknown error"),
+          );
+        }
+        if (!thread) return refuse("That thread is not in this desk's thread list.");
+        const project = thread.projectId ?? null;
+        let allowed;
+        try {
+          allowed = typeof scope === "function" ? await scope() : scope;
+        } catch (error) {
+          // The scope read is a live T3 call; an outage here must still be audited.
+          return fail(
+            "Could not confirm the acting identity's project scope: " +
+              (error?.message || "unknown error"),
             project,
+          );
+        }
+        if (!project || !(allowed instanceof Set) || !allowed.has(project))
+          return refuse(
+            "That thread's project is outside the acting identity's project scope.",
+            project,
+          );
+
+        // The intent row is written before the dispatch, so an action that happened
+        // can never be missing from the trail; the outcome row follows it and both
+        // carry the attempt id. Append-only: no row is ever updated.
+        const attempt = randomUUID();
+        record({ ...base, project, outcome: "dispatching", attempt });
+        try {
+          const result = await dispatch(
+            {
+              type: "runtime-request.respond",
+              commandId: randomUUID(),
+              threadId,
+              requestId,
+              decision,
+            },
+            cookie,
+          );
+          const sequence = Number.isSafeInteger(result?.sequence) ? result.sequence : null;
+          return {
             outcome: "accepted",
+            decision,
+            project,
             attempt,
-            detail: sequence === null ? null : "sequence " + sequence,
-          }),
-        };
-      } catch (error) {
-        const detail = error?.message || "T3 did not confirm the decision.";
-        return {
-          outcome: "failed",
-          detail,
-          project,
-          attempt,
-          auditId: record({ ...base, project, outcome: "failed", attempt, detail }),
-        };
+            sequence,
+            auditId: record({
+              ...base,
+              project,
+              outcome: "accepted",
+              attempt,
+              detail: sequence === null ? null : "sequence " + sequence,
+            }),
+          };
+        } catch (error) {
+          const detail = error?.message || "T3 did not confirm the decision.";
+          return {
+            outcome: "failed",
+            detail,
+            project,
+            attempt,
+            auditId: record({ ...base, project, outcome: "failed", attempt, detail }),
+          };
+        }
       } finally {
         inFlight.delete(key);
       }
