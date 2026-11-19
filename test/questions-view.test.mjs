@@ -1382,12 +1382,13 @@ test("quoting a drawer message pre-fills that thread's reply box and sends nothi
   const row = inboxRows(view)[0];
   await findControl(row, "Messages (3)").onclick();
   await settle();
+  const replyBox = row.querySelector("textarea");
+  replyBox.value = "my own draft";
   await findControl(row.querySelector("section"), "Quote").onclick();
   const boxes = view.content.querySelectorAll("textarea");
   assert.equal(boxes[0].value, "", "the top-level compose box is untouched");
-  const replyBox = boxes.find((box) => box.value.startsWith("> "));
-  assert.ok(replyBox, "the row's reply box holds the quote");
-  assert.match(replyBox.value, /^> Coordinator, 2026-11-19 07:56:28 UTC: the verdict body/);
+  // Appended, not replaced: a quote must never destroy what the owner typed.
+  assert.match(replyBox.value, /^my own draft\n\n> Coordinator, 2026-11-19 07:56:28 UTC: the verdict body/);
   assert.equal(row.querySelector("details").open, true);
   // The quote is a draft: the #31 guard pauses shell updates and says so.
   assert.match(view.text(), /Updates paused while you edit or have unsent changes/);
@@ -1396,10 +1397,38 @@ test("quoting a drawer message pre-fills that thread's reply box and sends nothi
   await view.tick(500);
   assert.match(view.text(), /Updates paused while you edit or have unsent changes/);
   assert.deepEqual(view.bounded, ["beta"], "a paused view does not re-read or re-render");
-  assert.match(view.content.querySelectorAll("textarea").find((box) => box.value.startsWith("> ")).value, /the verdict body/);
+  assert.match(row.querySelector("textarea").value, /my own draft[\s\S]*the verdict body/);
   assert.equal(
     view.sockets.filter((socket) => socket.sent.some((frame) => frame.tag === "orchestration.dispatchCommand")).length,
     0,
   );
   assert.equal(view.workspace.querySelector("iframe"), null, "the workspace iframe is not created by the Inbox");
+});
+
+test("a malformed pasted thread link degrades to text instead of blanking the drawer", async (t) => {
+  const at = new Date(Date.now() - 5 * 60000).toISOString();
+  const view = await mountInbox(
+    t,
+    [inboxThread("beta", "Beta thread", { minutes: 1, updatedMinutes: 1, text: "last line", itemCount: 3 })],
+    {
+      roles: [{ project: "project", role: "Coordinator", thread: "alpha" }],
+      projection: () => ({
+        messages: [{
+          id: "m1", role: "user", createdAt: at,
+          text: "broken [bad link](t3-thread://v2/fixture/%E0%A4%A) and good [Coordinator](t3-thread://v2/fixture/alpha)",
+        }],
+      }),
+    },
+  );
+  await findControl(inboxRows(view)[0], "Messages (3)").onclick();
+  await settle();
+  const panel = inboxRows(view)[0].querySelector("section");
+  // The drawer still renders: the message text, the good link, and the bad label as text.
+  assert.match(view.text(panel).replace(/\s+/g, " "), /broken bad link and good Coordinator/);
+  const links = panel.querySelectorAll("a");
+  assert.ok(links.some((a) => a.textContent === "Coordinator" && a.href === "#workspace/alpha"));
+  assert.ok(!links.some((a) => a.textContent === "bad link"), "a malformed link is not an anchor");
+  // No inert scheme href leaked, and the drawer is not blank.
+  assert.ok(!links.some((a) => String(a.href).startsWith("t3-thread:")));
+  assert.ok(view.text(panel).trim().length > 0);
 });

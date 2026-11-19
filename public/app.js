@@ -178,7 +178,6 @@ function compose(thread) {
       await refresh();
     }),
   );
-  form.messageInput = text;
   return form;
 }
 // Open Inbox drawers are keyed by thread id: shell views rebuild `content` on any
@@ -222,6 +221,12 @@ const senderLabel = (m) => {
   return "unattributed";
 };
 
+const inertLink = (label, title) => {
+  const span = tag("span", label);
+  span.setAttribute("title", title);
+  return span;
+};
+
 // Agents paste `t3-thread://` links in message text. A same-environment thread
 // becomes a desk link; anything else stays text (external() refuses non-http).
 function messageLink(label, href) {
@@ -232,13 +237,17 @@ function messageLink(label, href) {
     const environmentId = parts[offset];
     const threadId = parts[offset + 1];
     if (threadId && environmentId === state.env.environmentId) {
-      const a = link(label, h("workspace", decodeURIComponent(threadId)));
-      a.dataset.relatedThread = decodeURIComponent(threadId);
-      return a;
+      try {
+        const id = decodeURIComponent(threadId);
+        const a = link(label, h("workspace", id));
+        a.dataset.relatedThread = id;
+        return a;
+      } catch {
+        // Malformed percent-encoding in a pasted link must not blank the drawer.
+        return inertLink(label, "This thread link cannot be opened here");
+      }
     }
-    const span = tag("span", label);
-    span.setAttribute("title", "Thread in another environment");
-    return span;
+    return inertLink(label, "Thread in another environment");
   }
   return external(label, href);
 }
@@ -304,8 +313,19 @@ function messageItem(m, drawer) {
   li.append(
     action("Quote", () => {
       if (drawer.reply) drawer.reply.open = true;
-      if (drawer.answer) drawer.answer.value = quoteText(m);
-      feedback("Quoted in the reply box.");
+      if (drawer.answer) {
+        // Append: a quote must never replace something the owner already typed.
+        const existing = drawer.answer.value;
+        const quote = quoteText(m);
+        drawer.answer.value = existing.trim()
+          ? existing.replace(/\s+$/, "") + "\n\n" + quote
+          : quote;
+        feedback(
+          existing.trim()
+            ? "Quote appended to the reply box."
+            : "Quoted in the reply box.",
+        );
+      }
     }),
   );
   return li;
