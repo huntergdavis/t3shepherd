@@ -5,6 +5,7 @@ import path from "node:path";
 import { mkdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
+import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -28,13 +29,17 @@ db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TE
   CREATE UNIQUE INDEX IF NOT EXISTS current_role ON bindings(project,role) WHERE until IS NULL;
   CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);
   CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);`);
+const approvals = createApprovals({
+  db,
+  dispatch: (command, cookie) => dispatchOverT3(t3, cookie, command),
+});
 const rememberProject = db.prepare(
   `INSERT INTO project_names(id,title,repository,canonical) VALUES(?,?,?,?)
    ON CONFLICT(id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "confirmation.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
@@ -140,6 +145,45 @@ async function api(req, res, route) {
   )
     fail(403, "Use the signed-in desk for this operation.");
   const input = await payload(req);
+  if (route === "approval") {
+    // Owner-facing, per-request only. The acting identity is the owner desk
+    // session, so the project-scope guard is structural scaffolding: it bites on
+    // unknown threads today and would bind a scoped credential later.
+    const { threadId, requestId, decision } = input || {};
+    let shellPromise;
+    const shell = () =>
+      (shellPromise ??= (async () => {
+        const response = await fetch(new URL("/api/orchestration/shell", t3), {
+          headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!response.ok) throw new Error("T3 project access is unavailable.");
+        return response.json();
+      })());
+    const result = await approvals.decide({
+      actor: "owner-desk-session",
+      source: "desk-approval",
+      cookie: sessionHeaders.cookie,
+      threadId,
+      requestId,
+      decision,
+      scope: async () =>
+        new Set(((await shell()).projects || []).map((project) => project.id)),
+      resolveThread: async (id) =>
+        ((await shell()).threads || []).find((thread) => thread.id === id) || null,
+    });
+    res.statusCode =
+      result.outcome === "accepted" ? 200 : result.outcome === "failed" ? 502 : 400;
+    return json(res, {
+      outcome: result.outcome,
+      auditId: result.auditId,
+      decision: result.decision ?? (typeof decision === "string" ? decision : null),
+      project: result.project ?? null,
+      sequence: result.sequence ?? null,
+      detail: result.detail ?? null,
+      ...(result.outcome === "accepted" ? {} : { error: result.detail }),
+    });
+  }
   if (route.startsWith("decision/")) {
     const issue = input?.issue;
     if (typeof issue !== "string" || !issue || issue.length > 2048)

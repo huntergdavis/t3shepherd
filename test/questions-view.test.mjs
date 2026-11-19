@@ -1073,3 +1073,127 @@ test("failed searches leave a persistent error and missing counts link to global
     assert.equal(globalLink()?.href, "#memory");
   }
 });
+// ---- Per-request native approvals (issue #17) ----
+
+async function mountApproval(t, { respond } = {}) {
+  const approval = { id: "request-1", kind: "permission", status: "pending", createdAt };
+  const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (route, options = {}) => {
+    calls.push({
+      route,
+      method: options.method || "GET",
+      body: typeof options.body === "string" ? JSON.parse(options.body) : undefined,
+    });
+    if (route === "/desk/api/bootstrap")
+      return Response.json({
+        paired: true,
+        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        desk: { roles: [] },
+        shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
+      });
+    if (route === "/api/orchestration/threads/worker")
+      return Response.json({ projection: { thread, runtimeRequests: [approval], turnItems: [] } });
+    if (route === "/desk/api/approval")
+      return respond
+        ? respond(calls.at(-1).body)
+        : Response.json({ outcome: "accepted", auditId: 41, decision: calls.at(-1).body.decision, sequence: 12 });
+    throw new Error("unexpected fetch: " + route);
+  });
+  const view = await mountQuestions(t, "#questions");
+  await view.refresh();
+  const card = [...view.content.descendants()].find((node) => node.tag === "article");
+  return { ...view, calls, card, approval, thread };
+}
+
+const approvalPosts = (view) =>
+  view.calls.filter((call) => call.route === "/desk/api/approval");
+
+test("the approval card offers per-request approve and deny, names the request and keeps the T3 fallback", async (t) => {
+  const view = await mountApproval(t);
+  assert.ok(view.card, "the approval card is rendered");
+  assert.ok(findControl(view.card, "Approve this request"));
+  assert.ok(findControl(view.card, "Deny this request"));
+  assert.match(view.text(view.card), /Request request-1/);
+  assert.match(view.text(view.card), /this request only/);
+  const fallback = [...view.card.querySelectorAll("a")].find(
+    (a) => a.textContent === "Review approval in T3",
+  );
+  assert.ok(fallback, "the T3 fallback stays");
+  assert.equal(fallback.href, "#workspace/worker");
+  assert.doesNotMatch(
+    view.text(view.card).toLowerCase(),
+    /session|always/,
+    "no session- or always-wide control exists",
+  );
+  assert.deepEqual(approvalPosts(view), [], "nothing is sent by rendering");
+});
+
+test("pressing Approve sends one per-request accept for that request only", async (t) => {
+  const view = await mountApproval(t);
+  await findControl(view.card, "Approve this request").onclick();
+  const posts = approvalPosts(view);
+  assert.equal(posts.length, 1, "exactly one decision is sent");
+  assert.deepEqual(posts[0].body, {
+    threadId: "worker",
+    requestId: "request-1",
+    decision: "accept",
+  });
+  assert.equal(posts[0].method, "POST");
+  assert.match(view.text(view.card), /Approved just now · audit 41/);
+});
+
+test("pressing Deny sends decline and never a session-wide grant", async (t) => {
+  const view = await mountApproval(t);
+  await findControl(view.card, "Deny this request").onclick();
+  const posts = approvalPosts(view);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].body, {
+    threadId: "worker",
+    requestId: "request-1",
+    decision: "decline",
+  });
+  assert.match(view.text(view.card), /Denied just now · audit 41/);
+});
+
+test("a refused decision keeps the card and shows a persistent alert", async (t) => {
+  const view = await mountApproval(t, {
+    respond: () =>
+      Response.json(
+        { error: "That thread's project is outside the acting identity's project scope." },
+        { status: 400 },
+      ),
+  });
+  await findControl(view.card, "Approve this request").onclick();
+  assert.match(
+    view.text(view.card),
+    /outside the acting identity's project scope/,
+  );
+  assert.ok(findControl(view.card, "Approve this request"), "the card and its controls stay");
+  assert.doesNotMatch(view.text(view.card), /Approved just now/);
+});
+
+test("a reply without a dispatch sequence does not claim approval on the card", async (t) => {
+  const view = await mountApproval(t, {
+    respond: (body) =>
+      Response.json({ outcome: "accepted", auditId: 41, decision: body.decision }),
+  });
+  await findControl(view.card, "Approve this request").onclick();
+  assert.doesNotMatch(view.text(view.card), /Approved just now/);
+  assert.match(view.text(view.card), /T3 did not confirm the decision/);
+  assert.ok(
+    findControl(view.card, "Approve this request"),
+    "the card keeps its controls so the owner can retry or open T3",
+  );
+});
+
+test("re-rendering Questions changes no pending approval and sends nothing", async (t) => {
+  const view = await mountApproval(t);
+  const before = view.text(view.card);
+  await view.refresh();
+  const again = [...view.content.descendants()].find((node) => node.tag === "article");
+  assert.match(view.text(again), /Request request-1/);
+  assert.ok(findControl(again, "Approve this request"));
+  assert.equal(view.text(again), before, "the card is unchanged by a render");
+  assert.deepEqual(approvalPosts(view), [], "a render never decides anything");
+});

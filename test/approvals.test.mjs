@@ -1,0 +1,272 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { createApprovals, PER_REQUEST_DECISIONS } from "../approvals.mjs";
+
+const thread = { id: "worker", projectId: "project" };
+
+function setup({ fail = false, gate } = {}) {
+  const db = new DatabaseSync(":memory:");
+  const dispatched = [];
+  let snapshotAtDispatch = null;
+  const approvals = createApprovals({
+    db,
+    now: () => "2026-11-19T10:00:00.000Z",
+    dispatch: async (command, cookie) => {
+      snapshotAtDispatch = db.prepare("SELECT * FROM approvals ORDER BY id").all();
+      dispatched.push({ command, cookie });
+      if (gate) await gate;
+      if (fail) throw new Error("T3 declined the decision. Check the thread in Workspace.");
+      return { sequence: 12 };
+    },
+  });
+  const rows = () => db.prepare("SELECT * FROM approvals ORDER BY id").all();
+  return {
+    db, dispatched, approvals, rows,
+    rowsAtDispatch: () => snapshotAtDispatch,
+  };
+}
+
+const decide = (approvals, over = {}) =>
+  approvals.decide({
+    actor: "owner-desk-session",
+    source: "desk-approval",
+    cookie: "cookie=owner",
+    threadId: thread.id,
+    requestId: "request-1",
+    decision: "accept",
+    scope: new Set(["project"]),
+    resolveThread: async (id) => (id === thread.id ? thread : null),
+    ...over,
+  });
+
+test("an approval writes its intent row, then one accept dispatch, then the outcome", async (t) => {
+  const { approvals, dispatched, rows, rowsAtDispatch } = setup();
+  const result = await decide(approvals);
+  assert.equal(result.outcome, "accepted");
+  assert.equal(dispatched.length, 1, "exactly one dispatch");
+  const [{ command, cookie }] = dispatched;
+  assert.equal(cookie, "cookie=owner");
+  assert.equal(command.type, "runtime-request.respond");
+  assert.equal(command.threadId, "worker");
+  assert.equal(command.requestId, "request-1");
+  assert.equal(command.decision, "accept");
+  assert.match(command.commandId, /^[0-9a-f-]{36}$/);
+  // The intent row is on disk before the command leaves the desk.
+  const before = rowsAtDispatch();
+  assert.equal(before.length, 1);
+  assert.equal(before[0].outcome, "dispatching");
+  assert.equal(before[0].attempt, result.attempt);
+  assert.equal(before[0].decision, "accept");
+  // Then the outcome row, same attempt, append-only.
+  const audit = rows();
+  assert.deepEqual(audit.map((row) => row.outcome), ["dispatching", "accepted"]);
+  assert.equal(audit[1].attempt, audit[0].attempt);
+  assert.equal(audit[1].detail, "sequence 12");
+  assert.equal(audit[1].actor, "owner-desk-session");
+  assert.equal(audit[1].source, "desk-approval");
+  assert.equal(audit[1].project, "project");
+  assert.equal(audit[1].thread, "worker");
+  assert.equal(audit[1].request, "request-1");
+  assert.equal(audit[1].decided_at, "2026-11-19T10:00:00.000Z");
+  assert.equal(result.auditId, audit[1].id);
+});
+
+test("a denial sends decline and audits the denial", async (t) => {
+  const { approvals, dispatched, rows } = setup();
+  const result = await decide(approvals, { decision: "decline" });
+  assert.equal(result.outcome, "accepted");
+  assert.equal(dispatched[0].command.decision, "decline");
+  assert.deepEqual(rows().map((row) => [row.outcome, row.decision]), [
+    ["dispatching", "decline"],
+    ["accepted", "decline"],
+  ]);
+});
+
+test("session-wide and always grants are refused and never dispatched", async (t) => {
+  for (const decision of ["acceptForSession", "acceptAlways", "cancel", "ACCEPT", ""]) {
+    const { approvals, dispatched, rows } = setup();
+    const result = await decide(approvals, { decision });
+    assert.equal(result.outcome, "refused", decision);
+    assert.equal(dispatched.length, 0, "nothing may be dispatched for " + decision);
+    assert.equal(rows().length, 1, "the refusal is audited");
+    assert.equal(rows()[0].outcome, "refused");
+    assert.equal(rows()[0].decision, decision);
+    assert.equal(rows()[0].attempt, null, "a refused decision never began an attempt");
+  }
+  assert.deepEqual([...PER_REQUEST_DECISIONS].sort(), ["accept", "decline"]);
+});
+
+test("a thread outside the acting project scope is refused before dispatch", async (t) => {
+  const { approvals, dispatched, rows } = setup();
+  const result = await decide(approvals, { scope: new Set(["another-project"]) });
+  assert.equal(result.outcome, "refused");
+  assert.match(result.detail, /outside the acting identity's project scope/);
+  assert.equal(dispatched.length, 0);
+  assert.equal(rows()[0].project, "project", "the audit names the project it refused");
+  assert.equal(rows()[0].outcome, "refused");
+});
+
+test("a thread the desk does not list is refused and audited", async (t) => {
+  const { approvals, dispatched, rows } = setup();
+  const result = await decide(approvals, { resolveThread: async () => null });
+  assert.equal(result.outcome, "refused");
+  assert.match(result.detail, /not in this desk's thread list/);
+  assert.equal(dispatched.length, 0);
+  assert.equal(rows().length, 1);
+});
+
+test("a throwing thread resolver is audited as failed and dispatches nothing", async (t) => {
+  const { approvals, dispatched, rows } = setup();
+  const result = await decide(approvals, {
+    resolveThread: async () => {
+      throw new Error("T3 project access is unavailable.");
+    },
+  });
+  assert.equal(result.outcome, "failed");
+  assert.match(result.detail, /Could not resolve the thread: T3 project access is unavailable/);
+  assert.equal(dispatched.length, 0);
+  assert.deepEqual(rows().map((row) => row.outcome), ["failed"]);
+});
+
+test("a throwing scope read is audited as failed and dispatches nothing", async (t) => {
+  // In production the scope callback is the live T3 shell fetch, so a restart or
+  // outage during a press lands here. It must still leave a row.
+  const { approvals, dispatched, rows } = setup();
+  const result = await decide(approvals, {
+    scope: async () => {
+      throw new Error("T3 project access is unavailable.");
+    },
+  });
+  assert.equal(result.outcome, "failed");
+  assert.match(
+    result.detail,
+    /Could not confirm the acting identity's project scope: T3 project access is unavailable/,
+  );
+  assert.equal(dispatched.length, 0, "no dispatch without a confirmed scope");
+  const audit = rows();
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0].outcome, "failed");
+  assert.equal(audit[0].project, "project");
+  assert.equal(result.auditId, audit[0].id);
+});
+
+test("a failed dispatch leaves the intent row, then a failed outcome row", async (t) => {
+  const { approvals, dispatched, rows } = setup({ fail: true });
+  const result = await decide(approvals);
+  assert.equal(result.outcome, "failed");
+  assert.match(result.detail, /T3 declined the decision/);
+  assert.equal(dispatched.length, 1);
+  assert.deepEqual(rows().map((row) => row.outcome), ["dispatching", "failed"]);
+  assert.equal(rows()[1].detail, "T3 declined the decision. Check the thread in Workspace.");
+});
+
+test("a second decision for the same request while one is in flight is refused, not dispatched", async (t) => {
+  let open;
+  const gate = new Promise((resolve) => (open = resolve));
+  const { approvals, dispatched, rows } = setup({ gate });
+  const first = decide(approvals);
+  await Promise.resolve();
+  const second = await decide(approvals);
+  assert.equal(second.outcome, "refused");
+  assert.match(second.detail, /already in flight/);
+  assert.equal(dispatched.length, 1, "the duplicate never reaches T3");
+  open();
+  assert.equal((await first).outcome, "accepted");
+  // The first attempt's intent precedes the duplicate's refusal; the refusal
+  // itself begins no attempt.
+  const audit = rows();
+  assert.deepEqual(audit.map((row) => row.outcome), [
+    "dispatching",
+    "refused",
+    "accepted",
+  ]);
+  assert.equal(audit[1].attempt, null);
+  // The in-flight guard clears, so a later deliberate decision is not blocked.
+  const { approvals: fresh, dispatched: later } = setup();
+  assert.equal((await decide(fresh)).outcome, "accepted");
+  assert.equal(later.length, 1);
+});
+
+test("a Success reply without a valid sequence is recorded as failed, never accepted", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const dispatched = [];
+  const approvals = createApprovals({
+    db,
+    now: () => "2026-11-19T10:00:00.000Z",
+    dispatch: async (command) => {
+      dispatched.push(command);
+      return {}; // a Success Exit whose payload carries no sequence
+    },
+  });
+  const result = await approvals.decide({
+    actor: "owner-desk-session",
+    source: "desk-approval",
+    cookie: "cookie=owner",
+    threadId: "worker",
+    requestId: "request-1",
+    decision: "accept",
+    scope: new Set(["project"]),
+    resolveThread: async () => thread,
+  });
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.sequence, null);
+  assert.match(result.detail, /without a valid dispatch sequence/);
+  assert.equal(dispatched.length, 1, "the command was sent once");
+  const rows = db.prepare("SELECT outcome, detail FROM approvals ORDER BY id").all();
+  assert.deepEqual(rows.map((row) => row.outcome), ["dispatching", "failed"]);
+  assert.ok(!rows.some((row) => row.outcome === "accepted"), "no accepted row exists");
+  assert.match(rows[1].detail, /without a valid dispatch sequence/);
+  assert.equal(result.auditId, 2);
+});
+
+test("a second decision while the first is still resolving the thread is refused", async (t) => {
+  // The resolver and the scope read are live T3 calls. A guard claimed only around
+  // the dispatch lets two presses both pass the check during that window.
+  let release;
+  const resolving = new Promise((resolve) => (release = resolve));
+  const { approvals, dispatched, rows } = setup();
+  let calls = 0;
+  const resolveThread = async (id) => {
+    if (calls++ === 0) await resolving;
+    return thread;
+  };
+  const first = decide(approvals, { resolveThread });
+  const second = await decide(approvals);
+  assert.equal(second.outcome, "refused");
+  assert.match(second.detail, /already in flight/);
+  assert.equal(dispatched.length, 0, "nothing is dispatched while the first resolves");
+  assert.deepEqual(rows().map((row) => row.outcome), ["refused"]);
+  assert.equal(rows()[0].attempt, null);
+  release();
+  assert.equal((await first).outcome, "accepted");
+  assert.equal(dispatched.length, 1, "the first press dispatches exactly once");
+  assert.deepEqual(rows().map((row) => row.outcome), [
+    "refused",
+    "dispatching",
+    "accepted",
+  ]);
+});
+
+test("every attempt writes its own rows and nothing else does", async (t) => {
+  const { approvals, rows } = setup();
+  const attempts = [
+    { decision: "accept" },              // intent + outcome
+    { decision: "decline" },             // intent + outcome
+    { decision: "acceptAlways" },        // refused
+    { decision: "accept", threadId: "missing" }, // refused
+    { decision: "accept", scope: new Set() },    // refused
+    { decision: "accept", threadId: "" },        // refused
+  ];
+  for (const over of attempts) await decide(approvals, over);
+  const audit = rows();
+  assert.equal(audit.length, 8);
+  assert.deepEqual(audit.map((row) => row.outcome), [
+    "dispatching", "accepted",
+    "dispatching", "accepted",
+    "refused", "refused", "refused", "refused",
+  ]);
+  assert.deepEqual(approvals.recent(3).map((row) => row.outcome), [
+    "refused", "refused", "refused",
+  ]);
+});
