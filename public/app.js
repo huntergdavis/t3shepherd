@@ -996,7 +996,7 @@ function pairing() {
     ),
   );
 }
-let stopShell, shellTimer;
+let stopShell, shellTimer, shellPause, shellRefreshButton;
 let shellGeneration = 0, shellDirty = false, shellReading = false;
 
 function isShellView(view) {
@@ -1032,12 +1032,19 @@ function startShellUpdates(generation) {
   scheduleShellRefresh();
 }
 
+function shellRefreshBlocked() {
+  const paused = shellDirty && shellEditorBusy();
+  shellPause.hidden = !paused;
+  shellRefreshButton.hidden = paused;
+  return paused;
+}
+
 function scheduleShellRefresh(delay = 500) {
-  if (!shellDirty || shellTimer || shellReading || shellGeneration !== version ||
-      !isShellView(scope()[0]) || shellEditorBusy()) return;
+  if (shellGeneration !== version || !isShellView(scope()[0])) return;
+  if (shellRefreshBlocked() || !shellDirty || shellTimer || shellReading) return;
   shellTimer = setTimeout(async () => {
     shellTimer = null;
-    if (shellGeneration !== version || !isShellView(scope()[0]) || shellEditorBusy()) return;
+    if (shellGeneration !== version || !isShellView(scope()[0]) || shellRefreshBlocked()) return;
     const generation = version;
     shellDirty = false;
     shellReading = true;
@@ -1087,6 +1094,14 @@ async function refresh(snapshot) {
       content.append(
         tag("h1", views.find((v) => v.toLowerCase() === view) || "Inbox"),
       );
+    if (isShellView(view)) {
+      shellPause = row(
+        tag("p", "Updates paused while you edit or have unsent changes."),
+        action("Refresh and discard unsent edits", refresh),
+      );
+      shellPause.hidden = true;
+      content.append(shellPause);
+    }
     if (view === "questions") return await questionView(id, generation);
     if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
       currentIssueLoad ??= ownerIssues()
@@ -1130,8 +1145,11 @@ async function refresh(snapshot) {
             if (generation === version) feedback(error.message);
           });
     }
-    if (view !== "workspace" && view !== "memory")
-      content.append(row(action("Refresh", refresh)));
+    if (view !== "workspace" && view !== "memory") {
+      const button = action("Refresh", refresh);
+      content.append(row(button));
+      if (isShellView(view)) shellRefreshButton = button;
+    }
     if (isShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;

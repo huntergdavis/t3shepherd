@@ -95,6 +95,7 @@ export function subscribeShell(onChange) {
   }
 
   function reconnect() {
+    clearTimeout(retryTimer);
     close();
     if (stopped) return;
     retryTimer = setTimeout(connect, backoff);
@@ -125,10 +126,13 @@ export function subscribeShell(onChange) {
             backoff = 1000;
             socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
             for (const item of frame.values) {
-              if (item.kind === "snapshot" && !item.resolvedRepositoryIdentityRoots)
-                onChange(item.snapshot.snapshotSequence, true);
-              else if (Number.isSafeInteger(item.sequence))
+              if (item.kind === "snapshot") {
+                // Enrichment snapshots are partial. Their sequence can still
+                // invalidate the local list, which is reread in full.
+                onChange(item.snapshot.snapshotSequence, !item.resolvedRepositoryIdentityRoots);
+              } else if (Number.isSafeInteger(item.sequence)) {
                 onChange(item.sequence, false);
+              }
             }
           }
         } catch {

@@ -704,7 +704,10 @@ test("Projects removes archived rows on a shell advance and restores them after 
   const view = await mountShellList(t, "#projects");
   assert.match(view.text(), /Fixture project.*1 threads/);
   view.advance(2, true);
-  view.emit({ kind: "project.updated", sequence: 2 });
+  view.emit({
+    kind: "snapshot", snapshot: { snapshotSequence: 2 },
+    resolvedRepositoryIdentityRoots: ["/fixture"],
+  });
   await view.tick(500);
   assert.match(view.text(), /No active T3 projects/);
   assert.doesNotMatch(view.text(), /Fixture project/);
@@ -737,7 +740,7 @@ test("Projects removes archived rows on a shell advance and restores them after 
   assert.equal(frame.src, "/");
 });
 
-test("Inbox keeps a draft intact and applies a pending shell change after it is cleared", async (t) => {
+test("Inbox shows that updates are paused while a draft is kept and applies them after it is cleared", async (t) => {
   const view = await mountShellList(t, "#inbox");
   const draft = view.content.querySelector("textarea");
   assert.ok(draft);
@@ -748,12 +751,36 @@ test("Inbox keeps a draft intact and applies a pending shell change after it is 
   assert.equal(view.content.querySelector("textarea"), draft);
   assert.equal(draft.value, "Unsent draft");
   assert.match(view.text(), /Fixture thread/);
+  const force = findControl(view.content, "Refresh and discard unsent edits");
+  assert.ok(force && !force.parent.hidden);
+  assert.match(view.text(force.parent), /Updates paused/);
+  assert.equal(findControl(view.content, "Refresh").hidden, true);
 
   draft.value = "";
   view.events.get("input")?.();
   await view.tick(500);
   assert.match(view.text(), /There are no threads yet/);
   assert.doesNotMatch(view.text(), /Fixture thread/);
+  assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, true);
+  view.href.hash = "#workspace";
+  await view.refresh();
+});
+
+
+test("the Inbox force-refresh control discards the draft as labelled and applies the update", async (t) => {
+  const view = await mountShellList(t, "#inbox");
+  const draft = view.content.querySelector("textarea");
+  draft.value = "Unsent draft";
+  view.advance(2, true);
+  view.emit({ kind: "thread.removed", sequence: 2, location: "active" });
+  await view.tick(500);
+  const force = findControl(view.content, "Refresh and discard unsent edits");
+  assert.ok(force && !force.parent.hidden);
+  assert.equal(view.content.querySelector("textarea"), draft);
+  await force.onclick();
+  assert.equal(view.content.querySelector("textarea"), null);
+  assert.match(view.text(), /There are no threads yet/);
+  assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, true);
   view.href.hash = "#workspace";
   await view.refresh();
 });
