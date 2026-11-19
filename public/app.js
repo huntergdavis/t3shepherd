@@ -349,9 +349,18 @@ async function questionView(project, generation) {
 
   async function loadNative() {
     const load = ++nativeLoad;
-    sources.native = loadingQuestions(sources.native.entries);
+    const { entries } = sources.native;
+    sources.native = loadingQuestions(entries);
     render();
-    const queue = await nativeQuestions(threads, project);
+    // Let the 15-second fetch abort report its per-thread error first.
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(questionSource(entries, [
+        "Native T3 requests timed out after 20 seconds.",
+      ])), 20000);
+    });
+    const queue = await Promise.race([nativeQuestions(threads, project), timeout])
+      .finally(() => clearTimeout(timer));
     if (generation !== version || load !== nativeLoad) return;
     sources.native = questionSource(
       queue.entries.filter((entry) => !answeredRequests.has(requestKey(entry))),

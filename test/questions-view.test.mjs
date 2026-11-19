@@ -7,6 +7,8 @@ import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 class Element {
   children = [];
   dataset = {};
+  hidden = false;
+  disabled = false;
   value = "";
   defaultValue = "";
 
@@ -789,4 +791,118 @@ test("the Inbox force-refresh control discards the draft as labelled and applies
 test("the stylesheet keeps hidden elements hidden despite component display rules", () => {
   const css = readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
   assert.match(css, /(?:^|})\s*\[hidden\]\s*\{[^}]*\bdisplay:\s*none\s*!important\s*;/);
+});
+
+async function mountNativeTimeout(t, fetchProjection) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const approval = { id: "request", kind: "permission", status: "pending", createdAt };
+  const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
+  const started = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (route, options) => {
+    if (route === "/desk/api/bootstrap") {
+      return Response.json({
+        paired: true,
+        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        desk: { roles: [] },
+        shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
+      });
+    }
+    assert.equal(route, "/api/orchestration/threads/worker");
+    started.resolve();
+    return fetchProjection(options.signal, { thread, runtimeRequests: [approval], turnItems: [] });
+  });
+  const view = await mountQuestions(t);
+  const rendering = view.refresh();
+  await started.promise;
+  await settle();
+  return { ...view, rendering };
+}
+
+function nativeRetry(view) {
+  const retry = findControl(view.content, "Retry Native T3 requests");
+  assert.ok(retry);
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.disabled, false);
+  return retry;
+}
+
+function mockFetchAbort(t) {
+  t.mock.method(AbortSignal, "timeout", (ms) => {
+    assert.equal(ms, 15000);
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException("aborted (15s fetch)", "TimeoutError")), ms);
+    return controller.signal;
+  });
+  return (signal) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
+}
+
+test("a hung native Questions load shows a timeout and Retry restores the approval row", async (t) => {
+  mockFetchAbort(t);
+  const hungProjection = new Promise(() => {});
+  const signals = [];
+  let retrySucceeds = false;
+  const view = await mountNativeTimeout(t, (signal, projection) => {
+    signals.push(signal);
+    return retrySucceeds ? Response.json({ projection }) : hungProjection;
+  });
+  assert.match(view.text(), /Native T3 requests Loading/);
+  t.mock.timers.tick(15000);
+  await settle();
+  assert.ok(signals.length > 0 && signals.every((signal) => signal.aborted));
+  assert.match(view.text(), /Native T3 requests Loading/);
+  t.mock.timers.tick(5000);
+  await settle();
+
+  assert.match(view.text(), /Native T3 requests Unavailable/);
+  assert.match(view.text(), /Native T3 requests timed out after 20 seconds/);
+  assert.doesNotMatch(view.text(), /Native T3 requests Loading/);
+  await view.rendering;
+  const retry = nativeRetry(view);
+  retrySucceeds = true;
+  await retry.onclick();
+  assert.match(view.text(), /Native T3 requests 1 unresolved/);
+  assert.match(view.text(), /Native approval/);
+  assert.doesNotMatch(view.text(), /timed out/);
+});
+
+test("a fetch abort shows the thread error and keeps the unverified pending approval", async (t) => {
+  const abortProjection = mockFetchAbort(t);
+  const view = await mountNativeTimeout(t, abortProjection);
+  t.mock.timers.tick(15000);
+  await settle();
+
+  assert.match(view.text(), /Native T3 requests Unavailable in part · 1 known/);
+  assert.match(view.text(), /Worker: aborted \(15s fetch\)/);
+  assert.match(view.text(), /Native approval/);
+  assert.match(view.text(), /Request not verified/);
+  assert.doesNotMatch(view.text(), /Native T3 requests timed out/);
+  nativeRetry(view);
+  await view.rendering;
+});
+
+test("a hung native Retry keeps the known approval and shows a partial timeout", async (t) => {
+  const abortProjection = mockFetchAbort(t);
+  const hungProjection = new Promise(() => {});
+  let hang = false;
+  const view = await mountNativeTimeout(t, (signal) =>
+    hang ? hungProjection : abortProjection(signal),
+  );
+  t.mock.timers.tick(15000);
+  await settle();
+  assert.match(view.text(), /Native approval/);
+
+  hang = true;
+  const retry = nativeRetry(view).onclick();
+  await settle();
+  assert.match(view.text(), /Native T3 requests Loading/);
+  t.mock.timers.tick(20000);
+  await settle();
+  assert.match(view.text(), /Native T3 requests Unavailable in part · 1 known/);
+  assert.match(view.text(), /Native T3 requests timed out after 20 seconds/);
+  assert.match(view.text(), /Native approval/);
+  assert.match(view.text(), /Request not verified/);
+  nativeRetry(view);
+  await retry;
 });
