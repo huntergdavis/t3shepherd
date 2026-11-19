@@ -660,6 +660,21 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
 async function mountShellList(t, route, recall, { roles = [], unbound = false } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
+  let reads = 0;
+  let view;
+  t.after(async () => {
+    if (!view) return;
+    view.href.hash = "#play";
+    await view.refresh();
+    const activity = () => [reads, sockets.length, ...sockets.map((socket) => socket.sent.length)];
+    const stopped = activity();
+    await settle();
+    const openSockets = sockets.filter((socket) => !socket.closed).length;
+    t.mock.timers.tick(30000);
+    await settle();
+    assert.equal(openSockets, 0, "Fixture sockets must close without waiting for a timeout");
+    assert.deepEqual(activity(), stopped, "Shell and project RPC activity must stop before DOM teardown");
+  });
   const project = {
     id: "project", title: "Fixture project", workspaceRoot: "/workspace/fixture-root",
     repositoryIdentity: { name: "fixture-repo" },
@@ -671,6 +686,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
   let sequence = 1;
   let archived = false;
   t.mock.method(globalThis, "fetch", async (path, options) => {
+    reads++;
     if (path.startsWith("/desk/api/memory/") && recall) {
       const result = recall(path, JSON.parse(options.body));
       return result instanceof Response ? result : Response.json(result);
@@ -697,11 +713,21 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
       sockets.push(this);
       queueMicrotask(() => this.onopen?.());
     }
-    send(message) { this.sent.push(JSON.parse(message)); }
+    send(message) {
+      const request = JSON.parse(message);
+      this.sent.push(request);
+      if (request.tag !== "pullRequests.list") return;
+      queueMicrotask(() => this.onmessage?.({
+        data: JSON.stringify({
+          _tag: "Exit", requestId: request.id,
+          exit: { _tag: "Success", value: { entries: [], errors: [] } },
+        }),
+      }));
+    }
     close() { this.closed = true; }
   };
   t.after(() => { globalThis.WebSocket = originalWebSocket; });
-  const view = await mountQuestions(t, route);
+  view = await mountQuestions(t, route);
   await view.refresh();
   await settle();
   return {
