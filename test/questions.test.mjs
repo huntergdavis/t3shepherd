@@ -3,7 +3,16 @@ import { test } from "node:test";
 import {
   caughtUp, coordinatorQuestions, decisionQuestions, loadingQuestions, questionRows,
 } from "../public/project.js";
-import { nativeQuestions, questionSource } from "../public/t3.js";
+import {
+  DESK_FETCH_ABORT_MS, nativeQuestions, NATIVE_QUESTIONS_DEADLINE_MS, questionSource,
+} from "../public/t3.js";
+
+test("the native Questions backstop follows the desk fetch abort", () => {
+  assert.ok(
+    NATIVE_QUESTIONS_DEADLINE_MS > DESK_FETCH_ABORT_MS,
+    "The native Questions backstop no longer follows the fetch abort.",
+  );
+});
 
 const project = { id: "p", title: "Pilot" };
 const createdAt = "2026-11-18T00:00:00Z";
