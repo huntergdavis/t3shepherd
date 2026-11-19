@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createProviderIdentities } from "../provider-identity.mjs";
+
+const settings = () => ({
+  providerInstances: {
+    "pilot-pi": {
+      driver: "pi",
+      displayName: "Pilot Pi",
+      enabled: true,
+      config: { binaryPath: "/home/hunter/.local/bin/pi" },
+      environment: [{ name: "T3CODE_PI_PROBE_TIMEOUT_MS", value: "60000", sensitive: false }],
+    },
+    "pilot-codex-recall": {
+      driver: "codex",
+      displayName: "Codex with Sheep Recall",
+      enabled: true,
+      config: { binaryPath: "/home/hunter/.local/share/t3shepard/bin/codex" },
+    },
+    "pilot-opencode": { driver: "opencode", displayName: "Pilot OpenCode", enabled: false },
+  },
+  secretProviders: { vault: { kind: "command", config: { command: "pass show t3" } } },
+  otherSetting: { anything: true },
+});
+
+function newIdentities(t, respond = () => settings()) {
+  const requests = [];
+  const identities = createProviderIdentities({
+    request: async (cookie) => {
+      requests.push(cookie);
+      const next = respond(requests.length);
+      if (next instanceof Error) throw next;
+      return next;
+    },
+  });
+  return { identities, requests };
+}
+
+test("the projection keeps only id, driver and displayName for referenced instances", async (t) => {
+  const { identities } = newIdentities(t);
+  const { entries } = await identities.read("cookie=1", ["pilot-pi", "pilot-codex-recall"]);
+  assert.deepEqual(entries, {
+    "pilot-pi": { id: "pilot-pi", driver: "pi", displayName: "Pilot Pi" },
+    "pilot-codex-recall": {
+      id: "pilot-codex-recall",
+      driver: "codex",
+      displayName: "Codex with Sheep Recall",
+    },
+  });
+  const shipped = JSON.stringify(entries);
+  for (const leak of ["binaryPath", "T3CODE_PI", "secretProviders", "otherSetting", "pilot-opencode"])
+    assert.ok(!shipped.includes(leak), "projection must not carry " + leak);
+});
+
+test("a cached projection serves the shell's instances without another settings read", async (t) => {
+  const { identities, requests } = newIdentities(t);
+  await identities.read("cookie=1", ["pilot-pi"]);
+  const second = await identities.read("cookie=1", ["pilot-pi", "pilot-codex-recall"]);
+  assert.equal(requests.length, 1, "one settings read serves both calls");
+  assert.equal(second.entries["pilot-codex-recall"].driver, "codex");
+});
+
+test("an instance the shell names but the cache lacks forces exactly one re-projection", async (t) => {
+  let extra = false;
+  const { identities, requests } = newIdentities(t, () => {
+    const base = settings();
+    if (extra) base.providerInstances["claudeAgent"] = { driver: "claude", displayName: "Claude" };
+    return base;
+  });
+  await identities.read("cookie=1", ["pilot-pi"]);
+  extra = true;
+  const { entries } = await identities.read("cookie=1", ["pilot-pi", "claudeAgent"]);
+  assert.equal(requests.length, 2);
+  assert.equal(entries.claudeAgent.driver, "claude");
+});
+
+test("a failed refresh keeps the previous names and reports the error", async (t) => {
+  const { identities } = newIdentities(t, (count) => {
+    if (count === 1) return settings();
+    return new Error("T3 settings are unavailable.");
+  });
+  const first = await identities.read("cookie=1", ["pilot-pi"]);
+  const failed = await identities.refresh("cookie=1", ["pilot-pi"]);
+  assert.equal(failed.entries["pilot-pi"].displayName, "Pilot Pi", "previous names survive");
+  assert.equal(failed.error, "T3 settings are unavailable.");
+  assert.equal(failed.checkedAt, first.checkedAt, "the checked time stays the last successful read");
+});
+
+test("an explicit refresh asks T3 again even when the cache covers the instances", async (t) => {
+  let display = "Pilot Pi";
+  const { identities, requests } = newIdentities(t, () => {
+    const base = settings();
+    base.providerInstances["pilot-pi"].displayName = display;
+    return base;
+  });
+  await identities.read("cookie=1", ["pilot-pi"]);
+  display = "Pilot Pi (renamed)";
+  const refreshed = await identities.refresh("cookie=1", ["pilot-pi"]);
+  assert.equal(requests.length, 2);
+  assert.equal(refreshed.entries["pilot-pi"].displayName, "Pilot Pi (renamed)");
+});
+
+test("an instance missing from the cache is reported as absent, not guessed", async (t) => {
+  const { identities } = newIdentities(t);
+  const { entries } = await identities.read("cookie=1", ["ghost-instance"]);
+  assert.deepEqual(entries, {});
+});

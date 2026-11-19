@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
+import { createProviderIdentities } from "./provider-identity.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -19,6 +20,8 @@ const origins = new Set([
 const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
 const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
+// Lane identity is projected server-side; the browser never sees T3 settings.
+const providerIdentities = createProviderIdentities({ t3 });
 const dir =
   process.env.DESK_DATA ||
   path.join(os.homedir(), ".local/share/t3shepard/desk");
@@ -131,9 +134,20 @@ async function api(req, res, route) {
         repo?.canonicalKey ?? null,
       );
     }
+    const refreshIdentities =
+      new URL(req.url, local).searchParams.get("providers") === "refresh";
+    const referenced = (shell.threads || []).map((t) => t.providerInstanceId);
+    const identities = refreshIdentities
+      ? await providerIdentities.refresh(sessionHeaders.cookie, referenced)
+      : await providerIdentities.read(sessionHeaders.cookie, referenced);
     return json(res, {
       paired: true,
-      desk,
+      desk: {
+        ...desk,
+        identities: identities.entries,
+        identitiesCheckedAt: identities.checkedAt,
+        identitiesError: identities.error || null,
+      },
       env: environment,
       shell,
     });

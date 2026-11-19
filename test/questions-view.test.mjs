@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { setImmediate as settle } from "node:timers/promises";
-import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS } from "../public/t3.js";
+import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, readDesk } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
 class Element {
@@ -1586,4 +1586,221 @@ test("an errored Inbox drawer does not retry itself on a newer snapshot", async 
   assert.deepEqual(view.bounded, ["alpha"], "a snapshot must not retry a failed drawer");
   assert.match(view.text(), /projection offline/);
   assert.ok(findControl(inboxRows(view)[0], "Retry messages"), "the owner still has the explicit retry");
+});
+// ---- Lane identity (issue #9) ----
+
+const laneIdentities = {
+  "pilot-pi": { id: "pilot-pi", driver: "pi", displayName: "Pilot Pi" },
+  "pilot-codex-recall": {
+    id: "pilot-codex-recall",
+    driver: "codex",
+    displayName: "Codex with Sheep Recall",
+  },
+};
+
+const laneThread = (over = {}) => ({
+  id: "coordinator",
+  projectId: "project",
+  title: "Coordinator",
+  status: "idle",
+  updatedAt: "2026-11-19T09:00:00.000Z",
+  providerInstanceId: "pilot-pi",
+  modelSelection: {
+    instanceId: "pilot-pi",
+    model: "opencode-go/deepseek-v4.1-flash",
+    options: [{ id: "thinking", value: "high" }, { id: "serviceTier", value: "default" }],
+  },
+  runtimeMode: "approval-required",
+  itemCount: 3,
+  latestVisibleMessage: { id: "m1", role: "user", text: "hello", updatedAt: "2026-11-19T09:00:00.000Z" },
+  ...over,
+});
+
+async function mountLanes(t, { route = "#inbox", threads, identities = laneIdentities } = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets = [];
+  const fetches = [];
+  let sequence = 1;
+  const projects = [{ id: "project", title: "Fixture project" }];
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, options = {}) => {
+    fetches.push(path);
+    calls.push({ path, method: options.method || "GET" });
+    if (path === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
+    assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
+    return Response.json({
+      paired: true,
+      env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+      desk: {
+        roles: [{ project: "project", role: "Coordinator", thread: "coordinator" }],
+        host: { name: "fixture", load: 0, free: 1, total: 1 },
+        identities,
+        identitiesCheckedAt: "2026-11-19T09:00:00.000Z",
+        identitiesError: null,
+      },
+      shell: { snapshotSequence: sequence, projects, threads },
+    });
+  });
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    sent = [];
+    constructor() { sockets.push(this); queueMicrotask(() => this.onopen?.()); }
+    send(message) { this.sent.push(JSON.parse(message)); }
+    close() { this.closed = true; }
+  };
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  const view = await mountQuestions(t, route);
+  await view.refresh();
+  await settle();
+  return {
+    ...view,
+    fetches,
+    calls,
+    sockets,
+    advance(next) { sequence = next; },
+    emit(item) {
+      sockets.at(-1)?.onmessage?.({
+        data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
+      });
+    },
+    async tick(ms) {
+      t.mock.timers.tick(ms);
+      await settle();
+    },
+  };
+}
+
+const laneLines = (view) =>
+  [...view.content.descendants()].filter(
+    (node) =>
+      node.tag === "p" &&
+      /Pilot Pi|Codex with Sheep Recall/.test(view.text(node)),
+  );
+
+test("Projects shows role, agent, model, effort key and runtime mode for a lane", async (t) => {
+  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+  const line = laneLines(view)[0];
+  assert.ok(line, "the lane line is rendered");
+  assert.match(view.text(line), /Coordinator/);
+  assert.match(view.text(line), /Pilot Pi \(pi\)/);
+  assert.match(view.text(line), /opencode-go\/deepseek-v4\.1-flash/);
+  assert.match(view.text(line), /thinking=high/);
+  assert.match(view.text(line), /approval-required/);
+  // Only the first pair is in the row body; the rest live in the raw title.
+  assert.doesNotMatch(view.text(line), /serviceTier/);
+  assert.equal(line.getAttribute("title"), "Options: thinking=high serviceTier=default");
+  // The control is wired: pressing it re-projects through the gated POST, then
+  // re-reads the bootstrap. Paused? No draft here, so the render is synchronous.
+  view.calls.length = 0;
+  await findControl(view.content, "Refresh agent names").onclick();
+  await settle();
+  assert.deepEqual(
+    view.calls
+      .filter((call) => call.path === "/desk/api/bootstrap")
+      .map((call) => call.method),
+    ["POST", "GET"],
+    "the control asks the desk to re-project, then re-reads the filtered projection",
+  );
+});
+
+test("Inbox shows the lane identity from the bootstrap payload with no extra read", async (t) => {
+  const view = await mountLanes(t, { threads: [laneThread()] });
+  const line = laneLines(view)[0];
+  assert.ok(line);
+  assert.match(view.text(line), /Pilot Pi \(pi\)/);
+  assert.match(view.text(line), /thinking=high/);
+  // Identity rides the shell payload: no settings fetch, no per-thread read.
+  assert.ok(
+    !view.fetches.some(
+      (path) => path.includes("/bounded") || path.includes("/api/orchestration/threads/"),
+    ),
+    "no per-row reads",
+  );
+  assert.ok(
+    view.fetches.every(
+      (path) =>
+        path === "/api/auth/websocket-ticket/rpc" ||
+        path.startsWith("/desk/api/bootstrap"),
+    ),
+    "only the desk's own bootstrap and the shell ticket are read",
+  );
+});
+
+test("the workspace row shows the lane identity and leaves the iframe alone", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe");
+  const identity = view.workspace.querySelector("#workspace-identity");
+  assert.ok(identity, "the workspace row is rendered");
+  assert.match(view.text(identity), /Pilot Pi \(pi\)/);
+  assert.match(view.text(identity), /thinking=high/);
+  // Folded into the existing link row: the panel still holds exactly row + iframe.
+  assert.equal(view.workspace.children.length, 2, "no new block above the iframe");
+  assert.equal(view.workspace.children[1].tag, "iframe");
+  assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"]);
+  await view.refresh();
+  assert.equal(view.workspace.querySelector("iframe"), frame, "the iframe element is kept");
+  assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"], "the iframe src is not re-assigned");
+});
+
+test("a newer snapshot updates the model with no read and notes the in-session change", async (t) => {
+  const thread = laneThread();
+  const view = await mountLanes(t, { threads: [thread] });
+  assert.match(view.text(), /opencode-go\/deepseek-v4\.1-flash/);
+  thread.providerInstanceId = "pilot-codex-recall";
+  thread.modelSelection = { instanceId: "pilot-codex-recall", model: "gpt-6.2-sol" };
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.match(view.text(), /gpt-6\.2-sol/);
+  assert.match(
+    view.text(),
+    /changed while this desk was open: was opencode-go\/deepseek-v4\.1-flash on pilot-pi → now gpt-6\.2-sol on pilot-codex-recall/,
+  );
+  assert.ok(
+    !view.fetches.some((path) => path.includes("/api/orchestration/threads/")),
+    "the update came from the shell, not a per-thread read",
+  );
+});
+
+test("a thread outside the shell renders absence, not a link or a spinner", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace/ghost", threads: [laneThread()] });
+  const identity = view.workspace.querySelector("#workspace-identity");
+  assert.match(view.text(identity), /Not in this desk's thread list/);
+  assert.ok(!identity.querySelectorAll("a").some((a) => String(a.href).includes("ghost")));
+  assert.equal(view.content.querySelector("iframe"), null);
+});
+
+test("the lane link is same-origin, uses the workspace path and opens a new tab", async (t) => {
+  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+  const link = [...view.content.querySelectorAll("a")].find((a) => a.textContent === "Open in T3");
+  assert.ok(link, "the lane link is rendered");
+  assert.equal(link.href, "http://desk.test/fixture/coordinator");
+  assert.equal(link.target, "_blank");
+  assert.equal(link.rel, "noopener noreferrer");
+});
+
+test("the explicit agent-name refresh is a same-origin POST, then the normal bootstrap", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, options = {}) => {
+    calls.push({ path, method: options.method || "GET", body: options.body });
+    return Response.json({
+      paired: true,
+      env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+      desk: { roles: [], identities: {}, identitiesCheckedAt: null, identitiesError: null },
+      shell: { snapshotSequence: 7, projects: [], threads: [] },
+    });
+  });
+  const plain = await readDesk();
+  const forced = await readDesk({ refreshProviders: true });
+  assert.deepEqual(calls, [
+    { path: "/desk/api/bootstrap", method: "GET", body: undefined },
+    { path: "/desk/api/bootstrap", method: "POST", body: JSON.stringify({ refresh: true }) },
+    { path: "/desk/api/bootstrap", method: "GET", body: undefined },
+  ]);
+  assert.equal(plain.sequence, 7);
+  assert.equal(forced.sequence, 7);
+  assert.ok(
+    !calls.some((call) => call.path.includes("getSettings")),
+    "the browser never calls the T3 settings RPC itself",
+  );
 });

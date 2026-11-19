@@ -115,6 +115,84 @@ const address = (t) =>
     .filter((r) => r.thread === t.id)
     .map((r) => r.role)
     .join(", ") || t.title;
+
+// Lane identity: the role is the desk binding; the agent comes from the server's
+// provider-settings projection (driver + human name only); the model, options and
+// runtime mode come from the thread shell. The model shown is the *configured*
+// selection - the shell carries no per-run model for the latest message.
+const seenLanes = new Map();
+
+const laneProvider = (t) => state.desk.identities?.[t.providerInstanceId] || null;
+
+function laneAgent(t) {
+  const info = laneProvider(t);
+  if (info?.displayName)
+    return info.driver ? info.displayName + " (" + info.driver + ")" : info.displayName;
+  if (info?.driver) return info.driver;
+  return t.providerInstanceId || "";
+}
+
+const laneOptions = (t) =>
+  (t.modelSelection?.options || []).filter(
+    (o) => o && o.id !== undefined && o.value !== undefined,
+  );
+
+// In-session changes only: no reads, no store. "was X -> now Y" for a selection
+// that changed while this desk was open.
+function laneChangeNote(t) {
+  const current = {
+    instanceId: t.providerInstanceId || "",
+    model: t.modelSelection?.model || "",
+  };
+  const previous = seenLanes.get(t.id);
+  seenLanes.set(t.id, current);
+  if (!previous) return "";
+  if (
+    previous.instanceId === current.instanceId &&
+    previous.model === current.model
+  )
+    return "";
+  const describe = (lane) =>
+    [lane.model, lane.instanceId].filter(Boolean).join(" on ") || "unknown";
+  return (
+    "changed while this desk was open: was " +
+    describe(previous) +
+    " → now " +
+    describe(current)
+  );
+}
+
+function laneLine(t, { role = true } = {}) {
+  const line = tag("p", "", "lane");
+  const options = laneOptions(t);
+  const first = options.length ? options[0].id + "=" + options[0].value : "";
+  if (role && address(t)) line.append(tag("strong", address(t)));
+  const rest = [laneAgent(t), t.modelSelection?.model, first, t.runtimeMode].filter(
+    Boolean,
+  );
+  if (rest.length)
+    line.append(
+      tag("span", (role && address(t) ? " · " : "") + rest.join(" · "), "meta"),
+    );
+  if (options.length)
+    line.setAttribute(
+      "title",
+      "Options: " + options.map((o) => o.id + "=" + o.value).join(" "),
+    );
+  const changed = laneChangeNote(t);
+  if (changed) line.append(tag("small", changed, "meta"));
+  return line;
+}
+
+// Same-origin, via the desk's own workspace path; a thread the desk does not
+// list is absence, not a dead link.
+const laneLink = (t) =>
+  t.id && state.env.environmentId
+    ? external(
+        "Open in T3",
+        location.origin + workspaceThreadPath(state.env.environmentId, t.id),
+      )
+    : tag("span", "Not in this desk's thread list");
 function input(label, type = "text") {
   const x = tag("input");
   x.type = type;
@@ -383,6 +461,9 @@ function threadRow(t) {
     tag("span", message ? message.role + " message" : "no messages", "meta"),
   );
   li.append(head);
+  // Lane identity (#42) lives in the row renderer #41 introduced, not the card
+  // it replaced; the card's own lane line could not survive that rewrite.
+  li.append(laneLine(t, { role: false }));
   if (message) {
     const excerpt = tag("span", snippet(message.text), "snippet");
     excerpt.setAttribute("title", message.text.slice(0, 400));
@@ -955,6 +1036,25 @@ function projects(selected) {
       "meta",
     ),
   );
+  const identityStatus = tag(
+    "p",
+    state.desk.identitiesCheckedAt
+      ? "Agent names checked " +
+          state.desk.identitiesCheckedAt.replace("T", " ").slice(0, 19) +
+          " UTC" +
+          (state.desk.identitiesError ? " · " + state.desk.identitiesError : "")
+      : state.desk.identitiesError ||
+          "Agent names have not been checked yet.",
+    "meta",
+  );
+  content.append(
+    row(
+      identityStatus,
+      action("Refresh agent names", async () => {
+        await refresh(await readDesk({ refreshProviders: true }));
+      }),
+    ),
+  );
   if (!state.projects.length)
     content.append(
       tag("p", "No active T3 projects."),
@@ -1098,7 +1198,9 @@ function projects(selected) {
         row(
           link(t.title, h("workspace", t.id)),
           tag("small", t.status, "meta"),
+          laneLink(t),
         ),
+        laneLine(t),
       );
       for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
         const url = item.url || item.pullRequest?.url;
@@ -1192,9 +1294,20 @@ function workspace(id) {
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, syncLink);
     frame.src = route.path;
-    workspacePanel.append(row(openLink), frame);
+    const identity = tag("section", "", "lane-row");
+    identity.id = "workspace-identity";
+    workspacePanel.append(identity, row(openLink), frame);
   } else if (route.load) {
     frame.src = route.path;
+  }
+  const identity = workspacePanel.querySelector("#workspace-identity");
+  if (identity) {
+    const thread = id ? state.threads.find((t) => t.id === id) : null;
+    if (thread)
+      identity.replaceChildren(laneLine(thread), row(laneLink(thread)));
+    else if (id)
+      identity.replaceChildren(tag("p", "Not in this desk's thread list."));
+    else identity.replaceChildren();
   }
   openLink.href = location.origin + route.path;
   content.hidden = true;

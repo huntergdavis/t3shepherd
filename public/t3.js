@@ -249,8 +249,10 @@ export async function nativeQuestions(threads, project, get = api) {
   );
 }
 
-export async function readDesk({ deferQuestions = false } = {}) {
-  const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
+export async function readDesk({ deferQuestions = false, refreshProviders = false } = {}) {
+  const { paired, shell, desk, env } = await api(
+    "/desk/api/bootstrap" + (refreshProviders ? "?providers=refresh" : ""),
+  );
   if (!paired) return null;
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");
