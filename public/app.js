@@ -352,11 +352,12 @@ async function questionView(project, generation) {
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
+    // Let the 15-second fetch abort report its per-thread error first.
     let timer;
     const timeout = new Promise((resolve) => {
       timer = setTimeout(() => resolve(questionSource(entries, [
-        "Native T3 requests timed out after 15 seconds.",
-      ])), 15000);
+        "Native T3 requests timed out after 20 seconds.",
+      ])), 20000);
     });
     const queue = await Promise.race([nativeQuestions(threads, project), timeout])
       .finally(() => clearTimeout(timer));
