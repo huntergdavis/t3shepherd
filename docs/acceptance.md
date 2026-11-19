@@ -9,10 +9,17 @@ and merged on the shared account at 00:35Z, before this rule existed.
 
 ## The rule
 
-Two independent agent reviewers give verdicts at one pinned commit. The distinct
-reviewer app (`dunkingsheep-reviewer`, GitHub App id 5531872) then records a
-GitHub APPROVE that **counts as project acceptance** for that commit and may
-merge it.
+Two independent agent reviewers give verdicts at one pinned commit. **Both verdicts
+must be in favour** — an approval or a pass — and neither may carry an outstanding
+blocking finding; two holds, or one hold, do not constitute acceptance. The
+distinct reviewer app (`dunkingsheep-reviewer`, GitHub App id 5531872) then
+records a GitHub APPROVE that **counts as project acceptance** for that commit and
+may merge it.
+
+*Independent* means each reviewer is a distinct agent lane that neither authored
+nor modified the change under review, and neither reviewer is the lane that
+records or merges the outcome. The author of a change may not be one of its two
+reviewers.
 
 Both paths require the same precondition, two independent verdicts at the pinned
 commit, and both require that commit's checks to be completed and successful
@@ -30,12 +37,15 @@ paths.
 The Coordinator may perform a mechanical merge on the shared account as a
 fallback, under that same two-verdict precondition and the four conditions
 recorded for #15: a merge commit, an evidence-citing note, no approval claim, and
-the post-merge `main` CI result reported.
+the post-merge `main` CI result reported. On this path the Coordinator performing
+the merge must not be the author of the change and must not have authored either
+verdict, so no single actor both attests and merges. The acting Coordinator is the
+lane the owner or VP has assigned to this project; the role is never self-assumed.
 
-The Coordinator supplies the two verdicts after reading both reviewer threads,
-recording their thread references in the approval body. Tooling transcribes that
-attestation; it cannot verify that a verdict exists or that two verdicts are
-distinct, so the attestation is the Coordinator's and a hand-made approval
+The Coordinator records the two verdicts as the reviewers gave them, quoting their
+thread references in the approval body. Tooling transcribes that attestation; it
+cannot verify that a verdict exists, that it was favourable, or that two verdicts
+are distinct, so the attestation is the Coordinator's and a hand-made approval
 bypasses every mechanical check.
 
 ## What an app approval does and does not assert
@@ -63,8 +73,14 @@ were merged on the shared account under the interim process.
 - The reviewers' stated evidence gaps. Unverified stays unverified; a merged
   change does not inherit confidence it was never given.
 - A merge commit rather than a squash, so the reviewed commit remains in history.
-- The post-merge `main` CI run, reported as the merge's acceptance evidence. A red
-  result is a same-day repair-or-revert decision, not a follow-up.
+- The post-merge `main` CI run, reported as the merge's acceptance evidence. The
+  same-day repair-or-revert rule for a red result is adopted by the Coordinator on
+  2026-11-19, alongside the check requirement, and is not part of the owner's
+  recorded rule.
+- The record itself, in a place a later reader can find: the PR review body or the
+  issue comment that cites both verdicts, their threads and the commit. A pinned
+  commit that moves voids both verdicts and restarts the review; nothing here
+  survives a new head.
 
 ## Known limits
 
@@ -91,6 +107,9 @@ were merged on the shared account under the interim process.
   rotated, acceptance does not lapse and does not silently change shape: the
   change takes the Coordinator fallback under the same two-verdict precondition,
   and the record then carries no app identity and must say so.
+- If the two reviewers disagree, or one holds with a blocking finding, there is no
+  acceptance. Disagreement is resolved by the reviewers re-examining the change at
+  the same commit, never by counting one verdict as enough.
 - There is no second human account and there will not be one. Independence comes
   from two independent agent reviewers; the app supplies a distinct identity that
   records their outcome and merges.
