@@ -1197,3 +1197,209 @@ test("re-rendering Questions changes no pending approval and sends nothing", asy
   assert.equal(view.text(again), before, "the card is unchanged by a render");
   assert.deepEqual(approvalPosts(view), [], "a render never decides anything");
 });
+// ---- Inbox rows (issue #7, A + A') ----
+
+async function mountInbox(t, threads, { projection = () => ({ messages: [] }), roles = [] } = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets = [];
+  const bounded = [];
+  let sequence = 1;
+  const projects = [{ id: "project", title: "Fixture project" }];
+  t.mock.method(globalThis, "fetch", async (route) => {
+    if (route === "/api/auth/websocket-ticket/rpc")
+      return Response.json({ ticket: "fixture" });
+    if (route === "/desk/api/bootstrap")
+      return Response.json({
+        paired: true,
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
+        shell: { snapshotSequence: sequence, projects, threads },
+      });
+    const match = /^\/api\/orchestration\/threads\/([^/]+)\/bounded$/.exec(route);
+    if (match) {
+      const id = decodeURIComponent(match[1]);
+      bounded.push(id);
+      return Response.json({ projection: projection(id) });
+    }
+    throw new Error("unexpected fetch: " + route);
+  });
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    sent = [];
+    constructor() {
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(message) { this.sent.push(JSON.parse(message)); }
+    close() { this.closed = true; }
+  };
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  const view = await mountQuestions(t, "#inbox");
+  await view.refresh();
+  await settle();
+  return {
+    ...view,
+    bounded,
+    sockets,
+    advance(next) { sequence = next; },
+    emit(item) {
+      sockets.at(-1)?.onmessage?.({
+        data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
+      });
+    },
+    async tick(ms) {
+      t.mock.timers.tick(ms);
+      await settle();
+    },
+  };
+}
+
+const inboxThread = (id, title, { minutes, updatedMinutes, role = "user", text, itemCount = 0 }) => ({
+  id, projectId: "project", title, status: "idle", itemCount,
+  updatedAt: new Date(Date.now() - updatedMinutes * 60000).toISOString(),
+  latestVisibleMessage: {
+    id: id + "-message", role, text,
+    updatedAt: new Date(Date.now() - minutes * 60000).toISOString(),
+  },
+});
+
+const inboxRows = (view) => view.content.querySelector("ol").children;
+
+test("Inbox renders compact rows ordered by the latest visible message", async (t) => {
+  const view = await mountInbox(t, [
+    inboxThread("alpha", "Alpha thread", { minutes: 120, updatedMinutes: 1, text: "alpha body", itemCount: 4 }),
+    inboxThread("beta", "Beta thread", { minutes: 5, updatedMinutes: 300, role: "assistant", text: "beta body", itemCount: 9 }),
+  ]);
+  const rows = inboxRows(view);
+  assert.equal(rows.length, 2);
+  // One sort key: latestVisibleMessage.updatedAt, not updatedAt (alpha's is newer).
+  assert.match(view.text(rows[0]), /Beta thread/);
+  assert.match(view.text(rows[1]), /Alpha thread/);
+  const time = rows[0].querySelector("time");
+  assert.match(time.getAttribute("datetime"), /^\d{4}-\d{2}-\d{2}T/);
+  assert.match(time.textContent, /5 min ago/);
+  assert.equal(rows[0].querySelectorAll("time").length, 1, "one timestamp per row");
+  assert.match(view.text(rows[0]), /assistant message/);
+  assert.match(view.text(rows[1]), /user message/);
+  assert.match(view.text(rows[0]), /beta body/);
+  assert.ok(findControl(rows[0], "Messages (9)"));
+  assert.match(view.text(rows[0]), /Open conversation/);
+  // Rows are not per-thread fetches.
+  assert.deepEqual(view.bounded, []);
+});
+
+test("Inbox reads a thread only when its drawer opens, and reuses it while open", async (t) => {
+  const view = await mountInbox(
+    t,
+    [inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 })],
+    { projection: () => ({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "hello there" }] }) },
+  );
+  assert.deepEqual(view.bounded, []);
+  const row = inboxRows(view)[0];
+  const toggle = findControl(row, "Messages (4)");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  await toggle.onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["alpha"]);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.match(view.text(row), /hello there/);
+  assert.equal(row.querySelector("section").hidden, false);
+  // Close and reopen: one read per explicit open, never per render.
+  await toggle.onclick();
+  assert.equal(row.querySelector("section").hidden, true);
+  assert.deepEqual(view.bounded, ["alpha"]);
+  await toggle.onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["alpha", "alpha"]);
+});
+
+test("an open Inbox drawer survives a newer snapshot without a second read", async (t) => {
+  const view = await mountInbox(
+    t,
+    [
+      inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 }),
+      inboxThread("beta", "Beta thread", { minutes: 6, updatedMinutes: 6, text: "beta body", itemCount: 2 }),
+    ],
+    { projection: () => ({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "kept message" }] }) },
+  );
+  await findControl(inboxRows(view)[0], "Messages (4)").onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["alpha"]);
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  const row = inboxRows(view)[0];
+  assert.equal(row.querySelector("section").hidden, false);
+  assert.equal(findControl(row, "Messages (4)").getAttribute("aria-expanded"), "true");
+  assert.match(view.text(row), /kept message/);
+  assert.deepEqual(view.bounded, ["alpha"]);
+});
+
+test("Inbox renders pasted t3-thread links and the sender strip, and names absent senders honestly", async (t) => {
+  const at = (minutes) => new Date(Date.now() - minutes * 60000).toISOString();
+  const view = await mountInbox(
+    t,
+    [inboxThread("beta", "Beta thread", { minutes: 1, updatedMinutes: 1, text: "last line", itemCount: 3 })],
+    {
+      roles: [{ project: "project", role: "Coordinator", thread: "alpha" }],
+      projection: () => ({
+        messages: [
+          { id: "m1", role: "user", senderThreadId: "alpha", createdAt: at(30), text: "ping [Coordinator](t3-thread://v2/fixture/alpha)" },
+          { id: "m2", role: "user", createdAt: at(20), text: "elsewhere [Other](t3-thread://v2/other/ghost)" },
+          { id: "m3", role: "assistant", createdAt: at(10), text: "see [docs](https://example.test/x)" },
+        ],
+      }),
+    },
+  );
+  await findControl(inboxRows(view)[0], "Messages (3)").onclick();
+  await settle();
+  const links = view.content.querySelectorAll("a");
+  const related = links.find((a) => a.textContent === "Coordinator");
+  assert.ok(related, "t3-thread link should render as a desk link");
+  assert.equal(related.href, "#workspace/alpha");
+  assert.equal(related.dataset.relatedThread, "alpha");
+  assert.ok(links.some((a) => a.href === "https://example.test/x"));
+  assert.ok(!links.some((a) => String(a.href).startsWith("t3-thread:")), "no inert scheme link");
+  assert.ok(!links.some((a) => a.textContent === "Other"), "unknown environment thread stays text");
+  assert.match(view.text(), /Sent by Coordinator/);
+  assert.match(view.text(), /Coordinator/, "sender strip names the bound role");
+  assert.match(view.text(), /unattributed/);
+  assert.match(view.text(), /agent/);
+  assert.match(view.text(), /UTC/);
+});
+
+test("quoting a drawer message pre-fills that thread's reply box and sends nothing", async (t) => {
+  const view = await mountInbox(
+    t,
+    [inboxThread("beta", "Beta thread", { minutes: 1, updatedMinutes: 1, text: "last line", itemCount: 3 })],
+    {
+      roles: [{ project: "project", role: "Coordinator", thread: "alpha" }],
+      projection: () => ({
+        messages: [{ id: "m1", role: "user", senderThreadId: "alpha", createdAt: "2026-11-19T07:56:28.248Z", text: "the verdict body" }],
+      }),
+    },
+  );
+  const row = inboxRows(view)[0];
+  await findControl(row, "Messages (3)").onclick();
+  await settle();
+  await findControl(row.querySelector("section"), "Quote").onclick();
+  const boxes = view.content.querySelectorAll("textarea");
+  assert.equal(boxes[0].value, "", "the top-level compose box is untouched");
+  const replyBox = boxes.find((box) => box.value.startsWith("> "));
+  assert.ok(replyBox, "the row's reply box holds the quote");
+  assert.match(replyBox.value, /^> Coordinator, 2026-11-19 07:56:28 UTC: the verdict body/);
+  assert.equal(row.querySelector("details").open, true);
+  // The quote is a draft: the #31 guard pauses shell updates and says so.
+  assert.match(view.text(), /Updates paused while you edit or have unsent changes/);
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.match(view.text(), /Updates paused while you edit or have unsent changes/);
+  assert.deepEqual(view.bounded, ["beta"], "a paused view does not re-read or re-render");
+  assert.match(view.content.querySelectorAll("textarea").find((box) => box.value.startsWith("> ")).value, /the verdict body/);
+  assert.equal(
+    view.sockets.filter((socket) => socket.sent.some((frame) => frame.tag === "orchestration.dispatchCommand")).length,
+    0,
+  );
+  assert.equal(view.workspace.querySelector("iframe"), null, "the workspace iframe is not created by the Inbox");
+});
