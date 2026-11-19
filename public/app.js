@@ -256,6 +256,7 @@ async function questionView(project, generation) {
   const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
   let verifiedIssueDetails = new Set();
   let issueLoad = 0;
+  let nativeLoad = 0;
 
   function render() {
     if (generation !== version) return;
@@ -345,9 +346,11 @@ async function questionView(project, generation) {
   }
 
   async function loadNative() {
+    const load = ++nativeLoad;
     sources.native = loadingQuestions(sources.native.entries);
     render();
     const queue = await nativeQuestions(threads, project);
+    if (generation !== version || load !== nativeLoad) return;
     sources.native = questionSource(
       queue.entries.filter((entry) => !answeredRequests.has(requestKey(entry))),
       queue.errors,
