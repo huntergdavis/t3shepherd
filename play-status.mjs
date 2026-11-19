@@ -17,9 +17,7 @@ function allowedTarget(url, deskOrigins) {
 }
 
 export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
-  let result = configuredUrl
-    ? { play: null, playReason: "Checking the configured Play address." }
-    : unconfigured;
+  let result = { play: null, playReason: configuredUrl ? null : unconfigured.playReason, checkedAt: null };
   let pending;
 
   async function probe() {
@@ -29,13 +27,13 @@ export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
       return { play: null, playReason: "The configured Play address is not allowed." };
 
     try {
-      const response = await request(configuredUrl, {
+      const response = await request(url.href, {
         method: "HEAD",
         redirect: "manual",
         credentials: "omit",
         signal: AbortSignal.timeout(4000),
       });
-      if (response.ok) return { play: configuredUrl, playReason: null };
+      if (response.ok) return { play: url.href, playReason: null };
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
         const target = location && URL.parse(location, url);
@@ -56,7 +54,7 @@ export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
     refresh() {
       // An explicit refresh can share a probe already in flight.
       pending ??= probe()
-        .then((next) => (result = next))
+        .then((next) => (result = { ...next, checkedAt: new Date().toISOString() }))
         .finally(() => { pending = null; });
       return pending;
     },

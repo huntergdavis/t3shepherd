@@ -2936,12 +2936,15 @@ async function memoryView(id, generation) {
 }
 async function playView(generation) {
   const result = tag("section");
-  content.append(result);
+  const check = tag("p", "", "meta");
+  check.setAttribute("role", "status");
+  content.append(result, check);
   await update();
   if (generation === version)
     content.append(row(action("Refresh", () => update(true))));
 
   async function update(reprobe = false) {
+    check.textContent = "Checking the configured Play address…";
     let status;
     try {
       status = reprobe
@@ -2954,11 +2957,15 @@ async function playView(generation) {
     if (status.play) {
       result.replaceChildren(external("Open Pool of Radiance", status.play));
     } else {
-      const unavailable = tag("button", "Open Pool of Radiance");
+      const unavailable = tag("button", "Pool of Radiance is unavailable");
       unavailable.type = "button";
       unavailable.disabled = true;
       result.replaceChildren(unavailable, tag("p", status.playReason));
     }
+    check.textContent = status.checkedAt
+      ? (reprobe ? "Checked just now at " : "Last checked at ") +
+        new Date(status.checkedAt).toLocaleTimeString() + "."
+      : "";
   }
 }
 

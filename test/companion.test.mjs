@@ -377,7 +377,9 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     });
     assert.equal((await refreshPlay("http://other.invalid")).status, 403);
     assert.deepEqual(playRequests, [headRequest]);
-    assert.deepEqual(await (await refreshPlay(origin)).json(), { play: playUrl, playReason: null });
+    const { checkedAt, ...refreshedPlay } = await (await refreshPlay(origin)).json();
+    assert.deepEqual(refreshedPlay, { play: playUrl, playReason: null });
+    assert.ok(Number.isFinite(Date.parse(checkedAt)));
     assert.deepEqual(playRequests, [headRequest, headRequest]);
     const inserted = await bind("Reviewer 1", "original", origin, true);
     assert.equal(inserted.status, 200);

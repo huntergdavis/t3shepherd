@@ -7582,12 +7582,12 @@ test("legacy Providers reads OpenCode Go usage only while open and visible", asy
 });
 
 const playDeskOrigin = "https://owner.desk.test:8443";
-async function mountPlay(t, url, probeResponse) {
+async function mountPlay(t, url, probeResponse, beforeSettled) {
   const probes = [];
   const play = createPlayStatus(url, new Set([playDeskOrigin]), async (target, options) => {
     probes.push({ target, method: options.method, redirect: options.redirect, credentials: options.credentials });
     assert.equal(options.headers, undefined);
-    const { ok, status, headers } = probeResponse();
+    const { ok, status, headers } = await probeResponse();
     return { ok, status, headers };
   });
   // Start the same probe the server starts when its listener is ready.
@@ -7610,13 +7610,18 @@ async function mountPlay(t, url, probeResponse) {
     return Response.json(await play.refresh());
   });
   const view = await mountQuestions(t, "#play");
-  await view.refresh();
+  const rendering = view.refresh();
+  if (beforeSettled) {
+    await settle();
+    await beforeSettled(view);
+  }
+  await rendering;
   await startup;
   return { ...view, probes, play };
 }
 
 function assertPlayDisabled(view, reason) {
-  const button = findControl(view.content, "Open Pool of Radiance");
+  const button = findControl(view.content, "Pool of Radiance is unavailable");
   assert.ok(button);
   assert.equal(button.disabled, true);
   assert.match(view.text(), reason);
@@ -7636,7 +7641,7 @@ test("unset Play is disabled with the issue 5 reason and no link", async (t) => 
   assert.deepEqual(view.probes, []);
 });
 
-test("Play redirects to either desk root are unconfigured and stay disabled", async (t) => {
+test("Play redirects to either desk root stay disabled and show that Refresh completed", async (t) => {
   const target = "http://100.91.92.49:8787/play";
   let location = playDeskOrigin + "/desk/";
   const view = await mountPlay(t, target, () =>
@@ -7644,9 +7649,14 @@ test("Play redirects to either desk root are unconfigured and stay disabled", as
   );
   assertPlayDisabled(view, /hosting decision in issue #5/);
   assertHeadProbes(view.probes, target);
+  const before = view.text();
+  assert.match(before, /Last checked at/);
   location = playDeskOrigin + "/";
   await findControl(view.content, "Refresh").onclick();
   assertPlayDisabled(view, /hosting decision in issue #5/);
+  assert.match(view.text(), /Checked just now at/);
+  assert.notEqual(view.text(), before);
+  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
   assertHeadProbes(view.probes, target, 2);
 });
 
@@ -7666,7 +7676,9 @@ test("Play redirects outside the desk root show the sign-in reason and no link",
 
 test("a 2xx Play probe renders the exact configured URL and rechecks only on explicit Refresh", async (t) => {
   const target = playDeskOrigin + "/play?view=board";
-  const view = await mountPlay(t, target, () => new Response(null, { status: 204 }));
+  const view = await mountPlay(t, target.replace("owner.desk.test", "OWNER.DESK.TEST"), () =>
+    new Response(null, { status: 204 }),
+  );
   const link = view.content.querySelector("a");
   assert.equal(link.textContent, "Open Pool of Radiance");
   assert.equal(link.href, target);
@@ -7681,4 +7693,36 @@ test("a non-allowlisted Play target is refused before any probe request", async 
   const view = await mountPlay(t, "http://100.128.0.1/play");
   assertPlayDisabled(view, /address is not allowed/);
   assert.deepEqual(view.probes, []);
+});
+
+test("Play shows a checking message while the startup probe is pending", async (t) => {
+  const probe = Promise.withResolvers();
+  const target = "http://127.0.0.1:1234/play";
+  const view = await mountPlay(t, target, () => probe.promise, (pending) => {
+    try {
+      assert.match(pending.text(), /Checking the configured Play address/);
+      assert.equal(pending.content.querySelector("a"), null);
+    } finally {
+      probe.resolve(new Response(null, { status: 204 }));
+    }
+  });
+  assert.doesNotMatch(view.text(), /Checking the configured Play address/);
+  assert.equal(view.content.querySelector("a").href, target);
+});
+
+test("overlapping Play refreshes issue one HEAD and share its checked time", async () => {
+  const probe = Promise.withResolvers();
+  const target = "http://127.0.0.1:1234/play";
+  const requests = [];
+  const play = createPlayStatus(target, new Set(), (url, options) => {
+    requests.push({ url, method: options.method });
+    return probe.promise;
+  });
+  const first = play.refresh();
+  const second = play.refresh();
+  probe.resolve(new Response(null, { status: 204 }));
+  const [original, joined] = await Promise.all([first, second]);
+  assert.deepEqual(requests, [{ url: target, method: "HEAD" }]);
+  assert.equal(original, joined);
+  assert.ok(Number.isFinite(Date.parse(original.checkedAt)));
 });
