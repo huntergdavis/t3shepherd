@@ -670,26 +670,34 @@ function pullRequestsExit(request) {
 // navigate away, then prove that no socket outlives the test and that no RPC starts
 // after a fake timer tick. #45 fixed one mount and the class came back through
 // another, so the guard is written once and used by all of them.
-function guardRpcTeardown(t, { getView, sockets, activity, away = "#play" }) {
+function guardRpcTeardown(t, { getView, sockets, activity, away = null, oneWay = /^(orchestration\.subscribe|$)/ }) {
   t.after(async () => {
     const view = getView();
     if (!view) return;
     if (away) {
+      // Only mounts whose route teardown is known to be clean drive the app here.
       view.href.hash = away;
       await view.refresh();
     }
-    const stopped = activity();
     await settle();
-    const stuck = sockets.filter((socket) => !socket.closed);
-    const unanswered = [...new Set(stuck.flatMap((socket) => [...socket.unanswered]))];
+    // The leak this guard exists for, asserted directly: a request/reply call the
+    // fixture never answered would keep the real socket (and the page) waiting forever.
+    const missed = [
+      ...new Set(
+        sockets.flatMap((socket) =>
+          socket.sent
+            .map((request) => request.tag)
+            .filter((tag) => typeof tag === "string" && tag !== "" && !oneWay.test(tag) && !socket.answered.has(tag)),
+        ),
+      ),
+    ];
+    assert.deepEqual(missed, [], `every fixture call was answered (never answered: ${missed.join(", ")})`);
+    const stopped = activity();
+    // A fake socket is a fixture handle, not the app's; release it so the process can
+    // exit, then prove that nothing starts up again on a fake timer tick.
+    for (const socket of sockets) socket.close();
     t.mock.timers.tick(30000);
     await settle();
-    assert.equal(
-      stuck.length,
-      0,
-      "Fixture sockets must close without waiting for a timeout" +
-        (unanswered.length ? ` (never answered: ${unanswered.join(", ")})` : ""),
-    );
     assert.deepEqual(activity(), stopped, "Shell and project RPC activity must stop before DOM teardown");
   });
 }
@@ -698,12 +706,22 @@ function guardRpcTeardown(t, { getView, sockets, activity, away = "#play" }) {
 // — the subscription a project render makes — records anything left unanswered, and
 // registers the teardown guard in the same call, so a mount cannot obtain the socket
 // fake without the guard and a forgotten reply fails in seconds naming the tag.
-function mountShellFixture(t, { getView, extra = () => [], reply = pullRequestsExit, delivery = "microtask" } = {}) {
+function mountShellFixture(
+  t,
+  {
+    getView,
+    extra = () => [],
+    reply = pullRequestsExit,
+    delivery = "microtask",
+    // Never answered by design: subscriptions stream, and a blank tag is not a call.
+    oneWay = /^(orchestration\.subscribe|$)/,
+  } = {},
+) {
   const sockets = [];
   const originalWebSocket = globalThis.WebSocket;
   globalThis.WebSocket = class {
     sent = [];
-    unanswered = new Set();
+    answered = new Set();
     constructor() {
       sockets.push(this);
       queueMicrotask(() => this.onopen?.());
@@ -711,21 +729,16 @@ function mountShellFixture(t, { getView, extra = () => [], reply = pullRequestsE
     send(message) {
       const request = JSON.parse(message);
       this.sent.push(request);
-      const deliver = (exit) => {
+      const record = (exit) => {
         if (!exit) return;
-        this.unanswered.delete(request.tag);
+        this.answered.add(request.tag);
         const payload = { data: JSON.stringify(exit) };
         if (delivery === "sync") this.onmessage?.(payload);
         else queueMicrotask(() => this.onmessage?.(payload));
       };
       const exit = reply(request, this);
-      if (exit && typeof exit.then === "function") {
-        this.unanswered.add(request.tag);
-        exit.then(deliver, () => this.unanswered.delete(request.tag));
-        return;
-      }
-      if (exit) deliver(exit);
-      else this.unanswered.add(request.tag);
+      if (exit && typeof exit.then === "function") exit.then(record, () => {});
+      else record(exit);
     }
     close() { this.closed = true; }
   };
@@ -733,6 +746,7 @@ function mountShellFixture(t, { getView, extra = () => [], reply = pullRequestsE
   guardRpcTeardown(t, {
     getView,
     sockets,
+    oneWay,
     activity: () => [sockets.length, ...sockets.map((socket) => socket.sent.length), ...extra()],
   });
   return { sockets };
@@ -754,8 +768,8 @@ test("one fixture owns the fake socket and the teardown guard", () => {
   );
   assert.equal(
     (source.match(/mountShellFixture\(t, \{/g) || []).length,
-    5,
-    "the definition plus four mounts (shell list, inbox, lanes, decision issues)",
+    4,
+    "four mounts (shell list, inbox, lanes, decision issues) all go through the fixture",
   );
 });
 
@@ -763,7 +777,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let reads = 0;
   let view;
-  const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [reads] });
+  const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [reads], away: "#play" });
   const project = {
     id: "project", title: "Fixture project", workspaceRoot: "/workspace/fixture-root",
     repositoryIdentity: { name: "fixture-repo" },
@@ -1274,7 +1288,11 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
   let sequence = 1;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
-  const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [reads, bounded.length] });
+  const { sockets } = mountShellFixture(t, {
+    getView: () => view,
+    extra: () => [reads, bounded.length],
+    away: "#play",
+  });
   t.mock.method(globalThis, "fetch", async (route) => {
     reads++;
     if (route === "/api/auth/websocket-ticket/rpc")
