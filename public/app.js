@@ -719,7 +719,7 @@ function projects(selected) {
       ),
     );
     if (!selected) {
-      c.append(link("Memory", h("projects", p.id)));
+      c.append(link("Memory (this project)", h("projects", p.id)));
       continue;
     }
     const projectMemory = tag("section");
@@ -950,9 +950,17 @@ function memorySearch(container, aliases = null) {
   };
   async function run() {
     const body = { query: search.value, limit: 20 };
-    const responses = aliases
-      ? await Promise.all(aliases.map((project) => memory("search", { ...body, project })))
-      : [await memory("search", body)];
+    let responses;
+    try {
+      responses = aliases
+        ? await Promise.all(aliases.map((project) => memory("search", { ...body, project })))
+        : [await memory("search", body)];
+    } catch (error) {
+      const failure = tag("p", "Memory search failed: " + error.message);
+      failure.setAttribute("role", "alert");
+      results.replaceChildren(failure, link("Memory — all projects", h("memory")));
+      return;
+    }
     const hits = new Map();
     for (const response of responses)
       for (const hit of response.hits || [])
@@ -961,7 +969,7 @@ function memorySearch(container, aliases = null) {
     if (aliases) {
       // Recall sorts the null project first, so the first page needs only one row.
       unattributedSessions ??= memory("projects", { limit: 1 })
-        .then(({ projects }) => projects.find((project) => project.project === null)?.sessions ?? 0)
+        .then(({ projects }) => projects.find((project) => project.project === null)?.sessions ?? null)
         .catch(() => {
           unattributedSessions = undefined;
           return null;

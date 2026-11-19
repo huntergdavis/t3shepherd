@@ -95,7 +95,7 @@ async function mountQuestions(t, hash = "#questions/project") {
   const text = (element = content) =>
     Array.from(element.descendants(), (node) => node.textContent).join(" ");
   await import("../public/app.js?fixture=" + ++viewNumber);
-  return { content, workspace, notice, refresh: events.get("hashchange"), text, href, events };
+  return { content, workspace, notice, nav: elements.get("nav"), refresh: events.get("hashchange"), text, href, events };
 }
 
 test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
@@ -657,7 +657,7 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
   assertVerifiedTarget();
 });
 
-async function mountShellList(t, route, recall) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
   const project = {
@@ -671,8 +671,10 @@ async function mountShellList(t, route, recall) {
   let sequence = 1;
   let archived = false;
   t.mock.method(globalThis, "fetch", async (path, options) => {
-    if (path.startsWith("/desk/api/memory/") && recall)
-      return Response.json(recall(path, JSON.parse(options.body)));
+    if (path.startsWith("/desk/api/memory/") && recall) {
+      const result = recall(path, JSON.parse(options.body));
+      return result instanceof Response ? result : Response.json(result);
+    }
     if (path === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     assert.equal(path, "/desk/api/bootstrap");
@@ -680,11 +682,11 @@ async function mountShellList(t, route, recall) {
     return Response.json({
       paired: true,
       env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-      desk: { roles: [], host: { name: "fixture", load: 0, free: 1, total: 1 } },
+      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
       shell: {
         snapshotSequence: sequence,
         projects: [{ ...project, archivedAt }],
-        threads: [{ ...thread, archivedAt }],
+        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }],
       },
     });
   });
@@ -985,4 +987,63 @@ test("Project Memory makes no recall reads on a shell render and searches each a
   ]);
   assert.equal(view.text().match(/Scoped passage/g)?.length, 1);
   assert.equal([...view.content.descendants()].find((node) => node.textContent === "17 sessions with no project")?.href, "#memory");
+  await findControl(view.content, "Search").onclick();
+  assert.equal(reads.filter(({ path }) => path.endsWith("/projects")).length, 1);
+});
+
+test("retained Memory and Inbox routes keep the four tabs and mark Projects current", async (t) => {
+  const view = await mountShellList(t, "#memory", (path) =>
+    path.endsWith("/sessions") ? { sessions: [] } : {});
+  assert.equal(view.content.querySelector("h1")?.textContent, "Memory");
+  for (const route of ["#memory", "#inbox"]) {
+    view.href.hash = route;
+    await view.refresh();
+    const tabs = view.nav.querySelectorAll("a");
+    assert.deepEqual(tabs.map((tab) => tab.href), ["#questions", "#projects", "#workspace", "#play"]);
+    assert.deepEqual(tabs.filter((tab) => tab["aria-current"] === "page").map((tab) => tab.href), ["#projects"]);
+  }
+});
+
+for (const role of [null, "Coordinator", "vp"]) {
+  test("global project links and VP row links with binding " + (role ?? "absent"), async (t) => {
+    const roles = role ? [{ project: "project", thread: "worker", role }] : [];
+    const view = await mountShellList(t, "#projects", undefined, { roles });
+    const globalLinks = () => view.content.querySelectorAll("a").filter((anchor) =>
+      ["All threads", "Memory — all projects"].includes(anchor.textContent));
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#inbox"]);
+    view.href.hash = "#projects/project";
+    await view.refresh();
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#inbox"] : []);
+    if (role === "vp") assert.equal(globalLinks()[0].parent.querySelector("strong")?.textContent, "vp");
+  });
+}
+
+test("Projects groups unbound threads with a count and Workspace links", async (t) => {
+  const view = await mountShellList(t, "#projects", undefined, { unbound: true });
+  const heading = view.content.querySelectorAll("h2").find((node) =>
+    node.textContent === "Project not in this desk's project list (archived or removed)");
+  assert.ok(heading);
+  assert.match(view.text(heading.parent), /1 threads/);
+  assert.deepEqual(heading.parent.querySelectorAll("a").map((anchor) => [anchor.textContent, anchor.href]),
+    [["Fixture thread", "#workspace/worker"]]);
+});
+
+test("failed searches leave a persistent error and missing counts link to global Memory", async (t) => {
+  let failure = "search";
+  const view = await mountShellList(t, "#projects/project", (path) => {
+    if (path.endsWith("/" + failure)) return Response.json({ error: "Recall offline" }, { status: 503 });
+    return path.endsWith("/projects") ? { projects: [{ project: "named", sessions: 5 }] } : { hits: [] };
+  });
+  const search = findControl(view.content, "Search");
+  const globalLink = () => view.content.querySelectorAll("a").find((anchor) => anchor.textContent === "Memory — all projects");
+  await search.onclick();
+  await view.tick(7000);
+  assert.match(view.text(), /Memory search failed: Recall offline/);
+  assert.equal(globalLink()?.href, "#memory");
+  for (const mode of ["projects", "absent"]) {
+    failure = mode;
+    await search.onclick();
+    assert.doesNotMatch(view.text(), /0 sessions with no project/);
+    assert.equal(globalLink()?.href, "#memory");
+  }
 });
