@@ -10,7 +10,7 @@ import {
   questionRows,
   ref,
 } from "./project.js";
-import { api, dispatch, nativeQuestions, questionSource, readDesk, respondToQuestion, rpc } from "./t3.js";
+import { api, dispatch, nativeQuestions, questionSource, readDesk, respondToQuestion, rpc, subscribeShell } from "./t3.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
@@ -90,6 +90,7 @@ function action(label, fn) {
       feedback(e.message);
     } finally {
       b.disabled = false;
+      scheduleShellRefresh();
     }
   };
   return b;
@@ -143,6 +144,7 @@ function compose(thread) {
     select.append(o);
   }
   if (thread) select.value = thread;
+  select.dataset.initialValue = select.value;
   const form = tag("div");
   form.append(
     select,
@@ -705,6 +707,7 @@ function projects(selected) {
         o.value = t.id;
         select.append(o);
       }
+      select.dataset.initialValue = select.value;
       c.append(
         row(
           role,
@@ -993,16 +996,90 @@ function pairing() {
     ),
   );
 }
-async function refresh() {
+let stopShell, shellTimer, shellPause, shellRefreshButton;
+let shellGeneration = 0, shellDirty = false, shellReading = false;
+
+function isShellView(view) {
+  return view === "inbox" || view === "projects";
+}
+
+function shellEditorBusy() {
+  const active = document.activeElement;
+  return (
+    (content.contains(active) && active?.matches("input, textarea, select")) ||
+    Boolean(content.querySelector("button:disabled")) ||
+    [...content.querySelectorAll("input, textarea, select")].some((field) =>
+      field.value !== (field.dataset.initialValue ?? field.defaultValue),
+    )
+  );
+}
+
+function stopShellUpdates() {
+  stopShell?.();
+  stopShell = null;
+  clearTimeout(shellTimer);
+  shellTimer = null;
+  shellDirty = false;
+}
+
+function startShellUpdates(generation) {
+  shellGeneration = generation;
+  stopShell ??= subscribeShell((sequence, snapshot) => {
+    if (snapshot ? sequence === state?.sequence : sequence <= state?.sequence) return;
+    shellDirty = true;
+    scheduleShellRefresh();
+  });
+  scheduleShellRefresh();
+}
+
+function shellRefreshBlocked() {
+  const paused = shellDirty && shellEditorBusy();
+  shellPause.hidden = !paused;
+  shellRefreshButton.hidden = paused;
+  return paused;
+}
+
+function scheduleShellRefresh(delay = 500) {
+  if (shellGeneration !== version || !isShellView(scope()[0])) return;
+  if (shellRefreshBlocked() || !shellDirty || shellTimer || shellReading) return;
+  shellTimer = setTimeout(async () => {
+    shellTimer = null;
+    if (shellGeneration !== version || !isShellView(scope()[0]) || shellRefreshBlocked()) return;
+    const generation = version;
+    shellDirty = false;
+    shellReading = true;
+    try {
+      const next = await readDesk({ deferQuestions: scope()[0] === "inbox" });
+      if (generation !== version) return;
+      if (shellEditorBusy()) {
+        shellDirty = true;
+        return;
+      }
+      if (next?.sequence !== state?.sequence) await refresh(next);
+    } catch {
+      // Keep the current list on a failed background read and retry with a delay.
+      if (generation === version) shellDirty = true;
+    } finally {
+      shellReading = false;
+      scheduleShellRefresh(1500);
+    }
+  }, delay);
+}
+
+async function refresh(snapshot) {
   const generation = ++version,
     [view, id] = scope();
+  if (!isShellView(view)) stopShellUpdates();
   navBar(view);
   try {
-    const next = await readDesk({ deferQuestions: view === "inbox" || view === "questions" });
+    const next = snapshot === undefined
+      ? await readDesk({ deferQuestions: view === "inbox" || view === "questions" })
+      : snapshot;
     if (generation !== version) return;
     workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
+      stopShellUpdates();
       workspacePanel.replaceChildren();
       state = null;
       issueQueue = null;
@@ -1017,6 +1094,14 @@ async function refresh() {
       content.append(
         tag("h1", views.find((v) => v.toLowerCase() === view) || "Inbox"),
       );
+    if (isShellView(view)) {
+      shellPause = row(
+        tag("p", "Updates paused while you edit or have unsent changes."),
+        action("Refresh and discard unsent edits", refresh),
+      );
+      shellPause.hidden = true;
+      content.append(shellPause);
+    }
     if (view === "questions") return await questionView(id, generation);
     if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
       currentIssueLoad ??= ownerIssues()
@@ -1060,10 +1145,15 @@ async function refresh() {
             if (generation === version) feedback(error.message);
           });
     }
-    if (view !== "workspace" && view !== "memory")
-      content.append(row(action("Refresh", refresh)));
+    if (view !== "workspace" && view !== "memory") {
+      const button = action("Refresh", refresh);
+      content.append(row(button));
+      if (isShellView(view)) shellRefreshButton = button;
+    }
+    if (isShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;
+    stopShellUpdates();
     state = null;
     workspacePanel.hidden = true;
     content.hidden = false;
@@ -1078,5 +1168,7 @@ async function refresh() {
     );
   }
 }
-window.addEventListener("hashchange", refresh);
+window.addEventListener("hashchange", () => refresh());
+for (const event of ["input", "change", "focusout"])
+  window.addEventListener(event, () => scheduleShellRefresh());
 refresh();

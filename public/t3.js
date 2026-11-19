@@ -20,12 +20,17 @@ export async function api(path, body) {
   }
   return res.json();
 }
-export async function rpc(tag, payload) {
+async function rpcSocketUrl() {
   const { ticket } = await api("/api/auth/websocket-ticket/rpc", {});
   const url = new URL("/ws", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("wsTicket", ticket);
   url.searchParams.set("orchestrationProtocol", "2");
+  return url;
+}
+
+export async function rpc(tag, payload) {
+  const url = await rpcSocketUrl();
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     const timer = setTimeout(
@@ -74,6 +79,79 @@ export async function rpc(tag, payload) {
       finish(new Error("T3 closed the connection before confirming."));
   });
 }
+// Read-only shell stream. Reconnect with a full snapshot so changes made
+// during a disconnect do not depend on replay retention.
+export function subscribeShell(onChange) {
+  let stopped = false;
+  let socket, retryTimer, handshakeTimer;
+  let backoff = 1000;
+
+  function close() {
+    clearTimeout(handshakeTimer);
+    if (!socket) return;
+    socket.onclose = socket.onerror = socket.onopen = socket.onmessage = null;
+    socket.close();
+    socket = null;
+  }
+
+  function reconnect() {
+    clearTimeout(retryTimer);
+    close();
+    if (stopped) return;
+    retryTimer = setTimeout(connect, backoff);
+    backoff = Math.min(backoff * 2, 30000);
+  }
+
+  async function connect() {
+    try {
+      const url = await rpcSocketUrl();
+      if (stopped) return;
+      socket = new WebSocket(url);
+      handshakeTimer = setTimeout(reconnect, 15000);
+      socket.onerror = socket.onclose = reconnect;
+      socket.onopen = () => socket.send(JSON.stringify({
+        _tag: "Request", id: "1", tag: "orchestration.subscribeShell", payload: {}, headers: [],
+      }));
+      socket.onmessage = ({ data }) => {
+        try {
+          const decoded = JSON.parse(data);
+          for (const frame of Array.isArray(decoded) ? decoded : [decoded]) {
+            if (frame._tag === "Ping") {
+              socket.send(JSON.stringify({ _tag: "Pong" }));
+              continue;
+            }
+            if (frame._tag === "Defect" || frame._tag === "Exit") return reconnect();
+            if (frame._tag !== "Chunk" || String(frame.requestId) !== "1") continue;
+            clearTimeout(handshakeTimer);
+            backoff = 1000;
+            socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
+            for (const item of frame.values) {
+              if (item.kind === "snapshot") {
+                // Enrichment snapshots are partial. Their sequence can still
+                // invalidate the local list, which is reread in full.
+                onChange(item.snapshot.snapshotSequence, !item.resolvedRepositoryIdentityRoots);
+              } else if (Number.isSafeInteger(item.sequence)) {
+                onChange(item.sequence, false);
+              }
+            }
+          }
+        } catch {
+          reconnect();
+        }
+      };
+    } catch {
+      reconnect();
+    }
+  }
+
+  void connect();
+  return () => {
+    stopped = true;
+    clearTimeout(retryTimer);
+    close();
+  };
+}
+
 export const dispatch = (command) =>
   rpc("orchestration.dispatchCommand", {
     commandId: crypto.randomUUID(),

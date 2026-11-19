@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { setImmediate as settle } from "node:timers/promises";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
 class Element {
   children = [];
+  dataset = {};
+  value = "";
+  defaultValue = "";
 
   constructor(tag, text = "") {
     this.tag = tag;
@@ -27,6 +32,21 @@ class Element {
   }
 
   setAttribute(name, value) { this[name] = value; }
+  getAttribute(name) { return this[name] ?? null; }
+  addEventListener() {}
+
+  matches(selector) {
+    return selector.split(", ").some((kind) =>
+      kind === "button:disabled" ? this.tag === "button" && this.disabled :
+      kind.startsWith("#") ? this.id === kind.slice(1) : this.tag === kind,
+    );
+  }
+
+  contains(node) { return [...this.descendants()].includes(node); }
+  querySelectorAll(selector) {
+    return [...this.descendants()].slice(1).filter((node) => node.matches(selector));
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
 
   *descendants() {
     yield this;
@@ -35,18 +55,19 @@ class Element {
 }
 
 let viewNumber = 0;
-async function mountQuestions(t) {
+async function mountQuestions(t, hash = "#questions/project") {
   const content = new Element("section");
+  const workspace = new Element("section");
   const notice = new Element("p");
   const elements = new Map([
-    ["#content", content], ["#workspace", new Element("section")],
+    ["#content", content], ["#workspace", workspace],
     ["nav", new Element("nav")], ["#notice", notice],
   ]);
   const events = new Map();
   const href = {
     origin: "http://desk.test",
-    href: "http://desk.test/desk/#questions/project",
-    hash: "#questions/project",
+    href: "http://desk.test/desk/" + hash,
+    hash,
   };
   Object.assign(globalThis, {
     document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag) },
@@ -62,7 +83,7 @@ async function mountQuestions(t) {
   const text = (element = content) =>
     Array.from(element.descendants(), (node) => node.textContent).join(" ");
   await import("../public/app.js?fixture=" + ++viewNumber);
-  return { content, notice, refresh: events.get("hashchange"), text };
+  return { content, workspace, notice, refresh: events.get("hashchange"), text, href, events };
 }
 
 test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
@@ -622,4 +643,150 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
   olderResponse.resolve(null);
   await olderRetry;
   assertVerifiedTarget();
+});
+
+async function mountShellList(t, route) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets = [];
+  const project = { id: "project", title: "Fixture project" };
+  const thread = {
+    id: "worker", projectId: project.id, title: "Fixture thread",
+    updatedAt: createdAt, status: "idle",
+  };
+  let sequence = 1;
+  let archived = false;
+  t.mock.method(globalThis, "fetch", async (path) => {
+    if (path === "/api/auth/websocket-ticket/rpc")
+      return Response.json({ ticket: "fixture" });
+    assert.equal(path, "/desk/api/bootstrap");
+    const archivedAt = archived ? createdAt : null;
+    return Response.json({
+      paired: true,
+      env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+      desk: { roles: [], host: { name: "fixture", load: 0, free: 1, total: 1 } },
+      shell: {
+        snapshotSequence: sequence,
+        projects: [{ ...project, archivedAt }],
+        threads: [{ ...thread, archivedAt }],
+      },
+    });
+  });
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    sent = [];
+    constructor() {
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(message) { this.sent.push(JSON.parse(message)); }
+    close() { this.closed = true; }
+  };
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  const view = await mountQuestions(t, route);
+  await view.refresh();
+  await settle();
+  return {
+    ...view,
+    sockets,
+    advance(next, isArchived) { sequence = next; archived = isArchived; },
+    emit(item) {
+      sockets.at(-1)?.onmessage?.({
+        data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
+      });
+    },
+    async tick(ms) {
+      t.mock.timers.tick(ms);
+      await settle();
+    },
+  };
+}
+
+test("Projects removes archived rows on a shell advance and restores them after reconnect", async (t) => {
+  const view = await mountShellList(t, "#projects");
+  assert.match(view.text(), /Fixture project.*1 threads/);
+  view.advance(2, true);
+  view.emit({
+    kind: "snapshot", snapshot: { snapshotSequence: 2 },
+    resolvedRepositoryIdentityRoots: ["/fixture"],
+  });
+  await view.tick(500);
+  assert.match(view.text(), /No active T3 projects/);
+  assert.doesNotMatch(view.text(), /Fixture project/);
+  assert.equal(view.sockets[0].sent[0].tag, "orchestration.subscribeShell");
+  assert.deepEqual(view.sockets[0].sent[1], { _tag: "Ack", requestId: "1" });
+
+  view.sockets[0].onclose();
+  view.advance(3, false);
+  await view.tick(1000);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 3 } });
+  await view.tick(500);
+  assert.match(view.text(), /Fixture project.*1 threads/);
+
+  view.href.hash = "#workspace";
+  await view.refresh();
+  const frame = view.workspace.querySelector("iframe");
+  assert.ok(frame);
+  assert.ok(view.sockets.at(-1).closed);
+  view.href.hash = "#projects";
+  await view.refresh();
+  await settle();
+  view.advance(4, true);
+  view.emit({ kind: "project.updated", sequence: 4 });
+  await view.tick(500);
+  assert.match(view.text(), /No active T3 projects/);
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  view.href.hash = "#workspace";
+  await view.refresh();
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.src, "/");
+});
+
+test("Inbox shows that updates are paused while a draft is kept and applies them after it is cleared", async (t) => {
+  const view = await mountShellList(t, "#inbox");
+  const draft = view.content.querySelector("textarea");
+  assert.ok(draft);
+  draft.value = "Unsent draft";
+  view.advance(2, true);
+  view.emit({ kind: "thread.removed", sequence: 2, location: "active" });
+  await view.tick(500);
+  assert.equal(view.content.querySelector("textarea"), draft);
+  assert.equal(draft.value, "Unsent draft");
+  assert.match(view.text(), /Fixture thread/);
+  const force = findControl(view.content, "Refresh and discard unsent edits");
+  assert.ok(force && !force.parent.hidden);
+  assert.match(view.text(force.parent), /Updates paused/);
+  assert.equal(findControl(view.content, "Refresh").hidden, true);
+
+  draft.value = "";
+  view.events.get("input")?.();
+  await view.tick(500);
+  assert.match(view.text(), /There are no threads yet/);
+  assert.doesNotMatch(view.text(), /Fixture thread/);
+  assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, true);
+  view.href.hash = "#workspace";
+  await view.refresh();
+});
+
+
+test("the Inbox force-refresh control discards the draft as labelled and applies the update", async (t) => {
+  const view = await mountShellList(t, "#inbox");
+  const draft = view.content.querySelector("textarea");
+  draft.value = "Unsent draft";
+  view.advance(2, true);
+  view.emit({ kind: "thread.removed", sequence: 2, location: "active" });
+  await view.tick(500);
+  const force = findControl(view.content, "Refresh and discard unsent edits");
+  assert.ok(force && !force.parent.hidden);
+  assert.equal(view.content.querySelector("textarea"), draft);
+  await force.onclick();
+  assert.equal(view.content.querySelector("textarea"), null);
+  assert.match(view.text(), /There are no threads yet/);
+  assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, true);
+  view.href.hash = "#workspace";
+  await view.refresh();
+});
+
+test("the stylesheet keeps hidden elements hidden despite component display rules", () => {
+  const css = readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
+  assert.match(css, /(?:^|})\s*\[hidden\]\s*\{[^}]*\bdisplay:\s*none\s*!important\s*;/);
 });
