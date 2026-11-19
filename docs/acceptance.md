@@ -1,9 +1,11 @@
 # Acceptance and merge authority
 
-Owner rule, recorded on issue #22 on 2026-11-19. It applies to every change from
-that day forward. The merges before it — #15 and #24, both on 2026-11-18 — ran
-under the interim pull-based acceptance recorded on #15 and are not retroactively
-governed by this rule.
+Owner rule, recorded on issue #22 at 2026-11-19T00:50Z and restated at 01:25Z.
+It applies from that record, not from the calendar day. Three earlier merges are
+outside it and keep the shape they were given at the time: #15 and #24 (both
+2026-11-18) ran under the interim pull-based acceptance recorded on #15, and #4
+was approved twice by the reviewer app at its head under the earlier arrangement
+and merged on the shared account at 00:35Z, before this rule existed.
 
 ## The rule
 
@@ -15,6 +17,15 @@ merge it.
 Both paths require the same precondition, two independent verdicts at the pinned
 commit, and both require that commit's checks to be completed and successful
 before merging. An absent check is not a green check.
+
+The check requirement is adopted by the Coordinator on 2026-11-19 and is not part
+of the owner's recorded rule. It was adopted, rather than left as a tool-only
+safeguard, because a rule that permits merging on red pre-merge checks is worse
+than one that does not. It has no exception: a change that cannot produce a green
+check requires the owner to amend this rule, not an invented bypass. On the app
+path the check requirement is enforced by tooling; on the Coordinator fallback it
+is attested by the Coordinator, so the same sentence is not equally strong on both
+paths.
 
 The Coordinator may perform a mechanical merge on the shared account as a
 fallback, under that same two-verdict precondition and the four conditions
@@ -68,7 +79,8 @@ were merged on the shared account under the interim process.
   merge, the honest remedy is a revert commit and a recorded correction, never an
   edited history.
 - The app does not post a status check. No approval here should be read as a
-  required check.
+  required check. This is distinct from the policy precondition above, which is a
+  rule about when a merge may happen and not a GitHub status check.
 - The app may not approve a change it authored. It authors none; the tooling
   refuses the case anyway.
 - The app key stays in owner custody outside this repository with mode `0600`.
