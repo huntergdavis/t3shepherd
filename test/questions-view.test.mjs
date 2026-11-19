@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
 class Element {
   children = [];
@@ -25,7 +26,7 @@ class Element {
     this.parent.children = this.parent.children.filter((child) => child !== this);
   }
 
-  setAttribute() {}
+  setAttribute(name, value) { this[name] = value; }
 
   *descendants() {
     yield this;
@@ -36,9 +37,10 @@ class Element {
 let viewNumber = 0;
 async function mountQuestions(t) {
   const content = new Element("section");
+  const notice = new Element("p");
   const elements = new Map([
     ["#content", content], ["#workspace", new Element("section")],
-    ["nav", new Element("nav")], ["#notice", new Element("p")],
+    ["nav", new Element("nav")], ["#notice", notice],
   ]);
   const events = new Map();
   const href = {
@@ -60,7 +62,7 @@ async function mountQuestions(t) {
   const text = (element = content) =>
     Array.from(element.descendants(), (node) => node.textContent).join(" ");
   await import("../public/app.js?fixture=" + ++viewNumber);
-  return { content, refresh: events.get("hashchange"), text };
+  return { content, notice, refresh: events.get("hashchange"), text };
 }
 
 test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
@@ -144,17 +146,24 @@ function decisionIssue(number, title, body = "") {
 async function mountDecisionIssues(
   t,
   issues,
-  { failedDetail, listErrors = [], getDetail = (issue) => issue } = {},
+  {
+    failedDetail, listErrors = [], getDetail = (issue) => issue,
+    threads = [], getProjection, handleRpc, handleAnswerApi,
+  } = {},
 ) {
   const httpReads = [];
-  t.mock.method(globalThis, "fetch", async (route) => {
+  t.mock.method(globalThis, "fetch", async (route, options) => {
     httpReads.push(route);
     if (route === "/desk/api/bootstrap") return Response.json({
       paired: true,
       env: { orchestrationProtocolVersion: 2, capabilities: { issues: true } },
       desk: { roles: [{ project: "project", role: "Coordinator", thread: "bound" }] },
-      shell: { projects: [{ id: "project", title: "Project" }], threads: [] },
+      shell: { projects: [{ id: "project", title: "Project" }], threads },
     });
+    if (getProjection && route === "/api/orchestration/threads/" + threads[0]?.id)
+      return Response.json({ projection: getProjection() });
+    if (handleAnswerApi && route.startsWith("/desk/api/decision/"))
+      return handleAnswerApi(route, JSON.parse(options.body));
     if (route === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     assert.equal(route, "/desk/api/decision/read");
@@ -169,21 +178,23 @@ async function mountDecisionIssues(
     close() {}
     async send(message) {
       const { tag, payload } = JSON.parse(message);
-      assert.equal(payload.projectId, "project");
       let exit;
       if (tag === "issues.list") {
+        assert.equal(payload.projectId, "project");
         exit = { _tag: "Success", value: {
           entries: issues,
           trackers: [{ tracker: "github", configured: true }],
           errors: listErrors,
           nextCursors: {},
         } };
-      } else {
-        assert.equal(tag, "issues.detail");
+      } else if (tag === "issues.detail") {
+        assert.equal(payload.projectId, "project");
         const issue = issues.find(({ key }) => key === payload.key);
         assert.ok(issue);
         const detail = issue.key === failedDetail ? null : await getDetail(issue);
         exit = detail ? { _tag: "Success", value: detail } : { _tag: "Failure" };
+      } else {
+        exit = await handleRpc(tag, payload);
       }
       this.onmessage({ data: JSON.stringify({ _tag: "Exit", requestId: "1", exit }) });
     }
@@ -287,4 +298,198 @@ test("an older Reported needs success arriving after a newer GitHub decisions fa
   assert.ok(review && !review.hidden);
   await review.onclick();
   assert.ok(findControl(card, "Submit answer"));
+});
+
+async function mountNativeAnswer(t, responseCapability, answerReply) {
+  const { requestId, threadId } = t3Answer.request.payload;
+  const request = {
+    id: requestId, kind: "user_input", status: "pending", createdAt, responseCapability,
+  };
+  const thread = { id: threadId, projectId: "project", title: "Worker", pendingRuntimeRequest: request };
+  const commands = [];
+  const view = await mountDecisionIssues(t, [], {
+    threads: [thread],
+    getProjection: () => ({
+      thread,
+      runtimeRequests: [request],
+      turnItems: [{
+        type: "user_input_request",
+        requestId: request.id,
+        questions: [{ id: "question", question: "Proceed?" }],
+      }],
+    }),
+    handleRpc(tag, payload) {
+      commands.push({ tag, payload });
+      return answerReply;
+    },
+  });
+  const answer = [...view.content.descendants()].find((node) => node.tag === "input");
+  if (answer) answer.value = "Yes";
+  return { ...view, commands };
+}
+
+for (const responseCapability of [
+  { type: "live", providerSessionId: "provider-session" },
+  { type: "message" },
+]) {
+  test(`Questions sends a schema-valid ${responseCapability.type} answer and removes the confirmed row`, async (t) => {
+    const response = Promise.withResolvers();
+    const view = await mountNativeAnswer(t, responseCapability, response.promise);
+    const submission = findControl(view.content, "Submit answer").onclick();
+    assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+    response.resolve(t3Answer.reply.exit);
+    await submission;
+
+    // The installed websocket RPC uses OrchestrationV2Command. The
+    // provider effect generated by the server has a different schema.
+    const [{ tag, payload }] = view.commands;
+    assert.equal(view.commands.length, 1);
+    assert.equal(tag, t3Answer.request.tag);
+    assert.match(payload.commandId, /^[\da-f-]{36}$/i);
+    assert.deepEqual(payload, {
+      ...t3Answer.request.payload, commandId: payload.commandId,
+    });
+    assert.match(view.notice.textContent, /Answer submitted/);
+    assert.match(view.text(), /Native T3 requests Confirmed empty/);
+    assert.doesNotMatch(view.text(), /Proceed\?/);
+  });
+}
+
+test("Questions shows the native dispatch rejection and keeps the answer row", async (t) => {
+  const view = await mountNativeAnswer(t, { type: "live", providerSessionId: "provider-session" }, {
+    _tag: "Failure",
+    cause: [{
+      _tag: "Fail",
+      error: {
+        _tag: "OrchestrationV2DispatchCommandError",
+        message: "Provider session was not found.",
+      },
+    }],
+  });
+  const submit = findControl(view.content, "Submit answer");
+  await submit.onclick();
+  assert.match(decisionError(view.content), /Provider session was not found/);
+  assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+  assert.match(view.text(), /Proceed\?/);
+  assert.equal(submit.disabled, false);
+});
+
+test("Questions keeps the answer row if T3 returns no dispatch sequence", async (t) => {
+  const view = await mountNativeAnswer(t, { type: "live", providerSessionId: "provider-session" }, {
+    _tag: "Success", value: {},
+  });
+  await findControl(view.content, "Submit answer").onclick();
+  assert.match(decisionError(view.content), /missing or invalid dispatch sequence/);
+  assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+  assert.match(view.text(), /Proceed\?/);
+});
+
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch } = {}) {
+  const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
+  const writes = [];
+  const claims = [];
+  const view = await mountDecisionIssues(t, [issue], {
+    handleAnswerApi(route, payload) {
+      if (route.endsWith("/read")) {
+        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : null });
+      }
+      if (route.endsWith("/claim")) {
+        claims.push(payload.answer);
+        if (answerMismatch && claims.length === 1) {
+          issue.comments.push({
+            author: { login: issue.viewer },
+            body: "<!-- t3shepard-owner-answer -->\nSaved answer",
+          });
+          return Response.json(
+            { error: "An answer has already been recorded. Refresh Questions to see it." },
+            { status: 409 },
+          );
+        }
+        return Response.json({ lease: "fixture-lease" });
+      }
+      assert.equal(route, "/desk/api/decision/release");
+      if (failRelease) throw new Error("Release connection lost");
+      return Response.json({ released: true });
+    },
+    handleRpc(tag) {
+      writes.push(tag);
+      if (failComment && tag === "issues.comment")
+        return { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "Comment rejected" } }] };
+      return { _tag: "Success", value: { sequence: 42 } };
+    },
+  });
+  await findControl(view.content, "Review decision").onclick();
+  const textarea = [...view.content.descendants()].find((node) => node.tag === "textarea");
+  textarea.value = "Current answer";
+  return { ...view, claims, writes, textarea };
+}
+
+function decisionError(card) {
+  return [...card.descendants()].find((node) => node.role === "alert")?.textContent;
+}
+
+test("a confirmed GitHub decision disappears even if releasing its lease rejects", async (t) => {
+  const view = await mountDecisionAnswer(t, { failRelease: true });
+  await findControl(view.content, "Submit answer").onclick();
+  assert.ok(view.httpReads.includes("/desk/api/decision/release"));
+  assert.deepEqual(view.writes, ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
+  assert.equal(view.card("Decision answer"), undefined);
+  assert.match(view.notice.textContent, /Decision recorded and sent/);
+});
+
+test("a rejected GitHub comment keeps the decision row with a persistent error", async (t) => {
+  const view = await mountDecisionAnswer(t, { failComment: true });
+  await findControl(view.content, "Submit answer").onclick();
+  assert.ok(view.httpReads.includes("/desk/api/decision/release"));
+  assert.deepEqual(view.writes, ["issues.comment"]);
+  assert.doesNotMatch(view.notice.textContent, /Decision recorded and sent/);
+  const card = view.card("Decision answer");
+  assert.ok(card);
+  assert.match(decisionError(card), /T3 declined the request/);
+  assert.ok(findControl(card, "Finish handoff"));
+});
+
+test("an answer-mismatch 409 reveals the saved decision and lets the owner finish handoff", async (t) => {
+  const view = await mountDecisionAnswer(t, { answerMismatch: true });
+  await findControl(view.content, "Submit answer").onclick();
+  const card = view.card("Decision answer");
+  assert.ok(card);
+  assert.equal(view.textarea.value, "Saved answer");
+  assert.equal(view.textarea.readOnly, true);
+  assert.match(decisionError(card), /Finish handoff/);
+  assert.deepEqual(view.writes, []);
+  assert.doesNotMatch(view.notice.textContent, /Decision recorded and sent/);
+
+  await findControl(card, "Finish handoff").onclick();
+  assert.deepEqual(view.claims, ["Current answer", "Saved answer"]);
+  assert.deepEqual(view.writes, ["orchestration.dispatchCommand", "issues.setState"]);
+  assert.equal(view.card("Decision answer"), undefined);
+  assert.match(view.notice.textContent, /Decision recorded and sent/);
+});
+
+test("Questions keeps the captured T3 validation failure visible on the pending answer card", async (t) => {
+  const view = await mountNativeAnswer(
+    t,
+    { type: "live", providerSessionId: "provider-session" },
+    t3Answer.invalidReply.exit,
+  );
+  const submit = findControl(view.content, "Submit answer");
+  await submit.onclick();
+  const card = [...view.content.descendants()].find((node) => node.tag === "article");
+  assert.match(decisionError(card), /T3 declined the request/);
+  assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+  assert.match(view.text(), /Native T3 requests 1 unresolved/);
+  assert.equal(findControl(card, "Submit answer"), submit);
+  assert.equal(submit.disabled, false);
+});
+
+test("a not_resumable question with fields offers no inputs or submit control", async (t) => {
+  const view = await mountNativeAnswer(t, { type: "not_resumable", reason: "Session ended" });
+  const card = [...view.content.descendants()].find((node) => node.tag === "article");
+  assert.ok(card);
+  assert.match(view.text(card), /Open the request in T3/);
+  assert.ok([...card.descendants()].some((node) => node.textContent === "Open thread"));
+  assert.equal([...card.descendants()].filter((node) => node.tag === "input").length, 0);
+  assert.equal(findControl(card, "Submit answer"), undefined);
+  assert.equal(view.commands.length, 0);
 });

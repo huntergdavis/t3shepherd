@@ -10,11 +10,13 @@ export async function api(path, body) {
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    throw new Error(
+    const error = new Error(
       typeof data.error === "string"
         ? data.error
         : data.message || "Request failed (" + res.status + ").",
     );
+    error.status = res.status;
+    throw error;
   }
   return res.json();
 }
@@ -46,13 +48,21 @@ export async function rpc(tag, payload) {
         const data = JSON.parse(event.data);
         for (const frame of Array.isArray(data) ? data : [data]) {
           if (frame._tag === "Exit" && String(frame.requestId) === "1") {
-            if (frame.exit._tag === "Success") finish(null, frame.exit.value);
-            else
-              finish(
-                new Error(
-                  "T3 declined the request. Check the thread in Workspace.",
-                ),
-              );
+            if (frame.exit._tag === "Success") {
+              finish(null, frame.exit.value);
+            } else {
+              const rejectedAnswer = tag === "orchestration.dispatchCommand" &&
+                payload.type === "runtime-request.respond" &&
+                Array.isArray(frame.exit.cause)
+                ? frame.exit.cause.find(({ _tag, error }) =>
+                    _tag === "Fail" && error?._tag === "OrchestrationV2DispatchCommandError",
+                  )?.error
+                : undefined;
+              finish(new Error(
+                rejectedAnswer?.detail || rejectedAnswer?.message ||
+                "T3 declined the request. Check the thread in Workspace.",
+              ));
+            }
           }
         }
       } catch {
@@ -69,6 +79,19 @@ export const dispatch = (command) =>
     commandId: crypto.randomUUID(),
     ...command,
   });
+export async function respondToQuestion(threadId, requestId, answers) {
+  // The public command routes by thread and request. T3 translates live
+  // replies to the provider session and handles message replies internally.
+  const result = await dispatch({
+    type: "runtime-request.respond",
+    threadId,
+    requestId,
+    answers,
+  });
+  if (!Number.isSafeInteger(result?.sequence) || result.sequence < 0)
+    throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
+}
+
 export function requestsFor(thread, projection) {
   const items = new Map(
     projection.turnItems
@@ -83,8 +106,10 @@ export function requestsFor(thread, projection) {
       createdAt: r.createdAt,
       fields: items.get(r.id)?.questions || [],
       nativeOnly:
-        r.responseCapability?.type === "not_resumable" ||
-        items.get(r.id)?.questionAnswer != null,
+        !(
+          r.responseCapability?.type === "message" ||
+          (r.responseCapability?.type === "live" && r.responseCapability.providerSessionId)
+        ) || items.get(r.id)?.questionAnswer != null,
     }));
 }
 export function questionSource(entries = [], errors = []) {
