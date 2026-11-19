@@ -20,6 +20,7 @@ export const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals (
   request TEXT,
   decision TEXT NOT NULL,
   outcome TEXT NOT NULL,
+  attempt TEXT,
   detail TEXT
 )`;
 
@@ -105,8 +106,8 @@ export async function dispatchOverT3(t3, cookie, command, timeoutMs = 8000) {
 export function createApprovals({ db, dispatch, now = () => new Date().toISOString() }) {
   db.exec(APPROVAL_SCHEMA);
   const insert = db.prepare(
-    `INSERT INTO approvals(decided_at,actor,source,project,thread,request,decision,outcome,detail)
-     VALUES(?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO approvals(decided_at,actor,source,project,thread,request,decision,outcome,attempt,detail)
+     VALUES(?,?,?,?,?,?,?,?,?,?)`,
   );
   const record = (row) =>
     Number(
@@ -119,9 +120,14 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         row.request ?? null,
         row.decision,
         row.outcome,
+        row.attempt ?? null,
         row.detail ?? null,
       ).lastInsertRowid,
     );
+
+  // One decision per request at a time: a second tab or a replayed POST while a
+  // dispatch is in flight is refused here rather than left to T3 to reject.
+  const inFlight = new Set();
 
   return {
     // `scope` is the acting identity's project scope (a Set, or a function
@@ -151,6 +157,11 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         );
       if (!base.thread || !base.request)
         return refuse("A thread id and a request id are required.");
+      const key = base.thread + ":" + base.request;
+      if (inFlight.has(key))
+        return refuse(
+          "A decision for this request is already in flight; its outcome is recorded when it settles.",
+        );
 
       let thread;
       try {
@@ -166,13 +177,33 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
       if (!thread)
         return refuse("That thread is not in this desk's thread list.");
       const project = thread.projectId ?? null;
-      const allowed = typeof scope === "function" ? await scope() : scope;
+      let allowed;
+      try {
+        allowed = typeof scope === "function" ? await scope() : scope;
+      } catch (error) {
+        // The scope read is a live T3 call; an outage here must still be audited.
+        const detail =
+          "Could not confirm the acting identity's project scope: " +
+          (error?.message || "unknown error");
+        return {
+          outcome: "failed",
+          detail,
+          project,
+          auditId: record({ ...base, project, outcome: "failed", detail }),
+        };
+      }
       if (!project || !(allowed instanceof Set) || !allowed.has(project))
         return refuse(
           "That thread's project is outside the acting identity's project scope.",
           project,
         );
 
+      // The intent row is written before the dispatch, so an action that happened
+      // can never be missing from the trail; the outcome row follows it and both
+      // carry the attempt id. Append-only: no row is ever updated.
+      const attempt = randomUUID();
+      record({ ...base, project, outcome: "dispatching", attempt });
+      inFlight.add(key);
       const command = {
         type: "runtime-request.respond",
         commandId: randomUUID(),
@@ -187,11 +218,13 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
           outcome: "accepted",
           decision,
           project,
+          attempt,
           sequence,
           auditId: record({
             ...base,
             project,
             outcome: "accepted",
+            attempt,
             detail: sequence === null ? null : "sequence " + sequence,
           }),
         };
@@ -201,8 +234,11 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
           outcome: "failed",
           detail,
           project,
-          auditId: record({ ...base, project, outcome: "failed", detail }),
+          attempt,
+          auditId: record({ ...base, project, outcome: "failed", attempt, detail }),
         };
+      } finally {
+        inFlight.delete(key);
       }
     },
     recent(limit = 20) {
