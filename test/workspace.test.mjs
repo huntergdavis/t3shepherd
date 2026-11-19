@@ -47,3 +47,33 @@ test("untrusted thread ids stay in one same-origin path segment", () => {
     assert.equal(url.search + url.hash, "", id);
   }
 });
+
+function assertResolvedWorkspaceRoot(path) {
+  const origin = "https://desk.example";
+  const iframe = new URL(path, origin);
+  const anchor = new URL(origin + path);
+  assert.equal(iframe.href, origin + "/");
+  assert.equal(anchor.href, iframe.href);
+}
+
+test("an unsafe workspace path resolves the iframe and anchor to the desk root", () => {
+  for (const path of ["//evil.example", "/\\evil.example", "/env//thread", "/env/", "https://evil.example"]) {
+    assertResolvedWorkspaceRoot(workspaceRoute(null, path, "/env/old").path);
+    assertResolvedWorkspaceRoot(workspaceRoute(null, null, path).path);
+    assertResolvedWorkspaceRoot(workspaceRoute(path, "/env/current", "/env/old").path);
+  }
+});
+
+test("a missing environment ID resolves the iframe and anchor to the desk root", () => {
+  for (const id of ["", null, undefined]) {
+    const requested = workspaceThreadPath(id, "thread");
+    assertResolvedWorkspaceRoot(workspaceRoute(requested, "/env/current", "/env/old").path);
+  }
+});
+
+test("an empty or missing thread ID resolves the iframe and anchor to the desk root", () => {
+  for (const id of ["", null, undefined]) {
+    const requested = workspaceThreadPath("env", id);
+    assertResolvedWorkspaceRoot(workspaceRoute(requested, "/env/current", "/env/old").path);
+  }
+});

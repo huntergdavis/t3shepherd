@@ -69,10 +69,10 @@ const row = (...nodes) => {
 const h = (view, id = "") =>
   "#" + view + (id ? "/" + encodeURIComponent(id) : "");
 function scope() {
-  const [view = "inbox", id = ""] = (location.hash.slice(1) || "inbox").split(
+  const [view = "inbox", id] = (location.hash.slice(1) || "inbox").split(
     "/",
   );
-  return [view, decodeURIComponent(id)];
+  return [view, decodeURIComponent(id ?? ""), id !== undefined];
 }
 function feedback(text) {
   notice.textContent = text;
@@ -857,7 +857,7 @@ function liveWorkspacePath(frame) {
 function workspace(id) {
   let frame = workspacePanel.querySelector("iframe");
   let openLink = workspacePanel.querySelector("#workspace-external");
-  const requested = id ? workspaceThreadPath(state.env.environmentId, id) : null;
+  const requested = id === null ? null : workspaceThreadPath(state.env.environmentId, id);
   const route = workspaceRoute(
     requested,
     frame && liveWorkspacePath(frame),
@@ -1068,7 +1068,7 @@ function scheduleShellRefresh(delay = 500) {
 
 async function refresh(snapshot) {
   const generation = ++version,
-    [view, id] = scope();
+    [view, id, hasId] = scope();
   if (!isShellView(view)) stopShellUpdates();
   navBar(view);
   try {
@@ -1118,7 +1118,7 @@ async function refresh(snapshot) {
       if (generation !== version) return;
     }
     if (view === "projects") projects(id);
-    else if (view === "workspace") workspace(id);
+    else if (view === "workspace") workspace(hasId ? id : null);
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {
       content.append(
