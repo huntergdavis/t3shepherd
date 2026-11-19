@@ -5,6 +5,7 @@
 // granted outside a deliberate press. Every attempt - accepted, refused or
 // failed - writes exactly one audit row, so there is no unaudited path here.
 import { randomUUID } from "node:crypto";
+import { confirmationSequence } from "./public/confirmation.js";
 
 // Only per-request decisions. `acceptForSession` and `acceptAlways` are a
 // different decision and must never leave this surface.
@@ -216,7 +217,20 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
             },
             cookie,
           );
-          const sequence = Number.isSafeInteger(result?.sequence) ? result.sequence : null;
+          const sequence = confirmationSequence(result);
+          if (sequence === null) {
+            // A Success Exit without a sequence is not evidence that anything ran.
+            const detail =
+              "T3 answered without a valid dispatch sequence; the decision is not confirmed and the request may still be pending. Check the thread in T3.";
+            return {
+              outcome: "failed",
+              detail,
+              project,
+              attempt,
+              sequence: null,
+              auditId: record({ ...base, project, outcome: "failed", attempt, detail }),
+            };
+          }
           return {
             outcome: "accepted",
             decision,
@@ -228,7 +242,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
               project,
               outcome: "accepted",
               attempt,
-              detail: sequence === null ? null : "sequence " + sequence,
+              detail: "sequence " + sequence,
             }),
           };
         } catch (error) {

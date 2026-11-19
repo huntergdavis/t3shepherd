@@ -1097,7 +1097,7 @@ async function mountApproval(t, { respond } = {}) {
     if (route === "/desk/api/approval")
       return respond
         ? respond(calls.at(-1).body)
-        : Response.json({ outcome: "accepted", auditId: 41, decision: calls.at(-1).body.decision });
+        : Response.json({ outcome: "accepted", auditId: 41, decision: calls.at(-1).body.decision, sequence: 12 });
     throw new Error("unexpected fetch: " + route);
   });
   const view = await mountQuestions(t, "#questions");
@@ -1171,6 +1171,20 @@ test("a refused decision keeps the card and shows a persistent alert", async (t)
   );
   assert.ok(findControl(view.card, "Approve this request"), "the card and its controls stay");
   assert.doesNotMatch(view.text(view.card), /Approved just now/);
+});
+
+test("a reply without a dispatch sequence does not claim approval on the card", async (t) => {
+  const view = await mountApproval(t, {
+    respond: (body) =>
+      Response.json({ outcome: "accepted", auditId: 41, decision: body.decision }),
+  });
+  await findControl(view.card, "Approve this request").onclick();
+  assert.doesNotMatch(view.text(view.card), /Approved just now/);
+  assert.match(view.text(view.card), /T3 did not confirm the decision/);
+  assert.ok(
+    findControl(view.card, "Approve this request"),
+    "the card keeps its controls so the owner can retry or open T3",
+  );
 });
 
 test("re-rendering Questions changes no pending approval and sends nothing", async (t) => {

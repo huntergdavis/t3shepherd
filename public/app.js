@@ -14,6 +14,7 @@ import {
   api, dispatch, nativeQuestions, NATIVE_QUESTIONS_DEADLINE_MS, questionSource,
   readDesk, respondToQuestion, rpc, subscribeShell,
 } from "./t3.js";
+import { confirmationSequence } from "./confirmation.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
@@ -619,6 +620,15 @@ function nativeQuestionCard(q, c, onAnswered) {
             requestId: q.id,
             decision,
           });
+          if (confirmationSequence(result) === null) {
+            // The server writes `failed` for this shape; if it ever answers 2xx
+            // without a sequence, the desk still must not claim approval.
+            problem.textContent =
+              "T3 did not confirm the decision: " +
+              (result?.detail || "the reply carried no dispatch sequence.") +
+              " Check the thread in T3.";
+            return;
+          }
           done.textContent =
             (decision === "accept" ? "Approved" : "Denied") +
             " just now · audit " +

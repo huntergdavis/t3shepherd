@@ -188,6 +188,38 @@ test("a second decision for the same request while one is in flight is refused, 
   assert.equal(later.length, 1);
 });
 
+test("a Success reply without a valid sequence is recorded as failed, never accepted", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  const dispatched = [];
+  const approvals = createApprovals({
+    db,
+    now: () => "2026-11-19T10:00:00.000Z",
+    dispatch: async (command) => {
+      dispatched.push(command);
+      return {}; // a Success Exit whose payload carries no sequence
+    },
+  });
+  const result = await approvals.decide({
+    actor: "owner-desk-session",
+    source: "desk-approval",
+    cookie: "cookie=owner",
+    threadId: "worker",
+    requestId: "request-1",
+    decision: "accept",
+    scope: new Set(["project"]),
+    resolveThread: async () => thread,
+  });
+  assert.equal(result.outcome, "failed");
+  assert.equal(result.sequence, null);
+  assert.match(result.detail, /without a valid dispatch sequence/);
+  assert.equal(dispatched.length, 1, "the command was sent once");
+  const rows = db.prepare("SELECT outcome, detail FROM approvals ORDER BY id").all();
+  assert.deepEqual(rows.map((row) => row.outcome), ["dispatching", "failed"]);
+  assert.ok(!rows.some((row) => row.outcome === "accepted"), "no accepted row exists");
+  assert.match(rows[1].detail, /without a valid dispatch sequence/);
+  assert.equal(result.auditId, 2);
+});
+
 test("a second decision while the first is still resolving the thread is refused", async (t) => {
   // The resolver and the scope read are live T3 calls. A guard claimed only around
   // the dispatch lets two presses both pass the check during that window.
