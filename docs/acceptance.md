@@ -17,18 +17,19 @@ records a GitHub APPROVE that **counts as project acceptance** for that commit a
 may merge it.
 
 *Independent* means each reviewer is a distinct agent lane that neither authored
-nor modified the change under review, and neither reviewer is the lane that
-records or merges the outcome. The author of a change may not be one of its two
-reviewers.
+nor modified the change under review — distinct from each other and from the
+authoring lane — and neither reviewer is the lane that records or merges the
+outcome. The author of a change may not be one of its two reviewers.
 
 Both paths require the same precondition, two independent verdicts at the pinned
 commit, and both require that commit's checks to be completed and successful
 before merging. An absent check is not a green check.
 
 The check requirement is adopted by the Coordinator on 2026-11-19 and is not part
-of the owner's recorded rule. It was adopted, rather than left as a tool-only
-safeguard, because a rule that permits merging on red pre-merge checks is worse
-than one that does not. It has no exception: a change that cannot produce a green
+of the owner's recorded rule; the adoption is recorded in the acceptance evidence
+on PR #29. It was adopted, rather than left as a tool-only safeguard, because a
+rule that permits merging on red pre-merge checks is worse than one that does
+not. It has no exception: a change that cannot produce a green
 check requires the owner to amend this rule, not an invented bypass. On the app
 path the check requirement is enforced by tooling; on the Coordinator fallback it
 is attested by the Coordinator, so the same sentence is not equally strong on both
@@ -37,10 +38,13 @@ paths.
 The Coordinator may perform a mechanical merge on the shared account as a
 fallback, under that same two-verdict precondition and the four conditions
 recorded for #15: a merge commit, an evidence-citing note, no approval claim, and
-the post-merge `main` CI result reported. On this path the Coordinator performing
-the merge must not be the author of the change and must not have authored either
-verdict, so no single actor both attests and merges. The acting Coordinator is the
-lane the owner or VP has assigned to this project; the role is never self-assumed.
+the post-merge `main` CI result reported.
+
+On either path the acting Coordinator is the lane the owner or VP has assigned to
+this project; the role is never self-assumed. No single actor both supplies a
+verdict and records or performs the merge: on the fallback the Coordinator
+performing the merge must not be the author of the change and must not have
+supplied either verdict.
 
 The Coordinator records the two verdicts as the reviewers gave them, quoting their
 thread references in the approval body. Tooling transcribes that attestation; it
@@ -76,7 +80,7 @@ were merged on the shared account under the interim process.
 - The post-merge `main` CI run, reported as the merge's acceptance evidence. The
   same-day repair-or-revert rule for a red result is adopted by the Coordinator on
   2026-11-19, alongside the check requirement, and is not part of the owner's
-  recorded rule.
+  recorded rule; the adoption is recorded in the acceptance evidence on PR #29.
 - The record itself, in a place a later reader can find: the PR review body or the
   issue comment that cites both verdicts, their threads and the commit. A pinned
   commit that moves voids both verdicts and restarts the review; nothing here
@@ -108,8 +112,11 @@ were merged on the shared account under the interim process.
   change takes the Coordinator fallback under the same two-verdict precondition,
   and the record then carries no app identity and must say so.
 - If the two reviewers disagree, or one holds with a blocking finding, there is no
-  acceptance. Disagreement is resolved by the reviewers re-examining the change at
-  the same commit, never by counting one verdict as enough.
+  acceptance. Disagreement is resolved by re-examination at the same commit, never
+  by counting one verdict as enough, and only the reviewer who gave a hold may
+  convert it to a pass — at the same commit, with its notes then travelling as
+  recorded evidence gaps. A reviewer whose findings are all non-blocking gives a
+  pass with notes; that is a pass, not a hold.
 - There is no second human account and there will not be one. Independence comes
   from two independent agent reviewers; the app supplies a distinct identity that
   records their outcome and merges.
