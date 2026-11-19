@@ -579,6 +579,11 @@ function nativeQuestionCard(q, c, onAnswered) {
     c.append(tag("h2", "Native approval"), link("Review approval in T3", h("workspace", q.thread.id)));
     return;
   }
+  const threadLink = link("Open thread", h("workspace", q.thread.id));
+  if (q.nativeOnly || !q.fields.length) {
+    c.append(tag("p", "Open the request in T3 to review the available actions."), threadLink);
+    return;
+  }
   const form = tag("form");
   c.append(form);
   const fields = [];
@@ -605,32 +610,36 @@ function nativeQuestionCard(q, c, onAnswered) {
     fields.push({ field, choices, custom });
     form.append(box);
   }
-  if (!q.nativeOnly && fields.length)
-    form.append(
-      action("Submit answer", async () => {
-        const answers = {};
-        for (const { field, choices, custom } of fields) {
-          const selected = choices.filter((x) => x.checked).map((x) => x.value);
-          const value = custom?.value.trim();
-          if (value && selected.length && !field.multiSelect)
-            throw new Error("Choose an option or enter a custom answer.");
-          if (value) selected.push(value);
-          if (field.required !== false && !selected.length)
-            throw new Error("Answer " + field.question);
-          if (selected.length)
-            answers[field.id] = field.multiSelect ? selected : selected[0];
-        }
+  const problem = tag("p");
+  problem.setAttribute("role", "alert");
+  form.append(
+    action("Submit answer", async () => {
+      const answers = {};
+      for (const { field, choices, custom } of fields) {
+        const selected = choices.filter((x) => x.checked).map((x) => x.value);
+        const value = custom?.value.trim();
+        if (value && selected.length && !field.multiSelect)
+          throw new Error("Choose an option or enter a custom answer.");
+        if (value) selected.push(value);
+        if (field.required !== false && !selected.length)
+          throw new Error("Answer " + field.question);
+        if (selected.length)
+          answers[field.id] = field.multiSelect ? selected : selected[0];
+      }
+      problem.textContent = "";
+      try {
         await respondToQuestion(q.thread.id, q.id, answers);
-        feedback("Answer submitted");
-        await onAnswered();
-      }),
-    );
-  else
-    c.append(
-      tag("p", "Open the request in T3 to review the available actions."),
-    );
+      } catch (error) {
+        problem.textContent = error.message;
+        return;
+      }
+      feedback("Answer submitted");
+      await onAnswered();
+    }),
+  );
+  form.append(problem);
   form.onsubmit = (e) => e.preventDefault();
-  c.append(link("Open thread", h("workspace", q.thread.id)));
+  c.append(threadLink);
 }
 function projects(selected) {
   if (selected) content.append(link("All projects", h("projects")));

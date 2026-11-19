@@ -89,7 +89,7 @@ export async function respondToQuestion(threadId, requestId, answers) {
     answers,
   });
   if (!Number.isSafeInteger(result?.sequence) || result.sequence < 0)
-    throw new Error("T3 did not confirm the answer. Check the thread in Workspace.");
+    throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
 }
 
 export function requestsFor(thread, projection) {

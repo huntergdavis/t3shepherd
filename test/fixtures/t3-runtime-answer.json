@@ -1,0 +1,54 @@
+{
+  "provenance": {
+    "capturedAt": "2026-11-19T01:54:29.148Z",
+    "build": "t3 v0.1.11-nightly.20261117.4851",
+    "method": "Loopback disposable T3 base directory with PATH=/usr/bin:/bin. Created project and idle thread through public RPC, seeded a synthetic message-capability input request and its turn item in the disposable SQLite projection, sent the answer through the public WebSocket RPC, and verified resolved status using the public thread projection. The negative probe substitutes providerSessionId for threadId."
+  },
+  "request": {
+    "tag": "orchestration.dispatchCommand",
+    "payload": {
+      "type": "runtime-request.respond",
+      "commandId": "fixture-answer",
+      "threadId": "fixture-thread",
+      "requestId": "fixture-request",
+      "answers": {
+        "question": "Yes"
+      }
+    }
+  },
+  "reply": {
+    "_tag": "Exit",
+    "requestId": "1",
+    "exit": {
+      "_tag": "Success",
+      "value": {
+        "sequence": 12
+      }
+    }
+  },
+  "invalidRequest": {
+    "tag": "orchestration.dispatchCommand",
+    "payload": {
+      "type": "runtime-request.respond",
+      "commandId": "fixture-validation",
+      "requestId": "fixture-request",
+      "answers": {
+        "question": "Yes"
+      },
+      "providerSessionId": "fixture-session"
+    }
+  },
+  "invalidReply": {
+    "_tag": "Exit",
+    "requestId": "1",
+    "exit": {
+      "_tag": "Failure",
+      "cause": [
+        {
+          "_tag": "Die",
+          "defect": "Missing key\n  at [\"threadId\"]"
+        }
+      ]
+    }
+  }
+}
