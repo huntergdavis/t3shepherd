@@ -790,3 +790,45 @@ test("the stylesheet keeps hidden elements hidden despite component display rule
   const css = readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
   assert.match(css, /(?:^|})\s*\[hidden\]\s*\{[^}]*\bdisplay:\s*none\s*!important\s*;/);
 });
+
+test("a hung native Questions load shows a timeout and Retry restores the approval row", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const approval = { id: "request", kind: "permission", status: "pending", createdAt };
+  const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
+  const started = Promise.withResolvers();
+  const hungProjection = new Promise(() => {});
+  let retrySucceeds = false;
+  t.mock.method(globalThis, "fetch", async (route) => {
+    if (route === "/desk/api/bootstrap") {
+      return Response.json({
+        paired: true,
+        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        desk: { roles: [] },
+        shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
+      });
+    }
+    assert.equal(route, "/api/orchestration/threads/worker");
+    started.resolve();
+    if (!retrySucceeds) return hungProjection;
+    return Response.json({ projection: { thread, runtimeRequests: [approval], turnItems: [] } });
+  });
+  const view = await mountQuestions(t);
+  const rendering = view.refresh();
+  await started.promise;
+  await settle();
+  assert.match(view.text(), /Native T3 requests Loading/);
+  t.mock.timers.tick(15000);
+  await settle();
+
+  assert.match(view.text(), /Native T3 requests Unavailable/);
+  assert.match(view.text(), /Native T3 requests timed out after 15 seconds/);
+  assert.doesNotMatch(view.text(), /Native T3 requests Loading/);
+  await rendering;
+  const retry = findControl(view.content, "Retry Native T3 requests");
+  assert.ok(retry && !retry.hidden && !retry.disabled);
+  retrySucceeds = true;
+  await retry.onclick();
+  assert.match(view.text(), /Native T3 requests 1 unresolved/);
+  assert.match(view.text(), /Native approval/);
+  assert.doesNotMatch(view.text(), /timed out/);
+});
