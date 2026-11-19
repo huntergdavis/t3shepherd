@@ -134,12 +134,11 @@ async function api(req, res, route) {
         repo?.canonicalKey ?? null,
       );
     }
-    const refreshIdentities =
-      new URL(req.url, local).searchParams.get("providers") === "refresh";
     const referenced = (shell.threads || []).map((t) => t.providerInstanceId);
-    const identities = refreshIdentities
-      ? await providerIdentities.refresh(sessionHeaders.cookie, referenced)
-      : await providerIdentities.read(sessionHeaders.cookie, referenced);
+    const identities = await providerIdentities.read(
+      sessionHeaders.cookie,
+      referenced,
+    );
     return json(res, {
       paired: true,
       desk: {
@@ -196,6 +195,16 @@ async function api(req, res, route) {
       sequence: result.sequence ?? null,
       detail: result.detail ?? null,
       ...(result.outcome === "accepted" ? {} : { error: result.detail }),
+    });
+  }
+  if (route === "bootstrap" && input?.refresh === true) {
+    // Same gate as every other desk write (owner session, same origin, JSON).
+    // No entries in the response: the next bootstrap sends the shell's instances.
+    const refreshed = await providerIdentities.refresh(sessionHeaders.cookie);
+    return json(res, {
+      refreshed: true,
+      identitiesCheckedAt: refreshed.checkedAt,
+      identitiesError: refreshed.error || null,
     });
   }
   if (route.startsWith("decision/")) {

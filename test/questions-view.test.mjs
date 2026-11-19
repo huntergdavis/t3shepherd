@@ -1622,8 +1622,10 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   const fetches = [];
   let sequence = 1;
   const projects = [{ id: "project", title: "Fixture project" }];
-  t.mock.method(globalThis, "fetch", async (path) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, options = {}) => {
     fetches.push(path);
+    calls.push({ path, method: options.method || "GET" });
     if (path === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
     assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
     return Response.json({
@@ -1653,6 +1655,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   return {
     ...view,
     fetches,
+    calls,
     sockets,
     advance(next) { sequence = next; },
     emit(item) {
@@ -1686,8 +1689,18 @@ test("Projects shows role, agent, model, effort key and runtime mode for a lane"
   // Only the first pair is in the row body; the rest live in the raw title.
   assert.doesNotMatch(view.text(line), /serviceTier/);
   assert.equal(line.getAttribute("title"), "Options: thinking=high serviceTier=default");
-  // The one explicit refresh exists; its request is asserted below without a render.
-  assert.ok(findControl(view.content, "Refresh agent names"));
+  // The control is wired: pressing it re-projects through the gated POST, then
+  // re-reads the bootstrap. Paused? No draft here, so the render is synchronous.
+  view.calls.length = 0;
+  await findControl(view.content, "Refresh agent names").onclick();
+  await settle();
+  assert.deepEqual(
+    view.calls
+      .filter((call) => call.path === "/desk/api/bootstrap")
+      .map((call) => call.method),
+    ["POST", "GET"],
+    "the control asks the desk to re-project, then re-reads the filtered projection",
+  );
 });
 
 test("Inbox shows the lane identity from the bootstrap payload with no extra read", async (t) => {
@@ -1720,6 +1733,9 @@ test("the workspace row shows the lane identity and leaves the iframe alone", as
   assert.ok(identity, "the workspace row is rendered");
   assert.match(view.text(identity), /Pilot Pi \(pi\)/);
   assert.match(view.text(identity), /thinking=high/);
+  // Folded into the existing link row: the panel still holds exactly row + iframe.
+  assert.equal(view.workspace.children.length, 2, "no new block above the iframe");
+  assert.equal(view.workspace.children[1].tag, "iframe");
   assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"]);
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame, "the iframe element is kept");
@@ -1763,10 +1779,10 @@ test("the lane link is same-origin, uses the workspace path and opens a new tab"
   assert.equal(link.rel, "noopener noreferrer");
 });
 
-test("the explicit agent-name refresh is one bootstrap read with a re-project flag", async (t) => {
-  const paths = [];
-  t.mock.method(globalThis, "fetch", async (path) => {
-    paths.push(path);
+test("the explicit agent-name refresh is a same-origin POST, then the normal bootstrap", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, options = {}) => {
+    calls.push({ path, method: options.method || "GET", body: options.body });
     return Response.json({
       paired: true,
       env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
@@ -1776,14 +1792,15 @@ test("the explicit agent-name refresh is one bootstrap read with a re-project fl
   });
   const plain = await readDesk();
   const forced = await readDesk({ refreshProviders: true });
-  assert.deepEqual(paths, [
-    "/desk/api/bootstrap",
-    "/desk/api/bootstrap?providers=refresh",
+  assert.deepEqual(calls, [
+    { path: "/desk/api/bootstrap", method: "GET", body: undefined },
+    { path: "/desk/api/bootstrap", method: "POST", body: JSON.stringify({ refresh: true }) },
+    { path: "/desk/api/bootstrap", method: "GET", body: undefined },
   ]);
   assert.equal(plain.sequence, 7);
   assert.equal(forced.sequence, 7);
   assert.ok(
-    !paths.some((path) => path.includes("getSettings")),
+    !calls.some((call) => call.path.includes("getSettings")),
     "the browser never calls the T3 settings RPC itself",
   );
 });

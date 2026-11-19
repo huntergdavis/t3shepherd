@@ -95,15 +95,17 @@ export function createProviderIdentities({
   timeoutMs = 2000,
   request = (cookie) => readSettingsOverT3(t3, cookie, timeoutMs),
 } = {}) {
-  let cache = { entries: {}, checkedAt: null };
+  // `attempted` remembers ids this projection already tried to resolve, so an
+  // instance settings never lists (a retired provider, a deleted instance) is
+  // asked about once and then treated as absent - not once per bootstrap.
+  let cache = { entries: {}, attempted: new Set(), checkedAt: null };
   let pending;
 
   // Only the instances the shell names leave the server, never the whole settings map.
   const pick = (ids) => {
-    if (!ids) return cache;
     const entries = {};
-    for (const id of ids) if (cache.entries[id]) entries[id] = cache.entries[id];
-    return { ...cache, entries };
+    if (ids) for (const id of ids) if (cache.entries[id]) entries[id] = cache.entries[id];
+    return { entries, checkedAt: cache.checkedAt, error: cache.error || null };
   };
 
   async function refresh(cookie, ids = null) {
@@ -111,6 +113,7 @@ export function createProviderIdentities({
       .then((settings) => {
         cache = {
           entries: project(settings),
+          attempted: new Set(),
           checkedAt: new Date().toISOString(),
           error: null,
         };
@@ -125,16 +128,21 @@ export function createProviderIdentities({
         pending = null;
       });
     await pending;
+    // Whichever ids this call asked for and settings could not name are remembered;
+    // an explicit refresh clears that memory so a fixed instance is picked up.
+    for (const id of ids || []) if (!cache.entries[id]) cache.attempted.add(id);
     return pick(ids);
   }
 
   return {
     current: () => cache,
-    // Serve the cache unless it cannot answer for the instances the shell names
-    // (a new provider instance is the one case that must re-project).
+    // Serve the cache unless it cannot answer for an instance the shell names and
+    // has not already tried.
     async read(cookie, referenced) {
       const ids = [...new Set((referenced || []).filter(Boolean))];
-      const covered = ids.every((id) => cache.entries[id]);
+      const covered = ids.every(
+        (id) => cache.entries[id] || cache.attempted.has(id),
+      );
       if (cache.checkedAt && covered) return pick(ids);
       return refresh(cookie, ids);
     },

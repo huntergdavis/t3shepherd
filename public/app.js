@@ -1294,9 +1294,11 @@ function workspace(id) {
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, syncLink);
     frame.src = route.path;
-    const identity = tag("section", "", "lane-row");
+    // Folded into the existing link row: no new block above the iframe, so the
+    // geometry #15/#33/#39 verified against does not move.
+    const identity = tag("span", "", "lane-inline");
     identity.id = "workspace-identity";
-    workspacePanel.append(identity, row(openLink), frame);
+    workspacePanel.append(row(openLink, identity), frame);
   } else if (route.load) {
     frame.src = route.path;
   }

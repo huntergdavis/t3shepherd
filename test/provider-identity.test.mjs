@@ -105,3 +105,29 @@ test("an instance missing from the cache is reported as absent, not guessed", as
   const { entries } = await identities.read("cookie=1", ["ghost-instance"]);
   assert.deepEqual(entries, {});
 });
+
+test("an instance settings never lists is attempted once across repeated bootstraps", async (t) => {
+  const { identities, requests } = newIdentities(t);
+  for (let boot = 0; boot < 4; boot++)
+    await identities.read("cookie=1", ["pilot-pi", "deleted-instance"]);
+  assert.equal(requests.length, 1, "one settings read for four bootstraps");
+  const last = await identities.read("cookie=1", ["pilot-pi", "deleted-instance"]);
+  assert.equal(last.entries["pilot-pi"].displayName, "Pilot Pi");
+  assert.equal(last.entries["deleted-instance"], undefined, "still absent, still not guessed");
+});
+
+test("a fixed instance is picked up by an explicit refresh after an absent attempt", async (t) => {
+  let known = false;
+  const { identities, requests } = newIdentities(t, () => {
+    const base = settings();
+    if (known) base.providerInstances["deleted-instance"] = { driver: "pi", displayName: "Restored" };
+    return base;
+  });
+  await identities.read("cookie=1", ["deleted-instance"]);
+  await identities.read("cookie=1", ["deleted-instance"]);
+  assert.equal(requests.length, 1, "the absent attempt is not retried implicitly");
+  known = true;
+  const refreshed = await identities.refresh("cookie=1", ["deleted-instance"]);
+  assert.equal(requests.length, 2);
+  assert.equal(refreshed.entries["deleted-instance"].displayName, "Restored");
+});

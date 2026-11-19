@@ -204,6 +204,17 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       decision: "acceptForSession",
       outcome: "refused",
     });
+    // The one explicit re-projection is a write, so it carries the same gate as
+    // every other desk write: same origin and JSON, not a bare navigation.
+    const refreshBootstrap = (headers = {}) =>
+      fetch(origin + "/desk/api/bootstrap", {
+        method: "POST",
+        headers: { cookie: "paired", "content-type": "application/json", ...headers },
+        body: JSON.stringify({ refresh: true }),
+      });
+    assert.equal((await refreshBootstrap()).status, 403);
+    assert.equal((await refreshBootstrap({ origin: "http://other.invalid" })).status, 403);
+    assert.equal((await refreshBootstrap({ "content-type": "text/plain" })).status, 403);
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
         method: "POST",

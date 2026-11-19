@@ -250,9 +250,10 @@ export async function nativeQuestions(threads, project, get = api) {
 }
 
 export async function readDesk({ deferQuestions = false, refreshProviders = false } = {}) {
-  const { paired, shell, desk, env } = await api(
-    "/desk/api/bootstrap" + (refreshProviders ? "?providers=refresh" : ""),
-  );
+  // The explicit re-projection is a same-origin POST, like every other desk write;
+  // the bootstrap that follows sends the projection filtered to the shell's instances.
+  if (refreshProviders) await api("/desk/api/bootstrap", { refresh: true });
+  const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
   if (!paired) return null;
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");
