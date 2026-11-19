@@ -596,7 +596,46 @@ function nativeQuestionCard(q, c, onAnswered) {
   c.append(tag("small", projectName(q.thread.projectId) + " · " + address(q.thread), "meta"));
   if (q.unverified) c.append(tag("small", "Request not verified", "meta"));
   if (q.approval) {
-    c.append(tag("h2", "Native approval"), link("Review approval in T3", h("workspace", q.thread.id)));
+    c.append(tag("h2", "Native approval"));
+    if (q.unverified) {
+      // The desk could not confirm this request's state, so it offers no decision.
+      c.append(link("Review approval in T3", h("workspace", q.thread.id)));
+      return;
+    }
+    c.append(
+      tag("small", "Request " + q.id, "meta"),
+      tag("p", "This decision applies to this request only.", "meta"),
+    );
+    const problem = tag("p");
+    problem.setAttribute("role", "alert");
+    const done = tag("p", "", "meta");
+    const decide = (decision, label) =>
+      action(label, async () => {
+        problem.textContent = "";
+        done.textContent = "";
+        try {
+          const result = await api("/desk/api/approval", {
+            threadId: q.thread.id,
+            requestId: q.id,
+            decision,
+          });
+          done.textContent =
+            (decision === "accept" ? "Approved" : "Denied") +
+            " just now · audit " +
+            result.auditId;
+        } catch (error) {
+          problem.textContent = error.message;
+        }
+      });
+    c.append(
+      row(
+        decide("accept", "Approve this request"),
+        decide("decline", "Deny this request"),
+      ),
+      problem,
+      done,
+      link("Review approval in T3", h("workspace", q.thread.id)),
+    );
     return;
   }
   const threadLink = link("Open thread", h("workspace", q.thread.id));

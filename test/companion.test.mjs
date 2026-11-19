@@ -4,6 +4,7 @@ import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { requestsFor } from "../public/t3.js";
@@ -150,6 +151,59 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       200,
     );
+    // Per-request approvals: the same owner-session/origin/JSON gate as every
+    // other desk write, no session-wide vocabulary, and one audit row per attempt.
+    const approval = (fields, headers = {}) =>
+      fetch(origin + "/desk/api/approval", {
+        method: "POST",
+        headers: { cookie: "paired", "content-type": "application/json", ...headers },
+        body: JSON.stringify(fields),
+      });
+    assert.equal(
+      (await approval({ threadId: "original", requestId: "r1", decision: "accept" })).status,
+      403,
+      "no Origin: refused before any dispatch",
+    );
+    assert.equal(
+      (
+        await approval(
+          { threadId: "original", requestId: "r1", decision: "accept" },
+          { origin: "http://other.invalid" },
+        )
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(origin + "/desk/api/approval", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin },
+          body: JSON.stringify({ threadId: "original", requestId: "r1", decision: "accept" }),
+        })
+      ).status,
+      401,
+      "pairing is required",
+    );
+    const wide = await approval(
+      { threadId: "original", requestId: "r1", decision: "acceptForSession" },
+      { origin },
+    );
+    assert.equal(wide.status, 400);
+    assert.equal((await wide.json()).outcome, "refused");
+    const store = new DatabaseSync(path.join(dir, "roles.db"), { readOnly: true });
+    const audit = store
+      .prepare("SELECT actor,source,project,thread,request,decision,outcome FROM approvals ORDER BY id DESC LIMIT 1")
+      .get();
+    store.close();
+    assert.deepEqual({ ...audit }, {
+      actor: "owner-desk-session",
+      source: "desk-approval",
+      project: null,
+      thread: "original",
+      request: "r1",
+      decision: "acceptForSession",
+      outcome: "refused",
+    });
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
         method: "POST",
