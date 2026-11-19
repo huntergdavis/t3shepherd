@@ -128,9 +128,11 @@ export function createProviderIdentities({
         pending = null;
       });
     await pending;
-    // Whichever ids this call asked for and settings could not name are remembered;
-    // an explicit refresh clears that memory so a fixed instance is picked up.
-    for (const id of ids || []) if (!cache.entries[id]) cache.attempted.add(id);
+    // Only a successful read proves settings named no such instance. A failed read
+    // learned nothing, so those ids stay unattempted and the next bootstrap retries
+    // them; an explicit refresh clears the memory so a fixed instance is picked up.
+    if (!cache.error)
+      for (const id of ids || []) if (!cache.entries[id]) cache.attempted.add(id);
     return pick(ids);
   }
 

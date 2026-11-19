@@ -131,3 +131,28 @@ test("a fixed instance is picked up by an explicit refresh after an absent attem
   assert.equal(requests.length, 2);
   assert.equal(refreshed.entries["deleted-instance"].displayName, "Restored");
 });
+
+test("a failed read does not mark a new id as attempted, and the next bootstrap retries it", async (t) => {
+  let fail = false;
+  let known = false;
+  const { identities, requests } = newIdentities(t, () => {
+    if (fail) return new Error("T3 settings are unavailable.");
+    const base = settings();
+    if (known) base.providerInstances["claudeAgent"] = { driver: "claude", displayName: "Claude" };
+    return base;
+  });
+  await identities.read("cookie=1", ["pilot-pi"]);
+  fail = true;
+  const failed = await identities.refresh("cookie=1", ["claudeAgent"]);
+  assert.equal(failed.error, "T3 settings are unavailable.");
+  assert.ok(
+    !identities.current().attempted.has("claudeAgent"),
+    "a failed read must not record the id as attempted",
+  );
+  // The next bootstrap must try again rather than serve cache for an unresolvable id.
+  fail = false;
+  known = true;
+  const resolved = await identities.read("cookie=1", ["pilot-pi", "claudeAgent"]);
+  assert.equal(requests.length, 3, "the unknown id was retried after the failure");
+  assert.equal(resolved.entries.claudeAgent.displayName, "Claude");
+});

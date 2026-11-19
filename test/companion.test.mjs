@@ -215,6 +215,24 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.equal((await refreshBootstrap()).status, 403);
     assert.equal((await refreshBootstrap({ origin: "http://other.invalid" })).status, 403);
     assert.equal((await refreshBootstrap({ "content-type": "text/plain" })).status, 403);
+    // The accepted shape: a 200 with the flag and the timestamp fields, and never
+    // the settings map. The fixture T3 has no WS settings channel, so the read
+    // itself can only fail here - the success path needs a live check.
+    const acceptedResponse = await refreshBootstrap({ origin });
+    assert.equal(acceptedResponse.status, 200);
+    const accepted = await acceptedResponse.json();
+    assert.equal(accepted.refreshed, true);
+    assert.ok(
+      accepted.identitiesCheckedAt === null ||
+        typeof accepted.identitiesCheckedAt === "string",
+      "the timestamp is a string or null, never the settings map",
+    );
+    assert.ok(
+      accepted.identitiesError === null || typeof accepted.identitiesError === "string",
+    );
+    const acceptedBody = JSON.stringify(accepted);
+    assert.ok(!acceptedBody.includes("providerInstances"));
+    assert.ok(!acceptedBody.includes("binaryPath"));
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
         method: "POST",
