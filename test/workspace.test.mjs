@@ -57,7 +57,7 @@ function assertResolvedWorkspaceRoot(path) {
 }
 
 test("an unsafe workspace path resolves the iframe and anchor to the desk root", () => {
-  for (const path of ["//evil.example", "/\\evil.example", "/env//thread", "/env/", "https://evil.example"]) {
+  for (const path of ["//evil.example", "/\\evil.example", "/env//thread", "/env/thread//", "/env/", "https://evil.example"]) {
     assertResolvedWorkspaceRoot(workspaceRoute(null, path, "/env/old").path);
     assertResolvedWorkspaceRoot(workspaceRoute(null, null, path).path);
     assertResolvedWorkspaceRoot(workspaceRoute(path, "/env/current", "/env/old").path);
@@ -76,4 +76,22 @@ test("an empty or missing thread ID resolves the iframe and anchor to the desk r
     const requested = workspaceThreadPath("env", id);
     assertResolvedWorkspaceRoot(workspaceRoute(requested, "/env/current", "/env/old").path);
   }
+});
+
+test("bare Workspace resumes a live thread with one trailing slash", () => {
+  assert.deepEqual(workspaceRoute(null, "/env/thread/", "/env/thread"), {
+    path: "/env/thread", load: false,
+  });
+});
+
+test("bare Workspace resumes the iframe attribute with one trailing slash", () => {
+  assert.deepEqual(workspaceRoute(null, null, "/env/thread/"), {
+    path: "/env/thread", load: false,
+  });
+});
+
+test("an explicit thread path with one trailing slash resumes the matching document", () => {
+  assert.deepEqual(workspaceRoute("/env/thread/", "/env/thread", "/env/old"), {
+    path: "/env/thread", load: false,
+  });
 });

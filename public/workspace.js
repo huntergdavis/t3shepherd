@@ -19,9 +19,17 @@ function isAbsolutePath(path) {
   );
 }
 
+function normalizeTrailingSlash(path) {
+  // A complete workspace path may have a trailing slash. A path like
+  // /env/ still has a missing thread segment and must fail validation.
+  return typeof path === "string" && path.endsWith("/") && path.slice(1, -1).includes("/")
+    ? path.slice(0, -1)
+    : path;
+}
+
 export function workspaceRoute(requestedPath, livePath, attributePath) {
-  const currentPath = livePath || attributePath;
-  const candidate = requestedPath ?? currentPath;
+  const currentPath = normalizeTrailingSlash(livePath || attributePath);
+  const candidate = requestedPath == null ? currentPath : normalizeTrailingSlash(requestedPath);
   const path = isAbsolutePath(candidate) ? candidate : "/";
   return { path, load: path !== currentPath };
 }
