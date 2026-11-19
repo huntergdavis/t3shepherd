@@ -14,16 +14,18 @@ import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
+import { createPlayStatus } from "./play-status.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
-const origins = new Set([
-  local,
-  ...String(process.env.DESK_ORIGINS || "")
+const deskOrigins = new Set(
+  String(process.env.DESK_ORIGINS || "")
     .split(",")
     .filter(Boolean)
     .map((s) => new URL(s).origin),
-]);
+);
+const origins = new Set([local, ...deskOrigins]);
+const playStatus = createPlayStatus(process.env.DESK_PLAY_URL, deskOrigins);
 const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
 const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
@@ -225,11 +227,11 @@ async function api(req, res, route) {
         disk: filesystemStats("/"),
         temperature: temperature(),
       },
-      play: process.env.DESK_PLAY_URL || null,
     };
     const environment = await descriptor(true);
     if (route === "status" && new URL(req.url, "http://desk").searchParams.get("panel") === "host")
       return json(res, { environmentId: environment.environmentId, host: desk.host });
+    Object.assign(desk, route === "status" ? await playStatus.read() : playStatus.current());
     const { shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId);
     if ((await descriptor(true)).environmentId !== environment.environmentId)
       fail(503, "T3 environment changed during the project read. Retry.");
@@ -324,6 +326,7 @@ async function api(req, res, route) {
       ...(result.outcome === "accepted" ? {} : { error: result.detail }),
     });
   }
+  if (route === "play/refresh") return json(res, await playStatus.refresh());
   if (route.startsWith("decision/")) {
     const issue = input?.issue;
     if (typeof issue !== "string" || !issue || issue.length > 2048)
@@ -597,4 +600,4 @@ server.on("upgrade", (req, socket, head) => {
     return socket.destroy();
   proxyUpgrade(req, socket, head, t3);
 });
-server.listen(port, "127.0.0.1");
+server.listen(port, "127.0.0.1", () => { void playStatus.refresh(); });

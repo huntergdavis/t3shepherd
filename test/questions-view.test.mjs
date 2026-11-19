@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { setImmediate as settle } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
+import { createPlayStatus } from "../play-status.mjs";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 const decisionFingerprint = (issue) => "sha256:" + createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
 
@@ -7578,4 +7579,106 @@ test("legacy Providers reads OpenCode Go usage only while open and visible", asy
   panel.emit("toggle");
   await v.tick(60_000);
   assert.equal(reads, 4);
+});
+
+const playDeskOrigin = "https://owner.desk.test:8443";
+async function mountPlay(t, url, probeResponse) {
+  const probes = [];
+  const play = createPlayStatus(url, new Set([playDeskOrigin]), async (target, options) => {
+    probes.push({ target, method: options.method, redirect: options.redirect, credentials: options.credentials });
+    assert.equal(options.headers, undefined);
+    const { ok, status, headers } = probeResponse();
+    return { ok, status, headers };
+  });
+  // Start the same probe the server starts when its listener is ready.
+  const startup = play.refresh();
+  t.mock.method(globalThis, "fetch", async (route, options) => {
+    if (route === "/desk/api/bootstrap") {
+      return Response.json({
+        paired: true,
+        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        desk: { roles: [], ...play.current() },
+        shell: { projects: [], threads: [] },
+      });
+    }
+    if (route === "/desk/api/status") {
+      assert.equal(options.method, "GET");
+      return Response.json(await play.read());
+    }
+    assert.equal(route, "/desk/api/play/refresh");
+    assert.equal(options.method, "POST");
+    return Response.json(await play.refresh());
+  });
+  const view = await mountQuestions(t, "#play");
+  await view.refresh();
+  await startup;
+  return { ...view, probes, play };
+}
+
+function assertPlayDisabled(view, reason) {
+  const button = findControl(view.content, "Open Pool of Radiance");
+  assert.ok(button);
+  assert.equal(button.disabled, true);
+  assert.match(view.text(), reason);
+  assert.equal(view.content.querySelector("a"), null);
+}
+
+function assertHeadProbes(probes, target, count = 1) {
+  assert.deepEqual(probes, Array.from({ length: count }, () => ({
+    target, method: "HEAD", redirect: "manual", credentials: "omit",
+  })));
+}
+
+test("unset Play is disabled with the issue 5 reason and no link", async (t) => {
+  const view = await mountPlay(t, undefined);
+  assert.equal(view.play.current().play, null);
+  assertPlayDisabled(view, /hosting decision in issue #5/);
+  assert.deepEqual(view.probes, []);
+});
+
+test("Play redirects to either desk root are unconfigured and stay disabled", async (t) => {
+  const target = "http://100.91.92.49:8787/play";
+  let location = playDeskOrigin + "/desk/";
+  const view = await mountPlay(t, target, () =>
+    new Response(null, { status: 302, headers: { location } }),
+  );
+  assertPlayDisabled(view, /hosting decision in issue #5/);
+  assertHeadProbes(view.probes, target);
+  location = playDeskOrigin + "/";
+  await findControl(view.content, "Refresh").onclick();
+  assertPlayDisabled(view, /hosting decision in issue #5/);
+  assertHeadProbes(view.probes, target, 2);
+});
+
+test("Play redirects outside the desk root show the sign-in reason and no link", async (t) => {
+  const target = "http://127.0.0.1:1234/play";
+  let location = "https://login.other.test/continue";
+  const view = await mountPlay(t, target, () =>
+    new Response(null, { status: 302, headers: { location } }),
+  );
+  assertPlayDisabled(view, /may require sign-in/);
+  assertHeadProbes(view.probes, target);
+  location = playDeskOrigin + "/sign-in";
+  await findControl(view.content, "Refresh").onclick();
+  assertPlayDisabled(view, /may require sign-in/);
+  assertHeadProbes(view.probes, target, 2);
+});
+
+test("a 2xx Play probe renders the exact configured URL and rechecks only on explicit Refresh", async (t) => {
+  const target = playDeskOrigin + "/play?view=board";
+  const view = await mountPlay(t, target, () => new Response(null, { status: 204 }));
+  const link = view.content.querySelector("a");
+  assert.equal(link.textContent, "Open Pool of Radiance");
+  assert.equal(link.href, target);
+  await view.refresh();
+  assertHeadProbes(view.probes, target);
+  await findControl(view.content, "Refresh").onclick();
+  assertHeadProbes(view.probes, target, 2);
+  assert.equal(view.content.querySelector("a").href, target);
+});
+
+test("a non-allowlisted Play target is refused before any probe request", async (t) => {
+  const view = await mountPlay(t, "http://100.128.0.1/play");
+  assertPlayDisabled(view, /address is not allowed/);
+  assert.deepEqual(view.probes, []);
 });

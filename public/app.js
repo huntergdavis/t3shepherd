@@ -2934,6 +2934,34 @@ async function memoryView(id, generation) {
       ),
     );
 }
+async function playView(generation) {
+  const result = tag("section");
+  content.append(result);
+  await update();
+  if (generation === version)
+    content.append(row(action("Refresh", () => update(true))));
+
+  async function update(reprobe = false) {
+    let status;
+    try {
+      status = reprobe
+        ? await api("/desk/api/play/refresh", {})
+        : await api("/desk/api/status");
+    } catch (error) {
+      status = { play: null, playReason: error.message };
+    }
+    if (generation !== version) return;
+    if (status.play) {
+      result.replaceChildren(external("Open Pool of Radiance", status.play));
+    } else {
+      const unavailable = tag("button", "Open Pool of Radiance");
+      unavailable.type = "button";
+      unavailable.disabled = true;
+      result.replaceChildren(unavailable, tag("p", status.playReason));
+    }
+  }
+}
+
 function pairing() {
   content.replaceChildren(
     tag("h1", "Connect to your desk"),
@@ -3298,13 +3326,8 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     }
     else if (view === "workspace") return;
     else if (view === "memory") await memoryView(id, generation);
-    else if (view === "play") {
-      content.append(
-        state.desk.play
-          ? external("Open Pool of Radiance", state.desk.play)
-          : tag("p", "Play has no configured game address."),
-      );
-    } else inbox();
+    else if (view === "play") return await playView(generation);
+    else inbox();
     if (view !== "workspace" && view !== "memory") {
       const button = action("Refresh", async () => {
         const ticket = beginBoundaryRead();
