@@ -7634,14 +7634,20 @@ function assertHeadProbes(probes, target, count = 1) {
   })));
 }
 
-test("unset Play is disabled with the issue 5 reason and no link", async (t) => {
+test("unset Play is disabled with the issue 5 reason and no check timestamp", async (t) => {
   const view = await mountPlay(t, undefined);
   assert.equal(view.play.current().play, null);
   assertPlayDisabled(view, /hosting decision in issue #5/);
+  assert.match(view.text(), /No Play address configured/);
+  await findControl(view.content, "Refresh").onclick();
+  assert.match(view.text(), /No Play address configured/);
+  assert.doesNotMatch(view.text(), /checked at/i);
+  assert.equal(view.play.current().checkedAt, null);
   assert.deepEqual(view.probes, []);
 });
 
-test("Play redirects to either desk root stay disabled and show that Refresh completed", async (t) => {
+test("Play redirects to either desk root stay disabled and show the newer check time after Refresh", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-17T12:00:00Z") });
   const target = "http://100.91.92.49:8787/play";
   let location = playDeskOrigin + "/desk/";
   const view = await mountPlay(t, target, () =>
@@ -7651,12 +7657,15 @@ test("Play redirects to either desk root stay disabled and show that Refresh com
   assertHeadProbes(view.probes, target);
   const before = view.text();
   assert.match(before, /Last checked at/);
+  const previousCheck = Date.parse(view.play.current().checkedAt);
+  assert.ok(before.includes(new Date(previousCheck).toLocaleDateString()));
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
   location = playDeskOrigin + "/";
   await findControl(view.content, "Refresh").onclick();
   assertPlayDisabled(view, /hosting decision in issue #5/);
-  assert.match(view.text(), /Checked just now at/);
+  assert.match(view.text(), /Checked at/);
   assert.notEqual(view.text(), before);
-  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
+  assert.ok(Date.parse(view.play.current().checkedAt) > previousCheck);
   assertHeadProbes(view.probes, target, 2);
 });
 
@@ -7691,7 +7700,9 @@ test("a 2xx Play probe renders the exact configured URL and rechecks only on exp
 
 test("a non-allowlisted Play target is refused before any probe request", async (t) => {
   const view = await mountPlay(t, "http://100.128.0.1/play");
-  assertPlayDisabled(view, /address is not allowed/);
+  assertPlayDisabled(view, /Not checked — that address is not allowed/);
+  assert.equal(view.play.current().checkedAt, null);
+  assert.doesNotMatch(view.text(), /checked at/i);
   assert.deepEqual(view.probes, []);
 });
 

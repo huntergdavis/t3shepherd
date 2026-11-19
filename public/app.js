@@ -2963,8 +2963,8 @@ async function playView(generation) {
       result.replaceChildren(unavailable, tag("p", status.playReason));
     }
     check.textContent = status.checkedAt
-      ? (reprobe ? "Checked just now at " : "Last checked at ") +
-        new Date(status.checkedAt).toLocaleTimeString() + "."
+      ? (reprobe ? "Checked at " : "Last checked at ") +
+        new Date(status.checkedAt).toLocaleString() + "."
       : "";
   }
 }

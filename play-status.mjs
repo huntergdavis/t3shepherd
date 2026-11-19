@@ -21,11 +21,21 @@ export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
   let pending;
 
   async function probe() {
-    if (!configuredUrl) return unconfigured;
+    if (!configuredUrl)
+      return {
+        ...unconfigured,
+        playReason: "No Play address configured. " + unconfigured.playReason,
+        checkedAt: null,
+      };
     const url = URL.parse(configuredUrl);
     if (!url || !allowedTarget(url, deskOrigins))
-      return { play: null, playReason: "The configured Play address is not allowed." };
+      return {
+        play: null,
+        playReason: "Not checked — that address is not allowed.",
+        checkedAt: null,
+      };
 
+    const checked = (status) => ({ ...status, checkedAt: new Date().toISOString() });
     try {
       const response = await request(url.href, {
         method: "HEAD",
@@ -33,19 +43,19 @@ export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
         credentials: "omit",
         signal: AbortSignal.timeout(4000),
       });
-      if (response.ok) return { play: url.href, playReason: null };
+      if (response.ok) return checked({ play: url.href, playReason: null });
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
         const target = location && URL.parse(location, url);
         if (target && deskOrigins.has(target.origin) &&
             ["/", "/desk/"].includes(target.pathname))
-          return unconfigured;
-        return { play: null, playReason: "The configured Play address redirects and may require sign-in. It does not lead directly to the game." };
+          return checked(unconfigured);
+        return checked({ play: null, playReason: "The configured Play address redirects and may require sign-in. It does not lead directly to the game." });
       }
     } catch {
-      return { play: null, playReason: "The configured Play address could not be reached." };
+      return checked({ play: null, playReason: "The configured Play address could not be reached." });
     }
-    return { play: null, playReason: "The configured Play address did not return a successful response." };
+    return checked({ play: null, playReason: "The configured Play address did not return a successful response." });
   }
 
   return {
@@ -54,7 +64,7 @@ export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
     refresh() {
       // An explicit refresh can share a probe already in flight.
       pending ??= probe()
-        .then((next) => (result = { ...next, checkedAt: new Date().toISOString() }))
+        .then((next) => (result = next))
         .finally(() => { pending = null; });
       return pending;
     },
