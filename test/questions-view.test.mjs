@@ -657,16 +657,27 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
   assertVerifiedTarget();
 });
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false } = {}) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const sockets = [];
-  let reads = 0;
-  let view;
+// The orchestrator answers the shell's pullRequests.list. A mount that leaves the
+// request unanswered keeps its socket open past the end of the test.
+function pullRequestsExit(request) {
+  if (request.tag !== "pullRequests.list") return null;
+  return {
+    _tag: "Exit",
+    requestId: request.id,
+    exit: { _tag: "Success", value: { entries: [], errors: [] } },
+  };
+}
+
+// One teardown guard for every shell-bearing mount (mountShellList, mountInbox):
+// navigate away, then prove that no socket outlives the test and that no RPC starts
+// after a fake timer tick. #45 fixed one mount and the class came back through
+// another, so the guard is written once and used by all of them.
+function guardRpcTeardown(t, { getView, sockets, activity }) {
   t.after(async () => {
+    const view = getView();
     if (!view) return;
     view.href.hash = "#play";
     await view.refresh();
-    const activity = () => [reads, sockets.length, ...sockets.map((socket) => socket.sent.length)];
     const stopped = activity();
     await settle();
     const openSockets = sockets.filter((socket) => !socket.closed).length;
@@ -675,6 +686,15 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
     assert.equal(openSockets, 0, "Fixture sockets must close without waiting for a timeout");
     assert.deepEqual(activity(), stopped, "Shell and project RPC activity must stop before DOM teardown");
   });
+}
+
+async function mountShellList(t, route, recall, { roles = [], unbound = false } = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets = [];
+  let reads = 0;
+  let view;
+  const activity = () => [reads, sockets.length, ...sockets.map((socket) => socket.sent.length)];
+  guardRpcTeardown(t, { getView: () => view, sockets, activity });
   const project = {
     id: "project", title: "Fixture project", workspaceRoot: "/workspace/fixture-root",
     repositoryIdentity: { name: "fixture-repo" },
@@ -716,13 +736,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
     send(message) {
       const request = JSON.parse(message);
       this.sent.push(request);
-      if (request.tag !== "pullRequests.list") return;
-      queueMicrotask(() => this.onmessage?.({
-        data: JSON.stringify({
-          _tag: "Exit", requestId: request.id,
-          exit: { _tag: "Success", value: { entries: [], errors: [] } },
-        }),
-      }));
+      const reply = pullRequestsExit(request);
+      if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
     }
     close() { this.closed = true; }
   };
@@ -1203,9 +1218,14 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
   const bounded = [];
+  let reads = 0;
   let sequence = 1;
+  let view;
   const projects = [{ id: "project", title: "Fixture project" }];
+  const activity = () => [reads, bounded.length, sockets.length, ...sockets.map((socket) => socket.sent.length)];
+  guardRpcTeardown(t, { getView: () => view, sockets, activity });
   t.mock.method(globalThis, "fetch", async (route) => {
+    reads++;
     if (route === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     if (route === "/desk/api/bootstrap")
@@ -1230,11 +1250,16 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
       sockets.push(this);
       queueMicrotask(() => this.onopen?.());
     }
-    send(message) { this.sent.push(JSON.parse(message)); }
+    send(message) {
+      const request = JSON.parse(message);
+      this.sent.push(request);
+      const reply = pullRequestsExit(request);
+      if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
+    }
     close() { this.closed = true; }
   };
   t.after(() => { globalThis.WebSocket = originalWebSocket; });
-  const view = await mountQuestions(t, "#inbox");
+  view = await mountQuestions(t, "#inbox");
   await view.refresh();
   await settle();
   return {
