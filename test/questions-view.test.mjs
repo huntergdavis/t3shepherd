@@ -866,6 +866,7 @@ function nativeRetry(view) {
 
 function mockFetchAbort(t) {
   t.mock.method(AbortSignal, "timeout", (ms) => {
+    assert.equal(ms, DESK_FETCH_ABORT_MS);
     const controller = new AbortController();
     setTimeout(() => controller.abort(new DOMException("fetch aborted", "TimeoutError")), ms);
     return controller.signal;
