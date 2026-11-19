@@ -1468,6 +1468,82 @@ test("Inbox forgets a drawer when the shell drops its thread, and reopens it clo
   assert.deepEqual(view.bounded, ["alpha"], "no read for a row whose drawer was pruned");
 });
 
+test("an empty shell prunes its drawer, so a restored thread comes back closed", async (t) => {
+  const threads = [
+    inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 }),
+  ];
+  const view = await mountInbox(t, threads, {
+    projection: () => ({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "kept message" }] }),
+  });
+  await findControl(inboxRows(view)[0], "Messages (4)").onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["alpha"]);
+  // The shell drops its *last* thread, so the Inbox renders its empty state.
+  threads.splice(0, threads.length);
+  await view.refresh();
+  assert.match(view.text(), /There are no threads yet/);
+  // Restoring the thread must not restore a drawer: the prune ran on the empty shell.
+  threads.push(inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha again", itemCount: 4 }));
+  await view.refresh();
+  const row = inboxRows(view)[0];
+  assert.match(view.text(row), /Alpha thread/);
+  assert.equal(row.querySelector("section").hidden, true, "the drawer returns closed");
+  assert.equal(findControl(row, "Messages (4)").getAttribute("aria-expanded"), "false");
+  assert.deepEqual(view.bounded, ["alpha"], "no fresh read on the restored row");
+});
+
+test("a drawer for a thread whose project is not in the project list survives a render", async (t) => {
+  // A prune against the project list (or any filtered membership set) would drop
+  // this drawer; only a prune against the full shell keeps it, which is what stops
+  // a project switch from resetting open conversations.
+  const threads = [
+    inboxThread("orphan", "Orphan thread", { minutes: 5, updatedMinutes: 5, text: "orphan body", itemCount: 3 }),
+    inboxThread("alpha", "Alpha thread", { minutes: 6, updatedMinutes: 6, text: "alpha body", itemCount: 2 }),
+  ];
+  threads[0].projectId = "removed";
+  const view = await mountInbox(t, threads, {
+    projection: () => ({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "kept message" }] }),
+  });
+  const orphan = inboxRows(view).find((row) => /Orphan thread/.test(view.text(row)));
+  assert.ok(orphan, "the unbound thread still has a row");
+  await findControl(orphan, "Messages (3)").onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["orphan"]);
+  await view.refresh();
+  const again = inboxRows(view).find((row) => /Orphan thread/.test(view.text(row)));
+  assert.equal(again.querySelector("section").hidden, false, "the drawer is still open");
+  assert.match(view.text(again), /kept message/);
+  assert.deepEqual(view.bounded, ["orphan"], "no second read");
+});
+
+test("a drawer opened in one project survives a render of another and is still open on return", async (t) => {
+  // The prune must use the full shell: a membership set filtered to the rendered
+  // project (or to the project list) drops this drawer, and a project switch then
+  // resets an open conversation.
+  const threads = [
+    inboxThread("orphan", "Orphan thread", { minutes: 5, updatedMinutes: 5, text: "orphan body", itemCount: 3 }),
+    inboxThread("alpha", "Alpha thread", { minutes: 6, updatedMinutes: 6, text: "alpha body", itemCount: 2 }),
+  ];
+  threads[0].projectId = "removed";
+  const view = await mountInbox(t, threads, {
+    projection: () => ({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "kept message" }] }),
+  });
+  await findControl(inboxRows(view)[0], "Messages (3)").onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["orphan"]);
+  // Render project "project" — the other project — then come back to the Inbox.
+  view.href.hash = "#projects/project";
+  await view.refresh();
+  assert.match(view.text(), /Fixture project/);
+  view.href.hash = "#inbox";
+  await view.refresh();
+  const back = inboxRows(view).find((row) => /Orphan thread/.test(view.text(row)));
+  assert.ok(back, "the row is back");
+  assert.equal(back.querySelector("section").hidden, false, "the drawer is still open");
+  assert.match(view.text(back), /kept message/);
+  assert.deepEqual(view.bounded, ["orphan"], "no second read");
+});
+
 test("an errored Inbox drawer does not retry itself on a newer snapshot", async (t) => {
   const view = await mountInbox(t, [inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 })], {
     projection: () => {

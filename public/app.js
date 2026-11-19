@@ -422,6 +422,11 @@ function threadRow(t) {
 }
 
 function inbox() {
+  // The prune runs before the empty-state return, and always against the *full*
+  // shell: a filtered membership set would drop every drawer outside the current
+  // project, so switching projects would reset open conversations.
+  for (const id of [...inboxDrawers.keys()])
+    if (!state.threads.some((t) => t.id === id)) inboxDrawers.delete(id);
   if (!state.threads.length) {
     content.append(
       tag(
@@ -446,8 +451,6 @@ function inbox() {
   ))
     list.append(threadRow(t));
   content.append(list);
-  for (const id of [...inboxDrawers.keys()])
-    if (!state.threads.some((t) => t.id === id)) inboxDrawers.delete(id);
 }
 async function questionView(project, generation) {
   const { threads, projects, env } = state;
