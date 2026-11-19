@@ -1333,6 +1333,16 @@ test("an open Inbox drawer survives a newer snapshot without a second read", asy
   assert.equal(findControl(row, "Messages (4)").getAttribute("aria-expanded"), "true");
   assert.match(view.text(row), /kept message/);
   assert.deepEqual(view.bounded, ["alpha"]);
+  // Leaving the Inbox and returning reattaches the drawer open from cache.
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  await settle();
+  const back = inboxRows(view)[0];
+  assert.equal(back.querySelector("section").hidden, false);
+  assert.match(view.text(back), /kept message/);
+  assert.deepEqual(view.bounded, ["alpha"], "returning to the Inbox issues no new read");
 });
 
 test("Inbox renders pasted t3-thread links and the sender strip, and names absent senders honestly", async (t) => {
@@ -1431,4 +1441,48 @@ test("a malformed pasted thread link degrades to text instead of blanking the dr
   // No inert scheme href leaked, and the drawer is not blank.
   assert.ok(!links.some((a) => String(a.href).startsWith("t3-thread:")));
   assert.ok(view.text(panel).trim().length > 0);
+});
+
+test("Inbox forgets a drawer when the shell drops its thread, and reopens it closed", async (t) => {
+  const threads = [
+    inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 }),
+    inboxThread("beta", "Beta thread", { minutes: 6, updatedMinutes: 6, text: "beta body", itemCount: 2 }),
+  ];
+  const view = await mountInbox(t, threads, {
+    projection: () => ({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "kept message" }] }),
+  });
+  await findControl(inboxRows(view)[0], "Messages (4)").onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["alpha"]);
+  // The thread leaves the shell while the list stays alive.
+  threads.splice(threads.findIndex((thread) => thread.id === "alpha"), 1);
+  await view.refresh();
+  assert.equal(inboxRows(view).length, 1);
+  // It comes back: the row returns closed because the drawer entry was pruned.
+  threads.push(inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha again", itemCount: 4 }));
+  await view.refresh();
+  const row = inboxRows(view).find((candidate) => /Alpha thread/.test(view.text(candidate)));
+  assert.ok(row, "the returning thread has a row");
+  assert.equal(row.querySelector("section").hidden, true, "the pruned drawer returns closed");
+  assert.equal(findControl(row, "Messages (4)").getAttribute("aria-expanded"), "false");
+  assert.deepEqual(view.bounded, ["alpha"], "no read for a row whose drawer was pruned");
+});
+
+test("an errored Inbox drawer does not retry itself on a newer snapshot", async (t) => {
+  const view = await mountInbox(t, [inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 })], {
+    projection: () => {
+      throw new Error("projection offline");
+    },
+  });
+  await findControl(inboxRows(view)[0], "Messages (4)").onclick();
+  await settle();
+  assert.deepEqual(view.bounded, ["alpha"]);
+  assert.match(view.text(inboxRows(view)[0]), /projection offline/);
+  assert.ok(findControl(inboxRows(view)[0], "Retry messages"));
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.deepEqual(view.bounded, ["alpha"], "a snapshot must not retry a failed drawer");
+  assert.match(view.text(), /projection offline/);
+  assert.ok(findControl(inboxRows(view)[0], "Retry messages"), "the owner still has the explicit retry");
 });
