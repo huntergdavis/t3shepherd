@@ -15,6 +15,15 @@ class Element {
   constructor(tag, text = "") {
     this.tag = tag;
     this.textContent = text;
+    if (tag === "iframe") {
+      // The fixture sets the live pathname independently of the src attribute.
+      this.contentWindow = { location: { pathname: "blank" } };
+      this.srcAssignments = [];
+      Object.defineProperty(this, "src", {
+        get: () => this.srcAssignments.at(-1),
+        set: (value) => this.srcAssignments.push(value),
+      });
+    }
   }
 
   append(...children) {
@@ -701,6 +710,34 @@ async function mountShellList(t, route) {
       await settle();
     },
   };
+}
+
+for (const { name, pathname, thread, assignments } of [
+  {
+    name: "a matching live workspace path does not assign iframe src",
+    pathname: "/fixture/current", thread: "current", assignments: [],
+  },
+  {
+    name: "a different live workspace path assigns iframe src exactly once",
+    pathname: "/fixture/current", thread: "old", assignments: ["/fixture/old"],
+  },
+  {
+    name: "a trailing-slash-only workspace difference does not assign iframe src",
+    pathname: "/fixture/current/", thread: "current", assignments: [],
+  },
+]) {
+  test(name, async (t) => {
+    const view = await mountShellList(t, "#workspace/old");
+    const frame = view.workspace.querySelector("iframe");
+    assert.deepEqual(frame.srcAssignments, ["/fixture/old"]);
+    frame.contentWindow.location.pathname = pathname;
+
+    view.href.hash = "#workspace/" + thread;
+    await view.refresh();
+
+    assert.equal(view.workspace.querySelector("iframe"), frame);
+    assert.deepEqual(frame.srcAssignments.slice(1), assignments);
+  });
 }
 
 test("Projects removes archived rows on a shell advance and restores them after reconnect", async (t) => {
