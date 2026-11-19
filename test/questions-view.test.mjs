@@ -715,15 +715,15 @@ async function mountShellList(t, route) {
 
 for (const { name, pathname, thread, assignments } of [
   {
-    name: "a matching live workspace path does not assign iframe src",
+    name: "the external link follows the matching live thread without assigning iframe src",
     pathname: "/fixture/current", thread: "current", assignments: [],
   },
   {
-    name: "a different live workspace path assigns iframe src exactly once",
+    name: "workspace navigation assigns iframe src once and links to the requested thread",
     pathname: "/fixture/current", thread: "old", assignments: ["/fixture/old"],
   },
   {
-    name: "a trailing-slash-only workspace difference does not assign iframe src",
+    name: "the external link follows the trailing-slash resume without assigning iframe src",
     pathname: "/fixture/current/", thread: "current", assignments: [],
   },
 ]) {
@@ -738,6 +738,11 @@ for (const { name, pathname, thread, assignments } of [
 
     assert.equal(view.workspace.querySelector("iframe"), frame);
     assert.deepEqual(frame.srcAssignments.slice(1), assignments);
+    assert.equal(
+      view.workspace.querySelector("#workspace-external")?.href,
+      view.href.origin + "/fixture/" + thread,
+      "The external workspace link is stale.",
+    );
   });
 }
 
@@ -865,19 +870,21 @@ function nativeRetry(view) {
 }
 
 function mockFetchAbort(t) {
+  const abortBounds = new Set();
   t.mock.method(AbortSignal, "timeout", (ms) => {
-    assert.equal(ms, DESK_FETCH_ABORT_MS);
+    abortBounds.add(ms);
     const controller = new AbortController();
     setTimeout(() => controller.abort(new DOMException("fetch aborted", "TimeoutError")), ms);
     return controller.signal;
   });
-  return (signal) => new Promise((_, reject) => {
+  const abortProjection = (signal) => new Promise((_, reject) => {
     signal.addEventListener("abort", () => reject(signal.reason), { once: true });
   });
+  return { abortBounds, abortProjection };
 }
 
 test("a hung native Questions load shows a timeout and Retry restores the approval row", async (t) => {
-  mockFetchAbort(t);
+  const { abortBounds } = mockFetchAbort(t);
   const hungProjection = new Promise(() => {});
   const signals = [];
   let retrySucceeds = false;
@@ -886,6 +893,7 @@ test("a hung native Questions load shows a timeout and Retry restores the approv
     return retrySucceeds ? Response.json({ projection }) : hungProjection;
   });
   assert.match(view.text(), /Native T3 requests Loading/);
+  assert.deepEqual(abortBounds, new Set([DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bound");
   t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
   assert.ok(signals.length > 0 && signals.every((signal) => signal.aborted));
@@ -906,8 +914,9 @@ test("a hung native Questions load shows a timeout and Retry restores the approv
 });
 
 test("a fetch abort shows the thread error and keeps the unverified pending approval", async (t) => {
-  const abortProjection = mockFetchAbort(t);
+  const { abortBounds, abortProjection } = mockFetchAbort(t);
   const view = await mountNativeTimeout(t, abortProjection);
+  assert.deepEqual(abortBounds, new Set([DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bound");
   t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
 
@@ -921,12 +930,13 @@ test("a fetch abort shows the thread error and keeps the unverified pending appr
 });
 
 test("a hung native Retry keeps the known approval and shows a partial timeout", async (t) => {
-  const abortProjection = mockFetchAbort(t);
+  const { abortBounds, abortProjection } = mockFetchAbort(t);
   const hungProjection = new Promise(() => {});
   let hang = false;
   const view = await mountNativeTimeout(t, (signal) =>
     hang ? hungProjection : abortProjection(signal),
   );
+  assert.deepEqual(abortBounds, new Set([DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bound");
   t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
   assert.match(view.text(), /Native approval/);
