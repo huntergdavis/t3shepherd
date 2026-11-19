@@ -657,17 +657,22 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
   assertVerifiedTarget();
 });
 
-async function mountShellList(t, route) {
+async function mountShellList(t, route, recall) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
-  const project = { id: "project", title: "Fixture project" };
+  const project = {
+    id: "project", title: "Fixture project", workspaceRoot: "/workspace/fixture-root",
+    repositoryIdentity: { name: "fixture-repo" },
+  };
   const thread = {
     id: "worker", projectId: project.id, title: "Fixture thread",
     updatedAt: createdAt, status: "idle",
   };
   let sequence = 1;
   let archived = false;
-  t.mock.method(globalThis, "fetch", async (path) => {
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    if (path.startsWith("/desk/api/memory/") && recall)
+      return Response.json(recall(path, JSON.parse(options.body)));
     if (path === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     assert.equal(path, "/desk/api/bootstrap");
@@ -953,4 +958,31 @@ test("a hung native Retry keeps the known approval and shows a partial timeout",
   assert.match(view.text(), /Request not verified/);
   nativeRetry(view);
   await retry;
+});
+
+test("Project Memory makes no recall reads on a shell render and searches each alias separately", async (t) => {
+  const reads = [];
+  const view = await mountShellList(t, "#projects/project", (path, body) => {
+    reads.push({ path, body });
+    return path.endsWith("/projects")
+      ? { projects: [{ project: null, sessions: 17 }] }
+      : { hits: [{ citation: "shared citation", chunk_id: 42, text: "Scoped passage" }] };
+  });
+  assert.match(view.text(), /Memory/);
+  view.advance(2, false);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 2 } });
+  await view.tick(500);
+  assert.deepEqual(reads, []);
+
+  const search = [...view.content.descendants()].find((node) => node.placeholder === "Search historical sessions");
+  search.value = "approval";
+  await findControl(view.content, "Search").onclick();
+  assert.deepEqual(reads, [
+    ...["Fixture project", "fixture-root", "fixture-repo"].map((project) => ({
+      path: "/desk/api/memory/search", body: { query: "approval", limit: 20, project },
+    })),
+    { path: "/desk/api/memory/projects", body: { limit: 1 } },
+  ]);
+  assert.equal(view.text().match(/Scoped passage/g)?.length, 1);
+  assert.equal([...view.content.descendants()].find((node) => node.textContent === "17 sessions with no project")?.href, "#memory");
 });

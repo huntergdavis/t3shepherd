@@ -41,7 +41,11 @@ function countLabel(project) {
       : "…"
     : native + issueQuestions(project).length;
 }
-const views = ["Inbox", "Questions", "Projects", "Workspace", "Memory", "Play"];
+const viewLabels = {
+  inbox: "Inbox", questions: "Questions", projects: "Projects",
+  workspace: "Workspace", memory: "Memory", play: "Play",
+};
+const views = ["questions", "projects", "workspace", "play"];
 const tag = (name, text = "", cls = "") =>
   Object.assign(document.createElement(name), {
     textContent: text,
@@ -119,13 +123,12 @@ function input(label, type = "text") {
 }
 function navBar(view) {
   nav.replaceChildren(
-    ...views.map((v) => {
-      const key = v.toLowerCase(),
-        a = link(
-          v + (v === "Questions" && state ? " (" + countLabel() + ")" : ""),
+    ...views.map((key) => {
+      const a = link(
+          viewLabels[key] + (key === "questions" && state ? " (" + countLabel() + ")" : ""),
           h(key),
         );
-      if (view === key) a.setAttribute("aria-current", "page");
+      if ((view === "inbox" || view === "memory" ? "projects" : view) === key) a.setAttribute("aria-current", "page");
       return a;
     }),
   );
@@ -658,8 +661,25 @@ function nativeQuestionCard(q, c, onAnswered) {
   form.onsubmit = (e) => e.preventDefault();
   c.append(threadLink);
 }
+function globalProjectLinks() {
+  return [link("Memory — all projects", h("memory")), link("All threads", h("inbox"))];
+}
+
 function projects(selected) {
   if (selected) content.append(link("All projects", h("projects")));
+  else {
+    content.append(row(...globalProjectLinks()));
+    const projectIds = new Set(state.projects.map((project) => project.id));
+    const unbound = state.threads.filter((thread) => !projectIds.has(thread.projectId));
+    if (unbound.length) {
+      const group = card();
+      group.append(
+        tag("h2", "Project not in this desk's project list (archived or removed)"),
+        tag("p", unbound.length + " threads", "meta"),
+        ...unbound.map((thread) => row(link(thread.title, h("workspace", thread.id)))),
+      );
+    }
+  }
   const host = state.desk.host;
   content.append(
     tag(
@@ -698,8 +718,24 @@ function projects(selected) {
         "meta",
       ),
     );
-    if (!selected) continue;
-    c.append(tag("p", p.workspaceRoot, "muted"), tag("h3", "Team"));
+    if (!selected) {
+      c.append(link("Memory", h("projects", p.id)));
+      continue;
+    }
+    const projectMemory = tag("section");
+    projectMemory.append(tag("h3", "Memory"));
+    const aliases = [...new Set([
+      p.title,
+      p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
+      p.repositoryIdentity?.name,
+    ].filter((value) => typeof value === "string" && value.trim()))];
+    memorySearch(projectMemory, aliases);
+    c.append(
+      row(link("Inbox — all threads", h("inbox"))),
+      projectMemory,
+      tag("p", p.workspaceRoot, "muted"),
+      tag("h3", "Team"),
+    );
     for (const r of state.desk.roles.filter((r) => r.project === p.id))
       c.append(
         row(
@@ -708,6 +744,7 @@ function projects(selected) {
             ts.find((t) => t.id === r.thread)?.title || "Previous thread",
             h("workspace", r.thread),
           ),
+          ...(r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
         ),
       );
     if (ts.length) {
@@ -902,17 +939,37 @@ function workspace(id) {
   workspacePanel.hidden = false;
 }
 const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
-async function memoryView(id, generation) {
+let unattributedSessions;
+
+function memorySearch(container, aliases = null) {
   const search = input("Search historical sessions"),
     results = tag("section");
-  content.append(row(search, action("Search", run)), results);
+  container.append(row(search, action("Search", run)), results);
   search.onkeydown = (e) => {
     if (e.key === "Enter") run().catch((err) => feedback(err.message));
   };
   async function run() {
-    const data = await memory("search", { query: search.value, limit: 20 });
+    const body = { query: search.value, limit: 20 };
+    const responses = aliases
+      ? await Promise.all(aliases.map((project) => memory("search", { ...body, project })))
+      : [await memory("search", body)];
+    const hits = new Map();
+    for (const response of responses)
+      for (const hit of response.hits || [])
+        hits.set(hit.citation || hit.chunk_id, hit);
+    let count = null;
+    if (aliases) {
+      // Recall sorts the null project first, so the first page needs only one row.
+      unattributedSessions ??= memory("projects", { limit: 1 })
+        .then(({ projects }) => projects.find((project) => project.project === null)?.sessions ?? 0)
+        .catch(() => {
+          unattributedSessions = undefined;
+          return null;
+        });
+      count = await unattributedSessions;
+    }
     results.replaceChildren();
-    for (const hit of data.hits || []) {
+    for (const hit of hits.values()) {
       const e = tag("article", "", "card");
       e.append(
         tag("small", hit.project || hit.harness || "Session"),
@@ -923,7 +980,16 @@ async function memoryView(id, generation) {
     }
     if (!results.childElementCount)
       results.append(tag("p", "No matching passages."));
+    if (aliases) {
+      const label = count === null ? "Memory — all projects" : count + " sessions with no project";
+      results.append(row(link(label, h("memory"))));
+    }
   }
+  return results;
+}
+
+async function memoryView(id, generation) {
+  const results = memorySearch(content);
   if (id && !id.startsWith("page-")) {
     const data = await memory("passage", { chunk_id: Number(id) });
     if (generation !== version) return;
@@ -1104,7 +1170,7 @@ async function refresh(snapshot) {
     content.replaceChildren();
     if (view !== "workspace")
       content.append(
-        tag("h1", views.find((v) => v.toLowerCase() === view) || "Inbox"),
+        tag("h1", viewLabels[view] || viewLabels.inbox),
       );
     if (isShellView(view)) {
       shellPause = row(
