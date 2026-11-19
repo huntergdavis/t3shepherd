@@ -19,6 +19,8 @@ function allowedTarget(url, deskOrigins) {
 export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
   let result = { play: null, playReason: configuredUrl ? null : unconfigured.playReason, checkedAt: null };
   let pending;
+  const isDeskRoot = (url) =>
+    url && deskOrigins.has(url.origin) && ["/", "/desk/"].includes(url.pathname);
 
   async function probe() {
     if (!configuredUrl)
@@ -43,12 +45,12 @@ export function createPlayStatus(configuredUrl, deskOrigins, request = fetch) {
         credentials: "omit",
         signal: AbortSignal.timeout(4000),
       });
-      if (response.ok) return checked({ play: url.href, playReason: null });
+      if (response.ok)
+        return checked(isDeskRoot(url) ? unconfigured : { play: url.href, playReason: null });
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         const location = response.headers.get("location");
         const target = location && URL.parse(location, url);
-        if (target && deskOrigins.has(target.origin) &&
-            ["/", "/desk/"].includes(target.pathname))
+        if (isDeskRoot(target))
           return checked(unconfigured);
         return checked({ play: null, playReason: "The configured Play address redirects and may require sign-in. It does not lead directly to the game." });
       }

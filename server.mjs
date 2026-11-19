@@ -25,7 +25,7 @@ const deskOrigins = new Set(
     .map((s) => new URL(s).origin),
 );
 const origins = new Set([local, ...deskOrigins]);
-const playStatus = createPlayStatus(process.env.DESK_PLAY_URL, deskOrigins);
+const playStatus = createPlayStatus(process.env.DESK_PLAY_URL, origins);
 const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
 const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");

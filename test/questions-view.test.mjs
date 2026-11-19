@@ -7737,3 +7737,34 @@ test("overlapping Play refreshes issue one HEAD and share its checked time", asy
   assert.equal(original, joined);
   assert.ok(Number.isFinite(Date.parse(original.checkedAt)));
 });
+
+test("a 200 at a desk root disables Play while a 200 at a game path keeps the link", async (t) => {
+  await t.test("desk root", async (t) => {
+    const target = playDeskOrigin + "/";
+    const view = await mountPlay(t, target, () => new Response(null, { status: 200 }));
+    assertPlayDisabled(view, /hosting decision in issue #5/);
+    assertHeadProbes(view.probes, target);
+  });
+  await t.test("game path", async (t) => {
+    const target = playDeskOrigin + "/game";
+    const view = await mountPlay(t, target, () => new Response(null, { status: 200 }));
+    assert.equal(view.content.querySelector("a")?.href, target);
+    assertHeadProbes(view.probes, target);
+  });
+});
+
+test("a thrown Play probe disables Play and records the check", async (t) => {
+  const target = playDeskOrigin + "/game";
+  const view = await mountPlay(t, target, () => { throw new Error("connection lost"); });
+  assertPlayDisabled(view, /could not be reached/);
+  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
+  assertHeadProbes(view.probes, target);
+});
+
+test("a non-2xx Play probe disables Play and records the check", async (t) => {
+  const target = playDeskOrigin + "/game";
+  const view = await mountPlay(t, target, () => new Response(null, { status: 503 }));
+  assertPlayDisabled(view, /did not return a successful response/);
+  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
+  assertHeadProbes(view.probes, target);
+});
