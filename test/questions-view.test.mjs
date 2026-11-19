@@ -670,7 +670,7 @@ function pullRequestsExit(request) {
 // navigate away, then prove that no socket outlives the test and that no RPC starts
 // after a fake timer tick. #45 fixed one mount and the class came back through
 // another, so the guard is written once and used by all of them.
-function guardRpcTeardown(t, { getView, sockets, activity, away = null, oneWay = /^(orchestration\.subscribe|$)/ }) {
+function guardRpcTeardown(t, { getView, sockets, activity, restore, away = null, oneWay = /^(orchestration\.subscribe|$)/ }) {
   t.after(async () => {
     const view = getView();
     if (!view) return;
@@ -696,9 +696,12 @@ function guardRpcTeardown(t, { getView, sockets, activity, away = null, oneWay =
     // A fake socket is a fixture handle, not the app's; release it so the process can
     // exit, then prove that nothing starts up again on a fake timer tick.
     for (const socket of sockets) socket.close();
+    // The fake socket stays installed here: it is restored only after the tick, so a
+    // late app timer cannot fall through to the real WebSocket and dial out.
     t.mock.timers.tick(30000);
     await settle();
     assert.deepEqual(activity(), stopped, "Shell and project RPC activity must stop before DOM teardown");
+    restore();
   });
 }
 
@@ -742,11 +745,11 @@ function mountShellFixture(
     }
     close() { this.closed = true; }
   };
-  t.after(() => { globalThis.WebSocket = originalWebSocket; });
   guardRpcTeardown(t, {
     getView,
     sockets,
     oneWay,
+    restore: () => { globalThis.WebSocket = originalWebSocket; },
     activity: () => [sockets.length, ...sockets.map((socket) => socket.sent.length), ...extra()],
   });
   return { sockets };
