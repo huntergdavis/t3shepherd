@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import { setImmediate as settle } from "node:timers/promises";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
@@ -783,4 +784,9 @@ test("the Inbox force-refresh control discards the draft as labelled and applies
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, true);
   view.href.hash = "#workspace";
   await view.refresh();
+});
+
+test("the stylesheet keeps hidden elements hidden despite component display rules", () => {
+  const css = readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
+  assert.match(css, /(?:^|})\s*\[hidden\]\s*\{[^}]*\bdisplay:\s*none\s*!important\s*;/);
 });
