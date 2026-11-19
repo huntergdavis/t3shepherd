@@ -48,7 +48,9 @@ test("untrusted thread ids stay in one same-origin path segment", () => {
   }
 });
 
-function assertResolvedWorkspaceRoot(path) {
+function assertResolvedWorkspaceRoot({ path, load }) {
+  assert.equal(path, "/");
+  assert.equal(load, true);
   const origin = "https://desk.example";
   const iframe = new URL(path, origin);
   const anchor = new URL(origin + path);
@@ -57,24 +59,24 @@ function assertResolvedWorkspaceRoot(path) {
 }
 
 test("an unsafe workspace path resolves the iframe and anchor to the desk root", () => {
-  for (const path of ["//evil.example", "/\\evil.example", "/env//thread", "/env/thread//", "/env/", "https://evil.example"]) {
-    assertResolvedWorkspaceRoot(workspaceRoute(null, path, "/env/old").path);
-    assertResolvedWorkspaceRoot(workspaceRoute(null, null, path).path);
-    assertResolvedWorkspaceRoot(workspaceRoute(path, "/env/current", "/env/old").path);
+  for (const path of ["//evil.example", "//env/thread", "/\\evil.example", "/env//thread", "/env/thread//", "/env/", "https://evil.example"]) {
+    assertResolvedWorkspaceRoot(workspaceRoute(null, path, "/env/old"));
+    assertResolvedWorkspaceRoot(workspaceRoute(null, null, path));
+    assertResolvedWorkspaceRoot(workspaceRoute(path, "/env/current", "/env/old"));
   }
 });
 
 test("a missing environment ID resolves the iframe and anchor to the desk root", () => {
   for (const id of ["", null, undefined]) {
     const requested = workspaceThreadPath(id, "thread");
-    assertResolvedWorkspaceRoot(workspaceRoute(requested, "/env/current", "/env/old").path);
+    assertResolvedWorkspaceRoot(workspaceRoute(requested, "/env/current", "/env/old"));
   }
 });
 
 test("an empty or missing thread ID resolves the iframe and anchor to the desk root", () => {
   for (const id of ["", null, undefined]) {
     const requested = workspaceThreadPath("env", id);
-    assertResolvedWorkspaceRoot(workspaceRoute(requested, "/env/current", "/env/old").path);
+    assertResolvedWorkspaceRoot(workspaceRoute(requested, "/env/current", "/env/old"));
   }
 });
 
