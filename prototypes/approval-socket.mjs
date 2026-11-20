@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 
 const limit = 4096;
@@ -38,4 +41,37 @@ export async function sendApproval(socketPath, input) {
     if (Buffer.byteLength(body) > limit) throw new Error("Invalid broker response.");
   }
   return JSON.parse(body);
+}
+
+
+// An abstract Linux socket serializes startup and is released by the kernel on exit.
+export async function listenApprovalSocket(server, path) {
+  const startup = createServer((socket) => socket.destroy());
+  const lock = "\0shepherd-approval-" + createHash("sha256").update(path).digest("hex");
+  startup.listen(lock);
+  await once(startup, "listening");
+  try {
+    const existing = lstatSync(path, { throwIfNoEntry: false });
+    if (existing) {
+      if (!existing.isSocket()) throw new Error("Broker path is not a socket.");
+      const probe = createConnection(path);
+      probe.setTimeout(1000, () => probe.destroy(new Error("Broker socket probe timed out.")));
+      try {
+        await once(probe, "connect");
+        throw new Error("An approval broker is already listening.");
+      } catch (error) {
+        if (error.code !== "ECONNREFUSED") throw error;
+        const current = lstatSync(path, { throwIfNoEntry: false });
+        if (!current?.isSocket() || current.dev !== existing.dev || current.ino !== existing.ino)
+          throw new Error("Broker socket changed during startup.");
+        unlinkSync(path);
+      } finally {
+        probe.destroy();
+      }
+    }
+    server.listen(path);
+    await once(server, "listening");
+  } finally {
+    await new Promise((done) => startup.close(done));
+  }
 }

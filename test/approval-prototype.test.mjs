@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
@@ -239,4 +240,117 @@ test("the loopback adapter reads exact T3 projection and uses the existing ticke
   }]);
   assert.equal(await broker.observeDelivery(result.attempt), "unverified");
   assert.ok(!JSON.stringify(db.prepare("SELECT * FROM prototype_approval_audit").all()).includes(cookie));
+});
+
+test("role failures before and after preflight audit the exact attempted decision without dispatch", async (t) => {
+  for (const failsAt of [1, 2]) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    let reads = 0;
+    let preflights = 0;
+    const broker = createApprovalPrototype({
+      db,
+      readRoles() {
+        if (++reads === failsAt) throw new Error("private SQLite diagnostic");
+        return bindings;
+      },
+      adapter: {
+        async readPending() { preflights++; return pending; },
+        async dispatch() { assert.fail("role errors must never dispatch"); },
+      },
+    });
+    const refusal = await broker.respond({ ...target, decision: "decline" });
+    assert.equal(refusal.outcome, "roles-unavailable");
+    assert.equal(preflights, failsAt - 1);
+    const rows = db.prepare("SELECT claimed_actor, target, decision, outcome FROM prototype_approval_audit").all();
+    assert.deepEqual(rows.map(Object.values), [[
+      target.claimedActor, JSON.stringify([target.environmentId, target.projectId, target.threadId, target.requestId]),
+      "decline", "roles-unavailable",
+    ]]);
+    assert.doesNotMatch(JSON.stringify({ refusal, rows }), /private SQLite diagnostic/);
+  }
+});
+
+test("disposable broker shuts down, preserves active sockets and recovers stale sockets without losing audits", async (t) => {
+  const desk = mkdtempSync(resolve("broker-process-"));
+  const children = [];
+  t.after(async () => {
+    for (const { child, done } of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await done;
+    }
+    rmSync(desk, { recursive: true, force: true });
+  });
+  const credential = join(desk, "disposable-session");
+  writeFileSync(credential, "disposable-cookie", { mode: 0o600 });
+  const path = join(desk, "approval-broker", "broker.sock");
+
+  function start() {
+    const fd = openSync(credential, "r");
+    let child;
+    try {
+      child = spawn(process.execPath, ["scripts/approval-broker.mjs", "serve"], {
+        env: { ...process.env, DESK_DATA: desk },
+        stdio: ["ignore", "ignore", "pipe", fd],
+      });
+    } finally {
+      closeSync(fd);
+    }
+    const done = once(child, "close");
+    const ready = new Promise((resolve) => {
+      let stderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (part) => {
+        stderr += part;
+        if (stderr.includes("Approval broker ready.")) resolve(true);
+      });
+      child.once("close", () => resolve(false));
+    });
+    const handle = { child, done, ready };
+    children.push(handle);
+    return handle;
+  }
+
+  async function requireReady(handle) {
+    assert.equal(await handle.ready, true, "disposable broker must listen");
+  }
+  const request = { ...target, decision: "decline" };
+  const first = start();
+  await requireReady(first);
+  assert.equal((await sendApproval(path, request)).outcome, "roles-unavailable");
+
+  const competing = start();
+  assert.equal(await competing.ready, false);
+  assert.deepEqual(await competing.done, [1, null]);
+  assert.equal((await sendApproval(path, request)).outcome, "roles-unavailable", "original listener still serves");
+
+  first.child.kill("SIGTERM");
+  assert.deepEqual(await first.done, [0, null]);
+  assert.equal(existsSync(path), false, "orderly close removes the socket");
+
+  const second = start();
+  await requireReady(second);
+  second.child.kill("SIGKILL");
+  assert.deepEqual(await second.done, [null, "SIGKILL"]);
+  assert.equal(existsSync(path), true, "forced exit leaves a stale socket");
+
+  const third = start();
+  await requireReady(third);
+  assert.equal((await sendApproval(path, request)).outcome, "roles-unavailable");
+  third.child.kill("SIGTERM");
+  assert.deepEqual(await third.done, [0, null]);
+
+  const audit = new DatabaseSync(join(desk, "approval-broker", "audit.db"), { readOnly: true });
+  try {
+    const rows = audit.prepare("SELECT outcome FROM prototype_approval_audit ORDER BY id").all();
+    assert.deepEqual(rows.map(({ outcome }) => outcome), Array(3).fill("roles-unavailable"));
+  } finally {
+    audit.close();
+  }
+
+  writeFileSync(path, "non-socket file");
+  const refused = start();
+  assert.equal(await refused.ready, false);
+  assert.deepEqual(await refused.done, [1, null]);
+  assert.equal(readFileSync(path, "utf8"), "non-socket file");
 });

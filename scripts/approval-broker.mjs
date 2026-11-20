@@ -2,14 +2,14 @@
 // Operator-started pilot only. The client never receives the T3 session cookie.
 import { readFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
-import { approvalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
+import { approvalSocket, listenApprovalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
 
 const desk = process.env.DESK_DATA || join(homedir(), ".local/share/t3shepard/desk");
-const directory = join(desk, "approval-broker");
+const directory = resolve(desk, "approval-broker");
 const socketPath = join(directory, "broker.sock");
 const [mode, ...args] = process.argv.slice(2);
 
@@ -19,18 +19,24 @@ try {
     if (!cookie || /[\r\n]/.test(cookie)) throw new Error("Invalid owner session input.");
     process.umask(0o077);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const roles = new DatabaseSync(join(desk, "roles.db"), { readOnly: true });
-    const active = roles.prepare("SELECT project, role, thread FROM bindings WHERE until IS NULL");
+    function readRoles() {
+      const roles = new DatabaseSync(join(desk, "roles.db"), { readOnly: true });
+      try {
+        return roles.prepare("SELECT project, role, thread FROM bindings WHERE until IS NULL").all();
+      } finally {
+        roles.close();
+      }
+    }
     const db = new DatabaseSync(join(directory, "audit.db"));
-    const broker = createApprovalPrototype({
-      db, readRoles: () => active.all(), adapter: localT3ApprovalAdapter({ cookie }),
-    });
+    const broker = createApprovalPrototype({ db, readRoles, adapter: localT3ApprovalAdapter({ cookie }) });
     const server = approvalSocket(broker.respond);
-    server.on("error", () => {
-      console.error("Approval broker could not listen on its local socket.");
-      process.exitCode = 1;
-    });
-    server.listen(socketPath, () => console.error("Approval broker ready. Role claims are procedural and caller identity is unverified."));
+    await listenApprovalSocket(server, socketPath);
+    function shutdown() {
+      server.close();
+    }
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
+    console.error("Approval broker ready. Role claims are procedural and caller identity is unverified.");
   } else if (mode === "respond" && args.length === 6) {
     const [claimedActor, environmentId, projectId, threadId, requestId, decision] = args;
     const result = await sendApproval(socketPath, { claimedActor, environmentId, projectId, threadId, requestId, decision });

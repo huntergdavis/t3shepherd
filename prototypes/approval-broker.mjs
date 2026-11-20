@@ -69,7 +69,13 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
           (decision !== "accept" && decision !== "decline"))
         return record("invalid-request");
 
-      const scope = () => roleRefusal(readRoles(), claimedActor, projectId, threadId);
+      const scope = () => {
+        try {
+          return roleRefusal(readRoles(), claimedActor, projectId, threadId);
+        } catch {
+          return "roles-unavailable";
+        }
+      };
       const initialRefusal = scope();
       if (initialRefusal) return record(initialRefusal);
 
