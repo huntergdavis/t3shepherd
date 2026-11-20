@@ -8,6 +8,18 @@ import { watcherPrototype } from '../completion-watcher-prototype.mjs';
 const record = { environment: 'env', project: 'project', source: 'worker', run: 'run1', status: 'completed', sequence: 1 };
 const map = { ...record, coordinator: 'coord' };
 
+test('native colon-bearing run IDs remain exact and distinct', () => {
+  const db = new DatabaseSync(':memory:'); const watcher = watcherPrototype(db);
+  const native = { ...record, run: 'run:thread:76d3e7ce-edcf-4d78-8755-cfc3a0a99413:ordinal:49' };
+  const first = watcher.ingest(native, { ...map, run: native.run });
+  assert.equal(watcher.candidates.get(native).run, native.run);
+  const second = { ...native, run: native.run + '0', sequence: 2 };
+  assert.notEqual(watcher.ingest(second, { ...map, run: second.run }).commandId, first.commandId);
+  assert.throws(() => watcher.ingest({ ...native, run: 'bad\0id', sequence: 3 }, { ...map, run: 'bad\0id' }));
+  assert.equal(watcher.cursor('env', 'worker'), 2);
+  db.close();
+});
+
 test('file-backed ingestion atomically records candidates and resumes replay after restart', (t) => {
   const dir = mkdtempSync(join(process.cwd(), '.watcher-test-')); t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, 'data.db'); let db = new DatabaseSync(path), watcher = watcherPrototype(db);
