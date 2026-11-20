@@ -14,6 +14,9 @@ export function watcherPrototype(db) {
   // Restrict link components to URL-safe identifiers, not result text or a URL
   // supplied by the worker. Real T3 identifiers must be verified separately.
   const safe = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(v);
+  // Run IDs are not URL components; native IDs contain colons and can be
+  // longer than a thread ID. Preserve them losslessly for outbox identity.
+  const safeRun = (v) => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0') && v.isWellFormed();
   return {
     cursor(environment, source) {
       if (!safe(environment) || !safe(source)) throw new Error('invalid stream');
@@ -22,7 +25,7 @@ export function watcherPrototype(db) {
     ingest(record, mapping) {
       const { environment, project, source, run, status, sequence } = record;
       const { environment: me, project: mp, source: ms, run: mr, coordinator } = mapping;
-      if (![environment, project, source, run, coordinator].every(safe) ||
+      if (![environment, project, source, coordinator].every(safe) || !safeRun(run) ||
           environment !== me || project !== mp || source !== ms || run !== mr || source === coordinator ||
           !Number.isSafeInteger(sequence) || sequence < 1 ||
           !['completed', 'failed', 'cancelled', 'interrupted'].includes(status)) throw new Error('invalid candidate or mapping');
