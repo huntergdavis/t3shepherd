@@ -34,6 +34,27 @@ async function rpcSocketUrl() {
   return url;
 }
 
+// The issue RPC schema exposes typed reasons and details. Leave nested causes
+// and defects out of the desk message because they can contain tool internals.
+function issueListError(cause) {
+  if (!Array.isArray(cause)) return undefined;
+  for (const item of cause) {
+    if (item?._tag !== "Fail") continue;
+    const error = item.error;
+    if (error?._tag === "IssueOperationError" && typeof error.detail === "string")
+      return error.detail;
+    if (error?._tag === "IssueUnavailableError") {
+      switch (error.reason) {
+        case "tool-missing": return "The issue tracker tool is missing or not set up.";
+        case "unauthenticated": return "The issue tracker has no working credentials.";
+        case "tracker-unsupported": return "T3 cannot browse issues for this project.";
+      }
+    }
+    if (error?._tag === "EnvironmentAuthorizationError")
+      return "This T3 session does not have permission to list issues.";
+  }
+}
+
 export async function rpc(tag, payload) {
   const url = await rpcSocketUrl();
   return new Promise((resolve, reject) => {
@@ -44,7 +65,7 @@ export async function rpc(tag, payload) {
     );
     function finish(error, value) {
       clearTimeout(timer);
-      ws.onclose = null;
+      ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
       ws.close();
       if (error) reject(error);
       else resolve(value);
@@ -70,6 +91,7 @@ export async function rpc(tag, payload) {
                 : undefined;
               finish(new Error(
                 rejectedAnswer?.detail || rejectedAnswer?.message ||
+                (tag === "issues.list" ? issueListError(frame.exit.cause) : undefined) ||
                 "T3 declined the request. Check the thread in Workspace.",
               ));
             }
