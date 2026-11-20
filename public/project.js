@@ -56,9 +56,10 @@ export async function decisionQuestions(projects, supportsIssues, get = rpc) {
         }
         for (const error of page.errors)
           errors.add(project.title + ": " + error.message);
-        if (!page.trackers.some((tracker) => tracker.tracker === "github" && tracker.configured))
-          errors.add(project.title + ": GitHub tracker unavailable.");
-        for (const tracker of page.trackers.filter((t) => t.tracker === "github" && !t.configured))
+        const github = page.trackers.filter((tracker) => tracker.tracker === "github");
+        if (!github.length && !page.errors.length)
+          errors.add(project.title + ": T3 reported no GitHub issue tracker for this project.");
+        for (const tracker of github.filter((t) => !t.configured))
           errors.add(project.title + ": " + (tracker.detail || "GitHub tracker unavailable."));
         cursors = page.nextCursors;
         const key = JSON.stringify(Object.entries(cursors || {}).sort());

@@ -605,7 +605,8 @@ async function questionView(project, generation) {
   }
 
   function retryReports() {
-    return loadReports(++issueLoad);
+    // A report may be missing from the issue list altogether after a list failure.
+    return sources.issues.errors.length ? loadIssues() : loadReports(++issueLoad);
   }
 
   async function loadReports(load) {
