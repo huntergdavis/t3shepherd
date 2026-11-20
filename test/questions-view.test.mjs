@@ -1805,6 +1805,21 @@ test("a newer snapshot updates the model with no read and notes the in-session c
     view.text(),
     /changed while this desk was open: was opencode-go\/deepseek-v4\.1-flash on pilot-pi → now gpt-6\.2-sol on pilot-codex-recall/,
   );
+  const note = /changed while this desk was open: was opencode-go\/deepseek-v4\.1-flash on pilot-pi → now gpt-6\.2-sol on pilot-codex-recall/;
+  await view.refresh();
+  assert.match(view.text(), note, "the notice survives rendering the same snapshot again");
+  location.hash = "#projects/project";
+  await view.refresh();
+  assert.match(view.text(), note, "Projects shows the notice after Inbox rendered it");
+  location.hash = "#workspace/coordinator";
+  await view.refresh();
+  assert.match(view.text(view.workspace), note, "the workspace shows the same notice");
+  thread.modelSelection = { instanceId: "pilot-codex-recall", model: "next-model" };
+  view.advance(3);
+  view.emit({ kind: "thread.updated", sequence: 3 });
+  await view.tick(500);
+  await view.refresh();
+  assert.match(view.text(view.workspace), /was gpt-6\.2-sol on pilot-codex-recall → now next-model on pilot-codex-recall/);
   assert.ok(
     !view.fetches.some((path) => path.includes("/api/orchestration/threads/")),
     "the update came from the shell, not a per-thread read",

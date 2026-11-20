@@ -144,22 +144,27 @@ function laneChangeNote(t) {
     instanceId: t.providerInstanceId || "",
     model: t.modelSelection?.model || "",
   };
-  const previous = seenLanes.get(t.id);
-  seenLanes.set(t.id, current);
-  if (!previous) return "";
+  const seen = seenLanes.get(t.id);
+  if (!seen) {
+    seenLanes.set(t.id, { current, note: "" });
+    return "";
+  }
+  const previous = seen.current;
   if (
     previous.instanceId === current.instanceId &&
     previous.model === current.model
   )
-    return "";
+    return seen.note;
   const describe = (lane) =>
     [lane.model, lane.instanceId].filter(Boolean).join(" on ") || "unknown";
-  return (
+  const note = (
     "changed while this desk was open: was " +
     describe(previous) +
     " → now " +
     describe(current)
   );
+  seenLanes.set(t.id, { current, note });
+  return note;
 }
 
 function laneLine(t, { role = true } = {}) {
