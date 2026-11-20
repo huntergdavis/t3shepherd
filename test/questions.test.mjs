@@ -154,3 +154,16 @@ test("disabled Issues stays unavailable and cannot produce a caught-up queue", a
   assert.equal(reports.status, "unavailable");
   assert.equal(caughtUp([questionSource(), decisions, reports]), false);
 });
+
+
+test("project issue totals follow pages, deduplicate, and reject incomplete or foreign data", async () => {
+  const { projectIssueTotal } = await import("../public/project.js");
+  const item = (url, projectId = "p") => ({ url, projectId });
+  const page = (entries, extra = {}) => ({ entries, errors: [], trackers: [{ configured: true }], ...extra });
+  let call = 0;
+  assert.equal(await projectIssueTotal("p", "open", async () => ++call === 1
+    ? page([item("one")], { nextCursors: { github: "next" } }) : page([item("one"), item("two")])), 2);
+  await assert.rejects(projectIssueTotal("p", "open", async () => page([], { errors: [{ message: "offline" }] })));
+  await assert.rejects(projectIssueTotal("p", "open", async () => page([item("foreign", "other")])));
+  await assert.rejects(projectIssueTotal("p", "open", async () => page([], { nextCursors: { github: "same" } })));
+});

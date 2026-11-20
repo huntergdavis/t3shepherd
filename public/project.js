@@ -168,6 +168,26 @@ export async function projectWork(id, issuesAvailable = true) {
   );
 }
 
+// Count each scoped issue once and reject partial, foreign or looping pages.
+export async function projectIssueTotal(projectId, state, get = rpc) {
+  let cursors;
+  const issues = new Set(), seen = new Set();
+  do {
+    const page = await get("issues.list", { projectId, state, limit: 100, ...(cursors ? { cursors } : {}) });
+    if (page.errors?.length || !page.trackers?.length || page.trackers.some((tracker) => !tracker.configured))
+      throw new Error("Issue totals unavailable");
+    for (const entry of page.entries) {
+      if (entry.projectId !== projectId || !entry.url) throw new Error("Unverified issue in totals");
+      issues.add(entry.url);
+    }
+    cursors = page.nextCursors;
+    const key = JSON.stringify(cursors);
+    if (cursors && Object.keys(cursors).length && seen.has(key)) throw new Error("Issue pagination did not advance");
+    seen.add(key);
+  } while (cursors && Object.keys(cursors).length);
+  return issues.size;
+}
+
 // The Coordinator fallback consumes read-only reports through this model.
 export const loadingQuestions = (entries = []) => ({
   entries, errors: [], status: "loading",

@@ -7,6 +7,7 @@ import {
   loadingQuestions,
   ownerIssues,
   projectWork,
+  projectIssueTotal,
   questionRows,
   ref,
 } from "./project.js";
@@ -930,11 +931,20 @@ function globalProjectLinks() {
 
 // Preserve accordion choices while live shell snapshots redraw the page.
 const dashboardOpen = new Map();
+try {
+  const stored = JSON.parse(globalThis.localStorage?.getItem("t3shepherd.dashboardOpen") || "{}");
+  for (const [key, value] of Object.entries(stored)) if (typeof value === "boolean") dashboardOpen.set(key, value);
+} catch { /* Storage can be unavailable or contain invalid data. */ }
+let hostTimer;
 function accordion(key, title, open = false) {
   const d = tag("details", "", "dashboard-section");
+  d.dataset.dashboardKey = key;
   d.open = dashboardOpen.has(key) ? dashboardOpen.get(key) : open;
   d.append(tag("summary", title));
-  d.addEventListener("toggle", () => dashboardOpen.set(key, d.open));
+  d.addEventListener("toggle", () => {
+    dashboardOpen.set(key, d.open);
+    try { globalThis.localStorage?.setItem("t3shepherd.dashboardOpen", JSON.stringify(Object.fromEntries(dashboardOpen))); } catch { /* Optional persistence. */ }
+  });
   return d;
 }
 function modelDescription(thread) {
@@ -967,28 +977,70 @@ function historyCard(label, samples, key) {
   line.setAttribute("stroke", "currentColor");
   line.setAttribute("stroke-width", "2");
   chart.append(line);
-  card.append(chart, tag("p", points.at(-1)[key].toFixed(1) + "% · last 30 min (history since desk start)", "meta"));
+  card.append(chart, tag("p", points.at(-1)[key].toFixed(1) + "% · sampled " + new Date(points.at(-1).time).toLocaleTimeString() + " · last 30 min (history since desk start)", "meta"));
   return card;
+}
+function workspaceUsageLabel(usage) {
+  if (!usage || usage.pending) return "Calculating workspace disk use…";
+  return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
 }
 function projects(selected) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
   const hostGrid = tag("div", "", "host-grid");
-  hostGrid.append(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"));
-  const diskCard = tag("article", "", "metric-card");
-  diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Unavailable", "meta"));
-  const tempCard = tag("article", "", "metric-card");
-  tempCard.append(tag("h3", "Temperature"), tag("p", "Unavailable", "meta"));
-  hostGrid.append(diskCard, tempCard);
+  const usageNodes = new Map();
+  function updateHost(host) {
+    const diskCard = tag("article", "", "metric-card");
+    diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
+    const tempCard = tag("article", "", "metric-card");
+    tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + new Date(host.temperature.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
+    hostGrid.replaceChildren(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"), diskCard, tempCard);
+  }
+  updateHost(host);
   hostPanel.append(tag("p", host.name), hostGrid);
   content.append(hostPanel);
+  const generation = version;
+  clearInterval(hostTimer);
+  hostTimer = setInterval(async () => {
+    try {
+      const next = await api("/desk/api/status");
+      if (generation === version && scope()[0] === "projects") {
+        updateHost(next.host);
+        for (const [dir, node] of usageNodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
+      }
+    } catch { /* Keep the last sample and its timestamp visible. */ }
+  }, 15000);
   const providers = accordion("providers", "Providers", true);
   const providerGrid = tag("div", "", "provider-grid");
+  const providerBoxes = new Map();
   for (const name of ["Claude", "Codex", "OpenCode Go"]) {
     const box = tag("article", "", "card");
-    box.append(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted"));
+    box.append(tag("h3", name), tag("p", "Loading provider usage…", "muted"));
+    providerBoxes.set(name, box);
     providerGrid.append(box);
   }
+  rpc("server.getConfig", {}).then((config) => {
+    if (generation !== version) return;
+    for (const [name, box] of providerBoxes) {
+      const matches = (config.providers || []).filter((p) => {
+        const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
+        return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id);
+      });
+      const children = [tag("h3", name)];
+      for (const provider of matches) {
+        const usage = provider.usageLimits;
+        children.push(tag("strong", provider.displayName || provider.instanceId));
+        if (!usage) { children.push(tag("p", "Usage unavailable.", "muted")); continue; }
+        children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
+        if (usage.resetCredits) children.push(tag("p", usage.resetCredits.availableCount + " reset credits"));
+        if (usage.zeroSpendCap) children.push(tag("p", "Monthly spend cap: $0"));
+        for (const window of usage.windows || []) children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + window.resetsAt : "")));
+        if (!usage.windows?.length) children.push(tag("p", "Usage windows unavailable.", "muted"));
+      }
+      if (!matches.length) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
+      box.replaceChildren(...children);
+    }
+  }).catch(() => { if (generation === version) for (const [name, box] of providerBoxes) box.replaceChildren(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted")); });
   providers.append(providerGrid);
   content.append(providers);
   const group = accordion("projects", "Projects", true);
@@ -1011,16 +1063,18 @@ function projects(selected) {
     const ts = state.threads.filter((t) => t.projectId === p.id);
     const project = accordion("project:" + p.id, p.title, Boolean(selected));
     group.append(project);
-    project.append(row(link(countLabel(p.id) + " pending questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
+    project.append(row(link("View project questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
     const agents = accordion(p.id + ":agents", "Agents", true);
     const disk = accordion(p.id + ":disk", "Disk", true);
     const questions = accordion(p.id + ":questions", "Questions", true);
     const projectMemory = accordion(p.id + ":memory", "Memory", true);
     const backlog = accordion(p.id + ":backlog", "Backlog", true);
     project.append(agents, disk, questions, projectMemory, backlog);
+    const usage = tag("p", workspaceUsageLabel(p.workspaceUsage), "muted");
+    if (p.workspaceRoot) usageNodes.set(p.workspaceRoot, usage);
     disk.append(tag("p", p.workspaceRoot || "Workspace path unavailable."),
-      tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem" : "Filesystem space unavailable.", "meta"),
-      tag("p", "Project size unavailable.", "muted"));
+      tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " + new Date(p.workspaceDisk.sampledAt).toLocaleTimeString() : "Filesystem space unavailable.", "meta"),
+      usage);
     let loaded = false;
     function loadProject() {
       if (!project.open || loaded) return;
@@ -1167,26 +1221,9 @@ function projects(selected) {
             "/issues",
         ),
       );
-    async function issueCount(status) {
-      let cursors;
-      const issues = new Set(), seen = new Set();
-      do {
-        const page = await rpc("issues.list", { projectId: p.id, state: status, limit: 100, ...(cursors ? { cursors } : {}) });
-        if (page.errors?.length || !page.trackers?.length || page.trackers.some((tracker) => !tracker.configured)) throw new Error("Issue totals unavailable");
-        for (const entry of page.entries) {
-          if (entry.projectId !== p.id || !entry.url) throw new Error("Unverified issue in totals");
-          issues.add(entry.url);
-        }
-        cursors = page.nextCursors;
-        const key = JSON.stringify(cursors);
-        if (cursors && Object.keys(cursors).length && seen.has(key)) throw new Error("Issue pagination did not advance");
-        seen.add(key);
-      } while (cursors && Object.keys(cursors).length);
-      return issues.size;
-    }
     function loadWork() {
     if (state.env.capabilities.issues) {
-      Promise.all([issueCount("open"), issueCount("closed")]).then(([open, closed]) => {
+      Promise.all([projectIssueTotal(p.id, "open"), projectIssueTotal(p.id, "closed")]).then(([open, closed]) => {
         counts.textContent = open + " open · " + closed + " closed";
       }).catch(() => { counts.textContent = "Open and closed issue totals unavailable."; });
     }
@@ -1201,7 +1238,8 @@ function projects(selected) {
               tag("small", (Array.isArray(i.labels) ? i.labels : []).map((label) => typeof label === "string" ? label : label.name).filter((label) => /^p[0-9]\b/i.test(label || "")).join(", "), "meta"),
               tag(
                 "small",
-                i.reviewDecision ||
+                (typeof i.state === "string" ? i.state : i.state?.name || i.state?.category) ||
+                  i.reviewDecision ||
                   i.checksState ||
                   i.assignees?.map((a) => a.login).join(", ") ||
                   "",
@@ -1419,7 +1457,9 @@ function shellEditorBusy() {
     (content.contains(active) && active?.matches("input, textarea, select")) ||
     Boolean(content.querySelector("button:disabled")) ||
     [...content.querySelectorAll("input, textarea, select")].some((field) =>
-      field.value !== (field.dataset.initialValue ?? field.defaultValue),
+      ["checkbox", "radio"].includes(field.type)
+        ? field.checked !== field.defaultChecked
+        : field.value !== (field.dataset.initialValue ?? field.defaultValue),
     )
   );
 }
@@ -1459,7 +1499,7 @@ function scheduleShellRefresh(delay = 500) {
     shellDirty = false;
     shellReading = true;
     try {
-      const next = await readDesk({ deferQuestions: scope()[0] === "inbox" });
+      const next = await readDesk({ deferQuestions: ["inbox", "projects"].includes(scope()[0]) });
       if (generation !== version) return;
       if (shellEditorBusy()) {
         shellDirty = true;
@@ -1480,10 +1520,11 @@ async function refresh(snapshot) {
   const generation = ++version,
     [view, id] = scope();
   if (!isShellView(view)) stopShellUpdates();
+  if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; }
   navBar(view);
   try {
     const next = snapshot === undefined
-      ? await readDesk({ deferQuestions: view === "inbox" || view === "questions" })
+      ? await readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) })
       : snapshot;
     if (generation !== version) return;
     workspacePanel.hidden = true;
@@ -1497,6 +1538,8 @@ async function refresh(snapshot) {
       navBar(view);
       return pairing();
     }
+    const focusedAccordion = view === "projects" && content.contains(document.activeElement)
+      ? document.activeElement?.closest?.("summary")?.parentElement?.dataset?.dashboardKey : null;
     state = next;
     navBar(view);
     content.replaceChildren();
@@ -1527,7 +1570,13 @@ async function refresh(snapshot) {
       if (view === "projects") await update;
       if (generation !== version) return;
     }
-    if (view === "projects") projects(id);
+    if (view === "projects") {
+      projects(id);
+      if (focusedAccordion) {
+        const restored = [...content.querySelectorAll("details")].find((d) => d.dataset.dashboardKey === focusedAccordion);
+        restored?.querySelector("summary")?.focus();
+      }
+    }
     else if (view === "workspace") workspace(id);
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {

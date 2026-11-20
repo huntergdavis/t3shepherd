@@ -1,8 +1,9 @@
 import http from "node:http";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import path from "node:path";
-import { mkdirSync, readFileSync, statfsSync } from "node:fs";
+import { mkdirSync, readFileSync, statfsSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
@@ -60,10 +61,37 @@ function sampleHost() {
 }
 sampleHost();
 setInterval(sampleHost, 15000).unref();
+// du runs asynchronously, never follows symlinks, stays on the workspace filesystem,
+// and is bounded so a large tree cannot hold up bootstrap.
+const workspaceUsage = new Map();
+function measureWorkspace(dir) {
+  if (typeof dir !== "string" || !path.isAbsolute(dir)) return null;
+  const cached = workspaceUsage.get(dir);
+  if (cached && (cached.pending || Date.now() - cached.checkedAt < 60000)) return cached;
+  const entry = { pending: true, checkedAt: Date.now() };
+  workspaceUsage.set(dir, entry);
+  execFile("du", ["-skx", "--", dir], { timeout: 15000, maxBuffer: 4096 }, (error, stdout) => {
+    const match = !error && /^(\d+)\s/.exec(stdout);
+    Object.assign(entry, { pending: false, checkedAt: Date.now(), bytes: match ? Number(match[1]) * 1024 : null });
+  });
+  return entry;
+}
+function temperature() {
+  try {
+    for (const name of readdirSync("/sys/class/thermal").filter((x) => /^thermal_zone[0-9]+$/.test(x))) {
+      const base = "/sys/class/thermal/" + name;
+      const sensor = readFileSync(base + "/type", "utf8").trim();
+      if (sensor !== "x86_pkg_temp") continue;
+      const celsius = Number(readFileSync(base + "/temp", "utf8").trim()) / 1000;
+      if (Number.isFinite(celsius)) return { sensor, celsius, sampledAt: Date.now() };
+    }
+  } catch { /* Sensor not exposed to the desk. */ }
+  return null;
+}
 function filesystemStats(dir) {
   try {
     const fs = statfsSync(dir);
-    return { total: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize };
+    return { total: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize, sampledAt: Date.now() };
   } catch { return null; }
 }
 let environmentId,
@@ -132,7 +160,9 @@ async function api(req, res, route) {
         total: os.totalmem(),
         history: hostHistory,
         disk: filesystemStats("/"),
+        temperature: temperature(),
       },
+      workspaceUsage: Object.fromEntries(workspaceUsage),
       play: process.env.DESK_PLAY_URL || null,
     };
     if (route === "status") return json(res, desk);
@@ -147,6 +177,7 @@ async function api(req, res, route) {
       fail(response.status, "T3 project access is unavailable.");
     const shell = await response.json();
     for (const p of shell.projects || []) {
+      p.workspaceUsage = measureWorkspace(p.workspaceRoot);
       p.workspaceDisk = typeof p.workspaceRoot === "string" && path.isAbsolute(p.workspaceRoot)
         ? filesystemStats(p.workspaceRoot) : null;
       const repo = p.repositoryIdentity;

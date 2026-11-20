@@ -280,3 +280,6 @@ summary {
 .provider-grid .card { margin: 0; }
 .dashboard-section > summary { cursor: pointer; font-size: 1.12rem; font-weight: 700; }
 .dashboard-section summary:focus-visible { outline: 3px solid #ffc883; }
+
+.dashboard-section, .actions, fieldset { min-width: 0; }
+.dashboard-section > *, .actions > * { min-width: 0; max-width: 100%; }

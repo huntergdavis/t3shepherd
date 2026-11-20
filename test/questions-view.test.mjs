@@ -690,6 +690,9 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
 // The orchestrator answers the shell's pullRequests.list. A mount that leaves the
 // request unanswered keeps its socket open past the end of the test.
 function pullRequestsExit(request) {
+  if (request.tag === "server.getConfig") return {
+    _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { providers: [] } },
+  };
   if (request.tag !== "pullRequests.list") return null;
   return {
     _tag: "Exit",
@@ -780,7 +783,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     sockets,
     advance(next, isArchived) { sequence = next; archived = isArchived; },
     emit(item) {
-      sockets.at(-1)?.onmessage?.({
+      sockets.findLast((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell"))?.onmessage?.({
         data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
       });
     },
@@ -835,10 +838,11 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.tick(500);
   assert.match(view.text(), /No active T3 projects/);
   assert.doesNotMatch(view.text(), /Fixture project/);
-  assert.equal(view.sockets[0].sent[0].tag, "orchestration.subscribeShell");
-  assert.deepEqual(view.sockets[0].sent[1], { _tag: "Ack", requestId: "1" });
+  const shellSocket = view.sockets.find((socket) => socket.sent[0]?.tag === "orchestration.subscribeShell");
+  assert.ok(shellSocket);
+  assert.deepEqual(shellSocket.sent[1], { _tag: "Ack", requestId: "1" });
 
-  view.sockets[0].onclose();
+  shellSocket.onclose();
   view.advance(3, false);
   await view.tick(1000);
   view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 3 } });
@@ -862,6 +866,23 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
+});
+
+test("Projects pauses shell updates for a selected unsent checkbox after focus leaves", async (t) => {
+  const view = await mountShellList(t, "#projects");
+  const choice = new Element("input");
+  choice.type = "checkbox";
+  choice.value = "yes";
+  choice.defaultValue = "yes";
+  choice.defaultChecked = false;
+  choice.checked = true;
+  view.content.append(choice);
+  view.advance(2, true);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.match(view.text(), /Fixture project/);
+  const force = findControl(view.content, "Refresh and discard unsent edits");
+  assert.ok(force && !force.parent.hidden);
 });
 
 test("Inbox shows that updates are paused while a draft is kept and applies them after it is cleared", async (t) => {
