@@ -957,7 +957,7 @@ function renderProjectWork(panel, groups, refreshing) {
   }
 }
 
-function projects(selected, generation) {
+function projects(selected, generation, issueUpdate) {
   if (selected) content.append(link("All projects", h("projects")));
   else {
     content.append(row(...globalProjectLinks()));
@@ -995,10 +995,14 @@ function projects(selected, generation) {
   )) {
     const c = card(),
       ts = state.threads.filter((t) => t.projectId === p.id);
+    const questions = link(countLabel(p.id) + " pending questions", h("questions", p.id));
+    issueUpdate?.then(() => {
+      if (generation === version) questions.textContent = countLabel(p.id) + " pending questions";
+    });
     c.append(
       tag("h2", p.title),
       row(
-        link(countLabel(p.id) + " pending questions", h("questions", p.id)),
+        questions,
         link("Project details", h("projects", p.id)),
       ),
       tag(
@@ -1485,21 +1489,20 @@ async function refresh(snapshot) {
       content.append(shellPause);
     }
     if (view === "questions") return await questionView(id, generation);
+    let issueUpdate;
     if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
       currentIssueLoad ??= ownerIssues()
         .catch((e) => ({ entries: [], errors: [e.message] }))
         .finally(() => {
           currentIssueLoad = null;
         });
-      const update = currentIssueLoad.then((queue) => {
+      issueUpdate = currentIssueLoad.then((queue) => {
         issueQueue = queue;
         issueCacheTime = Date.now();
         if (generation === version) navBar(view);
       });
-      if (view === "projects") await update;
-      if (generation !== version) return;
     }
-    if (view === "projects") projects(id, generation);
+    if (view === "projects") projects(id, generation, issueUpdate);
     else if (view === "workspace") workspace(id);
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {

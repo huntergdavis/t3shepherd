@@ -718,7 +718,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, getWork } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, getWork, getGlobalWork } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -773,7 +773,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
       if (work) {
         const page = request.payload.projectId
           ? getWork(request.tag, request.payload.projectId)
-          : { entries: [], errors: [], trackers: [], nextCursors: {} };
+          : getGlobalWork?.() ?? { entries: [], errors: [], trackers: [], nextCursors: {} };
         Promise.resolve(page).then((value) => this.onmessage?.({
           data: JSON.stringify({
             _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value },
@@ -1717,6 +1717,48 @@ test("Projects discards older work responses and keeps each project's cached row
   } finally {
     older.resolve(projectWorkPage("project"));
     returning.resolve(projectWorkPage("project", "Newest project work"));
+    await settle();
+  }
+});
+
+test("Projects keeps cached rows visible while a snapshot waits on the global question count", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let refresh = false;
+  const globalRead = Promise.withResolvers();
+  const scopedRead = Promise.withResolvers();
+  const empty = { entries: [], errors: [], trackers: [], nextCursors: {} };
+  let globalReads = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getGlobalWork() {
+      globalReads++;
+      return refresh ? globalRead.promise : empty;
+    },
+    getWork(tag, id) {
+      return refresh ? scopedRead.promise :
+        projectWorkPage(id, tag === "issues.list" ? "Known issue" : "Known PR");
+    },
+  });
+  assert.match(view.text(), /Known issue.*Known PR/);
+  assert.equal(globalReads, 1);
+  try {
+    refresh = true;
+    now += 16000;
+    view.advance(2);
+    view.emit({ kind: "thread.updated", sequence: 2 });
+    await view.tick(500);
+    assert.equal(globalReads, 2, "the unscoped read is pending");
+    assert.match(view.text(), /Refreshing issues and pull requests.*Known issue.*Known PR/);
+    globalRead.resolve({
+      ...empty,
+      entries: [{ tracker: "github", title: "[Owner decision] A decision", projectId: "project" }],
+    });
+    await settle();
+    assert.match(view.text(), /1 pending questions/);
+    assert.match(view.text(), /Known issue.*Known PR/);
+  } finally {
+    globalRead.resolve(empty);
+    scopedRead.resolve(projectWorkPage("project"));
     await settle();
   }
 });
