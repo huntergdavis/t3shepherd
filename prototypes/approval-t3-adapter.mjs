@@ -23,6 +23,14 @@ export function localT3ApprovalAdapter({ cookie, request = fetch, dispatch = dis
       ]);
       const request = projection?.runtimeRequests?.find(({ id }) => id === requestId);
       if (!request || projection.thread?.archivedAt || projection.thread?.deletedAt) return null;
+      const items = (projection.turnItems ?? []).filter((item) =>
+        item.type === "approval_request" &&
+        item.threadId === threadId &&
+        item.requestId === request.id &&
+        item.nodeId === request.nodeId &&
+        item.requestKind === request.kind,
+      );
+      if (!request.nodeId || items.length !== 1) return null;
       return {
         environmentId,
         projectId: projection.thread?.projectId,
@@ -31,6 +39,7 @@ export function localT3ApprovalAdapter({ cookie, request = fetch, dispatch = dis
         kind: request.kind,
         status: request.status,
         responseCapability: request.responseCapability,
+        options: items[0].options,
       };
     },
     dispatch: (command) => dispatch(t3, cookie, command),

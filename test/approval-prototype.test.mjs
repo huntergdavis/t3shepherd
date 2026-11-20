@@ -207,7 +207,11 @@ test("the loopback adapter reads exact T3 projection and uses the existing ticke
     if (url.pathname === "/api/orchestration/threads/thread") return Response.json({
       projection: {
         thread: { id: target.threadId, projectId: target.projectId },
-        runtimeRequests: [{ id: "unrelated", status: "pending" }, { ...pending, id: target.requestId }],
+        runtimeRequests: [{ id: "unrelated", status: "pending" }, { ...pending, id: target.requestId, nodeId: "node" }],
+        turnItems: [{
+          type: "approval_request", threadId: target.threadId, requestId: target.requestId,
+          requestKind: "command", nodeId: "node",
+        }],
       },
     });
     assert.equal(url.pathname, "/api/auth/websocket-ticket/rpc");
@@ -353,4 +357,53 @@ test("disposable broker shuts down, preserves active sockets and recovers stale 
   assert.equal(await refused.ready, false);
   assert.deepEqual(await refused.done, [1, null]);
   assert.equal(readFileSync(path, "utf8"), "non-socket file");
+});
+
+test("only the exact native approval item's options can authorize a decision before a durable claim", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const exact = {
+    type: "approval_request", threadId: target.threadId, requestId: target.requestId,
+    requestKind: "command", nodeId: "node",
+  };
+  const allow = { decision: "accept", label: "Approve" };
+  const decline = { decision: "decline", label: "Decline" };
+  const unrelated = [
+    { ...exact, nodeId: "different-node", options: [allow] },
+    { ...exact, requestId: "different-request", options: [allow] },
+    { ...exact, threadId: "different-thread", options: [allow] },
+  ];
+  let approvalItems = unrelated;
+  const calls = [];
+  const adapter = localT3ApprovalAdapter({
+    cookie: "disposable-cookie",
+    request: async (url) => Response.json(url.pathname === "/.well-known/t3/environment" ?
+      { environmentId: target.environmentId } : {
+        projection: {
+          thread: { id: target.threadId, projectId: target.projectId },
+          runtimeRequests: [{ ...pending, id: target.requestId, nodeId: "node" }],
+          turnItems: approvalItems,
+        },
+      }),
+    dispatch: async (_url, _cookie, command) => { calls.push(command); return { sequence: 7 }; },
+  });
+  const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
+  const respond = (decision) => broker.respond({ ...target, decision });
+  const outcomes = () => db.prepare("SELECT outcome FROM prototype_approval_audit ORDER BY id").all()
+    .map(({ outcome }) => outcome);
+
+  assert.equal((await respond("accept")).outcome, "not-actionable");
+  approvalItems = [...unrelated, exact, exact];
+  assert.equal((await respond("accept")).outcome, "not-actionable");
+  approvalItems = [...unrelated, { ...exact, options: [] }];
+  assert.equal((await respond("accept")).outcome, "decision-unavailable");
+  assert.equal((await respond("decline")).outcome, "decision-unavailable");
+  approvalItems = [...unrelated, { ...exact, options: [decline] }];
+  assert.equal((await respond("accept")).outcome, "decision-unavailable");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(outcomes(), [
+    "not-actionable", "not-actionable", "decision-unavailable", "decision-unavailable", "decision-unavailable",
+  ]);
+  assert.equal((await respond("decline")).outcome, "dispatch-recorded");
+  assert.deepEqual(calls.map(({ decision }) => decision), ["decline"]);
 });

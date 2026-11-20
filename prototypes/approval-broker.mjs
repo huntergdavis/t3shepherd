@@ -90,6 +90,11 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
           !identifier(pending.responseCapability.providerSessionId))
         return record("not-actionable");
 
+      // Native defaults apply only when the matching approval item omits options.
+      if (pending.options !== undefined && (!Array.isArray(pending.options) ||
+          !pending.options.some((option) => option?.decision === decision)))
+        return record("decision-unavailable");
+
       const currentRefusal = scope();
       if (currentRefusal) return record(currentRefusal);
 
