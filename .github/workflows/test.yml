@@ -5,9 +5,10 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # See #50 for the separate Node drift and support-floor canary.
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22.22.1"
       - run: npm test

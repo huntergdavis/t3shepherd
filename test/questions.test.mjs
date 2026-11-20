@@ -76,6 +76,17 @@ test("a scoped GitHub tracker confirms empty, while an unconfigured tracker cann
   }
 });
 
+test("a project with no GitHub tracker remains unavailable in both issue-backed sources", async () => {
+  const decisions = await decisionQuestions([project], true, async () => ({
+    entries: [], trackers: [], errors: [], nextCursors: {},
+  }));
+  assert.equal(decisions.status, "unavailable");
+  assert.match(decisions.errors[0], /T3 reported no GitHub issue tracker/);
+  const reports = await coordinatorQuestions(decisions);
+  assert.equal(reports.status, "unavailable");
+  assert.deepEqual(reports.errors, decisions.errors);
+});
+
 test("native source returns approvals and inputs and preserves partial results", async () => {
   const pending = { id: "request", kind: "command", status: "pending", createdAt };
   const threads = [
