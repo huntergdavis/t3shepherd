@@ -44,7 +44,7 @@ export async function rpc(tag, payload) {
     );
     function finish(error, value) {
       clearTimeout(timer);
-      ws.onclose = null;
+      ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
       ws.close();
       if (error) reject(error);
       else resolve(value);
