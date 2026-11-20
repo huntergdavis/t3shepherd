@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { approvalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
+import { approvalSocket, listenApprovalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 
@@ -406,4 +406,56 @@ test("only the exact native approval item's options can authorize a decision bef
   ]);
   assert.equal((await respond("decline")).outcome, "dispatch-recorded");
   assert.deepEqual(calls.map(({ decision }) => decision), ["decline"]);
+});
+
+test("serve and respond reject an overlong DESK_DATA socket path without creating a truncated socket", (t) => {
+  const directory = mkdtempSync(resolve("broker-long-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const desk = join(directory, "x".repeat(131 - Buffer.byteLength(join(directory, "approval-broker/broker.sock")) - 1));
+  const path = join(desk, "approval-broker", "broker.sock");
+  assert.equal(Buffer.byteLength(path), 131);
+  const credential = join(directory, "disposable-session");
+  writeFileSync(credential, "disposable-cookie", { mode: 0o600 });
+  const fd = openSync(credential, "r");
+  try {
+    for (const args of [
+      ["serve"],
+      ["respond", target.claimedActor, target.environmentId, target.projectId, target.threadId, target.requestId, "accept"],
+    ]) {
+      const result = spawnSync(process.execPath, ["scripts/approval-broker.mjs", ...args], {
+        env: { ...process.env, DESK_DATA: desk },
+        stdio: ["ignore", "pipe", "pipe", fd],
+        encoding: "utf8",
+        timeout: 5000,
+      });
+      assert.equal(existsSync(Buffer.from(path).subarray(0, 107).toString()), false,
+        "no truncated socket may be created");
+      assert.equal(existsSync(path), false);
+      assert.ifError(result.error);
+      assert.equal(result.status, 1);
+      assert.match(result.stderr, /socket path exceeds 107 bytes/);
+      assert.doesNotMatch(result.stderr, /broker ready/);
+    }
+  } finally {
+    closeSync(fd);
+  }
+});
+
+test("broker accepts a 107-byte pathname and rejects a 108-byte multibyte pathname", async (t) => {
+  const directory = mkdtempSync(resolve("broker-byte-"));
+  const basename = "x".repeat(106 - Buffer.byteLength(directory) - 1);
+  const valid = join(directory, basename + "x");
+  const long = join(directory, basename + "é");
+  const server = approvalSocket(async () => ({ outcome: "fixture" }));
+  t.after(async () => {
+    if (server.listening) await new Promise((done) => server.close(done));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  assert.equal(Buffer.byteLength(valid), 107);
+  assert.equal(Buffer.byteLength(long), 108);
+  await assert.rejects(listenApprovalSocket(server, long), { code: "BROKER_SOCKET_PATH_TOO_LONG" });
+  await assert.rejects(sendApproval(long, {}), { code: "BROKER_SOCKET_PATH_TOO_LONG" });
+  assert.equal(server.listening, false);
+  await listenApprovalSocket(server, valid);
+  assert.deepEqual(await sendApproval(valid, {}), { outcome: "fixture" });
 });

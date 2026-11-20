@@ -5,6 +5,15 @@ import { createConnection, createServer } from "node:net";
 
 const limit = 4096;
 
+// Linux sun_path holds 108 bytes including the terminating zero.
+function checkSocketPath(path) {
+  if (Buffer.byteLength(path) > 107) {
+    const error = new Error("Approval broker socket path exceeds 107 bytes. Use a shorter DESK_DATA.");
+    error.code = "BROKER_SOCKET_PATH_TOO_LONG";
+    throw error;
+  }
+}
+
 export function approvalSocket(respond) {
   return createServer((socket) => {
     socket.setEncoding("utf8");
@@ -31,6 +40,7 @@ export function approvalSocket(respond) {
 }
 
 export async function sendApproval(socketPath, input) {
+  checkSocketPath(socketPath);
   const socket = createConnection(socketPath);
   socket.setEncoding("utf8");
   socket.setTimeout(30000, () => socket.destroy(new Error("Approval broker timed out.")));
@@ -43,9 +53,9 @@ export async function sendApproval(socketPath, input) {
   return JSON.parse(body);
 }
 
-
 // An abstract Linux socket serializes startup and is released by the kernel on exit.
 export async function listenApprovalSocket(server, path) {
+  checkSocketPath(path);
   const startup = createServer((socket) => socket.destroy());
   const lock = "\0shepherd-approval-" + createHash("sha256").update(path).digest("hex");
   startup.listen(lock);

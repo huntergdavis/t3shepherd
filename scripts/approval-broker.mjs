@@ -46,7 +46,9 @@ try {
     console.error("Usage: approval-broker.mjs serve (owner session on FD 3) | respond CLAIM ENV PROJECT THREAD REQUEST accept|decline");
     process.exitCode = 1;
   }
-} catch {
-  console.error("Approval broker operation failed.");
+} catch (error) {
+  console.error(error.code === "BROKER_SOCKET_PATH_TOO_LONG"
+    ? "Approval broker socket path exceeds 107 bytes. Use a shorter DESK_DATA."
+    : "Approval broker operation failed.");
   process.exitCode = 1;
 }
