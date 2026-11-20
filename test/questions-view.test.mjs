@@ -82,7 +82,7 @@ async function mountQuestions(t, hash = "#questions/project") {
     hash,
   };
   Object.assign(globalThis, {
-    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag) },
+    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag) },
     location: href,
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
@@ -718,7 +718,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [] } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -748,7 +748,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
     return Response.json({
       paired: true,
       env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
+      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history } },
       shell: {
         snapshotSequence: sequence,
         projects: [{ ...project, archivedAt }],
@@ -1031,6 +1031,27 @@ test("a hung native Retry keeps the known approval and shows a partial timeout",
   assert.match(view.text(), /Request not verified/);
   nativeRetry(view);
   await retry;
+});
+
+test("Projects host charts report actual sampled values", async (t) => {
+  const view = await mountShellList(t, "#projects", undefined, {
+    history: [{ time: Date.now(), cpu: 27, memory: 61 }],
+  });
+  const charts = view.content.querySelectorAll("svg");
+  assert.deepEqual(charts.map((chart) => chart["aria-label"]), [
+    "CPU, last 30 minutes. Latest 27.0 percent.",
+    "Memory, last 30 minutes. Latest 61.0 percent.",
+  ]);
+});
+
+test("Projects combines the owner sections in order and embeds existing question actions", async (t) => {
+  const view = await mountShellList(t, "#projects/project");
+  const summaries = view.content.querySelectorAll("summary").map((node) => node.textContent);
+  assert.deepEqual(summaries, ["Host", "Providers", "Projects", "Fixture project", "Agents", "Disk", "Questions", "Memory", "Backlog"]);
+  assert.ok(findControl(view.content, "Refresh Questions"));
+  assert.ok(findControl(view.content, "Search"));
+  assert.match(view.text(), /Open and closed issue totals unavailable/);
+  assert.match(view.text(), /Filesystem space unavailable/);
 });
 
 test("Project Memory makes no recall reads on a shell render and searches each alias separately", async (t) => {

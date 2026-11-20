@@ -264,3 +264,19 @@ summary {
     height: calc(100dvh - 180px);
   }
 }
+
+/* The dashboard remains usable when cards wrap on a narrow screen. */
+.host-grid, .provider-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  gap: 0.8rem;
+}
+.metric-card {
+  background: #263633;
+  border-radius: 0.6rem;
+  padding: 1rem;
+}
+.metric-card svg { width: 100%; height: 6rem; color: #b6e3be; }
+.provider-grid .card { margin: 0; }
+.dashboard-section > summary { cursor: pointer; font-size: 1.12rem; font-weight: 700; }
+.dashboard-section summary:focus-visible { outline: 3px solid #ffc883; }

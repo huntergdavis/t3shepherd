@@ -2,7 +2,7 @@ import http from "node:http";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statfsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
@@ -44,6 +44,28 @@ const assets = new Map(
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
 );
+// Sample locally; history begins when this desk process starts, never backfills.
+const hostHistory = [];
+let previousCpu;
+function sampleHost() {
+  const cpus = os.cpus();
+  const total = cpus.reduce((sum, cpu) => sum + Object.values(cpu.times).reduce((a, b) => a + b, 0), 0);
+  const idle = cpus.reduce((sum, cpu) => sum + cpu.times.idle, 0);
+  const delta = previousCpu && total - previousCpu.total;
+  const cpu = delta > 0 ? Math.max(0, Math.min(100, 100 * (1 - (idle - previousCpu.idle) / delta))) : null;
+  previousCpu = { total, idle };
+  const now = Date.now();
+  hostHistory.push({ time: now, cpu, memory: 100 * (1 - os.freemem() / os.totalmem()) });
+  while (hostHistory.length && hostHistory[0].time < now - 30 * 60 * 1000) hostHistory.shift();
+}
+sampleHost();
+setInterval(sampleHost, 15000).unref();
+function filesystemStats(dir) {
+  try {
+    const fs = statfsSync(dir);
+    return { total: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize };
+  } catch { return null; }
+}
 let environmentId,
   environment,
   environmentChecked = 0;
@@ -108,6 +130,8 @@ async function api(req, res, route) {
         cpus: os.availableParallelism(),
         free: os.freemem(),
         total: os.totalmem(),
+        history: hostHistory,
+        disk: filesystemStats("/"),
       },
       play: process.env.DESK_PLAY_URL || null,
     };
@@ -123,6 +147,8 @@ async function api(req, res, route) {
       fail(response.status, "T3 project access is unavailable.");
     const shell = await response.json();
     for (const p of shell.projects || []) {
+      p.workspaceDisk = typeof p.workspaceRoot === "string" && path.isAbsolute(p.workspaceRoot)
+        ? filesystemStats(p.workspaceRoot) : null;
       const repo = p.repositoryIdentity;
       rememberProject.run(
         p.id,

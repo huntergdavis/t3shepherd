@@ -452,16 +452,16 @@ function inbox() {
     list.append(threadRow(t));
   content.append(list);
 }
-async function questionView(project, generation) {
+async function questionView(project, generation, target = content) {
   const { threads, projects, env } = state;
   const selected = projects.filter((p) => !project || p.id === project);
-  if (project)
-    content.append(row(
+  if (project && target === content)
+    target.append(row(
       link(projectName(project), h("projects", project)),
       link("All questions", h("questions")),
     ));
   if (project && !selected.length) {
-    content.append(tag("p", "This project is unavailable. Choose All questions."));
+    target.append(tag("p", "This project is unavailable. Choose All questions."));
     return;
   }
 
@@ -471,7 +471,7 @@ async function questionView(project, generation) {
     coordinator: loadingQuestions(),
   };
   const status = tag("section"), entries = tag("section"), empty = tag("p");
-  content.append(status, entries, empty, row(action("Refresh Questions", refresh)));
+  target.append(status, entries, empty, row(action("Refresh Questions", () => target === content ? refresh() : Promise.all([loadNative(), loadIssues()]))));
   const cards = new Map();
   const resolvedIssues = new Set();
   const answeredRequests = new Set();
@@ -928,86 +928,120 @@ function globalProjectLinks() {
   return [link("Memory — all projects", h("memory")), link("All threads", h("inbox"))];
 }
 
+// Preserve accordion choices while live shell snapshots redraw the page.
+const dashboardOpen = new Map();
+function accordion(key, title, open = false) {
+  const d = tag("details", "", "dashboard-section");
+  d.open = dashboardOpen.has(key) ? dashboardOpen.get(key) : open;
+  d.append(tag("summary", title));
+  d.addEventListener("toggle", () => dashboardOpen.set(key, d.open));
+  return d;
+}
+function modelDescription(thread) {
+  const m = thread?.modelSelection || {};
+  const option = Array.isArray(m.options) ? m.options.find((o) => o.id === "effort" || o.id === "reasoningEffort")?.value : m.options?.effort;
+  return [...new Set([m.provider, m.providerInstanceId, thread?.providerInstanceId, m.model, m.modelId, thread?.model, m.reasoningEffort, m.effort, option]
+    .filter((x) => typeof x === "string" && x))].join(" · ") || "Model details unavailable";
+}
+function bytes(value) {
+  if (!Number.isFinite(value)) return "unavailable";
+  return (value / 1024 ** 3).toFixed(1) + " GiB";
+}
+function historyCard(label, samples, key) {
+  const card = tag("article", "", "metric-card");
+  card.append(tag("h3", label));
+  const points = (samples || []).filter((s) => Number.isFinite(s.time) && Number.isFinite(s[key]));
+  if (!points.length) {
+    card.append(tag("p", "Collecting samples…", "muted"));
+    return card;
+  }
+  const ns = "http://www.w3.org/2000/svg";
+  const chart = document.createElementNS(ns, "svg");
+  chart.setAttribute("viewBox", "0 0 300 100");
+  chart.setAttribute("role", "img");
+  chart.setAttribute("aria-label", label + ", last 30 minutes. Latest " + points.at(-1)[key].toFixed(1) + " percent.");
+  const line = document.createElementNS(ns, "polyline");
+  const now = Date.now(), start = now - 30 * 60 * 1000;
+  line.setAttribute("points", points.map((s) => Math.max(0, Math.min(300, (s.time - start) / (now - start) * 300)) + "," + (100 - Math.max(0, Math.min(100, s[key])))).join(" "));
+  line.setAttribute("fill", "none");
+  line.setAttribute("stroke", "currentColor");
+  line.setAttribute("stroke-width", "2");
+  chart.append(line);
+  card.append(chart, tag("p", points.at(-1)[key].toFixed(1) + "% · last 30 min (history since desk start)", "meta"));
+  return card;
+}
 function projects(selected) {
-  if (selected) content.append(link("All projects", h("projects")));
-  else {
-    content.append(row(...globalProjectLinks()));
-    const projectIds = new Set(state.projects.map((project) => project.id));
-    const unbound = state.threads.filter((thread) => !projectIds.has(thread.projectId));
+  const host = state.desk.host;
+  const hostPanel = accordion("host", "Host", true);
+  const hostGrid = tag("div", "", "host-grid");
+  hostGrid.append(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"));
+  const diskCard = tag("article", "", "metric-card");
+  diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Unavailable", "meta"));
+  const tempCard = tag("article", "", "metric-card");
+  tempCard.append(tag("h3", "Temperature"), tag("p", "Unavailable", "meta"));
+  hostGrid.append(diskCard, tempCard);
+  hostPanel.append(tag("p", host.name), hostGrid);
+  content.append(hostPanel);
+  const providers = accordion("providers", "Providers", true);
+  const providerGrid = tag("div", "", "provider-grid");
+  for (const name of ["Claude", "Codex", "OpenCode Go"]) {
+    const box = tag("article", "", "card");
+    box.append(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted"));
+    providerGrid.append(box);
+  }
+  providers.append(providerGrid);
+  content.append(providers);
+  const group = accordion("projects", "Projects", true);
+  if (!selected) group.append(row(...globalProjectLinks()));
+  else group.append(link("All projects", h("projects")));
+  content.append(group);
+  if (!selected) {
+    const projectIds = new Set(state.projects.map((p) => p.id));
+    const unbound = state.threads.filter((t) => !projectIds.has(t.projectId));
     if (unbound.length) {
-      const group = card();
-      group.append(
-        tag("h2", "Project not in this desk's project list (archived or removed)"),
+      const orphan = tag("article", "", "card");
+      orphan.append(tag("h2", "Project not in this desk's project list (archived or removed)"),
         tag("p", unbound.length + " threads", "meta"),
-        ...unbound.map((thread) => row(link(thread.title, h("workspace", thread.id)))),
-      );
+        ...unbound.map((t) => row(link(t.title, h("workspace", t.id)))));
+      group.append(orphan);
     }
   }
-  const host = state.desk.host;
-  content.append(
-    tag(
-      "p",
-      host.name +
-        " · host load " +
-        host.load.toFixed(2) +
-        " · " +
-        Math.round((host.free / host.total) * 100) +
-        "% memory free",
-      "meta",
-    ),
-  );
-  if (!state.projects.length)
-    content.append(
-      tag("p", "No active T3 projects."),
-      link("Open Workspace", h("workspace")),
-    );
-  for (const p of state.projects.filter(
-    (p) => !selected || p.id === selected,
-  )) {
-    const c = card(),
-      ts = state.threads.filter((t) => t.projectId === p.id);
-    c.append(
-      tag("h2", p.title),
-      row(
-        link(countLabel(p.id) + " pending questions", h("questions", p.id)),
-        link("Project details", h("projects", p.id)),
-      ),
-      tag(
-        "p",
-        ts.length +
-          " threads · " +
-          ts.filter((t) => t.activeRunId).length +
-          " running",
-        "meta",
-      ),
-    );
-    if (!selected) {
-      c.append(link("Memory (this project)", h("projects", p.id)));
-      continue;
+  if (!state.projects.length) group.append(tag("p", "No active T3 projects."), link("Open Workspace", h("workspace")));
+  for (const p of state.projects.filter((p) => !selected || p.id === selected)) {
+    const ts = state.threads.filter((t) => t.projectId === p.id);
+    const project = accordion("project:" + p.id, p.title, Boolean(selected));
+    group.append(project);
+    project.append(row(link(countLabel(p.id) + " pending questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
+    const agents = accordion(p.id + ":agents", "Agents", true);
+    const disk = accordion(p.id + ":disk", "Disk", true);
+    const questions = accordion(p.id + ":questions", "Questions", true);
+    const projectMemory = accordion(p.id + ":memory", "Memory", true);
+    const backlog = accordion(p.id + ":backlog", "Backlog", true);
+    project.append(agents, disk, questions, projectMemory, backlog);
+    disk.append(tag("p", p.workspaceRoot || "Workspace path unavailable."),
+      tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem" : "Filesystem space unavailable.", "meta"),
+      tag("p", "Project size unavailable.", "muted"));
+    let loaded = false;
+    function loadProject() {
+      if (!project.open || loaded) return;
+      loaded = true;
+      questionView(p.id, version, questions).catch((e) => questions.append(tag("p", e.message)));
+      loadWork();
     }
-    const projectMemory = tag("section");
-    projectMemory.append(tag("h3", "Memory"));
-    const aliases = [...new Set([
-      p.title,
-      p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
-      p.repositoryIdentity?.name,
-    ].filter((value) => typeof value === "string" && value.trim()))];
+    project.addEventListener("toggle", loadProject);
+    const aliases = [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1), p.repositoryIdentity?.name].filter((value) => typeof value === "string" && value.trim()))];
     memorySearch(projectMemory, aliases);
-    c.append(
-      row(link("Inbox — all threads", h("inbox"))),
-      projectMemory,
-      tag("p", p.workspaceRoot, "muted"),
-      tag("h3", "Team"),
-    );
+    agents.append(tag("p", ts.length + " threads · " + ts.filter((t) => t.activeRunId).length + " running", "meta"), row(link("Inbox — all threads", h("inbox"))));
     for (const r of state.desk.roles.filter((r) => r.project === p.id))
-      c.append(
+      agents.append(
         row(
           tag("strong", r.role),
           link(
             ts.find((t) => t.id === r.thread)?.title || "Previous thread",
             h("workspace", r.thread),
           ),
-          ...(r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
+          tag("small", modelDescription(ts.find((t) => t.id === r.thread)), "meta"),
+          ...(selected && r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
         ),
       );
     if (ts.length) {
@@ -1020,7 +1054,7 @@ function projects(selected) {
         select.append(o);
       }
       select.dataset.initialValue = select.value;
-      c.append(
+      agents.append(
         row(
           role,
           select,
@@ -1053,7 +1087,7 @@ function projects(selected) {
         ),
     );
     if (missing.length && modelSelection) {
-      c.append(
+      agents.append(
         action("Set up missing team roles", async () => {
           for (const role of missing) {
             const seed = await crypto.subtle.digest(
@@ -1087,7 +1121,7 @@ function projects(selected) {
         }),
       );
     } else if (missing.length) {
-      c.append(
+      agents.append(
         tag(
           "small",
           "Choose a default project model in T3 to set up the team.",
@@ -1095,7 +1129,7 @@ function projects(selected) {
       );
     }
     for (const t of ts) {
-      c.append(
+      agents.append(
         row(
           link(t.title, h("workspace", t.id)),
           tag("small", t.status, "meta"),
@@ -1104,14 +1138,15 @@ function projects(selected) {
       for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
         const url = item.url || item.pullRequest?.url;
         if (url)
-          c.append(row(external(item.displayKey || item.title || url, url)));
+          agents.append(row(external(item.displayKey || item.title || url, url)));
       }
     }
+    const counts = tag("p", state.env.capabilities.issues ? "Loading issue totals…" : "Open and closed issue totals unavailable.", "meta");
     const work = tag("section");
-    c.append(work);
+    backlog.append(counts, work);
     const identity = p.repositoryIdentity;
     if (identity?.provider === "github" && identity.owner && identity.name)
-      c.append(
+      backlog.append(
         external(
           "Repository knowledge",
           "https://github.com/" +
@@ -1132,6 +1167,29 @@ function projects(selected) {
             "/issues",
         ),
       );
+    async function issueCount(status) {
+      let cursors;
+      const issues = new Set(), seen = new Set();
+      do {
+        const page = await rpc("issues.list", { projectId: p.id, state: status, limit: 100, ...(cursors ? { cursors } : {}) });
+        if (page.errors?.length || !page.trackers?.length || page.trackers.some((tracker) => !tracker.configured)) throw new Error("Issue totals unavailable");
+        for (const entry of page.entries) {
+          if (entry.projectId !== p.id || !entry.url) throw new Error("Unverified issue in totals");
+          issues.add(entry.url);
+        }
+        cursors = page.nextCursors;
+        const key = JSON.stringify(cursors);
+        if (cursors && Object.keys(cursors).length && seen.has(key)) throw new Error("Issue pagination did not advance");
+        seen.add(key);
+      } while (cursors && Object.keys(cursors).length);
+      return issues.size;
+    }
+    function loadWork() {
+    if (state.env.capabilities.issues) {
+      Promise.all([issueCount("open"), issueCount("closed")]).then(([open, closed]) => {
+        counts.textContent = open + " open · " + closed + " closed";
+      }).catch(() => { counts.textContent = "Open and closed issue totals unavailable."; });
+    }
     projectWork(p.id, state.env.capabilities.issues).then((groups) => {
       for (const g of groups) {
         work.append(tag("h3", g.title));
@@ -1140,6 +1198,7 @@ function projects(selected) {
           work.append(
             row(
               external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
+              tag("small", (Array.isArray(i.labels) ? i.labels : []).map((label) => typeof label === "string" ? label : label.name).filter((label) => /^p[0-9]\b/i.test(label || "")).join(", "), "meta"),
               tag(
                 "small",
                 i.reviewDecision ||
@@ -1153,9 +1212,11 @@ function projects(selected) {
           work.append(tag("p", "None open.", "muted"));
       }
     });
-    c.append(tag("small", "Project cost attribution unavailable."));
+    }
+    loadProject();
   }
 }
+
 function liveWorkspacePath(frame) {
   try {
     const path = frame.contentWindow.location.pathname;
