@@ -8,6 +8,47 @@ import { candidateStore } from '../completion-candidates.mjs';
 const event = { environment: 'env', project: 'project', source: 'worker', run: 'run1', status: 'completed' };
 const assignment = { ...event, coordinator: 'coord' };
 
+test('lossy identifiers are rejected before insertion and cannot alias another mapping', () => {
+  for (const field of ['environment', 'project', 'source', 'run', 'coordinator']) {
+    for (const suffix of ['\0hidden', '\ud800']) {
+      const db = new DatabaseSync(':memory:'); const store = candidateStore(db);
+      const badEvent = { ...event }, badAssignment = { ...assignment };
+      badAssignment[field] += suffix;
+      if (field !== 'coordinator') badEvent[field] += suffix;
+      assert.equal(store.observe(badEvent, badAssignment), null, field);
+      assert.equal(db.prepare('SELECT count(*) AS n FROM completion_candidates').get().n, 0);
+      assert.equal(store.claim(event, assignment), null);
+      db.close();
+    }
+  }
+  const db = new DatabaseSync(':memory:'); const store = candidateStore(db);
+  store.observe(event, assignment);
+  assert.equal(store.claim(event, { ...assignment, coordinator: 'coord\0hidden' }), null);
+  assert.equal(store.claim(event, { ...assignment, coordinator: 'other' }), null);
+  assert.ok(store.claim(event, assignment));
+  db.close();
+  const other = new DatabaseSync(':memory:'); const clean = candidateStore(other);
+  assert.equal(clean.observe(event, { ...assignment, coordinator: 'coord\ud800' }), null);
+  assert.equal(clean.claim(event, { ...assignment, coordinator: 'coord\ufffd' }), null);
+  assert.ok(clean.observe(event, { ...assignment, coordinator: 'coord\ufffd' }));
+  assert.ok(clean.claim(event, { ...assignment, coordinator: 'coord\ufffd' }));
+  other.close();
+});
+
+test('legacy rows are quarantined even if decoding hides the original destination', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE completion_candidates (environment TEXT NOT NULL, project TEXT NOT NULL,
+    source TEXT NOT NULL, run TEXT NOT NULL, coordinator TEXT NOT NULL, command_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL, PRIMARY KEY(environment, project, source, run))`);
+  db.prepare('INSERT INTO completion_candidates VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run('env', 'project', 'worker', 'run1', 'coord\0hidden', 'legacy', 'pending');
+  const store = candidateStore(db);
+  assert.equal(store.observe(event, assignment), null);
+  assert.equal(store.claim(event, assignment), null);
+  assert.equal(store.get(event), undefined);
+  db.close();
+});
+
 test('claim refuses an outer transaction and never returns a rollbackable claim', (t) => {
   const dir = mkdtempSync(join(process.cwd(), '.candidate-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

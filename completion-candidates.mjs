@@ -9,10 +9,15 @@ export function candidateStore(db) {
     status TEXT NOT NULL CHECK (status IN ('pending','uncertain','accepted','denied')),
     PRIMARY KEY(environment, project, source, run)
   )`);
-  const find = db.prepare('SELECT * FROM completion_candidates WHERE environment=? AND project=? AND source=? AND run=?');
+  // Rows created before lossless validation have unknown provenance. SQLite's
+  // text decoding can hide their original bytes, so quarantine all of them.
+  if (!db.prepare('PRAGMA table_info(completion_candidates)').all().some((column) => column.name === 'validated')) {
+    db.exec('ALTER TABLE completion_candidates ADD COLUMN validated INTEGER NOT NULL DEFAULT 0');
+  }
+  const find = db.prepare('SELECT * FROM completion_candidates WHERE environment=? AND project=? AND source=? AND run=? AND validated=1');
   const key = (v) => [v.environment, v.project, v.source, v.run];
-  const valid = (v) => typeof v === 'string' && v.length > 0 && v.length <= 512;
-  const get = (v) => find.get(...key(v));
+  const valid = (v) => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0') && v.isWellFormed();
+  const get = (v) => v && key(v).every(valid) ? find.get(...key(v)) : undefined;
   return {
     observe(event, assignment) {
       if (!event || !assignment || !['completed','failed','cancelled','interrupted'].includes(event.status)) return null;
@@ -21,10 +26,10 @@ export function candidateStore(db) {
       if (![environment, project, source, run, coordinator].every(valid) ||
           assignment.environment !== environment || assignment.project !== project || assignment.source !== source || assignment.run !== run || coordinator === source) return null;
       const id = 'command:completion-candidate:' + createHash('sha256').update(JSON.stringify([environment, project, source, run])).digest('hex');
-      db.prepare("INSERT OR IGNORE INTO completion_candidates VALUES (?, ?, ?, ?, ?, ?, 'pending')").run(environment, project, source, run, coordinator, id);
+      db.prepare("INSERT OR IGNORE INTO completion_candidates (environment, project, source, run, coordinator, command_id, status, validated) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1)").run(environment, project, source, run, coordinator, id);
       const item = get(event);
       // A changed destination must not silently redirect an existing receipt.
-      return item.coordinator === coordinator ? item : null;
+      return item && valid(item.coordinator) && item.coordinator === coordinator ? item : null;
     },
     get,
     claim(event, assignment) {
@@ -34,7 +39,7 @@ export function candidateStore(db) {
       try {
         const item = get(event);
         let claimed = null;
-        if (item && assignment && !key(event).some((v, i) => v !== key(assignment)[i]) && item.coordinator === assignment.coordinator) {
+        if (item && assignment && valid(item.coordinator) && valid(assignment.coordinator) && key(assignment).every(valid) && !key(event).some((v, i) => v !== key(assignment)[i]) && item.coordinator === assignment.coordinator) {
           const result = db.prepare("UPDATE completion_candidates SET status='uncertain' WHERE environment=? AND project=? AND source=? AND run=? AND status='pending'").run(...key(event));
           if (result.changes) claimed = { ...item, status: 'uncertain' };
         }
@@ -47,7 +52,8 @@ export function candidateStore(db) {
     },
     resolve(event, outcome) {
       if (!['accepted','denied'].includes(outcome)) throw new Error('unknown outcome must remain uncertain');
-      return db.prepare("UPDATE completion_candidates SET status=? WHERE environment=? AND project=? AND source=? AND run=? AND status='uncertain'").run(outcome, ...key(event)).changes === 1;
+      if (!event || !key(event).every(valid)) return false;
+      return db.prepare("UPDATE completion_candidates SET status=? WHERE environment=? AND project=? AND source=? AND run=? AND status='uncertain' AND validated=1").run(outcome, ...key(event)).changes === 1;
     },
   };
 }
