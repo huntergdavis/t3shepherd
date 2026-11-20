@@ -42,6 +42,14 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       );
       return;
     }
+    if (req.url === "/api/assets/fixture.signature/report.txt") {
+      res.writeHead(200, { "content-disposition": 'attachment; filename="report.txt"' });
+      return res.end("native attachment");
+    }
+    if (req.url.startsWith("/api/assets/")) {
+      res.writeHead(404);
+      return res.end("Not Found");
+    }
     if (req.url === "/.well-known/t3/environment") {
       res.end(JSON.stringify({ environmentId: envId }));
       return;
@@ -100,6 +108,13 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       } catch {}
       await new Promise((r) => setTimeout(r, 40));
     }
+    const attachment = await fetch(origin + "/api/assets/fixture.signature/report.txt");
+    assert.equal(attachment.status, 200);
+    assert.equal(attachment.headers.get("content-disposition"), 'attachment; filename="report.txt"');
+    assert.equal(await attachment.text(), "native attachment");
+    const missing = await fetch(origin + "/api/assets/fixture.signature/missing.txt");
+    assert.equal(missing.status, 404, "a missing native asset remains a T3 404 through the proxy");
+    await missing.text();
     for (const [route, policy] of [
       ["/", "frame-ancestors 'self'"],
       ["/" + envId + "/thread-1", "frame-ancestors 'self'"],

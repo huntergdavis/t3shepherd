@@ -303,6 +303,36 @@ function renderDrawer(t, drawer) {
   panel.append(list);
 }
 
+function messageAttachment(attachment) {
+  const name = typeof attachment?.name === "string" && attachment.name.trim() || "Attachment";
+  const id = attachment?.id;
+  if (typeof id !== "string" || !/^[a-z0-9_-]{1,128}$/i.test(id))
+    return tag("p", name + " · No T3 attachment reference.", "meta");
+
+  const error = tag("span", "", "meta");
+  error.setAttribute("role", "alert");
+  const item = row(action("Open attachment: " + name, async () => {
+    error.textContent = "";
+    try {
+      const { relativeUrl } = await rpc("assets.createUrl", {
+        resource: {
+          _tag: "attachment",
+          attachmentId: id,
+          disposition: "attachment",
+        },
+      });
+      // T3 mints a signed relative path. Keep navigation on the native asset route.
+      if (typeof relativeUrl !== "string" || relativeUrl.length > 4096 ||
+          !/^\/api\/assets\/(?!\.{1,2}\/)[\w.-]+\/(?!(?:\.|%2[eE]){1,2}$)[^/\\?#\s]+$/u.test(relativeUrl))
+        throw new Error("Invalid T3 attachment URL.");
+      if (content.contains(item)) location.assign(relativeUrl);
+    } catch {
+      error.textContent = "T3 could not open this attachment. It may be missing or inaccessible.";
+    }
+  }), error);
+  return item;
+}
+
 function messageItem(m, drawer) {
   const li = tag("li");
   const head = tag("div", "", "row");
@@ -310,6 +340,8 @@ function messageItem(m, drawer) {
   if (m.createdAt) time.setAttribute("datetime", m.createdAt);
   head.append(time, tag("strong", senderLabel(m)));
   li.append(head, ...messageBody(m.text));
+  for (const attachment of m.attachments || [])
+    li.append(messageAttachment(attachment));
   li.append(
     action("Quote", () => {
       if (drawer.reply) drawer.reply.open = true;

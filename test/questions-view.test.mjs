@@ -1244,7 +1244,7 @@ test("re-rendering Questions changes no pending approval and sends nothing", asy
 });
 // ---- Inbox rows (issue #7, A + A') ----
 
-async function mountInbox(t, threads, { projection = () => ({ messages: [] }), roles = [] } = {}) {
+async function mountInbox(t, threads, { projection = () => ({ messages: [] }), roles = [], attachmentExit } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
   const bounded = [];
@@ -1283,7 +1283,8 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     send(message) {
       const request = JSON.parse(message);
       this.sent.push(request);
-      const reply = pullRequestsExit(request);
+      const reply = request.tag === "assets.createUrl"
+        ? attachmentExit?.(request) : pullRequestsExit(request);
       if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
     }
     close() { this.closed = true; }
@@ -1616,4 +1617,59 @@ test("an errored Inbox drawer does not retry itself on a newer snapshot", async 
   assert.deepEqual(view.bounded, ["alpha"], "a snapshot must not retry a failed drawer");
   assert.match(view.text(), /projection offline/);
   assert.ok(findControl(inboxRows(view)[0], "Retry messages"), "the owner still has the explicit retry");
+});
+
+test("Inbox opens a fresh native T3 attachment URL and keeps unavailable attachments from navigating", async (t) => {
+  const actions = [];
+  const navigations = [];
+  const signedPath = "/api/assets/fixture.signature/report.txt";
+  const view = await mountInbox(
+    t,
+    [inboxThread("alpha", "Alpha", { minutes: 1, updatedMinutes: 1, text: "See files", itemCount: 1 })],
+    {
+      projection: () => ({ messages: [{
+        id: "message", role: "user", createdAt, text: "See files",
+        attachments: [
+          { type: "file", id: "valid", name: "report.txt" },
+          { type: "file", name: "no-reference.txt" },
+          { type: "file", id: "missing", name: "missing.txt" },
+          { type: "file", id: "denied", name: "denied.txt" },
+          { type: "file", id: "invalid-url", name: "invalid.txt" },
+        ],
+      }] }),
+      attachmentExit({ id, payload }) {
+        actions.push(payload);
+        const attachment = payload.resource.attachmentId;
+        const exit = attachment === "valid" || attachment === "invalid-url"
+          ? { _tag: "Success", value: {
+              relativeUrl: attachment === "valid" ? signedPath : "https://other.test/api/assets/fixture/report.txt",
+              expiresAt: Date.now() + 60000,
+            } }
+          : { _tag: "Failure", cause: [{ _tag: "Fail", error: {
+              _tag: attachment === "missing" ? "AssetAttachmentNotFoundError" : "EnvironmentAuthorizationError",
+            } }] };
+        return { _tag: "Exit", requestId: id, exit };
+      },
+    },
+  );
+  view.href.assign = (url) => navigations.push(url);
+
+  await findControl(inboxRows(view)[0], "Messages (1)").onclick();
+  await settle();
+  assert.deepEqual(actions, [], "rendering must not mint asset URLs");
+  assert.match(view.text(), /no-reference.txt · No T3 attachment reference/);
+  assert.equal(findControl(view.content, "Open attachment: no-reference.txt"), undefined);
+
+  await findControl(view.content, "Open attachment: report.txt").onclick();
+  assert.deepEqual(actions, [{ resource: {
+    _tag: "attachment", attachmentId: "valid", disposition: "attachment",
+  } }]);
+  assert.deepEqual(navigations, [signedPath]);
+
+  for (const file of ["missing.txt", "denied.txt", "invalid.txt"]) {
+    const button = findControl(view.content, "Open attachment: " + file);
+    await button.onclick();
+    assert.match(view.text(button.parent), /T3 could not open this attachment/);
+    assert.deepEqual(navigations, [signedPath]);
+  }
 });
