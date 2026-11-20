@@ -180,7 +180,7 @@ async function mountDecisionIssues(
   t,
   issues,
   {
-    failedDetail, listErrors = [], getDetail = (issue) => issue,
+    failedDetail, listErrors = [], listFailure, getDetail = (issue) => issue,
     threads = [], getProjection, handleRpc, handleAnswerApi,
   } = {},
 ) {
@@ -216,7 +216,7 @@ async function mountDecisionIssues(
       let exit;
       if (tag === "issues.list") {
         assert.equal(payload.projectId, "project");
-        exit = { _tag: "Success", value: {
+        exit = listFailure?.() ?? { _tag: "Success", value: {
           entries: issues,
           trackers: [{ tracker: "github", configured: true }],
           errors: listErrors,
@@ -248,6 +248,36 @@ async function mountDecisionIssues(
 
 const findControl = (card, label) =>
   [...card.descendants()].find((node) => node.tag === "button" && node.textContent === label);
+
+test("Questions shows the issue-list failure in both sources and Retry Reported needs reloads the list", async (t) => {
+  let offline = true;
+  let lists = 0;
+  const view = await mountDecisionIssues(t, [], {
+    listFailure() {
+      lists++;
+      if (offline) return {
+        _tag: "Failure",
+        cause: [{ _tag: "Fail", error: {
+          _tag: "IssueOperationError",
+          operation: "listProjects",
+          detail: "Project tracker temporarily unavailable",
+          cause: "Private diagnostic fixture",
+        } }],
+      };
+    },
+  });
+  assert.match(view.text(), /GitHub decisions Unavailable.*Project tracker temporarily unavailable/);
+  assert.match(view.text(), /Reported needs Unavailable.*Project tracker temporarily unavailable/);
+  assert.doesNotMatch(view.text(), /Private diagnostic fixture|You're caught up/);
+
+  const before = lists;
+  offline = false;
+  await findControl(view.content, "Retry Reported needs").onclick();
+  assert.equal(lists, before + 1);
+  assert.match(view.text(), /GitHub decisions Confirmed empty/);
+  assert.match(view.text(), /Reported needs Confirmed empty/);
+  assert.match(view.text(), /You're caught up/);
+});
 
 test("the sole marked filing is actionable with zero native requests and zero other decision issues", async (t) => {
   // Under #21, zero decision issues means zero besides the filing itself.
