@@ -28,13 +28,22 @@ export function candidateStore(db) {
     },
     get,
     claim(event, assignment) {
-      const item = get(event);
-      if (!item || !assignment || key(event).some((v, i) => v !== key(assignment)[i]) || item.coordinator !== assignment.coordinator) return null;
-      const result = db.prepare("UPDATE completion_candidates SET status='uncertain' WHERE environment=? AND project=? AND source=? AND run=? AND status='pending'").run(...key(event));
-      if (!result.changes) return null;
-      // Link construction is deliberately delegated to the reviewed transport;
-      // no worker-authored text is dispatched by this core.
-      return { ...item, status: 'uncertain' };
+      // BEGIN must succeed before entering the try: if the caller owns a
+      // transaction, do not roll it back or return an uncommitted claim.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const item = get(event);
+        let claimed = null;
+        if (item && assignment && !key(event).some((v, i) => v !== key(assignment)[i]) && item.coordinator === assignment.coordinator) {
+          const result = db.prepare("UPDATE completion_candidates SET status='uncertain' WHERE environment=? AND project=? AND source=? AND run=? AND status='pending'").run(...key(event));
+          if (result.changes) claimed = { ...item, status: 'uncertain' };
+        }
+        db.exec('COMMIT');
+        return claimed;
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* Preserve the original failure. */ }
+        throw error;
+      }
     },
     resolve(event, outcome) {
       if (!['accepted','denied'].includes(outcome)) throw new Error('unknown outcome must remain uncertain');

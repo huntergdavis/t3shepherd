@@ -8,6 +8,26 @@ import { candidateStore } from '../completion-candidates.mjs';
 const event = { environment: 'env', project: 'project', source: 'worker', run: 'run1', status: 'completed' };
 const assignment = { ...event, coordinator: 'coord' };
 
+test('claim refuses an outer transaction and never returns a rollbackable claim', (t) => {
+  const dir = mkdtempSync(join(process.cwd(), '.candidate-test-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'outbox.db');
+  let a = new DatabaseSync(path), b = new DatabaseSync(path);
+  const first = candidateStore(a), second = candidateStore(b);
+  first.observe(event, assignment);
+  a.exec('BEGIN');
+  assert.throws(() => first.claim(event, assignment), /transaction/i);
+  assert.equal(second.get(event).status, 'pending');
+  a.close(); // rolls back the caller's transaction
+  const claimed = second.claim(event, assignment);
+  assert.ok(claimed);
+  b.close();
+  a = new DatabaseSync(path);
+  assert.equal(candidateStore(a).get(event).status, 'uncertain');
+  assert.equal(candidateStore(a).claim(event, assignment), null);
+  a.close();
+});
+
 test('replay, competing claims and restart retain an uncertain command', (t) => {
   const dir = mkdtempSync(join(process.cwd(), '.candidate-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
