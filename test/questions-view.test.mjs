@@ -688,7 +688,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, getWork } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -717,11 +717,14 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired: true,
-      env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+      env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
       shell: {
         snapshotSequence: sequence,
-        projects: [{ ...project, archivedAt }],
+        projects: [
+          { ...project, archivedAt },
+          ...(getWork ? [{ id: "other", title: "Other project" }] : []),
+        ],
         threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }],
       },
     });
@@ -736,8 +739,20 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
     send(message) {
       const request = JSON.parse(message);
       this.sent.push(request);
-      const reply = pullRequestsExit(request);
-      if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
+      const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
+      if (work) {
+        const page = request.payload.projectId
+          ? getWork(request.tag, request.payload.projectId)
+          : { entries: [], errors: [], trackers: [], nextCursors: {} };
+        Promise.resolve(page).then((value) => this.onmessage?.({
+          data: JSON.stringify({
+            _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value },
+          }),
+        }));
+      } else {
+        const reply = pullRequestsExit(request);
+        if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
+      }
     }
     close() { this.closed = true; }
   };
@@ -750,7 +765,9 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false } 
     sockets,
     advance(next, isArchived) { sequence = next; archived = isArchived; },
     emit(item) {
-      sockets.at(-1)?.onmessage?.({
+      const stream = sockets.findLast((socket) =>
+        socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
+      stream?.onmessage?.({
         data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
       });
     },
@@ -1586,4 +1603,90 @@ test("an errored Inbox drawer does not retry itself on a newer snapshot", async 
   assert.deepEqual(view.bounded, ["alpha"], "a snapshot must not retry a failed drawer");
   assert.match(view.text(), /projection offline/);
   assert.ok(findControl(inboxRows(view)[0], "Retry messages"), "the owner still has the explicit retry");
+});
+
+function projectWorkPage(projectId, title, error) {
+  return {
+    entries: title ? [{ projectId, number: 7, title, url: "https://example.test/work/7" }] : [],
+    errors: error ? [{ message: error }] : [],
+  };
+}
+
+test("Projects keeps issue and PR rows during a snapshot refresh and a failure, then replaces them on recovery", async (t) => {
+  let phase = "initial";
+  const response = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getWork(tag, id) {
+      if (phase === "pending") return response.promise;
+      return projectWorkPage(id, phase === "initial" ?
+        (tag === "issues.list" ? "Known issue" : "Known PR") : null);
+    },
+  });
+  assert.match(view.text(), /Known issue.*Known PR/);
+  try {
+    phase = "pending";
+    view.advance(2);
+    view.emit({ kind: "thread.updated", sequence: 2 });
+    await view.tick(500);
+    assert.match(view.text(), /Refreshing issues and pull requests.*Known issue.*Known PR/);
+
+    response.resolve(projectWorkPage("project", null, "Tracker temporarily unavailable"));
+    await settle();
+    assert.match(view.text(), /List may be stale.*Tracker temporarily unavailable.*Known issue.*Known PR/);
+    assert.doesNotMatch(view.text(), /None open/);
+
+    phase = "recovered";
+    view.advance(3);
+    view.emit({ kind: "thread.updated", sequence: 3 });
+    await view.tick(500);
+    assert.match(view.text(), /Issues None open.*Pull requests None open/);
+    assert.doesNotMatch(view.text(), /Known issue|Known PR|List may be stale|Tracker temporarily unavailable/);
+  } finally {
+    response.resolve(projectWorkPage("project"));
+    await settle();
+  }
+});
+
+test("Projects discards older work responses and keeps each project's cached rows separate", async (t) => {
+  let phase = "older";
+  const older = Promise.withResolvers();
+  const returning = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getWork(tag, id) {
+      if (id === "other") {
+        const page = projectWorkPage(id, "Other project work");
+        page.entries.push(...projectWorkPage("project", "Out-of-scope row").entries);
+        return page;
+      }
+      if (phase === "older") return older.promise;
+      if (phase === "returning") return returning.promise;
+      return projectWorkPage(id, "Newest project work");
+    },
+  });
+  try {
+    phase = "newer";
+    await view.refresh();
+    await settle();
+    assert.match(view.text(), /Newest project work/);
+
+    older.resolve(projectWorkPage("project", "Obsolete project work"));
+    await settle();
+
+    view.href.hash = "#projects/other";
+    await view.refresh();
+    await settle();
+    assert.match(view.text(), /Other project work/);
+    assert.doesNotMatch(view.text(), /Newest project work|Obsolete project work|Out-of-scope row/);
+
+    phase = "returning";
+    view.href.hash = "#projects/project";
+    await view.refresh();
+    assert.match(view.text(), /Newest project work/);
+    assert.doesNotMatch(view.text(), /Obsolete project work|Other project work/);
+    await settle();
+  } finally {
+    older.resolve(projectWorkPage("project"));
+    returning.resolve(projectWorkPage("project", "Newest project work"));
+    await settle();
+  }
 });

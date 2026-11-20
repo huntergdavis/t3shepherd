@@ -26,6 +26,7 @@ let state,
 let issueQueue,
   issueCacheTime = 0;
 let currentIssueLoad;
+const projectWorkCache = new Map();
 const issueQuestions = (project) =>
   (issueQueue?.entries || []).filter(
     (i) => !project || i.projectId === project,
@@ -927,7 +928,35 @@ function globalProjectLinks() {
   return [link("Memory — all projects", h("memory")), link("All threads", h("inbox"))];
 }
 
-function projects(selected) {
+function renderProjectWork(panel, groups, refreshing) {
+  panel.replaceChildren();
+  if (refreshing)
+    panel.append(tag("p", groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…", "meta"));
+  for (const group of groups) {
+    panel.append(tag("h3", group.title));
+    if (group.errors.length && group.entries.length)
+      panel.append(tag("p", "List may be stale. Showing available results.", "meta"));
+    for (const message of group.errors)
+      panel.append(tag("p", message, "muted"));
+    for (const entry of group.entries)
+      panel.append(
+        row(
+          external((entry.displayKey || "#" + entry.number) + " " + entry.title, entry.url),
+          tag(
+            "small",
+            entry.reviewDecision ||
+              entry.checksState ||
+              entry.assignees?.map((a) => a.login).join(", ") ||
+              "",
+          ),
+        ),
+      );
+    if (!group.entries.length && !group.errors.length)
+      panel.append(tag("p", "None open.", "muted"));
+  }
+}
+
+function projects(selected, generation) {
   if (selected) content.append(link("All projects", h("projects")));
   else {
     content.append(row(...globalProjectLinks()));
@@ -1107,7 +1136,10 @@ function projects(selected) {
       }
     }
     const work = tag("section");
+    const lists = tag("div");
+    lists.setAttribute("aria-live", "polite");
     c.append(work);
+    work.append(lists);
     const identity = p.repositoryIdentity;
     if (identity?.provider === "github" && identity.owner && identity.name)
       c.append(
@@ -1131,26 +1163,22 @@ function projects(selected) {
             "/issues",
         ),
       );
-    projectWork(p.id, state.env.capabilities.issues).then((groups) => {
-      for (const g of groups) {
-        work.append(tag("h3", g.title));
-        for (const msg of g.errors) work.append(tag("p", msg, "muted"));
-        for (const i of g.entries)
-          work.append(
-            row(
-              external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
-              tag(
-                "small",
-                i.reviewDecision ||
-                  i.checksState ||
-                  i.assignees?.map((a) => a.login).join(", ") ||
-                  "",
-              ),
-            ),
-          );
-        if (!g.entries.length && !g.errors.length)
-          work.append(tag("p", "None open.", "muted"));
-      }
+    const issuesAvailable = state.env.capabilities.issues;
+    const previous = (projectWorkCache.get(p.id) || []).filter(
+      (group) => issuesAvailable || group.title !== "Issues",
+    );
+    renderProjectWork(lists, previous, true);
+    projectWork(p.id, issuesAvailable).then((groups) => {
+      if (generation !== version) return;
+      const next = groups.map((group) => {
+        if (!group.errors.length) return group;
+        const cached = previous.find((entry) => entry.title === group.title);
+        const entries = new Map((cached?.entries || []).map((entry) => [entry.url, entry]));
+        for (const entry of group.entries) entries.set(entry.url, entry);
+        return { ...group, entries: [...entries.values()] };
+      });
+      projectWorkCache.set(p.id, next);
+      renderProjectWork(lists, next, false);
     });
     c.append(tag("small", "Project cost attribution unavailable."));
   }
@@ -1432,9 +1460,14 @@ async function refresh(snapshot) {
       state = null;
       issueQueue = null;
       issueCacheTime = 0;
+      projectWorkCache.clear();
       navBar(view);
       return pairing();
     }
+    if (next.env.environmentId !== state?.env.environmentId) projectWorkCache.clear();
+    const projectIds = new Set(next.projects.map((project) => project.id));
+    for (const cachedId of projectWorkCache.keys())
+      if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     state = next;
     navBar(view);
     content.replaceChildren();
@@ -1465,7 +1498,7 @@ async function refresh(snapshot) {
       if (view === "projects") await update;
       if (generation !== version) return;
     }
-    if (view === "projects") projects(id);
+    if (view === "projects") projects(id, generation);
     else if (view === "workspace") workspace(id);
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {
