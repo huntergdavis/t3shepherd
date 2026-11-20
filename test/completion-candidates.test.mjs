@@ -8,6 +8,34 @@ import { candidateStore } from '../completion-candidates.mjs';
 const event = { environment: 'env', project: 'project', source: 'worker', run: 'run1', status: 'completed' };
 const assignment = { ...event, coordinator: 'coord' };
 
+test('changing accessors cannot redirect a claim into a quarantined row', () => {
+  const db = new DatabaseSync(':memory:'); const store = candidateStore(db);
+  store.observe(event, assignment);
+  db.prepare("INSERT INTO completion_candidates VALUES (?, ?, ?, ?, ?, ?, 'pending', 0)")
+    .run('env', 'project', 'worker', 'legacy', 'coord', 'legacy-command');
+  let reads = 0;
+  const changing = { ...event, get run() { return ++reads <= 3 ? 'run1' : 'legacy'; } };
+  const claimed = store.claim(changing, assignment);
+  assert.equal(reads, 1);
+  assert.equal(claimed.run, 'run1');
+  const rows = db.prepare('SELECT run, status FROM completion_candidates ORDER BY run').all();
+  assert.deepEqual(rows.map(({ run, status }) => [run, status]), [['legacy', 'pending'], ['run1', 'uncertain']]);
+  db.close();
+});
+
+test('observation, lookup and resolution capture each identifier once', () => {
+  const db = new DatabaseSync(':memory:'); const store = candidateStore(db);
+  const changing = () => {
+    let reads = 0;
+    return { value: { ...event, get run() { return ++reads === 1 ? 'run1' : 'other'; } }, reads: () => reads };
+  };
+  const first = changing(); assert.equal(store.observe(first.value, assignment).run, 'run1'); assert.equal(first.reads(), 1);
+  const second = changing(); assert.equal(store.get(second.value).run, 'run1'); assert.equal(second.reads(), 1);
+  store.claim(event, assignment);
+  const third = changing(); assert.equal(store.resolve(third.value, 'accepted'), true); assert.equal(third.reads(), 1);
+  db.close();
+});
+
 test('lossy identifiers are rejected before insertion and cannot alias another mapping', () => {
   for (const field of ['environment', 'project', 'source', 'run', 'coordinator']) {
     for (const suffix of ['\0hidden', '\ud800']) {

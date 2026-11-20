@@ -17,30 +17,40 @@ export function candidateStore(db) {
   const find = db.prepare('SELECT * FROM completion_candidates WHERE environment=? AND project=? AND source=? AND run=? AND validated=1');
   const key = (v) => [v.environment, v.project, v.source, v.run];
   const valid = (v) => typeof v === 'string' && v.length > 0 && v.length <= 512 && !v.includes('\0') && v.isWellFormed();
-  const get = (v) => v && key(v).every(valid) ? find.get(...key(v)) : undefined;
+  const capture = (v) => {
+    if (!v) return null;
+    const values = key(v);
+    return values.every(valid) ? values : null;
+  };
+  const get = (v) => {
+    const values = capture(v);
+    return values ? find.get(...values) : undefined;
+  };
   return {
     observe(event, assignment) {
       if (!event || !assignment || !['completed','failed','cancelled','interrupted'].includes(event.status)) return null;
-      const { environment, project, source, run } = event;
+      const values = capture(event), assigned = capture(assignment);
       const { coordinator } = assignment;
-      if (![environment, project, source, run, coordinator].every(valid) ||
-          assignment.environment !== environment || assignment.project !== project || assignment.source !== source || assignment.run !== run || coordinator === source) return null;
-      const id = 'command:completion-candidate:' + createHash('sha256').update(JSON.stringify([environment, project, source, run])).digest('hex');
-      db.prepare("INSERT OR IGNORE INTO completion_candidates (environment, project, source, run, coordinator, command_id, status, validated) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1)").run(environment, project, source, run, coordinator, id);
-      const item = get(event);
+      if (!values || !assigned || !valid(coordinator) || assigned.some((v, i) => v !== values[i]) || coordinator === values[2]) return null;
+      const id = 'command:completion-candidate:' + createHash('sha256').update(JSON.stringify(values)).digest('hex');
+      db.prepare("INSERT OR IGNORE INTO completion_candidates (environment, project, source, run, coordinator, command_id, status, validated) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1)").run(...values, coordinator, id);
+      const item = find.get(...values);
       // A changed destination must not silently redirect an existing receipt.
       return item && valid(item.coordinator) && item.coordinator === coordinator ? item : null;
     },
     get,
     claim(event, assignment) {
+      const values = capture(event), assigned = capture(assignment);
+      const coordinator = assignment?.coordinator;
+      if (!values || !assigned || !valid(coordinator) || assigned.some((v, i) => v !== values[i])) return null;
       // BEGIN must succeed before entering the try: if the caller owns a
       // transaction, do not roll it back or return an uncommitted claim.
       db.exec('BEGIN IMMEDIATE');
       try {
-        const item = get(event);
+        const item = find.get(...values);
         let claimed = null;
-        if (item && assignment && valid(item.coordinator) && valid(assignment.coordinator) && key(assignment).every(valid) && !key(event).some((v, i) => v !== key(assignment)[i]) && item.coordinator === assignment.coordinator) {
-          const result = db.prepare("UPDATE completion_candidates SET status='uncertain' WHERE environment=? AND project=? AND source=? AND run=? AND status='pending'").run(...key(event));
+        if (item && valid(item.coordinator) && item.coordinator === coordinator) {
+          const result = db.prepare("UPDATE completion_candidates SET status='uncertain' WHERE environment=? AND project=? AND source=? AND run=? AND status='pending' AND validated=1").run(...values);
           if (result.changes) claimed = { ...item, status: 'uncertain' };
         }
         db.exec('COMMIT');
@@ -52,8 +62,9 @@ export function candidateStore(db) {
     },
     resolve(event, outcome) {
       if (!['accepted','denied'].includes(outcome)) throw new Error('unknown outcome must remain uncertain');
-      if (!event || !key(event).every(valid)) return false;
-      return db.prepare("UPDATE completion_candidates SET status=? WHERE environment=? AND project=? AND source=? AND run=? AND status='uncertain' AND validated=1").run(outcome, ...key(event)).changes === 1;
+      const values = capture(event);
+      if (!values) return false;
+      return db.prepare("UPDATE completion_candidates SET status=? WHERE environment=? AND project=? AND source=? AND run=? AND status='uncertain' AND validated=1").run(outcome, ...values).changes === 1;
     },
   };
 }
