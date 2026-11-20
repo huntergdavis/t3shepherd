@@ -734,6 +734,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
     updatedAt: createdAt, status: "idle",
   };
   let sequence = 1;
+  let environmentId = "fixture";
   let archived = false;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     reads++;
@@ -747,7 +748,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired: true,
-      env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
+      env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
       shell: {
         snapshotSequence: sequence,
@@ -772,8 +773,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
       const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
       if (work) {
         const page = request.payload.projectId
-          ? getWork(request.tag, request.payload.projectId)
-          : getGlobalWork?.() ?? { entries: [], errors: [], trackers: [], nextCursors: {} };
+          ? getWork(request.tag, request.payload.projectId, environmentId)
+          : getGlobalWork?.(environmentId) ?? { entries: [], errors: [], trackers: [], nextCursors: {} };
         Promise.resolve(page).then((value) => this.onmessage?.({
           data: JSON.stringify({
             _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value },
@@ -793,6 +794,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
   return {
     ...view,
     sockets,
+    switchEnvironment(id) { environmentId = id; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
     emit(item) {
       const stream = sockets.findLast((socket) =>
@@ -1762,3 +1764,51 @@ test("Projects keeps cached rows visible while a snapshot waits on the global qu
     await settle();
   }
 });
+
+for (const oldCountCached of [false, true]) {
+  test(`Projects isolates ${oldCountCached ? "cached" : "in-flight"} global counts across environments with the same project ID`, async (t) => {
+    const oldRead = Promise.withResolvers();
+    const newRead = Promise.withResolvers();
+    const reads = [];
+    const issue = (title) => ({ tracker: "github", title: "[Owner decision] " + title, projectId: "project" });
+    const queue = (...entries) => ({ entries, errors: [], trackers: [], nextCursors: {} });
+    const oldQueue = queue(issue("Old environment"));
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      getGlobalWork(environment) {
+        reads.push(environment);
+        return environment === "fixture"
+          ? oldCountCached ? oldQueue : oldRead.promise
+          : newRead.promise;
+      },
+      getWork(tag, id, environment) {
+        return projectWorkPage(id, environment + (tag === "issues.list" ? " issue" : " PR"));
+      },
+    });
+    try {
+      assert.match(view.text(), /fixture issue.*fixture PR/);
+      if (oldCountCached) assert.match(view.text(), /1 pending questions/);
+      view.switchEnvironment("new-env");
+      await view.refresh();
+      await settle();
+      assert.match(view.text(), /new-env issue.*new-env PR/);
+      assert.doesNotMatch(view.text(), /fixture issue|fixture PR|1 pending questions/);
+      assert.deepEqual(reads, ["fixture", "new-env"]);
+
+      oldRead.resolve(oldQueue);
+      await settle();
+      assert.doesNotMatch(view.text(), /1 pending questions/);
+      await view.refresh();
+      await settle();
+      assert.deepEqual(reads, ["fixture", "new-env"], "old completion cannot clear the new pending read");
+      assert.match(view.text(), /new-env issue.*new-env PR/);
+
+      newRead.resolve(queue(issue("New one"), issue("New two")));
+      await settle();
+      assert.match(view.text(), /2 pending questions/);
+    } finally {
+      oldRead.resolve(oldQueue);
+      newRead.resolve(queue());
+      await settle();
+    }
+  });
+}

@@ -23,12 +23,11 @@ const content = document.querySelector("#content"),
 let state,
   version = 0,
   noticeTimer;
-let issueQueue,
-  issueCacheTime = 0;
-let currentIssueLoad;
+// Replace the whole cache on pairing or environment changes. Pending work owns its old object.
+let issueCache = {};
 const projectWorkCache = new Map();
 const issueQuestions = (project) =>
-  (issueQueue?.entries || []).filter(
+  (issueCache.queue?.entries || []).filter(
     (i) => !project || i.projectId === project,
   );
 function countLabel(project) {
@@ -37,7 +36,7 @@ function countLabel(project) {
     (q) => !project || q.thread.projectId === project,
   ).length;
   if (!state.env.capabilities.issues) return native ? native + "+" : "…";
-  return !issueQueue || issueQueue.errors.length
+  return !issueCache.queue || issueCache.queue.errors.length
     ? native
       ? native + "+"
       : "…"
@@ -649,6 +648,7 @@ function sourceStatus(label, source, retry) {
 }
 
 async function decisionCard(issue, heading, c, generation, onResolved) {
+  const cache = issueCache;
   const [{ detail, field }, reservation] = await Promise.all([
     issueDecision(issue),
     api("/desk/api/decision/read", { issue: issue.url }),
@@ -791,11 +791,11 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       // T3 can briefly return the pre-close list from its tracker cache.
       // The successful state mutation is authoritative for this render.
       if (generation === version) onResolved();
-      if (issueQueue) {
-        issueQueue.entries = issueQueue.entries.filter(
+      if (cache.queue) {
+        cache.queue.entries = cache.queue.entries.filter(
           (entry) => entry.url !== issue.url,
         );
-        issueCacheTime = Date.now();
+        cache.checkedAt = Date.now();
       }
       feedback("Decision recorded and sent");
     } finally {
@@ -1463,13 +1463,15 @@ async function refresh(snapshot) {
       stopShellUpdates();
       workspacePanel.replaceChildren();
       state = null;
-      issueQueue = null;
-      issueCacheTime = 0;
+      issueCache = {};
       projectWorkCache.clear();
       navBar(view);
       return pairing();
     }
-    if (next.env.environmentId !== state?.env.environmentId) projectWorkCache.clear();
+    if (!state || next.env.environmentId !== state.env.environmentId) {
+      issueCache = {};
+      projectWorkCache.clear();
+    }
     const projectIds = new Set(next.projects.map((project) => project.id));
     for (const cachedId of projectWorkCache.keys())
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
@@ -1490,15 +1492,17 @@ async function refresh(snapshot) {
     }
     if (view === "questions") return await questionView(id, generation);
     let issueUpdate;
-    if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
-      currentIssueLoad ??= ownerIssues()
+    if (state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
+      const cache = issueCache;
+      cache.load ??= ownerIssues()
         .catch((e) => ({ entries: [], errors: [e.message] }))
         .finally(() => {
-          currentIssueLoad = null;
+          cache.load = null;
         });
-      issueUpdate = currentIssueLoad.then((queue) => {
-        issueQueue = queue;
-        issueCacheTime = Date.now();
+      issueUpdate = cache.load.then((queue) => {
+        if (cache !== issueCache) return;
+        cache.queue = queue;
+        cache.checkedAt = Date.now();
         if (generation === version) navBar(view);
       });
     }
