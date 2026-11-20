@@ -180,12 +180,254 @@ function compose(thread) {
   );
   return form;
 }
+// Open Inbox drawers are keyed by thread id: shell views rebuild `content` on any
+// newer snapshot, so an open conversation and its fetched messages must outlive
+// the re-render without a second read.
+const inboxDrawers = new Map();
+
+const relativeTime = (iso) => {
+  const then = Date.parse(iso || "");
+  if (!Number.isFinite(then)) return "";
+  const minutes = Math.floor((Date.now() - then) / 60000);
+  if (minutes < 1) return "just now";
+  if (minutes < 60) return minutes + " min ago";
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return hours + " h ago";
+  return Math.floor(hours / 24) + " d ago";
+};
+
+const snippet = (text) => String(text || "").replace(/\s+/g, " ").trim().slice(0, 160);
+
+const stampLabel = (iso) =>
+  typeof iso === "string" && iso.length >= 19
+    ? iso.replace("T", " ").slice(0, 19) + " UTC"
+    : String(iso || "");
+
+// T3 keeps sender identity on conversation messages only (`senderThreadId`),
+// and most messages carry none, so the fallback names the message role rather
+// than inventing a person.
+const senderLabel = (m) => {
+  if (m.senderThreadId) {
+    const role = state.desk.roles
+      .filter((r) => r.thread === m.senderThreadId)
+      .map((r) => r.role)
+      .join(", ");
+    if (role) return role;
+    const known = state.threads.find((t) => t.id === m.senderThreadId);
+    return known ? known.title : "thread " + m.senderThreadId.slice(0, 8);
+  }
+  if (m.role === "assistant") return "agent";
+  if (m.role === "system") return "system";
+  return "unattributed";
+};
+
+const inertLink = (label, title) => {
+  const span = tag("span", label);
+  span.setAttribute("title", title);
+  return span;
+};
+
+// Agents paste `t3-thread://` links in message text. A same-environment thread
+// becomes a desk link; anything else stays text (external() refuses non-http).
+function messageLink(label, href) {
+  if (href.startsWith("t3-thread://")) {
+    // t3-thread://v2/<environmentId>/<threadId>; older links omit the version.
+    const parts = href.replace("t3-thread://", "").split("/").filter(Boolean);
+    const offset = parts[0] === "v2" ? 1 : 0;
+    const environmentId = parts[offset];
+    const threadId = parts[offset + 1];
+    if (threadId && environmentId === state.env.environmentId) {
+      try {
+        const id = decodeURIComponent(threadId);
+        const a = link(label, h("workspace", id));
+        a.dataset.relatedThread = id;
+        return a;
+      } catch {
+        // Malformed percent-encoding in a pasted link must not blank the drawer.
+        return inertLink(label, "This thread link cannot be opened here");
+      }
+    }
+    return inertLink(label, "Thread in another environment");
+  }
+  return external(label, href);
+}
+
+function messageBody(text) {
+  const nodes = [];
+  const pattern = /\[([^\]]+)\]\((t3-thread:\/\/[^)\s]+|https?:\/\/[^)\s]+)\)/g;
+  let last = 0,
+    match;
+  while ((match = pattern.exec(text || ""))) {
+    if (match.index > last) nodes.push(tag("span", text.slice(last, match.index)));
+    nodes.push(messageLink(match[1], match[2]));
+    last = pattern.lastIndex;
+  }
+  if (last < (text || "").length) nodes.push(tag("span", text.slice(last)));
+  return nodes.length ? nodes : [tag("span", text || "")];
+}
+
+const quoteText = (m) =>
+  "> " + senderLabel(m) + ", " + stampLabel(m.createdAt) + ": " + snippet(m.text) + "\n\n";
+
+function renderDrawer(t, drawer) {
+  const panel = drawer.panel;
+  if (!panel) return;
+  panel.replaceChildren();
+  if (drawer.loading) {
+    panel.append(tag("p", "Loading messages…", "meta"));
+    return;
+  }
+  if (drawer.error) {
+    panel.append(tag("p", drawer.error));
+    panel.append(action("Retry messages", () => loadMessages(t, drawer)));
+    return;
+  }
+  const messages = drawer.messages || [];
+  if (!messages.length) {
+    panel.append(tag("p", "No recent messages.", "meta"));
+    return;
+  }
+  const attributed = [...messages].reverse().find((m) => m.senderThreadId);
+  if (attributed) {
+    const strip = tag("p", "Sent by " + senderLabel(attributed), "meta");
+    const related = state.threads.find((x) => x.id === attributed.senderThreadId);
+    if (related) {
+      const a = link("Open that thread", h("workspace", related.id));
+      a.dataset.relatedThread = related.id;
+      strip.append(" · ", a);
+    }
+    panel.append(strip);
+  }
+  const list = tag("ol", "", "messages");
+  for (const m of messages) list.append(messageItem(m, drawer));
+  panel.append(list);
+}
+
+function messageItem(m, drawer) {
+  const li = tag("li");
+  const head = tag("div", "", "row");
+  const time = tag("time", stampLabel(m.createdAt));
+  if (m.createdAt) time.setAttribute("datetime", m.createdAt);
+  head.append(time, tag("strong", senderLabel(m)));
+  li.append(head, ...messageBody(m.text));
+  li.append(
+    action("Quote", () => {
+      if (drawer.reply) drawer.reply.open = true;
+      if (drawer.answer) {
+        // Append: a quote must never replace something the owner already typed.
+        const existing = drawer.answer.value;
+        const quote = quoteText(m);
+        drawer.answer.value = existing.trim()
+          ? existing.replace(/\s+$/, "") + "\n\n" + quote
+          : quote;
+        feedback(
+          existing.trim()
+            ? "Quote appended to the reply box."
+            : "Quoted in the reply box.",
+        );
+      }
+    }),
+  );
+  return li;
+}
+
+async function loadMessages(t, drawer) {
+  if (drawer.loading || inboxDrawers.get(t.id) !== drawer) return;
+  drawer.loading = true;
+  drawer.error = null;
+  renderDrawer(t, drawer);
+  try {
+    const { projection } = await api(
+      "/api/orchestration/threads/" + encodeURIComponent(t.id) + "/bounded",
+    );
+    drawer.messages = (projection?.messages || []).slice(-8);
+  } catch (error) {
+    drawer.error = error.message;
+  } finally {
+    drawer.loading = false;
+    if (inboxDrawers.get(t.id) === drawer && drawer.panel &&
+        content.contains(drawer.panel))
+      renderDrawer(t, drawer);
+  }
+}
+
+function toggleDrawer(t, panel, toggle, reply, answer) {
+  if (inboxDrawers.has(t.id)) {
+    inboxDrawers.delete(t.id);
+    panel.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+    return;
+  }
+  const drawer = {
+    panel, toggle, reply, answer,
+    messages: null, error: null, loading: false,
+  };
+  inboxDrawers.set(t.id, drawer);
+  panel.hidden = false;
+  toggle.setAttribute("aria-expanded", "true");
+  renderDrawer(t, drawer);
+  loadMessages(t, drawer);
+}
+
+// One row per thread: relative time, the thread's bound role, the latest
+// message's role, a one-line excerpt, and the drawer as the inline action.
+function threadRow(t) {
+  const li = tag("li", "", "thread-row");
+  const message = t.latestVisibleMessage;
+  const head = tag("div", "", "row");
+  const time = tag("time", message ? relativeTime(message.updatedAt) : "");
+  if (message) time.setAttribute("datetime", message.updatedAt);
+  head.append(
+    time,
+    tag("strong", address(t)),
+    tag("span", message ? message.role + " message" : "no messages", "meta"),
+  );
+  li.append(head);
+  if (message) {
+    const excerpt = tag("span", snippet(message.text), "snippet");
+    excerpt.setAttribute("title", message.text.slice(0, 400));
+    li.append(excerpt);
+  }
+  if (t.lastError) li.append(tag("p", t.lastError, "error"));
+  const reply = tag("details");
+  reply.append(tag("summary", "Reply"), compose(t.id));
+  const answer = reply.querySelector("textarea");
+  const panel = tag("section", "", "thread-messages");
+  const toggle = action(
+    Number.isFinite(t.itemCount) ? "Messages (" + t.itemCount + ")" : "Messages",
+    () =>
+      toggleDrawer(t, panel, toggle, reply, answer),
+  );
+  const drawer = inboxDrawers.get(t.id);
+  panel.hidden = !drawer;
+  toggle.setAttribute("aria-expanded", drawer ? "true" : "false");
+  const actions = row(toggle, link("Open conversation", h("workspace", t.id)));
+  if (t.pendingRuntimeRequest && t.pendingRuntimeRequest.kind !== "user_input")
+    actions.append(link("Review approval in T3", h("workspace", t.id)));
+  const questionsLink = link("Answer questions", h("questions", t.projectId));
+  questionsLink.dataset.questionThread = t.id;
+  questionsLink.hidden = !state.questions.some((q) => q.thread.id === t.id);
+  actions.append(questionsLink);
+  li.append(actions, reply, panel);
+  if (drawer) {
+    drawer.panel = panel;
+    drawer.toggle = toggle;
+    drawer.reply = reply;
+    drawer.answer = answer;
+    renderDrawer(t, drawer);
+    if (!drawer.messages && !drawer.loading && !drawer.error)
+      loadMessages(t, drawer);
+  }
+  return li;
+}
+
 function inbox() {
-  if (state.threads.length) {
-    const details = tag("details");
-    details.append(tag("summary", "Compose"), compose());
-    content.append(details);
-  } else
+  // The prune runs before the empty-state return, and always against the *full*
+  // shell: a filtered membership set would drop every drawer outside the current
+  // project, so switching projects would reset open conversations.
+  for (const id of [...inboxDrawers.keys()])
+    if (!state.threads.some((t) => t.id === id)) inboxDrawers.delete(id);
+  if (!state.threads.length) {
     content.append(
       tag(
         "p",
@@ -193,51 +435,22 @@ function inbox() {
       ),
       link("Open Workspace", h("workspace")),
     );
-  for (const t of [...state.threads].sort((a, b) =>
-    b.updatedAt.localeCompare(a.updatedAt),
-  )) {
-    const c = card();
-    c.append(
-      tag("small", projectName(t.projectId) + " · " + t.status, "meta"),
-      tag("h2", address(t)),
-    );
-    const msg = t.latestVisibleMessage;
-    if (msg) c.append(tag("p", msg.text.slice(0, 650)));
-    if (t.lastError) c.append(tag("p", t.lastError));
-    if (
-      t.pendingRuntimeRequest &&
-      t.pendingRuntimeRequest.kind !== "user_input"
-    )
-      c.append(link("Review approval in T3", h("workspace", t.id)));
-    if (t.latestRunId) {
-      const history = tag("details");
-      history.append(tag("summary", "Recent messages"));
-      c.append(history);
-      history.ontoggle = async () => {
-        if (!history.open || history.childElementCount > 1) return;
-        try {
-          const { projection } = await api(
-            "/api/orchestration/threads/" +
-              encodeURIComponent(t.id) +
-              "/bounded",
-          );
-          for (const m of projection.messages.slice(-8))
-            history.append(tag("small", m.role), tag("p", m.text));
-        } catch (e) {
-          feedback(e.message);
-        }
-      };
-    }
-    const reply = tag("details");
-    reply.append(tag("summary", "Reply"), compose(t.id));
-    const questionsLink = link("Answer questions", h("questions", t.projectId));
-    questionsLink.dataset.questionThread = t.id;
-    questionsLink.hidden = !state.questions.some((q) => q.thread.id === t.id);
-    c.append(
-      row(link("Open conversation", h("workspace", t.id)), questionsLink),
-      reply,
-    );
+    return;
   }
+  const composeRow = tag("details");
+  composeRow.append(tag("summary", "Compose"), compose());
+  content.append(composeRow);
+  const list = tag("ol", "", "inbox-list");
+  list.setAttribute("aria-label", "Threads");
+  // One sort key, stated: the latest visible message's time. `updatedAt` ticks
+  // while a run streams and would reorder the list under the owner.
+  for (const t of [...state.threads].sort((a, b) =>
+    (b.latestVisibleMessage?.updatedAt || "").localeCompare(
+      a.latestVisibleMessage?.updatedAt || "",
+    ),
+  ))
+    list.append(threadRow(t));
+  content.append(list);
 }
 async function questionView(project, generation) {
   const { threads, projects, env } = state;
@@ -392,7 +605,8 @@ async function questionView(project, generation) {
   }
 
   function retryReports() {
-    return loadReports(++issueLoad);
+    // A report may be missing from the issue list altogether after a list failure.
+    return sources.issues.errors.length ? loadIssues() : loadReports(++issueLoad);
   }
 
   async function loadReports(load) {
