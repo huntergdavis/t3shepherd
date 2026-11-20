@@ -186,6 +186,62 @@ summary {
     monospace;
   color: #bad0bf;
 }
+.inbox-list {
+  list-style: none;
+  margin: 0.4rem 0 0;
+  padding: 0;
+}
+.thread-row {
+  list-style: none;
+  border-bottom: 1px solid #2b3a36;
+  padding: 0.5rem 0 0.55rem;
+}
+.thread-row .row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.55em;
+}
+.thread-row time,
+.thread-messages time {
+  font:
+    0.85rem/1.5 "IBM Plex Mono",
+    monospace;
+  color: #bad0bf;
+  white-space: nowrap;
+}
+.thread-row .snippet {
+  display: block;
+  margin-top: 0.15rem;
+  color: #d6e4da;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.thread-row > .actions {
+  margin: 0.35rem 0 0;
+}
+.thread-row > details {
+  padding: 0.7rem 0.85rem;
+  margin: 0.5rem 0 0;
+}
+.thread-messages {
+  border-left: 2px solid #42534d;
+  margin: 0.45rem 0 0 0.15rem;
+  padding-left: 0.85rem;
+}
+.thread-messages ol {
+  list-style: none;
+  margin: 0.35rem 0 0;
+  padding: 0;
+}
+.thread-messages li {
+  margin: 0.6rem 0;
+}
+.thread-messages li .row {
+  margin-bottom: 0.1rem;
+}
+
 @media (max-width: 700px) {
   header {
     flex-direction: column;
