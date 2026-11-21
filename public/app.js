@@ -97,13 +97,17 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
-function retainKnownIssues(cache, queue) {
+function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
   if (!queue.errors.length) return;
+  const complete = new Set((projectResults || []).filter((result) =>
+    !result.errors.length && (cache.acceptedEvidence?.get(result.project) ?? 0) <= startedEvidence
+  ).map((result) => result.project));
   const known = [
     ...(cache.queue?.entries || []),
     ...[...(cache.scopedIssueObservations?.values() || [])].flatMap((item) => item.rows),
   ];
   for (const entry of known) {
+    if (complete.has(entry.projectId)) continue;
     if (entry.url && queue.entries.some((item) => item.url === entry.url)) continue;
     if (!entry.url && queue.entries.includes(entry)) continue;
     queue.entries.push(entry);
@@ -793,7 +797,7 @@ async function questionView(project, generation, target = content) {
   let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
-  let globalIssueRevision, globalIssueEvidence;
+  let globalIssueRevision, globalIssueEvidence, globalIssueResults;
   let latestVerifiedThreads = threads;
 
   function render() {
@@ -1030,6 +1034,7 @@ async function questionView(project, generation, target = content) {
     render();
     const queue = await decisionQuestions(selected, env.capabilities.issues);
     if (generation !== version || load !== issueLoad || cache !== issueCache) return;
+    if (!project && target === content) globalIssueResults = queue.projectResults;
     retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
     if (project) publishScopedIssueEvidence(cache, queue, startedEvidence);
     for (const url of resolvedIssues) if (!cache.completed?.has(url)) resolvedIssues.delete(url);
@@ -1064,7 +1069,7 @@ async function questionView(project, generation, target = content) {
     );
     if (!project && target === content && issueCache.revision === globalIssueRevision) {
       const queue = { entries: [...sources.issues.entries], errors: sources.issues.errors };
-      retainKnownIssues(issueCache, queue);
+      retainKnownIssues(issueCache, queue, globalIssueResults, globalIssueEvidence);
       retireIssueCompletions(issueCache, queue, new Set(selected.map((item) => item.id)), globalIssueEvidence);
       queue.entries = queue.entries.filter((entry) => !issueCache.completed?.has(entry.url));
       issueCache.queue = queue;

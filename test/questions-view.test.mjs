@@ -4091,3 +4091,30 @@ test("reviewer two scoped partials confirmed absent then unrelated refresh",asyn
 
  assert.match(v.text(v.nav),/Questions \(1\)/);
 });
+for (const includeKnown of [false, true]) test("independent mixed coverage removes confirmed absent A and retains B " + includeKnown, async t => {
+ const a=decisionIssue(81,"Absent Alpha"), b={...decisionIssue(82,"Offline Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),
+ getScopedPage:({projectId})=>pg(projectId==="other" && includeKnown ? [b] : [],projectId==="other"?[{message:"B tracker offline"}]:[])});
+ await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions";await v.refresh();await settle();await settle();
+ assert.match(v.text(),/B tracker offline/);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+test("independent older complete count concurrent with two newer partial siblings",async t=>{
+ const a=decisionIssue(81,"Alpha"),b={...decisionIssue(82,"Bravo"),projectId:"other"},g=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>g.promise,
+ getScopedDetail:({key})=>key===a.key?a:b,getScopedPage:({projectId})=>pg([projectId==="project"?a:b],[{message:"fixture partial"}])});
+ try{
+ for(const id of ["project","other"]){const panel=v.content.querySelectorAll("details").find(p=>p.dataset.dashboardKey==="project:"+id);panel.open=true;panel.emit("toggle");}
+ await settle();await settle();g.resolve(pg([a]));await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ }finally{g.resolve(pg([]));}
+});
+test("independent newer repeating cursor retains disjoint cached decisions",async t=>{
+ let now=Date.now(),phase=0;t.mock.method(Date,"now",()=>now);
+ const a=decisionIssue(81,"Alpha"), b={...decisionIssue(82,"Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>phase===0?pg([a,b]):phase===1?pg([b],[],{github:"same"}):pg([b])});
+ await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
+ ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);
+});
