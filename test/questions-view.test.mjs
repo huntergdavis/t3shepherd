@@ -7,6 +7,7 @@ import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
 class Element {
   children = [];
+  listeners = new Map();
   dataset = {};
   hidden = false;
   disabled = false;
@@ -45,7 +46,11 @@ class Element {
 
   setAttribute(name, value) { this[name] = value; }
   getAttribute(name) { return this[name] ?? null; }
-  addEventListener() {}
+  addEventListener(type, callback) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(callback);
+  }
+  emit(type) { for (const callback of this.listeners.get(type) || []) callback(); }
 
   matches(selector) {
     return selector.split(", ").some((kind) =>
@@ -200,7 +205,7 @@ async function mountDecisionIssues(
   issues,
   {
     failedDetail, listErrors = [], listFailure, getDetail = (issue) => issue,
-    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap, holdTicket,
+    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap, holdTicket, route = "#questions/project",
   } = {},
 ) {
   const httpReads = [];
@@ -256,7 +261,7 @@ async function mountDecisionIssues(
     }
   };
   t.after(() => { globalThis.WebSocket = originalWebSocket; });
-  const view = await mountQuestions(t);
+  const view = await mountQuestions(t, route);
   await view.refresh();
   return {
     ...view,
@@ -298,6 +303,16 @@ test("Questions shows the issue-list failure in both sources and Retry Reported 
   assert.match(view.text(), /GitHub decisions Confirmed empty/);
   assert.match(view.text(), /Reported needs Confirmed empty/);
   assert.match(view.text(), /You're caught up/);
+});
+
+test("global Questions badge includes native requests and loaded GitHub decisions", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: request };
+  const view = await mountDecisionIssues(t, [decisionIssue(1, "Decision")], {
+    route: "#questions", threads: [thread],
+    getProjection: () => ({ thread, runtimeRequests: [request], turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] }),
+  });
+  assert.match(view.text(view.nav), /Questions \(2\)/);
 });
 
 test("the sole marked filing is actionable with zero native requests and zero other decision issues", async (t) => {
@@ -500,7 +515,7 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims, route } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
   const writes = [];
   const claims = [];
@@ -508,6 +523,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   const view = await mountDecisionIssues(t, [issue], {
     holdBootstrap,
     holdTicket,
+    route,
     async handleAnswerApi(route, payload) {
       if (route.endsWith("/read")) {
         return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : saved ?? null });
@@ -684,6 +700,13 @@ test("a confirmed GitHub decision disappears even if releasing its lease rejects
   assert.deepEqual(view.writes, ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
   assert.equal(view.card("Decision answer"), undefined);
   assert.match(view.notice.textContent, /Decision recorded and sent/);
+});
+
+test("global Questions badge updates when a decision is completed", async (t) => {
+  const view = await mountDecisionAnswer(t, { route: "#questions" });
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+  await findControl(view.content, "Submit answer").onclick();
+  assert.match(view.text(view.nav), /Questions \(0\)/);
 });
 
 test("a rejected GitHub comment keeps the decision row with a persistent error", async (t) => {
@@ -1114,6 +1137,31 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
+});
+
+test("a lazily opened project uses the latest verified pending request", async (t) => {
+  const request = { id: "new-q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let reads = 0;
+  const view = await mountShellList(t, "#projects", undefined, {
+    extraProjects: [{ id: "other", title: "Other project" }],
+    getProjection: (projection) => { reads++; return Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "new-q", questions: [{ id: "answer", question: "New question?" }] }] } }); },
+  });
+  const sections = view.content.querySelectorAll("details");
+  const project = sections.find((section) => section.dataset.dashboardKey === "project:project");
+  const other = sections.find((section) => section.dataset.dashboardKey === "project:other");
+  const dirty = new Element("input"); dirty.value = "other draft"; other.append(dirty);
+  view.setPending(request);
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  await settle(); await settle();
+  project.open = true;
+  project.emit("toggle");
+  await settle(); await settle(); await settle();
+  assert.equal(reads, 1);
+  assert.match(view.text(project), /New question\?/);
+  await findControl(project, "Refresh Questions").onclick();
+  assert.match(view.text(project), /New question\?/);
 });
 
 test("question retry keeps new pending requests from the latest verified shell", async (t) => {

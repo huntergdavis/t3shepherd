@@ -73,6 +73,7 @@ function endBoundaryRead(ticket, next) {
   }
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
   state.desk.roles = candidate.next.desk.roles;
+  state.threads = candidate.next.threads;
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
@@ -707,6 +708,10 @@ async function questionView(project, generation, target = content) {
         ? loadingQuestions(entries)
         : questionSource(entries, source.errors);
     }
+    if (!project && target === content) {
+      issueCache.queue = { entries: sources.issues.entries, errors: sources.issues.errors };
+      navBar("questions");
+    }
     render();
   }
 
@@ -715,6 +720,10 @@ async function questionView(project, generation, target = content) {
     answeredRequests.add(requestKey(request));
     const remaining = sources.native.entries.filter((entry) => !answeredRequests.has(requestKey(entry)));
     sources.native = questionSource(remaining, sources.native.errors);
+    if (!project && target === content) {
+      state.questions = remaining; state.questionErrors = sources.native.errors; state.loadQuestions = null;
+      navBar("questions");
+    }
     render();
     await loadNative();
   }
@@ -744,6 +753,10 @@ async function questionView(project, generation, target = content) {
       queue.entries.filter((entry) => !answeredRequests.has(requestKey(entry))),
       queue.errors,
     );
+    if (!project && target === content) {
+      state.questions = sources.native.entries; state.questionErrors = sources.native.errors; state.loadQuestions = null;
+      navBar("questions");
+    }
     render();
   }
 
@@ -783,6 +796,11 @@ async function questionView(project, generation, target = content) {
       reports.entries.filter((entry) => !resolvedIssues.has(entry.url)),
       reports.errors,
     );
+    if (!project && target === content) {
+      issueCache.queue = { entries: sources.issues.entries, errors: sources.issues.errors };
+      issueCache.checkedAt = Date.now();
+      navBar("questions");
+    }
     render();
   }
 
@@ -1914,10 +1932,9 @@ async function refresh(snapshot) {
     if (["inbox", "projects", "questions"].includes(view)) {
       if (view === "inbox") performance.mark("inbox-ready");
       if (state.loadQuestions)
-        state
-          .loadQuestions()
+        ((load) => load()
           .then((result) => {
-            if (generation !== version) return;
+            if (generation !== version || state.loadQuestions !== load) return;
             state.questions = result.entries;
             state.questionErrors = result.errors;
             state.loadQuestions = null;
@@ -1927,8 +1944,8 @@ async function refresh(snapshot) {
             navBar(view);
           })
           .catch((error) => {
-            if (generation === version) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
-          });
+            if (generation === version && state.loadQuestions === load) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
+          }))(state.loadQuestions);
     }
     if (view === "questions") {
       startStatusPolling(generation, "questions");
