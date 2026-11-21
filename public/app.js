@@ -1407,13 +1407,11 @@ function workspace(id) {
     const identity = tag("span", "", "lane-inline");
     identity.id = "workspace-identity";
     workspacePanel.append(row(openLink, identity), frame);
-  } else if (route.load) {
+  } else if (route.load || (requested && frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)) {
     frame.dataset.pendingPath = route.path;
     frame.src = route.path;
   }
   const live = liveWorkspacePath(frame);
-  if (frame.dataset.pendingPath && live && workspaceRoute(null, live, null).path === frame.dataset.pendingPath)
-    delete frame.dataset.pendingPath;
   const identity = workspacePanel.querySelector("#workspace-identity");
   if (identity && !frame.dataset.pendingPath && id && !state.threads.some((t) => t.id === id))
     identity.replaceChildren(tag("p", "Not in this desk's thread list."));
@@ -1641,6 +1639,7 @@ function startShellUpdates(generation) {
 function shellRefreshBlocked() {
   if (shellRevalidate) return false;
   if (scope()[0] === "workspace") return false;
+  if (!shellPause || !shellRefreshButton || !content.contains(shellPause) || !content.contains(shellRefreshButton)) return false;
   const paused = shellDirty && shellEditorBusy();
   shellPause.hidden = !paused;
   shellRefreshButton.hidden = paused;
@@ -1689,8 +1688,9 @@ function scheduleShellRefresh(delay = 500) {
   }, delay);
 }
 
-async function refresh(snapshot, { preserveWorkspace = false, sourceObservation = 0 } = {}) {
+async function refresh(snapshot, { preserveWorkspace = false, sourceObservation = 0, discardDraft = false } = {}) {
   let generation = version;
+  const lifetime = environmentLifetime;
   const request = snapshot === undefined ? ++foregroundRequest : foregroundRequest;
   const observation = ++observationSerial;
   const [view, id] = scope();
@@ -1712,7 +1712,8 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
     generation = version;
     if (observation < acceptedObservation) {
       if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
-      if (snapshot === undefined && route !== renderedRoute) await refresh();
+      if (snapshot === undefined && (route !== renderedRoute || (discardDraft && lifetime === environmentLifetime)))
+        await refresh(undefined, { discardDraft });
       return;
     }
     const sameRenderedRoute = renderedRoute === route;
@@ -1767,7 +1768,7 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
     if (isShellView(view)) {
       shellPause = row(
         tag("p", "Updates paused while you edit or have unsent changes."),
-        action("Refresh and discard unsent edits", refresh),
+        action("Refresh and discard unsent edits", () => refresh(undefined, { discardDraft: true })),
       );
       shellPause.hidden = true;
       content.append(shellPause);
@@ -1828,7 +1829,8 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
     generation = version;
     if (observation < acceptedObservation) {
       if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
-      if (snapshot === undefined && route !== renderedRoute) await refresh();
+      if (snapshot === undefined && (route !== renderedRoute || (discardDraft && lifetime === environmentLifetime)))
+        await refresh(undefined, { discardDraft });
       return;
     }
     generation = ++version;

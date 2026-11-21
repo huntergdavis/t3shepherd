@@ -934,6 +934,7 @@ for (const { name, pathname, thread, assignments } of [
     const frame = view.workspace.querySelector("iframe");
     assert.deepEqual(frame.srcAssignments, ["/fixture/old"]);
     frame.contentWindow.location.pathname = pathname;
+    frame.listeners.get("load")();
 
     view.href.hash = "#workspace/" + thread;
     await view.refresh();
@@ -1031,6 +1032,30 @@ test("the Inbox force-refresh control discards the draft as labelled and applies
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, true);
   view.href.hash = "#workspace";
   await view.refresh();
+});
+
+test("explicit Inbox discard survives a superseding same-environment reconnect", async (t) => {
+  const view = await mountShellList(t, "#inbox");
+  const draft = view.content.querySelector("textarea");
+  draft.value = "discard me";
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  const gate = view.holdNextGet();
+  const pending = findControl(view.content, "Refresh and discard unsent edits").onclick();
+  try {
+    await settle();
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 2 } });
+    await view.tick(500);
+    gate.resolve();
+    await pending;
+    assert.notEqual(view.content.querySelector("textarea"), draft);
+    assert.equal(view.content.querySelector("textarea").value, "");
+  } finally { gate.resolve(); await pending; }
 });
 
 test("the stylesheet keeps hidden elements hidden despite component display rules", () => {
@@ -2538,6 +2563,26 @@ test("same-environment names no-op does not cancel pending Workspace navigation"
   } finally { gate.release.resolve(); await navigation; }
 });
 
+test("direct Workspace to pending Projects navigation tolerates focus and shell updates", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+  view.href.hash = "#projects/project";
+  const gate = view.holdNextBootstrap("GET");
+  const navigation = view.refresh();
+  try {
+    await gate.started.promise;
+    view.events.get("focusout")?.();
+    const stream = view.sockets.find((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    view.advance(2);
+    view.emit({ kind: "thread.updated", sequence: 2 });
+    await view.tick(500);
+    assert.equal(stream.closed, undefined, "shell update does not close the healthy stream");
+    assert.equal(view.sockets.filter((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell")).length, 1);
+    gate.release.resolve();
+    await navigation;
+    assert.match(view.text(), /Fixture project/);
+  } finally { gate.release.resolve(); await navigation; }
+});
+
 test("superseded same-view foreground read preserves pending project rows", async (t) => {
   const work = Promise.withResolvers();
   const view = await mountShellList(t, "#projects/project", undefined, {
@@ -2735,6 +2780,27 @@ test("workspace suppresses lane identity until a requested navigation commits or
   assert.match(view.text(identity), /worker-model/);
   assert.doesNotMatch(view.text(identity), /deepseek/);
   assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
+});
+
+test("explicit return supersedes a different pending Workspace navigation", async (t) => {
+  const internal = laneThread({ id: "internal", title: "Internal" });
+  const other = laneThread({ id: "other", title: "Other" });
+  const view = await mountLanes(t, { route: "#workspace", threads: [internal, other] });
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/fixture/internal";
+  frame.listeners.get("load")();
+  view.href.hash = "#workspace/other";
+  await view.refresh();
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
+  view.href.hash = "#workspace/internal";
+  await view.refresh();
+  assert.deepEqual(frame.srcAssignments.slice(-2), ["/fixture/other", "/fixture/internal"]);
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/internal");
+  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /unavailable/);
+  frame.contentWindow.location.pathname = "/fixture/internal";
+  frame.listeners.get("load")();
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/internal");
+  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /Pilot Pi/);
 });
 
 test("workspace identity follows same-document navigation and hides unknown threads", async (t) => {
