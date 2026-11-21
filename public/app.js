@@ -1086,6 +1086,20 @@ async function questionView(project, generation, target = content) {
       }
       navBar(scope()[0]);
     }
+    if (!project && cache === issueCache && issueCache.revision === globalIssueRevision) {
+      for (const issue of reports.stale) {
+        const id = issue.projectId;
+        if (!id || (cache.acceptedEvidence?.get(id) ?? 0) > listEvidence ||
+            (cache.scopedIssueObservations?.get(id)?.evidence ?? 0) > listEvidence) continue;
+        cache.detailClosedAt ??= new Map();
+        cache.detailClosedAt.set(issue.url, { project: id, evidence: detailEvidence });
+        if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => entry.url !== issue.url);
+        const observation = cache.scopedIssueObservations?.get(id);
+        if (observation) observation.rows = observation.rows.filter((entry) => entry.url !== issue.url);
+        if (cache.projectEvidenceRows?.has(id))
+          cache.projectEvidenceRows.set(id, cache.projectEvidenceRows.get(id).filter((entry) => entry.url !== issue.url));
+      }
+    }
     sources.issues = questionSource(
       sources.issues.entries.filter((entry) => !stale.has(entry.url)),
       sources.issues.errors,

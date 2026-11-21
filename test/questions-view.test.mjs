@@ -4245,3 +4245,15 @@ for (const globalHasA of [true, false]) test("complete positive then partial clo
  assert.match(v.text(v.nav),/Questions \(1\+\)/);
  } finally {gate.resolve(pg([]));}
 });
+test("review matrix global partial with verified closed detail",async t=>{
+ let closed=true; const a=decisionIssue(188,"Closed item"), b={...decisionIssue(189,"Unrelated item"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),
+ getScopedPage:({projectId})=>projectId==="project"?pg([a],[{message:"partial A"}]):pg([b]),
+ getScopedDetail:({key})=>key===a.key?(closed?{...a,state:{category:"closed",label:"Closed"}}:a):b});
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions"; await v.refresh();await settle();await settle();
+ assert.doesNotMatch(v.text(v.content),/Closed item/);assert.match(v.text(v.content),/Unrelated item/);assert.match(v.text(v.content),/partial A/);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+});
