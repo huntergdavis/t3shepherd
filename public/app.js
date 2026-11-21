@@ -797,7 +797,7 @@ async function questionView(project, generation, target = content) {
   let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
-  let globalIssueRevision, globalIssueEvidence, globalIssueResults;
+  let globalIssueRevision, globalIssueEvidence, globalIssueResults, issueStartedEvidence;
   let latestVerifiedThreads = threads;
 
   function render() {
@@ -1027,6 +1027,7 @@ async function questionView(project, generation, target = content) {
     const load = ++issueLoad;
     if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
     const cache = issueCache, startedEvidence = nextIssueEvidence(cache);
+    issueStartedEvidence = startedEvidence;
     if (!project && target === content) globalIssueEvidence = startedEvidence;
     sources.issues = loadingQuestions(sources.issues.entries);
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
@@ -1055,10 +1056,26 @@ async function questionView(project, generation, target = content) {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
+    const cache = issueCache, detailEvidence = nextIssueEvidence(cache), listEvidence = issueStartedEvidence;
     const reports = await coordinatorQuestions(sources.issues);
     if (generation !== version || load !== issueLoad) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
     const stale = new Set(reports.stale.map(({ url }) => url));
+    if (project && cache === issueCache && stale.size &&
+        (cache.acceptedEvidence?.get(project) ?? 0) <= listEvidence &&
+        (cache.scopedIssueObservations?.get(project)?.evidence ?? 0) <= listEvidence) {
+      if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => entry.projectId !== project || !stale.has(entry.url));
+      const observation = cache.scopedIssueObservations?.get(project);
+      if (observation) {
+        observation.rows = observation.rows.filter((entry) => !stale.has(entry.url));
+        observation.evidence = detailEvidence;
+      }
+      if (cache.acceptedEvidence?.get(project) === listEvidence) {
+        cache.projectEvidenceRows.set(project, (cache.projectEvidenceRows.get(project) || []).filter((entry) => !stale.has(entry.url)));
+        cache.acceptedEvidence.set(project, detailEvidence);
+      }
+      navBar(scope()[0]);
+    }
     sources.issues = questionSource(
       sources.issues.entries.filter((entry) => !stale.has(entry.url)),
       sources.issues.errors,

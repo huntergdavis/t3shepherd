@@ -4144,3 +4144,18 @@ test("scoped recovery retains another project's unresolved error", async t => {
  recovered=true; v.href.hash="#questions/other"; await v.refresh(); await settle();
  assert.match(v.text(v.nav),/Questions \(2\+\)/);
 });
+test("review detail confirms closed B after partial global and scoped recovery", async t=>{
+ let fail=true, closed=false;
+ const a=decisionIssue(81,"Alpha"),b={...decisionIssue(82,"Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,
+ getScopedDetail:()=>closed?{...b,state:{category:"closed",label:"Closed"}}:b,
+ getGlobalWork:()=>pg([a,b]),
+ getScopedPage:({projectId})=>projectId==="other"?pg([b],fail?[{message:"B unavailable"}]:[]):pg([])});
+ await settle(); v.href.hash="#questions"; await v.refresh(); await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ fail=false; closed=true; v.href.hash="#questions/other"; await v.refresh(); await settle(); await settle();
+ assert.doesNotMatch(v.text(v.content),/Bravo/);
+ assert.match(v.text(v.nav),/Questions \(0\)/);
+ closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
