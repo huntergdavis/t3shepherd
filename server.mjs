@@ -63,7 +63,8 @@ sampleHost();
 setInterval(sampleHost, 15000).unref();
 // du runs asynchronously, never follows symlinks, stays on the workspace filesystem,
 // and is bounded so a large tree cannot hold up bootstrap.
-const workspaceUsage = new Map();
+let workspaceUsage = new Map();
+let workspaceUsageEnvironment;
 function measureWorkspace(dir) {
   if (typeof dir !== "string" || !path.isAbsolute(dir)) return null;
   const cached = workspaceUsage.get(dir);
@@ -97,8 +98,8 @@ function filesystemStats(dir) {
 let environmentId,
   environment,
   environmentChecked = 0;
-async function descriptor() {
-  if (environment && Date.now() - environmentChecked < 30000)
+async function descriptor(force = false) {
+  if (!force && environment && Date.now() - environmentChecked < 30000)
     return environment;
   const response = await fetch(new URL("/.well-known/t3/environment", t3), {
     signal: AbortSignal.timeout(4000),
@@ -162,12 +163,10 @@ async function api(req, res, route) {
         disk: filesystemStats("/"),
         temperature: temperature(),
       },
-      workspaceUsage: Object.fromEntries(workspaceUsage),
       play: process.env.DESK_PLAY_URL || null,
     };
-    if (route === "status") return json(res, desk);
     const [environment, response] = await Promise.all([
-      descriptor(),
+      descriptor(true),
       fetch(new URL("/api/orchestration/shell", t3), {
         headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
         signal: AbortSignal.timeout(6000),
@@ -176,7 +175,14 @@ async function api(req, res, route) {
     if (!response.ok)
       fail(response.status, "T3 project access is unavailable.");
     const shell = await response.json();
+    if (workspaceUsageEnvironment !== environment.environmentId) {
+      workspaceUsage = new Map();
+      workspaceUsageEnvironment = environment.environmentId;
+    }
+    const activeRoots = new Set((shell.projects || []).filter((p) => !p.archivedAt && typeof p.workspaceRoot === "string" && path.isAbsolute(p.workspaceRoot)).map((p) => p.workspaceRoot));
+    for (const root of workspaceUsage.keys()) if (!activeRoots.has(root)) workspaceUsage.delete(root);
     for (const p of shell.projects || []) {
+      if (p.archivedAt) continue;
       p.workspaceUsage = measureWorkspace(p.workspaceRoot);
       p.workspaceDisk = typeof p.workspaceRoot === "string" && path.isAbsolute(p.workspaceRoot)
         ? filesystemStats(p.workspaceRoot) : null;
@@ -188,6 +194,8 @@ async function api(req, res, route) {
         repo?.canonicalKey ?? null,
       );
     }
+    desk.workspaceUsage = Object.fromEntries([...workspaceUsage].filter(([root]) => activeRoots.has(root)));
+    if (route === "status") return json(res, desk);
     return json(res, {
       paired: true,
       desk,

@@ -29,7 +29,8 @@ test("a question keeps its originating thread and offers only pending input requ
   assert.equal(questions[0].thread, thread);
 });
 test("proxy preserves sign-in and limits framing; roles require the paired owner and persist independently", async () => {
-  const envId = "pilot-environment";
+  let envId = "pilot-environment";
+  let workspaceRoot = "/nonexistent-project-a";
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -53,6 +54,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
             {
               id: "p",
               title: "Pilot",
+              workspaceRoot,
               repositoryIdentity: {
                 displayName: "test/pilot",
                 canonicalKey: "github.com/test/pilot",
@@ -151,6 +153,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       200,
     );
+    const beforeSwitch = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.ok(Object.hasOwn(beforeSwitch.workspaceUsage, "/nonexistent-project-a"));
+    envId = "other-environment";
+    workspaceRoot = "/nonexistent-project-b";
+    const afterSwitch = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.ok(Object.hasOwn(afterSwitch.workspaceUsage, "/nonexistent-project-b"));
+    assert.equal(Object.hasOwn(afterSwitch.workspaceUsage, "/nonexistent-project-a"), false);
+    envId = "pilot-environment";
+    workspaceRoot = "/nonexistent-project-a";
     // Per-request approvals: the same owner-session/origin/JSON gate as every
     // other desk write, no session-wide vocabulary, and one audit row per attempt.
     const approval = (fields, headers = {}) =>

@@ -37,6 +37,7 @@ function countLabel(project) {
   const native = state.questions.filter(
     (q) => !project || q.thread.projectId === project,
   ).length;
+  if (state.questionErrors?.length) return native ? native + "+" : "?";
   if (!state.env.capabilities.issues) return native ? native + "+" : "…";
   return !issueCache.queue || issueCache.queue.errors.length
     ? native
@@ -94,12 +95,14 @@ function action(label, fn) {
   b.type = "button";
   b.onclick = async () => {
     b.disabled = true;
+    b.dataset.actionPending = "true";
     try {
       await fn();
     } catch (e) {
       feedback(e.message);
     } finally {
-      b.disabled = false;
+      b.disabled = b.dataset.verificationBlocked === "true";
+      delete b.dataset.actionPending;
       scheduleShellRefresh();
     }
   };
@@ -505,7 +508,11 @@ async function questionView(project, generation, target = content) {
     );
     for (const { key, entry, source, reports } of rows) {
       const previous = cards.get(key);
-      if (previous && previous.unverified !== entry.unverified) {
+      let focusLink;
+      if (previous && previous.initiallyUnverified && !entry.unverified) {
+        const active = document.activeElement;
+        if (previous.panel.contains(active) && active?.matches?.("a"))
+          focusLink = { href: active.getAttribute("href"), text: active.textContent };
         previous.panel.remove();
         cards.delete(key);
       }
@@ -514,8 +521,10 @@ async function questionView(project, generation, target = content) {
         const attribution = tag("div");
         panel.append(attribution);
         if (source === "native") {
-          nativeQuestionCard(entry, panel, () => answerRecorded(entry));
-          cards.set(key, { panel, attribution, unverified: entry.unverified });
+          const canRespond = () => sources.native.status !== "loading" &&
+            sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified);
+          nativeQuestionCard(entry, panel, () => answerRecorded(entry), canRespond);
+          cards.set(key, { panel, attribution, initiallyUnverified: Boolean(entry.unverified) });
         } else {
           const heading = tag("h2", entry.title.slice("[Owner decision] ".length));
           panel.append(
@@ -533,8 +542,18 @@ async function questionView(project, generation, target = content) {
           cards.set(key, { panel, attribution, review });
         }
         entries.append(panel);
+        if (focusLink) [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusLink.href && a.textContent === focusLink.text)?.focus();
       }
       const card = cards.get(key);
+      if (source === "native") {
+        const verified = sources.native.status !== "loading" && !entry.unverified;
+        for (const button of card.panel.querySelectorAll("[data-native-response]")) {
+          button.dataset.verificationBlocked = String(!verified);
+          button.disabled = !verified || button.dataset.actionPending === "true";
+        }
+        const marker = card.panel.querySelector("[data-native-verification]");
+        if (marker) { marker.hidden = verified; marker.textContent = verified ? "" : "Request not verified"; }
+      }
       if (card.review) card.review.hidden = sources.coordinator.status === "loading";
       const reportKey = JSON.stringify(reports);
       if (card.reportKey !== reportKey) {
@@ -582,7 +601,7 @@ async function questionView(project, generation, target = content) {
     // The source deadline follows the fetch abort so thread errors win.
     let timer;
     const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(questionSource(entries, [
+      timer = setTimeout(() => resolve(questionSource(entries.map((entry) => ({ ...entry, unverified: true })), [
         `Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`,
       ])), NATIVE_QUESTIONS_DEADLINE_MS);
     });
@@ -815,9 +834,12 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
   }
 }
 
-function nativeQuestionCard(q, c, onAnswered) {
+function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(tag("small", projectName(q.thread.projectId) + " · " + address(q.thread), "meta"));
-  if (q.unverified) c.append(tag("small", "Request not verified", "meta"));
+  const marker = tag("small", q.unverified ? "Request not verified" : "", "meta");
+  marker.dataset.nativeVerification = "true";
+  marker.hidden = !q.unverified;
+  c.append(marker);
   if (q.approval) {
     c.append(tag("h2", "Native approval"));
     if (q.unverified) {
@@ -836,6 +858,7 @@ function nativeQuestionCard(q, c, onAnswered) {
       action(label, async () => {
         problem.textContent = "";
         done.textContent = "";
+        if (!canRespond()) { problem.textContent = "Request is being verified."; return; }
         try {
           const result = await api("/desk/api/approval", {
             threadId: q.thread.id,
@@ -859,11 +882,10 @@ function nativeQuestionCard(q, c, onAnswered) {
           problem.textContent = error.message;
         }
       });
+    const approve = decide("accept", "Approve this request"), deny = decide("decline", "Deny this request");
+    approve.dataset.nativeResponse = deny.dataset.nativeResponse = "true";
     c.append(
-      row(
-        decide("accept", "Approve this request"),
-        decide("decline", "Deny this request"),
-      ),
+      row(approve, deny),
       problem,
       done,
       link("Review approval in T3", h("workspace", q.thread.id)),
@@ -903,8 +925,8 @@ function nativeQuestionCard(q, c, onAnswered) {
   }
   const problem = tag("p");
   problem.setAttribute("role", "alert");
-  form.append(
-    action("Submit answer", async () => {
+  const submit = action("Submit answer", async () => {
+      if (!canRespond()) { problem.textContent = "Request is being verified."; return; }
       const answers = {};
       for (const { field, choices, custom } of fields) {
         const selected = choices.filter((x) => x.checked).map((x) => x.value);
@@ -926,9 +948,9 @@ function nativeQuestionCard(q, c, onAnswered) {
       }
       feedback("Answer submitted");
       await onAnswered();
-    }),
-  );
-  form.append(problem);
+    });
+  submit.dataset.nativeResponse = "true";
+  form.append(submit, problem);
   form.onsubmit = (e) => e.preventDefault();
   c.append(threadLink);
 }
@@ -1487,7 +1509,7 @@ function shellEditorBusy(ignoreButton = null) {
   const active = document.activeElement;
   return (
     (content.contains(active) && active?.matches("input, textarea, select")) ||
-    [...content.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton) ||
+    [...content.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton && button.dataset.actionPending === "true") ||
     [...content.querySelectorAll("input, textarea, select")].some((field) =>
       ["checkbox", "radio"].includes(field.type)
         ? field.checked !== field.defaultChecked
@@ -1578,6 +1600,8 @@ async function refresh(snapshot) {
       ? document.activeElement?.closest?.("summary")?.parentElement?.dataset?.dashboardKey : null;
     const focusedLink = view === "projects" && content.contains(document.activeElement) && document.activeElement?.matches?.("a")
       ? { href: document.activeElement.getAttribute("href"), text: document.activeElement.textContent } : null;
+    const focusedButton = view === "projects" && content.contains(document.activeElement) && document.activeElement?.matches?.("button")
+      ? { text: document.activeElement.textContent, section: document.activeElement.closest?.("details")?.dataset?.dashboardKey } : null;
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
       projectWorkCache.clear();
@@ -1626,6 +1650,9 @@ async function refresh(snapshot) {
         restored?.querySelector("summary")?.focus();
       } else if (focusedLink) {
         [...content.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedLink.href && a.textContent === focusedLink.text)?.focus();
+      } else if (focusedButton?.section) {
+        const section = [...content.querySelectorAll("details")].find((d) => d.dataset.dashboardKey === focusedButton.section);
+        [...(section?.querySelectorAll("button") || [])].find((b) => b.textContent === focusedButton.text)?.focus();
       }
     }
     else if (view === "workspace") workspace(id);
@@ -1642,17 +1669,18 @@ async function refresh(snapshot) {
       if (state.loadQuestions)
         state
           .loadQuestions()
-          .then((questions) => {
+          .then((result) => {
             if (generation !== version) return;
-            state.questions = questions;
+            state.questions = result.entries;
+            state.questionErrors = result.errors;
             state.loadQuestions = null;
-            const asking = new Set(questions.map((q) => q.thread.id));
+            const asking = new Set(result.entries.map((q) => q.thread.id));
             for (const a of content.querySelectorAll("[data-question-thread]"))
               a.hidden = !asking.has(a.dataset.questionThread);
             navBar(view);
           })
           .catch((error) => {
-            if (generation === version) feedback(error.message);
+            if (generation === version) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
           });
     }
     if (view !== "workspace" && view !== "memory") {
@@ -1662,7 +1690,16 @@ async function refresh(snapshot) {
           shellRefreshBlocked();
           return;
         }
-        return refresh();
+        const current = version;
+        return readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) }).then((next) => {
+          if (current !== version) return;
+          if (isShellView(view) && shellEditorBusy(button)) {
+            shellDirty = true;
+            shellRefreshBlocked();
+            return;
+          }
+          return refresh(next);
+        });
       });
       content.append(row(button));
       if (isShellView(view)) shellRefreshButton = button;

@@ -50,6 +50,8 @@ class Element {
   matches(selector) {
     return selector.split(", ").some((kind) =>
       kind === "button:disabled" ? this.tag === "button" && this.disabled :
+      kind === "[data-native-response]" ? this.dataset.nativeResponse !== undefined :
+      kind === "[data-native-verification]" ? this.dataset.nativeVerification !== undefined :
       kind.startsWith("#") ? this.id === kind.slice(1) : this.tag === kind,
     );
   }
@@ -721,7 +723,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -752,6 +754,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
     assert.equal(path, "/desk/api/bootstrap");
+    if (holdBootstrap) await holdBootstrap();
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired: true,
@@ -910,6 +913,25 @@ test("Projects pauses shell updates for a selected unsent checkbox after focus l
   assert.match(view.text(), /Fixture project/);
   const force = findControl(view.content, "Refresh and discard unsent edits");
   assert.ok(force && !force.parent.hidden);
+});
+
+test("manual Refresh keeps a choice made while its bootstrap read is pending", async (t) => {
+  const pending = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? pending.promise : undefined });
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: false, defaultChecked: false });
+  view.content.append(choice);
+  hold = true;
+  const refresh = findControl(view.content, "Refresh").onclick();
+  await settle();
+  choice.checked = true;
+  hold = false;
+  pending.resolve();
+  await refresh;
+  assert.ok(view.content.querySelectorAll("input").includes(choice));
+  assert.equal(choice.checked, true);
+  assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
 });
 
 test("manual Projects Refresh preserves an unsent choice and exposes explicit discard", async (t) => {
@@ -1101,6 +1123,15 @@ test("Projects resolves deferred coordinator input in the navigation without blo
   assert.match(view.text(view.nav), /Questions \(1\+\)/);
 });
 
+test("Projects badge includes unbound worker requests and marks failed verification as partial", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
+  const view = await mountShellList(t, "#projects", undefined, {
+    pendingRequest, getProjection: async () => { throw new Error("offline"); },
+  });
+  await settle();
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+});
+
 test("provider cards identify reported window scope and absent credits and windows", async (t) => {
   const providers = [{ instanceId: "codex", displayName: "Codex account", driver: "codex", usageLimits: {
     checkedAt: "2026-11-20T00:00:00Z", windows: [{ kind: "weekly", label: "Weekly", usedPercent: 12, modelIds: ["m1"] }],
@@ -1125,6 +1156,51 @@ test("generic OpenCode exposes only its Go-specific windows in the Go card", asy
   await settle();
   assert.match(view.text(), /Go weekly: 43% used · providers: opencode-go/);
   assert.doesNotMatch(view.text(), /Other: 9%/);
+});
+
+test("native answer draft remains disabled through timed-out verification", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (projection) => {
+      projection.turnItems = [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }];
+      return delay ? held.promise : Response.json({ projection });
+    },
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = [...view.content.descendants()].find((node) => node.placeholder === "Your answer");
+  draft.value = "keep this draft";
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep this draft");
+  await view.tick(NATIVE_QUESTIONS_DEADLINE_MS);
+  await retry;
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep this draft");
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [], turnItems: [] } }));
+});
+
+test("native approval remains disabled through a pending and timed-out revalidation", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (projection) => delay ? held.promise : Response.json({ projection }),
+  });
+  const approve = findControl(view.content, "Approve this request");
+  assert.equal(approve.disabled, false);
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(approve.disabled, true);
+  await view.tick(NATIVE_QUESTIONS_DEADLINE_MS);
+  await retry;
+  assert.equal(approve.disabled, true);
+  assert.match(view.text(), /Request not verified/);
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [], turnItems: [] } }));
 });
 
 test("Projects keeps a known pending question visible but unverified while its refresh is delayed", async (t) => {

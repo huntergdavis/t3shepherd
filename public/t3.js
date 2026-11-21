@@ -277,33 +277,18 @@ export async function readDesk({ deferQuestions = false } = {}) {
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");
   const threads = shell.threads.filter((t) => !t.archivedAt);
-  const ownerThreads = new Set(
-    desk.roles
-      .filter((r) => ["vp", "coordinator"].includes(r.role.toLowerCase()))
-      .map((r) => r.thread),
-  );
-  const pending = threads.filter(
-    (t) => ownerThreads.has(t.id) && t.pendingRuntimeRequest,
-  );
-  const loadQuestions = async () => {
-    const groups = await Promise.all(
-      pending.map(async (thread) => {
-        const { projection } = await api(
-          "/api/orchestration/threads/" + encodeURIComponent(thread.id),
-        );
-        return requestsFor(thread, projection);
-      }),
-    );
-    return groups.flat().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  };
+  const pending = threads.filter((t) => t.pendingRuntimeRequest);
+  const loadQuestions = () => nativeQuestions(threads);
   const loadAfterRender = deferQuestions && pending.length > 0;
+  const questionResult = loadAfterRender ? null : await loadQuestions();
   return {
     sequence: shell.snapshotSequence,
     threads,
     projects: shell.projects.filter((p) => !p.archivedAt),
     desk,
     env,
-    questions: loadAfterRender ? [] : await loadQuestions(),
+    questions: questionResult?.entries || [],
+    questionErrors: questionResult?.errors || [],
     loadQuestions: loadAfterRender ? loadQuestions : null,
   };
 }
