@@ -1902,8 +1902,8 @@ function projects(selected) {
         const next = groups.map((group) => {
           if (!group.errors.length) return group;
           const cached = previous.find((entry) => entry.title === group.title);
-          const entries = new Map((cached?.entries || []).map((entry) => [entry.url, entry]));
-          for (const entry of group.entries) entries.set(entry.url, entry);
+          const entries = new Map((cached?.entries || []).map((entry) => [issueIdentity(entry), entry]));
+          for (const entry of group.entries) entries.set(issueIdentity(entry), entry);
           return { ...group, entries: [...entries.values()] };
         });
         projectWorkCache.set(p.id, next);

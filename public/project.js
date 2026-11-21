@@ -323,7 +323,7 @@ export function questionRows(native, issues, reports, verifiedIssueDetails) {
   }
   for (const [index, entry] of issues.entries()) {
     const key = issueReference(entry) ?? JSON.stringify(["issue", entry.projectId, entry.url,
-      entry.host, entry.scope, entry.key ?? index]);
+      entry.host, entry.scope, entry.key != null && entry.key !== "" ? entry.key : index]);
     rows.set(key, { entry, source: "github", reports: [] });
   }
   const linkedFilings = new Set(reports.filter((report) => report.target).map((report) => report.key));

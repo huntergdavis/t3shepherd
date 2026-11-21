@@ -4419,3 +4419,24 @@ for (const field of ["host","scope"]) test("independent distinct "+field, async 
  closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();
  assert.match(v.text(v.nav),/Questions \(2\+\)/);
 });
+
+test("review regression two URL-less cached backlog rows through failure", async t => {
+  let failed=false;
+  const v=await mountShellList(t,"#projects/project",undefined,{getWork(tag,id){
+    const page=projectWorkPage(id);
+    if(tag==="issues.list") {
+      if(failed) page.errors=[{message:"review tracker offline"}];
+      else page.entries=[{...decisionIssue(81,"Backlog first"),projectId:id,url:undefined},{...decisionIssue(82,"Backlog second"),projectId:id,url:undefined}];
+    }
+    return page;
+  }});
+  assert.match(v.text(),/Backlog first.*Backlog second/);
+  failed=true; v.advance(2,false); v.emit({kind:"thread.updated",sequence:2}); await v.tick(500);
+  assert.match(v.text(),/review tracker offline/);
+  assert.match(v.text(),/Backlog first.*Backlog second/);
+});
+test("review regression two anonymous blank-key rows", async t=>{
+  const a={...decisionIssue(81,"First unknown"),url:undefined,key:""},b={...decisionIssue(82,"Second unknown"),url:undefined,key:""};
+  const v=await mountShellList(t,"#questions/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg([a,b]),getScopedDetail:()=>a});
+  assert.match(v.text(v.content),/First unknown/);assert.match(v.text(v.content),/Second unknown/);
+});
