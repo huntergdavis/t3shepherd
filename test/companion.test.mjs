@@ -34,20 +34,25 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let backend = { id: envId, name: "Agent A" };
   let onTicket;
   let descriptorHook;
+  let authGate;
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
-      const paired = req.headers.cookie === "paired";
-      res.end(
-        JSON.stringify({
+      const paired = req.headers.cookie === "paired" || req.headers.cookie === "paired-slow";
+      const answer = JSON.stringify({
           authenticated: paired || req.headers.cookie === "reader",
           permissions: paired ? ["access:write"] : [],
-        }),
-      );
+        });
+      if (req.headers.cookie === "paired-slow" && authGate) {
+        const gate = authGate; authGate = null;
+        gate.started.resolve();
+        gate.release.promise.then(() => res.end(answer));
+      } else res.end(answer);
       return;
     }
     if (req.url === "/.well-known/t3/environment") {
       const captured = backend;
+      if (captured.descriptorUnavailable) { res.writeHead(503); res.end(); return; }
       if (descriptorHook?.(captured, res)) return;
       if (captured.descriptorGate) {
         captured.descriptorStarted?.();
@@ -129,6 +134,13 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       const res = await fetch(origin + route);
       assert.equal(res.headers.get("content-security-policy"), policy);
     }
+    backend = { id: envId, name: "Agent A", descriptorUnavailable: true };
+    const oauth = await fetch(origin + "/oauth/authorize", { headers: { accept: "text/html" } });
+    assert.equal(oauth.status, 200);
+    assert.equal(await oauth.text(), "workspace");
+    assert.equal(oauth.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    assert.equal(oauth.headers.get("x-frame-options"), "DENY");
+    backend = { id: envId, name: "Agent A" };
     backend = { id: "environment-B", name: "Agent B" };
     const newDocument = await fetch(origin + "/environment-B/thread-1");
     assert.equal(newDocument.headers.get("content-security-policy"), "frame-ancestors 'self'");
@@ -195,6 +207,26 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const a = await getBootstrap();
     assert.equal(a.env.environmentId, envId);
     assert.equal(a.desk.identities.shared.displayName, "Agent A");
+    for (const method of ["GET", "POST"]) {
+      const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+      authGate = gate;
+      backend = { id: envId, name: "Agent A" };
+      const headers = { cookie: "paired-slow" };
+      const options = { method, headers };
+      if (method === "POST") {
+        headers.origin = origin; headers["content-type"] = "application/json";
+        options.body = JSON.stringify({ refresh: true });
+      }
+      const oldRequest = fetch(origin + "/desk/api/bootstrap", options);
+      await gate.started.promise;
+      backend = { id: "environment-B", name: "Agent B" };
+      assert.equal((await getBootstrap()).env.environmentId, "environment-B");
+      backend = { id: envId, name: "Agent A" };
+      gate.release.resolve();
+      assert.equal((await oldRequest).status, 503, method + " started before the B bootstrap");
+    }
+    backend = { id: envId, name: "Agent A" };
+    await getBootstrap();
     let descriptorCount = 0;
     const gateSecond = Promise.withResolvers(), heldSecond = Promise.withResolvers();
     descriptorHook = (captured, res) => {

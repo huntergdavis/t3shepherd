@@ -93,6 +93,9 @@ async function payload(req) {
   }
 }
 async function api(req, res, route) {
+  // Reserve ordering before authentication or request-body reads can suspend.
+  // Reserving does not publish an environment; only authenticated results do.
+  const observation = route === "bootstrap" ? ++observationSerial : null;
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const auth = await fetch(new URL("/api/auth/session", t3), {
     headers: sessionHeaders,
@@ -123,7 +126,6 @@ async function api(req, res, route) {
       play: process.env.DESK_PLAY_URL || null,
     };
     if (route === "status") return json(res, desk);
-    const observation = ++observationSerial;
     let bound;
     try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
     catch { fail(503, "T3 environment and project identity cannot be verified."); }
@@ -200,7 +202,6 @@ async function api(req, res, route) {
   if (route === "bootstrap" && input?.refresh === true) {
     // Same gate as every other desk write (owner session, same origin, JSON).
     // No entries in the response: the next bootstrap sends the shell's instances.
-    const observation = ++observationSerial;
     let bound;
     try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
     catch { fail(503, "T3 environment and project identity cannot be verified."); }
@@ -359,7 +360,9 @@ const server = http.createServer(async (req, res) => {
       const documentRequest = pathname === "/" || /^\/[\w-]+\/[\w-]+\/?$/.test(pathname) || req.headers.accept?.includes("text/html");
       if (!documentRequest) return proxyWorkspace(req, res, t3, null);
       const observation = ++observationSerial;
-      const before = await descriptor();
+      let before;
+      try { before = await descriptor(); }
+      catch { return proxyWorkspace(req, res, t3, null); }
       const revision = observeEnvironment(observation, before.environmentId);
       return proxyWorkspace(req, res, t3, before.environmentId, async () => {
         try {
