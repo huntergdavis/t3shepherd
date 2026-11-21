@@ -1787,7 +1787,7 @@ const laneThread = (over = {}) => ({
   ...over,
 });
 
-async function mountLanes(t, { route = "#inbox", threads, identities = laneIdentities, reply = pullRequestsExit } = {}) {
+async function mountLanes(t, { route = "#inbox", threads, identities = laneIdentities, reply = pullRequestsExit, roleReply } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const fetches = [];
   let sequence = 1;
@@ -1800,6 +1800,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   t.mock.method(globalThis, "fetch", async (path, options = {}) => {
     fetches.push(path);
     calls.push({ path, method: options.method || "GET" });
+    if (path === "/desk/api/role" && roleReply) return roleReply(options);
     if (path === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" }, { status: ticketStatus });
     if (path.startsWith("/api/orchestration/threads/") && projectionFailure)
       return Response.json({ error: "unavailable" }, { status: 503 });
@@ -2214,6 +2215,44 @@ test("team setup does not assign a role after its environment is retired", async
     assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
   } finally {
     receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
+    await pending;
+  }
+});
+
+test("team setup cannot continue after a held role reply and new environment recovery", async (t) => {
+  const receipt = Promise.withResolvers(), started = Promise.withResolvers();
+  const thread = laneThread();
+  const view = await mountLanes(t, {
+    route: "#projects/project", threads: [thread],
+    reply(request) {
+      if (request.tag === "orchestration.dispatchCommand")
+        return { _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: {} } };
+      return pullRequestsExit(request);
+    },
+    roleReply() { started.resolve(); return receipt.promise; },
+  });
+  const pending = findControl(view.content, "Set up missing team roles").onclick();
+  try {
+    await started.promise;
+    thread.pendingRuntimeRequest = { requestId: "pending" };
+    view.failProjection();
+    view.switchEnvironment("new-env");
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    assert.match(view.text(), /Revalidating desk connection/);
+    thread.pendingRuntimeRequest = null;
+    await findControl(view.content, "Retry").onclick();
+    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
+    receipt.resolve(Response.json({ ok: true }));
+    await pending;
+    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 1);
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
+  } finally {
+    receipt.resolve(Response.json({ ok: true }));
     await pending;
   }
 });
