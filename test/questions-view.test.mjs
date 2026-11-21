@@ -55,6 +55,7 @@ class Element {
   matches(selector) {
     return selector.split(", ").some((kind) =>
       kind === "button:disabled" ? this.tag === "button" && this.disabled :
+      kind === "[data-question-thread]" ? this.dataset.questionThread !== undefined :
       kind === "[data-native-response]" ? this.dataset.nativeResponse !== undefined :
       kind === "[data-decision-response]" ? this.dataset.decisionResponse !== undefined :
       kind === "[data-decision-verification]" ? this.dataset.decisionVerification !== undefined :
@@ -3705,6 +3706,7 @@ for (const route of ["project","inbox","projects"]) test("external repeated-empt
  if(route!=="project"){v.href.hash="#"+route;await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);}
  const before=reads;await signal(3); await v.tick(10000); for(let i=0;i<12;i++)await settle();
  assert.match(v.text(v.nav),/Questions \(1\)/,"repeated empty summary must retain projected B"); assert.ok(reads>before,"must revalidate");
+ if(route==="inbox") assert.equal(v.content.querySelectorAll("a").find(a=>a.dataset.questionThread==="worker")?.hidden,false,"Inbox Answer questions link for verified B should be visible");
  if(route==="project"){
  fail=true;await findControl(v.content,"Refresh Questions").onclick();assert.match(v.text(),/projection offline/); assert.match(v.text(v.nav),/Questions \(1\+\)/);
  assert.ok(findControl(v.content,"Submit answer")?.disabled ?? true);
@@ -3742,4 +3744,13 @@ test("extra targeted mixed overview",async t=>{
  for(let i=0;i<8;i++)await settle();
  assert.match(v.text(v.nav),/Questions \(2\)/);
  }finally{globalThis.fetch=original}
+});
+
+for(const route of ["#inbox","#projects"]) test("clean shell "+route,async t=>{
+ const v=await mountShellList(t,route,undefined,{getWork:projectWorkPage});
+ await settle(); assert.match(v.text(v.nav),/Questions \(0\)/);
+ for(const seq of [2,3]){
+ v.advance(seq,false);v.emit({kind:"thread.updated",sequence:seq});await v.tick(500);
+ for(let i=0;i<10;i++)await settle();
+ assert.match(v.text(v.nav),/Questions \(0\)/,"verified empty count after ordinary shell update");}
 });

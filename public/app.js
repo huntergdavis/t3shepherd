@@ -168,7 +168,7 @@ function endBoundaryRead(ticket, next) {
     if (boundaryVerified) {
       // A rerender can have no mounted question view, while newer projection
       // evidence still needs a global count and coverage refresh.
-      if (evidenceThreads().size) reconcileNativeCounts(state.threads);
+      reconcileNativeCounts(state.threads);
       for (const item of questionRevalidators) item.revalidate(state.threads);
     }
     return;
@@ -186,6 +186,11 @@ function endBoundaryRead(ticket, next) {
   reconcileNativeCounts(candidate.next.threads);
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
 }
+function updateQuestionLinks(questions) {
+  const asking = new Set(questions.map((question) => question.thread.id));
+  for (const link of content.querySelectorAll("[data-question-thread]"))
+    link.hidden = !asking.has(link.dataset.questionThread);
+}
 function reconcileNativeCounts(threads) {
   const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
   const completionRevision = nativeCompletionRevision;
@@ -200,6 +205,7 @@ function reconcileNativeCounts(threads) {
     targetState.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
     targetState.questionErrors = result.errors;
     targetState.loadQuestions = null;
+    updateQuestionLinks(targetState.questions);
     navBar(scope()[0]);
   }).catch((error) => {
     if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
@@ -2139,9 +2145,7 @@ async function refresh(snapshot) {
             state.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
             state.questionErrors = result.errors;
             state.loadQuestions = null;
-            const asking = new Set(result.entries.map((q) => q.thread.id));
-            for (const a of content.querySelectorAll("[data-question-thread]"))
-              a.hidden = !asking.has(a.dataset.questionThread);
+            updateQuestionLinks(state.questions);
             navBar(view);
           })
           .catch((error) => {
