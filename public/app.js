@@ -1536,7 +1536,7 @@ function pairing() {
 }
 let stopShell, shellTimer, shellPause, shellRefreshButton;
 let shellGeneration = 0, shellDirty = false, shellReading = false;
-let shellAuthDirty = false;
+let shellRevalidate = false;
 let workspaceInvalidated = false;
 
 function invalidateWorkspaceOnBootstrap(generation, paired, env) {
@@ -1573,7 +1573,7 @@ function stopShellUpdates() {
   clearTimeout(shellTimer);
   shellTimer = null;
   shellDirty = false;
-  shellAuthDirty = false;
+  shellRevalidate = false;
 }
 
 function startShellUpdates(generation) {
@@ -1582,9 +1582,10 @@ function startShellUpdates(generation) {
     // A full snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
+    if (snapshot) shellRevalidate = true;
     scheduleShellRefresh();
   }, () => {
-    shellAuthDirty = true;
+    shellRevalidate = true;
     shellDirty = true;
     scheduleShellRefresh();
   });
@@ -1592,7 +1593,7 @@ function startShellUpdates(generation) {
 }
 
 function shellRefreshBlocked() {
-  if (shellAuthDirty) return false;
+  if (shellRevalidate) return false;
   if (scope()[0] === "workspace") return false;
   const paused = shellDirty && shellEditorBusy();
   shellPause.hidden = !paused;
@@ -1608,8 +1609,8 @@ function scheduleShellRefresh(delay = 500) {
     if (shellGeneration !== version || !isLiveShellView(scope()[0]) || shellRefreshBlocked()) return;
     const generation = version;
     shellDirty = false;
-    const authRevalidation = shellAuthDirty;
-    shellAuthDirty = false;
+    const revalidation = shellRevalidate;
+    shellRevalidate = false;
     shellReading = true;
     try {
       const next = await readDesk({ deferQuestions: scope()[0] === "inbox", onBootstrap: (paired, env) => invalidateWorkspaceOnBootstrap(generation, paired, env) });
@@ -1626,7 +1627,7 @@ function scheduleShellRefresh(delay = 500) {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) {
         shellDirty = true;
-        shellAuthDirty ||= authRevalidation;
+        shellRevalidate ||= revalidation;
       }
     } finally {
       shellReading = false;

@@ -892,6 +892,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
   return {
     ...view,
     sockets,
+    reads() { return reads; },
     switchEnvironment(id) { environmentId = id; },
     unpair() { paired = false; },
     holdNextGet() { heldGet = Promise.withResolvers(); return heldGet; },
@@ -2183,6 +2184,40 @@ for (const changed of [false, true]) {
     } else {
       assert.ok(view.content.contains(role));
       assert.equal(role.value, "Unsent role");
+    }
+  });
+}
+
+for (const target of ["same", "new", "unpaired"]) {
+  test(`full shell reconnect revalidates ${target} with an existing draft`, async (t) => {
+    const view = await mountShellList(t, "#workspace");
+    const frame = view.workspace.querySelector("iframe");
+    frame.contentWindow.location.pathname = "/fixture/worker";
+    frame.listeners.get("load")();
+    view.href.hash = "#projects/project";
+    await view.refresh();
+    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+    role.value = "Unsent role";
+    const reads = view.reads();
+    if (target === "new") view.switchEnvironment("new-env");
+    if (target === "unpaired") view.unpair();
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    assert.ok(view.reads() > reads, "full snapshot triggers bootstrap despite the draft");
+    if (target === "same") {
+      assert.equal(view.workspace.querySelector("iframe"), frame);
+      assert.ok(view.content.contains(role));
+      assert.equal(role.value, "Unsent role");
+    } else {
+      assert.equal(view.workspace.querySelector("iframe"), null);
+      assert.equal(view.workspace.querySelector("#workspace-external"), null);
+      assert.equal(view.content.contains(role), false);
+      if (target === "unpaired") assert.match(view.text(), /Connect to your desk/);
+      else assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/worker")));
     }
   });
 }
