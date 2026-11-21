@@ -1406,7 +1406,8 @@ function stopShellUpdates() {
 function startShellUpdates(generation) {
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
-    if (snapshot ? sequence === state?.sequence : sequence <= state?.sequence) return;
+    // A full snapshot can come from a new environment with the same sequence.
+    if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
     scheduleShellRefresh();
   });
@@ -1436,7 +1437,9 @@ function scheduleShellRefresh(delay = 500) {
         shellDirty = true;
         return;
       }
-      if (next?.sequence !== state?.sequence) await refresh(next);
+      if (!next || next.env.environmentId !== state?.env.environmentId ||
+          next.sequence !== state?.sequence)
+        await refresh(next);
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) shellDirty = true;

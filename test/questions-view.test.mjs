@@ -1812,3 +1812,44 @@ for (const oldCountCached of [false, true]) {
     }
   });
 }
+
+test("Projects revalidates an equal-sequence reconnect and refreshes only when the environment changes", async (t) => {
+  const globalReads = [];
+  const scopedReads = [];
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getGlobalWork(environment) {
+      globalReads.push(environment);
+      return {
+        entries: (environment === "fixture" ? ["A"] : ["B", "C"]).map((title) => ({
+          tracker: "github", title: "[Owner decision] " + title, projectId: "project",
+        })),
+        errors: [], trackers: [], nextCursors: {},
+      };
+    },
+    getWork(tag, id, environment) {
+      scopedReads.push(environment);
+      return projectWorkPage(id, environment + (tag === "issues.list" ? " issue" : " PR"));
+    },
+  });
+  const reconnect = async () => {
+    const stream = view.sockets.findLast((socket) =>
+      socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+  };
+  assert.match(view.text(), /1 pending questions.*fixture issue.*fixture PR/);
+  const originalCard = view.content.querySelector("article");
+  await reconnect();
+  assert.equal(view.content.querySelector("article"), originalCard);
+  assert.deepEqual(globalReads, ["fixture"]);
+  assert.deepEqual(scopedReads, ["fixture", "fixture"]);
+
+  view.switchEnvironment("new-env");
+  await reconnect();
+  assert.match(view.text(), /2 pending questions.*new-env issue.*new-env PR/);
+  assert.doesNotMatch(view.text(), /fixture issue|fixture PR|1 pending questions/);
+  assert.deepEqual(globalReads, ["fixture", "new-env"]);
+  assert.deepEqual(scopedReads, ["fixture", "fixture", "new-env", "new-env"]);
+});
