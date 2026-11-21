@@ -153,13 +153,15 @@ export async function projectWork(id, issuesAvailable = true) {
           state: "open",
           limit: 25,
         });
+        const missingTrackers = tag === "issues.list" && !page.trackers?.length
+          ? ["Issue tracker coverage unavailable."] : [];
         const unavailable = (page.trackers || page.providers || [])
           .filter((p) => !p.configured)
           .map((p) => p.detail || "Account unavailable.");
         return {
           title,
           entries: page.entries.filter((entry) => entry.projectId === id),
-          errors: [...unavailable, ...page.errors.map((e) => e.message)],
+          errors: [...missingTrackers, ...unavailable, ...page.errors.map((e) => e.message)],
         };
       } catch (e) {
         return { title, entries: [], errors: [e.message] };

@@ -27,6 +27,7 @@ let state,
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {};
 const projectWorkCache = new Map();
+const projectQuestionCache = new Map();
 const issueQuestions = (project) =>
   (issueCache.queue?.entries || []).filter(
     (i) => !project || i.projectId === project,
@@ -466,10 +467,11 @@ async function questionView(project, generation, target = content) {
     return;
   }
 
+  const cached = target !== content && project ? projectQuestionCache.get(project) : null;
   const sources = {
-    native: loadingQuestions(),
-    issues: loadingQuestions(),
-    coordinator: loadingQuestions(),
+    native: loadingQuestions((cached?.native || []).map((entry) => ({ ...entry, unverified: true, nativeOnly: true }))),
+    issues: loadingQuestions(cached?.issues || []),
+    coordinator: loadingQuestions(cached?.coordinator || []),
   };
   const status = tag("section"), entries = tag("section"), empty = tag("p");
   target.append(status, entries, empty, row(action("Refresh Questions", () => target === content ? refresh() : Promise.all([loadNative(), loadIssues()]))));
@@ -477,12 +479,16 @@ async function questionView(project, generation, target = content) {
   const resolvedIssues = new Set();
   const answeredRequests = new Set();
   const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
-  let verifiedIssueDetails = new Set();
+  let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
 
   function render() {
     if (generation !== version) return;
+    if (target !== content && project) projectQuestionCache.set(project, {
+      native: sources.native.entries, issues: sources.issues.entries,
+      coordinator: sources.coordinator.entries, verifiedIssueDetails: [...verifiedIssueDetails],
+    });
     status.replaceChildren(
       sourceStatus("Native T3 requests", sources.native, loadNative),
       sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
@@ -956,7 +962,11 @@ function modelDescription(thread) {
 }
 function bytes(value) {
   if (!Number.isFinite(value)) return "unavailable";
-  return (value / 1024 ** 3).toFixed(1) + " GiB";
+  if (value < 1024) return value + " B";
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let n = value / 1024, i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toFixed(1) + " " + units[i];
 }
 function historyCard(label, samples, key) {
   const card = tag("article", "", "metric-card");
@@ -982,7 +992,8 @@ function historyCard(label, samples, key) {
   return card;
 }
 function workspaceUsageLabel(usage) {
-  if (!usage || usage.pending) return "Calculating workspace disk use…";
+  if (!usage) return "Project size unavailable.";
+  if (usage.pending) return "Calculating workspace disk use…";
   return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
 }
 function projects(selected) {
@@ -1025,18 +1036,28 @@ function projects(selected) {
     for (const [name, box] of providerBoxes) {
       const matches = (config.providers || []).filter((p) => {
         const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
-        return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id);
+        const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
+        return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
       });
       const children = [tag("h3", name)];
       for (const provider of matches) {
         const usage = provider.usageLimits;
         children.push(tag("strong", provider.displayName || provider.instanceId));
-        if (!usage) { children.push(tag("p", "Usage unavailable.", "muted")); continue; }
+        children.push(tag("p", "Usage is reported for this provider account or instance; project attribution is unavailable.", "meta"));
+        if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
         children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
-        if (usage.resetCredits) children.push(tag("p", usage.resetCredits.availableCount + " reset credits"));
+        children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
         if (usage.zeroSpendCap) children.push(tag("p", "Monthly spend cap: $0"));
-        for (const window of usage.windows || []) children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + window.resetsAt : "")));
-        if (!usage.windows?.length) children.push(tag("p", "Usage windows unavailable.", "muted"));
+        const genericOpenCode = name === "OpenCode Go" && !/opencode.*go|go.*opencode/i.test([provider.instanceId, provider.driver, provider.displayName].filter(Boolean).join(" "));
+        const windows = (usage.windows || []).filter((window) => !genericOpenCode || /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
+        for (const window of windows) {
+          const scope = [window.modelIds?.length ? "models: " + window.modelIds.join(", ") : "", window.providerIds?.length ? "providers: " + window.providerIds.join(", ") : ""].filter(Boolean).join(" · ");
+          children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + window.resetsAt : "") + (scope ? " · " + scope : " · scope not specified")));
+        }
+        if (!windows.some((window) => window.windowDurationMins === 60))
+          children.push(tag("p", "Hourly usage not reported.", "meta"));
+        for (const [kind, label] of [["weekly", "Weekly"], ["monthly", "Monthly"]])
+          if (!windows.some((window) => window.kind === kind)) children.push(tag("p", label + " usage not reported.", "meta"));
       }
       if (!matches.length) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
       box.replaceChildren(...children);
@@ -1462,11 +1483,11 @@ function isShellView(view) {
   return view === "inbox" || view === "projects";
 }
 
-function shellEditorBusy() {
+function shellEditorBusy(ignoreButton = null) {
   const active = document.activeElement;
   return (
     (content.contains(active) && active?.matches("input, textarea, select")) ||
-    Boolean(content.querySelector("button:disabled")) ||
+    [...content.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton) ||
     [...content.querySelectorAll("input, textarea, select")].some((field) =>
       ["checkbox", "radio"].includes(field.type)
         ? field.checked !== field.defaultChecked
@@ -1549,18 +1570,24 @@ async function refresh(snapshot) {
       state = null;
       issueCache = {};
       projectWorkCache.clear();
+      projectQuestionCache.clear();
       navBar(view);
       return pairing();
     }
     const focusedAccordion = view === "projects" && content.contains(document.activeElement)
       ? document.activeElement?.closest?.("summary")?.parentElement?.dataset?.dashboardKey : null;
+    const focusedLink = view === "projects" && content.contains(document.activeElement) && document.activeElement?.matches?.("a")
+      ? { href: document.activeElement.getAttribute("href"), text: document.activeElement.textContent } : null;
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
       projectWorkCache.clear();
+      projectQuestionCache.clear();
     }
     const projectIds = new Set(next.projects.map((project) => project.id));
     for (const cachedId of projectWorkCache.keys())
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
+    for (const cachedId of projectQuestionCache.keys())
+      if (!projectIds.has(cachedId)) projectQuestionCache.delete(cachedId);
     state = next;
     navBar(view);
     content.replaceChildren();
@@ -1597,6 +1624,8 @@ async function refresh(snapshot) {
       if (focusedAccordion) {
         const restored = [...content.querySelectorAll("details")].find((d) => d.dataset.dashboardKey === focusedAccordion);
         restored?.querySelector("summary")?.focus();
+      } else if (focusedLink) {
+        [...content.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedLink.href && a.textContent === focusedLink.text)?.focus();
       }
     }
     else if (view === "workspace") workspace(id);
@@ -1608,8 +1637,8 @@ async function refresh(snapshot) {
           : tag("p", "Play has no configured game address."),
       );
     } else inbox();
-    if (view === "inbox") {
-      performance.mark("inbox-ready");
+    if (view === "inbox" || view === "projects") {
+      if (view === "inbox") performance.mark("inbox-ready");
       if (state.loadQuestions)
         state
           .loadQuestions()
@@ -1627,7 +1656,14 @@ async function refresh(snapshot) {
           });
     }
     if (view !== "workspace" && view !== "memory") {
-      const button = action("Refresh", refresh);
+      const button = action("Refresh", () => {
+        if (isShellView(view) && shellEditorBusy(button)) {
+          shellDirty = true;
+          shellRefreshBlocked();
+          return;
+        }
+        return refresh();
+      });
       content.append(row(button));
       if (isShellView(view)) shellRefreshButton = button;
     }
