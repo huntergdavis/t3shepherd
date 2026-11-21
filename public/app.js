@@ -1370,16 +1370,18 @@ function showWorkspaceStatus(frame, openLink) {
   const destination = workspacePanel.querySelector("#workspace-pending");
   const stay = workspacePanel.querySelector("#workspace-stay");
   const retry = workspacePanel.querySelector("#workspace-retry");
-  if (current) current.textContent = live ? "Current document: " + live : "Current document unavailable";
+  if (current) current.textContent = live
+    ? (pending ? "Current document (last observed; may change): " : "Current document: ") + live
+    : "Current document unavailable";
   if (destination) {
     destination.hidden = !pending;
     destination.textContent = pending ? "Navigation pending or not completed: " + pending : "";
   }
   if (stay) stay.hidden = !pending || !live;
   if (retry) retry.hidden = !pending;
-  openLink.hidden = !live;
+  openLink.hidden = !live || Boolean(pending);
   if (live) openLink.href = location.origin + workspaceRoute(null, live, null).path;
-  showWorkspaceIdentity(canTrackWorkspace(frame) ? live : null);
+  showWorkspaceIdentity(!pending && canTrackWorkspace(frame) ? live : null);
 }
 
 function workspace(id) {

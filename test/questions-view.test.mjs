@@ -2766,15 +2766,16 @@ test("workspace distinguishes the committed lane from a pending destination", as
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
-  assert.match(view.text(identity), /deepseek/);
-  assert.doesNotMatch(view.text(identity), /worker-model/);
+  assert.match(view.text(identity), /unavailable/);
+  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
+  assert.equal(identity.querySelectorAll("a").length, 0);
   assert.match(view.text(view.workspace.querySelector("#workspace-pending")), /Navigation pending or not completed: \/fixture\/worker/);
   view.workspace.querySelector("#workspace-external").listeners.get("focus")();
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
   frame.listeners.get("load")();
   assert.match(view.text(identity), /deepseek/);
   await view.refresh();
-  assert.match(view.text(identity), /deepseek/);
+  assert.match(view.text(identity), /unavailable/);
   frame.contentWindow.location.pathname = "/fixture/worker";
   frame.listeners.get("load")();
   assert.match(view.text(identity), /worker-model/);
@@ -2800,7 +2801,8 @@ test("explicit return supersedes a different pending Workspace navigation", asyn
   await view.refresh();
   assert.deepEqual(frame.srcAssignments.slice(-2), ["/fixture/other", "/fixture/internal"]);
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/internal");
-  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /Pilot Pi/);
+  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /unavailable/);
+  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
   frame.contentWindow.location.pathname = "/fixture/internal";
   frame.listeners.get("load")();
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/internal");
@@ -2824,7 +2826,7 @@ test("Workspace keeps a pending destination until explicit stay or retry", async
   view.emit({ kind: "thread.updated", sequence: 2 });
   await view.tick(500);
   assert.equal(frame.dataset.pendingPath, "/fixture/other");
-  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /Pilot Pi/);
+  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /unavailable/);
   assert.equal(frame.srcAssignments.length, count);
   await findControl(view.workspace, "Retry destination").onclick();
   assert.equal(frame.srcAssignments.length, count + 1);
