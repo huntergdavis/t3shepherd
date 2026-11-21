@@ -1309,6 +1309,16 @@ function liveWorkspacePath(frame) {
   }
 }
 
+function showWorkspaceIdentity(path) {
+  const identity = workspacePanel.querySelector("#workspace-identity");
+  if (!identity) return;
+  const normalized = path && workspaceRoute(null, path, null).path;
+  const thread = normalized && state?.threads.find((t) =>
+    workspaceThreadPath(state.env.environmentId, t.id) === normalized);
+  if (thread) identity.replaceChildren(laneLine(thread), row(laneLink(thread)));
+  else identity.replaceChildren(tag("p", "Current workspace thread is unavailable in this desk."));
+}
+
 function workspace(id) {
   let frame = workspacePanel.querySelector("iframe");
   let openLink = workspacePanel.querySelector("#workspace-external");
@@ -1324,8 +1334,10 @@ function workspace(id) {
     openLink = external("Open T3 in a tab", location.origin + route.path);
     openLink.id = "workspace-external";
     const syncLink = () => {
-      const { path } = workspaceRoute(null, liveWorkspacePath(frame), frame.getAttribute("src"));
+      const live = liveWorkspacePath(frame);
+      const { path } = workspaceRoute(null, live, frame.getAttribute("src"));
       openLink.href = location.origin + path;
+      showWorkspaceIdentity(live);
     };
     frame.addEventListener("load", () => {
       syncLink();
@@ -1345,14 +1357,10 @@ function workspace(id) {
     frame.src = route.path;
   }
   const identity = workspacePanel.querySelector("#workspace-identity");
-  if (identity) {
-    const thread = id ? state.threads.find((t) => t.id === id) : null;
-    if (thread)
-      identity.replaceChildren(laneLine(thread), row(laneLink(thread)));
-    else if (id)
-      identity.replaceChildren(tag("p", "Not in this desk's thread list."));
-    else identity.replaceChildren();
-  }
+  if (identity && id && !state.threads.some((t) => t.id === id))
+    identity.replaceChildren(tag("p", "Not in this desk's thread list."));
+  else if (identity && !id && !liveWorkspacePath(frame)) identity.replaceChildren();
+  else showWorkspaceIdentity(route.path);
   openLink.href = location.origin + route.path;
   content.hidden = true;
   workspacePanel.hidden = false;

@@ -16,6 +16,7 @@ class Element {
   constructor(tag, text = "") {
     this.tag = tag;
     this.textContent = text;
+    this.listeners = new Map();
     if (tag === "iframe") {
       // The fixture sets the live pathname independently of the src attribute.
       this.contentWindow = { location: { pathname: "blank" } };
@@ -45,7 +46,7 @@ class Element {
 
   setAttribute(name, value) { this[name] = value; }
   getAttribute(name) { return this[name] ?? null; }
-  addEventListener() {}
+  addEventListener(event, handler) { this.listeners.set(event, handler); }
 
   matches(selector) {
     return selector.split(", ").some((kind) =>
@@ -1916,6 +1917,26 @@ test("the workspace row shows the lane identity and leaves the iframe alone", as
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame, "the iframe element is kept");
   assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"], "the iframe src is not re-assigned");
+});
+
+test("workspace identity follows same-document navigation and hides unknown threads", async (t) => {
+  const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
+  const frame = view.workspace.querySelector("iframe");
+  const listeners = new Map();
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  listeners.get("currententrychange")();
+  const identity = view.workspace.querySelector("#workspace-identity");
+  assert.match(view.text(identity), /worker-model/);
+  assert.ok(identity.querySelectorAll("a").some((a) => a.href === "http://desk.test/fixture/worker"));
+  assert.doesNotMatch(view.text(identity), /deepseek/);
+  frame.contentWindow.location.pathname = "/fixture/unknown";
+  listeners.get("currententrychange")();
+  assert.match(view.text(identity), /unavailable/);
+  assert.equal(identity.querySelectorAll("a").length, 0);
 });
 
 test("a newer snapshot updates the model with no read and notes the in-session change", async (t) => {

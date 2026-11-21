@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import os from "node:os";
 import path from "node:path";
 import { requestsFor } from "../public/t3.js";
+import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 
 test("a question keeps its originating thread and offers only pending input requests", () => {
   const thread = { id: "t", projectId: "p" };
@@ -30,6 +31,8 @@ test("a question keeps its originating thread and offers only pending input requ
 });
 test("proxy preserves sign-in and limits framing; roles require the paired owner and persist independently", async () => {
   const envId = "pilot-environment";
+  let backend = { id: envId, name: "Agent A" };
+  let onTicket;
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -43,7 +46,12 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       return;
     }
     if (req.url === "/.well-known/t3/environment") {
-      res.end(JSON.stringify({ environmentId: envId }));
+      res.end(JSON.stringify({ environmentId: backend.id }));
+      return;
+    }
+    if (req.url === "/api/auth/websocket-ticket/rpc") {
+      if (onTicket) { const switchBackend = onTicket; onTicket = null; switchBackend(); }
+      res.end(JSON.stringify({ ticket: "fixture" }));
       return;
     }
     if (req.url === "/api/orchestration/shell") {
@@ -74,6 +82,13 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     });
     res.end("workspace");
   });
+  installBoundWebSocket(upstream, () => ({
+    environment: { environmentId: backend.noEnvironment ? undefined : backend.id, orchestrationProtocolVersion: 2, capabilities: {} },
+    settings: { providerInstances: { shared: { driver: "pi", displayName: backend.name } } },
+    shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot", marker: backend.id, repositoryIdentity: { displayName: "test/pilot", canonicalKey: "github.com/test/pilot" } }], threads: [{ id: "t", projectId: "p", providerInstanceId: "shared" }] },
+    gate: backend.gate,
+    onConfig: backend.onConfig,
+  }));
   upstream.listen(0, "127.0.0.1");
   await once(upstream, "listening");
   const reserve = http.createServer();
@@ -151,6 +166,41 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       200,
     );
+    const getBootstrap = async () => {
+      const response = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const a = await getBootstrap();
+    assert.equal(a.env.environmentId, envId);
+    assert.equal(a.desk.identities.shared.displayName, "Agent A");
+    backend = { id: "environment-B", name: "Agent B" };
+    const b = await getBootstrap();
+    assert.equal(b.env.environmentId, "environment-B");
+    assert.equal(b.shell.projects[0].marker, "environment-B");
+    assert.equal(b.desk.identities.shared.displayName, "Agent B");
+    const late = Promise.withResolvers();
+    const lateStarted = Promise.withResolvers();
+    backend = { id: envId, name: "Agent A", gate: late.promise, onConfig: lateStarted.resolve };
+    const pendingA = getBootstrap();
+    await lateStarted.promise;
+    backend = { id: "environment-B", name: "Agent B" };
+    const newerB = await getBootstrap();
+    late.resolve();
+    const olderA = await pendingA;
+    assert.equal(olderA.env.environmentId, envId);
+    assert.equal(olderA.desk.identities.shared.displayName, "Agent A");
+    assert.equal(newerB.env.environmentId, "environment-B");
+    assert.equal((await getBootstrap()).desk.identities.shared.displayName, "Agent B");
+    backend = { id: envId, name: "Agent A" };
+    onTicket = () => { backend = { id: "environment-B", name: "Agent B" }; };
+    const switchedDuringTicket = await getBootstrap();
+    assert.equal(switchedDuringTicket.env.environmentId, "environment-B");
+    assert.equal(switchedDuringTicket.shell.projects[0].marker, "environment-B");
+    assert.equal(switchedDuringTicket.desk.identities.shared.displayName, "Agent B");
+    backend = { id: "environment-B", name: "Agent B", noEnvironment: true };
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 503);
+    backend = { id: "environment-B", name: "Agent B" };
     // Per-request approvals: the same owner-session/origin/JSON gate as every
     // other desk write, no session-wide vocabulary, and one audit row per attempt.
     const approval = (fields, headers = {}) =>
@@ -233,6 +283,24 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const acceptedBody = JSON.stringify(accepted);
     assert.ok(!acceptedBody.includes("providerInstances"));
     assert.ok(!acceptedBody.includes("binaryPath"));
+    backend = { id: "environment-B", name: "Agent B", noEnvironment: true };
+    assert.equal((await refreshBootstrap({ origin })).status, 503);
+    backend = { id: envId, name: "Agent A" };
+    assert.equal((await refreshBootstrap({ origin })).status, 200);
+    backend = { id: "environment-B", name: "Agent B" };
+    const afterPost = await getBootstrap();
+    assert.equal(afterPost.env.environmentId, "environment-B");
+    assert.equal(afterPost.desk.identities.shared.displayName, "Agent B");
+    const delayedPost = Promise.withResolvers();
+    const postStarted = Promise.withResolvers();
+    backend = { id: envId, name: "Agent A", gate: delayedPost.promise, onConfig: postStarted.resolve };
+    const oldPost = refreshBootstrap({ origin });
+    await postStarted.promise;
+    backend = { id: "environment-B", name: "Agent B" };
+    assert.equal((await getBootstrap()).desk.identities.shared.displayName, "Agent B");
+    delayedPost.resolve();
+    assert.equal((await oldPost).status, 200);
+    assert.equal((await getBootstrap()).desk.identities.shared.displayName, "Agent B");
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
         method: "POST",

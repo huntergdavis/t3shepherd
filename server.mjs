@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
-import { createEnvironmentProviderIdentities } from "./provider-identity.mjs";
+import { readBoundSnapshot } from "./provider-identity.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -21,7 +21,6 @@ const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
 const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
 // Lane identity is projected server-side; the browser never sees T3 settings.
-const providerIdentities = createEnvironmentProviderIdentities({ t3 });
 const dir =
   process.env.DESK_DATA ||
   path.join(os.homedir(), ".local/share/t3shepard/desk");
@@ -115,16 +114,10 @@ async function api(req, res, route) {
       play: process.env.DESK_PLAY_URL || null,
     };
     if (route === "status") return json(res, desk);
-    const [environment, response] = await Promise.all([
-      descriptor(),
-      fetch(new URL("/api/orchestration/shell", t3), {
-        headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-        signal: AbortSignal.timeout(6000),
-      }),
-    ]);
-    if (!response.ok)
-      fail(response.status, "T3 project access is unavailable.");
-    const shell = await response.json();
+    let bound;
+    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
+    catch { fail(503, "T3 environment and project identity cannot be verified."); }
+    const { environment, shell, entries } = bound;
     for (const p of shell.projects || []) {
       const repo = p.repositoryIdentity;
       rememberProject.run(
@@ -134,18 +127,13 @@ async function api(req, res, route) {
         repo?.canonicalKey ?? null,
       );
     }
-    const referenced = (shell.threads || []).map((t) => t.providerInstanceId);
-    const identities = await providerIdentities(environment.environmentId).read(
-      sessionHeaders.cookie,
-      referenced,
-    );
     return json(res, {
       paired: true,
       desk: {
         ...desk,
-        identities: identities.entries,
-        identitiesCheckedAt: identities.checkedAt,
-        identitiesError: identities.error || null,
+        identities: entries,
+        identitiesCheckedAt: new Date().toISOString(),
+        identitiesError: null,
       },
       env: environment,
       shell,
@@ -200,12 +188,12 @@ async function api(req, res, route) {
   if (route === "bootstrap" && input?.refresh === true) {
     // Same gate as every other desk write (owner session, same origin, JSON).
     // No entries in the response: the next bootstrap sends the shell's instances.
-    const environment = await descriptor();
-    const refreshed = await providerIdentities(environment.environmentId).refresh(sessionHeaders.cookie);
+    try { await readBoundSnapshot(t3, sessionHeaders.cookie); }
+    catch { fail(503, "T3 environment and project identity cannot be verified."); }
     return json(res, {
       refreshed: true,
-      identitiesCheckedAt: refreshed.checkedAt,
-      identitiesError: refreshed.error || null,
+      identitiesCheckedAt: new Date().toISOString(),
+      identitiesError: null,
     });
   }
   if (route.startsWith("decision/")) {
