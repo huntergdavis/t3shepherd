@@ -581,7 +581,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   return { ...view, claims, writes, textarea, issues, issue, listErrors };
 }
 
-for (const [stage, ticketNumber, sent] of [["comment", 2, []], ["dispatch", 3, ["issues.comment"]], ["close", 4, ["issues.comment", "orchestration.dispatchCommand"]]]) {
+for (const [stage, ticketNumber, sent] of [["comment", 3, []], ["dispatch", 4, ["issues.comment"]], ["close", 5, ["issues.comment", "orchestration.dispatchCommand"]]]) {
   test(`GitHub decision ${stage} is not sent after a delayed ticket crosses boundary invalidation`, async (t) => {
     const held = Promise.withResolvers(), requested = Promise.withResolvers();
     let active = false, count = 0;
@@ -4463,4 +4463,66 @@ test('review probe partial backlog matrix and recovery',async t=>{
   v.advance(phase+1,false);v.emit({kind:'thread.updated',sequence:phase+1});await v.tick(500);
   const s=v.text(v.content); assert.deepEqual(['Alpha keyed','New Alpha','Beta host','Gamma scope','Delta anon','Echo anon'].map(x=>s.includes(x)),phase===4?[false,false,true,false,false,false]:[false,true,true,true,true,true]);
  }
+});
+const namedCards = v=>v.content.querySelectorAll('article').filter(p=>p.children.some(c=>c.tag==='h2' && ['Amber','Blue','Coral','Keyed','Renamed'].includes(c.textContent)));
+const titles = v=>namedCards(v).map(p=>p.querySelector('h2').textContent);
+test('audit ambiguous closed detail cannot retire both listed anonymous rows',async t=>{
+ const a={...decisionIssue(61,'Amber'),url:undefined,key:''},b={...a,title:'[Owner decision] Blue'};
+ const v=await mountShellList(t,'#projects/project',undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg([a,b]),getScopedDetail:()=>({...a,state:{category:'closed'}})});
+ assert.ok(titles(v).includes('Blue'),'Blue disappeared: '+JSON.stringify(titles(v)));
+});
+test('audit current keyed title after refresh',async t=>{
+ let k=decisionIssue(22,'Keyed');
+ const v=await mountShellList(t,'#projects/project',undefined,{decisionFixture:k,getWork:projectWorkPage,getScopedPage:()=>pg([k]),getScopedDetail:()=>k});
+ assert.deepEqual(titles(v),['Keyed']);k={...k,title:'[Owner decision] Renamed'};
+ await findControl(v.content,'Refresh Questions').onclick();await settle();
+ assert.deepEqual(titles(v),['Renamed']);
+});
+test('shape-change on verified keyed form',async t=>{
+ let k=decisionIssue(22,'Deploy to staging?','- [ ] Stage');
+ const v=await mountShellList(t,'#projects/project',undefined,{roles:[{project:'project',role:'Coordinator',thread:'worker'}],decisionFixture:k,getWork:projectWorkPage,getScopedPage:()=>pg([k]),getScopedDetail:()=>k});
+ await findControl(v.content,'Review decision').onclick();
+ const draft=v.content.querySelector('textarea');draft.value='Yes to staging';
+ k={...k,title:'[Owner decision] Deploy to production?',body:'- [ ] Production'};
+ await findControl(v.content,'Refresh Questions').onclick();await settle();
+ const submit=findControl(v.content,'Submit answer');
+ if(submit&&!submit.disabled)await submit.onclick();await settle();
+ const tags=v.sockets.flatMap(s=>s.sent).map(r=>r.tag).filter(x=>['issues.comment','orchestration.dispatchCommand','issues.setState'].includes(x));
+ assert.deepEqual(tags,[]);
+});
+test("decision detail changed after review is rejected before claim or GitHub writes", async t => {
+ let current=decisionIssue(23,"Deploy staging?");
+ const listed=current;
+ const v=await mountShellList(t,"#projects/project",undefined,{roles:[{project:"project",role:"Coordinator",thread:"worker"}],decisionFixture:listed,getWork:projectWorkPage,getScopedPage:()=>pg([listed]),getScopedDetail:()=>current});
+ await findControl(v.content,"Review decision").onclick();
+ v.content.querySelector("textarea").value="yes";
+ current={...current,title:"[Owner decision] Deploy production?",body:"- [ ] Production"};
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.match(v.text(v.content),/decision changed/i);
+ assert.deepEqual(v.sockets.flatMap(s=>s.sent).filter(r=>["issues.comment","issues.setState","orchestration.dispatchCommand"].includes(r.tag)),[]);
+});
+for (const key of ["", undefined]) test("anonymous partial question refresh does not multiply rows " + String(key), async t => {
+ let phase=0;
+ const make=()=>({...decisionIssue(81,"Anonymous"),url:undefined,key});
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:make(),getWork:projectWorkPage,
+  getScopedPage:({projectId})=>pg(projectId==="project"?[make()]:[],phase<3?[{message:"partial"}]:[]),getScopedDetail:()=>make()});
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ for(phase=1;phase<=3;phase++) { await findControl(v.content,"Refresh Questions").onclick(); await settle();
+  assert.match(v.text(v.nav),phase<3?/Questions \(1\+\)/:/Questions \(1\)/); }
+});
+for (const key of ["", undefined]) test("anonymous partial Backlog refresh does not multiply rows " + String(key), async t => {
+ let phase=0;
+ const make=()=>({...decisionIssue(81,"Backlog anonymous"),url:undefined,key});
+ const v=await mountShellList(t,"#projects/project",undefined,{getWork:(tag,id)=>tag==="issues.list"
+   ? pg([make()],phase>0&&phase<4?[{message:"partial"}]:[]):projectWorkPage(id)});
+ for(phase=1;phase<=4;phase++) {v.advance(phase+1,false);v.emit({kind:"thread.updated",sequence:phase+1});await v.tick(500);
+  assert.equal((v.text(v.content).match(/Backlog anonymous/g)||[]).length,1);}
+});
+test("partial anonymous siblings retain observed multiplicity without accumulating copies", async t => {
+ let phase=0; const make=name=>({...decisionIssue(81,name),url:undefined,key:""});
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:make("One"),getWork:projectWorkPage,
+  getScopedPage:({projectId})=>pg(projectId==="project"?(phase===3?[make("One")]:[make("One"),make("Two")]):[],phase<3?[{message:"partial"}]:[]),getScopedDetail:()=>make("One")});
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ for(phase=1;phase<=3;phase++){await findControl(v.content,"Refresh Questions").onclick();await settle();
+  assert.match(v.text(v.nav),phase<3?/Questions \(2\+\)/:/Questions \(1\)/);}
 });

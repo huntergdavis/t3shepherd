@@ -236,7 +236,8 @@ export function caughtUp(sources) {
 }
 
 function sameIssue(issue, detail) {
-  return issue.projectId === detail.projectId &&
+  return issue.key != null && issue.key !== "" && detail.key != null && detail.key !== "" &&
+    issue.projectId === detail.projectId &&
     issue.tracker === detail.tracker &&
     issue.host?.toLowerCase() === detail.host?.toLowerCase() &&
     issue.scope?.toLowerCase() === detail.scope?.toLowerCase() &&

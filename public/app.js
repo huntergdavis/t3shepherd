@@ -99,20 +99,34 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
+// Anonymous rows have no durable identity. During partial reads retain at
+// least the larger observed group, rather than multiplying fresh copies.
+function mergePartialIssues(observed, known) {
+  const rows = [...observed], counts = new Map(), consumed = new Map();
+  const group = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
+  for (const entry of observed) if (issueIdentity(entry) === entry) {
+    const key = group(entry); counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  for (const entry of known) {
+    const id = issueIdentity(entry);
+    if (id === entry) {
+      const key = group(entry), n = (consumed.get(key) || 0) + 1;
+      consumed.set(key, n);
+      if (n <= (counts.get(key) || 0)) continue;
+    } else if (rows.some((item) => item.projectId === entry.projectId && issueIdentity(item) === id)) continue;
+    rows.push(entry);
+  }
+  return rows;
+}
 function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
   if (!queue.errors.length) return;
   const complete = new Set((projectResults || []).filter((result) =>
     !result.errors.length && (cache.acceptedEvidence?.get(result.project) ?? 0) <= startedEvidence
   ).map((result) => result.project));
-  const known = [
-    ...(cache.queue?.entries || []),
-    ...[...(cache.scopedIssueObservations?.values() || [])].flatMap((item) => item.rows),
-  ];
-  for (const entry of known) {
-    if (complete.has(entry.projectId)) continue;
-    if (queue.entries.some((item) => item.projectId === entry.projectId && issueIdentity(item) === issueIdentity(entry))) continue;
-    queue.entries.push(entry);
-  }
+  let known = [...(cache.queue?.entries || [])];
+  for (const observation of cache.scopedIssueObservations?.values() || [])
+    known = mergePartialIssues(observation.rows, known);
+  queue.entries = mergePartialIssues(queue.entries, known.filter((entry) => !complete.has(entry.projectId)));
 }
 function retireIssueCompletions(cache, queue, projects, startedEvidence) {
   cache.acceptedEvidence ??= new Map();
@@ -150,10 +164,9 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
   for (const [project, observation] of cache.scopedIssueObservations || []) {
     if (observation.evidence <= startedEvidence || (projects && !projects.has(project))) continue;
     if (!observation.errors.length) continue; // Complete observations are handled above.
-    for (const entry of observation.rows) {
-      if ((cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) > observation.evidence) continue;
-      if (!queue.entries.some((item) => item.projectId === entry.projectId && issueIdentity(item) === issueIdentity(entry))) queue.entries.push(entry);
-    }
+    const newerRows = observation.rows.filter((entry) =>
+      (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= observation.evidence);
+    queue.entries = mergePartialIssues(newerRows, queue.entries);
     queue.errors.push(...observation.errors);
   }
 }
@@ -167,12 +180,8 @@ function publishScopedIssueEvidence(cache, queue, startedEvidence) {
     if (startedEvidence < (prior?.evidence ?? 0) ||
         startedEvidence < (cache.acceptedEvidence?.get(result.project) ?? 0)) continue;
     const current = (cache.queue?.entries || prior?.rows || []).filter((entry) => entry.projectId === result.project);
-    const rows = result.errors.length ? [...current] : [];
-    for (const entry of result.entries) {
-      if ((cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) > startedEvidence) continue;
-      const index = rows.findIndex((item) => issueIdentity(item) === issueIdentity(entry));
-      if (index < 0) rows.push(entry); else rows[index] = entry;
-    }
+    const observed = result.entries.filter((entry) => (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= startedEvidence);
+    const rows = result.errors.length ? mergePartialIssues(observed, current) : observed;
     cache.scopedIssueObservations.set(result.project, { evidence: startedEvidence, errors: result.errors, rows });
     if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => entry.projectId !== result.project)
       .concat(rows.filter((entry) => !cache.completed?.has(entry.url)));
@@ -837,7 +846,9 @@ async function questionView(project, generation, target = content) {
       const compatibleNativeOnly = previous && !previous.initiallyUnverified && !entry.approval && entry.nativeOnly && previous.fieldShape === fieldShape(entry);
       const shapeChanged = previous && source === "native" && !entry.unverified && sources.native.status !== "loading" && previous.shape !== requestShape(entry) && !compatibleNativeOnly;
       const anonymousChanged = previous && source === "github" && issueIdentity(entry) === entry && previous.entry !== entry;
-      if (previous && ((previous.initiallyUnverified && !entry.unverified) || shapeChanged || anonymousChanged)) {
+      const decisionChanged = previous && source === "github" &&
+        (previous.entry.title !== entry.title || previous.entry.body !== entry.body);
+      if (previous && ((previous.initiallyUnverified && !entry.unverified) || shapeChanged || anonymousChanged || decisionChanged)) {
         if (shapeChanged) draft = captureDraft(previous.panel);
         const active = document.activeElement;
         if (previous.panel.contains(active) && active?.matches?.("a"))
@@ -868,7 +879,7 @@ async function questionView(project, generation, target = content) {
           let boundCoordinator;
           const canOpen = () => cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
-            sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry));
+            sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry) && current.title === entry.title && current.body === entry.body);
           const canRespond = () => canOpen() &&
             Boolean(boundCoordinator) && state.desk.roles.filter((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator").length === 1 &&
             state.desk.roles.some((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator" && r.thread === boundCoordinator);
@@ -1255,6 +1266,13 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     requireAuthority();
     const answer = recorded ?? text.value.trim();
     if (!answer) throw new Error("Enter an answer.");
+    const verifyReviewedContent = (fresh) => {
+      if (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body)
+        throw new Error("This decision changed. Refresh Questions and review it again.");
+    };
+    const beforeClaim = await issueDecision(issue);
+    requireAuthority();
+    verifyReviewedContent(beforeClaim);
     if (
       !detail.viewerPermissions.comment ||
       !detail.viewerPermissions.setState ||
@@ -1285,6 +1303,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       showRecorded();
       const fresh = await issueDecision(issue);
       requireAuthority();
+      verifyReviewedContent(fresh);
       const comment = fresh.detail.comments.findLast(
         (m) =>
           fresh.detail.viewer &&
@@ -1903,9 +1922,7 @@ function projects(selected) {
         const next = groups.map((group) => {
           if (!group.errors.length) return group;
           const cached = previous.find((entry) => entry.title === group.title);
-          const entries = new Map((cached?.entries || []).map((entry) => [issueIdentity(entry), entry]));
-          for (const entry of group.entries) entries.set(issueIdentity(entry), entry);
-          return { ...group, entries: [...entries.values()] };
+          return { ...group, entries: mergePartialIssues(group.entries, cached?.entries || []) };
         });
         projectWorkCache.set(p.id, next);
         renderWork(next, false);
