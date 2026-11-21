@@ -1791,7 +1791,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   const fetches = [];
   let sequence = 1;
   let environmentId = "fixture";
-  let paired = true, ticketStatus = 200, bootstrapStatus = 200, projectionFailure = false;
+  let paired = true, ticketStatus = 200, bootstrapStatus = 200, projectionFailure = false, postUnpaired = false;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
   const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length] });
@@ -1803,6 +1803,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     if (path.startsWith("/api/orchestration/threads/") && projectionFailure)
       return Response.json({ error: "unavailable" }, { status: 503 });
     assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
+    if (options.method === "POST" && postUnpaired) return Response.json({ paired: false });
     if (bootstrapStatus !== 200) return Response.json({ error: "unavailable" }, { status: bootstrapStatus });
     return Response.json({
       paired,
@@ -1829,6 +1830,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     unpair() { paired = false; },
     setTicketStatus(status) { ticketStatus = status; },
     setBootstrapStatus(status) { bootstrapStatus = status; },
+    setPostUnpaired() { postUnpaired = true; },
     failProjection() { projectionFailure = true; },
     advance(next) { sequence = next; },
     emit(item) {
@@ -2142,6 +2144,48 @@ test("agent-name bootstrap invalidates hidden workspace before failed question p
   assert.equal(view.workspace.querySelector("iframe"), null);
   assert.equal(view.workspace.querySelector("#workspace-external"), null);
 });
+
+test("agent-name unpaired POST clears hidden workspace without relying on follow-up GET", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  view.href.hash = "#projects/project";
+  await view.refresh();
+  view.setPostUnpaired();
+  view.setBootstrapStatus(503);
+  view.calls.length = 0;
+  await findControl(view.content, "Refresh agent names").onclick();
+  assert.deepEqual(view.calls.filter((call) => call.path === "/desk/api/bootstrap").map((call) => call.method), ["POST"]);
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(view.workspace.querySelector("#workspace-external"), null);
+  assert.match(view.text(), /Connect to your desk/);
+});
+
+for (const changed of [false, true]) {
+  test(`shell reconnect ${changed ? "replaces old environment" : "preserves same-environment draft"} when editing begins during read`, async (t) => {
+    const view = await mountShellList(t, "#projects/project");
+    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    if (changed) view.switchEnvironment("new-env");
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    const gate = view.holdNextGet();
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    role.value = "Unsent role";
+    gate.resolve();
+    await settle();
+    if (changed) {
+      assert.equal(view.content.contains(role), false);
+      assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/worker")));
+    } else {
+      assert.ok(view.content.contains(role));
+      assert.equal(role.value, "Unsent role");
+    }
+  });
+}
 
 test("workspace suppresses lane identity until a requested navigation commits or cancels", async (t) => {
   const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });

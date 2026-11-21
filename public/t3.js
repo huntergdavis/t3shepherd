@@ -275,7 +275,13 @@ export async function nativeQuestions(threads, project, get = api) {
 export async function readDesk({ deferQuestions = false, refreshProviders = false, onBootstrap = () => {} } = {}) {
   // The explicit re-projection is a same-origin POST, like every other desk write;
   // the bootstrap that follows sends the projection filtered to the shell's instances.
-  if (refreshProviders) await api("/desk/api/bootstrap", { refresh: true });
+  if (refreshProviders) {
+    const result = await api("/desk/api/bootstrap", { refresh: true });
+    if (result.paired === false) {
+      onBootstrap(false);
+      return null;
+    }
+  }
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
   onBootstrap(paired, env);
   if (!paired) return null;

@@ -1614,7 +1614,8 @@ function scheduleShellRefresh(delay = 500) {
     try {
       const next = await readDesk({ deferQuestions: scope()[0] === "inbox", onBootstrap: (paired, env) => invalidateWorkspaceOnBootstrap(generation, paired, env) });
       if (generation !== version) return;
-      if (next && scope()[0] !== "workspace" && shellEditorBusy()) {
+      if (next && next.env.environmentId === state?.env.environmentId &&
+          scope()[0] !== "workspace" && shellEditorBusy()) {
         shellDirty = true;
         return;
       }
@@ -1748,8 +1749,8 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
   } catch (error) {
     if (generation !== version) return;
     stopShellUpdates();
-    state = null;
     workspacePanel.replaceChildren();
+    state = null;
     workspacePanel.hidden = true;
     content.hidden = false;
     navBar(view);
