@@ -8,6 +8,30 @@ import { test } from "node:test";
 import { approvalSocket, listenApprovalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
+import { migrateEvidencePending } from "../lib/decision-migration.mjs";
+
+test("interrupted evidence migration rolls back schema and quarantines nonzero legacy claims on restart", (t) => {
+  const directory = mkdtempSync("/home/hunter/workspace/t3shepard/.decision-migration-");
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "roles.db");
+  let db = new DatabaseSync(file);
+  db.exec("CREATE TABLE decisions(issue TEXT, claim_version INTEGER, marker_seen INTEGER); INSERT INTO decisions VALUES('legacy',4,0)");
+  db.close();
+  const crash = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE; ALTER TABLE decisions ADD COLUMN evidence_pending INTEGER NOT NULL DEFAULT 0');
+    process.exit(0);
+  `, file], { encoding: "utf8" });
+  assert.equal(crash.status, 0, crash.stderr);
+  for (let i = 0; i < 2; i++) {
+    db = new DatabaseSync(file);
+    migrateEvidencePending(db);
+    assert.deepEqual({ ...db.prepare("SELECT claim_version,marker_seen,evidence_pending FROM decisions").get() },
+      { claim_version: 4, marker_seen: 0, evidence_pending: 1 });
+    db.close();
+  }
+});
 
 // Filesystem Unix sockets have a byte limit independent of the checkout path.
 function socketFixtureDirectory() {
@@ -200,7 +224,7 @@ test("the local command relays only approval data to a disposable broker", async
   }
 });
 
-test("the loopback adapter reads exact T3 projection and uses the existing ticket and dispatch RPC", async (t) => {
+test("the loopback adapter verifies projection but refuses unbound dispatch", async (t) => {
   const cookie = "disposable-cookie";
   const requests = [];
   const frames = [];
@@ -238,15 +262,11 @@ test("the loopback adapter reads exact T3 projection and uses the existing ticke
   t.after(() => db.close());
   const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter: localT3ApprovalAdapter({ cookie }) });
   const result = await broker.respond({ ...target, decision: "decline" });
-  assert.equal(result.sequence, 6);
+  assert.equal(result.outcome, "environment-binding-unavailable");
   assert.deepEqual(requests, [
-    "/.well-known/t3/environment", "/api/orchestration/threads/thread", "/api/auth/websocket-ticket/rpc",
+    "/.well-known/t3/environment", "/api/orchestration/threads/thread", "/.well-known/t3/environment",
   ]);
-  assert.deepEqual(frames, [{
-    _tag: "Request", id: "1", tag: "orchestration.dispatchCommand",
-    payload: { type: "runtime-request.respond", commandId: result.attempt, threadId: "thread", requestId: "request", decision: "decline" },
-    headers: [],
-  }]);
+  assert.deepEqual(frames, []);
   assert.equal(await broker.observeDelivery(result.attempt), "unverified");
   assert.ok(!JSON.stringify(db.prepare("SELECT * FROM prototype_approval_audit").all()).includes(cookie));
 });
@@ -409,8 +429,22 @@ test("only the exact native approval item's options can authorize a decision bef
   assert.deepEqual(outcomes(), [
     "not-actionable", "not-actionable", "decision-unavailable", "decision-unavailable", "decision-unavailable",
   ]);
-  assert.equal((await respond("decline")).outcome, "dispatch-recorded");
-  assert.deepEqual(calls.map(({ decision }) => decision), ["decline"]);
+  assert.equal((await respond("decline")).outcome, "environment-binding-unavailable");
+  assert.deepEqual(calls, []);
+});
+
+test("loopback preflight rejects a descriptor change around a projection", async () => {
+  let reads = 0;
+  const adapter = localT3ApprovalAdapter({ cookie: "fixture", request: async (url) => {
+    if (url.pathname === "/.well-known/t3/environment")
+      return Response.json({ environmentId: ++reads === 1 ? "A" : "B" });
+    return Response.json({ projection: { thread: { id: target.threadId, projectId: target.projectId },
+      runtimeRequests: [{ ...pending, id: target.requestId, nodeId: "n" }],
+      turnItems: [{ type: "approval_request", threadId: target.threadId, requestId: target.requestId,
+        requestKind: "command", nodeId: "n" }] } });
+  }});
+  assert.equal(await adapter.readPending(target), null);
+  await assert.rejects(adapter.dispatch({}), /Environment-bound dispatch unavailable/);
 });
 
 test("serve and respond reject an overlong DESK_DATA socket path without creating a truncated socket", (t) => {

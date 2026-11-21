@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, statfsSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
+import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -39,11 +40,7 @@ if (!decisionColumns.has("content")) db.exec("ALTER TABLE decisions ADD COLUMN c
 if (!decisionColumns.has("delivery_started")) db.exec("ALTER TABLE decisions ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 0");
 if (!decisionColumns.has("marker_seen")) db.exec("ALTER TABLE decisions ADD COLUMN marker_seen INTEGER NOT NULL DEFAULT 0");
 if (!decisionColumns.has("claim_version")) db.exec("ALTER TABLE decisions ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0");
-if (!decisionColumns.has("evidence_pending")) {
-  db.exec("ALTER TABLE decisions ADD COLUMN evidence_pending INTEGER NOT NULL DEFAULT 0");
-  // Earlier claims might have observed a marker without persisting it.
-  db.exec("UPDATE decisions SET evidence_pending=1");
-}
+migrateEvidencePending(db);
 // Version zero predates marker tracking; its prior history is unknown.
 db.exec("UPDATE decisions SET marker_seen=1 WHERE claim_version=0");
 // Preserve claims created by the earlier full-content format without sending
