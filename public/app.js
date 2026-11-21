@@ -1353,6 +1353,13 @@ function canTrackWorkspace(frame) {
   catch { return false; }
 }
 
+const workspacePendingDocuments = new WeakMap();
+const workspacePendingMonitors = new WeakMap();
+function rememberWorkspaceDocument(frame) {
+  try { workspacePendingDocuments.set(frame, frame.contentWindow.document); }
+  catch { workspacePendingDocuments.delete(frame); }
+}
+
 function showWorkspaceIdentity(path) {
   const identity = workspacePanel.querySelector("#workspace-identity");
   if (!identity) return;
@@ -1423,6 +1430,7 @@ function workspace(id) {
           catch { return; }
           delete frame.dataset.pendingPath;
           delete frame.dataset.unknownNavigation;
+          rememberWorkspaceDocument(frame);
           try {
             const destination = new URL(event.destination.url, location.href);
             if (destination.origin === location.origin)
@@ -1430,6 +1438,7 @@ function workspace(id) {
             else frame.dataset.unknownNavigation = "true";
           } catch { frame.dataset.unknownNavigation = "true"; }
           showWorkspaceStatus(frame, openLink);
+          monitorPending();
         });
         navigation.addEventListener("currententrychange", () => syncLink(false));
       } catch {
@@ -1446,6 +1455,7 @@ function workspace(id) {
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, () => syncLink(false));
     frame.dataset.pendingPath = route.path;
+    rememberWorkspaceDocument(frame);
     frame.src = route.path;
     // Folded into the existing link row: no new block above the iframe, so the
     // geometry #15/#33/#39 verified against does not move.
@@ -1467,16 +1477,44 @@ function workspace(id) {
     stay.id = "workspace-stay";
     const retry = action("Retry destination", async () => {
       if (!ownsWorkspace() || !frame.dataset.pendingPath) return;
+      if (!verifyPendingDocument()) return;
       frame.src = frame.dataset.pendingPath;
       showWorkspaceStatus(frame, openLink);
     });
     retry.id = "workspace-retry";
+    const verifyPendingDocument = () => {
+      try {
+        if (workspacePendingDocuments.has(frame) && workspacePendingDocuments.get(frame) === frame.contentWindow.document) return true;
+      } catch {}
+      delete frame.dataset.pendingPath;
+      frame.dataset.unknownNavigation = "true";
+      observeNavigation();
+      showWorkspaceStatus(frame, openLink);
+      return false;
+    };
+    let monitoring = false;
+    const monitorPending = () => {
+      if (monitoring || !window.setTimeout) return;
+      monitoring = true;
+      const check = () => {
+        if (!ownsWorkspace() || !frame.dataset.pendingPath) { monitoring = false; return; }
+        if (!verifyPendingDocument()) { monitoring = false; return; }
+        window.setTimeout(check, 200);
+      };
+      window.setTimeout(check, 200);
+    };
+    workspacePendingMonitors.set(frame, monitorPending);
+    for (const event of ["focus", "pointerdown", "click"])
+      retry.addEventListener(event, verifyPendingDocument);
     workspacePanel.append(row(openLink, current, identity, destination, stay, retry), frame);
+    monitorPending();
   } else if (route.load || (requested && (frame.dataset.unknownNavigation ||
       (frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)))) {
     delete frame.dataset.unknownNavigation;
     frame.dataset.pendingPath = route.path;
+    rememberWorkspaceDocument(frame);
     frame.src = route.path;
+    workspacePendingMonitors.get(frame)?.();
   }
   showWorkspaceStatus(frame, openLink);
   content.hidden = true;

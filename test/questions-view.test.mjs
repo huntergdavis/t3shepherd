@@ -2872,6 +2872,34 @@ test("newer internal navigation replaces the pending retry destination", async (
   assert.equal(frame.dataset.pendingPath, "/fixture/latest", "old document events cannot replace the destination");
 });
 
+for (const source of ["desk", "iframe"]) {
+  test(`Retry withholds an unknown destination after ${source} document commits before load`, async (t) => {
+    const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+    const frame = view.workspace.querySelector("iframe"), oldEvents = new Map();
+    frame.contentWindow.document = {};
+    frame.contentWindow.navigation = { addEventListener: (event, handler) => oldEvents.set(event, handler) };
+    frame.contentWindow.location.pathname = "/fixture/coordinator";
+    frame.listeners.get("load")();
+    if (source === "desk") { view.href.hash = "#workspace/first"; await view.refresh(); }
+    else oldEvents.get("navigate")({ destination: { url: "http://desk.test/fixture/first", sameDocument: false } });
+    const assignments = frame.srcAssignments.length;
+    const newEvents = new Map();
+    frame.contentWindow.document = {};
+    frame.contentWindow.navigation = { addEventListener: (event, handler) => newEvents.set(event, handler) };
+    frame.contentWindow.location.pathname = "/fixture/first";
+    const retry = findControl(view.workspace, "Retry destination");
+    retry.listeners.get("focus")();
+    assert.equal(frame.dataset.pendingPath, undefined);
+    assert.equal(frame.dataset.unknownNavigation, "true");
+    assert.equal(retry.hidden, true);
+    await retry.onclick();
+    assert.equal(frame.srcAssignments.length, assignments);
+    newEvents.get("navigate")({ destination: { url: "http://desk.test/fixture/latest", sameDocument: false } });
+    assert.equal(frame.dataset.pendingPath, "/fixture/latest");
+    assert.equal(frame.dataset.unknownNavigation, undefined);
+  });
+}
+
 test("Stay here installs tracking on the currently committed document", async (t) => {
   const worker = laneThread({ id: "worker", title: "Worker" });
   const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
