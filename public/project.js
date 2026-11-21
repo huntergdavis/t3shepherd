@@ -2,6 +2,10 @@
 import { questionSource, rpc } from "./t3.js";
 
 const prefix = "[Owner decision] ";
+// Scoped tracker identities are only used when a URL is unavailable.
+export const issueIdentity = (entry) => typeof entry.url === "string" && entry.url
+  ? JSON.stringify(["url", entry.url])
+  : entry.key != null && entry.key !== "" ? JSON.stringify(["tracker", entry.projectId, entry.tracker, entry.host, entry.scope, entry.key]) : entry;
 // A GitHub issue may be returned once per checkout of the same repository.
 // Entries without a usable URL have no safe shared identity.
 export function uniqueIssueEntries(entries) {
@@ -35,8 +39,9 @@ export async function ownerIssues(get = rpc) {
       if (issue.tracker !== "github" || !issue.title.startsWith(prefix)) continue;
       // The same issue may occur on multiple cursor pages. Preserve entries
       // without a usable URL rather than merging unrelated unknown identities.
-      if (typeof issue.url === "string" && issue.url) {
-        const association = JSON.stringify([issue.projectId, issue.url]);
+      const identity = issueIdentity(issue);
+      if (identity !== issue) {
+        const association = JSON.stringify([issue.projectId, identity]);
         if (seenUrls.has(association)) continue;
         seenUrls.add(association);
       }
@@ -79,7 +84,8 @@ export async function decisionQuestions(projects, supportsIssues, get = rpc) {
         for (const entry of page.entries) {
           if (entry.projectId === project.id && entry.tracker === "github" &&
               entry.state.category === "open" && entry.title.startsWith(prefix)) {
-            entries.set(typeof entry.url === "string" && entry.url ? entry.url : Symbol(), entry);
+            const identity = issueIdentity(entry);
+            entries.set(identity === entry ? Symbol() : identity, entry);
           }
         }
         for (const error of page.errors)

@@ -4,6 +4,7 @@ import {
   decisionMessage,
   decisionQuestions,
   issueDecision,
+  issueIdentity,
   loadingQuestions,
   ownerIssues,
   projectWork,
@@ -98,11 +99,6 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
-// URL-less rows are scoped to their tracker identity; anonymous rows retain
-// object identity rather than accidentally matching every missing URL.
-const issueIdentity = (entry) => typeof entry.url === "string" && entry.url
-  ? JSON.stringify(["url", entry.url])
-  : entry.key != null ? JSON.stringify(["tracker", entry.projectId, entry.tracker, entry.host, entry.scope, entry.key]) : entry;
 function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
   if (!queue.errors.length) return;
   const complete = new Set((projectResults || []).filter((result) =>
@@ -174,9 +170,7 @@ function publishScopedIssueEvidence(cache, queue, startedEvidence) {
     const rows = result.errors.length ? [...current] : [];
     for (const entry of result.entries) {
       if ((cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) > startedEvidence) continue;
-      const index = rows.findIndex((item) => typeof entry.url === "string" && entry.url
-        ? item.url === entry.url
-        : entry.key != null && item.key === entry.key && item.host === entry.host && item.scope === entry.scope);
+      const index = rows.findIndex((item) => issueIdentity(item) === issueIdentity(entry));
       if (index < 0) rows.push(entry); else rows[index] = entry;
     }
     cache.scopedIssueObservations.set(result.project, { evidence: startedEvidence, errors: result.errors, rows });

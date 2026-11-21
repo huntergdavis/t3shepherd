@@ -1058,7 +1058,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
         return;
       }
       if (request.tag === "issues.detail" && decisionFixture) {
-        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: getScopedDetail?.(request.payload) ?? decisionFixture } }) }));
+        Promise.resolve(getScopedDetail?.(request.payload) ?? decisionFixture).then((value) =>
+          this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value } }) }));
         return;
       }
       if (decisionFixture && ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)) {
@@ -4394,4 +4395,27 @@ test("independent partial repeat of identified URL-less issue",async t=>{
  assert.match(v.text(v.nav),/Questions \(1\)/);
  now+=16001;phase=1;await v.refresh();await settle();await settle();
  assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+for (const route of ["#questions", "#projects"]) for (const partial of [true,false]) test("independent paginated "+route+" partial "+partial, async t=>{
+ const a={...decisionIssue(823,"One paginated issue"),url:undefined};
+ let pages=0;
+ const listing=payload=>{
+   if(payload.projectId==="other")return pg([]);
+   pages++;
+   return payload.cursors ? pg([{...a}],partial?[{message:"incomplete"}]:[]) : pg([{...a}],[],{github:"page2"});
+ };
+ const v=await mountShellList(t,route,undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:(_,r)=>listing(r.payload),getScopedPage:listing,getScopedDetail:()=>a});
+ assert.ok(pages>=2);
+ assert.match(v.text(v.nav),partial?/Questions \(1\+\)/:/Questions \(1\)/);
+});
+for (const field of ["host","scope"]) test("independent distinct "+field, async t=>{
+ const a={...decisionIssue(823,"First tracker"),url:undefined};
+ const b={...a,[field]:field==="host"?"other.host":"other/repo",title:"[Owner decision] Second tracker"};
+ let closed=false;
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[],[{message:"incomplete"}]),getScopedDetail:p=>p[field]===a[field]&&closed?{...a,state:{category:"closed"}}:p[field]===a[field]?a:b});
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ closed=true;await findControl(v.content,"Refresh Questions").onclick();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);assert.match(v.text(v.content),/Second tracker/);
+ closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
 });
