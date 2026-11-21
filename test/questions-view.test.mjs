@@ -792,7 +792,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
           ? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
           : request.payload.projectId
           ? getWork(request.tag, request.payload.projectId, environmentId)
-          : getGlobalWork?.(environmentId) ?? { entries: [], errors: [], trackers: [], nextCursors: {} };
+          : getGlobalWork?.(environmentId) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
         Promise.resolve(page).then((value) => this.onmessage?.({
           data: JSON.stringify({
             _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value },
@@ -1197,6 +1197,71 @@ test("generic OpenCode exposes only its Go-specific windows in the Go card", asy
   assert.doesNotMatch(view.text(), /Other: 9%/);
 });
 
+test("a detached prior-environment answer handler cannot dispatch after replacement", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let revoked = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getProjection: (projection) => Response.json({ projection: {
+      ...projection, runtimeRequests: [revoked ? { ...request, responseCapability: undefined } : request],
+      turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+    } }),
+  });
+  const oldSubmit = findControl(view.content, "Submit answer");
+  view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+  revoked = true;
+  view.switchEnvironment("new-env");
+  await view.refresh();
+  await settle();
+  await oldSubmit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("dirty native answer is invalidated immediately on shell change and keeps its draft when capability is revoked", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let revoked = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getProjection: (projection) => Response.json({ projection: {
+      ...projection, runtimeRequests: [revoked ? { ...request, responseCapability: undefined } : request],
+      turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+    } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep me";
+  revoked = true;
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  assert.equal(submit.disabled, true);
+  await view.tick(500);
+  await settle();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep me");
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("manual refresh disables old answer while a boundary read is pending", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+  hold = true;
+  const refresh = findControl(view.content, "Refresh").onclick();
+  await settle();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  view.switchEnvironment("new-env");
+  hold = false;
+  held.resolve();
+  await refresh;
+});
+
 test("a pending request that loses its response capability cannot dispatch from its old form", async (t) => {
   const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
   const held = Promise.withResolvers();
@@ -1213,8 +1278,9 @@ test("a pending request that loses its response capability cannot dispatch from 
   assert.equal(oldSubmit.disabled, true);
   held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [{ ...pendingRequest, responseCapability: undefined }], turnItems } }));
   await retry;
-  assert.equal(findControl(view.content, "Submit answer"), undefined);
-  assert.match(view.text(), /Open the request in T3/);
+  assert.equal(findControl(view.content, "Submit answer"), oldSubmit);
+  assert.equal(oldSubmit.disabled, true);
+  assert.match(view.text(), /Answer in T3; your draft is preserved here/);
   await oldSubmit.onclick();
   assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((request) => request.tag === "orchestration.dispatchCommand").length, 0);
 });
@@ -2076,7 +2142,7 @@ test("Projects keeps cached rows visible while a snapshot waits on the global qu
   let refresh = false;
   const globalRead = Promise.withResolvers();
   const scopedRead = Promise.withResolvers();
-  const empty = { entries: [], errors: [], trackers: [], nextCursors: {} };
+  const empty = { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
   let globalReads = 0;
   const view = await mountShellList(t, "#projects/project", undefined, {
     getGlobalWork() {
@@ -2118,7 +2184,7 @@ for (const oldCountCached of [false, true]) {
     const newRead = Promise.withResolvers();
     const reads = [];
     const issue = (title) => ({ tracker: "github", title: "[Owner decision] " + title, projectId: "project" });
-    const queue = (...entries) => ({ entries, errors: [], trackers: [], nextCursors: {} });
+    const queue = (...entries) => ({ entries, errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
     const oldQueue = queue(issue("Old environment"));
     const view = await mountShellList(t, "#projects/project", undefined, {
       getGlobalWork(environment) {
@@ -2171,7 +2237,7 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
         entries: (environment === "fixture" ? ["A"] : ["B", "C"]).map((title) => ({
           tracker: "github", title: "[Owner decision] " + title, projectId: "project",
         })),
-        errors: [], trackers: [], nextCursors: {},
+        errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {},
       };
     },
     getWork(tag, id, environment) {

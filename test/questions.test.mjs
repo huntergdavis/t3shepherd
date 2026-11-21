@@ -167,3 +167,10 @@ test("project issue totals follow pages, deduplicate, and reject incomplete or f
   await assert.rejects(projectIssueTotal("p", "open", async () => page([item("foreign", "other")])));
   await assert.rejects(projectIssueTotal("p", "open", async () => page([], { nextCursors: { github: "same" } })));
 });
+
+
+test("global owner issue count marks an absent GitHub tracker as unavailable", async () => {
+  const { ownerIssues } = await import("../public/project.js");
+  const result = await ownerIssues(async () => ({ entries: [], errors: [], trackers: [], nextCursors: {} }));
+  assert.match(result.errors.join(" "), /GitHub issue tracker coverage unavailable/);
+});

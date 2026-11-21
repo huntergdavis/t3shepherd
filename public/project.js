@@ -2,13 +2,13 @@
 import { questionSource, rpc } from "./t3.js";
 
 const prefix = "[Owner decision] ";
-export async function ownerIssues() {
+export async function ownerIssues(get = rpc) {
   const entries = [],
     errors = [],
     seen = new Set();
   let cursors;
   do {
-    const page = await rpc("issues.list", {
+    const page = await get("issues.list", {
       state: "open",
       limit: 100,
       ...(cursors ? { cursors } : {}),
@@ -18,6 +18,8 @@ export async function ownerIssues() {
         (i) => i.tracker === "github" && i.title.startsWith(prefix),
       ),
     );
+    if (!page.trackers?.some((tracker) => tracker.tracker === "github" && tracker.configured))
+      errors.push("GitHub issue tracker coverage unavailable.");
     errors.push(
       ...page.errors.map((e) => e.message),
       ...page.trackers
