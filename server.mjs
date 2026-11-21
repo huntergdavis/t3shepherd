@@ -46,7 +46,20 @@ const assets = new Map(
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
 );
-let workspaceRequestGeneration = 0;
+let observationSerial = 0, latestObservation = 0, observedEnvironment = null, environmentRevision = 0;
+function observeEnvironment(serial, id) {
+  // A late conflicting observation cannot select the current environment, but
+  // it must still invalidate in-flight framing decisions whose provenance is now uncertain.
+  if (serial < latestObservation && observedEnvironment !== id) {
+    environmentRevision++;
+    return null;
+  }
+  if (serial >= latestObservation) {
+    latestObservation = serial;
+    if (observedEnvironment !== id) { observedEnvironment = id; environmentRevision++; }
+  }
+  return observedEnvironment === id ? environmentRevision : null;
+}
 async function descriptor() {
   const response = await fetch(new URL("/.well-known/t3/environment", t3), {
     signal: AbortSignal.timeout(4000),
@@ -110,10 +123,13 @@ async function api(req, res, route) {
       play: process.env.DESK_PLAY_URL || null,
     };
     if (route === "status") return json(res, desk);
+    const observation = ++observationSerial;
     let bound;
     try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
     catch { fail(503, "T3 environment and project identity cannot be verified."); }
     const { environment, shell, entries } = bound;
+    if (observeEnvironment(observation, environment.environmentId) === null)
+      fail(503, "T3 environment changed during bootstrap.");
     for (const p of shell.projects || []) {
       const repo = p.repositoryIdentity;
       rememberProject.run(
@@ -184,8 +200,12 @@ async function api(req, res, route) {
   if (route === "bootstrap" && input?.refresh === true) {
     // Same gate as every other desk write (owner session, same origin, JSON).
     // No entries in the response: the next bootstrap sends the shell's instances.
-    try { await readBoundSnapshot(t3, sessionHeaders.cookie); }
+    const observation = ++observationSerial;
+    let bound;
+    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
     catch { fail(503, "T3 environment and project identity cannot be verified."); }
+    if (observeEnvironment(observation, bound.environment.environmentId) === null)
+      fail(503, "T3 environment changed during refresh.");
     return json(res, {
       refreshed: true,
       identitiesCheckedAt: new Date().toISOString(),
@@ -338,12 +358,15 @@ const server = http.createServer(async (req, res) => {
     if (!pathname.startsWith("/desk/")) {
       const documentRequest = pathname === "/" || /^\/[\w-]+\/[\w-]+\/?$/.test(pathname) || req.headers.accept?.includes("text/html");
       if (!documentRequest) return proxyWorkspace(req, res, t3, null);
-      const generation = ++workspaceRequestGeneration;
+      const observation = ++observationSerial;
       const before = await descriptor();
+      const revision = observeEnvironment(observation, before.environmentId);
       return proxyWorkspace(req, res, t3, before.environmentId, async () => {
         try {
           const after = await descriptor();
-          return generation === workspaceRequestGeneration && before.environmentId === after.environmentId;
+          const currentRevision = observeEnvironment(observation, after.environmentId);
+          return revision !== null && before.environmentId === after.environmentId &&
+            currentRevision === revision;
         } catch { return false; }
       });
     }

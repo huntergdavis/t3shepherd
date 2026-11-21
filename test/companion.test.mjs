@@ -33,6 +33,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   const envId = "pilot-environment";
   let backend = { id: envId, name: "Agent A" };
   let onTicket;
+  let descriptorHook;
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -47,6 +48,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     }
     if (req.url === "/.well-known/t3/environment") {
       const captured = backend;
+      if (descriptorHook?.(captured, res)) return;
       if (captured.descriptorGate) {
         captured.descriptorStarted?.();
         captured.descriptorGate.then(() => res.end(JSON.stringify({ environmentId: captured.id })));
@@ -193,6 +195,39 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const a = await getBootstrap();
     assert.equal(a.env.environmentId, envId);
     assert.equal(a.desk.identities.shared.displayName, "Agent A");
+    let descriptorCount = 0;
+    const gateSecond = Promise.withResolvers(), heldSecond = Promise.withResolvers();
+    descriptorHook = (captured, res) => {
+      if (++descriptorCount !== 2) return false;
+      heldSecond.resolve();
+      gateSecond.promise.then(() => res.end(JSON.stringify({ environmentId: captured.id })));
+      return true;
+    };
+    const oldWorkspace = fetch(origin + "/" + envId + "/thread-1");
+    await heldSecond.promise;
+    descriptorHook = null;
+    backend = { id: "environment-B", name: "Agent B" };
+    assert.equal((await getBootstrap()).env.environmentId, "environment-B");
+    gateSecond.resolve();
+    assert.equal((await oldWorkspace).headers.get("content-security-policy"), "frame-ancestors 'none'");
+
+    backend = { id: envId, name: "Agent A" };
+    await getBootstrap();
+    descriptorCount = 0;
+    const sameGate = Promise.withResolvers(), sameHeld = Promise.withResolvers();
+    descriptorHook = (captured, res) => {
+      if (++descriptorCount !== 2) return false;
+      sameHeld.resolve();
+      sameGate.promise.then(() => res.end(JSON.stringify({ environmentId: captured.id })));
+      return true;
+    };
+    const firstDocument = fetch(origin + "/" + envId + "/thread-1");
+    await sameHeld.promise;
+    descriptorHook = null;
+    const secondDocument = await fetch(origin + "/" + envId + "/thread-2");
+    sameGate.resolve();
+    assert.equal(secondDocument.headers.get("content-security-policy"), "frame-ancestors 'self'");
+    assert.equal((await firstDocument).headers.get("content-security-policy"), "frame-ancestors 'self'");
     backend = { id: "environment-B", name: "Agent B" };
     const b = await getBootstrap();
     assert.equal(b.env.environmentId, "environment-B");
@@ -201,14 +236,12 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const late = Promise.withResolvers();
     const lateStarted = Promise.withResolvers();
     backend = { id: envId, name: "Agent A", gate: late.promise, onConfig: lateStarted.resolve };
-    const pendingA = getBootstrap();
+    const pendingA = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
     await lateStarted.promise;
     backend = { id: "environment-B", name: "Agent B" };
     const newerB = await getBootstrap();
     late.resolve();
-    const olderA = await pendingA;
-    assert.equal(olderA.env.environmentId, envId);
-    assert.equal(olderA.desk.identities.shared.displayName, "Agent A");
+    assert.equal((await pendingA).status, 503);
     assert.equal(newerB.env.environmentId, "environment-B");
     assert.equal((await getBootstrap()).desk.identities.shared.displayName, "Agent B");
     backend = { id: envId, name: "Agent A" };
@@ -318,7 +351,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     backend = { id: "environment-B", name: "Agent B" };
     assert.equal((await getBootstrap()).desk.identities.shared.displayName, "Agent B");
     delayedPost.resolve();
-    assert.equal((await oldPost).status, 200);
+    assert.equal((await oldPost).status, 503);
     assert.equal((await getBootstrap()).desk.identities.shared.displayName, "Agent B");
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
