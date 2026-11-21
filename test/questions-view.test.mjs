@@ -2852,6 +2852,26 @@ test("internal document navigation withholds old links before iframe load", asyn
   assert.equal(view.workspace.querySelector("#workspace-identity").querySelectorAll("a").length, 0);
 });
 
+test("newer internal navigation replaces the pending retry destination", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  const navigate = listeners.get("navigate");
+  navigate({ destination: { url: "http://desk.test/fixture/first", sameDocument: false } });
+  navigate({ destination: { url: "http://desk.test/fixture/latest", sameDocument: false } });
+  assert.equal(frame.dataset.pendingPath, "/fixture/latest");
+  assert.match(view.text(view.workspace.querySelector("#workspace-pending")), /\/fixture\/latest/);
+  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
+  await findControl(view.workspace, "Retry destination").onclick();
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/latest");
+  const newer = new Map();
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => newer.set(event, handler) };
+  navigate({ destination: { url: "http://desk.test/fixture/stale", sameDocument: false } });
+  assert.equal(frame.dataset.pendingPath, "/fixture/latest", "old document events cannot replace the destination");
+});
+
 test("Stay here installs tracking on the currently committed document", async (t) => {
   const worker = laneThread({ id: "worker", title: "Worker" });
   const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });

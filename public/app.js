@@ -1418,7 +1418,11 @@ function workspace(id) {
         if (!navigation?.addEventListener || observedNavigations.has(navigation)) return;
         observedNavigations.add(navigation);
         navigation.addEventListener("navigate", (event) => {
-          if (!ownsWorkspace() || event.destination?.sameDocument || frame.dataset.pendingPath || frame.dataset.unknownNavigation) return;
+          if (!ownsWorkspace() || event.destination?.sameDocument) return;
+          try { if (frame.contentWindow.navigation !== navigation) return; }
+          catch { return; }
+          delete frame.dataset.pendingPath;
+          delete frame.dataset.unknownNavigation;
           try {
             const destination = new URL(event.destination.url, location.href);
             if (destination.origin === location.origin)
