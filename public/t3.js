@@ -55,7 +55,10 @@ function issueListError(cause) {
   }
 }
 
-export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}) {
+export const rpcInEnvironment = (environmentId) => (tag, payload, beforeSend, onSendAttempt) =>
+  rpc(tag, payload, beforeSend, onSendAttempt, environmentId);
+
+export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}, environmentId) {
   const url = await rpcSocketUrl();
   beforeSend();
   return new Promise((resolve, reject) => {
@@ -71,20 +74,36 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
       if (error) reject(error);
       else resolve(value);
     }
+    let verifying = environmentId !== undefined;
+    function send(id, method, input) {
+      ws.send(JSON.stringify({ _tag: "Request", id, tag: method, payload: input, headers: [] }));
+    }
+    function sendRequest() {
+      beforeSend();
+      onSendAttempt();
+      send("1", tag, payload);
+    }
     ws.onopen = () => {
       try {
-        beforeSend();
-        onSendAttempt();
-        ws.send(
-        JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }),
-        );
+        if (verifying) {
+          beforeSend();
+          send("0", "server.getConfig", {});
+        } else sendRequest();
       } catch (error) { finish(error); }
     };
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
         for (const frame of Array.isArray(data) ? data : [data]) {
-          if (frame._tag === "Exit" && String(frame.requestId) === "1") {
+          if (frame._tag !== "Exit") continue;
+          const id = String(frame.requestId);
+          if (verifying && id === "0") {
+            if (!environmentId || frame.exit?._tag !== "Success" ||
+                frame.exit.value?.environment?.environmentId !== environmentId)
+              return finish(new Error("T3 environment changed or could not be verified. Refresh the desk."));
+            verifying = false;
+            try { sendRequest(); } catch (error) { return finish(error); }
+          } else if (!verifying && id === "1") {
             if (frame.exit._tag === "Success") {
               finish(null, frame.exit.value);
             } else {

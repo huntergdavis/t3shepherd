@@ -244,9 +244,11 @@ async function mountDecisionIssues(
     }
     close() {}
     async send(message) {
-      const { tag, payload } = JSON.parse(message);
+      const { tag, payload, id } = JSON.parse(message);
       let exit;
-      if (tag === "issues.list") {
+      if (tag === "server.getConfig") {
+        exit = { _tag: "Success", value: { environment: { environmentId: "fixture" } } };
+      } else if (tag === "issues.list") {
         assert.ok(payload.projectId === undefined || payload.projectId === "project" || (otherOffline && payload.projectId === "other"));
         exit = listFailure?.() ?? { _tag: "Success", value: {
           entries: payload.projectId === "other" ? [] : issues,
@@ -263,7 +265,7 @@ async function mountDecisionIssues(
       } else {
         exit = await handleRpc(tag, payload);
       }
-      this.onmessage({ data: JSON.stringify({ _tag: "Exit", requestId: "1", exit }) });
+      this.onmessage({ data: JSON.stringify({ _tag: "Exit", requestId: id, exit }) });
     }
   };
   t.after(() => { globalThis.WebSocket = originalWebSocket; });
@@ -954,7 +956,7 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
 // request unanswered keeps its socket open past the end of the test.
 function pullRequestsExit(request) {
   if (request.tag === "server.getConfig") return {
-    _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { providers: [] } },
+    _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { environment: { environmentId: "fixture" }, providers: [] } },
   };
   if (request.tag !== "pullRequests.list") return null;
   return {
@@ -2052,6 +2054,66 @@ for (const configEnvironment of ["foreign", undefined]) {
     assert.match(view.text(), /Credits and usage limits unavailable/);
   });
 }
+
+test("Projects refuses foreign work and count sockets after tickets outlive the rendered environment", async (t) => {
+  const gate = Promise.withResolvers();
+  let held = true;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    holdTicket: () => held ? gate.promise : undefined,
+    getWork: (tag, id, environment) => projectWorkPage(id, environment + " " + tag),
+    getScopedPage: ({ projectId, state }) => projectWorkPage(projectId, state + " issue"),
+    getGlobalWork: (environment) => ({
+      entries: environment === "B" ? [decisionIssue(54, "Wrong environment decision")] : [],
+      errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {},
+    }),
+  });
+  view.switchEnvironment("B");
+  held = false;
+  gate.resolve();
+  await settle();
+  assert.doesNotMatch(view.text(), /B issues\.list|B pullRequests\.list|Wrong environment decision|\d+ open · \d+ closed/);
+  assert.match(view.text(), /T3 environment changed or could not be verified/);
+  assert.match(view.text(), /Open and closed issue totals unavailable/);
+  assert.ok(!view.sockets.flatMap(socket => socket.sent).some(frame =>
+    ["issues.list", "issues.detail", "pullRequests.list"].includes(frame.tag)));
+
+  // An accepted bootstrap for B (with the same project ID and sequence)
+  // starts fresh bound reads and allows B's own work to appear.
+  await view.refresh();
+  await settle();
+  assert.match(view.text(), /B issues\.list/);
+  assert.match(view.text(), /B pullRequests\.list/);
+  assert.match(view.text(), /1 open · 1 closed/);
+});
+
+test("Projects never accepts a later count page from a different environment", async (t) => {
+  const gate = Promise.withResolvers();
+  let holdNext = false, observed = false;
+  let view;
+  const pendingView = mountShellList(t, "#projects/project", undefined, {
+    holdTicket: () => {
+      if (!holdNext) return;
+      holdNext = false;
+      observed = true;
+      return gate.promise;
+    },
+    getWork: (tag, id) => projectWorkPage(id, tag),
+    getGlobalWork: () => ({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }] }),
+    getScopedPage: (payload) => {
+      const page = { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }] };
+      if (payload.projectId !== "project" || payload.state !== "closed" || payload.cursors) return page;
+      holdNext = true;
+      return { ...page, nextCursors: { "fixture-repo": "second" } };
+    },
+  });
+  view = await pendingView;
+  assert.equal(observed, true);
+  view.switchEnvironment("B");
+  gate.resolve();
+  await settle();
+  assert.match(view.text(), /Open and closed issue totals unavailable/);
+  assert.ok(!view.sockets.flatMap(socket => socket.sent).some(frame => frame.payload?.cursors?.["fixture-repo"] === "second"));
+});
 
 test("generic OpenCode exposes only its Go-specific windows in the Go card", async (t) => {
   const providers = [{ instanceId: "opencode", driver: "opencode", usageLimits: {

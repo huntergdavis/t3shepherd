@@ -15,7 +15,7 @@ import {
 } from "./project.js";
 import {
   api, dispatch, nativeQuestions, questionSource,
-  readDesk, respondToQuestion, rpc, subscribeShell,
+  readDesk, respondToQuestion, rpc, rpcInEnvironment, subscribeShell,
 } from "./t3.js";
 import { confirmationSequence } from "./confirmation.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
@@ -310,7 +310,7 @@ function refreshIssueCounts(generation) {
   if (!cache.load) {
     const revision = nextIssueRevision(cache);
     const evidence = nextIssueEvidence(cache);
-    const load = ownerIssues().catch((e) => ({ entries: [], errors: [e.message] }))
+    const load = ownerIssues(rpcInEnvironment(state.env.environmentId)).catch((e) => ({ entries: [], errors: [e.message] }))
       .then((queue) => ({ queue, revision, evidence }))
       .finally(() => { if (cache.load === load) cache.load = null; });
     cache.load = load;
@@ -1066,7 +1066,7 @@ async function questionView(project, generation, target = content) {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
-    const queue = await decisionQuestions(selected, env.capabilities.issues);
+    const queue = await decisionQuestions(selected, env.capabilities.issues, rpcInEnvironment(env.environmentId));
     if (generation !== version || load !== issueLoad || cache !== issueCache) return;
     if (!project && target === content) globalIssueResults = queue.projectResults;
     retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
@@ -1090,7 +1090,7 @@ async function questionView(project, generation, target = content) {
     verifiedIssueDetails = new Set();
     render();
     const cache = issueCache, detailEvidence = nextIssueEvidence(cache), listEvidence = issueStartedEvidence;
-    const reports = await coordinatorQuestions(sources.issues);
+    const reports = await coordinatorQuestions(sources.issues, rpcInEnvironment(env.environmentId));
     if (generation !== version || load !== issueLoad) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
     const stale = new Set(reports.stale.map(issueIdentity));
@@ -1213,9 +1213,10 @@ const completeDecisionHistory = (detail) => detail.commentsCursor === null && Ar
 async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator, canOpen) {
   const cache = issueCache;
   const environmentId = state.env.environmentId;
+  const readIssue = rpcInEnvironment(environmentId);
   const epoch = nextBoundaryRead;
   const [{ detail, field }, reservation] = await Promise.all([
-    issueDecision(issue),
+    issueDecision(issue, readIssue),
     api("/desk/api/decision/read", { issue: issue.url }),
   ]);
   if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
@@ -1344,7 +1345,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       if (comments.length) markerObserved = true;
       return { completed, comment: comments.at(-1) };
     };
-    const beforeClaim = await issueDecision(issue);
+    const beforeClaim = await issueDecision(issue, readIssue);
     requireAuthority();
     verifyReviewedContent(beforeClaim);
     await verifyTarget();
@@ -1382,7 +1383,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       ownClaimVersion = claim.claimVersion;
       recorded = answer;
       showRecorded();
-      const fresh = await issueDecision(issue);
+      const fresh = await issueDecision(issue, readIssue);
       requireAuthority();
       // A changed question can release an unstarted claim only after a complete
       // fresh history proves this viewer has no answer marker to preserve.
@@ -1397,7 +1398,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       await verifyTarget();
       await api("/desk/api/decision/start", { issue: issue.url, lease, content: reviewedContent });
       requireAuthority();
-      const afterStart = await issueDecision(issue);
+      const afterStart = await issueDecision(issue, readIssue);
       requireAuthority();
       const { comment } = verifyReviewedContent(afterStart);
       if (comment) { await api("/desk/api/decision/observe", { issue: issue.url, lease, content: reviewedContent }); requireAuthority(); }
@@ -1409,7 +1410,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
           body: marker + "\n" + answer,
         }, requireAuthority, () => { markerObserved = true; commentMayHaveSent = true; });
       }
-      const afterComment = verifyReviewedContent(await issueDecision(issue));
+      const afterComment = verifyReviewedContent(await issueDecision(issue, readIssue));
       requireAuthority();
       if (!afterComment.comment)
         throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
@@ -1441,7 +1442,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       requireAuthority();
       if (confirmationSequence(receipt) === null)
         throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
-      const { completed, comment: confirmedComment } = verifyReviewedContent(await issueDecision(issue));
+      const { completed, comment: confirmedComment } = verifyReviewedContent(await issueDecision(issue, readIssue));
       requireAuthority();
       if (!confirmedComment)
         throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
@@ -2021,14 +2022,15 @@ function projects(selected) {
     }
     function loadWork() {
       const issuesAvailable = state.env.capabilities.issues;
+      const readWork = rpcInEnvironment(environmentId);
       if (issuesAvailable) {
-        Promise.all([projectIssueTotal(p.id, "open"), projectIssueTotal(p.id, "closed")]).then(([open, closed]) => {
+        Promise.all([projectIssueTotal(p.id, "open", readWork), projectIssueTotal(p.id, "closed", readWork)]).then(([open, closed]) => {
           if (generation === version) counts.textContent = open + " open · " + closed + " closed";
         }).catch(() => { if (generation === version) counts.textContent = "Open and closed issue totals unavailable."; });
       }
       const previous = (projectWorkCache.get(p.id) || []).filter((group) => issuesAvailable || group.title !== "Issues");
       renderWork(previous, true);
-      projectWork(p.id, issuesAvailable).then((groups) => {
+      projectWork(p.id, issuesAvailable, readWork).then((groups) => {
         if (generation !== version) return;
         const next = groups.map((group) => {
           if (!group.errors.length) return group;

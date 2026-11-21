@@ -150,8 +150,8 @@ export function ref(issue) {
     key: issue.key,
   };
 }
-export async function issueDecision(issue) {
-  const detail = await rpc("issues.detail", ref(issue));
+export async function issueDecision(issue, get = rpc) {
+  const detail = await get("issues.detail", ref(issue));
   if (!sameIssue(issue, detail) || !detail.title.startsWith(prefix) || detail.state.category !== "open")
     throw new Error("This decision has changed. Refresh Questions.");
   // Dedicated decision issues use the first paragraph for context and optional Markdown task-list choices.
@@ -174,7 +174,7 @@ export function decisionMessage(text, issue) {
     "Owner decision for " + issue.displayKey + " (" + issue.url + ")\n\n" + text
   );
 }
-export async function projectWork(id, issuesAvailable = true) {
+export async function projectWork(id, issuesAvailable = true, get = rpc) {
   const requests = [
     ...(issuesAvailable ? [["Issues", "issues.list"]] : []),
     ["Pull requests", "pullRequests.list"],
@@ -182,7 +182,7 @@ export async function projectWork(id, issuesAvailable = true) {
   return Promise.all(
     requests.map(async ([title, tag]) => {
       try {
-        const page = await rpc(tag, {
+        const page = await get(tag, {
           projectId: id,
           state: "open",
           limit: 25,
