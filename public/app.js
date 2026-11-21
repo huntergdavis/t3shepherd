@@ -64,6 +64,7 @@ function endBoundaryRead(ticket, next) {
     invalidateNativeQuestions();
     return;
   }
+  state.desk.roles = candidate.next.desk.roles;
   boundaryVerified = true;
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
 }
@@ -611,16 +612,19 @@ async function questionView(project, generation, target = content) {
             external(entry.displayKey, entry.url),
           );
           const form = tag("section");
+          let boundCoordinator;
           const canRespond = () => cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
-            sources.issues.status !== "loading" && sources.issues.entries.some((current) => current.url === entry.url);
+            sources.issues.status !== "loading" && sources.issues.entries.some((current) => current.url === entry.url) &&
+            Boolean(boundCoordinator) && state.desk.roles.filter((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator").length === 1 &&
+            state.desk.roles.some((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator" && r.thread === boundCoordinator);
           const review = action("Review decision", async () => {
             form.replaceChildren();
-            await decisionCard(entry, heading, form, generation, () => resolveIssue(entry), canRespond);
+            await decisionCard(entry, heading, form, generation, () => resolveIssue(entry), canRespond, (thread) => { boundCoordinator = thread; });
             review.remove();
           });
           panel.append(row(review), form);
-          cards.set(key, { panel, attribution, review });
+          cards.set(key, { panel, attribution, review, canRespond });
         }
         entries.append(panel);
         if (focusLink) [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusLink.href && a.textContent === focusLink.text)?.focus();
@@ -652,11 +656,13 @@ async function questionView(project, generation, target = content) {
         }
       }
       if (source !== "native") {
-        const actionable = generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.issues.status !== "loading";
+        const actionable = card.canRespond();
         for (const button of card.panel.querySelectorAll("[data-decision-response]")) {
           button.dataset.verificationBlocked = String(!actionable);
           button.disabled = !actionable || button.dataset.actionPending === "true";
         }
+        const marker = card.panel.querySelector("[data-decision-verification]");
+        if (marker) marker.hidden = actionable;
       }
       if (card.review) card.review.hidden = sources.coordinator.status === "loading";
       const reportKey = JSON.stringify(reports);
@@ -783,7 +789,7 @@ function sourceStatus(label, source, retry) {
   return item;
 }
 
-async function decisionCard(issue, heading, c, generation, onResolved, canRespond) {
+async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator) {
   const cache = issueCache;
   const environmentId = state.env.environmentId;
   const [{ detail, field }, reservation] = await Promise.all([
@@ -802,17 +808,19 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         .trim(),
     ),
   );
-  const target = state.desk.roles.find(
+  const targets = state.desk.roles.filter(
     (r) =>
       r.project === issue.projectId &&
       r.role.toLowerCase() === "coordinator",
   );
-  if (!target) {
+  if (targets.length !== 1 || !targets[0].thread) {
     c.append(
       tag("p", "Bind a Coordinator in Projects to receive this answer."),
     );
     return;
   }
+  const target = targets[0];
+  bindCoordinator(target.thread);
   const text = tag("textarea");
   text.placeholder = "Your answer";
   text.setAttribute("aria-label", "Your answer");
@@ -839,6 +847,9 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     );
   const problem = tag("p");
   problem.setAttribute("role", "alert");
+  const verification = tag("p", "Answer disabled until the original Coordinator and environment are verified. Your draft is preserved.", "meta");
+  verification.dataset.decisionVerification = "true";
+  verification.hidden = canRespond();
   const submit = action("Submit answer", async () => {
     problem.textContent = "";
     const epoch = nextBoundaryRead;
@@ -858,7 +869,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     submit.textContent = "Finish handoff";
   }
   if (recorded !== undefined) showRecorded();
-  c.append(choices, text, submit, problem);
+  c.append(choices, text, submit, verification, problem);
 
   async function submitDecision(epoch) {
     const requireAuthority = () => {
@@ -891,10 +902,10 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       if (recorded === answer) throw error;
       throw new Error("An answer is already recorded. Review it, then choose Finish handoff.");
     }
-    recorded = answer;
-    showRecorded();
     try {
       requireAuthority();
+      recorded = answer;
+      showRecorded();
       const fresh = await issueDecision(issue);
       requireAuthority();
       const comment = fresh.detail.comments.findLast(

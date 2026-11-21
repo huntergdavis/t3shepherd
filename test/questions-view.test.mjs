@@ -52,6 +52,7 @@ class Element {
       kind === "button:disabled" ? this.tag === "button" && this.disabled :
       kind === "[data-native-response]" ? this.dataset.nativeResponse !== undefined :
       kind === "[data-decision-response]" ? this.dataset.decisionResponse !== undefined :
+      kind === "[data-decision-verification]" ? this.dataset.decisionVerification !== undefined :
       kind === "[data-native-verification]" ? this.dataset.nativeVerification !== undefined :
       kind.startsWith("#") ? this.id === kind.slice(1) : this.tag === kind,
     );
@@ -498,20 +499,22 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
   const writes = [];
   const claims = [];
+  let saved;
   const view = await mountDecisionIssues(t, [issue], {
     holdBootstrap,
     holdTicket,
     async handleAnswerApi(route, payload) {
       if (route.endsWith("/read")) {
-        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : null });
+        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : saved ?? null });
       }
       if (route.endsWith("/claim")) {
         claims.push(payload.answer);
         if (holdClaim) await holdClaim;
+        if (persistClaims) saved = payload.answer;
         if (answerMismatch && claims.length === 1) {
           issue.comments.push({
             author: { login: issue.viewer },
@@ -573,6 +576,32 @@ test("an in-flight GitHub decision stops before writes when the environment must
   assert.deepEqual(view.claims, ["Current answer"]);
   assert.deepEqual(view.writes, []);
   assert.equal(view.httpReads.includes("/desk/api/decision/release"), false);
+});
+
+test("a claim receipt arriving during boundary verification does not alter the draft", async (t) => {
+  const claim = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+  let hold = false;
+  const view = await mountDecisionAnswer(t, { holdClaim: claim.promise, holdBootstrap: () => hold ? bootstrap.promise : undefined, persistClaims: true });
+  const submit = findControl(view.content, "Submit answer");
+  const pending = submit.onclick();
+  await settle();
+  hold = true;
+  const refresh = view.refresh();
+  await settle();
+  claim.resolve();
+  await pending;
+  assert.equal(view.textarea.value, "Current answer");
+  assert.notEqual(view.textarea.readOnly, true);
+  assert.equal(submit.textContent, "Submit answer");
+  assert.deepEqual(view.writes, []);
+  hold = false;
+  bootstrap.resolve();
+  await refresh;
+  await findControl(view.content, "Review decision").onclick();
+  assert.ok(findControl(view.content, "Finish handoff"));
+  const restored = view.content.querySelector("textarea");
+  assert.equal(restored.value, "Current answer");
+  assert.equal(restored.readOnly, true);
 });
 
 test("GitHub decision controls fail closed while a boundary read is pending", async (t) => {
@@ -836,7 +865,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -865,6 +894,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     if (path === "/desk/api/status" && getStatus) return getStatus();
+    if (path === "/desk/api/decision/read" && decisionFixture) return Response.json({ answer: null });
     if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
     if (path === "/api/orchestration/threads/worker" && pendingRequest) {
       const projection = { thread, runtimeRequests: [pendingRequest], turnItems: [] };
@@ -903,10 +933,14 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
         queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { providers } } }) }));
         return;
       }
+      if (request.tag === "issues.detail" && decisionFixture) {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: decisionFixture } }) }));
+        return;
+      }
       const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
       if (work) {
         const page = request.payload.projectId && request.tag === "issues.list" && request.payload.limit === 100
-          ? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
+          ? { entries: request.payload.projectId === "project" && decisionFixture ? [decisionFixture] : [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
           : request.payload.projectId
           ? getWork(request.tag, request.payload.projectId, environmentId)
           : getGlobalWork?.(environmentId) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
@@ -1018,6 +1052,29 @@ test("Projects removes archived rows on a shell advance and restores them after 
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
 });
+
+for (const replacement of [null, "new-coordinator"]) {
+  test(`a dirty decision is disabled when its Coordinator is ${replacement ? "replaced" : "removed"}`, async (t) => {
+    const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+    const issue = decisionIssue(1, "Binding decision");
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles, decisionFixture: issue,
+      getWork: (tag, project) => projectWorkPage(project, tag),
+    });
+    await settle();
+    await findControl(view.content, "Review decision").onclick();
+    const text = view.content.querySelector("textarea");
+    text.value = "unsent draft";
+    const submit = findControl(view.content, "Submit answer");
+    roles.splice(0, roles.length, ...(replacement ? [{ project: "project", role: "Coordinator", thread: replacement }] : []));
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    assert.equal(text.value, "unsent draft");
+    assert.equal(submit.disabled, true);
+    await submit.onclick();
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(item.tag)).length, 0);
+  });
+}
 
 test("Projects pauses shell updates for a selected unsent checkbox after focus leaves", async (t) => {
   const view = await mountShellList(t, "#projects");
