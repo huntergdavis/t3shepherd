@@ -566,6 +566,7 @@ async function questionView(project, generation, target = content) {
   let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
+  let latestVerifiedThreads = threads;
 
   function render() {
     if (generation !== version) return;
@@ -723,8 +724,8 @@ async function questionView(project, generation, target = content) {
     sources.native = loadingQuestions(sources.native.entries);
     render();
   }
-  questionRevalidators.add({ invalidate: invalidateNative, revalidate: (latestThreads) => loadNative(latestThreads) });
-  async function loadNative(latestThreads = threads) {
+  questionRevalidators.add({ invalidate: invalidateNative, revalidate: (latestThreads) => { latestVerifiedThreads = latestThreads; return loadNative(); } });
+  async function loadNative(latestThreads = latestVerifiedThreads) {
     const load = ++nativeLoad;
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
@@ -1857,6 +1858,7 @@ async function refresh(snapshot) {
     content.hidden = false;
     if (!next) {
       stopShellUpdates();
+      clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
       workspacePanel.replaceChildren();
       state = null;
       issueCache = {};
@@ -1996,6 +1998,7 @@ async function refresh(snapshot) {
       return;
     }
     stopShellUpdates();
+    clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
     state = null;
     workspacePanel.hidden = true;
     content.hidden = false;
@@ -2019,7 +2022,9 @@ window.addEventListener("pageshow", (event) => {
   if (!event.persisted) return;
   if (!state) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;
-  retryBoundary().catch(() => {}).finally(() => {
+  retryBoundary().catch(() => {
+    if (generation === version && lifecycle === pageLifecycleEpoch && pageActive && pendingDirectGeneration === generation) return refresh();
+  }).finally(() => {
     if (generation !== version || lifecycle !== pageLifecycleEpoch) return;
     if (isShellView(scope()[0])) startShellUpdates(generation);
     resumeStatusPolling?.();

@@ -949,8 +949,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return Response.json({ saved: true });
     }
     if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
-    if (path === "/api/orchestration/threads/worker" && pendingRequest) {
-      const projection = { thread, runtimeRequests: [pendingRequest], turnItems: [] };
+    if (path === "/api/orchestration/threads/worker" && thread.pendingRuntimeRequest) {
+      const projection = { thread, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
     assert.equal(path, "/desk/api/bootstrap");
@@ -1027,6 +1027,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     approvalRequests,
     roleAssignments,
     switchEnvironment(id) { environmentId = id; },
+    setPending(request) { thread.pendingRuntimeRequest = request; },
     setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
     emit(item) {
@@ -1115,6 +1116,42 @@ test("Projects removes archived rows on a shell advance and restores them after 
   assert.equal(frame.src, "/");
 });
 
+test("question retry keeps new pending requests from the latest verified shell", async (t) => {
+  const request = { id: "new-q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "new-q", questions: [{ id: "answer", question: "New question?" }] }] } }),
+  });
+  const roleDraft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator");
+  roleDraft.value = "retain";
+  view.setPending(request);
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  await settle(); await settle();
+  const draft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer");
+  assert.ok(draft);
+  draft.value = "keep answer";
+  await findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.match(view.text(), /New question\?/);
+  assert.equal(draft.value, "keep answer");
+  assert.ok(view.content.querySelectorAll("input").includes(draft));
+});
+
+test("accepted unpair stops project status polling", async (t) => {
+  let statusReads = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getStatus: () => { statusReads++; return Response.json({ environmentId: "fixture", roles: [], host: { name: "fixture", history: [] }, workspaceUsage: {} }); },
+  });
+  await view.tick(15000);
+  assert.equal(statusReads, 1);
+  view.setPaired(false);
+  await view.refresh();
+  const stopped = statusReads;
+  await view.tick(30000);
+  assert.equal(statusReads, stopped);
+});
+
 test("manual role assignment fails closed during shell invalidation", async (t) => {
   const view = await mountShellList(t, "#projects/project", undefined, { trackRoles: true });
   const role = view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator");
@@ -1177,6 +1214,34 @@ for (const failure of [false, true]) {
     });
   }
 }
+
+for (const failures of [1, 2]) test(`a persisted restore with ${failures} failed reads retains route recovery`, async (t) => {
+  const directHold = Promise.withResolvers(), restoreHold = Promise.withResolvers();
+  let holds = [], failNext = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap: () => {
+    if (holds.length) return holds.shift().promise;
+    if (failNext) { failNext--; throw new Error("fixture 503"); }
+  } });
+  holds = [directHold, restoreHold];
+  view.href.hash = "#questions/project";
+  const direct = view.refresh();
+  await settle();
+  view.events.get("pagehide")({ persisted: true });
+  view.events.get("pageshow")({ persisted: true });
+  await settle();
+  view.events.get("pagehide")({ persisted: true });
+  directHold.resolve(); restoreHold.resolve();
+  await direct;
+  await settle(); await settle();
+  failNext = failures;
+  view.events.get("pageshow")({ persisted: true });
+  await settle(); await settle(); await settle();
+  if (failures === 2) {
+    assert.equal(view.content.querySelector("h1").textContent, "Desk unavailable");
+    await findControl(view.content, "Refresh").onclick();
+  }
+  assert.equal(view.content.querySelector("h1").textContent, "Questions");
+});
 
 test("a second pagehide cancels an older persisted restore continuation", async (t) => {
   const held = Promise.withResolvers(), started = Promise.withResolvers();
