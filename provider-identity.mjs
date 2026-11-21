@@ -1,15 +1,22 @@
 // Read the shell, environment and filtered identities from one T3 connection.
 
+function normalized(value, max, pattern) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= max && pattern.test(trimmed) ? trimmed : null;
+}
+const providerSlug = (value) => normalized(value, 64, /^[a-zA-Z][a-zA-Z0-9_-]*$/);
+
 function validSecretReference(secret) {
   return secret && typeof secret === "object" && !Array.isArray(secret) &&
-    typeof secret.provider === "string" && secret.provider.length <= 64 && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(secret.provider) &&
-    typeof secret.reference === "string" && secret.reference.trim().length > 0 && secret.reference.length <= 1024 && !/[\r\n]/.test(secret.reference);
+    normalized(secret.provider, 64, /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/) !== null &&
+    normalized(secret.reference, 1024, /^[^\r\n]+$/) !== null;
 }
 
 function validProviderEnvironment(environment) {
   return Array.isArray(environment) && environment.every((item) =>
     item && typeof item === "object" && !Array.isArray(item) &&
-    typeof item.name === "string" && item.name.length <= 128 && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(item.name) &&
+    normalized(item.name, 128, /^[a-zA-Z_][a-zA-Z0-9_]*$/) !== null &&
     (item.value === undefined || typeof item.value === "string") &&
     (item.sensitive === undefined || typeof item.sensitive === "boolean") &&
     (item.valueRedacted === undefined || typeof item.valueRedacted === "boolean") &&
@@ -17,19 +24,22 @@ function validProviderEnvironment(environment) {
   );
 }
 
-function project(settings, threads) {
-  const instances = settings.providerInstances;
+function project(instances, threads) {
+  const normalizedInstances = Object.create(null);
+  for (const [rawId, value] of Object.entries(instances)) {
+    const id = providerSlug(rawId);
+    if (!id || Object.hasOwn(normalizedInstances, id)) throw new Error("T3 provider identity cannot be verified.");
+    normalizedInstances[id] = value;
+  }
   const entries = Object.create(null);
   for (const thread of threads) {
     const id = thread.providerInstanceId;
-    if (typeof id !== "string" || id.length > 64 || !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(id))
-      throw new Error("T3 provider identity cannot be verified.");
-    if (!Object.hasOwn(instances, id)) continue;
-    const value = instances[id];
+    if (!Object.hasOwn(normalizedInstances, id)) continue;
+    const value = normalizedInstances[id];
     // ProviderDriverKind is a <=64 character slug; displayName and
     // accentColor are optional nonempty strings, enabled an optional boolean.
     if (!value || typeof value !== "object" || Array.isArray(value) ||
-        typeof value.driver !== "string" || value.driver.length > 64 || !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(value.driver) ||
+        !providerSlug(value.driver) ||
         (value.displayName !== undefined && (typeof value.displayName !== "string" || !value.displayName.trim())) ||
         (value.accentColor !== undefined && (typeof value.accentColor !== "string" || !value.accentColor.trim())) ||
         (value.enabled !== undefined && typeof value.enabled !== "boolean") ||
@@ -37,7 +47,7 @@ function project(settings, threads) {
       throw new Error("T3 provider identity cannot be verified.");
     entries[id] = {
       id,
-      driver: value.driver,
+      driver: providerSlug(value.driver),
       displayName:
         typeof value?.displayName === "string" && value.displayName.trim()
           ? value.displayName.trim()
@@ -98,10 +108,18 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
         }
         if (config && shell) {
           const environment = config.environment;
-          if (typeof environment?.environmentId !== "string" || !environment.environmentId || !config.settings?.providerInstances || typeof config.settings.providerInstances !== "object" || Array.isArray(config.settings.providerInstances) || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
+          const settings = config.settings;
+          if (typeof environment?.environmentId !== "string" || !environment.environmentId || !settings || typeof settings !== "object" || Array.isArray(settings) || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
             throw new Error("T3 identity cannot be verified.");
-          const entries = project(config.settings, shell.threads);
-          finish(null, { environment, shell, entries });
+          const instances = Object.hasOwn(settings, "providerInstances") ? settings.providerInstances : {};
+          if (!instances || typeof instances !== "object" || Array.isArray(instances)) throw new Error("T3 identity cannot be verified.");
+          const threads = shell.threads.map((thread) => {
+            const id = providerSlug(thread?.providerInstanceId);
+            if (!id) throw new Error("T3 provider identity cannot be verified.");
+            return { ...thread, providerInstanceId: id };
+          });
+          const entries = project(instances, threads);
+          finish(null, { environment, shell: { ...shell, threads }, entries });
         }
       } catch { finish(new Error("T3 identity cannot be verified.")); }
     };

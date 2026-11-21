@@ -95,7 +95,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   });
   installBoundWebSocket(upstream, () => ({
     environment: { environmentId: backend.noEnvironment ? undefined : backend.id, orchestrationProtocolVersion: 2, capabilities: {} },
-    settings: { providerInstances: backend.instances ?? { shared: { driver: "pi", displayName: backend.name } } },
+    settings: Object.hasOwn(backend, "settingsOverride") ? backend.settingsOverride : { providerInstances: backend.instances ?? { shared: { driver: "pi", displayName: backend.name } } },
     shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot", marker: backend.id, repositoryIdentity: { displayName: "test/pilot", canonicalKey: "github.com/test/pilot" } }], threads: [{ id: "t", projectId: "p", providerInstanceId: Object.hasOwn(backend, "providerId") ? backend.providerId : "shared" }] },
     gate: backend.gate,
     onConfig: backend.onConfig,
@@ -223,11 +223,14 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       { driver: "pi", accentColor: [] }, { driver: "pi", enabled: "yes" },
       { driver: "pi", environment: 42 }, { driver: "pi", environment: [null] },
       { driver: "pi", environment: [{ name: "1BAD", value: "" }] },
+      { driver: "pi", environment: [{ name: "T O K E N", value: "" }] },
       { driver: "pi", environment: [{ name: "A".repeat(129), value: "" }] },
       { driver: "pi", environment: [{ name: "TOKEN", value: 42 }] },
       { driver: "pi", environment: [{ name: "TOKEN", sensitive: "yes" }] },
       { driver: "pi", environment: [{ name: "TOKEN", valueRedacted: "yes" }] },
       { driver: "pi", environment: [{ name: "TOKEN", secret: { provider: "bad slug", reference: "path" } }] },
+      { driver: "pi", environment: [{ name: "TOKEN", secret: { provider: "a".repeat(65), reference: "path" } }] },
+      { driver: "pi", environment: [{ name: "TOKEN", secret: { provider: "ok", reference: "x".repeat(1025) } }] },
       { driver: "pi", environment: [{ name: "TOKEN", secret: { provider: "ok", reference: "bad\npath" } }] }];
     for (const invalid of invalidEntries) {
       backend = { id: "environment-B", instances: { shared: invalid } };
@@ -246,12 +249,36 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
       })).status, 503);
     }
+    for (const settingsOverride of [null, [], { providerInstances: null }, { providerInstances: [] }, { providerInstances: 42 }]) {
+      backend = { id: "environment-B", settingsOverride };
+      assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 503);
+      assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+        method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+      })).status, 503);
+    }
     invalidGate.resolve();
     assert.equal((await validDocument).headers.get("content-security-policy"), "frame-ancestors 'self'", "invalid B results did not publish an environment");
     backend = { id: "environment-B", instances: {} };
     const absent = await getBootstrap();
     assert.equal(absent.env.environmentId, "environment-B");
     assert.deepEqual(absent.desk.identities, {}, "a missing referenced instance remains an honest fallback");
+    backend = { id: "environment-B", settingsOverride: {} };
+    const omitted = await getBootstrap();
+    assert.deepEqual(omitted.desk.identities, {}, "omitted providerInstances uses the native empty default");
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+      method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+    })).status, 200);
+    backend = { id: "environment-B", providerId: "  shared \n", instances: { " shared ": {
+      driver: " ".repeat(70) + "pi \n", displayName: "  Named  ", environment: [{ name: " TOKEN ", value: "", secret: { provider: " 1password ", reference: " vault/item \n" } }],
+    } } };
+    const padded = await getBootstrap();
+    assert.equal(padded.shell.threads[0].providerInstanceId, "shared");
+    assert.deepEqual(padded.desk.identities.shared, { id: "shared", driver: "pi", displayName: "Named" });
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+      method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+    })).status, 200);
+    backend = { id: "environment-B", instances: { shared: { driver: "pi" }, " shared ": { driver: "pi" } } };
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 503, "ambiguous normalized keys fail closed");
     backend = { id: "environment-B", instances: { shared: { driver: "pi", displayName: "Named", config: 42, environment: [
       { name: "_TOKEN", value: "", sensitive: true, valueRedacted: true, secret: { provider: "1password", reference: "vault/item" } },
       { name: "PLAIN" },
