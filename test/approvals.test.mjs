@@ -60,6 +60,13 @@ for (const decision of ["accept", "decline"]) {
     card.options = [{ decision }];
     await assert.rejects(dispatch(), /card or its choices changed/);
     assert.deepEqual(sockets.at(-1).frames.map(frame => frame.tag), reads);
+    card.prompt = "Muse requests permission";
+    await assert.rejects(dispatch(fingerprint()), /card or its choices changed/);
+    assert.deepEqual(sockets.at(-1).frames.map(frame => frame.tag), reads);
+    card.title = "Read the fixture file";
+    assert.deepEqual(await dispatch(fingerprint()), { sequence: 23 });
+    delete card.title;
+    card.prompt = "Original prompt";
     assert.deepEqual(await dispatch(fingerprint()), { sequence: 23 });
     card.options = undefined;
     assert.deepEqual(await dispatch(), { sequence: 23 });

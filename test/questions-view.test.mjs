@@ -2973,6 +2973,15 @@ for (const [label, input] of [["empty choices", { options: [] }], ["unmatched ca
   });
 }
 
+test("owner approval opens Workspace when Muse provides only a placeholder", async (t) => {
+  const options = [{ decision: "accept", label: "Allow" }, { decision: "decline", label: "Deny" }];
+  const view = await mountApproval(t, { prompt: "Muse requests permission", options });
+  assert.equal(findControl(view.card, "Allow"), undefined);
+  assert.equal(findControl(view.card, "Deny"), undefined);
+  assert.match(view.text(view.card), /Review approval in T3/);
+  assert.deepEqual(approvalPosts(view), []);
+});
+
 test("owner approval shows native title when the prompt is absent", async (t) => {
   const view = await mountApproval(t, { prompt: null, title: "Read the fixture file" });
   assert.match(view.text(view.card), /Read the fixture file/);

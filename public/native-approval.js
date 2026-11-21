@@ -38,9 +38,15 @@ export function approvalSnapshot(card) {
   ]);
 }
 
+function hasActionDetail(value) {
+  if (typeof value !== "string") return false;
+  const detail = value.trim();
+  return Boolean(detail) && !/^muse requests permission$/i.test(detail);
+}
+
 export function canChooseApproval(card, decision) {
   return card?.status === "pending" && card.cardStatus === "waiting" &&
-    [card.title, card.prompt].some(value => typeof value === "string" && value.trim()) &&
+    [card.title, card.prompt].some(hasActionDetail) &&
     typeof card.createdAt === "string" && Boolean(card.createdAt) &&
     typeof card.cardUpdatedAt === "string" && Boolean(card.cardUpdatedAt) &&
     card.responseCapability?.type === "live" && Boolean(card.responseCapability.providerSessionId) &&

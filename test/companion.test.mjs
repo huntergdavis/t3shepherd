@@ -109,7 +109,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let switchDuringShell = false, foreignTicket = false;
   let projectArchived = false, duplicateProject = false, duplicateThread = false, wrongDetailId = false;
   let descriptorGate = null, shellReads = 0;
-  let delayedRoleLookup = null;
+  let delayedRoleLookup = null, approvalGate = null;
   const createdAt = "2026-11-21T12:00:00.000Z";
   const request = { id: "r1", kind: "command", nodeId: "n1", status: "pending", createdAt,
     responseCapability: { type: "live", providerSessionId: "owner-fixture-session" } };
@@ -176,6 +176,9 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       if (req.url.endsWith("/late") && delayedRoleLookup) {
         delayedRoleLookup.started.resolve();
         delayedRoleLookup.release.promise.then(reply);
+      } else if (approvalGate?.stage === "projection") {
+        approvalGate.started.resolve();
+        approvalGate.release.promise.then(reply);
       } else reply();
       return;
     }
@@ -183,7 +186,14 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       let body = "";
       req.setEncoding("utf8");
       req.on("data", chunk => { body += chunk; });
-      req.on("end", () => { ownerFrames.push(JSON.parse(body)); res.end(JSON.stringify({ sequence: 17 })); });
+      req.on("end", () => {
+        ownerFrames.push(JSON.parse(body));
+        const reply = () => res.end(JSON.stringify({ sequence: 17 }));
+        if (approvalGate?.stage === "decision") {
+          approvalGate.started.resolve();
+          approvalGate.release.promise.then(reply);
+        } else reply();
+      });
       return;
     }
     res.writeHead(200, {
@@ -243,7 +253,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       close() {}
     };
   `).toString("base64");
-  const child = spawn(process.execPath, ["--import", mockSocket, "server.mjs"], {
+  const startDesk = () => spawn(process.execPath, ["--import", mockSocket, "server.mjs"], {
     env: {
       ...process.env,
       T3_URL: "http://127.0.0.1:" + upstream.address().port,
@@ -252,14 +262,19 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     },
     stdio: "ignore",
   });
-  try {
+  async function waitForDesk() {
     const ready = Date.now() + 10000;
     while (Date.now() < ready) {
       try {
-        if ((await fetch(origin + "/desk/")).ok) break;
+        if ((await fetch(origin + "/desk/")).ok) return;
       } catch {}
       await new Promise((r) => setTimeout(r, 40));
     }
+    assert.fail("fixture desk did not start");
+  }
+  let child = startDesk();
+  try {
+    await waitForDesk();
     for (const [route, policy] of [
       ["/", "frame-ancestors 'self'"],
       ["/" + envId + "/thread-1", "frame-ancestors 'self'"],
@@ -473,6 +488,49 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       } finally { disk.close(); }
     }
     assert.deepEqual(ownerFrames.map(frame => frame.decision), ["accept", "decline"]);
+    for (const stage of ["projection", "decision"]) {
+      for (const decision of ["accept", "decline"]) {
+        const requestId = `crash-${stage}-${decision}`;
+        request.id = card.requestId = requestId;
+        const fingerprint = createHash("sha256").update(approvalSnapshot(matchApproval(ownerProjection("original"), {
+          projectId: "p", threadId: "original", requestId,
+        }))).digest("hex");
+        const fields = { threadId: "original", requestId, decision,
+          expectedEnvironmentId: envId, expectedProjectId: "p", reviewedCard: fingerprint };
+        const gate = { stage, started: Promise.withResolvers(), release: Promise.withResolvers() };
+        approvalGate = gate;
+        const before = ownerFrames.length;
+        const interrupted = approval(fields, { origin }).then(response => response.status, error => error);
+        try {
+          await Promise.race([gate.started.promise, interrupted.then(result => {
+            assert.fail(`approval finished before the ${stage} gate: ${result}`);
+          })]);
+          const stopped = once(child, "exit");
+          child.kill("SIGKILL");
+          assert.deepEqual(await stopped, [null, "SIGKILL"]);
+          assert.ok(await interrupted instanceof Error);
+        } finally {
+          approvalGate = null;
+          gate.release.resolve();
+        }
+        const sent = stage === "decision";
+        assert.equal(ownerFrames.length, before + Number(sent));
+        child = startDesk();
+        await waitForDesk();
+        const disk = new DatabaseSync(path.join(dir, "roles.db"), { readOnly: true });
+        try {
+          const rows = disk.prepare("SELECT outcome,send_attempted,environment_verified FROM approvals WHERE request=? ORDER BY id")
+            .all(requestId).map(Object.values);
+          assert.deepEqual(rows, sent
+            ? [["dispatching", 0, 0], ["send-pending", 1, 1], ["dispatch-unknown", 1, 1]]
+            : [["dispatching", 0, 0], ["failed", 0, 0]]);
+        } finally { disk.close(); }
+        const retry = await approval(fields, { origin });
+        assert.equal(retry.status, sent ? 400 : 200);
+        if (sent) assert.match((await retry.json()).error, /prior decision may have been sent/);
+        assert.equal(ownerFrames.length, before + 1, "recovery never replays a possible send");
+      }
+    }
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
         method: "POST",
@@ -588,9 +646,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(otherResults[0], ["rival"]);
     envId = "pilot-environment";
   } finally {
-    const stopped = once(child, "exit");
-    child.kill();
-    await stopped;
+    if (child.exitCode === null && child.signalCode === null) {
+      const stopped = once(child, "exit");
+      child.kill();
+      await stopped;
+    }
     upstream.closeAllConnections();
     await new Promise((r) => upstream.close(r));
     await rm(dir, { recursive: true, force: true });

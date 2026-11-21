@@ -2,8 +2,8 @@
 //
 // The desk dispatches `runtime-request.respond` through the owner's own T3
 // session, server-side, so no new credential exists and no approval can be
-// granted outside a deliberate press. Every attempt - accepted, refused or
-// failed - writes exactly one audit row, so there is no unaudited path here.
+// granted outside a deliberate press. The append-only audit records the
+// intent, the durable send boundary, and any known outcome.
 import { createHash, randomUUID } from "node:crypto";
 import { confirmationSequence } from "./public/confirmation.js";
 import { t3SocketRequests } from "./lib/t3-socket.mjs";
@@ -72,6 +72,24 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
   if (!columns.has("environment_id")) db.exec("ALTER TABLE approvals ADD COLUMN environment_id TEXT");
   if (!columns.has("environment_verified")) db.exec("ALTER TABLE approvals ADD COLUMN environment_verified INTEGER");
   if (!columns.has("send_attempted")) db.exec("ALTER TABLE approvals ADD COLUMN send_attempted INTEGER");
+  db.exec(`CREATE INDEX IF NOT EXISTS approvals_attempt_events ON approvals(attempt, id);
+    CREATE INDEX IF NOT EXISTS approvals_request_events ON approvals(project,thread,request,id);`);
+  // Recovery is append-only. An old intent with no send flag predates the
+  // durable boundary and cannot establish that the command was never sent.
+  db.prepare(`INSERT INTO approvals(decided_at,actor,source,environment_id,environment_verified,send_attempted,
+      project,thread,request,decision,outcome,attempt,detail)
+    SELECT ?,a.actor,a.source,a.environment_id,a.environment_verified,a.send_attempted,
+      a.project,a.thread,a.request,a.decision,
+      CASE WHEN a.send_attempted=0 THEN 'failed' ELSE 'dispatch-unknown' END,a.attempt,
+      CASE WHEN a.send_attempted=0 THEN 'Desk restarted before sending the decision.'
+        ELSE 'The desk stopped without confirmation. Check the request in T3 Workspace before taking action.' END
+    FROM approvals a WHERE a.outcome IN ('dispatching','send-pending') AND a.attempt IS NOT NULL
+      AND a.id=(SELECT MAX(b.id) FROM approvals b WHERE b.attempt=a.attempt)`).run(now());
+  const unresolved = db.prepare(`SELECT a.attempt FROM approvals a WHERE a.project=? AND a.thread=? AND a.request=?
+      AND (a.environment_id=? OR a.environment_id IS NULL)
+      AND a.outcome IN ('send-pending','dispatch-unknown')
+      AND a.id=(SELECT MAX(b.id) FROM approvals b WHERE b.attempt=a.attempt) LIMIT 1`);
+  const latestAttempt = db.prepare("SELECT outcome FROM approvals WHERE attempt=? ORDER BY id DESC LIMIT 1");
   const insert = db.prepare(
     `INSERT INTO approvals(decided_at,actor,source,environment_id,environment_verified,send_attempted,project,thread,request,decision,outcome,attempt,detail)
      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -174,7 +192,11 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         // The intent row is written before the dispatch, so an action that happened
         // can never be missing from the trail; the outcome row follows it and both
         // carry the attempt id. Append-only: no row is ever updated.
+        const retryBlocked = "A prior decision may have been sent. Check the request in T3 Workspace.";
+        if (unresolved.get(project, threadId, requestId, base.environmentId))
+          return refuse(retryBlocked, project);
         const attempt = randomUUID();
+        base.sendAttempted = false;
         record({ ...base, project, outcome: "dispatching", attempt });
         function unconfirmed(detail) {
           const outcome = base.sendAttempted ? "dispatch-unknown" : "failed";
@@ -184,7 +206,6 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
             auditId: record({ ...base, project, outcome, attempt, detail }) };
         }
         try {
-          base.sendAttempted = false;
           const result = await dispatch(
             {
               type: "runtime-request.respond",
@@ -198,7 +219,23 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
             project,
             reviewedCard,
             () => { base.environmentVerified = true; },
-            () => { base.sendAttempted = true; },
+            () => {
+              // Commit before invoking socket.send. A crash in the gap is
+              // intentionally uncertain. Recheck under the writer lock so
+              // another process cannot supersede this attempt or send first.
+              db.exec("BEGIN IMMEDIATE");
+              try {
+                if (latestAttempt.get(attempt)?.outcome !== "dispatching" ||
+                    unresolved.get(project, threadId, requestId, base.environmentId))
+                  throw new Error(retryBlocked);
+                record({ ...base, sendAttempted: true, project, outcome: "send-pending", attempt });
+                db.exec("COMMIT");
+              } catch (error) {
+                db.exec("ROLLBACK");
+                throw error;
+              }
+              base.sendAttempted = true;
+            },
           );
           const sequence = confirmationSequence(result);
           if (sequence === null)
