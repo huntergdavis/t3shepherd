@@ -98,6 +98,11 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
+// URL-less rows are scoped to their tracker identity; anonymous rows retain
+// object identity rather than accidentally matching every missing URL.
+const issueIdentity = (entry) => typeof entry.url === "string" && entry.url
+  ? JSON.stringify(["url", entry.url])
+  : entry.key != null ? JSON.stringify(["tracker", entry.projectId, entry.tracker, entry.host, entry.scope, entry.key]) : entry;
 function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
   if (!queue.errors.length) return;
   const complete = new Set((projectResults || []).filter((result) =>
@@ -109,7 +114,7 @@ function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
   ];
   for (const entry of known) {
     if (complete.has(entry.projectId)) continue;
-    if (entry.url && queue.entries.some((item) => item.url === entry.url)) continue;
+    if (entry.url && queue.entries.some((item) => item.projectId === entry.projectId && item.url === entry.url)) continue;
     if (!entry.url && queue.entries.includes(entry)) continue;
     queue.entries.push(entry);
   }
@@ -120,7 +125,7 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
   // Filter the original response before overlaying newer project evidence.
   // A later positive may legitimately represent a reopened decision.
   queue.entries = queue.entries.filter((entry) =>
-    (cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) <= startedEvidence &&
+    (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= startedEvidence &&
     (cache.projectDepartedAt?.get(entry.projectId) ?? 0) <= startedEvidence);
   const results = queue.projectResults || (queue.errors.length ? [] :
     [...(projects || new Set([...(cache.completedAt?.values() || [])].map((item) => item.project)))].map((project) => ({
@@ -145,14 +150,14 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
     if (evidence <= startedEvidence || (projects && !projects.has(project))) continue;
     queue.entries = queue.entries.filter((entry) => entry.projectId !== project);
     queue.entries.push(...(cache.projectEvidenceRows.get(project) || []).filter((entry) =>
-      (cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) <= evidence));
+      (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= evidence));
   }
   for (const [project, observation] of cache.scopedIssueObservations || []) {
     if (observation.evidence <= startedEvidence || (projects && !projects.has(project))) continue;
     if (!observation.errors.length) continue; // Complete observations are handled above.
     for (const entry of observation.rows) {
-      if ((cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) > observation.evidence) continue;
-      if (!queue.entries.some((item) => item.url === entry.url)) queue.entries.push(entry);
+      if ((cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) > observation.evidence) continue;
+      if (!queue.entries.some((item) => item.projectId === entry.projectId && issueIdentity(item) === issueIdentity(entry))) queue.entries.push(entry);
     }
     queue.errors.push(...observation.errors);
   }
@@ -169,6 +174,7 @@ function publishScopedIssueEvidence(cache, queue, startedEvidence) {
     const current = (cache.queue?.entries || prior?.rows || []).filter((entry) => entry.projectId === result.project);
     const rows = result.errors.length ? [...current] : [];
     for (const entry of result.entries) {
+      if ((cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) > startedEvidence) continue;
       const index = rows.findIndex((item) => typeof entry.url === "string" && entry.url
         ? item.url === entry.url
         : entry.key != null && item.key === entry.key && item.host === entry.host && item.scope === entry.scope);
@@ -1070,22 +1076,22 @@ async function questionView(project, generation, target = content) {
     const reports = await coordinatorQuestions(sources.issues);
     if (generation !== version || load !== issueLoad) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
-    const stale = new Set(reports.stale.map(({ url }) => url));
+    const stale = new Set(reports.stale.map(issueIdentity));
     if (project && cache === issueCache && stale.size &&
         (cache.acceptedEvidence?.get(project) ?? 0) <= listEvidence &&
         (cache.scopedIssueObservations?.get(project)?.evidence ?? 0) <= listEvidence) {
       cache.detailClosedAt ??= new Map();
-      for (const url of stale) cache.detailClosedAt.set(url, { project, evidence: detailEvidence });
+      for (const key of stale) cache.detailClosedAt.set(key, { project, evidence: detailEvidence });
       if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) =>
-        !stale.has(entry.url) || Math.max(cache.acceptedEvidence?.get(entry.projectId) ?? 0,
+        !stale.has(issueIdentity(entry)) || Math.max(cache.acceptedEvidence?.get(entry.projectId) ?? 0,
           cache.scopedIssueObservations?.get(entry.projectId)?.evidence ?? 0) > detailEvidence);
       const observation = cache.scopedIssueObservations?.get(project);
       if (observation) {
-        observation.rows = observation.rows.filter((entry) => !stale.has(entry.url));
+        observation.rows = observation.rows.filter((entry) => !stale.has(issueIdentity(entry)));
         observation.evidence = detailEvidence;
       }
       if (cache.acceptedEvidence?.get(project) === listEvidence) {
-        cache.projectEvidenceRows.set(project, (cache.projectEvidenceRows.get(project) || []).filter((entry) => !stale.has(entry.url)));
+        cache.projectEvidenceRows.set(project, (cache.projectEvidenceRows.get(project) || []).filter((entry) => !stale.has(issueIdentity(entry))));
         cache.acceptedEvidence.set(project, detailEvidence);
       }
       navBar(scope()[0]);
@@ -1096,16 +1102,17 @@ async function questionView(project, generation, target = content) {
         if (!id || (cache.acceptedEvidence?.get(id) ?? 0) > listEvidence ||
             (cache.scopedIssueObservations?.get(id)?.evidence ?? 0) > listEvidence) continue;
         cache.detailClosedAt ??= new Map();
-        cache.detailClosedAt.set(issue.url, { project: id, evidence: detailEvidence });
-        if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => entry.url !== issue.url);
+        const key = issueIdentity(issue);
+        cache.detailClosedAt.set(key, { project: id, evidence: detailEvidence });
+        if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => issueIdentity(entry) !== key);
         const observation = cache.scopedIssueObservations?.get(id);
-        if (observation) observation.rows = observation.rows.filter((entry) => entry.url !== issue.url);
+        if (observation) observation.rows = observation.rows.filter((entry) => issueIdentity(entry) !== key);
         if (cache.projectEvidenceRows?.has(id))
-          cache.projectEvidenceRows.set(id, cache.projectEvidenceRows.get(id).filter((entry) => entry.url !== issue.url));
+          cache.projectEvidenceRows.set(id, cache.projectEvidenceRows.get(id).filter((entry) => issueIdentity(entry) !== key));
       }
     }
     sources.issues = questionSource(
-      sources.issues.entries.filter((entry) => !stale.has(entry.url)),
+      sources.issues.entries.filter((entry) => !stale.has(issueIdentity(entry))),
       sources.issues.errors,
     );
     sources.coordinator = questionSource(
@@ -1113,7 +1120,13 @@ async function questionView(project, generation, target = content) {
       reports.errors,
     );
     if (!project && target === content && issueCache.revision === globalIssueRevision) {
-      const queue = { entries: [...sources.issues.entries], errors: sources.issues.errors };
+      // Keep each checkout association until project filtering is complete;
+      // the global view and badge deduplicate only when presenting them.
+      const entries = globalIssueResults
+        ? globalIssueResults.flatMap((result) => result.entries).filter((entry) =>
+            !stale.has(issueIdentity(entry)) && !resolvedIssues.has(entry.url) && !cache.completed?.has(entry.url))
+        : [...sources.issues.entries];
+      const queue = { entries, errors: sources.issues.errors };
       retainKnownIssues(issueCache, queue, globalIssueResults, globalIssueEvidence);
       retireIssueCompletions(issueCache, queue, new Set(selected.map((item) => item.id)), globalIssueEvidence);
       queue.entries = queue.entries.filter((entry) => !issueCache.completed?.has(entry.url));

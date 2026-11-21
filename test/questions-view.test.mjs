@@ -4321,3 +4321,54 @@ test("countercheck scoped shared decision sends to chosen checkout",async t=>{
  await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";await findControl(v.content,"Submit answer").onclick();await settle();
  const writes=v.sockets.flatMap(s=>s.sent);assert.ok(writes.some(r=>r.tag==="issues.setState" && r.payload.projectId==="other"));assert.deepEqual(writes.filter(r=>r.tag==="orchestration.dispatchCommand").map(r=>r.payload.threadId),["bravo"]);
 });
+test("independent740 closed URL-less sibling leaves verified open row and count",async t=>{
+ const a={...decisionIssue(88,"Closed first"),url:undefined},b={...decisionIssue(89,"Open second"),url:undefined};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?{...a,state:{category:"closed"}}:b});
+ assert.match(v.text(v.content),/Open second/);assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("independent740 B detail closes while older A listing is held",async t=>{
+ const a=decisionIssue(331,"Shared row"),b={...a,projectId:"other"},gate=Promise.withResolvers();
+ let aReads=0,bDetails=0;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>projectId==="project"?(aReads++,gate.promise):pg([b]),getScopedDetail:({projectId})=>projectId==="other"?(bDetails++,{...b,state:{category:"closed"}}):a});
+ for(const id of ["project","other"]){const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
+ assert.ok(aReads && bDetails);assert.match(v.text(v.nav),/Questions \(0\)/);
+ gate.resolve(pg([a]));await settle();await settle(); console.log("late A",v.text(v.nav),v.text(v.content));assert.match(v.text(v.nav),/Questions \(0\)/);
+});
+test("independent740 newer A positive survives held B detail closure",async t=>{
+ const a=decisionIssue(331,"Shared row"),b={...a,projectId:"other"},gate=Promise.withResolvers();
+ let aDetails=0,bDetails=0;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="other"?(bDetails++,gate.promise):(aDetails++,a)});
+ for(const id of ["other","project"]){const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
+ assert.ok(aDetails && bDetails);gate.resolve({...b,state:{category:"closed"}});await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+for (const route of ["#questions/project","#questions"]) test("reviewer URL-less detail close "+route,async t=>{
+ const a={...decisionIssue(81,"Closed missing URL"),url:undefined}, b={...decisionIssue(82,"Open missing URL"),url:undefined};
+ const v=await mountShellList(t,route,undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?{...a,state:{category:"closed"}}:b});
+ assert.match(v.text(v.content),/Open missing URL/);
+});
+test("reviewer older partial overlay missing URLs",async t=>{
+ const a={...decisionIssue(81,"First"),url:undefined}, b={...decisionIssue(82,"Second"),url:undefined};
+ const gate=Promise.withResolvers();const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a,b],[{message:"partial"}]),getScopedDetail:({key})=>key===a.key?a:b});
+ await findControl(v.content,"Refresh Questions").onclick();await settle();gate.resolve(pg([]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+});
+test("reviewer missing both keys and URLs",async t=>{
+ const a={...decisionIssue(81,"First unknown"),url:undefined,key:undefined},b={...decisionIssue(82,"Second unknown"),url:undefined,key:undefined};
+ const v=await mountShellList(t,"#questions/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg([a,b]),getScopedDetail:()=>a});
+ assert.match(v.text(v.content),/First unknown/);assert.match(v.text(v.content),/Second unknown/);
+});
+for(const partial of [false,true])test("alias checkout departure after global Questions "+partial,async t=>{
+ const a=decisionIssue(782,"Survives archive"),b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([b]),getScopedPage:({projectId})=>pg(projectId==="project"?[a]:[b],partial?[{message:"partial"}]:[]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
+ v.advance(2,true);v.href.hash="#projects";await v.refresh();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+?\)/);
+});
+
+test("late global before partial shared reopen",async t=>{
+ const a=decisionIssue(713,"Reopened shared issue"),b={...a,projectId:"other"};let closed=true;
+ const gate=Promise.withResolvers();const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:({projectId})=>pg([projectId==="project"?a:b],[{message:"incomplete"}]),getScopedDetail:({projectId})=>({...projectId==="project"?a:b,state:{category:closed?"closed":"open"}})});
+ for(const id of ["project","other"]){closed=id==="project";const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
+ gate.resolve(pg([]));await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
