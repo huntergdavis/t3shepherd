@@ -13,9 +13,10 @@ test("upgrade source check refuses missing provenance and flags changed contract
   };
   git("init", "-q");
   git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
+  const authorization = "apps/server/src/auth/RpcAuthorization.ts";
   for (const path of ["packages/contracts/src/orchestrationV2.ts", "packages/contracts/src/rpc.ts",
     "packages/contracts/src/server.ts", "apps/server/src/auth/http.ts",
-    "apps/server/src/auth/EnvironmentAuth.ts", "apps/server/src/auth/SessionStore.ts",
+    "apps/server/src/auth/EnvironmentAuth.ts", "apps/server/src/auth/SessionStore.ts", authorization,
     "apps/server/src/ws.ts", "apps/server/src/orchestration-v2/Orchestrator.ts",
     "apps/server/src/orchestration-v2/ProjectionStore.ts",
     "apps/server/src/orchestration-v2/ProviderEventIngestor.ts"]) {
@@ -29,6 +30,23 @@ test("upgrade source check refuses missing provenance and flags changed contract
   assert.equal(changed.status, 1);
   assert.match(changed.stdout, /REVIEW packages\/contracts/);
   assert.match(changed.stdout, /runtime behavior.*NOT verified/);
+  writeFileSync(join(root, authorization), "synthetic isolated dispatch authorization change\n");
+  git("add", authorization);
+  git("commit", "-qm", "change only the dispatch authorization mapping");
+  const isolated = git("rev-parse", "HEAD");
+  assert.equal(git("diff", "--name-only", sha, isolated), authorization);
+  const isolatedResult = run(root, isolated);
+  assert.equal(isolatedResult.status, 1);
+  const previousRows = new Set(changed.stdout.trim().split("\n"));
+  assert.deepEqual(isolatedResult.stdout.trim().split("\n").filter(line => !previousRows.has(line)),
+    [`REVIEW ${authorization} ${git("rev-parse", `${isolated}:${authorization}`)}`]);
+
+  git("rm", "--", authorization);
+  git("commit", "-qm", "remove required dispatch authorization source");
+  const missing = run(root, git("rev-parse", "HEAD"));
+  assert.equal(missing.status, 2);
+  assert.match(missing.stderr, /required source files/);
+
   assert.equal(run(root, "0".repeat(40)).status, 2);
   assert.equal(run(root, "main").status, 2);
 });
