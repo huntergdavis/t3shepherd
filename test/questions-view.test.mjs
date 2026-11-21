@@ -1974,6 +1974,35 @@ test("workspace updates its current lane in place and closes its shell subscript
   assert.ok(stream.closed, "leaving Workspace closes its subscription");
 });
 
+test("detached workspace callbacks cannot change the new environment's identity", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+  const oldFrame = view.workspace.querySelector("iframe");
+  const oldLink = view.workspace.querySelector("#workspace-external");
+  const listeners = new Map();
+  oldFrame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+  oldFrame.contentWindow.location.pathname = "/fixture/coordinator";
+  oldFrame.listeners.get("load")();
+  const staleNavigation = listeners.get("currententrychange");
+  view.switchEnvironment("new-env");
+  await view.refresh();
+  const frame = view.workspace.querySelector("iframe");
+  assert.notEqual(frame, oldFrame);
+  frame.contentWindow.location.pathname = "/new-env/coordinator";
+  frame.listeners.get("load")();
+  const identity = view.workspace.querySelector("#workspace-identity");
+  const link = view.workspace.querySelector("#workspace-external");
+  assert.match(view.text(identity), /Pilot Pi/);
+  const before = view.text(identity), href = link.href;
+  staleNavigation();
+  oldFrame.listeners.get("load")();
+  oldLink.listeners.get("focus")();
+  assert.equal(view.text(identity), before);
+  assert.equal(link.href, href);
+  frame.contentWindow.location.pathname = "/new-env/missing";
+  frame.listeners.get("load")();
+  assert.match(view.text(identity), /unavailable/, "current frame callbacks still update identity");
+});
+
 for (const hidden of [false, true]) {
   test(`ticket 401 revalidates pairing and clears ${hidden ? "hidden" : "open"} workspace`, async (t) => {
     const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });

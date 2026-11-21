@@ -1344,7 +1344,10 @@ function workspace(id) {
     frame.title = "T3 Code workspace";
     openLink = external("Open T3 in a tab", location.origin + route.path);
     openLink.id = "workspace-external";
+    const ownsWorkspace = () => workspacePanel.querySelector("iframe") === frame &&
+      workspacePanel.querySelector("#workspace-external") === openLink;
     const syncLink = (committed = false) => {
+      if (!ownsWorkspace()) return;
       const live = liveWorkspacePath(frame);
       if (frame.dataset.pendingPath && !committed) {
         showWorkspaceIdentity(null);
@@ -1356,6 +1359,7 @@ function workspace(id) {
       showWorkspaceIdentity(canTrackWorkspace(frame) ? live : null);
     };
     frame.addEventListener("load", () => {
+      if (!ownsWorkspace()) return;
       syncLink(true);
       if (!liveWorkspacePath(frame)) return;
       // Same-document T3 navigation does not fire the iframe's load event.
