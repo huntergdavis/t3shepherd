@@ -905,7 +905,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -940,9 +940,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json({ answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await holdDecisionClaim; return Response.json({ lease: "fixture" }); }
     if (path === "/desk/api/decision/release" && decisionFixture) return Response.json({ released: true });
-    if (path === "/desk/api/role" && holdCreate) {
+    if (path === "/desk/api/role" && (holdCreate || trackRoles)) {
       const payload = JSON.parse(options.body);
       roleAssignments.push(payload);
+      if (holdRole) await holdRole();
       if (!payload.ifVacant || !roles.some((r) => r.project === payload.project && r.role.toLowerCase() === payload.role.toLowerCase()))
         roles.push({ project: payload.project, role: payload.role, thread: payload.thread });
       return Response.json({ saved: true });
@@ -1112,6 +1113,92 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
+});
+
+test("manual role assignment fails closed during shell invalidation", async (t) => {
+  const view = await mountShellList(t, "#projects/project", undefined, { trackRoles: true });
+  const role = view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator");
+  const select = view.content.querySelector("select");
+  role.value = "Coordinator";
+  select.value = "worker";
+  const assign = findControl(view.content, "Assign role");
+  view.switchEnvironment("B");
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  assert.equal(assign.disabled, true);
+  await assign.onclick();
+  assert.deepEqual(view.roleAssignments, []);
+});
+
+test("manual role assignment works when verified and does not refresh after a stale receipt", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    trackRoles: true, holdRole: () => { started.resolve(); return held.promise; },
+  });
+  view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator").value = "Coordinator";
+  view.content.querySelector("select").value = "worker";
+  const assign = findControl(view.content, "Assign role").onclick();
+  await started.promise;
+  assert.deepEqual(view.roleAssignments, [{ project: "project", role: "Coordinator", thread: "worker" }]);
+  view.href.hash = "#play";
+  await view.refresh();
+  const heading = view.content.querySelector("h1");
+  held.resolve();
+  await assign;
+  assert.equal(view.content.querySelector("h1"), heading);
+  assert.equal(heading.textContent, "Play");
+});
+
+test("a second pagehide cancels an older persisted restore continuation", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    holdBootstrap: () => { if (hold) { started.resolve(); return held.promise; } },
+  });
+  view.events.get("pagehide")({ persisted: true });
+  hold = true;
+  view.events.get("pageshow")({ persisted: true });
+  await started.promise;
+  view.events.get("pagehide")({ persisted: true });
+  const socketsBefore = view.sockets.length;
+  hold = false;
+  held.resolve();
+  await settle(); await settle();
+  assert.equal(view.sockets.length, socketsBefore);
+  view.events.get("pageshow")({ persisted: true });
+  await settle(); await settle(); await settle();
+  assert.equal(view.sockets.length, socketsBefore + 1);
+});
+
+test("a detached team setup handler cannot start work in a replacement environment", async (t) => {
+  const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+    .map((role) => ({ project: "project", role, thread: "existing-" + role }));
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" }, holdCreate: () => {},
+  });
+  const oldSetup = findControl(view.content, "Set up missing team roles");
+  view.switchEnvironment("B");
+  await view.refresh();
+  const before = view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "thread.create").length;
+  await oldSetup.onclick();
+  assert.deepEqual(view.roleAssignments, []);
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "thread.create").length, before);
+});
+
+test("team setup reports a paused same-environment create rather than silently stopping", async (t) => {
+  const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+    .map((role) => ({ project: "project", role, thread: "existing-" + role }));
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" },
+    holdCreate: () => { started.resolve(); return held.promise; },
+  });
+  const pending = findControl(view.content, "Set up missing team roles").onclick();
+  await started.promise;
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  held.resolve();
+  await pending;
+  assert.deepEqual(view.roleAssignments, []);
+  assert.match(view.notice.textContent, /Team setup paused.*review and retry/);
 });
 
 for (const delayed of ["ticket", "receipt"]) {

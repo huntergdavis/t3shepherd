@@ -1353,6 +1353,7 @@ function projects(selected) {
     if (ts.length) {
       const role = input("Role, e.g. Coordinator");
       const select = tag("select");
+      const assignmentEnvironment = state.env.environmentId;
       select.setAttribute("aria-label", "Role thread");
       for (const t of ts) {
         const o = tag("option", t.title);
@@ -1360,20 +1361,31 @@ function projects(selected) {
         select.append(o);
       }
       select.dataset.initialValue = select.value;
+      const canAssign = () => generation === version && state?.env.environmentId === assignmentEnvironment &&
+        boundaryVerified && boundaryReads === 0 && agents.contains(assign);
+      const assign = action("Assign role", async () => {
+        if (!canAssign()) return;
+        const epoch = nextBoundaryRead;
+        try {
+          await api("/desk/api/role", { project: p.id, role: role.value.trim(), thread: select.value });
+          if (canAssign() && epoch === nextBoundaryRead) await refresh();
+        } catch (error) {
+          if (canAssign() && epoch === nextBoundaryRead) throw error;
+        }
+      });
+      const updateAssign = () => {
+        assign.dataset.verificationBlocked = String(!canAssign());
+        assign.disabled = !canAssign() || assign.dataset.actionPending === "true";
+      };
       agents.append(
         row(
           role,
           select,
-          action("Assign role", async () => {
-            await api("/desk/api/role", {
-              project: p.id,
-              role: role.value.trim(),
-              thread: select.value,
-            });
-            await refresh();
-          }),
+          assign,
         ),
       );
+      updateAssign();
+      questionRevalidators.add({ invalidate: updateAssign, revalidate: updateAssign });
     }
     const setup = tag("div");
     agents.append(setup);
@@ -1397,10 +1409,12 @@ function projects(selected) {
         ),
     );
     if (missing.length && modelSelection) {
+      const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
       const setupButton = action("Set up missing team roles", async () => {
-          const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead;
+          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !content.contains(setupButton)) return;
+          const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
           const requireSetup = () => {
-            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !setup.contains(setupButton))
+            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !content.contains(setupButton))
               throw new Error("Environment or team setup changed. Review the project and try again.");
           };
           try {
@@ -1440,6 +1454,8 @@ function projects(selected) {
           await refresh();
           } catch (error) {
             if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
+            if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && content.contains(setupButton))
+              feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
           }
         });
       setup.append(setupButton);
@@ -1994,12 +2010,13 @@ async function refresh(snapshot) {
   }
 }
 window.addEventListener("hashchange", () => refresh());
-window.addEventListener("pagehide", () => { ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
+let pageLifecycleEpoch = 0;
+window.addEventListener("pagehide", () => { ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
 window.addEventListener("pageshow", (event) => {
   if (!event.persisted || !state) return;
-  const generation = version;
+  const generation = version, lifecycle = ++pageLifecycleEpoch;
   retryBoundary().catch(() => {}).finally(() => {
-    if (generation !== version) return;
+    if (generation !== version || lifecycle !== pageLifecycleEpoch) return;
     if (isShellView(scope()[0])) startShellUpdates(generation);
     resumeStatusPolling?.();
   });
