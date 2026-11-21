@@ -74,16 +74,18 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
   if (!columns.has("send_attempted")) db.exec("ALTER TABLE approvals ADD COLUMN send_attempted INTEGER");
   db.exec(`CREATE INDEX IF NOT EXISTS approvals_attempt_events ON approvals(attempt, id);
     CREATE INDEX IF NOT EXISTS approvals_request_events ON approvals(project,thread,request,id);`);
-  // Recovery is append-only. An old intent with no send flag predates the
-  // durable boundary and cannot establish that the command was never sent.
+  // Recovery is append-only. Before the durable send flag, even a terminal
+  // failure could mean the command reached T3 and only its receipt was lost.
   db.prepare(`INSERT INTO approvals(decided_at,actor,source,environment_id,environment_verified,send_attempted,
       project,thread,request,decision,outcome,attempt,detail)
     SELECT ?,a.actor,a.source,a.environment_id,a.environment_verified,a.send_attempted,
       a.project,a.thread,a.request,a.decision,
       CASE WHEN a.send_attempted=0 THEN 'failed' ELSE 'dispatch-unknown' END,a.attempt,
       CASE WHEN a.send_attempted=0 THEN 'Desk restarted before sending the decision.'
+        WHEN a.outcome='failed' THEN 'The historical decision has no send evidence. Check the request in T3 Workspace.'
         ELSE 'The desk stopped without confirmation. Check the request in T3 Workspace before taking action.' END
-    FROM approvals a WHERE a.outcome IN ('dispatching','send-pending') AND a.attempt IS NOT NULL
+    FROM approvals a WHERE a.attempt IS NOT NULL
+      AND (a.outcome IN ('dispatching','send-pending') OR (a.outcome='failed' AND a.send_attempted IS NULL))
       AND a.id=(SELECT MAX(b.id) FROM approvals b WHERE b.attempt=a.attempt)`).run(now());
   const unresolved = db.prepare(`SELECT a.attempt FROM approvals a WHERE a.project=? AND a.thread=? AND a.request=?
       AND (a.environment_id=? OR a.environment_id IS NULL)

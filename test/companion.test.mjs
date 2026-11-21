@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { requestsFor } from "../public/t3.js";
 import { approvalSnapshot, matchApproval } from "../public/native-approval.js";
+import { APPROVAL_SCHEMA } from "../approvals.mjs";
 
 test("server recovers an old interrupted evidence backfill once and preserves later clears", async () => {
   const dir = await mkdtemp(path.join(process.cwd(), ".migration-integration-"));
@@ -218,6 +219,14 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   prior.exec("CREATE TABLE decisions(issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER, content TEXT, delivery_started INTEGER NOT NULL DEFAULT 0)");
   prior.prepare("INSERT INTO decisions(issue,answer,content,delivery_started) VALUES(?,?,?,?)").run("legacy-issue", "legacy answer", JSON.stringify(["previous title", "previous body"]), 1);
   prior.prepare("INSERT INTO decisions(issue,answer,content,delivery_started) VALUES(?,?,?,?)").run("legacy-unstarted", "legacy answer", JSON.stringify(["previous title", "previous body"]), 0);
+  prior.exec(APPROVAL_SCHEMA.replace(/^  (?:environment_id|environment_verified|send_attempted).*\n/gm, ""));
+  const legacyAudit = prior.prepare(`INSERT INTO approvals(decided_at,actor,source,project,thread,request,decision,outcome,attempt,detail)
+    VALUES('old','owner-desk-session','desk-approval','p','original',?,?,?,?,?)`);
+  for (const decision of ["accept", "decline"]) {
+    const id = `legacy-${decision}`;
+    legacyAudit.run(id, decision, "dispatching", id, null);
+    legacyAudit.run(id, decision, "failed", id, "T3 is unavailable for approvals.");
+  }
   prior.close();
   const mockSocket = "data:text/javascript;base64," + Buffer.from(`
     globalThis.WebSocket = class {
@@ -488,15 +497,24 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       } finally { disk.close(); }
     }
     assert.deepEqual(ownerFrames.map(frame => frame.decision), ["accept", "decline"]);
+    function reviewApproval(requestId, decision) {
+      request.id = card.requestId = requestId;
+      const reviewedCard = createHash("sha256").update(approvalSnapshot(matchApproval(ownerProjection("original"), {
+        projectId: "p", threadId: "original", requestId,
+      }))).digest("hex");
+      return { threadId: "original", requestId, decision,
+        expectedEnvironmentId: envId, expectedProjectId: "p", reviewedCard };
+    }
+    for (const decision of ["accept", "decline"]) {
+      const retry = await approval(reviewApproval(`legacy-${decision}`, decision), { origin });
+      assert.equal(retry.status, 400);
+      assert.match((await retry.json()).error, /prior decision may have been sent/);
+    }
+    assert.equal(ownerFrames.length, 2, "legacy unknown failures cannot send a fresh decision");
     for (const stage of ["projection", "decision"]) {
       for (const decision of ["accept", "decline"]) {
         const requestId = `crash-${stage}-${decision}`;
-        request.id = card.requestId = requestId;
-        const fingerprint = createHash("sha256").update(approvalSnapshot(matchApproval(ownerProjection("original"), {
-          projectId: "p", threadId: "original", requestId,
-        }))).digest("hex");
-        const fields = { threadId: "original", requestId, decision,
-          expectedEnvironmentId: envId, expectedProjectId: "p", reviewedCard: fingerprint };
+        const fields = reviewApproval(requestId, decision);
         const gate = { stage, started: Promise.withResolvers(), release: Promise.withResolvers() };
         approvalGate = gate;
         const before = ownerFrames.length;
@@ -531,6 +549,18 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         assert.equal(ownerFrames.length, before + 1, "recovery never replays a possible send");
       }
     }
+    const recoveredAudit = new DatabaseSync(path.join(dir, "roles.db"), { readOnly: true });
+    try {
+      for (const decision of ["accept", "decline"]) {
+        const rows = recoveredAudit.prepare(`SELECT outcome,decided_at,send_attempted,environment_id,detail
+          FROM approvals WHERE attempt=? ORDER BY id`).all(`legacy-${decision}`);
+        assert.deepEqual(rows.map(row => [row.outcome, row.send_attempted, row.environment_id]),
+          [["dispatching", null, null], ["failed", null, null], ["dispatch-unknown", null, null]]);
+        assert.equal(rows[0].decided_at, "old");
+        assert.equal(rows[1].decided_at, "old");
+        assert.equal(rows[1].detail, "T3 is unavailable for approvals.");
+      }
+    } finally { recoveredAudit.close(); }
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
         method: "POST",
@@ -631,7 +661,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       lookup.stdout.on("data", (data) => { stdout += data; }); lookup.stderr.on("data", (data) => { stderr += data; });
       lookup.stdin.end(queries.join("\n") + "\n");
       const [exitCode] = await once(lookup, "close"); assert.equal(exitCode, 0, stderr);
-      return stdout.trim().split("\n").map((line) => JSON.parse(JSON.parse(line).result.content[0].text).map((r) => r.thread));
+      return stdout.trim().split("\n").map((line) => {
+        const response = JSON.parse(line);
+        assert.ok(response.result?.content, `team directory response in ${envId}: ${line}`);
+        return JSON.parse(response.result.content[0].text).map((r) => r.thread);
+      });
     }
     const results = await teamLookup();
     assert.deepEqual(results, [
