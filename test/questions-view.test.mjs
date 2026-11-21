@@ -699,7 +699,7 @@ function pullRequestsExit(request) {
   return {
     _tag: "Exit",
     requestId: request.id,
-    exit: { _tag: "Success", value: { entries: [], errors: [] } },
+    exit: { _tag: "Success", value: { entries: [], errors: [], providers: [{ configured: true }] } },
   };
 }
 
@@ -723,8 +723,8 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap } = {}) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [] } = {}) {
+  t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
   let view;
@@ -749,6 +749,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     }
     if (path === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
+    if (path === "/desk/api/status" && getStatus) return getStatus();
     if (path === "/api/orchestration/threads/worker" && pendingRequest) {
       const projection = { thread, runtimeRequests: [pendingRequest], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
@@ -764,6 +765,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
         snapshotSequence: sequence,
         projects: [
           { ...project, archivedAt },
+          ...extraProjects,
           ...(getWork ? [{ id: "other", title: "Other project" }] : []),
         ],
         threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }],
@@ -932,6 +934,36 @@ test("manual Refresh keeps a choice made while its bootstrap read is pending", a
   assert.ok(view.content.querySelectorAll("input").includes(choice));
   assert.equal(choice.checked, true);
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
+});
+
+test("manual Refresh applies an environment switch even if the user edits during its pending read", async (t) => {
+  const pending = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? pending.promise : undefined });
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: false, defaultChecked: false });
+  view.content.append(choice);
+  hold = true;
+  const refresh = findControl(view.content, "Refresh").onclick();
+  await settle();
+  choice.checked = true;
+  view.switchEnvironment("new-env");
+  hold = false;
+  pending.resolve();
+  await refresh;
+  assert.equal(view.content.querySelectorAll("input").includes(choice), false);
+});
+
+test("shell update checks an environment change even when a choice is already dirty", async (t) => {
+  const view = await mountShellList(t, "#projects");
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: true, defaultChecked: false });
+  view.content.append(choice);
+  view.switchEnvironment("new-env");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.equal(view.content.querySelectorAll("input").includes(choice), false);
 });
 
 test("manual Projects Refresh preserves an unsent choice and exposes explicit discard", async (t) => {
@@ -1123,6 +1155,13 @@ test("Projects resolves deferred coordinator input in the navigation without blo
   assert.match(view.text(view.nav), /Questions \(1\+\)/);
 });
 
+test("Questions route resolves a deferred native request count", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
+  const view = await mountShellList(t, "#questions/project", undefined, { pendingRequest });
+  await settle();
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+});
+
 test("Projects badge includes unbound worker requests and marks failed verification as partial", async (t) => {
   const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
   const view = await mountShellList(t, "#projects", undefined, {
@@ -1156,6 +1195,55 @@ test("generic OpenCode exposes only its Go-specific windows in the Go card", asy
   await settle();
   assert.match(view.text(), /Go weekly: 43% used · providers: opencode-go/);
   assert.doesNotMatch(view.text(), /Other: 9%/);
+});
+
+test("a pending request that loses its response capability cannot dispatch from its old form", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const turnItems = [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }];
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (projection) => delay ? held.promise : Response.json({ projection: { ...projection, turnItems } }),
+  });
+  const oldSubmit = findControl(view.content, "Submit answer");
+  assert.ok(oldSubmit);
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(oldSubmit.disabled, true);
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [{ ...pendingRequest, responseCapability: undefined }], turnItems } }));
+  await retry;
+  assert.equal(findControl(view.content, "Submit answer"), undefined);
+  assert.match(view.text(), /Open the request in T3/);
+  await oldSubmit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((request) => request.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("a changed field schema discards incompatible drafts, retains unchanged fields and cannot send the old form", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const original = [{ id: "same", question: "Same?" }, { id: "changed", question: "Before?" }];
+  const updated = [original[0], { id: "changed", question: "After?" }];
+  const projection = (thread, fields) => ({ thread, runtimeRequests: [pendingRequest], turnItems: [{ type: "user_input_request", requestId: "q", questions: fields }] });
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (initial) => delay ? held.promise : Response.json({ projection: projection(initial.thread, original) }),
+  });
+  const oldSubmit = findControl(view.content, "Submit answer");
+  const drafts = view.content.querySelectorAll("input").filter((input) => input.placeholder === "Your answer");
+  drafts[0].value = "compatible";
+  drafts[1].value = "obsolete";
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  held.resolve(Response.json({ projection: projection({ id: "worker", projectId: "project" }, updated) }));
+  await retry;
+  const newDrafts = view.content.querySelectorAll("input").filter((input) => input.placeholder === "Your answer");
+  assert.equal(newDrafts[0].value, "compatible");
+  assert.equal(newDrafts[1].value, "");
+  assert.match(view.text(), /After\?/);
+  await oldSubmit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((request) => request.tag === "orchestration.dispatchCommand").length, 0);
 });
 
 test("native answer draft remains disabled through timed-out verification", async (t) => {
@@ -1235,6 +1323,30 @@ test("Projects reports an unavailable workspace measurement instead of perpetual
   const view = await mountShellList(t, "#projects/project");
   assert.match(view.text(), /Project size unavailable/);
   assert.doesNotMatch(view.text(), /Calculating workspace disk use/);
+});
+
+test("host status updates every same-root card and rejects out-of-order or foreign-environment replies", async (t) => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), foreign = Promise.withResolvers();
+  const requests = [first, second, foreign];
+  const root = "/workspace/fixture-root";
+  const view = await mountShellList(t, "#projects", undefined, {
+    getStatus: () => requests.shift().promise,
+    workspaceUsage: { pending: false, bytes: 1024, checkedAt: Date.now() },
+    extraProjects: [{ id: "p2", title: "Second", workspaceRoot: root, workspaceUsage: { pending: false, bytes: 1024, checkedAt: Date.now() } }],
+  });
+  const status = (env, bytes) => Response.json({ environmentId: env, host: { name: "fixture", history: [] }, workspaceUsage: { [root]: { pending: false, bytes, checkedAt: Date.now() } } });
+  await view.tick(15000);
+  await view.tick(15000);
+  second.resolve(status("fixture", 12288));
+  await settle();
+  assert.equal((view.text().match(/12\.0 KiB allocated/g) || []).length, 2);
+  first.resolve(status("fixture", 4096));
+  await settle();
+  assert.equal((view.text().match(/12\.0 KiB allocated/g) || []).length, 2);
+  await view.tick(15000);
+  foreign.resolve(status("other", 888 * 1024));
+  await settle();
+  assert.doesNotMatch(view.text(), /888\.0 KiB/);
 });
 
 test("Projects host charts report actual sampled values", async (t) => {
@@ -1848,6 +1960,7 @@ function projectWorkPage(projectId, title, error) {
     entries: title ? [{ projectId, number: 7, title, url: "https://example.test/work/7" }] : [],
     errors: error ? [{ message: error }] : [],
     trackers: [{ tracker: "github", configured: true }],
+    providers: [{ configured: true }],
   };
 }
 
@@ -1866,6 +1979,16 @@ test("missing issue tracker coverage retains prior rows and reports unavailable"
   await view.tick(500);
   assert.match(view.text(), /Issue tracker coverage unavailable/);
   assert.match(view.text(), /Known issue/);
+});
+
+test("missing PR provider coverage does not display a false empty result", async (t) => {
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getWork(tag, id) {
+      if (tag === "pullRequests.list") return { entries: [], errors: [], providers: [] };
+      return projectWorkPage(id, "Known issue");
+    },
+  });
+  assert.match(view.text(), /Pull request provider coverage unavailable/);
 });
 
 test("Projects keeps issue and PR rows during a snapshot refresh and a failure, then replaces them on recovery", async (t) => {

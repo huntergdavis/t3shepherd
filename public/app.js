@@ -28,6 +28,7 @@ let state,
 let issueCache = {};
 const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
+let pendingQuestionFocus;
 const issueQuestions = (project) =>
   (issueCache.queue?.entries || []).filter(
     (i) => !project || i.projectId === project,
@@ -482,6 +483,25 @@ async function questionView(project, generation, target = content) {
   const resolvedIssues = new Set();
   const answeredRequests = new Set();
   const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
+  const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.fields || []]);
+  function captureDraft(panel) {
+    return new Map([...panel.querySelectorAll("fieldset")].map((box) => [box.dataset.fieldSignature,
+      [...box.querySelectorAll("input")].map((field) => ({ type: field.type, value: field.value, checked: field.checked }))]));
+  }
+  function restoreDraft(panel, draft) {
+    if (!draft) return;
+    for (const box of panel.querySelectorAll("fieldset")) {
+      const saved = draft.get(box.dataset.fieldSignature);
+      if (!saved) continue;
+      [...box.querySelectorAll("input")].forEach((field, index) => {
+        const prior = saved[index];
+        if (!prior || prior.type !== field.type) return;
+        if (["radio", "checkbox"].includes(field.type)) {
+          if (prior.value === field.value) field.checked = prior.checked;
+        } else field.value = prior.value;
+      });
+    }
+  }
   let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
@@ -508,8 +528,10 @@ async function questionView(project, generation, target = content) {
     );
     for (const { key, entry, source, reports } of rows) {
       const previous = cards.get(key);
-      let focusLink;
-      if (previous && previous.initiallyUnverified && !entry.unverified) {
+      let focusLink, draft;
+      const shapeChanged = previous && source === "native" && !entry.unverified && sources.native.status !== "loading" && previous.shape !== requestShape(entry);
+      if (previous && ((previous.initiallyUnverified && !entry.unverified) || shapeChanged)) {
+        if (shapeChanged) draft = captureDraft(previous.panel);
         const active = document.activeElement;
         if (previous.panel.contains(active) && active?.matches?.("a"))
           focusLink = { href: active.getAttribute("href"), text: active.textContent };
@@ -521,10 +543,13 @@ async function questionView(project, generation, target = content) {
         const attribution = tag("div");
         panel.append(attribution);
         if (source === "native") {
+          panel.dataset.nativeKey = key;
+          const shape = requestShape(entry);
           const canRespond = () => sources.native.status !== "loading" &&
-            sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified);
+            sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified && requestShape(current) === shape && (current.approval || (!current.nativeOnly && current.fields?.length)));
           nativeQuestionCard(entry, panel, () => answerRecorded(entry), canRespond);
-          cards.set(key, { panel, attribution, initiallyUnverified: Boolean(entry.unverified) });
+          restoreDraft(panel, draft);
+          cards.set(key, { panel, attribution, initiallyUnverified: Boolean(entry.unverified), shape });
         } else {
           const heading = tag("h2", entry.title.slice("[Owner decision] ".length));
           panel.append(
@@ -546,13 +571,24 @@ async function questionView(project, generation, target = content) {
       }
       const card = cards.get(key);
       if (source === "native") {
-        const verified = sources.native.status !== "loading" && !entry.unverified;
+        const verified = sources.native.status !== "loading" && !entry.unverified && card.shape === requestShape(entry);
+        const actionable = verified && (entry.approval || (!entry.nativeOnly && entry.fields?.length));
         for (const button of card.panel.querySelectorAll("[data-native-response]")) {
-          button.dataset.verificationBlocked = String(!verified);
-          button.disabled = !verified || button.dataset.actionPending === "true";
+          if (!actionable && document.activeElement === button) card.focusResponse = button.textContent;
+          button.dataset.verificationBlocked = String(!actionable);
+          button.disabled = !actionable || button.dataset.actionPending === "true";
+          if (actionable && card.focusResponse === button.textContent) {
+            if (document.activeElement === document.body) button.focus();
+            card.focusResponse = null;
+          }
         }
         const marker = card.panel.querySelector("[data-native-verification]");
         if (marker) { marker.hidden = verified; marker.textContent = verified ? "" : "Request not verified"; }
+        if (actionable && pendingQuestionFocus?.generation === generation && pendingQuestionFocus.key === key) {
+          const candidate = [...card.panel.querySelectorAll("button")].find((button) => button.textContent === pendingQuestionFocus.text && !button.disabled);
+          if (candidate && document.activeElement === document.body) candidate.focus();
+          if (candidate || document.activeElement !== document.body) pendingQuestionFocus = null;
+        }
       }
       if (card.review) card.review.hidden = sources.coordinator.status === "loading";
       const reportKey = JSON.stringify(reports);
@@ -902,6 +938,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   const fields = [];
   for (const field of q.fields) {
     const box = tag("fieldset");
+    box.dataset.fieldSignature = JSON.stringify(field);
     box.append(tag("legend", field.question));
     const choices = [];
     for (const o of field.options || []) {
@@ -1034,13 +1071,16 @@ function projects(selected) {
   hostPanel.append(tag("p", host.name), hostGrid);
   content.append(hostPanel);
   const generation = version;
+  let statusSequence = 0;
   clearInterval(hostTimer);
   hostTimer = setInterval(async () => {
+    const request = ++statusSequence;
     try {
       const next = await api("/desk/api/status");
-      if (generation === version && scope()[0] === "projects") {
+      if (generation === version && request === statusSequence && scope()[0] === "projects" && next.environmentId === state.env.environmentId) {
         updateHost(next.host);
-        for (const [dir, node] of usageNodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
+        for (const [dir, nodes] of usageNodes)
+          for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
       }
     } catch { /* Keep the last sample and its timestamp visible. */ }
   }, 15000);
@@ -1115,7 +1155,10 @@ function projects(selected) {
     const backlog = accordion(p.id + ":backlog", "Backlog", true);
     project.append(agents, disk, questions, projectMemory, backlog);
     const usage = tag("p", workspaceUsageLabel(p.workspaceUsage), "muted");
-    if (p.workspaceRoot) usageNodes.set(p.workspaceRoot, usage);
+    if (p.workspaceRoot) {
+      if (!usageNodes.has(p.workspaceRoot)) usageNodes.set(p.workspaceRoot, []);
+      usageNodes.get(p.workspaceRoot).push(usage);
+    }
     disk.append(tag("p", p.workspaceRoot || "Workspace path unavailable."),
       tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " + new Date(p.workspaceDisk.sampledAt).toLocaleTimeString() : "Filesystem space unavailable.", "meta"),
       usage);
@@ -1499,7 +1542,7 @@ function pairing() {
   );
 }
 let stopShell, shellTimer, shellPause, shellRefreshButton;
-let shellGeneration = 0, shellDirty = false, shellReading = false;
+let shellGeneration = 0, shellDirty = false, shellReading = false, shellBoundaryCheckNeeded = false;
 
 function isShellView(view) {
   return view === "inbox" || view === "projects";
@@ -1524,6 +1567,7 @@ function stopShellUpdates() {
   clearTimeout(shellTimer);
   shellTimer = null;
   shellDirty = false;
+  shellBoundaryCheckNeeded = false;
 }
 
 function startShellUpdates(generation) {
@@ -1532,6 +1576,7 @@ function startShellUpdates(generation) {
     // A full snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
+    shellBoundaryCheckNeeded = true;
     scheduleShellRefresh();
   });
   scheduleShellRefresh();
@@ -1546,23 +1591,27 @@ function shellRefreshBlocked() {
 
 function scheduleShellRefresh(delay = 500) {
   if (shellGeneration !== version || !isShellView(scope()[0])) return;
-  if (shellRefreshBlocked() || !shellDirty || shellTimer || shellReading) return;
+  const blocked = shellRefreshBlocked();
+  if ((blocked && !shellBoundaryCheckNeeded) || !shellDirty || shellTimer || shellReading) return;
   shellTimer = setTimeout(async () => {
     shellTimer = null;
-    if (shellGeneration !== version || !isShellView(scope()[0]) || shellRefreshBlocked()) return;
+    if (shellGeneration !== version || !isShellView(scope()[0]) || (shellRefreshBlocked() && !shellBoundaryCheckNeeded)) return;
     const generation = version;
+    shellBoundaryCheckNeeded = false;
     shellDirty = false;
     shellReading = true;
     try {
       const next = await readDesk({ deferQuestions: ["inbox", "projects"].includes(scope()[0]) });
       if (generation !== version) return;
+      if (!next || next.env.environmentId !== state?.env.environmentId) {
+        await refresh(next);
+        return;
+      }
       if (shellEditorBusy()) {
         shellDirty = true;
         return;
       }
-      if (!next || next.env.environmentId !== state?.env.environmentId ||
-          next.sequence !== state?.sequence)
-        await refresh(next);
+      if (next.sequence !== state?.sequence) await refresh(next);
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) shellDirty = true;
@@ -1601,7 +1650,10 @@ async function refresh(snapshot) {
     const focusedLink = view === "projects" && content.contains(document.activeElement) && document.activeElement?.matches?.("a")
       ? { href: document.activeElement.getAttribute("href"), text: document.activeElement.textContent } : null;
     const focusedButton = view === "projects" && content.contains(document.activeElement) && document.activeElement?.matches?.("button")
-      ? { text: document.activeElement.textContent, section: document.activeElement.closest?.("details")?.dataset?.dashboardKey } : null;
+      ? { text: document.activeElement.textContent, section: document.activeElement.closest?.("details")?.dataset?.dashboardKey,
+          questionKey: document.activeElement.closest?.("article")?.dataset?.nativeKey } : null;
+    pendingQuestionFocus = focusedButton?.questionKey && next.env.environmentId === state?.env.environmentId
+      ? { generation, key: focusedButton.questionKey, text: focusedButton.text } : null;
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
       projectWorkCache.clear();
@@ -1626,6 +1678,25 @@ async function refresh(snapshot) {
       );
       shellPause.hidden = true;
       content.append(shellPause);
+    }
+    if (["inbox", "projects", "questions"].includes(view)) {
+      if (view === "inbox") performance.mark("inbox-ready");
+      if (state.loadQuestions)
+        state
+          .loadQuestions()
+          .then((result) => {
+            if (generation !== version) return;
+            state.questions = result.entries;
+            state.questionErrors = result.errors;
+            state.loadQuestions = null;
+            const asking = new Set(result.entries.map((q) => q.thread.id));
+            for (const a of content.querySelectorAll("[data-question-thread]"))
+              a.hidden = !asking.has(a.dataset.questionThread);
+            navBar(view);
+          })
+          .catch((error) => {
+            if (generation === version) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
+          });
     }
     if (view === "questions") return await questionView(id, generation);
     let issueUpdate;
@@ -1664,35 +1735,12 @@ async function refresh(snapshot) {
           : tag("p", "Play has no configured game address."),
       );
     } else inbox();
-    if (view === "inbox" || view === "projects") {
-      if (view === "inbox") performance.mark("inbox-ready");
-      if (state.loadQuestions)
-        state
-          .loadQuestions()
-          .then((result) => {
-            if (generation !== version) return;
-            state.questions = result.entries;
-            state.questionErrors = result.errors;
-            state.loadQuestions = null;
-            const asking = new Set(result.entries.map((q) => q.thread.id));
-            for (const a of content.querySelectorAll("[data-question-thread]"))
-              a.hidden = !asking.has(a.dataset.questionThread);
-            navBar(view);
-          })
-          .catch((error) => {
-            if (generation === version) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
-          });
-    }
     if (view !== "workspace" && view !== "memory") {
       const button = action("Refresh", () => {
-        if (isShellView(view) && shellEditorBusy(button)) {
-          shellDirty = true;
-          shellRefreshBlocked();
-          return;
-        }
         const current = version;
         return readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) }).then((next) => {
           if (current !== version) return;
+          if (!next || next.env.environmentId !== state?.env.environmentId) return refresh(next);
           if (isShellView(view) && shellEditorBusy(button)) {
             shellDirty = true;
             shellRefreshBlocked();

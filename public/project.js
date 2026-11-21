@@ -154,7 +154,9 @@ export async function projectWork(id, issuesAvailable = true) {
           limit: 25,
         });
         const missingTrackers = tag === "issues.list" && !page.trackers?.length
-          ? ["Issue tracker coverage unavailable."] : [];
+          ? ["Issue tracker coverage unavailable."]
+          : tag === "pullRequests.list" && !page.providers?.length
+          ? ["Pull request provider coverage unavailable."] : [];
         const unavailable = (page.trackers || page.providers || [])
           .filter((p) => !p.configured)
           .map((p) => p.detail || "Account unavailable.");

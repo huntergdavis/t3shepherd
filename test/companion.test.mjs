@@ -31,6 +31,7 @@ test("a question keeps its originating thread and offers only pending input requ
 test("proxy preserves sign-in and limits framing; roles require the paired owner and persist independently", async () => {
   let envId = "pilot-environment";
   let workspaceRoot = "/nonexistent-project-a";
+  let switchDuringShell = false;
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -48,8 +49,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       return;
     }
     if (req.url === "/api/orchestration/shell") {
-      res.end(
-        JSON.stringify({
+      const shell = JSON.stringify({
           projects: [
             {
               id: "p",
@@ -61,8 +61,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
               },
             },
           ],
-        }),
-      );
+        });
+      if (switchDuringShell) {
+        switchDuringShell = false;
+        setTimeout(() => { envId = "other-environment"; res.end(shell); }, 30);
+      } else res.end(shell);
       return;
     }
     if (req.url.startsWith("/api/orchestration/threads/")) {
@@ -153,6 +156,9 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       200,
     );
+    switchDuringShell = true;
+    assert.equal((await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).status, 503);
+    envId = "pilot-environment";
     const beforeSwitch = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
     assert.ok(Object.hasOwn(beforeSwitch.workspaceUsage, "/nonexistent-project-a"));
     envId = "other-environment";

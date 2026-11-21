@@ -175,6 +175,11 @@ async function api(req, res, route) {
     if (!response.ok)
       fail(response.status, "T3 project access is unavailable.");
     const shell = await response.json();
+    // Fail closed if the configured upstream changes during the shell read.
+    // The descriptor and shell endpoints do not provide a shared revision token.
+    const afterShell = await descriptor(true);
+    if (afterShell.environmentId !== environment.environmentId)
+      fail(503, "T3 environment changed during the project read. Retry.");
     if (workspaceUsageEnvironment !== environment.environmentId) {
       workspaceUsage = new Map();
       workspaceUsageEnvironment = environment.environmentId;
@@ -194,6 +199,7 @@ async function api(req, res, route) {
         repo?.canonicalKey ?? null,
       );
     }
+    desk.environmentId = environment.environmentId;
     desk.workspaceUsage = Object.fromEntries([...workspaceUsage].filter(([root]) => activeRoots.has(root)));
     if (route === "status") return json(res, desk);
     return json(res, {
