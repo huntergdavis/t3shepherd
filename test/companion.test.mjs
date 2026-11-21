@@ -95,8 +95,8 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   });
   installBoundWebSocket(upstream, () => ({
     environment: { environmentId: backend.noEnvironment ? undefined : backend.id, orchestrationProtocolVersion: 2, capabilities: {} },
-    settings: { providerInstances: { shared: { driver: "pi", displayName: backend.name } } },
-    shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot", marker: backend.id, repositoryIdentity: { displayName: "test/pilot", canonicalKey: "github.com/test/pilot" } }], threads: [{ id: "t", projectId: "p", providerInstanceId: "shared" }] },
+    settings: { providerInstances: backend.instances ?? { shared: { driver: "pi", displayName: backend.name } } },
+    shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot", marker: backend.id, repositoryIdentity: { displayName: "test/pilot", canonicalKey: "github.com/test/pilot" } }], threads: [{ id: "t", projectId: "p", providerInstanceId: backend.providerId ?? "shared" }] },
     gate: backend.gate,
     onConfig: backend.onConfig,
   }));
@@ -207,6 +207,45 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const a = await getBootstrap();
     assert.equal(a.env.environmentId, envId);
     assert.equal(a.desk.identities.shared.displayName, "Agent A");
+    let invalidDescriptorCount = 0;
+    const invalidGate = Promise.withResolvers(), invalidHeld = Promise.withResolvers();
+    descriptorHook = (captured, res) => {
+      if (++invalidDescriptorCount !== 2) return false;
+      invalidHeld.resolve();
+      invalidGate.promise.then(() => res.end(JSON.stringify({ environmentId: captured.id })));
+      return true;
+    };
+    const validDocument = fetch(origin + "/" + envId + "/thread-1");
+    await invalidHeld.promise;
+    descriptorHook = null;
+    const invalidEntries = [null, [], { driver: 17 }, { driver: "" }, { driver: "bad slug" },
+      { driver: "a".repeat(65) }, { driver: "pi", displayName: 17 }, { driver: "pi", displayName: " " },
+      { driver: "pi", accentColor: [] }, { driver: "pi", enabled: "yes" }];
+    for (const invalid of invalidEntries) {
+      backend = { id: "environment-B", instances: { shared: invalid } };
+      const get = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
+      assert.equal(get.status, 503);
+      const post = await fetch(origin + "/desk/api/bootstrap", {
+        method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" },
+        body: JSON.stringify({ refresh: true }),
+      });
+      assert.equal(post.status, 503);
+    }
+    for (const providerId of [17, "bad slug", "x".repeat(65)]) {
+      backend = { id: "environment-B", providerId };
+      assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 503);
+      assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+        method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+      })).status, 503);
+    }
+    invalidGate.resolve();
+    assert.equal((await validDocument).headers.get("content-security-policy"), "frame-ancestors 'self'", "invalid B results did not publish an environment");
+    backend = { id: "environment-B", instances: {} };
+    const absent = await getBootstrap();
+    assert.equal(absent.env.environmentId, "environment-B");
+    assert.deepEqual(absent.desk.identities, {}, "a missing referenced instance remains an honest fallback");
+    backend = { id: envId, name: "Agent A" };
+    await getBootstrap();
     for (const method of ["GET", "POST"]) {
       const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
       authGate = gate;

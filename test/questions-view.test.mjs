@@ -1925,6 +1925,8 @@ test("the workspace row shows the lane identity and leaves the iframe alone", as
   const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
   const frame = view.workspace.querySelector("iframe");
   const identity = view.workspace.querySelector("#workspace-identity");
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
   assert.ok(identity, "the workspace row is rendered");
   assert.match(view.text(identity), /Pilot Pi \(pi\)/);
   assert.match(view.text(identity), /thinking=high/);
@@ -1935,6 +1937,35 @@ test("the workspace row shows the lane identity and leaves the iframe alone", as
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame, "the iframe element is kept");
   assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"], "the iframe src is not re-assigned");
+});
+
+test("workspace suppresses lane identity until a requested navigation commits or cancels", async (t) => {
+  const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
+  const frame = view.workspace.querySelector("iframe");
+  const identity = view.workspace.querySelector("#workspace-identity");
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  assert.match(view.text(identity), /deepseek/);
+  view.href.hash = "#workspace/worker";
+  await view.refresh();
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/worker");
+  assert.match(view.text(identity), /unavailable/);
+  assert.doesNotMatch(view.text(identity), /worker-model|deepseek/);
+  assert.equal(identity.querySelectorAll("a").length, 0);
+  view.workspace.querySelector("#workspace-external").listeners.get("focus")();
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/worker");
+  frame.listeners.get("load")(); // Navigation cancelled: the old document remains current.
+  assert.match(view.text(identity), /deepseek/);
+  await view.refresh();
+  assert.match(view.text(identity), /unavailable/);
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  frame.listeners.get("load")();
+  assert.match(view.text(identity), /worker-model/);
+  assert.doesNotMatch(view.text(identity), /deepseek/);
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
 });
 
 test("workspace identity follows same-document navigation and hides unknown threads", async (t) => {
@@ -1995,6 +2026,9 @@ test("a newer snapshot updates the model with no read and notes the in-session c
   assert.match(view.text(), note, "Projects shows the notice after Inbox rendered it");
   location.hash = "#workspace/coordinator";
   await view.refresh();
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
   assert.match(view.text(view.workspace), note, "the workspace shows the same notice");
   thread.modelSelection = { instanceId: "pilot-codex-recall", model: "next-model" };
   view.advance(3);
@@ -2025,7 +2059,7 @@ test("lane change history does not cross environments with the same thread ID", 
 test("a thread outside the shell renders absence, not a link or a spinner", async (t) => {
   const view = await mountLanes(t, { route: "#workspace/ghost", threads: [laneThread()] });
   const identity = view.workspace.querySelector("#workspace-identity");
-  assert.match(view.text(identity), /Not in this desk's thread list/);
+  assert.match(view.text(identity), /unavailable/);
   assert.ok(!identity.querySelectorAll("a").some((a) => String(a.href).includes("ghost")));
   assert.equal(view.content.querySelector("iframe"), null);
 });

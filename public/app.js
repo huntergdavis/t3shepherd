@@ -1339,20 +1339,26 @@ function workspace(id) {
     frame.title = "T3 Code workspace";
     openLink = external("Open T3 in a tab", location.origin + route.path);
     openLink.id = "workspace-external";
-    const syncLink = () => {
+    const syncLink = (committed = false) => {
       const live = liveWorkspacePath(frame);
+      if (frame.dataset.pendingPath && !committed) {
+        showWorkspaceIdentity(null);
+        return;
+      }
+      if (committed) delete frame.dataset.pendingPath;
       const { path } = workspaceRoute(null, live, frame.getAttribute("src"));
       openLink.href = location.origin + path;
       showWorkspaceIdentity(canTrackWorkspace(frame) ? live : null);
     };
     frame.addEventListener("load", () => {
-      syncLink();
+      syncLink(true);
       if (!liveWorkspacePath(frame)) return;
       // Same-document T3 navigation does not fire the iframe's load event.
-      frame.contentWindow.navigation?.addEventListener("currententrychange", syncLink);
+      frame.contentWindow.navigation?.addEventListener("currententrychange", () => syncLink(true));
     });
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
-      openLink.addEventListener(event, syncLink);
+      openLink.addEventListener(event, () => syncLink(false));
+    frame.dataset.pendingPath = route.path;
     frame.src = route.path;
     // Folded into the existing link row: no new block above the iframe, so the
     // geometry #15/#33/#39 verified against does not move.
@@ -1360,13 +1366,17 @@ function workspace(id) {
     identity.id = "workspace-identity";
     workspacePanel.append(row(openLink, identity), frame);
   } else if (route.load) {
+    frame.dataset.pendingPath = route.path;
     frame.src = route.path;
   }
+  const live = liveWorkspacePath(frame);
+  if (frame.dataset.pendingPath && live && workspaceRoute(null, live, null).path === frame.dataset.pendingPath)
+    delete frame.dataset.pendingPath;
   const identity = workspacePanel.querySelector("#workspace-identity");
-  if (identity && id && !state.threads.some((t) => t.id === id))
+  if (identity && !frame.dataset.pendingPath && id && !state.threads.some((t) => t.id === id))
     identity.replaceChildren(tag("p", "Not in this desk's thread list."));
-  else if (identity && !id && !liveWorkspacePath(frame)) identity.replaceChildren();
-  else showWorkspaceIdentity(canTrackWorkspace(frame) ? route.path : null);
+  else if (identity && !id && !live && !frame.dataset.pendingPath) identity.replaceChildren();
+  else showWorkspaceIdentity(canTrackWorkspace(frame) && !frame.dataset.pendingPath ? live : null);
   openLink.href = location.origin + route.path;
   content.hidden = true;
   workspacePanel.hidden = false;

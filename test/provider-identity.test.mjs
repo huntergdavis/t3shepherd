@@ -19,7 +19,7 @@ test('one connection returns only referenced provider identities', async (t) => 
   const result = await readBoundSnapshot(new URL('http://localhost'), 'cookie');
   assert.equal(instances.length, 1);
   assert.equal(instances[0].closed, true);
-  assert.deepEqual(result.entries, { p: { id: 'p', driver: 'pi', displayName: 'Agent' } });
+  assert.deepEqual({ ...result.entries }, { p: { id: 'p', driver: 'pi', displayName: 'Agent' } });
   assert.doesNotMatch(JSON.stringify(result), /binaryPath|secretProviders|other/);
 });
 
