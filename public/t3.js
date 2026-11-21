@@ -281,17 +281,17 @@ export async function readDesk({ deferQuestions = false, refreshProviders = fals
   if (refreshProviders) {
     const result = await api("/desk/api/bootstrap", { refresh: true });
     if (result.paired === false) {
-      onBootstrap(false);
+      if (onBootstrap(false) === false) throw new Error("A newer desk observation superseded this response.");
       return null;
     }
     if (result.refreshed === true) {
       if (typeof result.env?.environmentId !== "string" || !result.env.environmentId.trim())
         throw new Error("The refreshed desk environment could not be verified.");
-      onBootstrap(true, result.env);
+      if (onBootstrap(true, result.env) === false) throw new Error("A newer desk observation superseded this response.");
     }
   }
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
-  onBootstrap(paired, env);
+  if (onBootstrap(paired, env) === false) throw new Error("A newer desk observation superseded this response.");
   if (!paired) return null;
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");

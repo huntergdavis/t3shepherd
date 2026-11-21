@@ -772,13 +772,17 @@ function mountShellFixture(
   } = {},
 ) {
   const sockets = [];
+  let nextOpenGate;
   const originalWebSocket = globalThis.WebSocket;
   globalThis.WebSocket = class {
     sent = [];
     answered = new Set();
     constructor() {
       sockets.push(this);
-      queueMicrotask(() => this.onopen?.());
+      const gate = nextOpenGate;
+      nextOpenGate = null;
+      if (gate) gate.promise.then(() => this.onopen?.());
+      else queueMicrotask(() => this.onopen?.());
     }
     send(message) {
       const request = JSON.parse(message);
@@ -804,7 +808,7 @@ function mountShellFixture(
     restore: () => { globalThis.WebSocket = originalWebSocket; },
     activity: () => [sockets.length, ...sockets.map((socket) => socket.sent.length), ...extra()],
   });
-  return { sockets };
+  return { sockets, holdNextOpen() { nextOpenGate = Promise.withResolvers(); return nextOpenGate; } };
 }
 
 test("one fixture owns the fake socket and the teardown guard", () => {
@@ -1795,20 +1799,31 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   let paired = true, ticketStatus = 200, bootstrapStatus = 200, projectionFailure = false, postUnpaired = false;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
-  const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length], reply });
+  const { sockets, holdNextOpen } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length], reply });
   const calls = [];
+  let ticketGate;
+  let nextBootstrapGate;
   t.mock.method(globalThis, "fetch", async (path, options = {}) => {
     fetches.push(path);
     calls.push({ path, method: options.method || "GET" });
     if (path === "/desk/api/role" && roleReply) return roleReply(options);
-    if (path === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" }, { status: ticketStatus });
+    if (path === "/api/auth/websocket-ticket/rpc") {
+      const gate = ticketGate;
+      ticketGate = null;
+      if (gate) { gate.started.resolve(); await gate.release.promise; }
+      return Response.json({ ticket: "fixture" }, { status: ticketStatus });
+    }
     if (path.startsWith("/api/orchestration/threads/") && projectionFailure)
       return Response.json({ error: "unavailable" }, { status: 503 });
     assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
     if (options.method === "POST" && postUnpaired) return Response.json({ paired: false });
-    if (options.method === "POST") return Response.json({ refreshed: true, env: { environmentId } });
+    if (options.method === "POST") {
+      const response = Response.json({ refreshed: true, env: { environmentId } });
+      if (nextBootstrapGate?.method === "POST") { const gate = nextBootstrapGate; nextBootstrapGate = null; gate.started.resolve(); await gate.release.promise; }
+      return response;
+    }
     if (bootstrapStatus !== 200) return Response.json({ error: "unavailable" }, { status: bootstrapStatus });
-    return Response.json({
+    const response = Response.json({
       paired,
       env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
       desk: {
@@ -1820,6 +1835,8 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
       },
       shell: { snapshotSequence: sequence, projects, threads },
     });
+    if (nextBootstrapGate?.method === "GET") { const gate = nextBootstrapGate; nextBootstrapGate = null; gate.started.resolve(); await gate.release.promise; }
+    return response;
   });
   view = await mountQuestions(t, route);
   await view.refresh();
@@ -1829,6 +1846,9 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     fetches,
     calls,
     sockets,
+    holdNextOpen,
+    holdNextTicket() { ticketGate = { started: Promise.withResolvers(), release: Promise.withResolvers() }; return ticketGate; },
+    holdNextBootstrap(method) { nextBootstrapGate = { method, started: Promise.withResolvers(), release: Promise.withResolvers() }; return nextBootstrapGate; },
     switchEnvironment(id) { environmentId = id; },
     unpair() { paired = false; },
     setTicketStatus(status) { ticketStatus = status; },
@@ -2256,6 +2276,99 @@ test("team setup cannot continue after a held role reply and new environment rec
     receipt.resolve(Response.json({ ok: true }));
     await pending;
   }
+});
+
+for (const { stage, target } of [
+  { stage: "ticket", target: "new" },
+  { stage: "ticket", target: "unpaired" },
+  { stage: "ticket", target: "same" },
+  { stage: "open", target: "new" },
+]) {
+  test(`Inbox send held at ${stage} ${target === "same" ? "continues in the same environment" : "stops after " + target}`, async (t) => {
+    const view = await mountLanes(t, {
+      route: "#inbox", threads: [laneThread()],
+      reply(request) {
+        if (request.tag === "orchestration.dispatchCommand")
+          return { _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: {} } };
+        return pullRequestsExit(request);
+      },
+    });
+    const box = view.content.querySelector("textarea");
+    box.value = "private A message";
+    view.content.querySelector("select").value = "coordinator";
+    const gate = stage === "ticket" ? view.holdNextTicket() : view.holdNextOpen();
+    const pending = findControl(view.content, "Send").onclick();
+    try {
+      if (stage === "ticket") await gate.started.promise;
+      else await settle();
+      if (target === "new") view.switchEnvironment("new-env");
+      if (target === "unpaired") view.unpair();
+      const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+      stream.closed = true;
+      stream.onclose();
+      await view.tick(1000);
+      view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+      await view.tick(500);
+      if (target !== "same") assert.equal(view.content.contains(box), false);
+      if (stage === "ticket") gate.release.resolve(); else gate.resolve();
+      await pending;
+      const sends = view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand" && item.payload.type === "message.dispatch");
+      assert.equal(sends.length, target === "same" ? 1 : 0);
+      if (target !== "same") assert.doesNotMatch(view.text(view.notice), /Sent to/);
+    } finally {
+      if (stage === "ticket") gate.release.resolve(); else gate.resolve();
+      await pending;
+    }
+  });
+}
+
+test("newer same-environment names read fences an older shell bootstrap", async (t) => {
+  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+  role.value = "A draft";
+  view.switchEnvironment("new-env");
+  const gate = view.holdNextBootstrap("GET");
+  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+  stream.closed = true;
+  stream.onclose();
+  try {
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    await gate.started.promise;
+    view.switchEnvironment("fixture");
+    await findControl(view.content, "Refresh agent names").onclick();
+    gate.release.resolve();
+    await settle();
+    assert.ok(view.content.contains(role));
+    assert.equal(role.value, "A draft");
+    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
+  } finally { gate.release.resolve(); }
+});
+
+test("newer same-environment shell observation fences an older names POST", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe");
+  view.href.hash = "#projects/project";
+  await view.refresh();
+  view.switchEnvironment("new-env");
+  const gate = view.holdNextBootstrap("POST");
+  const pending = findControl(view.content, "Refresh agent names").onclick();
+  try {
+    await gate.started.promise;
+    view.switchEnvironment("fixture");
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    view.setBootstrapStatus(503);
+    gate.release.resolve();
+    await pending;
+    assert.equal(view.workspace.querySelector("iframe"), frame);
+    assert.doesNotMatch(view.text(), /Revalidating desk connection/);
+  } finally { gate.release.resolve(); await pending; }
 });
 
 test("verified names POST retires old setup before a failing GET and allows retry", async (t) => {
