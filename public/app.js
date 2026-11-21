@@ -1348,6 +1348,13 @@ function liveWorkspacePath(frame) {
   }
 }
 
+function liveWorkspaceUrl(frame) {
+  try {
+    const url = new URL(frame.contentWindow.location.href);
+    return url.origin === location.origin && !url.username && !url.password ? url : null;
+  } catch { return null; }
+}
+
 function canTrackWorkspace(frame) {
   try { return typeof frame.contentWindow.navigation?.addEventListener === "function"; }
   catch { return false; }
@@ -1372,13 +1379,14 @@ function showWorkspaceIdentity(path) {
 
 function showWorkspaceStatus(frame, openLink) {
   const live = liveWorkspacePath(frame);
+  const liveUrl = liveWorkspaceUrl(frame);
   const pending = frame.dataset.pendingPath || (frame.dataset.unknownNavigation && "Destination unavailable");
   const current = workspacePanel.querySelector("#workspace-current");
   const destination = workspacePanel.querySelector("#workspace-pending");
   const stay = workspacePanel.querySelector("#workspace-stay");
   const retry = workspacePanel.querySelector("#workspace-retry");
-  if (current) current.textContent = live
-    ? (pending ? "Current document (last observed; may change): " : "Current document: ") + live
+  if (current) current.textContent = liveUrl
+    ? (pending ? "Current document (last observed; may change): " : "Current document: ") + liveUrl.pathname + liveUrl.search + liveUrl.hash
     : "Current document unavailable";
   if (destination) {
     destination.hidden = !pending;
@@ -1386,8 +1394,8 @@ function showWorkspaceStatus(frame, openLink) {
   }
   if (stay) stay.hidden = !pending || !live;
   if (retry) retry.hidden = !frame.dataset.pendingPath;
-  openLink.hidden = !live || Boolean(pending) || !canTrackWorkspace(frame);
-  if (live) openLink.href = location.origin + workspaceRoute(null, live, null).path;
+  openLink.hidden = !liveUrl || Boolean(pending) || !canTrackWorkspace(frame);
+  if (liveUrl) openLink.href = liveUrl.href;
   showWorkspaceIdentity(!pending && canTrackWorkspace(frame) ? live : null);
 }
 
@@ -1434,7 +1442,7 @@ function workspace(id) {
           try {
             const destination = new URL(event.destination.url, location.href);
             const path = workspaceRoute(null, destination.pathname, null).path;
-            if (destination.origin === location.origin && destination.href === destination.origin + path)
+            if (event.formData == null && destination.origin === location.origin && destination.href === destination.origin + path)
               frame.dataset.pendingPath = path;
             else frame.dataset.unknownNavigation = "true";
           } catch { frame.dataset.unknownNavigation = "true"; }

@@ -19,7 +19,8 @@ class Element {
     this.listeners = new Map();
     if (tag === "iframe") {
       // The fixture sets the live pathname independently of the src attribute.
-      const frameWindow = { document: {}, location: { pathname: "blank" }, navigation: { addEventListener() {} }, stop() { this.stopped = true; } };
+      const frameLocation = { pathname: "blank", search: "", hash: "", get href() { return this.pathname.startsWith("/") ? "http://desk.test" + this.pathname + this.search + this.hash : "about:blank"; } };
+      const frameWindow = { document: {}, location: frameLocation, navigation: { addEventListener() {} }, stop() { this.stopped = true; } };
       Object.defineProperty(this, "contentWindow", { get: () => this.parent ? frameWindow : null });
       this.srcAssignments = [];
       Object.defineProperty(this, "src", {
@@ -944,7 +945,7 @@ for (const { name, pathname, thread, assignments } of [
     assert.deepEqual(frame.srcAssignments.slice(1), assignments);
     assert.equal(
       view.workspace.querySelector("#workspace-external")?.href,
-      view.href.origin + "/fixture/current",
+      view.href.origin + pathname,
       "The external workspace link is stale.",
     );
   });
@@ -2970,6 +2971,30 @@ test("workspace identity follows same-document navigation and hides unknown thre
   listeners.get("currententrychange")();
   assert.match(view.text(identity), /unavailable/);
   assert.equal(identity.querySelectorAll("a").length, 0);
+});
+
+test("Workspace current document link retains query and fragment", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/pull-requests";
+  frame.contentWindow.location.search = "?repository=fixture&number=42";
+  frame.contentWindow.location.hash = "#changes";
+  frame.listeners.get("load")();
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/pull-requests?repository=fixture&number=42#changes");
+  assert.equal(view.workspace.querySelector("#workspace-external").hidden, false);
+  assert.equal(view.workspace.querySelector("#workspace-identity").querySelectorAll("a").length, 0);
+});
+
+test("Workspace does not retry a form submission as a GET", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  listeners.get("navigate")({ destination: { url: "http://desk.test/fixture/worker", sameDocument: false }, formData: new FormData() });
+  assert.equal(frame.dataset.unknownNavigation, "true");
+  assert.equal(frame.dataset.pendingPath, undefined);
+  assert.equal(findControl(view.workspace, "Retry destination").hidden, true);
 });
 
 test("workspace hides the lane and link when same-document navigation cannot be tracked", async (t) => {
