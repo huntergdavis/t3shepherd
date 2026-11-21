@@ -554,7 +554,8 @@ function messageItem(m, drawer) {
 }
 
 async function loadMessages(t, drawer) {
-  if (drawer.loading || inboxDrawers.get(t.id) !== drawer) return;
+  if (drawer.loading || inboxDrawers.get(t.id) !== drawer || state?.env.environmentId !== drawer.environmentId) return;
+  const current = () => inboxDrawers.get(t.id) === drawer && state?.env.environmentId === drawer.environmentId;
   drawer.loading = true;
   drawer.error = null;
   renderDrawer(t, drawer);
@@ -562,12 +563,12 @@ async function loadMessages(t, drawer) {
     const { projection } = await api(
       "/api/orchestration/threads/" + encodeURIComponent(t.id) + "/bounded",
     );
-    drawer.messages = (projection?.messages || []).slice(-8);
+    if (current()) drawer.messages = (projection?.messages || []).slice(-8);
   } catch (error) {
-    drawer.error = error.message;
+    if (current()) drawer.error = error.message;
   } finally {
     drawer.loading = false;
-    if (inboxDrawers.get(t.id) === drawer && drawer.panel &&
+    if (current() && drawer.panel &&
         content.contains(drawer.panel))
       renderDrawer(t, drawer);
   }
@@ -581,7 +582,7 @@ function toggleDrawer(t, panel, toggle, reply, answer) {
     return;
   }
   const drawer = {
-    panel, toggle, reply, answer,
+    panel, toggle, reply, answer, environmentId: state.env.environmentId,
     messages: null, error: null, loading: false,
   };
   inboxDrawers.set(t.id, drawer);
@@ -2075,6 +2076,7 @@ async function refresh(snapshot) {
       workspacePanel.replaceChildren();
       state = null;
       issueCache = {};
+      inboxDrawers.clear();
       completedNative = new Map();
       nativeAccepted = new Map();
       nativeEvidenceRows = new Map();
@@ -2101,6 +2103,7 @@ async function refresh(snapshot) {
     interruptedQuestionFocus = null;
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
+      inboxDrawers.clear();
       completedNative = new Map();
       nativeAccepted = new Map();
       nativeEvidenceRows = new Map();

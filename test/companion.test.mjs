@@ -32,6 +32,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let envId = "pilot-environment";
   let workspaceRoot = "/nonexistent-project-a";
   let switchDuringShell = false;
+  let descriptorGate = null, shellReads = 0;
   let delayedRoleLookup = null;
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
@@ -46,10 +47,18 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       return;
     }
     if (req.url === "/.well-known/t3/environment") {
+      if (descriptorGate) {
+        const gate = descriptorGate;
+        descriptorGate = null;
+        gate.started.resolve();
+        gate.release.promise.then(() => res.end(JSON.stringify({ environmentId: envId })));
+        return;
+      }
       res.end(JSON.stringify({ environmentId: envId }));
       return;
     }
     if (req.url === "/api/orchestration/shell") {
+      shellReads++;
       const shell = JSON.stringify({
           projects: [
             {
@@ -175,6 +184,28 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       200,
     );
+    // A pending first descriptor must prevent the shell read from starting.
+    // Switch upstream while it is held, then verify the response is B/B.
+    const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+    descriptorGate = gate;
+    const previousShellReads = shellReads;
+    const pendingBootstrap = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
+    try {
+      await gate.started.promise;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(shellReads, previousShellReads, "shell must wait for the first descriptor");
+      envId = "other-environment";
+      workspaceRoot = "/nonexistent-project-b";
+    } finally {
+      gate.release.resolve();
+    }
+    const ordered = await pendingBootstrap;
+    assert.equal(ordered.status, 200);
+    const orderedBody = await ordered.json();
+    assert.equal(orderedBody.env.environmentId, "other-environment");
+    assert.equal(orderedBody.shell.projects[0].workspaceRoot, "/nonexistent-project-b");
+    envId = "pilot-environment";
+    workspaceRoot = "/nonexistent-project-a";
     switchDuringShell = true;
     assert.equal((await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).status, 503);
     envId = "pilot-environment";

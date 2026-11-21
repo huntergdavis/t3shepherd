@@ -165,13 +165,13 @@ async function api(req, res, route) {
       },
       play: process.env.DESK_PLAY_URL || null,
     };
-    const [environment, response] = await Promise.all([
-      descriptor(true),
-      fetch(new URL("/api/orchestration/shell", t3), {
-        headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-        signal: AbortSignal.timeout(6000),
-      }),
-    ]);
+    // Establish the first environment identity before requesting its shell.
+    // Starting these together can return a shell captured before this identity.
+    const environment = await descriptor(true);
+    const response = await fetch(new URL("/api/orchestration/shell", t3), {
+      headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
+      signal: AbortSignal.timeout(6000),
+    });
     if (!response.ok)
       fail(response.status, "T3 project access is unavailable.");
     const shell = await response.json();

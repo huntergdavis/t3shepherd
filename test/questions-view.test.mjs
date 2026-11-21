@@ -3754,3 +3754,35 @@ for(const route of ["#inbox","#projects"]) test("clean shell "+route,async t=>{
  for(let i=0;i<10;i++)await settle();
  assert.match(v.text(v.nav),/Questions \(0\)/,"verified empty count after ordinary shell update");}
 });
+
+for (const variant of ["cached", "in-flight", "unpair"]) test("review drawer boundary " + variant, async t => {
+ const v=await mountShellList(t,"#inbox");
+ const old=globalThis.fetch, held=Promise.withResolvers();
+ let env="A", reads=[];
+ globalThis.fetch=async(path,options)=>{
+   if(!path.endsWith("/bounded")) return old(path,options);
+   const from=env; reads.push(from);
+   if(variant==="in-flight" && from==="A") await held.promise;
+   return Response.json({projection:{messages:[{id:"m",role:"user",createdAt,text:from+"-only drawer message"}]}});
+ };
+ try {
+   const row=inboxRows(v)[0]; await findControl(row,"Messages").onclick();await settle();
+   assert.deepEqual(reads,["A"]);
+   if(variant!=="in-flight")assert.match(v.text(),/A-only drawer message/);
+   if(variant==="unpair"){v.setPaired(false);await v.refresh();assert.equal(v.content.querySelector("ol"),null);v.setPaired(true);}
+   env="B";v.switchEnvironment("B");
+   if(variant==="unpair"){await v.refresh();}
+   else {
+     v.sockets.findLast(s=>s.sent.some(i=>i.tag==="orchestration.subscribeShell")).onclose();
+     await v.tick(1000);v.emit({kind:"snapshot",snapshot:{snapshotSequence:1}});await v.tick(500);
+   }
+   assert.notEqual(inboxRows(v)[0],row);
+   assert.doesNotMatch(v.text(inboxRows(v)[0]),/A-only drawer message/);
+   await findControl(inboxRows(v)[0], "Messages").onclick(); await settle();
+   assert.match(v.text(inboxRows(v)[0]), /B-only drawer message/);
+   held.resolve(); await settle(); await settle();
+   assert.match(v.text(inboxRows(v)[0]), /B-only drawer message/);
+   assert.doesNotMatch(v.text(inboxRows(v)[0]), /A-only drawer message/);
+   assert.deepEqual(reads, ["A", "B"]);
+ }finally{held.resolve();globalThis.fetch=old;}
+});
