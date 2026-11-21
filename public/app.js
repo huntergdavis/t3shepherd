@@ -102,19 +102,27 @@ const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
 // Anonymous rows have no durable identity. During partial reads retain at
 // least the larger observed group, rather than multiplying fresh copies.
 function mergePartialIssues(observed, known) {
-  const rows = [...observed], counts = new Map(), consumed = new Map();
+  const rows = [...observed], groups = new Map();
   const group = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
-  for (const entry of observed) if (issueIdentity(entry) === entry) {
-    const key = group(entry); counts.set(key, (counts.get(key) || 0) + 1);
-  }
+  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey]);
   for (const entry of known) {
     const id = issueIdentity(entry);
     if (id === entry) {
-      const key = group(entry), n = (consumed.get(key) || 0) + 1;
-      consumed.set(key, n);
-      if (n <= (counts.get(key) || 0)) continue;
-    } else if (rows.some((item) => item.projectId === entry.projectId && issueIdentity(item) === id)) continue;
-    rows.push(entry);
+      const key = group(entry);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(entry);
+    } else if (!rows.some((item) => item.projectId === entry.projectId && issueIdentity(item) === id)) rows.push(entry);
+  }
+  for (const [key, prior] of groups) {
+    const current = observed.filter((entry) => issueIdentity(entry) === entry && group(entry) === key);
+    let remaining = Math.max(0, prior.length - current.length);
+    const available = new Map();
+    for (const entry of current) available.set(signature(entry), (available.get(signature(entry)) || 0) + 1);
+    for (const entry of prior) {
+      const sig = signature(entry), matches = available.get(sig) || 0;
+      if (matches) { available.set(sig, matches - 1); continue; }
+      if (remaining > 0) { rows.push(entry); remaining--; }
+    }
   }
   return rows;
 }
@@ -1221,9 +1229,16 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       m.author?.login === detail.viewer &&
       m.body.startsWith(marker + "\n"),
   );
+  const reviewedContent = JSON.stringify([detail.title, detail.body]);
+  const mismatchedReservation = typeof reservation.answer === "string" && reservation.content !== reviewedContent;
+  if ((mismatchedReservation && (reservation.deliveryStarted || reservation.content == null)) ||
+      (previous && (reservation.content !== reviewedContent || typeof reservation.answer !== "string"))) {
+    c.append(tag("p", "A prior answer cannot be safely matched to this decision. Reconcile its delivery before continuing.", "meta"));
+    return true;
+  }
   let recorded =
     previous?.body.slice(marker.length + 1) ??
-    reservation.answer ??
+    (mismatchedReservation ? undefined : reservation.answer) ??
     undefined;
   const choices = tag("div");
   for (const option of field.options)
@@ -1285,6 +1300,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       ({ lease } = await api("/desk/api/decision/claim", {
         issue: issue.url,
         answer,
+        content: reviewedContent,
       }));
     } catch (error) {
       if (error.status !== 409) throw error;
@@ -1292,6 +1308,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       const latest = await api("/desk/api/decision/read", { issue: issue.url });
       requireAuthority();
       if (typeof latest.answer !== "string") throw error;
+      if (latest.content !== reviewedContent) throw new Error("A prior answer belongs to different decision content. Reconcile delivery before continuing.");
       recorded = latest.answer;
       showRecorded();
       if (recorded === answer) throw error;
@@ -1304,6 +1321,8 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       const fresh = await issueDecision(issue);
       requireAuthority();
       verifyReviewedContent(fresh);
+      await api("/desk/api/decision/start", { issue: issue.url, lease, content: reviewedContent });
+      requireAuthority();
       const comment = fresh.detail.comments.findLast(
         (m) =>
           fresh.detail.viewer &&
@@ -1321,6 +1340,8 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
           body: marker + "\n" + answer,
         }, requireAuthority);
       }
+      verifyReviewedContent(await issueDecision(issue));
+      requireAuthority();
       // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
       const bytes = new Uint8Array(
         await crypto.subtle.digest(
@@ -1345,6 +1366,8 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         creationSource: "web",
         dispatchMode: { type: "queue_after_active" },
       }, requireAuthority);
+      requireAuthority();
+      verifyReviewedContent(await issueDecision(issue));
       requireAuthority();
       await rpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
       requireAuthority();

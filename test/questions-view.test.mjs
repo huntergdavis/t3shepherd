@@ -536,7 +536,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   const writes = [];
   const claims = [];
   const listErrors = [];
-  let saved;
+  let saved, savedContent;
   const view = await mountDecisionIssues(t, issues, {
     listErrors,
     otherOffline,
@@ -545,12 +545,12 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
     route,
     async handleAnswerApi(route, payload) {
       if (route.endsWith("/read")) {
-        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : saved ?? null });
+        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : saved ?? null, content: answerMismatch && claims.length ? JSON.stringify([issue.title, issue.body]) : savedContent ?? null });
       }
       if (route.endsWith("/claim")) {
         claims.push(payload.answer);
         if (holdClaim) await holdClaim;
-        if (persistClaims) saved = payload.answer;
+        if (persistClaims) { saved = payload.answer; savedContent = payload.content; }
         if (answerMismatch && claims.length === 1) {
           issue.comments.push({
             author: { login: issue.viewer },
@@ -563,6 +563,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
         }
         return Response.json({ lease: "fixture-lease" });
       }
+      if (route.endsWith("/start")) return Response.json({ started: true });
       assert.equal(route, "/desk/api/decision/release");
       if (failRelease) throw new Error("Release connection lost");
       return Response.json({ released: true });
@@ -581,7 +582,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   return { ...view, claims, writes, textarea, issues, issue, listErrors };
 }
 
-for (const [stage, ticketNumber, sent] of [["comment", 3, []], ["dispatch", 4, ["issues.comment"]], ["close", 5, ["issues.comment", "orchestration.dispatchCommand"]]]) {
+for (const [stage, ticketNumber, sent] of [["comment", 3, []], ["dispatch", 5, ["issues.comment"]], ["close", 7, ["issues.comment", "orchestration.dispatchCommand"]]]) {
   test(`GitHub decision ${stage} is not sent after a delayed ticket crosses boundary invalidation`, async (t) => {
     const held = Promise.withResolvers(), requested = Promise.withResolvers();
     let active = false, count = 0;
@@ -619,7 +620,7 @@ test("a saved decision read held across verification leaves review retryable", a
   let holdRead = false, holdBootstrap = false;
   const view = await mountDecisionIssues(t, [decisionIssue(1, "Saved decision")], {
     holdBootstrap: () => holdBootstrap ? bootstrap.promise : undefined,
-    async handleAnswerApi() { if (holdRead) await read.promise; return Response.json({ answer: "Saved" }); },
+    async handleAnswerApi() { if (holdRead) await read.promise; const issue = decisionIssue(1, "Saved decision"); return Response.json({ answer: "Saved", content: JSON.stringify([issue.title, issue.body]) }); },
   });
   holdRead = true;
   const review = findControl(view.content, "Review decision");
@@ -1000,6 +1001,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/desk/api/status" && getStatus) return getStatus();
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json({ answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await holdDecisionClaim; return Response.json({ lease: "fixture" }); }
+    if (path === "/desk/api/decision/start" && decisionFixture) return Response.json({ started: true });
     if (path === "/desk/api/decision/release" && decisionFixture) return Response.json({ released: true });
     if (path === "/desk/api/role" && (holdCreate || trackRoles)) {
       const payload = JSON.parse(options.body);
@@ -4525,4 +4527,43 @@ test("partial anonymous siblings retain observed multiplicity without accumulati
  assert.match(v.text(v.nav),/Questions \(2\+\)/);
  for(phase=1;phase<=3;phase++){await findControl(v.content,"Refresh Questions").onclick();await settle();
   assert.match(v.text(v.nav),phase<3?/Questions \(2\+\)/:/Questions \(1\)/);}
+});
+
+test("a changed decision can replace an undelivered claim only after fresh review", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdClaim: gate.promise, persistClaims: true });
+  const submit = findControl(v.content, "Submit answer").onclick();
+  while (!v.claims.length) await settle();
+  v.issue.title = "[Owner decision] New decision";
+  gate.resolve(); await submit;
+  assert.deepEqual(v.writes, []);
+  await findControl(v.content, "Refresh Questions").onclick(); await settle();
+  await findControl(v.content, "Review decision").onclick();
+  const field = v.content.querySelector("textarea");
+  assert.equal(field.value, ""); assert.notEqual(field.readOnly, true);
+  field.value = "New answer";
+  await findControl(v.content, "Submit answer").onclick();
+  assert.deepEqual(v.writes, ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
+});
+
+test("a decision changed during the comment stops subsequent handoff mutations", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdComment: gate.promise });
+  const submit = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("issues.comment")) await settle();
+  v.issue.body = "Different decision";
+  gate.resolve(); await submit;
+  assert.deepEqual(v.writes, ["issues.comment"]);
+});
+
+test("partial anonymous backlog preserves distinct cached rows and duplicate multiplicity", async t => {
+  let phase = 0;
+  const make = title => ({ ...decisionIssue(81, title), url: undefined, key: "" });
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg((phase === 0 ? ["Alpha", "Beta", "Beta"] : phase < 4 ? ["Beta"] : ["Coral"]).map(make), phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/Alpha/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/Beta/g) || []).length, phase < 4 ? 2 : 0);
+    assert.equal((content.match(/Coral/g) || []).length, phase === 4 ? 1 : 0);
+  }
 });

@@ -286,20 +286,27 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       });
     }
     const contenders = await Promise.all(
-      ["first", "second"].map((answer) => decision("claim", { answer })),
+      ["first", "second"].map((answer) => decision("claim", { answer, content: "old question" })),
     );
     assert.deepEqual(contenders.map((r) => r.status).sort(), [200, 409]);
     const index = contenders.findIndex((r) => r.ok);
     const { lease } = await contenders[index].json();
     const answer = ["first", "second"][index];
-    assert.deepEqual(await (await decision("read", {})).json(), { answer });
-    assert.equal((await decision("claim", { answer })).status, 409);
+    assert.deepEqual(await (await decision("read", {})).json(), { answer, content: "old question", deliveryStarted: false });
+    assert.equal((await decision("claim", { answer, content: "old question" })).status, 409);
     await decision("release", { lease });
     assert.equal(
-      (await decision("claim", { answer: "different" })).status,
+      (await decision("claim", { answer: "different", content: "old question" })).status,
       409,
     );
-    assert.equal((await decision("claim", { answer })).status, 200);
+    const replacement = await decision("claim", { answer: "new answer", content: "new question" });
+    assert.equal(replacement.status, 200);
+    const replacementLease = (await replacement.json()).lease;
+    assert.equal((await decision("start", { lease: replacementLease, content: "old question" })).status, 409);
+    assert.equal((await decision("start", { lease: replacementLease, content: "new question" })).status, 200);
+    await decision("release", { lease: replacementLease });
+    assert.equal((await decision("claim", { answer: "newer", content: "newer question" })).status, 409);
+    assert.equal((await decision("claim", { answer: "new answer", content: "new question" })).status, 200);
     const queries = [
       "p",
       "Pilot",

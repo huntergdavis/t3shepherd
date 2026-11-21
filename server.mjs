@@ -30,6 +30,9 @@ db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TE
   CREATE UNIQUE INDEX IF NOT EXISTS current_role ON bindings(project,role) WHERE until IS NULL;
   CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);
   CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);`);
+const decisionColumns = new Set(db.prepare("PRAGMA table_info(decisions)").all().map((column) => column.name));
+if (!decisionColumns.has("content")) db.exec("ALTER TABLE decisions ADD COLUMN content TEXT");
+if (!decisionColumns.has("delivery_started")) db.exec("ALTER TABLE decisions ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 0");
 const approvals = createApprovals({
   db,
   dispatch: (command, cookie) => dispatchOverT3(t3, cookie, command),
@@ -260,29 +263,40 @@ async function api(req, res, route) {
     if (typeof issue !== "string" || !issue || issue.length > 2048)
       fail(400, "Choose a decision issue.");
     const row = db
-      .prepare("SELECT answer FROM decisions WHERE issue=?")
+      .prepare("SELECT answer,content,delivery_started FROM decisions WHERE issue=?")
       .get(issue);
     if (route === "decision/read")
-      return json(res, { answer: row?.answer ?? null });
+      return json(res, { answer: row?.answer ?? null, content: row?.content ?? null, deliveryStarted: Boolean(row?.delivery_started) });
     if (route === "decision/release" && typeof input.lease === "string") {
       db.prepare(
         "UPDATE decisions SET lease=NULL,deadline=NULL WHERE issue=? AND lease=?",
       ).run(issue, input.lease);
       return json(res, { released: true });
     }
+    if (route === "decision/start" && typeof input.lease === "string" && typeof input.content === "string") {
+      const started = db.prepare("UPDATE decisions SET delivery_started=1 WHERE issue=? AND lease=? AND content=? AND deadline>?")
+        .run(issue, input.lease, input.content, Date.now());
+      if (!started.changes) fail(409, "Decision claim changed or expired. Review it again.");
+      return json(res, { started: true });
+    }
     if (route !== "decision/claim") fail(404, "Unknown decision operation.");
     const answer = input.answer;
     if (typeof answer !== "string" || !answer.trim())
       fail(400, "Enter an answer.");
+    const content = input.content;
+    if (typeof content !== "string" || !content || content.length > 1_000_000)
+      fail(400, "Review the current decision before answering.");
     const lease = randomUUID(),
       now = Date.now();
     const claimed = db
       .prepare(
-        `INSERT INTO decisions(issue,answer,lease,deadline) VALUES(?,?,?,?)
-      ON CONFLICT(issue) DO UPDATE SET lease=excluded.lease,deadline=excluded.deadline
-      WHERE decisions.answer=excluded.answer AND (decisions.lease IS NULL OR decisions.deadline<=?)`,
+        `INSERT INTO decisions(issue,answer,lease,deadline,content,delivery_started) VALUES(?,?,?,?,?,0)
+      ON CONFLICT(issue) DO UPDATE SET answer=excluded.answer,lease=excluded.lease,deadline=excluded.deadline,content=excluded.content
+      WHERE (decisions.lease IS NULL OR decisions.deadline<=?) AND
+        ((decisions.content=excluded.content AND decisions.answer=excluded.answer) OR
+         (decisions.content IS NOT NULL AND decisions.content<>excluded.content AND decisions.delivery_started=0))`,
       )
-      .run(issue, answer, lease, now + 120_000, now);
+      .run(issue, answer, lease, now + 120_000, content, now);
     if (!claimed.changes)
       fail(
         409,
