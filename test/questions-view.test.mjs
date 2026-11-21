@@ -4118,3 +4118,29 @@ test("independent newer repeating cursor retains disjoint cached decisions",asyn
  ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
  ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);
 });
+for (const recoveredRows of [true,false]) test("new independent scoped repair after mixed global "+recoveredRows, async t=>{
+ let fail=true, globalReads=0, bReads=0;
+ const a=decisionIssue(81,"Alpha"),b={...decisionIssue(82,"Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,
+ getScopedDetail:({key})=>key===a.key?a:b,
+ getGlobalWork:()=>{globalReads++;return pg([a,b]);},
+ getScopedPage:({projectId})=>{if(projectId!=="other")return pg([]);bReads++;return pg(fail||recoveredRows?[b]:[],fail?[{message:"B unavailable"}]:[]);}});
+ await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions"; await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ const before=bReads;fail=false; v.href.hash="#questions/other";await v.refresh();await settle();await settle();
+ assert.ok(bReads>before);assert.equal(globalReads,1);
+ assert.match(v.text(v.nav),recoveredRows?/Questions \(1\)/:/Questions \(0\)/);
+});
+test("scoped recovery retains another project's unresolved error", async t => {
+ let recovered = false;
+ const a = decisionIssue(81,"Alpha"), b = {...decisionIssue(82,"Bravo"), projectId:"other"}, c = {...decisionIssue(83,"Charlie"), projectId:"third"};
+ const v = await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,
+  extraProjects:[{id:"third",title:"Third"}], getGlobalWork:()=>pg([a,b,c]),
+  getScopedDetail:({key})=>[a,b,c].find(i=>i.key===key),
+  getScopedPage:({projectId})=>pg(projectId==="other"?[b]:projectId==="third"?[c]:[],
+    projectId==="third" || (projectId==="other" && !recovered) ? [{message:"offline " + projectId}] : [])});
+ await settle(); v.href.hash="#questions"; await v.refresh(); await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ recovered=true; v.href.hash="#questions/other"; await v.refresh(); await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+});

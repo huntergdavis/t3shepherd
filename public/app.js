@@ -1072,6 +1072,20 @@ async function questionView(project, generation, target = content) {
       retainKnownIssues(issueCache, queue, globalIssueResults, globalIssueEvidence);
       retireIssueCompletions(issueCache, queue, new Set(selected.map((item) => item.id)), globalIssueEvidence);
       queue.entries = queue.entries.filter((entry) => !issueCache.completed?.has(entry.url));
+      // Keep scope errors attached to their project so a later successful
+      // project refresh can clear its own failure without hiding siblings.
+      if (globalIssueResults) {
+        issueCache.scopedIssueObservations ??= new Map();
+        const ownedErrors = new Set(globalIssueResults.flatMap((result) => result.errors));
+        queue.baseErrors = sources.issues.errors.filter((error) => !ownedErrors.has(error));
+        for (const result of globalIssueResults) {
+          if (!result.errors.length || globalIssueEvidence < (issueCache.acceptedEvidence?.get(result.project) ?? 0) ||
+              globalIssueEvidence < (issueCache.scopedIssueObservations.get(result.project)?.evidence ?? 0)) continue;
+          issueCache.scopedIssueObservations.set(result.project, { evidence: globalIssueEvidence,
+            errors: result.errors, rows: queue.entries.filter((entry) => entry.projectId === result.project) });
+        }
+        queue.errors = [...queue.baseErrors, ...[...issueCache.scopedIssueObservations.values()].flatMap((item) => item.errors)];
+      }
       issueCache.queue = queue;
       issueCache.checkedAt = Date.now();
       navBar("questions");
