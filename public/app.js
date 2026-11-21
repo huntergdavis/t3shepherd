@@ -12,7 +12,7 @@ import {
   ref,
 } from "./project.js";
 import {
-  api, dispatch, nativeQuestions, NATIVE_QUESTIONS_DEADLINE_MS, questionSource,
+  api, dispatch, nativeQuestions, questionSource,
   readDesk, respondToQuestion, rpc, subscribeShell,
 } from "./t3.js";
 import { confirmationSequence } from "./confirmation.js";
@@ -59,6 +59,18 @@ function retireNativeCompletions(result, startedRevision, observation) {
     result.errors = [...threads].flatMap((thread) => nativeOutcomeErrors.has(thread) ? [nativeOutcomeErrors.get(thread)] : []);
   }
 }
+// A verified shell departure clears obsolete coverage errors, but completion
+// filters require a subsequent thread projection to prove request absence.
+function syncNativeDepartures(threads) {
+  const pending = new Set(threads.filter((thread) => thread.pendingRuntimeRequest).map((thread) => thread.id));
+  for (const thread of nativeOutcomeErrors.keys()) {
+    if (pending.has(thread)) continue;
+    nativeOutcomeErrors.delete(thread);
+    nativeEvidenceRows.delete(thread);
+    nativeOutcomeVersion.set(thread, ++nativeObservation);
+  }
+}
+const completionThreads = () => new Set([...completedNative.keys()].map((key) => JSON.parse(key)[0]));
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
 function retireIssueCompletions(cache, queue, projects, startedEvidence) {
@@ -139,6 +151,7 @@ function endBoundaryRead(ticket, next) {
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
   state.desk.roles = candidate.next.desk.roles;
   state.threads = candidate.next.threads;
+  syncNativeDepartures(candidate.next.threads);
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   reconcileNativeCounts(candidate.next.threads);
@@ -148,7 +161,7 @@ function reconcileNativeCounts(threads) {
   const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
   const completionRevision = nativeCompletionRevision;
   const observation = ++nativeObservation;
-  const promise = nativeQuestions(threads);
+  const promise = nativeQuestions(threads, undefined, undefined, completionThreads());
   const pending = () => promise;
   targetState.loadQuestions = pending;
   navBar(scope()[0]);
@@ -855,15 +868,7 @@ async function questionView(project, generation, target = content) {
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
-    // The source deadline follows the fetch abort so thread errors win.
-    let timer;
-    const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(questionSource(entries.map((entry) => ({ ...entry, unverified: true })), [
-        `Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`,
-      ])), NATIVE_QUESTIONS_DEADLINE_MS);
-    });
-    const queue = await Promise.race([nativeQuestions(latestThreads, project), timeout])
-      .finally(() => clearTimeout(timer));
+    const queue = await nativeQuestions(latestThreads, project, undefined, completionThreads());
     if (generation !== version || load !== nativeLoad) return;
     const priorThreadErrors = new Map(nativeOutcomeErrors);
     retireNativeCompletions(queue, completionRevision, observation);
@@ -2059,6 +2064,7 @@ async function refresh(snapshot) {
     for (const cachedId of projectQuestionCache.keys())
       if (!projectIds.has(cachedId)) projectQuestionCache.delete(cachedId);
     state = next;
+    syncNativeDepartures(next.threads);
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();

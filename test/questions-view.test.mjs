@@ -965,7 +965,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -985,7 +985,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
   let paired = true;
   const approvalRequests = [];
   const roleAssignments = [];
-  let archived = false;
+  let archived = false, secondCleared = false;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     reads++;
     if (path.startsWith("/desk/api/memory/") && recall) {
@@ -1010,11 +1010,11 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     }
     if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
     if (secondWorker && path === "/api/orchestration/threads/worker2" && thread.pendingRuntimeRequest) {
-      const projection = { thread: { ...thread, id: "worker2" }, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
+      const projection = { thread: { ...thread, id: "worker2", projectId: secondProject }, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
-    if (path === "/api/orchestration/threads/worker" && thread.pendingRuntimeRequest) {
-      const projection = { thread, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
+    if (path === "/api/orchestration/threads/worker") {
+      const projection = { thread, runtimeRequests: thread.pendingRuntimeRequest ? [thread.pendingRuntimeRequest] : [], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
     assert.equal(path, "/desk/api/bootstrap");
@@ -1032,7 +1032,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
           ...extraProjects,
           ...(getWork ? [{ id: "other", title: "Other project" }] : []),
         ],
-        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }, ...(secondWorker ? [{ ...thread, id: "worker2" }] : [])],
+        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : [])],
       },
     });
   });
@@ -1091,6 +1091,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     approvalRequests,
     roleAssignments,
     switchEnvironment(id) { environmentId = id; },
+    clearSecond() { secondCleared = true; },
     setPending(request) { thread.pendingRuntimeRequest = request; },
     setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
@@ -3483,4 +3484,87 @@ test("scoped mixed native failures keep unique counts and recover", async (t) =>
   offline = false;
   await findControl(v.content, "Refresh Questions").onclick();
   assert.match(v.text(v.nav), /Questions \(2\)/);
+});
+
+test("audit newer scoped timeout survives delayed older count",async t=>{
+ const old=Promise.withResolvers(), hung=Promise.withResolvers(); let n=0;
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection:async p=>{
+   if(p.thread.id==="worker2"){
+     n++;
+     if(n===3) await old.promise;
+     if(n===4) await hung.promise;
+   }
+   return Response.json({projection:p});
+ }});
+ assert.equal(n,4);
+ await v.tick(NATIVE_QUESTIONS_DEADLINE_MS+1);
+ assert.match(v.text(),/timed out/);
+ old.resolve(); await settle(); await settle();
+ console.log("timed out card, after older global:",v.text(v.nav));
+ const badge=v.text(v.nav); hung.resolve(); await settle();
+ assert.match(badge,/Questions \(2\+\)/);
+});
+test("audit cleared shell request leaves no phantom coverage error", async t=>{
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let fail=false;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection(p){
+   if(fail && p.thread.id==="worker2") throw Error("offline");
+   return Response.json({projection:p});
+ }});
+ fail=true; await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ v.clearSecond(); v.advance(2,false);
+ await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
+ console.log("after clearing second pending flag",v.text(v.nav));
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ console.log("after verifying remaining pending thread",v.text(v.nav));
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("audit timeout in project B persists after unrelated project A success", async t=>{
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ const held=Promise.withResolvers(); let hang=false;
+ const v=await mountShellList(t,"#projects",undefined,{pendingRequest:q,secondWorker:true,secondProject:"other",getWork:projectWorkPage,getProjection(p){
+   if(hang && p.thread.id==="worker2") return held.promise;
+   return Response.json({projection:p});
+ }});
+ const panels=["project","other"].map(id=>v.content.querySelectorAll("details").find(x=>x.dataset.dashboardKey==="project:"+id));
+ for(const p of panels){p.open=true;p.emit("toggle");}
+ await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ hang=true;
+ const pending=findControl(panels[1],"Refresh Questions").onclick();
+ await v.tick(NATIVE_QUESTIONS_DEADLINE_MS+1); await pending;
+ assert.match(v.text(panels[1]),/timed out/); assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ await findControl(panels[0],"Refresh Questions").onclick();
+ assert.match(v.text(panels[1]),/timed out/);
+ console.log("B still timed out after A retry",v.text(v.nav));
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ hang=false; held.resolve(Response.json({projection:{thread:{id:"worker2",projectId:"other"},runtimeRequests:[],turnItems:[]}}));
+});
+
+test("audit reopened native after empty shell interval", async t=>{
+ const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let projectionTime; const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection:p=>{ projectionTime=p.runtimeRequests[0]?.createdAt;return Response.json({projection:{...p,turnItems:p.runtimeRequests.length ? [{type:"user_input_request",requestId:q.id,questions:[{id:"a",question:"Reopen me?"}]}] : []}})}});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Reopen me\?/);
+ v.setPending(null);v.advance(2);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);
+ assert.doesNotMatch(v.text(),/Reopen me\?/);
+ await v.refresh(); await settle(); assert.doesNotMatch(v.text(),/Reopen me\?/); const reopenedAt="2031-01-01T00:00:00Z"; v.setPending({...q,createdAt:reopenedAt});v.advance(3);v.emit({kind:"thread.updated",sequence:3});await v.tick(500);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.equal(projectionTime,reopenedAt); assert.match(v.text(),/Reopen me\?/);
+});
+test("audit overlapping timed scoped retry with late stale completion",async t=>{
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let phase="initial"; const gate=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection:async p=>{
+ if(p.thread.id==="worker2" && phase==="held"){await gate.promise;throw Error("late stale failure");}
+ return Response.json({projection:p});}});
+ phase="held";const prior=findControl(v.content,"Refresh Questions").onclick(); await settle();
+ await v.tick(NATIVE_QUESTIONS_DEADLINE_MS); await prior;
+ assert.match(v.text(),/timed out/);assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ phase="healthy";await findControl(v.content,"Refresh Questions").onclick();
+ gate.resolve();await settle();await settle();
+ assert.doesNotMatch(v.text(),/late stale failure|timed out/); assert.match(v.text(v.nav),/Questions \(2\)/);
 });

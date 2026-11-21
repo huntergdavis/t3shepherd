@@ -235,15 +235,19 @@ const approvalKinds = new Set([
   "command", "file-read", "file-change", "mcp-elicitation", "permission",
 ]);
 
-export async function nativeQuestions(threads, project, get = api) {
+export async function nativeQuestions(threads, project, get = api, includeThreads = new Set()) {
   const results = await Promise.all(
     threads.filter((thread) =>
-      (!project || thread.projectId === project) && thread.pendingRuntimeRequest,
+      (!project || thread.projectId === project) && (thread.pendingRuntimeRequest || includeThreads.has(thread.id)),
     ).map(async (thread) => {
       try {
-        const { projection } = await get(
-          "/api/orchestration/threads/" + encodeURIComponent(thread.id),
-        );
+        let timer;
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`)), NATIVE_QUESTIONS_DEADLINE_MS);
+        });
+        const { projection } = await Promise.race([
+          Promise.resolve().then(() => get("/api/orchestration/threads/" + encodeURIComponent(thread.id))), deadline,
+        ]).finally(() => clearTimeout(timer));
         if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId)
           throw new Error("Native request scope changed.");
         return {
@@ -258,7 +262,7 @@ export async function nativeQuestions(threads, project, get = api) {
         };
       } catch (error) {
         const pending = thread.pendingRuntimeRequest;
-        const entries = pending.kind === "user_input" || approvalKinds.has(pending.kind)
+        const entries = pending && (pending.kind === "user_input" || approvalKinds.has(pending.kind))
           ? [{
               thread,
               id: pending.id,
