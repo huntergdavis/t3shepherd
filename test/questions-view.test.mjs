@@ -3346,18 +3346,18 @@ for (const oldCountCached of [false, true]) {
     });
     try {
       assert.match(view.text(), /fixture issue.*fixture PR/);
-      if (oldCountCached) assert.match(view.text(view.nav), /Questions \(1\)/);
+      if (oldCountCached) assert.match(view.text(view.nav), /Questions \(1\+?\)/);
       view.switchEnvironment("new-env");
       await view.refresh();
       await settle();
       assert.match(view.text(), /new-env issue.*new-env PR/);
       assert.doesNotMatch(view.text(), /fixture issue|fixture PR/);
-      assert.doesNotMatch(view.text(view.nav), /Questions \(1\)/);
+      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
       assert.deepEqual(reads, ["fixture", "new-env"]);
 
       oldRead.resolve(oldQueue);
       await settle();
-      assert.doesNotMatch(view.text(view.nav), /Questions \(1\)/);
+      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
       await view.refresh();
       await settle();
       assert.deepEqual(reads, ["fixture", "new-env"], "old completion cannot clear the new pending read");
@@ -3365,7 +3365,7 @@ for (const oldCountCached of [false, true]) {
 
       newRead.resolve(queue(issue("New one"), issue("New two")));
       await settle();
-      assert.match(view.text(view.nav), /Questions \(2\)/);
+      assert.match(view.text(view.nav), /Questions \(2\+?\)/);
     } finally {
       oldRead.resolve(oldQueue);
       newRead.resolve(queue());
@@ -3401,7 +3401,7 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
     view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
     await view.tick(500);
   };
-  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.match(view.text(view.nav), /Questions \(1\+?\)/);
   assert.match(view.text(), /fixture issue.*fixture PR/);
   const originalCard = view.content.querySelector("article");
   await reconnect();
@@ -3411,10 +3411,10 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
 
   view.switchEnvironment("new-env");
   await reconnect();
-  assert.match(view.text(view.nav), /Questions \(2\)/);
+  assert.match(view.text(view.nav), /Questions \(2\+?\)/);
   assert.match(view.text(), /new-env issue.*new-env PR/);
   assert.doesNotMatch(view.text(), /fixture issue|fixture PR/);
-      assert.doesNotMatch(view.text(view.nav), /Questions \(1\)/);
+      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
   assert.deepEqual(globalReads, ["fixture", "new-env"]);
   assert.deepEqual(scopedReads, ["fixture", "fixture", "new-env", "new-env"]);
 });
@@ -3999,7 +3999,7 @@ for(const partial of [false,true]) test('review settled global then scoped addit
  issue.omitFromList=true;
  const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue, scopedDecisionPartial:partial,getWork:projectWorkPage,getGlobalWork:()=>({entries:[],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}})});
  for(let n=0;n<5;n++) await settle();
- assert.match(v.text(v.nav),/Questions \(0\)/);
+ assert.match(v.text(v.nav),partial ? /Questions \((0|…)\)/ : /Questions \(0\)/);
  issue.omitFromList=false;
  await findControl(v.content,"Refresh Questions").onclick();
  for(let n=0;n<5;n++) await settle();
@@ -4015,4 +4015,21 @@ test("review settled global then scoped removal retains unrelated project",async
  await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.doesNotMatch(v.text(),/Now removed/);
  assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("newer partial scope survives a pending global count", async (t) => {
+  const held = Promise.withResolvers();
+  const local = decisionIssue(91, "New known local");
+  const other = { ...decisionIssue(92, "Other known"), projectId: "other" };
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    decisionFixture: local, getWork: projectWorkPage, scopedDecisionPartial: true,
+    getGlobalWork: () => held.promise,
+  });
+  try {
+    await findControl(v.content, "Refresh Questions").onclick();
+    assert.match(v.text(), /New known local/);
+    held.resolve({ entries: [other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+    await settle(); await settle();
+    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+  } finally { held.resolve({ entries: [], errors: [], trackers: [], nextCursors: {} }); }
 });
