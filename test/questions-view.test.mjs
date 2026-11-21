@@ -3689,3 +3689,57 @@ test("repeated empty shell still revalidates projected request",async t=>{
  await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.ok(afterReads>before,"must re-query B");assert.match(v.text(),/Request B/);
 });
+
+for (const route of ["project","inbox","projects"]) test("external repeated-empty "+route,async t=>{
+ const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let ids=["A"],fail=false,reads=0;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection(p){
+   reads++; if(fail) throw Error("projection offline");
+   return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id})),turnItems:ids.map(id=>({type:"user_input_request",requestId:id,questions:[{id:"field",question:"External "+id+"?"}]}))}});
+ }});
+ const signal=async n=>{v.advance(n,false);v.emit({kind:"thread.updated",sequence:n});await v.tick(500);await settle();await settle();};
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="done";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ ids=["B"]; v.setPending(null); await signal(2);
+ assert.match(v.text(),/External B\?/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ if(route!=="project"){v.href.hash="#"+route;await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);}
+ const before=reads;await signal(3); await v.tick(10000); for(let i=0;i<12;i++)await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/,"repeated empty summary must retain projected B"); assert.ok(reads>before,"must revalidate");
+ if(route==="project"){
+ fail=true;await findControl(v.content,"Refresh Questions").onclick();assert.match(v.text(),/projection offline/); assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.ok(findControl(v.content,"Submit answer")?.disabled ?? true);
+ fail=false;ids=[];await findControl(v.content,"Refresh Questions").onclick();assert.doesNotMatch(v.text(),/External B\?/);assert.match(v.text(v.nav),/Questions \(0\)/);
+ } else {
+ fail=true;await signal(4);assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ fail=false;await signal(5);assert.match(v.text(v.nav),/Questions \(1\)/);
+ }
+});
+
+for (const route of ["#projects","#projects/other","#projects/project"]) test("extra review departure "+route,async t=>{
+ const q={id:"A",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let phase=0, reads=0;
+ const v=await mountShellList(t,route,undefined,{pendingRequest:q,getWork:projectWorkPage,getProjection(p){
+ reads++; const ids=phase===0?["A","B"]:["B"];
+ return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id}))}});}});
+ await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
+ phase++;v.setPending(null);const before=reads;
+ v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);await settle();await settle();
+ for(let i=0;i<10;i++){await settle();await v.tick(1000)}
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("extra targeted mixed overview",async t=>{
+ const q={id:"A",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let phase=0;const reads=[];
+ const v=await mountShellList(t,"#projects",undefined,{pendingRequest:q,secondWorker:true,secondProject:"other",getWork:projectWorkPage,getProjection(p){
+ reads.push(p.thread.id);const ids=p.thread.id==="worker2"?["C"]:phase?["B"]:["A","B"];
+ return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id}))}});}});
+ await settle();assert.match(v.text(v.nav),/Questions \(3\)/);
+ phase=1;reads.length=0;const original=globalThis.fetch;
+ globalThis.fetch=async(...args)=>{const res=await original(...args);if(args[0]!=="/desk/api/bootstrap")return res;
+ const data=await res.json();data.shell.threads[0].pendingRuntimeRequest=null;data.shell.threads[1].pendingRuntimeRequest={...q,id:"C"};return Response.json(data)};
+ try{
+ v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);
+ for(let i=0;i<8;i++)await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ }finally{globalThis.fetch=original}
+});

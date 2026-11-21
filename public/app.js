@@ -165,7 +165,12 @@ function endBoundaryRead(ticket, next) {
   if (candidate.ticket.generation !== version) {
     // Only a successfully validated newer render can restore its own authority.
     boundaryVerified = Boolean(state && validatedRenderGeneration === version);
-    if (boundaryVerified) for (const item of questionRevalidators) item.revalidate(state.threads);
+    if (boundaryVerified) {
+      // A rerender can have no mounted question view, while newer projection
+      // evidence still needs a global count and coverage refresh.
+      if (evidenceThreads().size) reconcileNativeCounts(state.threads);
+      for (const item of questionRevalidators) item.revalidate(state.threads);
+    }
     return;
   }
   if (!candidate?.next || candidate.next.env.environmentId !== state?.env.environmentId) {
