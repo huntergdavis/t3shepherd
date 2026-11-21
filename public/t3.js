@@ -55,7 +55,7 @@ function issueListError(cause) {
   }
 }
 
-export async function rpc(tag, payload, beforeSend = () => {}) {
+export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}) {
   const url = await rpcSocketUrl();
   beforeSend();
   return new Promise((resolve, reject) => {
@@ -74,6 +74,7 @@ export async function rpc(tag, payload, beforeSend = () => {}) {
     ws.onopen = () => {
       try {
         beforeSend();
+        onSendAttempt();
         ws.send(
         JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }),
         );

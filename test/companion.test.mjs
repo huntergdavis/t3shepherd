@@ -33,6 +33,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let envId = "pilot-environment";
   let workspaceRoot = "/nonexistent-project-a";
   let switchDuringShell = false;
+  let projectArchived = false, duplicateProject = false, duplicateThread = false;
   let descriptorGate = null, shellReads = 0;
   let delayedRoleLookup = null;
   const upstream = http.createServer((req, res) => {
@@ -65,13 +66,17 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
             {
               id: "p",
               title: "Pilot",
+              archivedAt: projectArchived ? "2026-01-01T00:00:00Z" : null,
               workspaceRoot,
               repositoryIdentity: {
                 displayName: "test/pilot",
                 canonicalKey: "github.com/test/pilot",
               },
             },
+            ...(duplicateProject ? [{ id: "p", title: "Archived duplicate", archivedAt: "2026-01-01T00:00:00Z" }] : []),
           ],
+          threads: [...["original", "replacement", "rival", "late"].map((id) => ({ id, projectId: "p" })),
+            ...(duplicateThread ? [{ id: "late", projectId: "other", archivedAt: "2026-01-01T00:00:00Z" }] : [])],
         });
       if (switchDuringShell) {
         switchDuringShell = false;
@@ -181,6 +186,19 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(await (await delayed).json(), { saved: false });
     const afterRace = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
     assert.deepEqual(afterRace.roles.find((r) => r.role.toLowerCase() === "researcher"), { role: "researcher", project: "p", thread: "rival" });
+    delayedRoleLookup = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+    const archivedRace = bind("Writer", "late", origin, true);
+    await delayedRoleLookup.started.promise;
+    projectArchived = true;
+    const archivedSnapshot = await (await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).json();
+    assert.ok(archivedSnapshot.shell.projects[0].archivedAt);
+    delayedRoleLookup.release.resolve();
+    assert.equal((await archivedRace).status, 400);
+    projectArchived = false; delayedRoleLookup = null;
+    duplicateProject = true; assert.equal((await bind("Writer", "late", origin, true)).status, 400); duplicateProject = false;
+    duplicateThread = true; assert.equal((await bind("Writer", "late", origin, true)).status, 400); duplicateThread = false;
+    const afterArchive = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.equal(afterArchive.roles.some((entry) => entry.role.toLowerCase() === "writer"), false);
     assert.equal(
       (
         await fetch(origin + "/desk/api/bootstrap", {

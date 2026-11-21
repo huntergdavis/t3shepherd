@@ -1267,7 +1267,8 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   let markerObserved = Boolean(previous);
   const mismatchedReservation = typeof reservation.answer === "string" && reservation.content !== reviewedContent;
   if ((mismatchedReservation && (reservation.deliveryStarted || reservation.content == null)) ||
-      (previous && (reservation.content !== reviewedContent || typeof reservation.answer !== "string"))) {
+      (previous && (reservation.content !== reviewedContent || typeof reservation.answer !== "string")) ||
+      (reservation.deliveryStarted && !previous)) {
     c.append(tag("p", "A prior answer cannot be safely matched to this decision. Reconcile its delivery before continuing.", "meta"));
     return true;
   }
@@ -1382,11 +1383,10 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       await verifyTarget();
       if (!comment) {
         requireAuthority();
-        markerObserved = true;
         await rpc("issues.comment", {
           ...key,
           body: marker + "\n" + answer,
-        }, requireAuthority);
+        }, requireAuthority, () => { markerObserved = true; });
       }
       const afterComment = verifyReviewedContent(await issueDecision(issue));
       requireAuthority();

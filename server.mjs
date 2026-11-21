@@ -327,6 +327,7 @@ async function api(req, res, route) {
       )
     )
       fail(400, "Choose a role and a thread.");
+    const environment = await descriptor(true);
     const r = await fetch(
       new URL("/api/orchestration/threads/" + encodeURIComponent(thread), t3),
       {
@@ -338,6 +339,21 @@ async function api(req, res, route) {
     const record = (await r.json()).projection?.thread;
     if (!record || record.archivedAt || record.projectId !== project)
       fail(400, "Choose an active thread in this project.");
+    const shellResponse = await fetch(new URL("/api/orchestration/shell", t3), {
+      headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!shellResponse.ok) fail(503, "T3 project access is unavailable.");
+    const currentShell = await shellResponse.json();
+    if ((await descriptor(true)).environmentId !== environment.environmentId)
+      fail(503, "T3 environment changed during role assignment. Retry.");
+    if (!Array.isArray(currentShell.projects) || !Array.isArray(currentShell.threads))
+      fail(503, "T3 project and thread identities are unavailable.");
+    const projects = currentShell.projects.filter((item) => item.id === project);
+    const threads = currentShell.threads.filter((item) => item.id === thread);
+    if (projects.length !== 1 || projects[0].archivedAt || threads.length !== 1 ||
+        threads[0].archivedAt || threads[0].projectId !== project)
+      fail(400, "Choose a unique active project and thread in that project.");
     db.exec("BEGIN IMMEDIATE");
     try {
       if (input.ifVacant && db.prepare(

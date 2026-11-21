@@ -4948,3 +4948,28 @@ test("manual role assignment refuses a duplicated selected thread identity", asy
   v.content.querySelector("select").value = "active-thread";
   await findControl(v.content, "Assign role").onclick(); assert.deepEqual(v.roleAssignments, []);
 });
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  test(`${route} retries on the same card after the comment ticket fails before send`, async t => {
+    const issue = { ...decisionIssue(1, "Ticket failure"), viewer: "owner" }; let afterStart = 0, failOnce = true;
+    const v = await mountShellList(t, route, undefined, { decisionFixture: issue, getWork: projectWorkPage, roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+      holdDecisionStart: () => { afterStart = 1; }, holdTicket: () => { if (afterStart > 0 && afterStart++ === 2 && failOnce) { failOnce = false; throw Error("fixture ticket unavailable"); } } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    await findControl(v.content, "Submit answer").onclick();
+    assert.equal(failOnce, false);
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+    await findControl(v.content, "Finish handoff").onclick();
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag)), ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
+  });
+  for (const stage of ["claim", "start"]) test(`${route} reopened started claim cannot restore a withdrawn marker after ${stage}`, async t => {
+    const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }], commentCount: 1 };
+    const gate = Promise.withResolvers(), started = Promise.withResolvers(), hold = () => { started.resolve(); return gate.promise; };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+      getDecisionReservation: () => ({ answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true }), holdDecisionClaim: stage === "claim" ? hold : undefined, holdDecisionStart: stage === "start" ? hold : undefined });
+    await findControl(v.content, "Review decision").onclick(); const pending = findControl(v.content, "Finish handoff").onclick(); await started.promise;
+    issue.comments[0].body = "Answer withdrawn"; gate.resolve(); await pending;
+    await v.refresh(); await settle(); await findControl(v.content, "Review decision").onclick();
+    assert.match(v.text(), /cannot be safely matched/i); assert.equal(findControl(v.content, "Finish handoff"), undefined);
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+}
