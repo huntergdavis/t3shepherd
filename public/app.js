@@ -1433,8 +1433,9 @@ function workspace(id) {
           rememberWorkspaceDocument(frame);
           try {
             const destination = new URL(event.destination.url, location.href);
-            if (destination.origin === location.origin)
-              frame.dataset.pendingPath = workspaceRoute(null, destination.pathname, null).path;
+            const path = workspaceRoute(null, destination.pathname, null).path;
+            if (destination.origin === location.origin && destination.href === destination.origin + path)
+              frame.dataset.pendingPath = path;
             else frame.dataset.unknownNavigation = "true";
           } catch { frame.dataset.unknownNavigation = "true"; }
           showWorkspaceStatus(frame, openLink);
@@ -1454,9 +1455,6 @@ function workspace(id) {
     });
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, () => syncLink(false));
-    frame.dataset.pendingPath = route.path;
-    rememberWorkspaceDocument(frame);
-    frame.src = route.path;
     // Folded into the existing link row: no new block above the iframe, so the
     // geometry #15/#33/#39 verified against does not move.
     const identity = tag("span", "", "lane-inline");
@@ -1507,6 +1505,9 @@ function workspace(id) {
     for (const event of ["focus", "pointerdown", "click"])
       retry.addEventListener(event, verifyPendingDocument);
     workspacePanel.append(row(openLink, current, identity, destination, stay, retry), frame);
+    frame.dataset.pendingPath = route.path;
+    rememberWorkspaceDocument(frame);
+    frame.src = route.path;
     monitorPending();
   } else if (route.load || (requested && (frame.dataset.unknownNavigation ||
       (frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)))) {

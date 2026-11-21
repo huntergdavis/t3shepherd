@@ -19,7 +19,8 @@ class Element {
     this.listeners = new Map();
     if (tag === "iframe") {
       // The fixture sets the live pathname independently of the src attribute.
-      this.contentWindow = { location: { pathname: "blank" }, navigation: { addEventListener() {} }, stop() { this.stopped = true; } };
+      const frameWindow = { document: {}, location: { pathname: "blank" }, navigation: { addEventListener() {} }, stop() { this.stopped = true; } };
+      Object.defineProperty(this, "contentWindow", { get: () => this.parent ? frameWindow : null });
       this.srcAssignments = [];
       Object.defineProperty(this, "src", {
         get: () => this.srcAssignments.at(-1),
@@ -2839,6 +2840,20 @@ test("Workspace keeps a pending destination until explicit stay or retry", async
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
 });
 
+test("initial Workspace request retains Retry while its attached document is unchanged", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe");
+  const retry = findControl(view.workspace, "Retry destination");
+  assert.equal(frame.dataset.pendingPath, "/fixture/coordinator");
+  retry.listeners.get("focus")();
+  assert.equal(frame.dataset.pendingPath, "/fixture/coordinator");
+  assert.equal(retry.hidden, false);
+  const count = frame.srcAssignments.length;
+  await retry.onclick();
+  assert.equal(frame.srcAssignments.length, count + 1);
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/coordinator");
+});
+
 test("internal document navigation withholds old links before iframe load", async (t) => {
   const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
   const frame = view.workspace.querySelector("iframe"), listeners = new Map();
@@ -2871,6 +2886,26 @@ test("newer internal navigation replaces the pending retry destination", async (
   navigate({ destination: { url: "http://desk.test/fixture/stale", sameDocument: false } });
   assert.equal(frame.dataset.pendingPath, "/fixture/latest", "old document events cannot replace the destination");
 });
+
+for (const url of [
+  "http://desk.test/pull-requests?repository=fixture&number=42",
+  "http://desk.test/fixture/worker?view=changes",
+  "http://desk.test/fixture/worker#details",
+  "http://desk.test/fixture/worker/",
+]) {
+  test(`unrepresentable navigation ${url} withholds Retry`, async (t) => {
+    const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+    const frame = view.workspace.querySelector("iframe"), listeners = new Map();
+    frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+    frame.contentWindow.location.pathname = "/fixture/coordinator";
+    frame.listeners.get("load")();
+    listeners.get("navigate")({ destination: { url, sameDocument: false } });
+    assert.equal(frame.dataset.pendingPath, undefined);
+    assert.equal(frame.dataset.unknownNavigation, "true");
+    assert.equal(findControl(view.workspace, "Retry destination").hidden, true);
+    assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
+  });
+}
 
 for (const source of ["desk", "iframe"]) {
   test(`Retry withholds an unknown destination after ${source} document commits before load`, async (t) => {
