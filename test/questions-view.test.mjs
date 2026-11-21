@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { setImmediate as settle, setTimeout as realDelay } from "node:timers/promises";
+import { setImmediate as settle } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
@@ -3486,32 +3486,39 @@ test("scoped mixed native failures keep unique counts and recover", async (t) =>
   assert.match(v.text(v.nav), /Questions \(2\)/);
 });
 
-test("audit newer scoped timeout survives delayed older count",async t=>{
- const old=Promise.withResolvers(), hung=Promise.withResolvers(), started=Promise.withResolvers(), timer = new AbortController(); let n=0;
- const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
- const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection:async p=>{
-   if(p.thread.id==="worker2"){
-     n++;
-     if(n===3) await old.promise;
-     if(n===4) { started.resolve(); await hung.promise; }
-   }
-   return Response.json({projection:p});
- }});
- try {
-   // The two independent reads start asynchronously; wait for their actual
-   // dispatch rather than assuming a particular number of event-loop turns.
-   await Promise.race([
-     started.promise,
-     realDelay(10000, undefined, { signal: timer.signal }).then(() => { throw new Error("projection reads did not start"); }),
-   ]);
-   assert.ok(n >= 4, "both projection reads started");
-   await v.tick(NATIVE_QUESTIONS_DEADLINE_MS + 1);
-   assert.match(v.text(), /timed out/);
-   old.resolve(); await settle(); await settle();
-   assert.match(v.text(v.nav), /Questions \(2\+\)/);
- } finally {
-   timer.abort(); old.resolve(); hung.resolve();
- }
+test("audit newer scoped timeout survives delayed older count", async (t) => {
+  const old = Promise.withResolvers(), hung = Promise.withResolvers();
+  const oldStarted = Promise.withResolvers(), newStarted = Promise.withResolvers();
+  const q = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let phase = "initial";
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: q, secondWorker: true, getWork: projectWorkPage,
+    getProjection: async (p) => {
+      if (p.thread.id === "worker2" && phase === "old") {
+        phase = "waiting"; oldStarted.resolve(); await old.promise;
+      } else if (p.thread.id === "worker2" && phase === "new") {
+        phase = "held"; newStarted.resolve(); await hung.promise;
+      }
+      return Response.json({ projection: p });
+    },
+  });
+  try {
+    phase = "old";
+    v.advance(2, false);
+    v.emit({ kind: "thread.updated", sequence: 2 });
+    await v.tick(500);
+    await oldStarted.promise;
+    phase = "new";
+    const retry = findControl(v.content, "Refresh Questions").onclick();
+    await newStarted.promise;
+    await v.tick(NATIVE_QUESTIONS_DEADLINE_MS + 1);
+    await retry;
+    assert.match(v.text(), /timed out/);
+    old.resolve(); await settle(); await settle();
+    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+  } finally {
+    old.resolve(); hung.resolve();
+  }
 });
 test("audit cleared shell request leaves no phantom coverage error", async t=>{
  const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
@@ -3575,4 +3582,33 @@ test("audit overlapping timed scoped retry with late stale completion",async t=>
  phase="healthy";await findControl(v.content,"Refresh Questions").onclick();
  gate.resolve();await settle();await settle();
  assert.doesNotMatch(v.text(),/late stale failure|timed out/); assert.match(v.text(v.nav),/Questions \(2\)/);
+});
+
+test("review: departed successful request cannot inflate later failed read", async t => {
+ const q={id:"first",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let offline=false;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,getProjection(p){
+   if(offline) throw Error("unavailable");
+   return Response.json({projection:p});
+ }});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.setPending(null); v.advance(2,false); await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
+ assert.match(v.text(),/Native T3 requests Confirmed empty/);
+ offline=true; v.setPending({...q,id:"second"}); v.advance(3,false); await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
+ await findControl(v.content,"Refresh Questions").onclick();
+
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+
+test("independent: last pending thread leaves a verified zero badge",async t=>{
+ const q={id:"old",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.setPending(null); v.advance(2,false); v.emit({kind:"thread.updated",sequence:2});
+ await v.tick(500); await settle(); await settle();
+ assert.match(v.text(),/Native T3 requests Confirmed empty/);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(),/You're caught up for Fixture project/);
+ console.log("settled, after explicit scoped refresh",v.text(v.nav));
+ assert.match(v.text(v.nav),/Questions \(0\)/);
 });

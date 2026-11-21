@@ -63,7 +63,8 @@ function retireNativeCompletions(result, startedRevision, observation) {
 // filters require a subsequent thread projection to prove request absence.
 function syncNativeDepartures(threads) {
   const pending = new Set(threads.filter((thread) => thread.pendingRuntimeRequest).map((thread) => thread.id));
-  for (const thread of nativeOutcomeErrors.keys()) {
+  const tracked = new Set([...nativeOutcomeErrors.keys(), ...nativeEvidenceRows.keys()]);
+  for (const thread of tracked) {
     if (pending.has(thread)) continue;
     nativeOutcomeErrors.delete(thread);
     nativeEvidenceRows.delete(thread);
@@ -876,7 +877,16 @@ async function questionView(project, generation, target = content) {
       queue.entries.filter((entry) => !completedNative.has(nativeKey(entry))),
       queue.errors,
     );
-    if (project && queue.threadResults?.length) {
+    if (project && !latestThreads.some((thread) => thread.pendingRuntimeRequest) &&
+        completionThreads().size === 0) {
+      // The accepted shell has no native requests in any project. Supersede
+      // an older count read so an empty scoped refresh can settle the badge.
+      ++nativeCountVersion;
+      state.questions = [];
+      state.questionErrors = [];
+      state.loadQuestions = null;
+      navBar(scope()[0]);
+    } else if (project && queue.threadResults?.length) {
       const observed = new Set(queue.threadResults.map((item) => item.threadId));
       const priorKnown = new Set(priorThreadErrors.values());
       const prefixes = latestThreads.filter((thread) => observed.has(thread.id)).map((thread) => thread.title + ": ");
