@@ -109,7 +109,8 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
         if (config && shell) {
           const environment = config.environment;
           const settings = config.settings;
-          if (typeof environment?.environmentId !== "string" || !environment.environmentId || !settings || typeof settings !== "object" || Array.isArray(settings) || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
+          const environmentId = typeof environment?.environmentId === "string" ? environment.environmentId.trim() : "";
+          if (!environmentId || !settings || typeof settings !== "object" || Array.isArray(settings) || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
             throw new Error("T3 identity cannot be verified.");
           const instances = Object.hasOwn(settings, "providerInstances") ? settings.providerInstances : {};
           if (!instances || typeof instances !== "object" || Array.isArray(instances)) throw new Error("T3 identity cannot be verified.");
@@ -119,7 +120,7 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
             return { ...thread, providerInstanceId: id };
           });
           const entries = project(instances, threads);
-          finish(null, { environment, shell: { ...shell, threads }, entries });
+          finish(null, { environment: { ...environment, environmentId }, shell: { ...shell, threads }, entries });
         }
       } catch { finish(new Error("T3 identity cannot be verified.")); }
     };

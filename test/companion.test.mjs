@@ -35,6 +35,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let onTicket;
   let descriptorHook;
   let authGate;
+  let documentGate;
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -84,6 +85,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     }
     if (req.url.startsWith("/api/orchestration/threads/")) {
       res.end(JSON.stringify({ projection: { thread: { projectId: "p" } } }));
+      return;
+    }
+    if (documentGate && req.url === "/" + envId + "/thread-1") {
+      const gate = documentGate; documentGate = null;
+      gate.started.resolve();
+      gate.release.promise.then(() => {
+        res.writeHead(200, { "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "content-type": "text/html" });
+        res.end("workspace");
+      });
       return;
     }
     res.writeHead(200, {
@@ -141,6 +151,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.equal(oauth.headers.get("content-security-policy"), "frame-ancestors 'none'");
     assert.equal(oauth.headers.get("x-frame-options"), "DENY");
     backend = { id: envId, name: "Agent A" };
+    let timedDescriptor;
+    descriptorHook = (_captured, res) => { timedDescriptor = res; return true; };
+    const timedOAuth = await fetch(origin + "/oauth/authorize", { headers: { accept: "text/html" } });
+    descriptorHook = null;
+    timedDescriptor.end();
+    assert.equal(timedOAuth.status, 200);
+    assert.equal(await timedOAuth.text(), "workspace");
+    assert.equal(timedOAuth.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    assert.equal(timedOAuth.headers.get("x-frame-options"), "DENY");
     backend = { id: "environment-B", name: "Agent B" };
     const newDocument = await fetch(origin + "/environment-B/thread-1");
     assert.equal(newDocument.headers.get("content-security-policy"), "frame-ancestors 'self'");
@@ -207,17 +226,6 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const a = await getBootstrap();
     assert.equal(a.env.environmentId, envId);
     assert.equal(a.desk.identities.shared.displayName, "Agent A");
-    let invalidDescriptorCount = 0;
-    const invalidGate = Promise.withResolvers(), invalidHeld = Promise.withResolvers();
-    descriptorHook = (captured, res) => {
-      if (++invalidDescriptorCount !== 2) return false;
-      invalidHeld.resolve();
-      invalidGate.promise.then(() => res.end(JSON.stringify({ environmentId: captured.id })));
-      return true;
-    };
-    const validDocument = fetch(origin + "/" + envId + "/thread-1");
-    await invalidHeld.promise;
-    descriptorHook = null;
     const invalidEntries = [null, [], { driver: 17 }, { driver: "" }, { driver: "bad slug" },
       { driver: "a".repeat(65) }, { driver: "pi", displayName: 17 }, { driver: "pi", displayName: " " },
       { driver: "pi", accentColor: [] }, { driver: "pi", enabled: "yes" },
@@ -256,8 +264,31 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
       })).status, 503);
     }
-    invalidGate.resolve();
-    assert.equal((await validDocument).headers.get("content-security-policy"), "frame-ancestors 'self'", "invalid B results did not publish an environment");
+    backend = { id: envId, name: "Agent A" };
+    await getBootstrap();
+    const heldDocument = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+    documentGate = heldDocument;
+    const validDocument = fetch(origin + "/" + envId + "/thread-1");
+    await heldDocument.started.promise;
+    backend = { id: " \n\t ", name: "Agent B" };
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 503);
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+      method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+    })).status, 503);
+    backend = { id: "environment-B", instances: { shared: { driver: "pi", environment: 42 } } };
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 503);
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+      method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+    })).status, 503);
+    backend = { id: envId, name: "Agent A" };
+    heldDocument.release.resolve();
+    assert.equal((await validDocument).headers.get("content-security-policy"), "frame-ancestors 'self'", "invalid IDs did not publish an environment");
+    backend = { id: "  " + envId + " \n", name: "Agent A" };
+    assert.equal((await getBootstrap()).env.environmentId, envId);
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+      method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+    })).status, 200);
+    assert.equal((await fetch(origin + "/" + envId + "/thread-1")).headers.get("content-security-policy"), "frame-ancestors 'self'");
     backend = { id: "environment-B", instances: {} };
     const absent = await getBootstrap();
     assert.equal(absent.env.environmentId, "environment-B");
