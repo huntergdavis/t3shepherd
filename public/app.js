@@ -30,7 +30,9 @@ const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
+let boundaryVerified = false, validatedRenderGeneration = 0;
 function invalidateNativeQuestions() {
+  boundaryVerified = false;
   const active = document.activeElement;
   const key = active?.closest?.("article")?.dataset?.nativeKey;
   if (key && active?.dataset?.nativeResponse)
@@ -48,13 +50,28 @@ function endBoundaryRead(ticket, next) {
   const candidate = boundaryCandidate;
   boundaryCandidate = null;
   if (candidate?.ticket.generation !== version) {
-    // A newer render owns the screen; clear its temporary boundary suspension
-    // using that render's threads, never the older response.
-    if (state) for (const item of questionRevalidators) item.revalidate(state.threads);
+    // Only a successfully validated newer render can restore its own authority.
+    boundaryVerified = Boolean(state && validatedRenderGeneration === version);
+    if (boundaryVerified) for (const item of questionRevalidators) item.revalidate(state.threads);
     return;
   }
-  if (!candidate?.next || candidate.next.env.environmentId !== state?.env.environmentId) return;
+  if (!candidate?.next || candidate.next.env.environmentId !== state?.env.environmentId) {
+    invalidateNativeQuestions();
+    return;
+  }
+  boundaryVerified = true;
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
+}
+async function retryBoundary() {
+  const ticket = beginBoundaryRead();
+  let next;
+  try {
+    next = await readDesk({ deferQuestions: true });
+    if (ticket.generation !== version || ticket.id !== nextBoundaryRead) return;
+    if (!next || next.env.environmentId !== state?.env.environmentId) await refresh(next);
+  } finally {
+    endBoundaryRead(ticket, next);
+  }
 }
 let pendingQuestionFocus, interruptedQuestionFocus;
 const issueQuestions = (project) =>
@@ -511,7 +528,7 @@ async function questionView(project, generation, target = content) {
   const resolvedIssues = new Set();
   const answeredRequests = new Set();
   const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
-  const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.fields || []]);
+  const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.responseCapability || null, request.fields || []]);
   const fieldShape = (request) => JSON.stringify([Boolean(request.approval), request.fields || []]);
   function captureDraft(panel) {
     return new Map([...panel.querySelectorAll("fieldset")].map((box) => [box.dataset.fieldSignature,
@@ -545,6 +562,7 @@ async function questionView(project, generation, target = content) {
       sourceStatus("Native T3 requests", sources.native, loadNative),
       sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
       sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? retryReports : refresh),
+      ...(!boundaryVerified ? [row(tag("small", "Environment not verified; answers are disabled.", "meta"), action("Retry environment check", retryBoundary))] : []),
     );
     empty.textContent = caughtUp(Object.values(sources))
       ? project ? "You're caught up for " + projectName(project) + "." : "You're caught up."
@@ -575,8 +593,8 @@ async function questionView(project, generation, target = content) {
         if (source === "native") {
           panel.dataset.nativeKey = key;
           const shape = requestShape(entry);
-          const canRespond = () => generation === version && state?.env.environmentId === env.environmentId && boundaryReads === 0 && sources.native.status !== "loading" &&
-            sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified && requestShape(current) === shape && (current.approval || (!current.nativeOnly && current.fields?.length)));
+          const canRespond = () => generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
+            sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified && requestShape(current) === shape && (!current.nativeOnly && (current.approval || current.fields?.length)));
           nativeQuestionCard(entry, panel, () => answerRecorded(entry), canRespond);
           restoreDraft(panel, draft);
           cards.set(key, { panel, attribution, initiallyUnverified: Boolean(entry.unverified), shape, fieldShape: fieldShape(entry) });
@@ -601,8 +619,8 @@ async function questionView(project, generation, target = content) {
       }
       const card = cards.get(key);
       if (source === "native") {
-        const verified = boundaryReads === 0 && sources.native.status !== "loading" && !entry.unverified && card.shape === requestShape(entry);
-        const actionable = verified && (entry.approval || (!entry.nativeOnly && entry.fields?.length));
+        const verified = boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" && !entry.unverified && card.shape === requestShape(entry);
+        const actionable = verified && (!entry.nativeOnly && (entry.approval || entry.fields?.length));
         for (const button of card.panel.querySelectorAll("[data-native-response]")) {
           if (!actionable && document.activeElement === button) card.focusResponse = button.textContent;
           button.dataset.verificationBlocked = String(!actionable);
@@ -919,8 +937,8 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(marker);
   if (q.approval) {
     c.append(tag("h2", "Native approval"));
-    if (q.unverified) {
-      // The desk could not confirm this request's state, so it offers no decision.
+    if (q.unverified || q.nativeOnly) {
+      // The desk cannot confirm an actionable response capability.
       c.append(link("Review approval in T3", h("workspace", q.thread.id)));
       return;
     }
@@ -1646,7 +1664,7 @@ function scheduleShellRefresh(delay = 500) {
     let next;
     try {
       next = await readDesk({ deferQuestions: ["inbox", "projects"].includes(scope()[0]) });
-      if (generation !== version) return;
+      if (generation !== version || ticket.id !== nextBoundaryRead) return;
       if (!next || next.env.environmentId !== state?.env.environmentId) {
         await refresh(next);
         return;
@@ -1668,6 +1686,7 @@ function scheduleShellRefresh(delay = 500) {
 }
 
 async function refresh(snapshot) {
+  boundaryVerified = false;
   const generation = ++version,
     [view, id] = scope();
   if (!isShellView(view)) stopShellUpdates();
@@ -1715,6 +1734,8 @@ async function refresh(snapshot) {
     for (const cachedId of projectQuestionCache.keys())
       if (!projectIds.has(cachedId)) projectQuestionCache.delete(cachedId);
     state = next;
+    boundaryVerified = true;
+    validatedRenderGeneration = generation;
     questionRevalidators.clear();
     navBar(view);
     content.replaceChildren();
@@ -1793,7 +1814,7 @@ async function refresh(snapshot) {
         let snapshot;
         return readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) }).then((next) => {
           snapshot = next;
-          if (current !== version) return;
+          if (current !== version || ticket.id !== nextBoundaryRead) return;
           if (!next || next.env.environmentId !== state?.env.environmentId) return refresh(next);
           if (isShellView(view) && shellEditorBusy(button)) {
             shellDirty = true;

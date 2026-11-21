@@ -197,6 +197,10 @@ export async function respondToQuestion(threadId, requestId, answers) {
     throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
 }
 
+function actionableCapability(capability) {
+  return capability?.type === "message" ||
+    (capability?.type === "live" && Boolean(capability.providerSessionId));
+}
 export function requestsFor(thread, projection) {
   const items = new Map(
     projection.turnItems
@@ -209,12 +213,9 @@ export function requestsFor(thread, projection) {
       thread,
       id: r.id,
       createdAt: r.createdAt,
+      responseCapability: r.responseCapability,
       fields: items.get(r.id)?.questions || [],
-      nativeOnly:
-        !(
-          r.responseCapability?.type === "message" ||
-          (r.responseCapability?.type === "live" && r.responseCapability.providerSessionId)
-        ) || items.get(r.id)?.questionAnswer != null,
+      nativeOnly: !actionableCapability(r.responseCapability) || items.get(r.id)?.questionAnswer != null,
     }));
 }
 export function questionSource(entries = [], errors = []) {
@@ -245,7 +246,8 @@ export async function nativeQuestions(threads, project, get = api) {
             ...requestsFor(thread, projection),
             ...projection.runtimeRequests
               .filter((r) => r.status === "pending" && approvalKinds.has(r.kind))
-              .map((r) => ({ thread, id: r.id, approval: true, createdAt: r.createdAt })),
+              .map((r) => ({ thread, id: r.id, approval: true, createdAt: r.createdAt,
+                responseCapability: r.responseCapability, nativeOnly: !actionableCapability(r.responseCapability) })),
           ],
         };
       } catch (error) {

@@ -102,7 +102,7 @@ async function mountQuestions(t, hash = "#questions/project") {
 
 test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
   const createdAt = "2026-11-18T00:00:00Z";
-  const approval = { id: "request", kind: "permission", status: "pending", createdAt };
+  const approval = { id: "request", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   let includeApproval = true;
   let failProjection = true;
@@ -740,6 +740,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
   };
   let sequence = 1;
   let environmentId = "fixture";
+  let paired = true;
+  const approvalRequests = [];
   let archived = false;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     reads++;
@@ -750,6 +752,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     if (path === "/desk/api/status" && getStatus) return getStatus();
+    if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
     if (path === "/api/orchestration/threads/worker" && pendingRequest) {
       const projection = { thread, runtimeRequests: [pendingRequest], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
@@ -758,7 +761,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (holdBootstrap) await holdBootstrap();
     const archivedAt = archived ? createdAt : null;
     return Response.json({
-      paired: true,
+      paired,
       env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history } },
       shell: {
@@ -812,7 +815,9 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
   return {
     ...view,
     sockets,
+    approvalRequests,
     switchEnvironment(id) { environmentId = id; },
+    setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
     emit(item) {
       sockets.findLast((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell"))?.onmessage?.({
@@ -1029,7 +1034,7 @@ test("the stylesheet keeps hidden elements hidden despite component display rule
 
 async function mountNativeTimeout(t, fetchProjection) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const approval = { id: "request", kind: "permission", status: "pending", createdAt };
+  const approval = { id: "request", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   const started = Promise.withResolvers();
   t.mock.method(globalThis, "fetch", async (route, options) => {
@@ -1156,14 +1161,14 @@ test("Projects resolves deferred coordinator input in the navigation without blo
 });
 
 test("Questions route resolves a deferred native request count", async (t) => {
-  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
   const view = await mountShellList(t, "#questions/project", undefined, { pendingRequest });
   await settle();
   assert.match(view.text(view.nav), /Questions \(1\+\)/);
 });
 
 test("Projects badge includes unbound worker requests and marks failed verification as partial", async (t) => {
-  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
   const view = await mountShellList(t, "#projects", undefined, {
     pendingRequest, getProjection: async () => { throw new Error("offline"); },
   });
@@ -1195,6 +1200,126 @@ test("generic OpenCode exposes only its Go-specific windows in the Go card", asy
   await settle();
   assert.match(view.text(), /Go weekly: 43% used · providers: opencode-go/);
   assert.doesNotMatch(view.text(), /Other: 9%/);
+});
+
+test("failed boundary remains unverified through question retry and shell invalidation, then same-env recovery preserves draft", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let fail = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => { if (fail) throw new Error("bootstrap offline"); },
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep this";
+  fail = true;
+  await findControl(view.content, "Refresh").onclick();
+  assert.equal(submit.disabled, true);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep this");
+  fail = false;
+  await findControl(view.content, "Retry environment check").onclick();
+  await settle();
+  assert.equal(submit.disabled, false);
+  assert.equal(draft.value, "keep this");
+});
+
+test("failed boundary followed by unpair or different environment cannot revive old handler", async (t) => {
+  for (const change of ["unpair", "environment"]) {
+    await t.test(change, async (t) => {
+      const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+      let fail = false;
+      const view = await mountShellList(t, "#projects/project", undefined, {
+        pendingRequest: request, holdBootstrap: () => { if (fail) throw new Error("offline"); },
+        getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+      });
+      const oldSubmit = findControl(view.content, "Submit answer");
+      view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+      fail = true;
+      await findControl(view.content, "Refresh").onclick();
+      await findControl(view.content, "Refresh Questions").onclick();
+      assert.equal(oldSubmit.disabled, true);
+      fail = false;
+      if (change === "unpair") view.setPaired(false); else view.switchEnvironment("new-env");
+      await findControl(view.content, "Retry environment check").onclick();
+      await oldSubmit.onclick();
+      assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+    });
+  }
+});
+
+for (const order of ["old-first", "new-first"]) {
+  test(`overlapping boundaries accept only newest snapshot (${order})`, async (t) => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    const holds = [first, second];
+    let holding = false;
+    let started = 0;
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      holdBootstrap: () => holding ? (started++, holds.shift().promise) : undefined,
+      getWork: (tag, id, env) => projectWorkPage(id, env + (tag === "issues.list" ? " issue" : " PR")),
+    });
+    const draft = new Element("input");
+    Object.assign(draft, { type: "text", value: "draft", defaultValue: "" });
+    view.content.append(draft);
+    holding = true;
+    const old = findControl(view.content, "Refresh").onclick();
+    await settle();
+    view.advance(2, false);
+    view.emit({ kind: "thread.updated", sequence: 2 });
+    await view.tick(500);
+    assert.equal(started, 2);
+    if (order === "old-first") {
+      view.switchEnvironment("B"); first.resolve(); await old; await settle();
+      assert.ok(view.content.querySelectorAll("input").includes(draft));
+      view.switchEnvironment("C"); second.resolve(); await settle();
+      assert.match(view.text(), /C issue.*C PR/);
+      assert.equal(view.content.querySelectorAll("input").includes(draft), false);
+    } else {
+      second.resolve(); await settle();
+      assert.ok(view.content.querySelectorAll("input").includes(draft));
+      view.switchEnvironment("B"); first.resolve(); await old; await settle();
+      assert.ok(view.content.querySelectorAll("input").includes(draft));
+      assert.doesNotMatch(view.text(), /B issue|B PR/);
+    }
+  });
+}
+
+for (const capability of [undefined, { type: "not_resumable" }]) {
+  test(`permission requires an actionable response capability: ${capability?.type || "missing"}`, async (t) => {
+    const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: capability };
+    const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request });
+    assert.equal(findControl(view.content, "Approve this request"), undefined);
+    assert.equal(findControl(view.content, "Deny this request"), undefined);
+    assert.match(view.text(), /Review approval in T3/);
+    assert.equal(view.approvalRequests.length, 0);
+  });
+}
+
+test("permission losing its capability cannot dispatch from a retained approval button", async (t) => {
+  const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getProjection: (projection) => delay ? held.promise : Response.json({ projection }),
+  });
+  const approve = findControl(view.content, "Approve this request");
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(approve.disabled, true);
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [{ ...request, responseCapability: { type: "not_resumable" } }], turnItems: [] } }));
+  await retry;
+  assert.equal(findControl(view.content, "Approve this request"), undefined);
+  await approve.onclick();
+  assert.equal(view.approvalRequests.length, 0);
 });
 
 test("a detached prior-environment answer handler cannot dispatch after replacement", async (t) => {
@@ -1338,7 +1463,7 @@ test("native answer draft remains disabled through timed-out verification", asyn
 });
 
 test("native approval remains disabled through a pending and timed-out revalidation", async (t) => {
-  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
   const held = Promise.withResolvers();
   let delay = false;
   const view = await mountShellList(t, "#projects/project", undefined, {
@@ -1358,7 +1483,7 @@ test("native approval remains disabled through a pending and timed-out revalidat
 });
 
 test("Projects keeps a known pending question visible but unverified while its refresh is delayed", async (t) => {
-  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt };
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
   const held = Promise.withResolvers();
   let delay = false;
   const view = await mountShellList(t, "#projects/project", undefined, {
@@ -1524,7 +1649,7 @@ test("failed searches leave a persistent error and missing counts link to global
 // ---- Per-request native approvals (issue #17) ----
 
 async function mountApproval(t, { respond } = {}) {
-  const approval = { id: "request-1", kind: "permission", status: "pending", createdAt };
+  const approval = { id: "request-1", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   const calls = [];
   t.mock.method(globalThis, "fetch", async (route, options = {}) => {
