@@ -32,6 +32,7 @@ const questionRevalidators = new Set();
 const roleRenderers = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
+let pageLifecycleEpoch = 0, pageActive = true;
 function roleBindings(roles) {
   if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
   return JSON.stringify(roles.map((r) => [r.project, r.role.toLowerCase(), r.thread ?? null])
@@ -82,7 +83,7 @@ async function retryBoundary() {
   try {
     next = await readDesk({ deferQuestions: true });
     if (ticket.generation !== version || ticket.id !== nextBoundaryRead) return;
-    if (!next || next.env.environmentId !== state?.env.environmentId) await refresh(next);
+    if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) await refresh(next);
   } finally {
     endBoundaryRead(ticket, next);
   }
@@ -1184,6 +1185,7 @@ function startStatusPolling(generation, view, update = () => {}) {
   resumeStatusPolling = () => startStatusPolling(generation, view, update);
   let statusSequence = 0;
   clearInterval(hostTimer);
+  if (!pageActive) return;
   hostTimer = setInterval(async () => {
     const request = ++statusSequence;
     const boundaryAtStart = nextBoundaryRead;
@@ -1773,6 +1775,7 @@ function stopShellUpdates() {
 }
 
 function startShellUpdates(generation) {
+  if (!pageActive) return;
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
     // A full snapshot can come from a new environment with the same sequence.
@@ -1794,7 +1797,7 @@ function shellRefreshBlocked() {
 }
 
 function scheduleShellRefresh(delay = 500) {
-  if (shellGeneration !== version || !isShellView(scope()[0])) return;
+  if (!pageActive || shellGeneration !== version || !isShellView(scope()[0])) return;
   const blocked = shellRefreshBlocked();
   if ((blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || !shellDirty || shellTimer || shellReading) return;
   shellTimer = setTimeout(async () => {
@@ -2010,10 +2013,11 @@ async function refresh(snapshot) {
   }
 }
 window.addEventListener("hashchange", () => refresh());
-let pageLifecycleEpoch = 0;
-window.addEventListener("pagehide", () => { ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pagehide", () => { pageActive = false; ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
 window.addEventListener("pageshow", (event) => {
-  if (!event.persisted || !state) return;
+  pageActive = true;
+  if (!event.persisted) return;
+  if (!state) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;
   retryBoundary().catch(() => {}).finally(() => {
     if (generation !== version || lifecycle !== pageLifecycleEpoch) return;

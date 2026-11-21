@@ -1148,6 +1148,36 @@ test("manual role assignment works when verified and does not refresh after a st
   assert.equal(heading.textContent, "Play");
 });
 
+for (const failure of [false, true]) {
+  for (const doubleHide of [false, true]) {
+    test(`hidden superseded direct ${failure ? "failure" : "success"} cannot restart monitoring after ${doubleHide ? "two hides" : "one hide"}`, async (t) => {
+      const first = Promise.withResolvers(), second = Promise.withResolvers();
+      let holds = [];
+      const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap: () => holds.shift()?.promise });
+      holds = doubleHide ? [first, second] : [first];
+      const direct = view.refresh();
+      await settle();
+      view.events.get("pagehide")({ persisted: true });
+      if (doubleHide) {
+        view.events.get("pageshow")({ persisted: true });
+        await settle();
+        view.events.get("pagehide")({ persisted: true });
+      }
+      const subscriptions = () => view.sockets.filter((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell")).length;
+      const before = subscriptions();
+      if (failure) first.reject(new Error("stale direct read")); else first.resolve();
+      if (doubleHide) second.resolve();
+      await direct;
+      await settle(); await settle();
+      assert.equal(subscriptions(), before);
+      view.events.get("pageshow")({ persisted: true });
+      await settle(); await settle(); await settle();
+      assert.equal(subscriptions(), before + 1);
+      assert.match(view.text(), /Fixture project/);
+    });
+  }
+}
+
 test("a second pagehide cancels an older persisted restore continuation", async (t) => {
   const held = Promise.withResolvers(), started = Promise.withResolvers();
   let hold = false;
