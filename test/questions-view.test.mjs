@@ -532,7 +532,7 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims, otherOffline, route, issueBody = "" } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdStart, holdBootstrap, holdComment, holdTicket, persistClaims, otherOffline, route, issueBody = "" } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
   issue.body = issueBody;
   const issues = [issue];
@@ -568,7 +568,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
         }
         return Response.json({ lease: "fixture-lease" });
       }
-      if (route.endsWith("/start")) return Response.json({ started: true });
+      if (route.endsWith("/start")) { if (holdStart) await holdStart; return Response.json({ started: true }); }
       assert.equal(route, "/desk/api/decision/release");
       if (failRelease) throw new Error("Release connection lost");
       return Response.json({ released: true });
@@ -587,7 +587,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   return { ...view, claims, claimContents, writes, textarea, issues, issue, listErrors };
 }
 
-for (const [stage, ticketNumber, sent] of [["comment", 3, []], ["dispatch", 5, ["issues.comment"]], ["close", 7, ["issues.comment", "orchestration.dispatchCommand"]]]) {
+for (const [stage, ticketNumber, sent] of [["comment", 4, []], ["dispatch", 6, ["issues.comment"]], ["close", 8, ["issues.comment", "orchestration.dispatchCommand"]]]) {
   test(`GitHub decision ${stage} is not sent after a delayed ticket crosses boundary invalidation`, async (t) => {
     const held = Promise.withResolvers(), requested = Promise.withResolvers();
     let active = false, count = 0;
@@ -4594,5 +4594,60 @@ test("partial anonymous backlog keeps distinct rendered assignees, states and pr
     assert.equal((content.match(/second-person/g) || []).length, 1);
     assert.equal((content.match(/Todo/g) || []).length, phase < 4 ? 1 : 0);
     assert.equal((content.match(/Doing/g) || []).length, 1);
+  }
+});
+
+test("a changed decision during start stops before the first external write", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+  v.issue.body = "Changed while start was pending";
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, []);
+});
+
+test("a conflicting answer marker added during start stops before external writes", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+  v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, []);
+});
+
+test("partial anonymous backlog retains additions and numbers with normalized priority labels", async t => {
+  let phase = 0;
+  const make = (number, login, labels) => ({ ...decisionIssue(number, "Same row"), url: undefined, key: "", displayKey: "", number, assignees: [{ login }], labels });
+  const alice = make(11, "Alice", [{ name: "P0", color: "red" }, { name: "P2", color: "blue" }]);
+  const boris = make(22, "Boris", [{ name: "P2" }]);
+  const clara = make(33, "Clara", ["P1"]);
+  const aliceReordered = make(11, "Alice", [{ color: "blue", name: "P2" }, { color: "red", name: "P0" }]);
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg(phase === 0 ? [alice, boris, boris] : phase < 4 ? [aliceReordered, clara] : [clara], phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/Alice/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/Boris/g) || []).length, phase < 4 ? 2 : 0);
+    assert.equal((content.match(/Clara/g) || []).length, 1);
+    assert.equal((content.match(/#11/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/#22/g) || []).length, phase < 4 ? 2 : 0);
+  }
+});
+
+test("partial anonymous rows distinguish number and normalize label object ordering", async t => {
+  let phase = 0;
+  const row = (number, labels) => ({ ...decisionIssue(number, "Identical"), key: "", url: undefined, displayKey: "", number, labels });
+  const priority = row(11, [{ name: "P0", color: "red" }, { name: "P2", color: "blue" }]);
+  const priorityReordered = row(11, [{ color: "blue", name: "P2" }, { color: "red", name: "P0" }]);
+  const second = row(22, [{ name: "P2" }]);
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg(phase === 0 ? [priority, second, second] : phase < 4 ? [priorityReordered, second] : [second], phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/#11/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/#22/g) || []).length, phase < 4 ? 2 : 1);
+    assert.equal((content.match(/P0/g) || []).length, phase < 4 ? 1 : 0);
   }
 });

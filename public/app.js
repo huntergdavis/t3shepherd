@@ -99,13 +99,17 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
-// Anonymous rows have no durable identity. During partial reads retain at
-// least the larger observed group, rather than multiplying fresh copies.
+// Anonymous rows have no durable identity. Preserve the largest observed
+// multiplicity of each distinguishable row until complete coverage returns.
 function mergePartialIssues(observed, known) {
   const rows = [...observed], groups = new Map();
   const group = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
-  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey,
-    entry.state, entry.reviewDecision, entry.checksState, entry.assignees?.map((a) => a.login), entry.labels]);
+  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey || "#" + entry.number,
+    typeof entry.state === "string" ? entry.state : entry.state?.name || entry.state?.category,
+    entry.reviewDecision, entry.checksState,
+    (entry.assignees || []).map((a) => a.login).filter(Boolean).sort(),
+    (Array.isArray(entry.labels) ? entry.labels : []).map((label) => typeof label === "string" ? label : label.name)
+      .filter((label) => /^p[0-9]\b/i.test(label || "")).sort()]);
   for (const entry of known) {
     const id = issueIdentity(entry);
     if (id === entry) {
@@ -116,13 +120,12 @@ function mergePartialIssues(observed, known) {
   }
   for (const [key, prior] of groups) {
     const current = observed.filter((entry) => issueIdentity(entry) === entry && group(entry) === key);
-    let remaining = Math.max(0, prior.length - current.length);
     const available = new Map();
     for (const entry of current) available.set(signature(entry), (available.get(signature(entry)) || 0) + 1);
     for (const entry of prior) {
       const sig = signature(entry), matches = available.get(sig) || 0;
       if (matches) { available.set(sig, matches - 1); continue; }
-      if (remaining > 0) { rows.push(entry); remaining--; }
+      rows.push(entry);
     }
   }
   return rows;
@@ -1326,10 +1329,13 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       verifyReviewedContent(fresh);
       await api("/desk/api/decision/start", { issue: issue.url, lease, content: reviewedContent });
       requireAuthority();
-      const comment = fresh.detail.comments.findLast(
+      const afterStart = await issueDecision(issue);
+      requireAuthority();
+      verifyReviewedContent(afterStart);
+      const comment = afterStart.detail.comments.findLast(
         (m) =>
-          fresh.detail.viewer &&
-          m.author?.login === fresh.detail.viewer &&
+          afterStart.detail.viewer &&
+          m.author?.login === afterStart.detail.viewer &&
           m.body.startsWith(marker + "\n"),
       );
       if (comment && comment.body.slice(marker.length + 1) !== recorded)
