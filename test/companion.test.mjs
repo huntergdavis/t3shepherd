@@ -46,7 +46,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       return;
     }
     if (req.url === "/.well-known/t3/environment") {
-      res.end(JSON.stringify({ environmentId: backend.id }));
+      const captured = backend;
+      if (captured.descriptorGate) {
+        captured.descriptorStarted?.();
+        captured.descriptorGate.then(() => res.end(JSON.stringify({ environmentId: captured.id })));
+      } else res.end(JSON.stringify({ environmentId: captured.id }));
       return;
     }
     if (req.url === "/api/auth/websocket-ticket/rpc") {
@@ -123,6 +127,21 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       const res = await fetch(origin + route);
       assert.equal(res.headers.get("content-security-policy"), policy);
     }
+    backend = { id: "environment-B", name: "Agent B" };
+    const newDocument = await fetch(origin + "/environment-B/thread-1");
+    assert.equal(newDocument.headers.get("content-security-policy"), "frame-ancestors 'self'");
+    const oldDocument = await fetch(origin + "/" + envId + "/thread-1");
+    assert.equal(oldDocument.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    const descriptorGate = Promise.withResolvers(), descriptorStarted = Promise.withResolvers();
+    backend = { id: envId, name: "Agent A", descriptorGate: descriptorGate.promise, descriptorStarted: descriptorStarted.resolve };
+    const delayedDocument = fetch(origin + "/" + envId + "/thread-1");
+    await descriptorStarted.promise;
+    backend = { id: "environment-B", name: "Agent B" };
+    const currentDocument = await fetch(origin + "/environment-B/thread-1");
+    descriptorGate.resolve();
+    assert.equal(currentDocument.headers.get("content-security-policy"), "frame-ancestors 'self'");
+    assert.equal((await delayedDocument).headers.get("content-security-policy"), "frame-ancestors 'none'");
+    backend = { id: envId, name: "Agent A" };
     assert.equal((await fetch(origin + "/desk/api/status")).status, 401);
     assert.equal(
       (

@@ -68,7 +68,7 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
         }
         if (config && shell) {
           const environment = config.environment;
-          if (typeof environment?.environmentId !== "string" || !environment.environmentId || !config.settings?.providerInstances || typeof config.settings.providerInstances !== "object" || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
+          if (typeof environment?.environmentId !== "string" || !environment.environmentId || !config.settings?.providerInstances || typeof config.settings.providerInstances !== "object" || Array.isArray(config.settings.providerInstances) || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
             throw new Error("T3 identity cannot be verified.");
           const all = project(config.settings), entries = {};
           for (const thread of shell.threads) if (all[thread.providerInstanceId]) entries[thread.providerInstanceId] = all[thread.providerInstanceId];

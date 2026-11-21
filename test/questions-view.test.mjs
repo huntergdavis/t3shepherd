@@ -19,7 +19,7 @@ class Element {
     this.listeners = new Map();
     if (tag === "iframe") {
       // The fixture sets the live pathname independently of the src attribute.
-      this.contentWindow = { location: { pathname: "blank" } };
+      this.contentWindow = { location: { pathname: "blank" }, navigation: { addEventListener() {} } };
       this.srcAssignments = [];
       Object.defineProperty(this, "src", {
         get: () => this.srcAssignments.at(-1),
@@ -1880,6 +1880,24 @@ test("a delayed agent-name refresh cannot restore a stale paired snapshot", asyn
   assert.doesNotMatch(view.text(), /Fixture project|Coordinator/);
 });
 
+for (const beforeRead of [true, false]) {
+  test(`agent-name refresh preserves role edits made ${beforeRead ? "before" : "during"} the read`, async (t) => {
+    const view = await mountShellList(t, "#projects/project");
+    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+    assert.ok(role);
+    if (beforeRead) role.value = "Unsent role";
+    const gate = view.holdNextGet();
+    const pending = findControl(view.content, "Refresh agent names").onclick();
+    await settle();
+    if (!beforeRead) role.value = "Unsent role";
+    gate.resolve();
+    await pending;
+    assert.ok(view.content.contains(role));
+    assert.equal(role.value, "Unsent role");
+    assert.match(view.text(view.notice), /paused/);
+  });
+}
+
 test("Inbox shows the lane identity from the bootstrap payload with no extra read", async (t) => {
   const view = await mountLanes(t, { threads: [laneThread()] });
   const line = laneLines(view)[0];
@@ -1936,6 +1954,22 @@ test("workspace identity follows same-document navigation and hides unknown thre
   frame.contentWindow.location.pathname = "/fixture/unknown";
   listeners.get("currententrychange")();
   assert.match(view.text(identity), /unavailable/);
+  assert.equal(identity.querySelectorAll("a").length, 0);
+});
+
+test("workspace hides the lane and link when same-document navigation cannot be tracked", async (t) => {
+  const worker = laneThread({ id: "worker", title: "Worker", modelSelection: { model: "worker-model" } });
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
+  const frame = view.workspace.querySelector("iframe");
+  delete frame.contentWindow.navigation;
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  frame.listeners.get("load")();
+  const identity = view.workspace.querySelector("#workspace-identity");
+  assert.match(view.text(identity), /unavailable/);
+  assert.equal(identity.querySelectorAll("a").length, 0);
+  const external = view.workspace.querySelector("#workspace-external");
+  external.listeners.get("focus")();
+  assert.equal(external.href, "http://desk.test/fixture/worker");
   assert.equal(identity.querySelectorAll("a").length, 0);
 });
 

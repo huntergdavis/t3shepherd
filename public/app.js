@@ -1083,17 +1083,18 @@ function projects(selected, generation, issueUpdate) {
           "Agent names have not been checked yet.",
     "meta",
   );
-  content.append(
-    row(
-      identityStatus,
-      action("Refresh agent names", async () => {
-        const request = ++agentNamesRequest;
-        const startedAt = version;
-        const snapshot = await readDesk({ refreshProviders: true });
-        if (request === agentNamesRequest && startedAt === version) await refresh(snapshot);
-      }),
-    ),
-  );
+  const namesButton = action("Refresh agent names", async () => {
+    const request = ++agentNamesRequest;
+    const startedAt = version;
+    const snapshot = await readDesk({ refreshProviders: true });
+    if (request !== agentNamesRequest || startedAt !== version) return;
+    if (snapshot && snapshot.env.environmentId === state?.env.environmentId && shellEditorBusy(namesButton)) {
+      feedback("Agent names refresh paused while you have unsent edits.");
+      return;
+    }
+    await refresh(snapshot);
+  });
+  content.append(row(identityStatus, namesButton));
   if (!state.projects.length)
     content.append(
       tag("p", "No active T3 projects."),
@@ -1309,6 +1310,11 @@ function liveWorkspacePath(frame) {
   }
 }
 
+function canTrackWorkspace(frame) {
+  try { return typeof frame.contentWindow.navigation?.addEventListener === "function"; }
+  catch { return false; }
+}
+
 function showWorkspaceIdentity(path) {
   const identity = workspacePanel.querySelector("#workspace-identity");
   if (!identity) return;
@@ -1337,7 +1343,7 @@ function workspace(id) {
       const live = liveWorkspacePath(frame);
       const { path } = workspaceRoute(null, live, frame.getAttribute("src"));
       openLink.href = location.origin + path;
-      showWorkspaceIdentity(live);
+      showWorkspaceIdentity(canTrackWorkspace(frame) ? live : null);
     };
     frame.addEventListener("load", () => {
       syncLink();
@@ -1360,7 +1366,7 @@ function workspace(id) {
   if (identity && id && !state.threads.some((t) => t.id === id))
     identity.replaceChildren(tag("p", "Not in this desk's thread list."));
   else if (identity && !id && !liveWorkspacePath(frame)) identity.replaceChildren();
-  else showWorkspaceIdentity(route.path);
+  else showWorkspaceIdentity(canTrackWorkspace(frame) ? route.path : null);
   openLink.href = location.origin + route.path;
   content.hidden = true;
   workspacePanel.hidden = false;
@@ -1516,11 +1522,11 @@ function isShellView(view) {
   return view === "inbox" || view === "projects";
 }
 
-function shellEditorBusy() {
+function shellEditorBusy(ignoreButton = null) {
   const active = document.activeElement;
   return (
     (content.contains(active) && active?.matches("input, textarea, select")) ||
-    Boolean(content.querySelector("button:disabled")) ||
+    [...content.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton) ||
     [...content.querySelectorAll("input, textarea, select")].some((field) =>
       field.value !== (field.dataset.initialValue ?? field.defaultValue),
     )

@@ -46,19 +46,15 @@ const assets = new Map(
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
 );
-let environmentId,
-  environment,
-  environmentChecked = 0;
+let workspaceRequestGeneration = 0;
 async function descriptor() {
-  if (environment && Date.now() - environmentChecked < 30000)
-    return environment;
   const response = await fetch(new URL("/.well-known/t3/environment", t3), {
     signal: AbortSignal.timeout(4000),
   });
   if (!response.ok) fail(503, "T3 environment is unavailable.");
-  environment = await response.json();
-  environmentId = environment.environmentId;
-  environmentChecked = Date.now();
+  const environment = await response.json();
+  if (typeof environment?.environmentId !== "string" || !/^[\w-]+$/.test(environment.environmentId))
+    fail(503, "T3 environment is unavailable.");
   return environment;
 }
 function fail(status, message) {
@@ -340,12 +336,16 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     if (!pathname.startsWith("/desk/")) {
-      if (
-        !environmentId &&
-        (pathname === "/" || req.headers.accept?.includes("text/html"))
-      )
-        await descriptor();
-      return proxyWorkspace(req, res, t3, environmentId);
+      const documentRequest = pathname === "/" || /^\/[\w-]+\/[\w-]+\/?$/.test(pathname) || req.headers.accept?.includes("text/html");
+      if (!documentRequest) return proxyWorkspace(req, res, t3, null);
+      const generation = ++workspaceRequestGeneration;
+      const before = await descriptor();
+      return proxyWorkspace(req, res, t3, before.environmentId, async () => {
+        try {
+          const after = await descriptor();
+          return generation === workspaceRequestGeneration && before.environmentId === after.environmentId;
+        } catch { return false; }
+      });
     }
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");

@@ -40,3 +40,21 @@ test('missing environment fails closed and closes the connection', async (t) => 
   await assert.rejects(readBoundSnapshot(new URL('http://localhost'), ''), /cannot be verified/);
   assert.equal(socket.closed, true);
 });
+
+test('an array providerInstances is rejected and the connection closes', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  let socket;
+  globalThis.WebSocket = class {
+    constructor() { socket = this; queueMicrotask(() => this.onopen()); }
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.tag === 'server.getConfig') queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: { providerInstances: [] } } } }) }));
+      if (request.tag === 'orchestration.subscribeShell') queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Chunk', requestId: 'shell', values: [{ kind: 'snapshot', snapshot: { projects: [], threads: [] } }] }) }));
+    }
+    close() { this.closed = true; }
+  };
+  await assert.rejects(readBoundSnapshot(new URL('http://localhost'), ''), /cannot be verified/);
+  assert.equal(socket.closed, true);
+});
