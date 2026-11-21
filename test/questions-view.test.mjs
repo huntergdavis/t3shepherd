@@ -4159,3 +4159,25 @@ test("review detail confirms closed B after partial global and scoped recovery",
  closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.match(v.text(v.nav),/Questions \(1\)/);
 });
+for(const finalRows of [0,1]) test("review65 repaired B "+finalRows,async t=>{
+ let offline=true,global=0,bCalls=0;
+ const b={...decisionIssue(971,"Independent B"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:b,getWork:projectWorkPage,getGlobalWork:()=>{global++;return pg([b])},getScopedPage:({projectId})=>{
+ if(projectId!=="other")return pg([]);bCalls++;return pg(offline?[]:finalRows?[b]:[],offline?[{message:"offline B"}]:[]);
+ }});
+ await settle();v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ let before=bCalls;offline=false;v.href.hash="#questions/other";await v.refresh();await settle();assert.ok(bCalls>before);assert.equal(global,1);assert.ok(v.text(v.nav).includes("Questions ("+finalRows+")"),v.text(v.nav));
+});
+test("review65 archived errored project after complete remaining coverage",async t=>{
+ const active={id:"third",title:"Departing"},extra=[active];
+ const a=decisionIssue(993,"Surviving A");
+ let checked=0;
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,extraProjects:extra,getScopedPage:({projectId})=>{
+ if(projectId==="project"){checked++;return pg([a])}
+ return pg([],projectId==="third"?[{message:"offline C"}]:[]);
+ }});
+ await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ const before=checked;active.archivedAt=createdAt;v.advance(2,false);
+ await v.refresh();await settle();assert.ok(checked>before);assert.doesNotMatch(v.text(),/offline C/);
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});

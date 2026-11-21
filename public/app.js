@@ -2227,6 +2227,14 @@ async function refresh(snapshot) {
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     for (const cachedId of projectQuestionCache.keys())
       if (!projectIds.has(cachedId)) projectQuestionCache.delete(cachedId);
+    for (const map of [issueCache.scopedIssueObservations, issueCache.acceptedEvidence, issueCache.projectEvidenceRows])
+      for (const id of map?.keys() || []) if (!projectIds.has(id)) map.delete(id);
+    if (issueCache.queue) {
+      issueCache.queue.entries = issueCache.queue.entries.filter((entry) => projectIds.has(entry.projectId));
+      if (issueCache.queue.baseErrors)
+        issueCache.queue.errors = [...issueCache.queue.baseErrors,
+          ...[...(issueCache.scopedIssueObservations?.values() || [])].flatMap((item) => item.errors)];
+    }
     syncNativeDepartures(next.threads, state?.threads);
     state = next;
     boundaryVerified = true;
