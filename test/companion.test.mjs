@@ -578,6 +578,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.equal(acceptedResponse.status, 200);
     const accepted = await acceptedResponse.json();
     assert.equal(accepted.refreshed, true);
+    assert.equal(accepted.env.environmentId, backend.id);
     assert.ok(
       accepted.identitiesCheckedAt === null ||
         typeof accepted.identitiesCheckedAt === "string",

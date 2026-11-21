@@ -1806,6 +1806,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
       return Response.json({ error: "unavailable" }, { status: 503 });
     assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
     if (options.method === "POST" && postUnpaired) return Response.json({ paired: false });
+    if (options.method === "POST") return Response.json({ refreshed: true, env: { environmentId } });
     if (bootstrapStatus !== 200) return Response.json({ error: "unavailable" }, { status: bootstrapStatus });
     return Response.json({
       paired,
@@ -2253,6 +2254,59 @@ test("team setup cannot continue after a held role reply and new environment rec
     assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
   } finally {
     receipt.resolve(Response.json({ ok: true }));
+    await pending;
+  }
+});
+
+test("verified names POST retires old setup before a failing GET and allows retry", async (t) => {
+  const receipt = Promise.withResolvers(), started = Promise.withResolvers();
+  const view = await mountLanes(t, {
+    route: "#projects/project", threads: [laneThread()],
+    reply(request) {
+      if (request.tag === "orchestration.dispatchCommand") { started.resolve(); return receipt.promise; }
+      return pullRequestsExit(request);
+    },
+  });
+  const pending = findControl(view.content, "Set up missing team roles").onclick();
+  try {
+    await started.promise;
+    view.switchEnvironment("new-env");
+    view.setBootstrapStatus(503);
+    await findControl(view.content, "Refresh agent names").onclick();
+    assert.match(view.text(), /Revalidating desk connection/);
+    assert.equal(findControl(view.content, "Set up missing team roles"), undefined);
+    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
+    await pending;
+    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 0);
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
+    view.setBootstrapStatus(200);
+    await findControl(view.content, "Retry").onclick();
+    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
+  } finally {
+    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
+    await pending;
+  }
+});
+
+test("same-environment names refresh does not cancel in-flight team setup", async (t) => {
+  const receipt = Promise.withResolvers(), started = Promise.withResolvers();
+  const view = await mountLanes(t, {
+    route: "#projects/project", threads: [laneThread()],
+    reply(request) {
+      if (request.tag === "orchestration.dispatchCommand") { started.resolve(); return receipt.promise; }
+      return pullRequestsExit(request);
+    },
+    roleReply() { return Response.json({ error: "fixture stop" }, { status: 503 }); },
+  });
+  const pending = findControl(view.content, "Set up missing team roles").onclick();
+  try {
+    await started.promise;
+    await findControl(view.content, "Refresh agent names").onclick();
+    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
+    await pending;
+    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 1);
+  } finally {
+    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
     await pending;
   }
 });

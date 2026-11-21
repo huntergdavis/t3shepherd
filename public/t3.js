@@ -284,6 +284,11 @@ export async function readDesk({ deferQuestions = false, refreshProviders = fals
       onBootstrap(false);
       return null;
     }
+    if (result.refreshed === true) {
+      if (typeof result.env?.environmentId !== "string" || !result.env.environmentId.trim())
+        throw new Error("The refreshed desk environment could not be verified.");
+      onBootstrap(true, result.env);
+    }
   }
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
   onBootstrap(paired, env);

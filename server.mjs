@@ -210,6 +210,7 @@ async function api(req, res, route) {
       fail(503, "T3 environment changed during refresh.");
     return json(res, {
       refreshed: true,
+      env: { environmentId: bound.environment.environmentId },
       identitiesCheckedAt: new Date().toISOString(),
       identitiesError: null,
     });
