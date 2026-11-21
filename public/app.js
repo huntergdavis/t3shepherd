@@ -1186,12 +1186,16 @@ function sourceStatus(label, source, retry) {
 }
 
 function decisionTargetValid(snapshot, project, threadId) {
-  if (!threadId || !Array.isArray(snapshot?.desk?.roles) || !Array.isArray(snapshot?.threads)) return false;
+  if (!threadId || !Array.isArray(snapshot?.desk?.roles) || !Array.isArray(snapshot?.threads) || !Array.isArray(snapshot?.projects)) return false;
   const roles = snapshot.desk.roles.filter((r) => r.project === project && r.role?.toLowerCase() === "coordinator");
   const threads = snapshot.threads.filter((thread) => thread.id === threadId);
+  const projects = snapshot.projects.filter((entry) => entry.id === project);
   return roles.length === 1 && roles[0].thread === threadId && threads.length === 1 &&
-    threads[0].projectId === project && !threads[0].archivedAt;
+    threads[0].projectId === project && !threads[0].archivedAt && projects.length === 1 && !projects[0].archivedAt;
 }
+
+const completeDecisionHistory = (detail) => detail.commentsCursor === null && Array.isArray(detail.comments) &&
+  Number.isSafeInteger(detail.commentCount) && detail.commentCount >= 0 && detail.commentCount === detail.comments.length;
 
 async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator, canOpen) {
   const cache = issueCache;
@@ -1229,11 +1233,15 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   }
   const target = targets[0];
   bindCoordinator(target.thread);
+  if (detail.writable !== true) {
+    c.append(tag("p", "This issue is read-only in the current project.", "meta"));
+    return true;
+  }
   const text = tag("textarea");
   text.placeholder = "Your answer";
   text.setAttribute("aria-label", "Your answer");
   const marker = "<!-- t3shepard-owner-answer -->";
-  if (detail.commentsCursor !== null || !Array.isArray(detail.comments)) {
+  if (!completeDecisionHistory(detail)) {
     c.append(tag("p", "The full answer history is unavailable. Review this decision in GitHub before continuing.", "meta"));
     return true;
   }
@@ -1305,11 +1313,11 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       if (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body)
         throw new Error("This decision changed. Refresh Questions and review it again.");
       const current = fresh.detail;
-      if (current.commentsCursor !== null || !Array.isArray(current.comments))
+      if (!completeDecisionHistory(current))
         throw new Error("The full answer history is unavailable. Review this decision in GitHub before continuing.");
       const completed = current.states?.find((s) => s.closeReason === "completed") ||
         current.states?.find((s) => s.category === "closed");
-      if (!current.viewer || current.viewer !== detail.viewer || !current.viewerPermissions?.comment ||
+      if (current.writable !== true || !current.viewer || current.viewer !== detail.viewer || !current.viewerPermissions?.comment ||
           !current.viewerPermissions?.setState || !completed?.name)
         throw new Error("This issue requires current write access and a supported closing state.");
       const comments = (current.comments || []).filter((m) => m.author?.login === current.viewer && m.body?.startsWith(marker + "\n"));

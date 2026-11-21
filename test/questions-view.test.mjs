@@ -199,7 +199,9 @@ function decisionIssue(number, title, body = "") {
     body,
     states: [{ category: "closed", closeReason: "completed", name: "closed" }],
     comments: [],
+    commentCount: 0,
     commentsCursor: null,
+    writable: true,
     viewerPermissions: { comment: true, setState: true },
   };
 }
@@ -562,6 +564,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
             author: { login: issue.viewer },
             body: "<!-- t3shepard-owner-answer -->\nSaved answer",
           });
+          issue.commentCount = issue.comments.length;
           return Response.json(
             { error: "An answer has already been recorded. Refresh Questions to see it." },
             { status: 409 },
@@ -974,7 +977,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, holdDecisionClaim, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1073,7 +1076,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
         return;
       }
       if (decisionFixture && ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)) {
-        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { sequence: 1 } } }) }));
+        Promise.resolve(holdDecisionWrite?.(request)).then(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { sequence: 1 } } }) }));
         return;
       }
       if (request.tag === "issues.list" && !request.payload.projectId && failGlobalPage?.(request.payload)) {
@@ -4614,6 +4617,7 @@ test("a conflicting answer marker added during start stops before external write
   const pending = findControl(v.content, "Submit answer").onclick();
   while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
   v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  v.issue.commentCount = v.issue.comments.length;
   gate.resolve(); await pending;
   assert.deepEqual(v.writes, []);
 });
@@ -4679,6 +4683,7 @@ test("a conflicting newer answer marker during comment stops dispatch and close"
   while (!v.writes.includes("issues.comment")) await settle();
   v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nCurrent answer" },
     { author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  v.issue.commentCount = v.issue.comments.length;
   gate.resolve(); await pending;
   assert.deepEqual(v.writes, ["issues.comment"]);
 });
@@ -4689,6 +4694,7 @@ test("a conflicting newer answer marker during dispatch stops issue close", asyn
   while (!v.writes.includes("orchestration.dispatchCommand")) await settle();
   v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nCurrent answer" },
     { author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  v.issue.commentCount = v.issue.comments.length;
   gate.resolve(); await pending;
   assert.deepEqual(v.writes, ["issues.comment", "orchestration.dispatchCommand"]);
 });
@@ -4784,4 +4790,54 @@ for (const [label, olderAnswer] of [["matching", "yes"], ["conflicting", "no"]])
   assert.match(v.text(), /full answer history is unavailable/i);
   assert.equal(findControl(v.content, "Submit answer"), undefined);
   assert.deepEqual(writes, []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  for (const [label, writable] of [["read-only", false], ["unknown", undefined]]) test(`${route} blocks ${label} issue scope at review`, async t => {
+    const issue = { ...decisionIssue(1, "Scope"), viewer: "owner", writable };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage });
+    await findControl(v.content, "Review decision").onclick();
+    assert.match(v.text(), /read-only/i); assert.equal(findControl(v.content, "Submit answer"), undefined);
+  });
+  test(`${route} stops a claimed decision when writable scope is lost`, async t => {
+    const issue = { ...decisionIssue(1, "Scope changes"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionClaim: () => { started.resolve(); return gate.promise; } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    issue.writable = false; gate.resolve(); await pending;
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+  test(`${route} stops a claimed decision when the project is archived`, async t => {
+    const issue = { ...decisionIssue(1, "Archived project"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionClaim: () => { started.resolve(); return gate.promise; } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    v.advance(2, true); gate.resolve(); await pending;
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+}
+
+test("contradictory comment count blocks review", async t => {
+  const issue = { ...decisionIssue(1, "Contradictory history"), viewer: "owner", commentCount: 1 };
+  const v = await mountDecisionIssues(t, [issue]);
+  await findControl(v.content, "Review decision").onclick();
+  assert.match(v.text(), /full answer history is unavailable/i); assert.equal(findControl(v.content, "Submit answer"), undefined);
+});
+
+test("comment count becoming inconsistent during start blocks external writes", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+  v.issue.commentCount = 1; gate.resolve(); await pending;
+  assert.deepEqual(v.writes, []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) for (const [stage, expected] of [["issues.comment", ["issues.comment"]], ["orchestration.dispatchCommand", ["issues.comment", "orchestration.dispatchCommand"]]]) test(`${route} stops remaining writes when scope becomes read-only during ${stage}`, async t => {
+  const issue = { ...decisionIssue(1, "Scope during handoff"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionWrite: r => { if (r.tag === stage) { started.resolve(); return gate.promise; } } });
+  await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+  const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+  issue.writable = false; gate.resolve(); await pending;
+  const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+  assert.deepEqual(tags, expected);
 });
