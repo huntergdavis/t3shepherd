@@ -16,7 +16,9 @@ test("upgrade source check refuses missing provenance and flags changed contract
   for (const path of ["packages/contracts/src/orchestrationV2.ts", "packages/contracts/src/rpc.ts",
     "packages/contracts/src/server.ts", "apps/server/src/auth/http.ts",
     "apps/server/src/auth/EnvironmentAuth.ts", "apps/server/src/auth/SessionStore.ts",
-    "apps/server/src/ws.ts", "apps/server/src/orchestration-v2/Orchestrator.ts"]) {
+    "apps/server/src/ws.ts", "apps/server/src/orchestration-v2/Orchestrator.ts",
+    "apps/server/src/orchestration-v2/ProjectionStore.ts",
+    "apps/server/src/orchestration-v2/ProviderEventIngestor.ts"]) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), "synthetic changed contract\n");
   }

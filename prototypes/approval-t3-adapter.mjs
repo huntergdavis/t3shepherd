@@ -102,8 +102,6 @@ export function localT3ApprovalAdapter({ cookie, request = fetch, timeoutMs = 60
       return readApprovalSocket(url, target, timeoutMs);
     },
     // The native command cannot require the observed choice at commit.
-    environmentBoundDispatch: false,
-    dispatch: async () => { throw new Error("Environment-bound dispatch unavailable."); },
     readDelivery: async () => null,
   };
 }

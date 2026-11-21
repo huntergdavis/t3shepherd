@@ -17,6 +17,8 @@ const baseline = new Map([
   ["apps/server/src/auth/SessionStore.ts", "5717479a47ba92b702dda00f05023c74fca13466"],
   ["apps/server/src/ws.ts", "bbe80f28e9681db09bbc06ecdc960ca8d7e9f375"],
   ["apps/server/src/orchestration-v2/Orchestrator.ts", "9ca65a32f3cf82af9966a56ab4b87077c57ceb06"],
+  ["apps/server/src/orchestration-v2/ProjectionStore.ts", "5b8a636cc24f1e898d8c8fe6eae9cdd5b15cfc26"],
+  ["apps/server/src/orchestration-v2/ProviderEventIngestor.ts", "45ed0d1c78180b54e83a8ee7b12c1ce95dca4803"],
 ]);
 try {
   const git = (...args) => execFileSync("git", ["-C", source, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();

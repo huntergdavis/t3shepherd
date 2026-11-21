@@ -101,7 +101,9 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
       const currentRefusal = scope();
       if (currentRefusal) return record(currentRefusal);
 
-      if (adapter.environmentBoundDispatch !== true)
+      // Only a conditional operation may act. Its executor must check the
+      // bound request and offered decision in the same operation that commits it.
+      if (typeof adapter.dispatchIfCurrent !== "function")
         return record("environment-binding-unavailable");
 
       // One durable claim per exact target, across concurrent callers and reopen.
@@ -110,7 +112,7 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
 
       record("dispatching", attempt);
       try {
-        const result = await adapter.dispatch({
+        const result = await adapter.dispatchIfCurrent({
           type: "runtime-request.respond", commandId: attempt, threadId, requestId, decision,
         }, {
           // A conditional transport needs the exact observed authority context;
@@ -122,6 +124,8 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
           options: pending.options === undefined ? undefined : structuredClone(pending.options),
           decision,
         });
+        if (result?.outcome === "choice-withdrawn")
+          return record("choice-withdrawn", attempt);
         const sequence = confirmationSequence(result);
         if (sequence !== null) return record("dispatch-recorded", attempt, sequence);
       } catch {

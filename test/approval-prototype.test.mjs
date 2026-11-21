@@ -52,9 +52,8 @@ test("conditional transport receives the exact observed decision context", async
   const options = [{ decision: "decline", label: "No" }];
   let observed;
   const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter: {
-    environmentBoundDispatch: true,
     async readPending() { return { ...pending, nodeId: "node-1", itemId: "card-1", options }; },
-    async dispatch(command, context) { observed = { command, context }; return { sequence: 1 }; },
+    async dispatchIfCurrent(command, context) { observed = { command, context }; return { sequence: 1 }; },
   }});
   assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "dispatch-recorded");
   assert.deepEqual(observed.context, { environmentId: target.environmentId, projectId: target.projectId,
@@ -71,13 +70,44 @@ test("conditional transport receives the validated snapshot even if role lookup 
     if (++reads === 2) card.options[0].decision = "accept";
     return bindings;
   }, adapter: {
-    environmentBoundDispatch: true,
     async readPending() { return card; },
-    async dispatch(_command, context) { received = context; return { sequence: 1 }; },
+    async dispatchIfCurrent(_command, context) { received = context; return { sequence: 1 }; },
   }});
   assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "dispatch-recorded");
   assert.deepEqual(received.options, [{ decision: "decline" }]);
   assert.equal(card.options[0].decision, "accept");
+});
+
+test("the broker records either choice withdrawn at commit without recording a dispatch", async t => {
+  for (const decision of ["accept", "decline"]) {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const options = [{ decision: "accept" }, { decision: "decline" }];
+    let currentOptions = options;
+    let committed = null;
+    let roleReads = 0;
+    const broker = createApprovalPrototype({ db, readRoles() {
+      if (++roleReads === 2) currentOptions = options.filter(option => option.decision !== decision);
+      return bindings;
+    }, adapter: {
+      async readPending() { return { ...pending, nodeId: "node-1", itemId: "card-1", options }; },
+      async dispatchIfCurrent(command, context) {
+        assert.equal(context.itemId, "card-1");
+        assert.ok(context.options.some(option => option.decision === decision));
+        if (!currentOptions.some(option => option.decision === command.decision))
+          return { outcome: "choice-withdrawn" };
+        committed = command.decision;
+        return { sequence: 1 };
+      },
+    }});
+    const result = await broker.respond({ ...target, decision });
+    assert.equal(result.outcome, "choice-withdrawn");
+    assert.equal(result.sequence, null);
+    assert.equal(committed, null);
+    assert.equal(await broker.observeDelivery(result.attempt), "unverified");
+    assert.deepEqual(db.prepare("SELECT outcome FROM prototype_approval_audit ORDER BY id").all()
+      .map(row => row.outcome), ["claimed", "dispatching", "choice-withdrawn"]);
+  }
 });
 
 function fixture(t, overrides = {}) {
@@ -85,9 +115,8 @@ function fixture(t, overrides = {}) {
   t.after(() => db.close());
   const calls = [];
   const adapter = {
-    environmentBoundDispatch: true,
     readPending: async () => pending,
-    dispatch: async (command) => { calls.push(command); return { sequence: 0 }; },
+    dispatchIfCurrent: async (command) => { calls.push(command); return { sequence: 0 }; },
     readDelivery: async () => null,
     ...overrides,
   };
@@ -140,9 +169,8 @@ test("prototype claims a denial before a concurrent accept and preserves it acro
   const entered = Promise.withResolvers();
   const commands = [];
   const adapter = {
-    environmentBoundDispatch: true,
     async readPending() { return pending; },
-    async dispatch(command) {
+    async dispatchIfCurrent(command) {
       commands.push(command);
       if (command.decision === "decline") {
         entered.resolve();
@@ -170,7 +198,7 @@ test("prototype claims a denial before a concurrent accept and preserves it acro
 
 test("prototype audits missing confirmation as unknown and never issues a fresh replay", async (t) => {
   for (const invalid of [{}, { sequence: -1 }, { sequence: "7" }]) {
-    const { broker, rows } = fixture(t, { dispatch: async () => invalid });
+    const { broker, rows } = fixture(t, { dispatchIfCurrent: async () => invalid });
     const result = await broker.respond({ ...target, decision: "accept" });
     assert.equal(result.outcome, "dispatch-unknown");
     assert.equal((await broker.respond({ ...target, decision: "accept" })).outcome, "duplicate");
@@ -204,7 +232,7 @@ test("an unregistered claim or revoked registration cannot dispatch", async (t) 
     db, readRoles: () => granted ? bindings : [],
     adapter: {
       async readPending() { granted = false; return pending; },
-      async dispatch(command) { calls.push(command); return { sequence: 1 }; },
+      async dispatchIfCurrent(command) { calls.push(command); return { sequence: 1 }; },
     },
   });
   assert.equal((await revocable.respond({ ...target, decision: "decline" })).outcome, "role-unresolved");
@@ -219,9 +247,8 @@ test("the procedural hierarchy restricts coordinators to their own workers and r
   const broker = createApprovalPrototype({
     db, readRoles: () => roles,
     adapter: {
-      environmentBoundDispatch: true,
       async readPending(exact) { return { ...pending, ...exact }; },
-      async dispatch(command) { calls.push(command); return { sequence: 5 }; },
+      async dispatchIfCurrent(command) { calls.push(command); return { sequence: 5 }; },
     },
   });
   const subordinate = { ...target, threadId: "worker", claimedActor: target.threadId, decision: "decline" };
@@ -346,7 +373,7 @@ test("role failures before and after preflight audit the exact attempted decisio
       },
       adapter: {
         async readPending() { preflights++; return pending; },
-        async dispatch() { assert.fail("role errors must never dispatch"); },
+        async dispatchIfCurrent() { assert.fail("role errors must never dispatch"); },
       },
     });
     const refusal = await broker.respond({ ...target, decision: "decline" });
@@ -488,7 +515,7 @@ test("loopback preflight refuses shared IDs on a foreign socket and never reconn
   await assert.rejects(adapter.readPending(target), /could not verify/);
   assert.equal(sockets.length, 2);
   assert.ok(sockets.every(socket => socket.closed));
-  await assert.rejects(adapter.dispatch({}), /Environment-bound dispatch unavailable/);
+  assert.equal(adapter.dispatchIfCurrent, undefined);
 });
 
 test("serve and respond reject an overlong DESK_DATA socket path without creating a truncated socket", (t) => {
@@ -547,13 +574,17 @@ test("prototype scopes both role reads to the request environment", async t => {
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
   const seen = [];
   const broker = createApprovalPrototype({ db, readRoles(environmentId) { seen.push(environmentId); return environmentId === target.environmentId ? bindings : []; },
-    adapter: { environmentBoundDispatch: true, async readPending() { return pending; }, async dispatch() { return { sequence: 1 }; } } });
+    adapter: { async readPending() { return pending; }, async dispatchIfCurrent() { return { sequence: 1 }; } } });
   assert.equal((await broker.respond({ ...target, decision: "accept" })).outcome, "dispatch-recorded");
   assert.deepEqual(seen, [target.environmentId, target.environmentId]);
 });
 
-test("an adapter without explicit environment-binding capability cannot claim or dispatch", async (t) => {
-  const { broker, calls, rows } = fixture(t, { environmentBoundDispatch: undefined });
+test("a transport declaration and an unconditional operation cannot authorize a claim", async (t) => {
+  const { broker, calls, rows } = fixture(t, {
+    dispatchIfCurrent: undefined,
+    environmentBoundDispatch: true,
+    dispatch() { assert.fail("unconditional dispatch must not be called"); },
+  });
   assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "environment-binding-unavailable");
   assert.deepEqual(calls, []);
   assert.deepEqual(rows().map(({ outcome }) => outcome), ["environment-binding-unavailable"]);
