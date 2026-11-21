@@ -11,7 +11,7 @@ import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { migrateEvidencePending } from "../lib/decision-migration.mjs";
 
 test("interrupted evidence migration rolls back schema and quarantines nonzero legacy claims on restart", (t) => {
-  const directory = mkdtempSync("/home/hunter/workspace/t3shepard/.decision-migration-");
+  const directory = mkdtempSync(join(process.cwd(), ".decision-migration-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, "roles.db");
   let db = new DatabaseSync(file);
