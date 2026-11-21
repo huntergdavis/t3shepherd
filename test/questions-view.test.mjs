@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { setImmediate as settle } from "node:timers/promises";
+import { setImmediate as settle, setTimeout as realDelay } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
@@ -3487,23 +3487,31 @@ test("scoped mixed native failures keep unique counts and recover", async (t) =>
 });
 
 test("audit newer scoped timeout survives delayed older count",async t=>{
- const old=Promise.withResolvers(), hung=Promise.withResolvers(); let n=0;
+ const old=Promise.withResolvers(), hung=Promise.withResolvers(), started=Promise.withResolvers(), timer = new AbortController(); let n=0;
  const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
  const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection:async p=>{
    if(p.thread.id==="worker2"){
      n++;
      if(n===3) await old.promise;
-     if(n===4) await hung.promise;
+     if(n===4) { started.resolve(); await hung.promise; }
    }
    return Response.json({projection:p});
  }});
- assert.equal(n,4);
- await v.tick(NATIVE_QUESTIONS_DEADLINE_MS+1);
- assert.match(v.text(),/timed out/);
- old.resolve(); await settle(); await settle();
- console.log("timed out card, after older global:",v.text(v.nav));
- const badge=v.text(v.nav); hung.resolve(); await settle();
- assert.match(badge,/Questions \(2\+\)/);
+ try {
+   // The two independent reads start asynchronously; wait for their actual
+   // dispatch rather than assuming a particular number of event-loop turns.
+   await Promise.race([
+     started.promise,
+     realDelay(10000, undefined, { signal: timer.signal }).then(() => { throw new Error("projection reads did not start"); }),
+   ]);
+   assert.ok(n >= 4, "both projection reads started");
+   await v.tick(NATIVE_QUESTIONS_DEADLINE_MS + 1);
+   assert.match(v.text(), /timed out/);
+   old.resolve(); await settle(); await settle();
+   assert.match(v.text(v.nav), /Questions \(2\+\)/);
+ } finally {
+   timer.abort(); old.resolve(); hung.resolve();
+ }
 });
 test("audit cleared shell request leaves no phantom coverage error", async t=>{
  const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
