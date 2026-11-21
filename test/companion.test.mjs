@@ -146,7 +146,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       403,
     );
-    async function bind(role, thread, from = origin, ifVacant) {
+    async function bind(role, thread, from = origin, ifVacant, expectedEnvironmentId = envId) {
       return fetch(origin + "/desk/api/role", {
         method: "POST",
         headers: {
@@ -154,7 +154,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
           "content-type": "application/json",
           origin: from,
         },
-        body: JSON.stringify({ role, thread, project: "p", ...(ifVacant === undefined ? {} : { ifVacant }) }),
+        body: JSON.stringify({ role, thread, project: "p", expectedEnvironmentId, ...(ifVacant === undefined ? {} : { ifVacant }) }),
       });
     }
     assert.equal(
@@ -162,6 +162,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       403,
     );
     assert.equal((await bind("Coordinator", "original")).status, 200);
+    assert.equal((await bind("Writer", "late", origin, true, "other-environment")).status, 409);
+    assert.equal((await bind("Writer", "late", origin, true, "")).status, 400);
+    envId = undefined;
+    assert.equal((await bind("Writer", "late", origin, true, "pilot-environment")).status, 503);
+    envId = "pilot-environment";
     assert.equal((await bind("Reviewer 1", "original")).status, 409);
     assert.equal((await bind("coordinator", "replacement")).status, 200);
     const skipped = await bind("Coordinator", "original", origin, true);
@@ -304,12 +309,12 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         },
         body: JSON.stringify({
           issue: "https://github.com/test/pilot/issues/1",
-          ...fields,
+          ...(operation === "claim" ? { markerObserved: false } : {}), ...fields,
         }),
       });
     }
     const fingerprint = (title, body = "") => "sha256:" + createHash("sha256").update(JSON.stringify([title, body])).digest("hex");
-    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: true });
+    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: true, markerSeen: false });
     assert.equal((await decision("claim", { answer: "answer", content: "unbounded content" })).status, 400);
     const oldContent = fingerprint("old question"), newContent = fingerprint("x".repeat(20000)), newerContent = fingerprint("newer question");
     const contenders = await Promise.all(
@@ -319,7 +324,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const index = contenders.findIndex((r) => r.ok);
     const { lease } = await contenders[index].json();
     const answer = ["first", "second"][index];
-    assert.deepEqual(await (await decision("read", {})).json(), { answer, content: oldContent, deliveryStarted: false });
+    assert.deepEqual(await (await decision("read", {})).json(), { answer, content: oldContent, deliveryStarted: false, markerSeen: false });
     assert.equal((await decision("claim", { answer, content: oldContent })).status, 409);
     await decision("release", { lease });
     assert.equal(
@@ -334,6 +339,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     await decision("release", { lease: replacementLease });
     assert.equal((await decision("claim", { answer: "newer", content: newerContent })).status, 409);
     assert.equal((await decision("claim", { answer: "new answer", content: newContent })).status, 200);
+    const firstObserved = await (await decision("claim", { issue: "marker-evidence", answer: "yes", content: oldContent, markerObserved: true })).json();
+    assert.deepEqual({ priorStarted: firstObserved.priorStarted, previousVersion: firstObserved.previousVersion, claimVersion: firstObserved.claimVersion, markerSeen: firstObserved.markerSeen }, { priorStarted: false, previousVersion: 0, claimVersion: 1, markerSeen: true });
+    await decision("release", { issue: "marker-evidence", lease: firstObserved.lease });
+    assert.equal((await (await decision("read", { issue: "marker-evidence" })).json()).markerSeen, true);
+    const staleFirst = await (await decision("claim", { issue: "stale-claim", answer: "yes", content: oldContent })).json();
+    await decision("start", { issue: "stale-claim", lease: staleFirst.lease, content: oldContent });
+    await decision("release", { issue: "stale-claim", lease: staleFirst.lease });
+    const staleSecond = await (await decision("claim", { issue: "stale-claim", answer: "yes", content: oldContent })).json();
+    assert.deepEqual({ priorStarted: staleSecond.priorStarted, previousVersion: staleSecond.previousVersion, claimVersion: staleSecond.claimVersion }, { priorStarted: true, previousVersion: 1, claimVersion: 2 });
     const queries = [
       "p",
       "Pilot",

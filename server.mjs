@@ -33,6 +33,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TE
 const decisionColumns = new Set(db.prepare("PRAGMA table_info(decisions)").all().map((column) => column.name));
 if (!decisionColumns.has("content")) db.exec("ALTER TABLE decisions ADD COLUMN content TEXT");
 if (!decisionColumns.has("delivery_started")) db.exec("ALTER TABLE decisions ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 0");
+if (!decisionColumns.has("marker_seen")) db.exec("ALTER TABLE decisions ADD COLUMN marker_seen INTEGER NOT NULL DEFAULT 0");
+if (!decisionColumns.has("claim_version")) db.exec("ALTER TABLE decisions ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0");
 // Preserve claims created by the earlier full-content format without sending
 // that potentially large content through the bounded request body again.
 const migrateDecisionContent = db.prepare("UPDATE decisions SET content=? WHERE issue=? AND content=?");
@@ -118,7 +120,10 @@ async function descriptor(force = false) {
     signal: AbortSignal.timeout(4000),
   });
   if (!response.ok) fail(503, "T3 environment is unavailable.");
-  environment = await response.json();
+  const next = await response.json();
+  if (typeof next?.environmentId !== "string" || !next.environmentId.trim())
+    fail(503, "T3 environment identity is unavailable.");
+  environment = next;
   environmentId = environment.environmentId;
   environmentChecked = Date.now();
   return environment;
@@ -273,10 +278,10 @@ async function api(req, res, route) {
     if (typeof issue !== "string" || !issue || issue.length > 2048)
       fail(400, "Choose a decision issue.");
     const row = db
-      .prepare("SELECT answer,content,delivery_started FROM decisions WHERE issue=?")
+      .prepare("SELECT answer,content,delivery_started,marker_seen,claim_version FROM decisions WHERE issue=?")
       .get(issue);
     if (route === "decision/read")
-      return json(res, { answer: row?.answer ?? null, content: row?.content ?? null, deliveryStarted: Boolean(row?.delivery_started) });
+      return json(res, { answer: row?.answer ?? null, content: row?.content ?? null, deliveryStarted: Boolean(row?.delivery_started), markerSeen: Boolean(row?.marker_seen) });
     if (route === "decision/release" && typeof input.lease === "string") {
       db.prepare(
         "UPDATE decisions SET lease=NULL,deadline=NULL WHERE issue=? AND lease=?",
@@ -289,6 +294,12 @@ async function api(req, res, route) {
       if (!started.changes) fail(409, "Decision claim changed or expired. Review it again.");
       return json(res, { started: true });
     }
+    if (route === "decision/observe" && typeof input.lease === "string" && typeof input.content === "string") {
+      const seen = db.prepare("UPDATE decisions SET marker_seen=1 WHERE issue=? AND lease=? AND content=? AND deadline>?")
+        .run(issue, input.lease, input.content, Date.now());
+      if (!seen.changes) fail(409, "Decision claim changed or expired. Review it again.");
+      return json(res, { observed: true });
+    }
     if (route !== "decision/claim") fail(404, "Unknown decision operation.");
     const answer = input.answer;
     if (typeof answer !== "string" || !answer.trim())
@@ -296,17 +307,26 @@ async function api(req, res, route) {
     const content = input.content;
     if (typeof content !== "string" || !/^sha256:[0-9a-f]{64}$/.test(content))
       fail(400, "Review the current decision before answering.");
+    if (typeof input.markerObserved !== "boolean") fail(400, "Review the answer history before claiming.");
     const lease = randomUUID(),
       now = Date.now();
-    const claimed = db
+    let claimed, prior;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      prior = db.prepare("SELECT answer,content,delivery_started,marker_seen,claim_version FROM decisions WHERE issue=?").get(issue);
+      claimed = db
       .prepare(
-        `INSERT INTO decisions(issue,answer,lease,deadline,content,delivery_started) VALUES(?,?,?,?,?,0)
-      ON CONFLICT(issue) DO UPDATE SET answer=excluded.answer,lease=excluded.lease,deadline=excluded.deadline,content=excluded.content
+        `INSERT INTO decisions(issue,answer,lease,deadline,content,delivery_started,marker_seen,claim_version) VALUES(?,?,?,?,?,0,?,1)
+      ON CONFLICT(issue) DO UPDATE SET answer=excluded.answer,lease=excluded.lease,deadline=excluded.deadline,
+        marker_seen=CASE WHEN decisions.content=excluded.content THEN MAX(decisions.marker_seen,excluded.marker_seen) ELSE excluded.marker_seen END,
+        content=excluded.content,claim_version=decisions.claim_version+1
       WHERE (decisions.lease IS NULL OR decisions.deadline<=?) AND
         ((decisions.content=excluded.content AND decisions.answer=excluded.answer) OR
          (decisions.content IS NOT NULL AND decisions.content<>excluded.content AND decisions.delivery_started=0))`,
       )
-      .run(issue, answer, lease, now + 120_000, content, now);
+      .run(issue, answer, lease, now + 120_000, content, Number(input.markerObserved), now);
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
     if (!claimed.changes)
       fail(
         409,
@@ -314,10 +334,13 @@ async function api(req, res, route) {
           ? "An answer has already been recorded. Refresh Questions to see it."
           : "This answer is being delivered. Refresh Questions shortly.",
       );
-    return json(res, { lease });
+    return json(res, { lease, priorStarted: Boolean(prior?.delivery_started), previousVersion: prior?.claim_version ?? 0,
+      claimVersion: (prior?.claim_version ?? 0) + 1, markerSeen: prior?.content === content ? Boolean(prior?.marker_seen || input.markerObserved) : input.markerObserved });
   }
   if (route === "role") {
     const { project, thread } = input;
+    if (typeof input.expectedEnvironmentId !== "string" || !input.expectedEnvironmentId.trim())
+      fail(400, "The originating T3 environment is required.");
     const role = typeof input.role === "string" ? input.role.trim() : "";
     if (input.ifVacant !== undefined && typeof input.ifVacant !== "boolean")
       fail(400, "Invalid role assignment mode.");
@@ -328,6 +351,8 @@ async function api(req, res, route) {
     )
       fail(400, "Choose a role and a thread.");
     const environment = await descriptor(true);
+    if (environment.environmentId !== input.expectedEnvironmentId)
+      fail(409, "T3 environment changed before role assignment. Retry.");
     const r = await fetch(
       new URL("/api/orchestration/threads/" + encodeURIComponent(thread), t3),
       {

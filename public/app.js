@@ -1268,7 +1268,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   const mismatchedReservation = typeof reservation.answer === "string" && reservation.content !== reviewedContent;
   if ((mismatchedReservation && (reservation.deliveryStarted || reservation.content == null)) ||
       (previous && (reservation.content !== reviewedContent || typeof reservation.answer !== "string")) ||
-      (reservation.deliveryStarted && !previous)) {
+      ((reservation.deliveryStarted || reservation.markerSeen) && !previous)) {
     c.append(tag("p", "A prior answer cannot be safely matched to this decision. Reconcile its delivery before continuing.", "meta"));
     return true;
   }
@@ -1276,6 +1276,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     previous?.body.slice(marker.length + 1) ??
     (mismatchedReservation ? undefined : reservation.answer) ??
     undefined;
+  let ownClaimVersion = null, commentMayHaveSent = false;
   const choices = tag("div");
   for (const option of field.options)
     choices.append(
@@ -1348,13 +1349,15 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     verifyReviewedContent(beforeClaim);
     await verifyTarget();
     const key = ref(issue);
-    let lease;
+    let lease, claim;
     try {
-      ({ lease } = await api("/desk/api/decision/claim", {
+      claim = await api("/desk/api/decision/claim", {
         issue: issue.url,
         answer,
         content: reviewedContent,
-      }));
+        markerObserved,
+      });
+      lease = claim.lease;
     } catch (error) {
       if (error.status !== 409) throw error;
       requireAuthority();
@@ -1369,24 +1372,34 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     }
     try {
       requireAuthority();
+      if (typeof lease !== "string" || !lease || typeof claim.priorStarted !== "boolean" || typeof claim.markerSeen !== "boolean" ||
+          !Number.isSafeInteger(claim.previousVersion) || claim.previousVersion < 0 ||
+          !Number.isSafeInteger(claim.claimVersion) || claim.claimVersion !== claim.previousVersion + 1)
+        throw new Error("The decision claim could not be verified. Check the issue before continuing.");
+      const ownUnsentRetry = ownClaimVersion !== null && claim.previousVersion === ownClaimVersion && !commentMayHaveSent;
+      if (!markerObserved && (claim.markerSeen || (claim.priorStarted && !ownUnsentRetry)))
+        throw new Error("A prior answer cannot be safely matched to this decision. Reconcile its delivery before continuing.");
+      ownClaimVersion = claim.claimVersion;
       recorded = answer;
       showRecorded();
       const fresh = await issueDecision(issue);
       requireAuthority();
       verifyReviewedContent(fresh);
       await verifyTarget();
+      if (markerObserved) { await api("/desk/api/decision/observe", { issue: issue.url, lease, content: reviewedContent }); requireAuthority(); }
       await api("/desk/api/decision/start", { issue: issue.url, lease, content: reviewedContent });
       requireAuthority();
       const afterStart = await issueDecision(issue);
       requireAuthority();
       const { comment } = verifyReviewedContent(afterStart);
       await verifyTarget();
+      if (comment) { await api("/desk/api/decision/observe", { issue: issue.url, lease, content: reviewedContent }); requireAuthority(); }
       if (!comment) {
         requireAuthority();
         await rpc("issues.comment", {
           ...key,
           body: marker + "\n" + answer,
-        }, requireAuthority, () => { markerObserved = true; });
+        }, requireAuthority, () => { markerObserved = true; commentMayHaveSent = true; });
       }
       const afterComment = verifyReviewedContent(await issueDecision(issue));
       requireAuthority();
@@ -1828,7 +1841,7 @@ function projects(selected) {
         if (!canAssign()) return;
         const epoch = nextBoundaryRead;
         try {
-          await api("/desk/api/role", { project: p.id, role: role.value.trim(), thread: select.value });
+          await api("/desk/api/role", { project: p.id, role: role.value.trim(), thread: select.value, expectedEnvironmentId: assignmentEnvironment });
           if (canAssign() && epoch === nextBoundaryRead) await refresh();
         } catch (error) {
           if (canAssign() && epoch === nextBoundaryRead) throw error;
@@ -1911,7 +1924,7 @@ function projects(selected) {
                 worktreePath: null,
               }, requireSetup);
             requireSetup();
-            await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true });
+            await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
             requireSetup();
           }
           await refresh();

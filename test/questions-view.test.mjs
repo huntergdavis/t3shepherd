@@ -543,7 +543,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   const claims = [];
   const claimContents = [];
   const listErrors = [];
-  let saved, savedContent;
+  let saved, savedContent, claimVersion = 0, deliveryStarted = false, markerSeen = false;
   const view = await mountDecisionIssues(t, issues, {
     listErrors,
     otherOffline,
@@ -570,9 +570,12 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
             { status: 409 },
           );
         }
-        return Response.json({ lease: "fixture-lease" });
+        const previousVersion = claimVersion++, priorStarted = deliveryStarted;
+        markerSeen ||= payload.markerObserved;
+        return Response.json({ lease: "fixture-lease", priorStarted, previousVersion, claimVersion, markerSeen });
       }
-      if (route.endsWith("/start")) { if (holdStart) await holdStart; return Response.json({ started: true }); }
+      if (route.endsWith("/observe")) { markerSeen = true; return Response.json({ observed: true }); }
+      if (route.endsWith("/start")) { if (holdStart) await holdStart; deliveryStarted = true; return Response.json({ started: true }); }
       assert.equal(route, "/desk/api/decision/release");
       if (failRelease) throw new Error("Release connection lost");
       return Response.json({ released: true });
@@ -981,10 +984,10 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
-  let reads = 0;
+  let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false;
   let view;
   const activity = () => [reads, sockets.length, ...sockets.map((socket) => socket.sent.length)];
   guardRpcTeardown(t, { getView: () => view, sockets, activity });
@@ -1014,8 +1017,9 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     }
     if (path === "/desk/api/status" && getStatus) return getStatus();
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
-    if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); return Response.json({ lease: "fixture" }); }
-    if (path === "/desk/api/decision/start" && decisionFixture) { if (holdDecisionStart) await holdDecisionStart(); return Response.json({ started: true }); }
+    if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); const input = JSON.parse(options.body), previousVersion = decisionVersion++, priorStarted = decisionStarted || Boolean(getDecisionReservation?.()?.deliveryStarted); decisionMarkerSeen ||= input.markerObserved; return Response.json(getDecisionClaim?.(input) ?? { lease: "fixture", priorStarted, previousVersion, claimVersion: decisionVersion, markerSeen: decisionMarkerSeen }); }
+    if (path === "/desk/api/decision/observe" && decisionFixture) { decisionMarkerSeen = true; return Response.json({ observed: true }); }
+    if (path === "/desk/api/decision/start" && decisionFixture) { if (holdDecisionStart) await holdDecisionStart(); decisionStarted = true; return Response.json({ started: true }); }
     if (path === "/desk/api/decision/release" && decisionFixture) return Response.json({ released: true });
     if (path === "/desk/api/role" && (holdCreate || trackRoles)) {
       const payload = JSON.parse(options.body);
@@ -1405,7 +1409,7 @@ test("manual role assignment works when verified and does not refresh after a st
   view.content.querySelector("select").value = "worker";
   const assign = findControl(view.content, "Assign role").onclick();
   await started.promise;
-  assert.deepEqual(view.roleAssignments, [{ project: "project", role: "Coordinator", thread: "worker" }]);
+  assert.deepEqual(view.roleAssignments, [{ project: "project", role: "Coordinator", thread: "worker", expectedEnvironmentId: "fixture" }]);
   view.href.hash = "#play";
   await view.refresh();
   const heading = view.content.querySelector("h1");
@@ -4973,3 +4977,39 @@ for (const route of ["#questions/project", "#projects/project"]) {
     assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
   });
 }
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  test(`${route} stale card cannot reclaim another reader's started delivery without a marker`, async t => {
+    const issue = { ...decisionIssue(1, "Stale reader"), viewer: "owner" };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+      getDecisionClaim: () => ({ lease: "fixture", priorStarted: true, previousVersion: 1, claimVersion: 2, markerSeen: false }) });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    await findControl(v.content, "Submit answer").onclick();
+    assert.match(v.text(), /cannot be safely matched/i);
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+  test(`${route} persists a marker observed before the first claim across a remount`, async t => {
+    const issue = { ...decisionIssue(1, "Observed before claim"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    let stored = false;
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+      getDecisionReservation: () => stored ? { answer: "yes", content: decisionFingerprint(issue), deliveryStarted: false, markerSeen: true } : { answer: null },
+      holdDecisionClaim: () => { started.resolve(); return gate.promise; },
+      getDecisionClaim: input => { stored = input.markerObserved; return { lease: "fixture", priorStarted: false, previousVersion: 0, claimVersion: 1, markerSeen: input.markerObserved }; } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }); issue.commentCount = 1;
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    issue.comments[0].body = "withdrawn"; gate.resolve(); await pending;
+    assert.equal(stored, true); await v.refresh(); await settle(); await findControl(v.content, "Review decision").onclick();
+    assert.match(v.text(), /cannot be safely matched/i); assert.equal(findControl(v.content, "Finish handoff"), undefined);
+  });
+}
+
+for (const route of ["#questions/project", "#projects/project"]) test(`${route} stale card respects an intervening persisted marker observation`, async t => {
+  const issue = { ...decisionIssue(1, "Stale marker evidence"), viewer: "owner" };
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionClaim: () => ({ lease: "fixture", priorStarted: false, previousVersion: 1, claimVersion: 2, markerSeen: true }) });
+  await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+  await findControl(v.content, "Submit answer").onclick();
+  assert.match(v.text(), /cannot be safely matched/i);
+  assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+});
