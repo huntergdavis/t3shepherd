@@ -1791,7 +1791,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   const fetches = [];
   let sequence = 1;
   let environmentId = "fixture";
-  let paired = true, ticketStatus = 200, projectionFailure = false;
+  let paired = true, ticketStatus = 200, bootstrapStatus = 200, projectionFailure = false;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
   const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length] });
@@ -1803,6 +1803,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     if (path.startsWith("/api/orchestration/threads/") && projectionFailure)
       return Response.json({ error: "unavailable" }, { status: 503 });
     assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
+    if (bootstrapStatus !== 200) return Response.json({ error: "unavailable" }, { status: bootstrapStatus });
     return Response.json({
       paired,
       env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
@@ -1827,6 +1828,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     switchEnvironment(id) { environmentId = id; },
     unpair() { paired = false; },
     setTicketStatus(status) { ticketStatus = status; },
+    setBootstrapStatus(status) { bootstrapStatus = status; },
     failProjection() { projectionFailure = true; },
     advance(next) { sequence = next; },
     emit(item) {
@@ -2096,6 +2098,32 @@ test("new environment bootstrap invalidates workspace before failed question pro
   assert.notEqual(view.workspace.querySelector("iframe"), frame);
   assert.equal(view.workspace.hidden, false);
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/");
+});
+
+test("foreground bootstrap error discards frame before a failed new-environment projection and recovery", async (t) => {
+  const thread = laneThread();
+  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  view.setBootstrapStatus(503);
+  await view.refresh();
+  assert.match(view.text(), /Desk unavailable/);
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(view.workspace.querySelector("#workspace-external"), null);
+  view.setBootstrapStatus(200);
+  view.switchEnvironment("new-env");
+  thread.pendingRuntimeRequest = { requestId: "pending" };
+  view.failProjection();
+  await view.refresh();
+  assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(view.workspace.querySelector("#workspace-external"), null);
+  thread.pendingRuntimeRequest = null;
+  await view.refresh();
+  assert.notEqual(view.workspace.querySelector("iframe"), frame);
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/");
+  assert.equal(view.workspace.hidden, false);
 });
 
 test("agent-name bootstrap invalidates hidden workspace before failed question projection", async (t) => {

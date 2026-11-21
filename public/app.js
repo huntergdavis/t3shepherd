@@ -1749,6 +1749,7 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
     if (generation !== version) return;
     stopShellUpdates();
     state = null;
+    workspacePanel.replaceChildren();
     workspacePanel.hidden = true;
     content.hidden = false;
     navBar(view);
