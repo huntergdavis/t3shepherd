@@ -965,7 +965,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1009,6 +1009,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return Response.json({ saved: true });
     }
     if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
+    if (secondWorker && path === "/api/orchestration/threads/worker2" && thread.pendingRuntimeRequest) {
+      const projection = { thread: { ...thread, id: "worker2" }, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
+      return getProjection ? getProjection(projection) : Response.json({ projection });
+    }
     if (path === "/api/orchestration/threads/worker" && thread.pendingRuntimeRequest) {
       const projection = { thread, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
@@ -1028,7 +1032,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
           ...extraProjects,
           ...(getWork ? [{ id: "other", title: "Other project" }] : []),
         ],
-        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }],
+        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }, ...(secondWorker ? [{ ...thread, id: "worker2" }] : [])],
       },
     });
   });
@@ -3457,4 +3461,26 @@ test("independent cross-writer older count after newer scoped absence",async t=>
  assert.equal(n,2);assert.match(v.text(),/Prompt q2/);assert.doesNotMatch(v.text(),/Prompt q\?/);
  old.resolve();await settle();await settle();
  assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("scoped mixed native failures keep unique counts and recover", async (t) => {
+  const q = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let offline = false;
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: q, secondWorker: true, getWork: projectWorkPage,
+    getProjection(p) {
+      if (offline && p.thread.id === "worker2") throw Error("offline");
+      return Response.json({ projection: p });
+    },
+  });
+  assert.match(v.text(v.nav), /Questions \(2\)/);
+  offline = true;
+  for (let i = 0; i < 3; i++) {
+    await findControl(v.content, "Refresh Questions").onclick();
+    assert.match(v.text(), /offline/);
+    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+  }
+  offline = false;
+  await findControl(v.content, "Refresh Questions").onclick();
+  assert.match(v.text(v.nav), /Questions \(2\)/);
 });

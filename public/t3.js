@@ -247,7 +247,7 @@ export async function nativeQuestions(threads, project, get = api) {
         if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId)
           throw new Error("Native request scope changed.");
         return {
-          verifiedThread: thread.id,
+          threadId: thread.id, verifiedThread: thread.id,
           entries: [
             ...requestsFor(thread, projection),
             ...projection.runtimeRequests
@@ -269,14 +269,14 @@ export async function nativeQuestions(threads, project, get = api) {
               createdAt: pending.createdAt,
             }]
           : [];
-        return { entries, error: thread.title + ": " + error.message };
+        return { threadId: thread.id, entries, error: thread.title + ": " + error.message };
       }
     }),
   );
   return { ...questionSource(
     results.flatMap(({ entries }) => entries).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
     results.flatMap(({ error }) => error ? [error] : []),
-  ), verifiedThreads: results.flatMap(({ verifiedThread }) => verifiedThread ? [verifiedThread] : []) };
+  ), verifiedThreads: results.flatMap(({ verifiedThread }) => verifiedThread ? [verifiedThread] : []), threadResults: results };
 }
 
 export async function readDesk({ deferQuestions = false } = {}) {

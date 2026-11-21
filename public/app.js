@@ -27,25 +27,36 @@ let state,
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {};
 let nativeCountVersion = 0;
-let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map();
+let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map(), nativeOutcomeVersion = new Map(), nativeOutcomeErrors = new Map();
 const nativeKey = (request) => JSON.stringify([request.thread.id, request.id]);
 function retireNativeCompletions(result, startedRevision, observation) {
   const verified = new Set(result.verifiedThreads || []);
   const present = new Set(result.entries.filter((entry) => !entry.unverified).map(nativeKey));
   for (const [key, revision] of completedNative)
-    if (revision <= startedRevision && verified.has(JSON.parse(key)[0]) && observation >= (nativeAccepted.get(JSON.parse(key)[0]) ?? 0) && !present.has(key)) completedNative.delete(key);
-  for (const thread of verified) {
-    if (observation >= (nativeAccepted.get(thread) ?? 0)) {
+    if (revision <= startedRevision && verified.has(JSON.parse(key)[0]) && observation >= (nativeOutcomeVersion.get(JSON.parse(key)[0]) ?? 0) && !present.has(key)) completedNative.delete(key);
+  const outcomes = result.threadResults || [];
+  for (const item of outcomes) {
+    const thread = item.threadId;
+    if (observation < (nativeOutcomeVersion.get(thread) ?? 0)) continue;
+    nativeOutcomeVersion.set(thread, observation);
+    if (item.error) {
+      nativeOutcomeErrors.set(thread, item.error);
+      // Keep previously known requests visible but never actionable on a failed read.
+      const rows = new Map((nativeEvidenceRows.get(thread) || []).map((entry) =>
+        [nativeKey(entry), { ...entry, unverified: true, nativeOnly: true }]));
+      for (const entry of item.entries) if (!rows.has(nativeKey(entry))) rows.set(nativeKey(entry), entry);
+      nativeEvidenceRows.set(thread, [...rows.values()]);
+    } else {
+      nativeOutcomeErrors.delete(thread);
       nativeAccepted.set(thread, observation);
-      nativeEvidenceRows.set(thread, result.entries.filter((entry) => entry.thread.id === thread));
+      nativeEvidenceRows.set(thread, item.entries);
     }
   }
-  // A later scoped read owns this thread even if an older global read finishes last.
-  const observedThreads = new Set([...verified, ...result.entries.map((entry) => entry.thread.id)]);
-  result.entries = result.entries.filter((entry) => (nativeAccepted.get(entry.thread.id) ?? 0) <= observation);
-  for (const thread of observedThreads) {
-    if ((nativeAccepted.get(thread) ?? 0) > observation)
-      result.entries.push(...(nativeEvidenceRows.get(thread) || []));
+  if (outcomes.length) {
+    const threads = new Set(outcomes.map((item) => item.threadId));
+    result.entries = result.entries.filter((entry) => !threads.has(entry.thread.id));
+    for (const thread of threads) result.entries.push(...(nativeEvidenceRows.get(thread) || []));
+    result.errors = [...threads].flatMap((thread) => nativeOutcomeErrors.has(thread) ? [nativeOutcomeErrors.get(thread)] : []);
   }
 }
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
@@ -854,14 +865,23 @@ async function questionView(project, generation, target = content) {
     const queue = await Promise.race([nativeQuestions(latestThreads, project), timeout])
       .finally(() => clearTimeout(timer));
     if (generation !== version || load !== nativeLoad) return;
+    const priorThreadErrors = new Map(nativeOutcomeErrors);
     retireNativeCompletions(queue, completionRevision, observation);
     sources.native = questionSource(
       queue.entries.filter((entry) => !completedNative.has(nativeKey(entry))),
       queue.errors,
     );
-    if (project && queue.verifiedThreads?.length) {
-      const verified = new Set(queue.verifiedThreads);
-      state.questions = [...state.questions.filter((entry) => !verified.has(entry.thread.id)), ...sources.native.entries];
+    if (project && queue.threadResults?.length) {
+      const observed = new Set(queue.threadResults.map((item) => item.threadId));
+      const priorKnown = new Set(priorThreadErrors.values());
+      const prefixes = latestThreads.filter((thread) => observed.has(thread.id)).map((thread) => thread.title + ": ");
+      const unknown = (state.questionErrors || []).filter((error) => !priorKnown.has(error) &&
+        !prefixes.some((prefix) => error.startsWith(prefix)) && !error.startsWith("Native T3 requests timed out after "));
+      state.questions = [...state.questions.filter((entry) => !observed.has(entry.thread.id)), ...sources.native.entries];
+      state.questionErrors = [...new Set([...unknown, ...nativeOutcomeErrors.values()])];
+      navBar(scope()[0]);
+    } else if (project && queue.errors.length) {
+      state.questionErrors = [...new Set([...(state.questionErrors || []), ...queue.errors])];
       navBar(scope()[0]);
     }
     if (!project && target === content) {
@@ -2002,6 +2022,8 @@ async function refresh(snapshot) {
       completedNative = new Map();
       nativeAccepted = new Map();
       nativeEvidenceRows = new Map();
+      nativeOutcomeVersion = new Map();
+      nativeOutcomeErrors = new Map();
       projectWorkCache.clear();
       projectQuestionCache.clear();
       questionRevalidators.clear();
@@ -2026,6 +2048,8 @@ async function refresh(snapshot) {
       completedNative = new Map();
       nativeAccepted = new Map();
       nativeEvidenceRows = new Map();
+      nativeOutcomeVersion = new Map();
+      nativeOutcomeErrors = new Map();
       projectWorkCache.clear();
       projectQuestionCache.clear();
     }
