@@ -966,7 +966,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1058,7 +1058,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
         return;
       }
       if (request.tag === "issues.detail" && decisionFixture) {
-        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: decisionFixture } }) }));
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: getScopedDetail?.(request.payload) ?? decisionFixture } }) }));
         return;
       }
       if (decisionFixture && ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)) {
@@ -1073,7 +1073,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
       if (work) {
         const page = request.payload.projectId && request.tag === "issues.list" && request.payload.limit === 100
-          ? { entries: request.payload.projectId === "project" && decisionFixture && !decisionFixture.omitFromList ? [decisionFixture] : [], errors: scopedDecisionPartial ? [{ message: "scoped tracker unavailable" }] : [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
+          ? getScopedPage?.(request.payload) ?? { entries: request.payload.projectId === "project" && decisionFixture && !decisionFixture.omitFromList ? [decisionFixture] : [], errors: scopedDecisionPartial ? [{ message: "scoped tracker unavailable" }] : [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
           : request.payload.projectId
           ? getWork(request.tag, request.payload.projectId, environmentId)
           : getGlobalWork?.(environmentId, request) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
@@ -4032,4 +4032,62 @@ test("newer partial scope survives a pending global count", async (t) => {
     await settle(); await settle();
     assert.match(v.text(v.nav), /Questions \(2\+\)/);
   } finally { held.resolve({ entries: [], errors: [], trackers: [], nextCursors: {} }); }
+});
+const pg=(entries,errors=[],nextCursors={})=>({entries,errors,trackers:[{tracker:"github",configured:true}],nextCursors});
+for(const scopePartial of [false,true]) for(const overlap of [false,true]) for(const oldPartial of [false,true]) test("probe cold "+[scopePartial,overlap,oldPartial],async t=>{
+ const a=decisionIssue(91,"Scoped A"), b={...decisionIssue(92,"Unrelated B"),projectId:"other"}, gate=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,scopedDecisionPartial:scopePartial,getGlobalWork:()=>gate.promise});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();
+ gate.resolve(pg(overlap?[a,b]:[b],oldPartial?[{message:"old tracker error"}]:[])); await settle(); await settle();
+ assert.match(v.text(),/Scoped A/);
+ assert.ok(v.text(v.nav).includes("Questions (2"+(scopePartial||oldPartial?"+":"")+")"),v.text(v.nav));
+ } finally {gate.resolve(pg([]));}
+});
+for(const fault of ["first page","second page","tracker error","complete"])test("probe reverse "+fault,async t=>{
+ let now=Date.now(), phase=0; t.mock.method(Date,"now",()=>now);
+ const a=decisionIssue(91,"Scoped A"), b={...decisionIssue(92,"Other B"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,scopedDecisionPartial:true,
+ failGlobalPage:p=>phase===1 && (fault==="first page"||fault==="second page"&&!!p.cursors),
+ getGlobalWork:()=>phase===0?pg([b]):phase===2?pg([a,b]):pg([b],fault==="tracker error"?[{message:"offline"}]:[],fault==="second page"?{github:"p2"}:{})});
+ await findControl(v.content,"Refresh Questions").onclick(); await settle(); assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ v.href.hash="#projects"; now+=16001; phase=1; await v.refresh(); await settle(); await settle(); const observed=v.text(v.nav);
+ phase=2; now+=16001; await v.refresh(); await settle(); await settle(); const recovery=v.text(v.nav);
+ assert.match(recovery,/Questions \(2\)/);
+ assert.ok(observed.includes(fault==="complete"?"Questions (1)":"Questions (2+)"),observed);
+});
+
+const pgEntries = (...entries) => pg(entries);
+test("reviewer two scoped partials recover then unrelated refresh",async t=>{
+ const g=Promise.withResolvers(),a=decisionIssue(71,"Alpha"),b={...decisionIssue(72,"Bravo"),projectId:"other"},c={...decisionIssue(73,"Charlie"),projectId:"third"};
+ let partial=true;
+ const getScopedDetail=({key})=>[a,b,c].find(i=>i.key===key);
+ const getScopedPage=({projectId})=>({...pgEntries(...(projectId==="project"?[a]:projectId==="other"?[b]:[c])),errors:partial&&projectId!=="third"?[{message:"offline"}]:[]});
+
+ const v=await mountShellList(t,"#projects",undefined,{extraProjects:[{id:"third",title:"Third"}],decisionFixture:a,getWork:projectWorkPage,getScopedPage,getScopedDetail,getGlobalWork:()=>g.promise});
+ for(const id of ["project","other"]){const d=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);d.open=true;d.emit("toggle");}
+ await settle(); await settle(); g.resolve(pgEntries(c));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(3\+\)/);
+ partial=false;v.href.hash="#questions";await v.refresh();await settle();
+ assert.match(v.text(v.nav),/Questions \(3\)/);
+ v.href.hash="#projects/third";await v.refresh();await settle();await settle();
+
+ assert.match(v.text(v.nav),/Questions \(3\)/);
+});
+
+test("reviewer two scoped partials confirmed absent then unrelated refresh",async t=>{
+ const g=Promise.withResolvers(),a=decisionIssue(71,"Alpha"),b={...decisionIssue(72,"Bravo"),projectId:"other"},c={...decisionIssue(73,"Charlie"),projectId:"third"};
+ let partial=true;
+ const getScopedDetail=({key})=>[a,b,c].find(i=>i.key===key);
+ const getScopedPage=({projectId})=>({...pgEntries(...(projectId==="third"?[c]:partial?(projectId==="project"?[a]:[b]):[])),errors:partial&&projectId!=="third"?[{message:"offline"}]:[]});
+
+ const v=await mountShellList(t,"#projects",undefined,{extraProjects:[{id:"third",title:"Third"}],decisionFixture:a,getWork:projectWorkPage,getScopedPage,getScopedDetail,getGlobalWork:()=>g.promise});
+ for(const id of ["project","other"]){const d=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);d.open=true;d.emit("toggle");}
+ await settle(); await settle(); g.resolve(pgEntries(c));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(3\+\)/);
+ partial=false;v.href.hash="#questions";await v.refresh();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.href.hash="#projects/third";await v.refresh();await settle();await settle();
+
+ assert.match(v.text(v.nav),/Questions \(1\)/);
 });

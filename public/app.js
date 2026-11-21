@@ -97,6 +97,18 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
+function retainKnownIssues(cache, queue) {
+  if (!queue.errors.length) return;
+  const known = [
+    ...(cache.queue?.entries || []),
+    ...[...(cache.scopedIssueObservations?.values() || [])].flatMap((item) => item.rows),
+  ];
+  for (const entry of known) {
+    if (entry.url && queue.entries.some((item) => item.url === entry.url)) continue;
+    if (!entry.url && queue.entries.includes(entry)) continue;
+    queue.entries.push(entry);
+  }
+}
 function retireIssueCompletions(cache, queue, projects, startedEvidence) {
   cache.acceptedEvidence ??= new Map();
   cache.projectEvidenceRows ??= new Map();
@@ -114,6 +126,9 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
     }
     cache.acceptedEvidence.set(result.project, startedEvidence);
     cache.projectEvidenceRows.set(result.project, result.entries);
+    const observation = cache.scopedIssueObservations?.get(result.project);
+    if (observation && observation.evidence <= startedEvidence)
+      cache.scopedIssueObservations.delete(result.project);
   }
   // Do not publish an older global response over newer project-scoped evidence.
   for (const [project, evidence] of cache.acceptedEvidence) {
@@ -270,6 +285,11 @@ function refreshIssueCounts(generation) {
     if (!baseErrors.length) {
       for (const [project, observation] of cache.scopedIssueObservations || [])
         if (observation.evidence <= evidence) cache.scopedIssueObservations.delete(project);
+    } else {
+      // An incomplete list cannot establish that previously seen issues have
+      // disappeared.  Merge positives before applying newer scoped evidence,
+      // which may itself establish an authoritative absence for a project.
+      retainKnownIssues(cache, queue);
     }
     retireIssueCompletions(cache, queue, new Set(state.projects.map((project) => project.id)), evidence);
     cache.queue = { ...queue, baseErrors, entries: queue.entries.filter((entry) => !cache.completed?.has(entry.url)) };
@@ -1044,7 +1064,9 @@ async function questionView(project, generation, target = content) {
     );
     if (!project && target === content && issueCache.revision === globalIssueRevision) {
       const queue = { entries: [...sources.issues.entries], errors: sources.issues.errors };
+      retainKnownIssues(issueCache, queue);
       retireIssueCompletions(issueCache, queue, new Set(selected.map((item) => item.id)), globalIssueEvidence);
+      queue.entries = queue.entries.filter((entry) => !issueCache.completed?.has(entry.url));
       issueCache.queue = queue;
       issueCache.checkedAt = Date.now();
       navBar("questions");
