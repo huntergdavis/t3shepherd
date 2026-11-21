@@ -116,6 +116,11 @@ function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
 function retireIssueCompletions(cache, queue, projects, startedEvidence) {
   cache.acceptedEvidence ??= new Map();
   cache.projectEvidenceRows ??= new Map();
+  // Filter the original response before overlaying newer project evidence.
+  // A later positive may legitimately represent a reopened decision.
+  queue.entries = queue.entries.filter((entry) =>
+    (cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) <= startedEvidence &&
+    (cache.projectDepartedAt?.get(entry.projectId) ?? 0) <= startedEvidence);
   const results = queue.projectResults || (queue.errors.length ? [] :
     [...(projects || new Set([...(cache.completedAt?.values() || [])].map((item) => item.project)))].map((project) => ({
       project, entries: queue.entries.filter((entry) => entry.projectId === project), errors: [],
@@ -148,7 +153,6 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
     }
     queue.errors.push(...observation.errors);
   }
-  queue.entries = queue.entries.filter((entry) => (cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) <= startedEvidence);
 }
 // A project refresh is also evidence for the global badge.  Keep other
 // projects intact and retain known rows if the scoped listing is partial.
@@ -2227,6 +2231,12 @@ async function refresh(snapshot) {
       projectQuestionCache.clear();
     }
     const projectIds = new Set(next.projects.map((project) => project.id));
+    for (const previous of state?.projects || []) {
+      if (!projectIds.has(previous.id)) {
+        issueCache.projectDepartedAt ??= new Map();
+        issueCache.projectDepartedAt.set(previous.id, nextIssueEvidence(issueCache));
+      }
+    }
     for (const cachedId of projectWorkCache.keys())
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     for (const cachedId of projectQuestionCache.keys())
