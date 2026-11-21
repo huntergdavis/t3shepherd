@@ -464,3 +464,12 @@ test("broker accepts a 107-byte pathname and rejects a 108-byte multibyte pathna
   await listenApprovalSocket(server, valid);
   assert.deepEqual(await sendApproval(valid, {}), { outcome: "fixture" });
 });
+
+test("prototype scopes both role reads to the request environment", async t => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const seen = [];
+  const broker = createApprovalPrototype({ db, readRoles(environmentId) { seen.push(environmentId); return environmentId === target.environmentId ? bindings : []; },
+    adapter: { async readPending() { return pending; }, async dispatch() { return { sequence: 1 }; } } });
+  assert.equal((await broker.respond({ ...target, decision: "accept" })).outcome, "dispatch-recorded");
+  assert.deepEqual(seen, [target.environmentId, target.environmentId]);
+});

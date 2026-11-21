@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
@@ -33,7 +33,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let envId = "pilot-environment";
   let workspaceRoot = "/nonexistent-project-a";
   let switchDuringShell = false;
-  let projectArchived = false, duplicateProject = false, duplicateThread = false;
+  let projectArchived = false, duplicateProject = false, duplicateThread = false, wrongDetailId = false;
   let descriptorGate = null, shellReads = 0;
   let delayedRoleLookup = null;
   const upstream = http.createServer((req, res) => {
@@ -85,7 +85,8 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       return;
     }
     if (req.url.startsWith("/api/orchestration/threads/")) {
-      const reply = () => res.end(JSON.stringify({ projection: { thread: { projectId: "p" } } }));
+      const requested = decodeURIComponent(req.url.split("/").at(-1));
+      const reply = () => res.end(JSON.stringify({ projection: { thread: { id: wrongDetailId ? "different" : requested, projectId: "p" } } }));
       if (req.url.endsWith("/late") && delayedRoleLookup) {
         delayedRoleLookup.started.resolve();
         delayedRoleLookup.release.promise.then(reply);
@@ -109,8 +110,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   const origin = "http://127.0.0.1:" + port,
     dir = await mkdtemp(path.join(os.tmpdir(), "t3shepherd-test-"));
   const prior = new DatabaseSync(path.join(dir, "roles.db"));
+  prior.exec("CREATE TABLE bindings(id INTEGER PRIMARY KEY, project TEXT NOT NULL, role TEXT NOT NULL, thread TEXT NOT NULL, since TEXT DEFAULT CURRENT_TIMESTAMP, until TEXT)");
+  prior.prepare("INSERT INTO bindings(project,role,thread) VALUES(?,?,?)").run("p", "Legacy", "legacy-thread");
   prior.exec("CREATE TABLE decisions(issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER, content TEXT, delivery_started INTEGER NOT NULL DEFAULT 0)");
   prior.prepare("INSERT INTO decisions(issue,answer,content,delivery_started) VALUES(?,?,?,?)").run("legacy-issue", "legacy answer", JSON.stringify(["previous title", "previous body"]), 1);
+  prior.prepare("INSERT INTO decisions(issue,answer,content,delivery_started) VALUES(?,?,?,?)").run("legacy-unstarted", "legacy answer", JSON.stringify(["previous title", "previous body"]), 0);
   prior.close();
   const child = spawn(process.execPath, ["server.mjs"], {
     env: {
@@ -162,6 +166,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       403,
     );
     assert.equal((await bind("Coordinator", "original")).status, 200);
+    const aRoles = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.deepEqual(aRoles.roles, [{ project: "p", role: "Coordinator", thread: "original" }]);
+    envId = "other-environment";
+    assert.deepEqual((await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json()).roles, []);
+    assert.deepEqual(await (await bind("Coordinator", "rival", origin, true)).json(), { saved: true });
+    assert.deepEqual(await (await bind("Coordinator", "original", origin, true)).json(), { saved: false });
+    envId = "pilot-environment";
+    assert.deepEqual((await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json()).roles, [{ project: "p", role: "Coordinator", thread: "original" }]);
+    wrongDetailId = true; assert.equal((await bind("Writer", "late", origin, true)).status, 400); wrongDetailId = false;
     assert.equal((await bind("Writer", "late", origin, true, "other-environment")).status, 409);
     assert.equal((await bind("Writer", "late", origin, true, "")).status, 400);
     envId = undefined;
@@ -314,7 +327,8 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       });
     }
     const fingerprint = (title, body = "") => "sha256:" + createHash("sha256").update(JSON.stringify([title, body])).digest("hex");
-    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: true, markerSeen: false });
+    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: true, markerSeen: true });
+    assert.deepEqual(await (await decision("read", { issue: "legacy-unstarted" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: false, markerSeen: true });
     assert.equal((await decision("claim", { answer: "answer", content: "unbounded content" })).status, 400);
     const oldContent = fingerprint("old question"), newContent = fingerprint("x".repeat(20000)), newerContent = fingerprint("newer question");
     const contenders = await Promise.all(
@@ -324,8 +338,9 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const index = contenders.findIndex((r) => r.ok);
     const { lease } = await contenders[index].json();
     const answer = ["first", "second"][index];
-    assert.deepEqual(await (await decision("read", {})).json(), { answer, content: oldContent, deliveryStarted: false, markerSeen: false });
+    assert.deepEqual(await (await decision("read", {})).json(), { answer, content: oldContent, deliveryStarted: false, markerSeen: true });
     assert.equal((await decision("claim", { answer, content: oldContent })).status, 409);
+    assert.equal((await decision("clear-uncertainty", { lease, content: oldContent })).status, 200);
     await decision("release", { lease });
     assert.equal(
       (await decision("claim", { answer: "different", content: oldContent })).status,
@@ -339,15 +354,26 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     await decision("release", { lease: replacementLease });
     assert.equal((await decision("claim", { answer: "newer", content: newerContent })).status, 409);
     assert.equal((await decision("claim", { answer: "new answer", content: newContent })).status, 200);
+    const uncertain = await (await decision("claim", { issue: "uncertain-change", answer: "yes", content: oldContent })).json();
+    await decision("release", { issue: "uncertain-change", lease: uncertain.lease });
+    assert.equal((await decision("claim", { issue: "uncertain-change", answer: "new", content: newContent })).status, 409);
     const firstObserved = await (await decision("claim", { issue: "marker-evidence", answer: "yes", content: oldContent, markerObserved: true })).json();
     assert.deepEqual({ priorStarted: firstObserved.priorStarted, previousVersion: firstObserved.previousVersion, claimVersion: firstObserved.claimVersion, markerSeen: firstObserved.markerSeen }, { priorStarted: false, previousVersion: 0, claimVersion: 1, markerSeen: true });
     await decision("release", { issue: "marker-evidence", lease: firstObserved.lease });
     assert.equal((await (await decision("read", { issue: "marker-evidence" })).json()).markerSeen, true);
     const staleFirst = await (await decision("claim", { issue: "stale-claim", answer: "yes", content: oldContent })).json();
+    assert.equal((await decision("observe", { issue: "stale-claim", lease: "wrong", content: oldContent })).status, 409);
+    assert.equal((await decision("observe", { issue: "stale-claim", lease: staleFirst.lease, content: oldContent })).status, 200);
+    assert.equal((await (await decision("read", { issue: "stale-claim" })).json()).markerSeen, true);
     await decision("start", { issue: "stale-claim", lease: staleFirst.lease, content: oldContent });
     await decision("release", { issue: "stale-claim", lease: staleFirst.lease });
     const staleSecond = await (await decision("claim", { issue: "stale-claim", answer: "yes", content: oldContent })).json();
     assert.deepEqual({ priorStarted: staleSecond.priorStarted, previousVersion: staleSecond.previousVersion, claimVersion: staleSecond.claimVersion }, { priorStarted: true, previousVersion: 1, claimVersion: 2 });
+    assert.equal((await decision("clear-uncertainty", { issue: "stale-claim", lease: staleSecond.lease, content: oldContent })).status, 409);
+    const clearCase = await (await decision("claim", { issue: "clear-case", answer: "yes", content: oldContent })).json();
+    assert.equal((await (await decision("read", { issue: "clear-case" })).json()).markerSeen, true);
+    assert.equal((await decision("clear-uncertainty", { issue: "clear-case", lease: clearCase.lease, content: oldContent })).status, 200);
+    assert.equal((await (await decision("read", { issue: "clear-case" })).json()).markerSeen, false);
     const queries = [
       "p",
       "Pilot",
@@ -365,20 +391,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         },
       }),
     );
-    const lookup = spawnSync(process.execPath, ["scripts/team-mcp.mjs"], {
-      encoding: "utf8",
-      env: { ...process.env, DESK_DATA: dir },
-      input: queries.join("\n") + "\n",
-    });
-    assert.equal(lookup.status, 0, lookup.stderr);
-    const results = lookup.stdout
-      .trim()
-      .split("\n")
-      .map((line) =>
-        JSON.parse(JSON.parse(line).result.content[0].text).map(
-          (r) => r.thread,
-        ),
-      );
+    async function teamLookup() {
+      const lookup = spawn(process.execPath, ["scripts/team-mcp.mjs"], { env: { ...process.env, DESK_DATA: dir, T3_URL: "http://127.0.0.1:" + upstream.address().port } });
+      let stdout = "", stderr = "";
+      lookup.stdout.on("data", (data) => { stdout += data; }); lookup.stderr.on("data", (data) => { stderr += data; });
+      lookup.stdin.end(queries.join("\n") + "\n");
+      const [exitCode] = await once(lookup, "close"); assert.equal(exitCode, 0, stderr);
+      return stdout.trim().split("\n").map((line) => JSON.parse(JSON.parse(line).result.content[0].text).map((r) => r.thread));
+    }
+    const results = await teamLookup();
     assert.deepEqual(results, [
       ["replacement"],
       ["replacement"],
@@ -386,6 +407,10 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ["replacement"],
       [],
     ]);
+    envId = "other-environment";
+    const otherResults = await teamLookup();
+    assert.deepEqual(otherResults[0], ["rival"]);
+    envId = "pilot-environment";
   } finally {
     const stopped = once(child, "exit");
     child.kill();

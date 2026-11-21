@@ -19,10 +19,10 @@ try {
     if (!cookie || /[\r\n]/.test(cookie)) throw new Error("Invalid owner session input.");
     process.umask(0o077);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    function readRoles() {
+    function readRoles(environmentId) {
       const roles = new DatabaseSync(join(desk, "roles.db"), { readOnly: true });
       try {
-        return roles.prepare("SELECT project, role, thread FROM bindings WHERE until IS NULL").all();
+        return roles.prepare("SELECT project, role, thread FROM bindings WHERE environment_id=? AND until IS NULL").all(environmentId);
       } finally {
         roles.close();
       }

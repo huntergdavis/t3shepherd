@@ -71,7 +71,7 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
 
       const scope = () => {
         try {
-          return roleRefusal(readRoles(), claimedActor, projectId, threadId);
+          return roleRefusal(readRoles(environmentId), claimedActor, projectId, threadId);
         } catch {
           return "roles-unavailable";
         }

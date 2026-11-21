@@ -1372,28 +1372,36 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     }
     try {
       requireAuthority();
-      if (typeof lease !== "string" || !lease || typeof claim.priorStarted !== "boolean" || typeof claim.markerSeen !== "boolean" ||
+      if (typeof lease !== "string" || !lease || typeof claim.priorStarted !== "boolean" || typeof claim.priorPending !== "boolean" || typeof claim.markerSeen !== "boolean" ||
           !Number.isSafeInteger(claim.previousVersion) || claim.previousVersion < 0 ||
           !Number.isSafeInteger(claim.claimVersion) || claim.claimVersion !== claim.previousVersion + 1)
         throw new Error("The decision claim could not be verified. Check the issue before continuing.");
       const ownUnsentRetry = ownClaimVersion !== null && claim.previousVersion === ownClaimVersion && !commentMayHaveSent;
-      if (!markerObserved && (claim.markerSeen || (claim.priorStarted && !ownUnsentRetry)))
+      if (!markerObserved && (claim.markerSeen || ((claim.priorStarted || claim.priorPending) && !ownUnsentRetry)))
         throw new Error("A prior answer cannot be safely matched to this decision. Reconcile its delivery before continuing.");
       ownClaimVersion = claim.claimVersion;
       recorded = answer;
       showRecorded();
       const fresh = await issueDecision(issue);
       requireAuthority();
+      // A changed question can release an unstarted claim only after a complete
+      // fresh history proves this viewer has no answer marker to preserve.
+      if (!markerObserved && (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body) &&
+          completeDecisionHistory(fresh.detail) && fresh.detail.viewer && fresh.detail.viewer === detail.viewer &&
+          !fresh.detail.comments.some((m) => m.author?.login === detail.viewer && m.body?.startsWith(marker + "\n"))) {
+        await api("/desk/api/decision/clear-uncertainty", { issue: issue.url, lease, content: reviewedContent });
+        requireAuthority();
+      }
       verifyReviewedContent(fresh);
-      await verifyTarget();
       if (markerObserved) { await api("/desk/api/decision/observe", { issue: issue.url, lease, content: reviewedContent }); requireAuthority(); }
+      await verifyTarget();
       await api("/desk/api/decision/start", { issue: issue.url, lease, content: reviewedContent });
       requireAuthority();
       const afterStart = await issueDecision(issue);
       requireAuthority();
       const { comment } = verifyReviewedContent(afterStart);
-      await verifyTarget();
       if (comment) { await api("/desk/api/decision/observe", { issue: issue.url, lease, content: reviewedContent }); requireAuthority(); }
+      await verifyTarget();
       if (!comment) {
         requireAuthority();
         await rpc("issues.comment", {
