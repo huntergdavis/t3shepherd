@@ -1396,7 +1396,7 @@ function workspace(id) {
       syncLink(true);
       if (!liveWorkspacePath(frame)) return;
       // Same-document T3 navigation does not fire the iframe's load event.
-      frame.contentWindow.navigation?.addEventListener("currententrychange", () => syncLink(true));
+      frame.contentWindow.navigation?.addEventListener("currententrychange", () => syncLink(false));
     });
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, () => syncLink(false));

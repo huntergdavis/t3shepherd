@@ -2787,11 +2787,15 @@ test("explicit return supersedes a different pending Workspace navigation", asyn
   const other = laneThread({ id: "other", title: "Other" });
   const view = await mountLanes(t, { route: "#workspace", threads: [internal, other] });
   const frame = view.workspace.querySelector("iframe");
+  const listeners = new Map();
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
   frame.contentWindow.location.pathname = "/fixture/internal";
   frame.listeners.get("load")();
   view.href.hash = "#workspace/other";
   await view.refresh();
   assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
+  listeners.get("currententrychange")(); // Old document calls history.replaceState while navigation is pending.
+  assert.equal(frame.dataset.pendingPath, "/fixture/other");
   view.href.hash = "#workspace/internal";
   await view.refresh();
   assert.deepEqual(frame.srcAssignments.slice(-2), ["/fixture/other", "/fixture/internal"]);
