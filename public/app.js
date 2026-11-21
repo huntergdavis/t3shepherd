@@ -24,11 +24,11 @@ const content = document.querySelector("#content"),
 let state,
   version = 0,
   noticeTimer;
-let issueQueue,
-  issueCacheTime = 0;
-let currentIssueLoad;
+// Replace the whole cache on pairing or environment changes. Pending work owns its old object.
+let issueCache = {};
+const projectWorkCache = new Map();
 const issueQuestions = (project) =>
-  (issueQueue?.entries || []).filter(
+  (issueCache.queue?.entries || []).filter(
     (i) => !project || i.projectId === project,
   );
 function countLabel(project) {
@@ -37,7 +37,7 @@ function countLabel(project) {
     (q) => !project || q.thread.projectId === project,
   ).length;
   if (!state.env.capabilities.issues) return native ? native + "+" : "…";
-  return !issueQueue || issueQueue.errors.length
+  return !issueCache.queue || issueCache.queue.errors.length
     ? native
       ? native + "+"
       : "…"
@@ -649,6 +649,7 @@ function sourceStatus(label, source, retry) {
 }
 
 async function decisionCard(issue, heading, c, generation, onResolved) {
+  const cache = issueCache;
   const [{ detail, field }, reservation] = await Promise.all([
     issueDecision(issue),
     api("/desk/api/decision/read", { issue: issue.url }),
@@ -791,11 +792,11 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       // T3 can briefly return the pre-close list from its tracker cache.
       // The successful state mutation is authoritative for this render.
       if (generation === version) onResolved();
-      if (issueQueue) {
-        issueQueue.entries = issueQueue.entries.filter(
+      if (cache.queue) {
+        cache.queue.entries = cache.queue.entries.filter(
           (entry) => entry.url !== issue.url,
         );
-        issueCacheTime = Date.now();
+        cache.checkedAt = Date.now();
       }
       feedback("Decision recorded and sent");
     } finally {
@@ -1197,7 +1198,10 @@ function projects(selected) {
     }
     const counts = tag("p", state.env.capabilities.issues ? "Loading issue totals…" : "Open and closed issue totals unavailable.", "meta");
     const work = tag("section");
+    const lists = tag("div");
+    lists.setAttribute("aria-live", "polite");
     backlog.append(counts, work);
+    work.append(lists);
     const identity = p.repositoryIdentity;
     if (identity?.provider === "github" && identity.owner && identity.name)
       backlog.append(
@@ -1221,35 +1225,42 @@ function projects(selected) {
             "/issues",
         ),
       );
-    function loadWork() {
-    if (state.env.capabilities.issues) {
-      Promise.all([projectIssueTotal(p.id, "open"), projectIssueTotal(p.id, "closed")]).then(([open, closed]) => {
-        counts.textContent = open + " open · " + closed + " closed";
-      }).catch(() => { counts.textContent = "Open and closed issue totals unavailable."; });
-    }
-    projectWork(p.id, state.env.capabilities.issues).then((groups) => {
-      for (const g of groups) {
-        work.append(tag("h3", g.title));
-        for (const msg of g.errors) work.append(tag("p", msg, "muted"));
-        for (const i of g.entries)
-          work.append(
-            row(
-              external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
-              tag("small", (Array.isArray(i.labels) ? i.labels : []).map((label) => typeof label === "string" ? label : label.name).filter((label) => /^p[0-9]\b/i.test(label || "")).join(", "), "meta"),
-              tag(
-                "small",
-                (typeof i.state === "string" ? i.state : i.state?.name || i.state?.category) ||
-                  i.reviewDecision ||
-                  i.checksState ||
-                  i.assignees?.map((a) => a.login).join(", ") ||
-                  "",
-              ),
-            ),
-          );
-        if (!g.entries.length && !g.errors.length)
-          work.append(tag("p", "None open.", "muted"));
+    function renderWork(groups, refreshing) {
+      lists.replaceChildren();
+      if (refreshing) lists.append(tag("p", groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…", "meta"));
+      for (const group of groups) {
+        lists.append(tag("h3", group.title));
+        if (group.errors.length && group.entries.length) lists.append(tag("p", "List may be stale. Showing available results.", "meta"));
+        for (const msg of group.errors) lists.append(tag("p", msg, "muted"));
+        for (const i of group.entries) lists.append(row(
+          external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
+          tag("small", (Array.isArray(i.labels) ? i.labels : []).map((label) => typeof label === "string" ? label : label.name).filter((label) => /^p[0-9]\b/i.test(label || "")).join(", "), "meta"),
+          tag("small", [(typeof i.state === "string" ? i.state : i.state?.name || i.state?.category), i.reviewDecision, i.checksState, i.assignees?.map((a) => a.login).join(", ")].filter(Boolean).join(" · "), "meta"),
+        ));
+        if (!group.entries.length && !group.errors.length) lists.append(tag("p", "None open.", "muted"));
       }
-    });
+    }
+    function loadWork() {
+      const issuesAvailable = state.env.capabilities.issues;
+      if (issuesAvailable) {
+        Promise.all([projectIssueTotal(p.id, "open"), projectIssueTotal(p.id, "closed")]).then(([open, closed]) => {
+          if (generation === version) counts.textContent = open + " open · " + closed + " closed";
+        }).catch(() => { if (generation === version) counts.textContent = "Open and closed issue totals unavailable."; });
+      }
+      const previous = (projectWorkCache.get(p.id) || []).filter((group) => issuesAvailable || group.title !== "Issues");
+      renderWork(previous, true);
+      projectWork(p.id, issuesAvailable).then((groups) => {
+        if (generation !== version) return;
+        const next = groups.map((group) => {
+          if (!group.errors.length) return group;
+          const cached = previous.find((entry) => entry.title === group.title);
+          const entries = new Map((cached?.entries || []).map((entry) => [entry.url, entry]));
+          for (const entry of group.entries) entries.set(entry.url, entry);
+          return { ...group, entries: [...entries.values()] };
+        });
+        projectWorkCache.set(p.id, next);
+        renderWork(next, false);
+      });
     }
     loadProject();
   }
@@ -1475,7 +1486,8 @@ function stopShellUpdates() {
 function startShellUpdates(generation) {
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
-    if (snapshot ? sequence === state?.sequence : sequence <= state?.sequence) return;
+    // A full snapshot can come from a new environment with the same sequence.
+    if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
     scheduleShellRefresh();
   });
@@ -1505,7 +1517,9 @@ function scheduleShellRefresh(delay = 500) {
         shellDirty = true;
         return;
       }
-      if (next?.sequence !== state?.sequence) await refresh(next);
+      if (!next || next.env.environmentId !== state?.env.environmentId ||
+          next.sequence !== state?.sequence)
+        await refresh(next);
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) shellDirty = true;
@@ -1533,13 +1547,20 @@ async function refresh(snapshot) {
       stopShellUpdates();
       workspacePanel.replaceChildren();
       state = null;
-      issueQueue = null;
-      issueCacheTime = 0;
+      issueCache = {};
+      projectWorkCache.clear();
       navBar(view);
       return pairing();
     }
     const focusedAccordion = view === "projects" && content.contains(document.activeElement)
       ? document.activeElement?.closest?.("summary")?.parentElement?.dataset?.dashboardKey : null;
+    if (!state || next.env.environmentId !== state.env.environmentId) {
+      issueCache = {};
+      projectWorkCache.clear();
+    }
+    const projectIds = new Set(next.projects.map((project) => project.id));
+    for (const cachedId of projectWorkCache.keys())
+      if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     state = next;
     navBar(view);
     content.replaceChildren();
@@ -1556,19 +1577,20 @@ async function refresh(snapshot) {
       content.append(shellPause);
     }
     if (view === "questions") return await questionView(id, generation);
-    if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
-      currentIssueLoad ??= ownerIssues()
+    let issueUpdate;
+    if (state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
+      const cache = issueCache;
+      cache.load ??= ownerIssues()
         .catch((e) => ({ entries: [], errors: [e.message] }))
         .finally(() => {
-          currentIssueLoad = null;
+          cache.load = null;
         });
-      const update = currentIssueLoad.then((queue) => {
-        issueQueue = queue;
-        issueCacheTime = Date.now();
+      issueUpdate = cache.load.then((queue) => {
+        if (cache !== issueCache) return;
+        cache.queue = queue;
+        cache.checkedAt = Date.now();
         if (generation === version) navBar(view);
       });
-      if (view === "projects") await update;
-      if (generation !== version) return;
     }
     if (view === "projects") {
       projects(id);

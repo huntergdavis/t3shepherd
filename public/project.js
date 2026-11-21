@@ -158,7 +158,7 @@ export async function projectWork(id, issuesAvailable = true) {
           .map((p) => p.detail || "Account unavailable.");
         return {
           title,
-          entries: page.entries,
+          entries: page.entries.filter((entry) => entry.projectId === id),
           errors: [...unavailable, ...page.errors.map((e) => e.message)],
         };
       } catch (e) {
