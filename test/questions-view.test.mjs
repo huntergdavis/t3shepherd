@@ -2445,6 +2445,89 @@ test("newer pending names observation reconciles after older shell environment t
   } finally { oldGate.release.resolve(); newGate.release.resolve(); await newer; }
 });
 
+test("newer shell observation reconciles after older names GET renders", async (t) => {
+  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+  view.switchEnvironment("new-env");
+  const oldGate = view.holdNextBootstrap("GET");
+  const old = findControl(view.content, "Refresh agent names").onclick();
+  try {
+    await oldGate.started.promise;
+    view.switchEnvironment("fixture");
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    const newGate = view.holdNextBootstrap("GET");
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    await newGate.started.promise;
+    oldGate.release.resolve();
+    await old;
+    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
+    newGate.release.resolve();
+    await settle();
+    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
+  } finally { oldGate.release.resolve(); await old; }
+});
+
+test("same-environment names no-op does not cancel pending Workspace navigation", async (t) => {
+  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+  role.value = "draft";
+  view.href.hash = "#workspace";
+  const gate = view.holdNextBootstrap("GET");
+  const navigation = view.refresh();
+  try {
+    await gate.started.promise;
+    await findControl(view.content, "Refresh agent names").onclick();
+    gate.release.resolve();
+    await navigation;
+    assert.ok(view.workspace.querySelector("iframe"));
+    assert.equal(view.workspace.hidden, false);
+  } finally { gate.release.resolve(); await navigation; }
+});
+
+test("superseded same-view foreground read preserves pending project rows", async (t) => {
+  const work = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getWork() { return work.promise; },
+    getGlobalWork() { return { entries: [], errors: [], trackers: [], nextCursors: {} }; },
+  });
+  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+  role.value = "draft";
+  const gate = view.holdNextGet();
+  const old = view.refresh();
+  try {
+    await settle();
+    await findControl(view.content, "Refresh agent names").onclick();
+    gate.resolve();
+    await old;
+    work.resolve(projectWorkPage("project", "Pending row recovered"));
+    await settle();
+    assert.match(view.text(), /Pending row recovered/);
+    assert.equal(role.value, "draft");
+  } finally { gate.resolve(); work.resolve(projectWorkPage("project")); await old; await settle(); }
+});
+
+test("newer names failure remains visible after older foreground environment render", async (t) => {
+  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+  view.switchEnvironment("new-env");
+  const oldGate = view.holdNextBootstrap("GET");
+  const old = view.refresh();
+  await oldGate.started.promise;
+  view.setPostStatus(503);
+  const newGate = view.holdNextBootstrap("POST");
+  const newer = findControl(view.content, "Refresh agent names").onclick();
+  try {
+    await newGate.started.promise;
+    oldGate.release.resolve();
+    await old;
+    newGate.release.resolve();
+    await newer;
+    assert.match(view.notice.textContent, /old failure/);
+  } finally { oldGate.release.resolve(); newGate.release.resolve(); await old; await newer; }
+});
+
 test("verified names POST retires old setup before a failing GET and allows retry", async (t) => {
   const receipt = Promise.withResolvers(), started = Promise.withResolvers();
   const view = await mountLanes(t, {

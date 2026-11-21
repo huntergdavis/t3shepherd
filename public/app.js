@@ -26,6 +26,8 @@ let state,
   observationSerial = 0,
   acceptedObservation = 0,
   versionObservation = 0,
+  foregroundRequest = 0,
+  renderedRoute = "",
   agentNamesRequest = 0,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
@@ -1098,23 +1100,25 @@ function projects(selected, generation, issueUpdate) {
   );
   const namesButton = action("Refresh agent names", async () => {
     const request = ++agentNamesRequest;
+    const foregroundAtStart = foregroundRequest;
     let startedAt = version;
     const observation = ++observationSerial;
     let snapshot;
     try { snapshot = await readDesk({
       refreshProviders: true,
       onBootstrap: (paired, env) => {
-        if (request !== agentNamesRequest || observation < acceptedObservation ||
+        if (request !== agentNamesRequest || foregroundAtStart !== foregroundRequest || observation < acceptedObservation ||
             (startedAt !== version && !(versionObservation && versionObservation < observation))) return false;
         startedAt = version;
         acceptedObservation = observation;
         startedAt = invalidateWorkspaceOnBootstrap(startedAt, paired, env, observation);
       },
     }); } catch (error) {
-      if (request !== agentNamesRequest || startedAt !== version || observation < acceptedObservation) return;
+      if (request !== agentNamesRequest || foregroundAtStart !== foregroundRequest || observation < acceptedObservation ||
+          (startedAt !== version && !(versionObservation && versionObservation < observation))) return;
       throw error;
     }
-    if (request !== agentNamesRequest || startedAt !== version || observation < acceptedObservation) return;
+    if (request !== agentNamesRequest || foregroundAtStart !== foregroundRequest || startedAt !== version || observation < acceptedObservation) return;
     if (snapshot && snapshot.env.environmentId === state?.env.environmentId && shellEditorBusy(namesButton)) {
       feedback("Agent names refresh paused while you have unsent edits.");
       return;
@@ -1657,7 +1661,9 @@ function scheduleShellRefresh(delay = 500) {
     shellReading = true;
     try {
       const next = await readDesk({ deferQuestions: scope()[0] === "inbox", onBootstrap: (paired, env) => {
-        if (generation !== version || observation < acceptedObservation) return false;
+        if (observation < acceptedObservation ||
+            (generation !== version && !(versionObservation && versionObservation < observation))) return false;
+        generation = version;
         acceptedObservation = observation;
         generation = invalidateWorkspaceOnBootstrap(generation, paired, env, observation);
       } });
@@ -1684,25 +1690,30 @@ function scheduleShellRefresh(delay = 500) {
 }
 
 async function refresh(snapshot, { preserveWorkspace = false, sourceObservation = 0 } = {}) {
-  let generation = ++version;
-  versionObservation = sourceObservation;
+  let generation = version;
+  const request = snapshot === undefined ? ++foregroundRequest : foregroundRequest;
   const observation = ++observationSerial;
   const [view, id] = scope();
+  const route = JSON.stringify([view, id]);
   if (!isLiveShellView(view)) stopShellUpdates();
   navBar(view);
   try {
     const next = snapshot === undefined
       ? await readDesk({ deferQuestions: view === "inbox" || view === "questions", onBootstrap: (paired, env) => {
-        if (generation !== version || observation < acceptedObservation) return false;
+        if (request !== foregroundRequest || generation !== version || observation < acceptedObservation) return false;
         acceptedObservation = observation;
         generation = invalidateWorkspaceOnBootstrap(generation, paired, env, observation);
       } })
       : snapshot;
-    if (generation !== version) return;
+    if (request !== foregroundRequest || generation !== version) return;
     if (observation < acceptedObservation) {
       if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
+      if (snapshot === undefined && route !== renderedRoute) await refresh();
       return;
     }
+    generation = ++version;
+    versionObservation = sourceObservation || observation;
+    renderedRoute = route;
     workspaceInvalidated = false;
     workspacePanel.hidden = true;
     content.hidden = false;
@@ -1807,11 +1818,15 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
     }
     if (isLiveShellView(view)) startShellUpdates(generation);
   } catch (error) {
-    if (generation !== version) return;
+    if (request !== foregroundRequest || generation !== version) return;
     if (observation < acceptedObservation) {
       if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
+      if (snapshot === undefined && route !== renderedRoute) await refresh();
       return;
     }
+    generation = ++version;
+    versionObservation = sourceObservation || observation;
+    renderedRoute = route;
     stopShellUpdates();
     environmentLifetime++;
     workspacePanel.replaceChildren();
