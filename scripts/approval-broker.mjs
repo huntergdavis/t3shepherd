@@ -15,8 +15,10 @@ const [mode, ...args] = process.argv.slice(2);
 
 try {
   if (mode === "serve" && !args.length) {
-    const cookie = readFileSync(3, "utf8").trim();
-    if (!cookie || /[\r\n]/.test(cookie)) throw new Error("Invalid owner session input.");
+    const credential = readFileSync(3, "utf8").trim();
+    if (!credential || /[\r\n]/.test(credential)) throw new Error("Invalid session input.");
+    const credentialType = process.env.DESK_APPROVAL_CREDENTIAL || "cookie";
+    if (!["cookie", "bearer"].includes(credentialType)) throw new Error("Invalid credential type.");
     process.umask(0o077);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     function readRoles(environmentId) {
@@ -28,7 +30,10 @@ try {
       }
     }
     const db = new DatabaseSync(join(directory, "audit.db"));
-    const broker = createApprovalPrototype({ db, readRoles, adapter: localT3ApprovalAdapter({ cookie }) });
+    const adapter = credentialType === "bearer"
+      ? localT3ApprovalAdapter({ bearerToken: credential })
+      : localT3ApprovalAdapter({ cookie: credential });
+    const broker = createApprovalPrototype({ db, readRoles, adapter });
     const server = approvalSocket(input => {
       if (input.action === "inspect") return broker.inspect(input);
       if (input.action === undefined) return broker.respond(input);

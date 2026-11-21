@@ -77,11 +77,12 @@ function sameApproval(approval, expected) {
     approval.kind === expected.kind && approval.createdAt === expected.createdAt;
 }
 
-export function localT3ApprovalAdapter({ cookie, request = fetch, timeoutMs = 6000 }) {
+export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, timeoutMs = 6000 }) {
+  if (Boolean(cookie) === Boolean(bearerToken)) throw new Error("Provide exactly one T3 session credential.");
   async function openApproval(target, onApproval) {
     const response = await request(new URL("/api/auth/websocket-ticket/rpc", t3), {
       method: "POST",
-      headers: { cookie, "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
+      headers: { ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : { cookie }), "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
       body: "{}",
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
