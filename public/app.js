@@ -1365,7 +1365,7 @@ function showWorkspaceIdentity(path) {
 
 function showWorkspaceStatus(frame, openLink) {
   const live = liveWorkspacePath(frame);
-  const pending = frame.dataset.pendingPath;
+  const pending = frame.dataset.pendingPath || (frame.dataset.unknownNavigation && "Destination unavailable");
   const current = workspacePanel.querySelector("#workspace-current");
   const destination = workspacePanel.querySelector("#workspace-pending");
   const stay = workspacePanel.querySelector("#workspace-stay");
@@ -1378,8 +1378,8 @@ function showWorkspaceStatus(frame, openLink) {
     destination.textContent = pending ? "Navigation pending or not completed: " + pending : "";
   }
   if (stay) stay.hidden = !pending || !live;
-  if (retry) retry.hidden = !pending;
-  openLink.hidden = !live || Boolean(pending);
+  if (retry) retry.hidden = !frame.dataset.pendingPath;
+  openLink.hidden = !live || Boolean(pending) || !canTrackWorkspace(frame);
   if (live) openLink.href = location.origin + workspaceRoute(null, live, null).path;
   showWorkspaceIdentity(!pending && canTrackWorkspace(frame) ? live : null);
 }
@@ -1400,22 +1400,44 @@ function workspace(id) {
     openLink.id = "workspace-external";
     const ownsWorkspace = () => workspacePanel.querySelector("iframe") === frame &&
       workspacePanel.querySelector("#workspace-external") === openLink;
+    const observedNavigations = new WeakSet();
     const syncLink = (committed = false) => {
       if (!ownsWorkspace()) return;
       const live = liveWorkspacePath(frame);
-      if (frame.dataset.pendingPath && !committed) {
+      if ((frame.dataset.pendingPath || frame.dataset.unknownNavigation) && !committed) {
         showWorkspaceStatus(frame, openLink);
         return;
       }
-      if (committed) delete frame.dataset.pendingPath;
+      if (committed) { delete frame.dataset.pendingPath; delete frame.dataset.unknownNavigation; }
       showWorkspaceStatus(frame, openLink);
+    };
+    const observeNavigation = () => {
+      if (!ownsWorkspace()) return;
+      try {
+        const navigation = frame.contentWindow.navigation;
+        if (!navigation?.addEventListener || observedNavigations.has(navigation)) return;
+        observedNavigations.add(navigation);
+        navigation.addEventListener("navigate", (event) => {
+          if (!ownsWorkspace() || event.destination?.sameDocument || frame.dataset.pendingPath || frame.dataset.unknownNavigation) return;
+          try {
+            const destination = new URL(event.destination.url, location.href);
+            if (destination.origin === location.origin)
+              frame.dataset.pendingPath = workspaceRoute(null, destination.pathname, null).path;
+            else frame.dataset.unknownNavigation = "true";
+          } catch { frame.dataset.unknownNavigation = "true"; }
+          showWorkspaceStatus(frame, openLink);
+        });
+        navigation.addEventListener("currententrychange", () => syncLink(false));
+      } catch {
+        // A cross-origin or unavailable document cannot supply navigation events.
+      }
     };
     frame.addEventListener("load", () => {
       if (!ownsWorkspace()) return;
       syncLink(true);
       if (!liveWorkspacePath(frame)) return;
       // Same-document T3 navigation does not fire the iframe's load event.
-      frame.contentWindow.navigation?.addEventListener("currententrychange", () => syncLink(false));
+      observeNavigation();
     });
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, () => syncLink(false));
@@ -1430,9 +1452,11 @@ function workspace(id) {
     const destination = tag("span");
     destination.id = "workspace-pending";
     const stay = action("Stay here", async () => {
-      if (!ownsWorkspace() || !frame.dataset.pendingPath || !liveWorkspacePath(frame)) return;
+      if (!ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation) || !liveWorkspacePath(frame)) return;
       frame.contentWindow.stop();
       delete frame.dataset.pendingPath;
+      delete frame.dataset.unknownNavigation;
+      observeNavigation();
       location.hash = "#workspace";
       showWorkspaceStatus(frame, openLink);
     });
@@ -1444,7 +1468,9 @@ function workspace(id) {
     });
     retry.id = "workspace-retry";
     workspacePanel.append(row(openLink, current, identity, destination, stay, retry), frame);
-  } else if (route.load || (requested && frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)) {
+  } else if (route.load || (requested && (frame.dataset.unknownNavigation ||
+      (frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)))) {
+    delete frame.dataset.unknownNavigation;
     frame.dataset.pendingPath = route.path;
     frame.src = route.path;
   }

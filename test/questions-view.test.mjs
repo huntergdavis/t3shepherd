@@ -2839,6 +2839,36 @@ test("Workspace keeps a pending destination until explicit stay or retry", async
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
 });
 
+test("internal document navigation withholds old links before iframe load", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  listeners.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false } });
+  assert.equal(frame.dataset.pendingPath, "/fixture/other");
+  frame.contentWindow.location.pathname = "/fixture/other"; // New document committed; load is still pending.
+  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
+  assert.equal(view.workspace.querySelector("#workspace-identity").querySelectorAll("a").length, 0);
+});
+
+test("Stay here installs tracking on the currently committed document", async (t) => {
+  const worker = laneThread({ id: "worker", title: "Worker" });
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
+  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  view.href.hash = "#workspace/worker";
+  await view.refresh();
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+  await findControl(view.workspace, "Stay here").onclick();
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  listeners.get("currententrychange")();
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
+  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /Coordinator/);
+});
+
 test("workspace identity follows same-document navigation and hides unknown threads", async (t) => {
   const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
   const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
