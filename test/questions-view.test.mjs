@@ -578,6 +578,32 @@ test("an in-flight GitHub decision stops before writes when the environment must
   assert.equal(view.httpReads.includes("/desk/api/decision/release"), false);
 });
 
+test("a saved decision read held across verification leaves review retryable", async (t) => {
+  const read = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+  let holdRead = false, holdBootstrap = false;
+  const view = await mountDecisionIssues(t, [decisionIssue(1, "Saved decision")], {
+    holdBootstrap: () => holdBootstrap ? bootstrap.promise : undefined,
+    async handleAnswerApi() { if (holdRead) await read.promise; return Response.json({ answer: "Saved" }); },
+  });
+  holdRead = true;
+  const review = findControl(view.content, "Review decision");
+  const opening = review.onclick();
+  await settle();
+  holdBootstrap = true;
+  const refresh = view.refresh();
+  await settle();
+  read.resolve();
+  await opening;
+  assert.equal(findControl(view.content, "Finish handoff"), undefined);
+  assert.ok(findControl(view.content, "Review decision"));
+  holdRead = false;
+  holdBootstrap = false;
+  bootstrap.resolve();
+  await refresh;
+  await findControl(view.content, "Review decision").onclick();
+  assert.ok(findControl(view.content, "Finish handoff"));
+});
+
 test("a claim receipt arriving during boundary verification does not alter the draft", async (t) => {
   const claim = Promise.withResolvers(), bootstrap = Promise.withResolvers();
   let hold = false;
@@ -865,7 +891,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture, holdDecisionClaim } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -895,6 +921,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return Response.json({ ticket: "fixture" });
     if (path === "/desk/api/status" && getStatus) return getStatus();
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json({ answer: null });
+    if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await holdDecisionClaim; return Response.json({ lease: "fixture" }); }
+    if (path === "/desk/api/decision/release" && decisionFixture) return Response.json({ released: true });
     if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
     if (path === "/api/orchestration/threads/worker" && pendingRequest) {
       const projection = { thread, runtimeRequests: [pendingRequest], turnItems: [] };
@@ -935,6 +963,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       }
       if (request.tag === "issues.detail" && decisionFixture) {
         queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: decisionFixture } }) }));
+        return;
+      }
+      if (decisionFixture && ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)) {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { sequence: 1 } } }) }));
         return;
       }
       const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
@@ -1051,6 +1083,57 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
+});
+
+for (const inFlight of [false, true]) {
+  test(`status-only Coordinator reassignment blocks ${inFlight ? "an in-flight" : "a new"} decision`, async (t) => {
+    const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+    const status = Promise.withResolvers(), claim = Promise.withResolvers();
+    const issue = decisionIssue(1, "Status decision");
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles, decisionFixture: issue, getStatus: () => status.promise,
+      holdDecisionClaim: inFlight ? claim.promise : undefined,
+      getWork: (tag, project) => projectWorkPage(project, tag),
+    });
+    await settle();
+    await findControl(view.content, "Review decision").onclick();
+    const text = view.content.querySelector("textarea");
+    text.value = "unsent draft";
+    const submit = findControl(view.content, "Submit answer");
+    const pending = inFlight ? submit.onclick() : null;
+    await settle();
+    await view.tick(15000);
+    roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+    status.resolve(Response.json({ environmentId: "fixture", roles, host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+    await settle();
+    assert.equal(submit.disabled, true);
+    assert.equal(text.value, "unsent draft");
+    if (inFlight) { claim.resolve(); await pending; } else await submit.onclick();
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(item.tag)).length, 0);
+  });
+}
+
+test("an older status cannot overturn a newer Coordinator bootstrap", async (t) => {
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+  const status = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, decisionFixture: decisionIssue(1, "Ordered decision"), getStatus: () => status.promise,
+    getWork: (tag, project) => projectWorkPage(project, tag),
+  });
+  await settle();
+  await findControl(view.content, "Review decision").onclick();
+  const draft = view.content.querySelector("textarea");
+  draft.value = "draft";
+  const submit = findControl(view.content, "Submit answer");
+  await view.tick(15000);
+  roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+  await findControl(view.content, "Refresh").onclick();
+  await settle();
+  assert.equal(submit.disabled, true);
+  status.resolve(Response.json({ environmentId: "fixture", roles: [{ project: "project", role: "Coordinator", thread: "original" }], host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+  await settle();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "draft");
 });
 
 for (const replacement of [null, "new-coordinator"]) {
@@ -1495,7 +1578,7 @@ test("older failing status cannot invalidate a newer valid status", async (t) =>
   const approve = findControl(view.content, "Approve this request");
   await view.tick(15000);
   await view.tick(15000);
-  second.resolve(Response.json({ environmentId: "fixture", host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+  second.resolve(Response.json({ environmentId: "fixture", roles: [], host: { name: "fixture", history: [] }, workspaceUsage: {} }));
   await settle();
   first.resolve(Response.json({ error: "old" }, { status: 401 }));
   await settle();
@@ -1896,7 +1979,7 @@ test("host status updates every same-root card and rejects out-of-order or forei
     workspaceUsage: { pending: false, bytes: 1024, checkedAt: Date.now() },
     extraProjects: [{ id: "p2", title: "Second", workspaceRoot: root, workspaceUsage: { pending: false, bytes: 1024, checkedAt: Date.now() } }],
   });
-  const status = (env, bytes) => Response.json({ environmentId: env, host: { name: "fixture", history: [] }, workspaceUsage: { [root]: { pending: false, bytes, checkedAt: Date.now() } } });
+  const status = (env, bytes) => Response.json({ environmentId: env, roles: [], host: { name: "fixture", history: [] }, workspaceUsage: { [root]: { pending: false, bytes, checkedAt: Date.now() } } });
   await view.tick(15000);
   await view.tick(15000);
   second.resolve(status("fixture", 12288));

@@ -31,6 +31,11 @@ const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
+function coordinatorBindings(roles) {
+  if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
+  return JSON.stringify(roles.filter((r) => r.role.toLowerCase() === "coordinator")
+    .map((r) => [r.project, r.thread ?? null]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+}
 function invalidateNativeQuestions() {
   boundaryVerified = false;
   const active = document.activeElement;
@@ -613,18 +618,20 @@ async function questionView(project, generation, target = content) {
           );
           const form = tag("section");
           let boundCoordinator;
-          const canRespond = () => cards.get(key)?.panel === panel && generation === version &&
+          const canOpen = () => cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
-            sources.issues.status !== "loading" && sources.issues.entries.some((current) => current.url === entry.url) &&
+            sources.issues.status !== "loading" && sources.issues.entries.some((current) => current.url === entry.url);
+          const canRespond = () => canOpen() &&
             Boolean(boundCoordinator) && state.desk.roles.filter((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator").length === 1 &&
             state.desk.roles.some((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator" && r.thread === boundCoordinator);
           const review = action("Review decision", async () => {
+            if (!canOpen()) return;
             form.replaceChildren();
-            await decisionCard(entry, heading, form, generation, () => resolveIssue(entry), canRespond, (thread) => { boundCoordinator = thread; });
-            review.remove();
+            const opened = await decisionCard(entry, heading, form, generation, () => resolveIssue(entry), canRespond, (thread) => { boundCoordinator = thread; }, canOpen);
+            if (opened) review.remove();
           });
           panel.append(row(review), form);
-          cards.set(key, { panel, attribution, review, canRespond });
+          cards.set(key, { panel, attribution, review, canRespond, canOpen });
         }
         entries.append(panel);
         if (focusLink) [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusLink.href && a.textContent === focusLink.text)?.focus();
@@ -664,7 +671,11 @@ async function questionView(project, generation, target = content) {
         const marker = card.panel.querySelector("[data-decision-verification]");
         if (marker) marker.hidden = actionable;
       }
-      if (card.review) card.review.hidden = sources.coordinator.status === "loading";
+      if (card.review) {
+        card.review.hidden = sources.coordinator.status === "loading";
+        card.review.dataset.verificationBlocked = String(!card.canOpen());
+        card.review.disabled = !card.canOpen() || card.review.dataset.actionPending === "true";
+      }
       const reportKey = JSON.stringify(reports);
       if (card.reportKey !== reportKey) {
         card.reportKey = reportKey;
@@ -789,14 +800,15 @@ function sourceStatus(label, source, retry) {
   return item;
 }
 
-async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator) {
+async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator, canOpen) {
   const cache = issueCache;
   const environmentId = state.env.environmentId;
+  const epoch = nextBoundaryRead;
   const [{ detail, field }, reservation] = await Promise.all([
     issueDecision(issue),
     api("/desk/api/decision/read", { issue: issue.url }),
   ]);
-  if (generation !== version) return;
+  if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
   heading.textContent = field.question;
   c.append(
     tag(
@@ -817,7 +829,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     c.append(
       tag("p", "Bind a Coordinator in Projects to receive this answer."),
     );
-    return;
+    return true;
   }
   const target = targets[0];
   bindCoordinator(target.thread);
@@ -870,6 +882,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   }
   if (recorded !== undefined) showRecorded();
   c.append(choices, text, submit, verification, problem);
+  return true;
 
   async function submitDecision(epoch) {
     const requireAuthority = () => {
@@ -1184,10 +1197,19 @@ function projects(selected) {
   clearInterval(hostTimer);
   hostTimer = setInterval(async () => {
     const request = ++statusSequence;
+    const boundaryAtStart = nextBoundaryRead;
     try {
       const next = await api("/desk/api/status");
-      if (generation !== version || request !== statusSequence || scope()[0] !== "projects") return;
+      if (generation !== version || request !== statusSequence || boundaryAtStart !== nextBoundaryRead || scope()[0] !== "projects") return;
       if (typeof next.environmentId !== "string" || !next.environmentId.trim() || next.environmentId !== state.env.environmentId) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        scheduleShellRefresh();
+        return;
+      }
+      if (boundaryAtStart === nextBoundaryRead && (coordinatorBindings(next.roles) === null || coordinatorBindings(next.roles) !== coordinatorBindings(state.desk.roles))) {
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
         ++nextBoundaryRead;
@@ -1199,7 +1221,7 @@ function projects(selected) {
       for (const [dir, nodes] of usageNodes)
         for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
     } catch (error) {
-      if (generation === version && request === statusSequence && scope()[0] === "projects" && [401, 403, 503].includes(error.status)) {
+      if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === "projects" && [401, 403, 503].includes(error.status)) {
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
         ++nextBoundaryRead;
