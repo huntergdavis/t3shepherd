@@ -36,8 +36,9 @@ export async function ownerIssues(get = rpc) {
       // The same issue may occur on multiple cursor pages. Preserve entries
       // without a usable URL rather than merging unrelated unknown identities.
       if (typeof issue.url === "string" && issue.url) {
-        if (seenUrls.has(issue.url)) continue;
-        seenUrls.add(issue.url);
+        const association = JSON.stringify([issue.projectId, issue.url]);
+        if (seenUrls.has(association)) continue;
+        seenUrls.add(association);
       }
       entries.push(issue);
     }
@@ -314,8 +315,9 @@ export function questionRows(native, issues, reports, verifiedIssueDetails) {
   for (const entry of native) {
     rows.set(nativeKey(entry.thread.projectId, entry.thread.id, entry.id), { entry, source: "native", reports: [] });
   }
-  for (const entry of issues) {
-    const key = issueReference(entry) ?? JSON.stringify(["issue", entry.projectId, entry.url]);
+  for (const [index, entry] of issues.entries()) {
+    const key = issueReference(entry) ?? JSON.stringify(["issue", entry.projectId, entry.url,
+      entry.host, entry.scope, entry.key ?? index]);
     rows.set(key, { entry, source: "github", reports: [] });
   }
   const linkedFilings = new Set(reports.filter((report) => report.target).map((report) => report.key));

@@ -169,7 +169,9 @@ function publishScopedIssueEvidence(cache, queue, startedEvidence) {
     const current = (cache.queue?.entries || prior?.rows || []).filter((entry) => entry.projectId === result.project);
     const rows = result.errors.length ? [...current] : [];
     for (const entry of result.entries) {
-      const index = rows.findIndex((item) => item.url === entry.url);
+      const index = rows.findIndex((item) => typeof entry.url === "string" && entry.url
+        ? item.url === entry.url
+        : entry.key != null && item.key === entry.key && item.host === entry.host && item.scope === entry.scope);
       if (index < 0) rows.push(entry); else rows[index] = entry;
     }
     cache.scopedIssueObservations.set(result.project, { evidence: startedEvidence, errors: result.errors, rows });
@@ -1074,7 +1076,9 @@ async function questionView(project, generation, target = content) {
         (cache.scopedIssueObservations?.get(project)?.evidence ?? 0) <= listEvidence) {
       cache.detailClosedAt ??= new Map();
       for (const url of stale) cache.detailClosedAt.set(url, { project, evidence: detailEvidence });
-      if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => entry.projectId !== project || !stale.has(entry.url));
+      if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) =>
+        !stale.has(entry.url) || Math.max(cache.acceptedEvidence?.get(entry.projectId) ?? 0,
+          cache.scopedIssueObservations?.get(entry.projectId)?.evidence ?? 0) > detailEvidence);
       const observation = cache.scopedIssueObservations?.get(project);
       if (observation) {
         observation.rows = observation.rows.filter((entry) => !stale.has(entry.url));

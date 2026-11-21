@@ -4281,3 +4281,43 @@ test("shared repository expand second project changes badge",async t=>{
  const panel=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:other");panel.open=true;panel.emit("toggle");await settle();await settle();
  assert.match(v.text(v.content),/Shared repository decision/);assert.match(v.text(v.nav),/Questions \(1\)/);
 });
+test("cross checkout scoped close and reopen count",async t=>{
+ const a=decisionIssue(712,"One shared"), b={...a,projectId:"other"}; let closed=true;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>({...projectId==="project"?a:b,state:{category:closed?"closed":"open"}})});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ const panel=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:other");panel.open=true;panel.emit("toggle");await settle();await settle();
+ assert.doesNotMatch(v.text(v.content),/One shared/);
+ const afterClose=v.text(v.nav);
+ closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();
+ assert.match(v.text(v.content),/One shared/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(afterClose,/Questions \(0\)/);
+});
+test("distinct missing URL keys in one project render and count",async t=>{
+ const a={...decisionIssue(88,"First missing URL"),url:undefined},b={...decisionIssue(89,"Second missing URL"),url:undefined};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?a:b});
+ assert.match(v.text(v.nav),/Questions \(2\)/);assert.match(v.text(v.content),/First missing URL/);assert.match(v.text(v.content),/Second missing URL/);
+});
+for (const reversed of [false,true]) test("countercheck shared URL archive order "+reversed,async t=>{
+ const departing={id:"third",title:"Archived checkout"},active={...decisionIssue(387,"Shared active issue"),projectId:"other"},old={...active,projectId:"third"};
+ const gate=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:active,getWork:projectWorkPage,extraProjects:[departing],getGlobalWork:()=>gate.promise});
+ try{
+ departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
+ gate.resolve(pg(reversed?[active,old]:[old,active]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ }finally{gate.resolve(pg([]));}
+});
+test("countercheck two unrelated missing URL rows",async t=>{
+ const a={...decisionIssue(930,"Distinct first"),url:undefined},b={...decisionIssue(931,"Distinct second"),url:undefined};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?a:b});
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions/project";await v.refresh();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(v.text(v.content),/Distinct first/);assert.match(v.text(v.content),/Distinct second/);
+});
+test("countercheck scoped shared decision sends to chosen checkout",async t=>{
+ const a=decisionIssue(347,"Shared"),b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#questions/other",undefined,{roles:[{project:"project",role:"Coordinator",thread:"alpha"},{project:"other",role:"Coordinator",thread:"bravo"}],decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg([projectId==="other"?b:a]),getScopedDetail:({projectId})=>projectId==="other"?b:a});
+ await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";await findControl(v.content,"Submit answer").onclick();await settle();
+ const writes=v.sockets.flatMap(s=>s.sent);assert.ok(writes.some(r=>r.tag==="issues.setState" && r.payload.projectId==="other"));assert.deepEqual(writes.filter(r=>r.tag==="orchestration.dispatchCommand").map(r=>r.payload.threadId),["bravo"]);
+});
