@@ -51,6 +51,7 @@ class Element {
     return selector.split(", ").some((kind) =>
       kind === "button:disabled" ? this.tag === "button" && this.disabled :
       kind === "[data-native-response]" ? this.dataset.nativeResponse !== undefined :
+      kind === "[data-decision-response]" ? this.dataset.decisionResponse !== undefined :
       kind === "[data-native-verification]" ? this.dataset.nativeVerification !== undefined :
       kind.startsWith("#") ? this.id === kind.slice(1) : this.tag === kind,
     );
@@ -183,18 +184,18 @@ async function mountDecisionIssues(
   issues,
   {
     failedDetail, listErrors = [], listFailure, getDetail = (issue) => issue,
-    threads = [], getProjection, handleRpc, handleAnswerApi,
+    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap,
   } = {},
 ) {
   const httpReads = [];
   t.mock.method(globalThis, "fetch", async (route, options) => {
     httpReads.push(route);
-    if (route === "/desk/api/bootstrap") return Response.json({
+    if (route === "/desk/api/bootstrap") { if (holdBootstrap) await holdBootstrap(); return Response.json({
       paired: true,
       env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: true } },
       desk: { roles: [{ project: "project", role: "Coordinator", thread: "bound" }] },
       shell: { projects: [{ id: "project", title: "Project" }], threads },
-    });
+    }); }
     if (getProjection && route === "/api/orchestration/threads/" + threads[0]?.id) {
       const projection = await getProjection();
       return projection instanceof Response ? projection : Response.json({ projection });
@@ -451,17 +452,19 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
   const writes = [];
   const claims = [];
   const view = await mountDecisionIssues(t, [issue], {
-    handleAnswerApi(route, payload) {
+    holdBootstrap,
+    async handleAnswerApi(route, payload) {
       if (route.endsWith("/read")) {
         return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : null });
       }
       if (route.endsWith("/claim")) {
         claims.push(payload.answer);
+        if (holdClaim) await holdClaim;
         if (answerMismatch && claims.length === 1) {
           issue.comments.push({
             author: { login: issue.viewer },
@@ -478,8 +481,9 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
       if (failRelease) throw new Error("Release connection lost");
       return Response.json({ released: true });
     },
-    handleRpc(tag) {
+    async handleRpc(tag) {
       writes.push(tag);
+      if (holdComment && tag === "issues.comment") await holdComment;
       if (failComment && tag === "issues.comment")
         return { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "Comment rejected" } }] };
       return { _tag: "Success", value: { sequence: 42 } };
@@ -490,6 +494,49 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   textarea.value = "Current answer";
   return { ...view, claims, writes, textarea };
 }
+
+test("an in-flight GitHub decision stops before writes when the environment must be revalidated", async (t) => {
+  const held = Promise.withResolvers();
+  const view = await mountDecisionAnswer(t, { holdClaim: held.promise });
+  const submit = findControl(view.content, "Submit answer");
+  const pending = submit.onclick();
+  await settle();
+  await view.refresh();
+  held.resolve();
+  await pending;
+  assert.deepEqual(view.claims, ["Current answer"]);
+  assert.deepEqual(view.writes, []);
+  assert.equal(view.httpReads.includes("/desk/api/decision/release"), false);
+});
+
+test("GitHub decision controls fail closed while a boundary read is pending", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountDecisionAnswer(t, { holdBootstrap: () => hold ? held.promise : undefined });
+  const submit = findControl(view.content, "Submit answer");
+  hold = true;
+  const refresh = view.refresh();
+  await settle();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.deepEqual(view.claims, []);
+  assert.deepEqual(view.writes, []);
+  hold = false;
+  held.resolve();
+  await refresh;
+});
+
+test("a boundary change after the GitHub comment prevents the remaining handoff", async (t) => {
+  const held = Promise.withResolvers();
+  const view = await mountDecisionAnswer(t, { holdComment: held.promise });
+  const pending = findControl(view.content, "Submit answer").onclick();
+  await settle();
+  assert.deepEqual(view.writes, ["issues.comment"]);
+  await view.refresh();
+  held.resolve();
+  await pending;
+  assert.deepEqual(view.writes, ["issues.comment"]);
+});
 
 function decisionError(card) {
   return [...card.descendants()].find((node) => node.role === "alert")?.textContent;
@@ -1230,6 +1277,41 @@ test("direct refresh cannot commit a bootstrap superseded by a shell signal befo
   await view.tick(500);
   await settle();
   assert.equal(view.content.querySelectorAll("input").includes(draft), false, "successor boundary installs B");
+});
+
+test("a superseded route change renders the requested route after an equal-sequence snapshot", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? held.promise : undefined });
+  hold = true;
+  view.href.hash = "#inbox";
+  const direct = view.refresh();
+  await settle();
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  hold = false;
+  held.resolve();
+  await direct;
+  await view.tick(500);
+  assert.match(view.text(), /Inbox/);
+  assert.equal(view.content.querySelector("h1").textContent, "Inbox");
+});
+
+test("a superseded explicit discard completes after an equal-sequence snapshot", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? held.promise : undefined });
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: true, defaultChecked: false });
+  view.content.append(choice);
+  hold = true;
+  const direct = findControl(view.content, "Refresh and discard unsent edits").onclick();
+  await settle();
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  hold = false;
+  held.resolve();
+  await direct;
+  await view.tick(500);
+  assert.equal(view.content.querySelectorAll("input").includes(choice), false);
 });
 
 test("a superseded direct bootstrap failure cannot replace the newer shell reconciliation", async (t) => {

@@ -611,9 +611,12 @@ async function questionView(project, generation, target = content) {
             external(entry.displayKey, entry.url),
           );
           const form = tag("section");
+          const canRespond = () => cards.get(key)?.panel === panel && generation === version &&
+            state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
+            sources.issues.status !== "loading" && sources.issues.entries.some((current) => current.url === entry.url);
           const review = action("Review decision", async () => {
             form.replaceChildren();
-            await decisionCard(entry, heading, form, generation, () => resolveIssue(entry));
+            await decisionCard(entry, heading, form, generation, () => resolveIssue(entry), canRespond);
             review.remove();
           });
           panel.append(row(review), form);
@@ -646,6 +649,13 @@ async function questionView(project, generation, target = content) {
           const candidate = [...card.panel.querySelectorAll("button")].find((button) => button.textContent === pendingQuestionFocus.text && !button.disabled);
           if (candidate && document.activeElement === document.body) candidate.focus();
           if (candidate || document.activeElement !== document.body) pendingQuestionFocus = null;
+        }
+      }
+      if (source !== "native") {
+        const actionable = generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.issues.status !== "loading";
+        for (const button of card.panel.querySelectorAll("[data-decision-response]")) {
+          button.dataset.verificationBlocked = String(!actionable);
+          button.disabled = !actionable || button.dataset.actionPending === "true";
         }
       }
       if (card.review) card.review.hidden = sources.coordinator.status === "loading";
@@ -773,8 +783,9 @@ function sourceStatus(label, source, retry) {
   return item;
 }
 
-async function decisionCard(issue, heading, c, generation, onResolved) {
+async function decisionCard(issue, heading, c, generation, onResolved, canRespond) {
   const cache = issueCache;
+  const environmentId = state.env.environmentId;
   const [{ detail, field }, reservation] = await Promise.all([
     issueDecision(issue),
     api("/desk/api/decision/read", { issue: issue.url }),
@@ -836,6 +847,9 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       problem.textContent = error.message;
     }
   });
+  submit.dataset.decisionResponse = "true";
+  submit.dataset.verificationBlocked = String(!canRespond());
+  submit.disabled = !canRespond();
   function showRecorded() {
     choices.hidden = true;
     text.value = recorded;
@@ -846,6 +860,11 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
   c.append(choices, text, submit, problem);
 
   async function submitDecision() {
+    const epoch = nextBoundaryRead;
+    const requireAuthority = () => {
+      if (!canRespond() || epoch !== nextBoundaryRead) throw new Error("Environment verification changed. Review the decision again before continuing.");
+    };
+    requireAuthority();
     const answer = recorded ?? text.value.trim();
     if (!answer) throw new Error("Enter an answer.");
     if (
@@ -863,7 +882,9 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       }));
     } catch (error) {
       if (error.status !== 409) throw error;
+      requireAuthority();
       const latest = await api("/desk/api/decision/read", { issue: issue.url });
+      requireAuthority();
       if (typeof latest.answer !== "string") throw error;
       recorded = latest.answer;
       showRecorded();
@@ -873,7 +894,9 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
     recorded = answer;
     showRecorded();
     try {
+      requireAuthority();
       const fresh = await issueDecision(issue);
+      requireAuthority();
       const comment = fresh.detail.comments.findLast(
         (m) =>
           fresh.detail.viewer &&
@@ -885,6 +908,7 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
           "The GitHub answer differs from the saved decision. Review the issue before continuing.",
         );
       if (!comment) {
+        requireAuthority();
         await rpc("issues.comment", {
           ...key,
           body: marker + "\n" + answer,
@@ -902,6 +926,7 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       const id = Array.from(bytes.slice(0, 16), (b) =>
         b.toString(16).padStart(2, "0"),
       ).join("");
+      requireAuthority();
       await dispatch({
         type: "message.dispatch",
         commandId: "decision-" + id,
@@ -913,6 +938,7 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
         creationSource: "web",
         dispatchMode: { type: "queue_after_active" },
       });
+      requireAuthority();
       await rpc("issues.setState", { ...key, state: completed.name });
       // T3 can briefly return the pre-close list from its tracker cache.
       // The successful state mutation is authoritative for this render.
@@ -926,7 +952,7 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       feedback("Decision recorded and sent");
     } finally {
       // A cleanup failure cannot undo delivery or replace its outcome.
-      await api("/desk/api/decision/release", {
+      if (generation === version && state?.env.environmentId === environmentId && boundaryVerified && boundaryReads === 0 && epoch === nextBoundaryRead) await api("/desk/api/decision/release", {
         issue: issue.url,
         lease,
       }).catch(() => {});
@@ -1623,6 +1649,7 @@ function pairing() {
 }
 let stopShell, shellTimer, shellPause, shellRefreshButton;
 let shellGeneration = 0, shellDirty = false, shellReading = false, shellBoundaryCheckNeeded = false;
+let pendingDirectGeneration = 0;
 
 function isShellView(view) {
   return view === "inbox" || view === "projects";
@@ -1674,10 +1701,10 @@ function shellRefreshBlocked() {
 function scheduleShellRefresh(delay = 500) {
   if (shellGeneration !== version || !isShellView(scope()[0])) return;
   const blocked = shellRefreshBlocked();
-  if ((blocked && !shellBoundaryCheckNeeded) || !shellDirty || shellTimer || shellReading) return;
+  if ((blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || !shellDirty || shellTimer || shellReading) return;
   shellTimer = setTimeout(async () => {
     shellTimer = null;
-    if (shellGeneration !== version || !isShellView(scope()[0]) || (shellRefreshBlocked() && !shellBoundaryCheckNeeded)) return;
+    if (shellGeneration !== version || !isShellView(scope()[0]) || (shellRefreshBlocked() && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version)) return;
     const generation = version;
     shellBoundaryCheckNeeded = false;
     shellDirty = false;
@@ -1687,7 +1714,7 @@ function scheduleShellRefresh(delay = 500) {
     try {
       next = await readDesk({ deferQuestions: ["inbox", "projects"].includes(scope()[0]) });
       if (generation !== version || ticket.id !== nextBoundaryRead) return;
-      if (!next || next.env.environmentId !== state?.env.environmentId) {
+      if (pendingDirectGeneration === generation || !next || next.env.environmentId !== state?.env.environmentId) {
         await refresh(next);
         return;
       }
@@ -1712,6 +1739,7 @@ async function refresh(snapshot) {
   boundaryVerified = false;
   const generation = ++version,
     [view, id] = scope();
+  if (snapshot === undefined) pendingDirectGeneration = generation;
   let directTicket = snapshot === undefined ? beginBoundaryRead() : null;
   let next;
   if (!isShellView(view)) stopShellUpdates();
@@ -1726,6 +1754,7 @@ async function refresh(snapshot) {
       if (isShellView(view)) startShellUpdates(generation);
       return;
     }
+    pendingDirectGeneration = 0;
     workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
