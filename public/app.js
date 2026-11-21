@@ -49,7 +49,12 @@ function endBoundaryRead(ticket, next) {
   if (--boundaryReads !== 0) return;
   const candidate = boundaryCandidate;
   boundaryCandidate = null;
-  if (candidate?.ticket.generation !== version) {
+  // A shell/status invalidation supersedes reads before the debounce starts.
+  if (!candidate || candidate.ticket.id !== nextBoundaryRead) {
+    invalidateNativeQuestions();
+    return;
+  }
+  if (candidate.ticket.generation !== version) {
     // Only a successfully validated newer render can restore its own authority.
     boundaryVerified = Boolean(state && validatedRenderGeneration === version);
     if (boundaryVerified) for (const item of questionRevalidators) item.revalidate(state.threads);
@@ -1136,11 +1141,18 @@ function projects(selected) {
     const request = ++statusSequence;
     try {
       const next = await api("/desk/api/status");
-      if (generation === version && request === statusSequence && scope()[0] === "projects" && next.environmentId === state.env.environmentId) {
-        updateHost(next.host);
-        for (const [dir, nodes] of usageNodes)
-          for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
+      if (generation !== version || request !== statusSequence || scope()[0] !== "projects") return;
+      if (!next.environmentId || next.environmentId !== state.env.environmentId) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        scheduleShellRefresh();
+        return;
       }
+      updateHost(next.host);
+      for (const [dir, nodes] of usageNodes)
+        for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
     } catch { /* Keep the last sample and its timestamp visible. */ }
   }, 15000);
   const providers = accordion("providers", "Providers", true);
@@ -1636,6 +1648,7 @@ function startShellUpdates(generation) {
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
     shellBoundaryCheckNeeded = true;
+    ++nextBoundaryRead;
     invalidateNativeQuestions();
     scheduleShellRefresh();
   });

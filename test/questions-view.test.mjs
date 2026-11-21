@@ -723,7 +723,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [] } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -758,11 +758,12 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
     assert.equal(path, "/desk/api/bootstrap");
+    const startingEnvironment = environmentId;
     if (holdBootstrap) await holdBootstrap();
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired,
-      env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
+      env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history } },
       shell: {
         snapshotSequence: sequence,
@@ -1200,6 +1201,60 @@ test("generic OpenCode exposes only its Go-specific windows in the Go card", asy
   await settle();
   assert.match(view.text(), /Go weekly: 43% used · providers: opencode-go/);
   assert.doesNotMatch(view.text(), /Other: 9%/);
+});
+
+test("shell invalidation supersedes a held boundary read before debounce and stays fail-closed", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, captureBoundaryAtStart: true,
+    holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep";
+  hold = true;
+  const older = findControl(view.content, "Refresh").onclick();
+  await settle();
+  view.switchEnvironment("B");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  assert.equal(submit.disabled, true);
+  hold = false;
+  held.resolve();
+  await older;
+  await settle();
+  assert.equal(submit.disabled, true, "older finally cannot reauthorize before the new read begins");
+  assert.equal(draft.value, "keep");
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  await view.tick(500);
+  await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(draft), false, "new B boundary replaces A controls");
+});
+
+test("a current foreign-environment status invalidates answers and schedules a boundary read", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const status = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getStatus: () => status.promise,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep";
+  view.switchEnvironment("B");
+  await view.tick(15000);
+  status.resolve(Response.json({ environmentId: "B", host: {}, workspaceUsage: {} }));
+  await settle();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  await view.tick(500);
+  await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(draft), false);
 });
 
 test("failed boundary remains unverified through question retry and shell invalidation, then same-env recovery preserves draft", async (t) => {
