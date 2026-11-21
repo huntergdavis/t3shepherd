@@ -3925,3 +3925,37 @@ for (const fault of ["later failure", "repeat cursor", "first failure"]) test(`P
   for (let i = 0; i < 6; i++) await settle();
   assert.match(v.text(v.nav), fault === "first failure" ? /Questions \(…\)/ : /Questions \(1\+\)/);
 });
+
+test("review an outstanding count after a failed bootstrap settles safely", async t=>{
+ const held=Promise.withResolvers(); let failed=false;
+ const v=await mountShellList(t,"#projects",undefined,{getWork:projectWorkPage, getGlobalWork:()=>held.promise,holdBootstrap(){if(failed) throw Error("fixture offline")}});
+ failed=true;
+ await v.refresh(); assert.match(v.text(),/Desk unavailable/);
+ held.resolve({entries:[decisionIssue(1,"Known")],trackers:[{tracker:"github",configured:true}],errors:[],nextCursors:{}});
+ await settle(); await settle();
+ failed=false; await v.refresh(); await settle(); assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("a failed bootstrap fences an older issue count across desk recovery", async (t) => {
+  const old = Promise.withResolvers(), fresh = Promise.withResolvers();
+  let failed = false, calls = 0;
+  const v = await mountShellList(t, "#projects", undefined, {
+    getWork: projectWorkPage,
+    getGlobalWork: () => ++calls === 1 ? old.promise : fresh.promise,
+    holdBootstrap() { if (failed) throw Error("fixture offline"); },
+  });
+  try {
+    failed = true; await v.refresh(); assert.match(v.text(), /Desk unavailable/);
+    failed = false; await v.refresh(); await settle();
+    assert.equal(calls, 2, "recovery must start its own issue read");
+    old.resolve({ entries: [decisionIssue(1, "Old")], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+    await settle(); await settle();
+    assert.doesNotMatch(v.text(v.nav), /Questions \(1/);
+    fresh.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+    await settle(); await settle();
+    assert.match(v.text(v.nav), /Questions \(0\)/);
+  } finally {
+    old.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+    fresh.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+  }
+});

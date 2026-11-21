@@ -236,7 +236,7 @@ function refreshIssueCounts(generation) {
     cache.load = load;
   }
   return cache.load.then(({ queue, revision, evidence }) => {
-    if (cache !== issueCache || cache.revision !== revision || !pageActive) return;
+    if (cache !== issueCache || cache.revision !== revision || !pageActive || !state) return;
     retireIssueCompletions(cache, queue, new Set(state.projects.map((project) => project.id)), evidence);
     cache.queue = { ...queue, entries: queue.entries.filter((entry) => !cache.completed?.has(entry.url)) };
     cache.checkedAt = Date.now();
@@ -2230,6 +2230,8 @@ async function refresh(snapshot) {
     }
     stopShellUpdates();
     clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
+    // Outstanding issue reads belong to the unavailable desk instance.
+    issueCache = {};
     state = null;
     workspacePanel.hidden = true;
     content.hidden = false;
