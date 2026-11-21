@@ -1,6 +1,6 @@
 import http from "node:http";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { mkdirSync, readFileSync, statfsSync, readdirSync } from "node:fs";
@@ -33,6 +33,16 @@ db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TE
 const decisionColumns = new Set(db.prepare("PRAGMA table_info(decisions)").all().map((column) => column.name));
 if (!decisionColumns.has("content")) db.exec("ALTER TABLE decisions ADD COLUMN content TEXT");
 if (!decisionColumns.has("delivery_started")) db.exec("ALTER TABLE decisions ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 0");
+// Preserve claims created by the earlier full-content format without sending
+// that potentially large content through the bounded request body again.
+const migrateDecisionContent = db.prepare("UPDATE decisions SET content=? WHERE issue=? AND content=?");
+for (const row of db.prepare("SELECT issue,content FROM decisions WHERE content IS NOT NULL").iterate()) {
+  try {
+    const value = JSON.parse(row.content);
+    if (Array.isArray(value) && value.length === 2 && value.every((part) => typeof part === "string"))
+      migrateDecisionContent.run("sha256:" + createHash("sha256").update(row.content).digest("hex"), row.issue, row.content);
+  } catch { /* Fingerprints and unrecognized legacy rows remain unchanged. */ }
+}
 const approvals = createApprovals({
   db,
   dispatch: (command, cookie) => dispatchOverT3(t3, cookie, command),
@@ -284,7 +294,7 @@ async function api(req, res, route) {
     if (typeof answer !== "string" || !answer.trim())
       fail(400, "Enter an answer.");
     const content = input.content;
-    if (typeof content !== "string" || !content || content.length > 1_000_000)
+    if (typeof content !== "string" || !/^sha256:[0-9a-f]{64}$/.test(content))
       fail(400, "Review the current decision before answering.");
     const lease = randomUUID(),
       now = Date.now();

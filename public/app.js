@@ -104,7 +104,8 @@ const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
 function mergePartialIssues(observed, known) {
   const rows = [...observed], groups = new Map();
   const group = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
-  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey]);
+  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey,
+    entry.state, entry.reviewDecision, entry.checksState, entry.assignees?.map((a) => a.login), entry.labels]);
   for (const entry of known) {
     const id = issueIdentity(entry);
     if (id === entry) {
@@ -1192,6 +1193,9 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     api("/desk/api/decision/read", { issue: issue.url }),
   ]);
   if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
+  const contentHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([detail.title, detail.body])));
+  const reviewedContent = "sha256:" + Array.from(new Uint8Array(contentHash), (b) => b.toString(16).padStart(2, "0")).join("");
+  if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
   heading.textContent = field.question;
   c.append(
     tag(
@@ -1229,7 +1233,6 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       m.author?.login === detail.viewer &&
       m.body.startsWith(marker + "\n"),
   );
-  const reviewedContent = JSON.stringify([detail.title, detail.body]);
   const mismatchedReservation = typeof reservation.answer === "string" && reservation.content !== reviewedContent;
   if ((mismatchedReservation && (reservation.deliveryStarted || reservation.content == null)) ||
       (previous && (reservation.content !== reviewedContent || typeof reservation.answer !== "string"))) {

@@ -5,6 +5,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { requestsFor } from "../public/t3.js";
@@ -102,6 +103,10 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   await new Promise((resolve) => reserve.close(resolve));
   const origin = "http://127.0.0.1:" + port,
     dir = await mkdtemp(path.join(os.tmpdir(), "t3shepherd-test-"));
+  const prior = new DatabaseSync(path.join(dir, "roles.db"));
+  prior.exec("CREATE TABLE decisions(issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER, content TEXT, delivery_started INTEGER NOT NULL DEFAULT 0)");
+  prior.prepare("INSERT INTO decisions(issue,answer,content,delivery_started) VALUES(?,?,?,?)").run("legacy-issue", "legacy answer", JSON.stringify(["previous title", "previous body"]), 1);
+  prior.close();
   const child = spawn(process.execPath, ["server.mjs"], {
     env: {
       ...process.env,
@@ -285,28 +290,32 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         }),
       });
     }
+    const fingerprint = (title, body = "") => "sha256:" + createHash("sha256").update(JSON.stringify([title, body])).digest("hex");
+    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: true });
+    assert.equal((await decision("claim", { answer: "answer", content: "unbounded content" })).status, 400);
+    const oldContent = fingerprint("old question"), newContent = fingerprint("x".repeat(20000)), newerContent = fingerprint("newer question");
     const contenders = await Promise.all(
-      ["first", "second"].map((answer) => decision("claim", { answer, content: "old question" })),
+      ["first", "second"].map((answer) => decision("claim", { answer, content: oldContent })),
     );
     assert.deepEqual(contenders.map((r) => r.status).sort(), [200, 409]);
     const index = contenders.findIndex((r) => r.ok);
     const { lease } = await contenders[index].json();
     const answer = ["first", "second"][index];
-    assert.deepEqual(await (await decision("read", {})).json(), { answer, content: "old question", deliveryStarted: false });
-    assert.equal((await decision("claim", { answer, content: "old question" })).status, 409);
+    assert.deepEqual(await (await decision("read", {})).json(), { answer, content: oldContent, deliveryStarted: false });
+    assert.equal((await decision("claim", { answer, content: oldContent })).status, 409);
     await decision("release", { lease });
     assert.equal(
-      (await decision("claim", { answer: "different", content: "old question" })).status,
+      (await decision("claim", { answer: "different", content: oldContent })).status,
       409,
     );
-    const replacement = await decision("claim", { answer: "new answer", content: "new question" });
+    const replacement = await decision("claim", { answer: "new answer", content: newContent });
     assert.equal(replacement.status, 200);
     const replacementLease = (await replacement.json()).lease;
-    assert.equal((await decision("start", { lease: replacementLease, content: "old question" })).status, 409);
-    assert.equal((await decision("start", { lease: replacementLease, content: "new question" })).status, 200);
+    assert.equal((await decision("start", { lease: replacementLease, content: oldContent })).status, 409);
+    assert.equal((await decision("start", { lease: replacementLease, content: newContent })).status, 200);
     await decision("release", { lease: replacementLease });
-    assert.equal((await decision("claim", { answer: "newer", content: "newer question" })).status, 409);
-    assert.equal((await decision("claim", { answer: "new answer", content: "new question" })).status, 200);
+    assert.equal((await decision("claim", { answer: "newer", content: newerContent })).status, 409);
+    assert.equal((await decision("claim", { answer: "new answer", content: newContent })).status, 200);
     const queries = [
       "p",
       "Pilot",

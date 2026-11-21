@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { setImmediate as settle } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
+const decisionFingerprint = (issue) => "sha256:" + createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
 
 class Element {
   children = [];
@@ -530,11 +532,13 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims, otherOffline, route } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims, otherOffline, route, issueBody = "" } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
+  issue.body = issueBody;
   const issues = [issue];
   const writes = [];
   const claims = [];
+  const claimContents = [];
   const listErrors = [];
   let saved, savedContent;
   const view = await mountDecisionIssues(t, issues, {
@@ -545,10 +549,11 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
     route,
     async handleAnswerApi(route, payload) {
       if (route.endsWith("/read")) {
-        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : saved ?? null, content: answerMismatch && claims.length ? JSON.stringify([issue.title, issue.body]) : savedContent ?? null });
+        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : saved ?? null, content: answerMismatch && claims.length ? decisionFingerprint(issue) : savedContent ?? null });
       }
       if (route.endsWith("/claim")) {
         claims.push(payload.answer);
+        claimContents.push(payload.content);
         if (holdClaim) await holdClaim;
         if (persistClaims) { saved = payload.answer; savedContent = payload.content; }
         if (answerMismatch && claims.length === 1) {
@@ -579,7 +584,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   await findControl(view.content, "Review decision").onclick();
   const textarea = [...view.content.descendants()].find((node) => node.tag === "textarea");
   textarea.value = "Current answer";
-  return { ...view, claims, writes, textarea, issues, issue, listErrors };
+  return { ...view, claims, claimContents, writes, textarea, issues, issue, listErrors };
 }
 
 for (const [stage, ticketNumber, sent] of [["comment", 3, []], ["dispatch", 5, ["issues.comment"]], ["close", 7, ["issues.comment", "orchestration.dispatchCommand"]]]) {
@@ -620,7 +625,7 @@ test("a saved decision read held across verification leaves review retryable", a
   let holdRead = false, holdBootstrap = false;
   const view = await mountDecisionIssues(t, [decisionIssue(1, "Saved decision")], {
     holdBootstrap: () => holdBootstrap ? bootstrap.promise : undefined,
-    async handleAnswerApi() { if (holdRead) await read.promise; const issue = decisionIssue(1, "Saved decision"); return Response.json({ answer: "Saved", content: JSON.stringify([issue.title, issue.body]) }); },
+    async handleAnswerApi() { if (holdRead) await read.promise; const issue = decisionIssue(1, "Saved decision"); return Response.json({ answer: "Saved", content: decisionFingerprint(issue) }); },
   });
   holdRead = true;
   const review = findControl(view.content, "Review decision");
@@ -4565,5 +4570,29 @@ test("partial anonymous backlog preserves distinct cached rows and duplicate mul
     assert.equal((content.match(/Alpha/g) || []).length, phase < 4 ? 1 : 0);
     assert.equal((content.match(/Beta/g) || []).length, phase < 4 ? 2 : 0);
     assert.equal((content.match(/Coral/g) || []).length, phase === 4 ? 1 : 0);
+  }
+});
+
+test("long decision content uses a bounded full-content fingerprint for the handoff", async t => {
+  const v = await mountDecisionAnswer(t, { issueBody: "x".repeat(20000) });
+  await findControl(v.content, "Submit answer").onclick();
+  assert.deepEqual(v.claimContents, [decisionFingerprint(v.issue)]);
+  assert.equal(v.claimContents[0].length, 71);
+  assert.deepEqual(v.writes, ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
+});
+
+test("partial anonymous backlog keeps distinct rendered assignees, states and priorities", async t => {
+  let phase = 0;
+  const make = (login, state, label) => ({ ...decisionIssue(81, "Same title"), url: undefined, key: "", assignees: [{ login }], state: { name: state }, labels: [label] });
+  const one = make("first-person", "Todo", "P0"), two = make("second-person", "Doing", "P1");
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg(phase === 0 ? [one, two] : phase < 4 ? [{ ...two }] : [{ ...two }], phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/first-person/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/second-person/g) || []).length, 1);
+    assert.equal((content.match(/Todo/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/Doing/g) || []).length, 1);
   }
 });
