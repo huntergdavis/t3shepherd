@@ -77,6 +77,13 @@ function syncNativeDepartures(threads) {
   }
 }
 const completionThreads = () => new Set([...completedNative.keys()].map((key) => JSON.parse(key)[0]));
+// A projection can reveal requests before the shell summary catches up. Keep
+// querying that thread until a later projection verifies the requests are gone.
+const evidenceThreads = () => new Set([
+  ...completionThreads(),
+  ...[...nativeEvidenceRows].filter(([, rows]) => rows.length).map(([thread]) => thread),
+  ...nativeOutcomeErrors.keys(),
+]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
 function retireIssueCompletions(cache, queue, projects, startedEvidence) {
@@ -167,7 +174,7 @@ function reconcileNativeCounts(threads) {
   const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
   const completionRevision = nativeCompletionRevision;
   const observation = ++nativeObservation;
-  const promise = nativeQuestions(threads, undefined, undefined, completionThreads());
+  const promise = nativeQuestions(threads, undefined, undefined, evidenceThreads());
   const pending = () => promise;
   targetState.loadQuestions = pending;
   navBar(scope()[0]);
@@ -874,7 +881,7 @@ async function questionView(project, generation, target = content) {
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
-    const queue = await nativeQuestions(latestThreads, project, undefined, completionThreads());
+    const queue = await nativeQuestions(latestThreads, project, undefined, evidenceThreads());
     if (generation !== version || load !== nativeLoad) return;
     const priorThreadErrors = new Map(nativeOutcomeErrors);
     retireNativeCompletions(queue, completionRevision, observation);

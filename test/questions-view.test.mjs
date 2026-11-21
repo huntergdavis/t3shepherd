@@ -3645,3 +3645,25 @@ test("review independent older successful count and newer scoped failure", async
  assert.match(v.text(v.nav),/Questions \(2\+\)/);
  }finally{old.resolve();}
 });
+
+test("independent: scoped retry retains replacement discovered on empty shell",async t=>{
+ const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let changed=false,afterReads=0, offline=false, empty=false;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection(p){
+   if (offline) throw Error("offline retry");
+   const id=changed?"B":"A";
+   if(changed) afterReads++;
+   return Response.json({projection:{...p,thread:{...p.thread,pendingRuntimeRequest:{...q,id}},runtimeRequests:empty ? [] : [{...q,id}],turnItems:empty ? [] : [{type:"user_input_request",requestId:id,questions:[{id:"field",question:"Request "+id+"?"}]}]}});
+ }});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Request A\?/);
+ changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(),/Request B\?/);
+ offline=true; await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/); assert.match(v.text(),/offline retry/);
+ offline=false; empty=true; await findControl(v.content,"Refresh Questions").onclick();
+ assert.doesNotMatch(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(0\)/);
+});
