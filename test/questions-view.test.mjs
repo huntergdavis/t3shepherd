@@ -4257,3 +4257,14 @@ test("review matrix global partial with verified closed detail",async t=>{
  closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.match(v.text(v.nav),/Questions \(2\+\)/);
 });
+test("global answer keeps a known sibling omitted by partial list", async t=>{
+ const a=decisionIssue(901,"Answer this"), b={...decisionIssue(902,"Unresolved sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{roles:[{project:"project",role:"Coordinator",thread:"original"}],decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>projectId==="project"?pg([a]):pg([],[{message:"other tracker offline"}]),getScopedDetail:()=>a});
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);assert.match(v.text(v.content),/other tracker offline/);
+ await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";
+ await findControl(v.content,"Submit answer").onclick();await settle();
+ assert.ok(v.sockets.flatMap(s=>s.sent).some(r=>r.tag==="issues.setState"));
+ assert.doesNotMatch(v.text(v.content),/Answer this/);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});

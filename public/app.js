@@ -955,7 +955,6 @@ async function questionView(project, generation, target = content) {
         ? loadingQuestions(entries)
         : questionSource(entries, source.errors);
     }
-    if (!project && target === content) cache.queue = { entries: sources.issues.entries, errors: sources.issues.errors };
     navBar(scope()[0]);
     if (!cache.queue) refreshIssueCounts(version);
     render();
