@@ -2103,6 +2103,36 @@ test("new environment bootstrap invalidates workspace before failed question pro
   assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/");
 });
 
+test("changed bootstrap retires old Projects controls across projection failures and recovers", async (t) => {
+  const thread = laneThread();
+  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
+  view.href.hash = "#projects/project";
+  await view.refresh();
+  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Old draft";
+  const assign = findControl(view.content, "Assign role");
+  assert.ok(assign);
+  thread.pendingRuntimeRequest = { requestId: "pending" };
+  view.failProjection();
+  view.switchEnvironment("new-env");
+  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+  stream.closed = true;
+  stream.onclose();
+  await view.tick(1000);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500);
+  for (let i = 0; i < 2; i++) await view.tick(1500);
+  assert.ok(view.fetches.filter((path) => path.startsWith("/api/orchestration/threads/")).length >= 3);
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(view.content.contains(role), false);
+  assert.equal(view.content.contains(assign), false);
+  assert.match(view.text(), /Revalidating desk connection/);
+  thread.pendingRuntimeRequest = null;
+  await view.tick(1500);
+  assert.doesNotMatch(view.text(), /Revalidating desk connection/);
+  assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
+});
+
 test("foreground bootstrap error discards frame before a failed new-environment projection and recovery", async (t) => {
   const thread = laneThread();
   const view = await mountLanes(t, { route: "#workspace", threads: [thread] });

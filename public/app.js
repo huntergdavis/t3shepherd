@@ -1085,11 +1085,11 @@ function projects(selected, generation, issueUpdate) {
   );
   const namesButton = action("Refresh agent names", async () => {
     const request = ++agentNamesRequest;
-    const startedAt = version;
+    let startedAt = version;
     const snapshot = await readDesk({
       refreshProviders: true,
       onBootstrap: (paired, env) => {
-        if (request === agentNamesRequest) invalidateWorkspaceOnBootstrap(startedAt, paired, env);
+        if (request === agentNamesRequest) startedAt = invalidateWorkspaceOnBootstrap(startedAt, paired, env);
       },
     });
     if (request !== agentNamesRequest || startedAt !== version) return;
@@ -1540,12 +1540,23 @@ let shellRevalidate = false;
 let workspaceInvalidated = false;
 
 function invalidateWorkspaceOnBootstrap(generation, paired, env) {
-  if (generation !== version) return;
+  if (generation !== version) return generation;
   if (!paired || (state && env?.environmentId !== state.env.environmentId)) {
     workspacePanel.replaceChildren();
     workspacePanel.hidden = true;
     workspaceInvalidated = true;
+    state = null;
+    seenLanes.clear();
+    inboxDrawers.clear();
+    issueCache = {};
+    projectWorkCache.clear();
+    generation = ++version;
+    shellGeneration = generation;
+    content.hidden = false;
+    content.replaceChildren(tag("p", "Revalidating desk connection…"));
+    navBar(scope()[0]);
   }
+  return generation;
 }
 
 function isShellView(view) {
@@ -1607,13 +1618,13 @@ function scheduleShellRefresh(delay = 500) {
   shellTimer = setTimeout(async () => {
     shellTimer = null;
     if (shellGeneration !== version || !isLiveShellView(scope()[0]) || shellRefreshBlocked()) return;
-    const generation = version;
+    let generation = version;
     shellDirty = false;
     const revalidation = shellRevalidate;
     shellRevalidate = false;
     shellReading = true;
     try {
-      const next = await readDesk({ deferQuestions: scope()[0] === "inbox", onBootstrap: (paired, env) => invalidateWorkspaceOnBootstrap(generation, paired, env) });
+      const next = await readDesk({ deferQuestions: scope()[0] === "inbox", onBootstrap: (paired, env) => { generation = invalidateWorkspaceOnBootstrap(generation, paired, env); } });
       if (generation !== version) return;
       if (next && next.env.environmentId === state?.env.environmentId &&
           scope()[0] !== "workspace" && shellEditorBusy()) {
@@ -1637,13 +1648,13 @@ function scheduleShellRefresh(delay = 500) {
 }
 
 async function refresh(snapshot, { preserveWorkspace = false } = {}) {
-  const generation = ++version,
-    [view, id] = scope();
+  let generation = ++version;
+  const [view, id] = scope();
   if (!isLiveShellView(view)) stopShellUpdates();
   navBar(view);
   try {
     const next = snapshot === undefined
-      ? await readDesk({ deferQuestions: view === "inbox" || view === "questions", onBootstrap: (paired, env) => invalidateWorkspaceOnBootstrap(generation, paired, env) })
+      ? await readDesk({ deferQuestions: view === "inbox" || view === "questions", onBootstrap: (paired, env) => { generation = invalidateWorkspaceOnBootstrap(generation, paired, env); } })
       : snapshot;
     if (generation !== version) return;
     workspaceInvalidated = false;
