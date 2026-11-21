@@ -127,6 +127,7 @@ function installProjectionSocket(t) {
     constructor() { queueMicrotask(() => this.onopen?.()); }
     async send(message) {
       const frame = JSON.parse(message);
+      if (frame.tag === "orchestration.subscribeShell") return;
       const exit = frame.tag === "server.getConfig"
         ? { _tag: "Success", value: { environment: { environmentId: "fixture" } } }
         : await projectionExit(frame);
@@ -292,6 +293,7 @@ async function mountDecisionIssues(
     async send(message) {
       const { tag, payload, id } = JSON.parse(message);
       let exit;
+      if (tag === "orchestration.subscribeShell") return;
       if (tag === "server.getConfig") {
         exit = { _tag: "Success", value: { environment: { environmentId: "fixture" } } };
       } else if (tag === "orchestration.getThreadProjection") {
@@ -1105,7 +1107,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
           ...extraProjects,
           ...(getWork ? [{ id: "other", title: "Other project" }] : []),
         ],
-        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : []),
+        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : thread.projectId }, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : []),
           ...(getDecisionThreads ? getDecisionThreads() : decisionFixture ? roles.filter((r) => r.thread && r.thread !== "worker" && (!secondWorker || r.thread !== "worker2")).map((r) => ({ id: r.thread, projectId: r.project, title: "Coordinator" })) : [])],
       },
     });
@@ -1187,6 +1189,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     roleAssignments,
     switchEnvironment(id) { environmentId = id; },
     clearSecond() { secondCleared = true; },
+    moveProject(id) { project.id = thread.projectId = id; },
     setPending(request) { thread.pendingRuntimeRequest = request; },
     setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
@@ -2151,6 +2154,27 @@ for (const route of ["#questions/project", "#projects/project"]) {
   });
 }
 
+test("global Questions replaces a draft on a verified thread project move", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#questions", undefined, {
+    pendingRequest,
+    getProjection: (projection) => Response.json({ projection: {
+      ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+    } }),
+  });
+  const field = () => view.content.querySelectorAll("input").find(input => input.placeholder === "Your answer");
+  const old = field(), oldSubmit = findControl(view.content, "Submit answer");
+  old.value = "Old project draft";
+  view.moveProject("replacement");
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.notEqual(field(), old);
+  assert.equal(field().value, "");
+  await oldSubmit.onclick();
+  assert.ok(!view.sockets.flatMap(socket => socket.sent).some(frame => frame.payload?.type === "runtime-request.respond"));
+});
+
 test("Projects refuses foreign work and count sockets after tickets outlive the rendered environment", async (t) => {
   const gate = Promise.withResolvers();
   let held = true;
@@ -2870,7 +2894,7 @@ test("failed searches leave a persistent error and missing counts link to global
 });
 // ---- Per-request native approvals (issue #17) ----
 
-async function mountApproval(t, { respond, options: offered, cardMissing = false } = {}) {
+async function mountApproval(t, { respond, options: offered, cardMissing = false, prompt = "Inspect this file", title } = {}) {
   const approval = { id: "request-1", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   const calls = [];
@@ -2891,7 +2915,7 @@ async function mountApproval(t, { respond, options: offered, cardMissing = false
     if (route === "/api/orchestration/threads/worker") {
       const request = { ...approval, nodeId: "explicit-node" };
       const card = { id: "explicit-card", type: "approval_request", threadId: thread.id, requestId: request.id,
-        requestKind: request.kind, nodeId: request.nodeId, status: "waiting", updatedAt: createdAt, prompt: "Inspect this file", options: offered };
+        requestKind: request.kind, nodeId: request.nodeId, status: "waiting", updatedAt: createdAt, prompt, title, options: offered };
       return Response.json({ projection: { thread, runtimeRequests: [request], turnItems: cardMissing ? [] : [card] } });
     }
     if (route === "/desk/api/approval")
@@ -2939,7 +2963,7 @@ test("owner approval shows the action and only the offered per-request decision"
   assert.equal(approvalPosts(view)[0].body.decision, "decline");
 });
 
-for (const [label, input] of [["empty choices", { options: [] }], ["unmatched card", { cardMissing: true }]]) {
+for (const [label, input] of [["empty choices", { options: [] }], ["unmatched card", { cardMissing: true }], ["no action details", { prompt: null }]]) {
   test(`owner approval opens Workspace when there are ${label}`, async (t) => {
     const view = await mountApproval(t, input);
     assert.equal(findControl(view.card, "Approve this request"), undefined);
@@ -2948,6 +2972,13 @@ for (const [label, input] of [["empty choices", { options: [] }], ["unmatched ca
     assert.deepEqual(approvalPosts(view), []);
   });
 }
+
+test("owner approval shows native title when the prompt is absent", async (t) => {
+  const view = await mountApproval(t, { prompt: null, title: "Read the fixture file" });
+  assert.match(view.text(view.card), /Read the fixture file/);
+  assert.ok(findControl(view.card, "Approve this request"));
+  assert.ok(findControl(view.card, "Deny this request"));
+});
 
 test("pressing Approve sends one per-request accept for that request only", async (t) => {
   const view = await mountApproval(t);

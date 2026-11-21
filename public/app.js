@@ -30,7 +30,7 @@ let state,
 let issueCache = {};
 let nativeCountVersion = 0;
 let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map(), nativeOutcomeVersion = new Map(), nativeOutcomeErrors = new Map();
-const nativeKey = (request) => JSON.stringify([request.thread.id, request.id]);
+const nativeKey = (request) => JSON.stringify([request.thread.id, request.id, request.thread.projectId]);
 function retireNativeCompletions(result, startedRevision, observation, includeNewer = false) {
   const verified = new Set(result.verifiedThreads || []);
   const present = new Set(result.entries.filter((entry) => !entry.unverified).map(nativeKey));
@@ -76,9 +76,11 @@ function syncNativeDepartures(threads, previousThreads = []) {
     const next = current.get(thread);
     // A repeated empty summary is not new evidence against a more recent
     // projection. Clear only on an actual departure or a removed thread.
-    if (next && (next.pendingRuntimeRequest || !previous.get(thread)?.pendingRuntimeRequest)) continue;
-    const oldRequest = previous.get(thread)?.pendingRuntimeRequest;
-    const remaining = next && oldRequest
+    const prior = previous.get(thread);
+    const sameProject = next && prior && next.projectId === prior.projectId;
+    if (next && (!prior || sameProject && (next.pendingRuntimeRequest || !prior.pendingRuntimeRequest))) continue;
+    const oldRequest = prior?.pendingRuntimeRequest;
+    const remaining = sameProject && oldRequest
       ? (nativeEvidenceRows.get(thread) || []).filter((entry) => entry.id !== oldRequest.id)
       : [];
     if (remaining.length) nativeEvidenceRows.set(thread, remaining);
@@ -810,7 +812,7 @@ async function questionView(project, generation, target = content) {
   target.append(status, entries, empty, row(action("Refresh Questions", () => target === content ? refresh() : Promise.all([loadNative(), loadIssues()]))));
   const cards = new Map();
   const resolvedIssues = new Set();
-  const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
+  const requestKey = nativeKey;
   const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.thread.projectId, request.responseCapability || null, request.fields || [], request.approvalSnapshot || null]);
   const fieldShape = (request) => JSON.stringify([Boolean(request.approval), request.fields || []]);
   function captureDraft(panel) {
@@ -1486,6 +1488,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(marker);
   if (q.approval) {
     c.append(tag("h2", "Native approval"));
+    if (q.card?.title && q.card.title !== q.card.prompt) c.append(tag("p", q.card.title));
     if (q.card?.prompt) c.append(tag("pre", q.card.prompt));
     if (q.card?.appName) c.append(tag("p", q.card.appName));
     if (q.card?.reason) c.append(tag("p", q.card.reason));
@@ -2267,7 +2270,7 @@ let shellGeneration = 0, shellDirty = false, shellReading = false, shellBoundary
 let pendingDirectGeneration = 0;
 
 function isShellView(view) {
-  return view === "inbox" || view === "projects";
+  return view === "inbox" || view === "projects" || view === "questions";
 }
 
 function shellEditorBusy(ignoreButton = null) {
@@ -2310,7 +2313,7 @@ function startShellUpdates(generation) {
 function shellRefreshBlocked() {
   const paused = shellDirty && shellEditorBusy();
   shellPause.hidden = !paused;
-  shellRefreshButton.hidden = paused;
+  if (shellRefreshButton) shellRefreshButton.hidden = paused;
   return paused;
 }
 
@@ -2328,7 +2331,7 @@ function scheduleShellRefresh(delay = 500) {
     const ticket = beginBoundaryRead();
     let next;
     try {
-      next = await readDesk({ deferQuestions: ["inbox", "projects"].includes(scope()[0]) });
+      next = await readDesk({ deferQuestions: isShellView(scope()[0]) });
       if (generation !== version || ticket.id !== nextBoundaryRead) return;
       if (pendingDirectGeneration === generation || !next || next.env.environmentId !== state?.env.environmentId) {
         await refresh(next);
@@ -2475,7 +2478,9 @@ async function refresh(snapshot) {
           }))(state.loadQuestions, state, nextBoundaryRead, nativeCountVersion, nativeCompletionRevision, ++nativeObservation);
     }
     if (view === "questions") {
+      shellRefreshButton = null;
       startStatusPolling(generation, "questions");
+      startShellUpdates(generation);
       return await questionView(id, generation);
     }
     let issueUpdate;

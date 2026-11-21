@@ -20,6 +20,7 @@ export const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals (
   source TEXT NOT NULL,
   environment_id TEXT,
   environment_verified INTEGER,
+  send_attempted INTEGER,
   project TEXT,
   thread TEXT,
   request TEXT,
@@ -41,7 +42,7 @@ function dispatchError(exit) {
   return null;
 }
 
-export async function dispatchOverT3(t3, cookie, command, environmentId, projectId, reviewedCard, onIdentityVerified) {
+export async function dispatchOverT3(t3, cookie, command, environmentId, projectId, reviewedCard, onIdentityVerified, onSendAttempt) {
   if (typeof projectId !== "string" || !projectId.trim())
     throw new Error("The originating T3 project is required.");
   const [, receipt] = await t3SocketRequests(t3, cookie, environmentId, [
@@ -60,7 +61,7 @@ export async function dispatchOverT3(t3, cookie, command, environmentId, project
           throw new Error("The approval card or its choices changed. Review it again.");
       },
     },
-    { tag: "orchestration.dispatchCommand", payload: command, rejection: dispatchError },
+    { tag: "orchestration.dispatchCommand", payload: command, rejection: dispatchError, onSendAttempt },
   ], { onIdentityVerified });
   return receipt;
 }
@@ -70,9 +71,10 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
   const columns = new Set(db.prepare("PRAGMA table_info(approvals)").all().map(column => column.name));
   if (!columns.has("environment_id")) db.exec("ALTER TABLE approvals ADD COLUMN environment_id TEXT");
   if (!columns.has("environment_verified")) db.exec("ALTER TABLE approvals ADD COLUMN environment_verified INTEGER");
+  if (!columns.has("send_attempted")) db.exec("ALTER TABLE approvals ADD COLUMN send_attempted INTEGER");
   const insert = db.prepare(
-    `INSERT INTO approvals(decided_at,actor,source,environment_id,environment_verified,project,thread,request,decision,outcome,attempt,detail)
-     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO approvals(decided_at,actor,source,environment_id,environment_verified,send_attempted,project,thread,request,decision,outcome,attempt,detail)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   );
   const record = (row) =>
     Number(
@@ -82,6 +84,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         row.source,
         row.environmentId ?? null,
         row.environmentId ? Number(Boolean(row.environmentVerified)) : null,
+        row.sendAttempted == null ? null : Number(row.sendAttempted),
         row.project ?? null,
         row.thread ?? null,
         row.request ?? null,
@@ -173,7 +176,15 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         // carry the attempt id. Append-only: no row is ever updated.
         const attempt = randomUUID();
         record({ ...base, project, outcome: "dispatching", attempt });
+        function unconfirmed(detail) {
+          const outcome = base.sendAttempted ? "dispatch-unknown" : "failed";
+          if (base.sendAttempted)
+            detail += " The decision may already have been sent. Check the request in T3 before retrying.";
+          return { outcome, detail, project, attempt, sequence: null,
+            auditId: record({ ...base, project, outcome, attempt, detail }) };
+        }
         try {
+          base.sendAttempted = false;
           const result = await dispatch(
             {
               type: "runtime-request.respond",
@@ -187,21 +198,11 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
             project,
             reviewedCard,
             () => { base.environmentVerified = true; },
+            () => { base.sendAttempted = true; },
           );
           const sequence = confirmationSequence(result);
-          if (sequence === null) {
-            // A Success Exit without a sequence is not evidence that anything ran.
-            const detail =
-              "T3 answered without a valid dispatch sequence; the decision is not confirmed and the request may still be pending. Check the thread in T3.";
-            return {
-              outcome: "failed",
-              detail,
-              project,
-              attempt,
-              sequence: null,
-              auditId: record({ ...base, project, outcome: "failed", attempt, detail }),
-            };
-          }
+          if (sequence === null)
+            return unconfirmed("T3 answered without a valid dispatch sequence; the decision is not confirmed and the request may still be pending. Check the thread in T3.");
           return {
             outcome: "accepted",
             decision,
@@ -217,14 +218,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
             }),
           };
         } catch (error) {
-          const detail = error?.message || "T3 did not confirm the decision.";
-          return {
-            outcome: "failed",
-            detail,
-            project,
-            attempt,
-            auditId: record({ ...base, project, outcome: "failed", attempt, detail }),
-          };
+          return unconfirmed(error?.message || "T3 did not confirm the decision.");
         }
       } finally {
         inFlight.delete(key);

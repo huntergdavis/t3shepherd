@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { requestsFor } from "../public/t3.js";
+import { approvalSnapshot, matchApproval } from "../public/native-approval.js";
 
 test("server recovers an old interrupted evidence backfill once and preserves later clears", async () => {
   const dir = await mkdtemp(path.join(process.cwd(), ".migration-integration-"));
@@ -109,6 +110,13 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let projectArchived = false, duplicateProject = false, duplicateThread = false, wrongDetailId = false;
   let descriptorGate = null, shellReads = 0;
   let delayedRoleLookup = null;
+  const createdAt = "2026-11-21T12:00:00.000Z";
+  const request = { id: "r1", kind: "command", nodeId: "n1", status: "pending", createdAt,
+    responseCapability: { type: "live", providerSessionId: "owner-fixture-session" } };
+  const card = { id: "approval-1", threadId: "original", requestId: request.id, requestKind: request.kind,
+    nodeId: request.nodeId, type: "approval_request", status: "waiting", updatedAt: createdAt, title: "Fixture command" };
+  const ownerFrames = [];
+  const ownerProjection = (id) => ({ thread: { id, projectId: "p" }, runtimeRequests: [request], turnItems: [card] });
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -133,6 +141,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       return;
     }
     if (req.url === "/api/auth/websocket-ticket/rpc") {
+      if (req.headers.cookie !== "paired") { res.writeHead(401); return res.end(); }
       res.end(JSON.stringify({ ticket: foreignTicket ? "other-environment" : envId }));
       return;
     }
@@ -163,11 +172,18 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     }
     if (req.url.startsWith("/api/orchestration/threads/")) {
       const requested = decodeURIComponent(req.url.split("/").at(-1));
-      const reply = () => res.end(JSON.stringify({ projection: { thread: { id: wrongDetailId ? "different" : requested, projectId: "p" } } }));
+      const reply = () => res.end(JSON.stringify({ projection: ownerProjection(wrongDetailId ? "different" : requested) }));
       if (req.url.endsWith("/late") && delayedRoleLookup) {
         delayedRoleLookup.started.resolve();
         delayedRoleLookup.release.promise.then(reply);
       } else reply();
+      return;
+    }
+    if (req.url === "/fixture/decision") {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => { ownerFrames.push(JSON.parse(body)); res.end(JSON.stringify({ sequence: 17 })); });
       return;
     }
     res.writeHead(200, {
@@ -214,6 +230,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         } else if (tag === "orchestration.subscribeShell") {
           const snapshot = await fetch(this.base + "/api/orchestration/shell").then(res => res.json());
           reply = { _tag: "Chunk", requestId: id, values: [{ kind: "snapshot", snapshot }] };
+        } else if (tag === "orchestration.dispatchCommand") {
+          const value = await fetch(this.base + "/fixture/decision", {
+            method: "POST", body: JSON.stringify(payload),
+          }).then(res => res.json());
+          reply = { _tag: "Exit", requestId: id, exit: { _tag: "Success", value } };
         } else {
           throw new Error("Unexpected desk fixture command " + tag);
         }
@@ -435,6 +456,23 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       decision: "acceptForSession",
       outcome: "refused",
     });
+    const reviewedCard = createHash("sha256").update(approvalSnapshot(matchApproval(ownerProjection("original"), {
+      projectId: "p", threadId: "original", requestId: "r1",
+    }))).digest("hex");
+    for (const decision of ["accept", "decline"]) {
+      const reply = await approval({ threadId: "original", requestId: "r1", decision,
+        expectedEnvironmentId: envId, expectedProjectId: "p", reviewedCard }, { origin });
+      assert.equal(reply.status, 200, JSON.stringify(await reply.clone().json()));
+      const result = await reply.json();
+      assert.equal(result.sequence, 17);
+      const disk = new DatabaseSync(path.join(dir, "roles.db"), { readOnly: true });
+      try {
+        const row = disk.prepare("SELECT environment_id,environment_verified,send_attempted,attempt FROM approvals WHERE id=?")
+          .get(result.auditId);
+        assert.deepEqual(Object.values(row), [envId, 1, 1, ownerFrames.at(-1).commandId]);
+      } finally { disk.close(); }
+    }
+    assert.deepEqual(ownerFrames.map(frame => frame.decision), ["accept", "decline"]);
     async function decision(operation, fields) {
       return fetch(origin + "/desk/api/decision/" + operation, {
         method: "POST",

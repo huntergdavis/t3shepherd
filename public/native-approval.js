@@ -25,9 +25,9 @@ export function matchApproval(projection, { environmentId, projectId, threadId, 
     kind: request.kind, status: request.status, responseCapability: request.responseCapability,
     cardStatus: card.status, cardUpdatedAt: card.updatedAt,
     createdAt: request.createdAt, decision: request.decision,
-    prompt: card.prompt, reason: card.reason, appName: card.appName, fullAccessOverride: card.fullAccessOverride,
+    title: card.title, prompt: card.prompt, reason: card.reason, appName: card.appName, fullAccessOverride: card.fullAccessOverride,
     options: card.options,
-    cardContent: JSON.stringify([card.prompt, card.reason, card.appName, card.fullAccessOverride, card.options]),
+    cardContent: JSON.stringify([card.title, card.prompt, card.reason, card.appName, card.fullAccessOverride, card.options]),
   };
 }
 
@@ -40,6 +40,7 @@ export function approvalSnapshot(card) {
 
 export function canChooseApproval(card, decision) {
   return card?.status === "pending" && card.cardStatus === "waiting" &&
+    [card.title, card.prompt].some(value => typeof value === "string" && value.trim()) &&
     typeof card.createdAt === "string" && Boolean(card.createdAt) &&
     typeof card.cardUpdatedAt === "string" && Boolean(card.cardUpdatedAt) &&
     card.responseCapability?.type === "live" && Boolean(card.responseCapability.providerSessionId) &&

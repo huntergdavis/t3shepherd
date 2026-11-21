@@ -62,7 +62,7 @@ for (const row of db.prepare("SELECT issue,content FROM decisions WHERE content 
 }
 const approvals = createApprovals({
   db,
-  dispatch: (...args) => dispatchOverT3(t3, ...args),
+  dispatch: (command, cookie, ...scope) => dispatchOverT3(t3, cookie, command, ...scope),
 });
 const rememberProject = db.prepare(
   `INSERT INTO scoped_project_names(environment_id,id,title,repository,canonical) VALUES(?,?,?,?,?)
@@ -291,7 +291,7 @@ async function api(req, res, route) {
       },
     });
     res.statusCode =
-      result.outcome === "accepted" ? 200 : result.outcome === "failed" ? 502 : 400;
+      result.outcome === "accepted" ? 200 : result.outcome === "refused" ? 400 : 502;
     return json(res, {
       outcome: result.outcome,
       auditId: result.auditId,

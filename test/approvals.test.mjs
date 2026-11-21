@@ -112,25 +112,34 @@ test("owner audit preserves legacy unknowns and distinguishes verified origins a
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const file = join(directory, "audit.db");
   let database = new DatabaseSync(file);
-  database.exec(APPROVAL_SCHEMA.replace(/^  environment_(?:id|verified).*\n/gm, ""));
+  database.exec(APPROVAL_SCHEMA.replace(/^  (?:environment_id|environment_verified|send_attempted).*\n/gm, ""));
   database.exec("INSERT INTO approvals(decided_at,actor,source,decision,outcome) VALUES('old','owner','desk','decline','accepted')");
   const sent = [];
-  const approvals = createApprovals({ db: database, dispatch: async (command, _cookie, environmentId, _project, _reviewed, verified) => {
+  const approvals = createApprovals({ db: database, dispatch: async (command, _cookie, environmentId, _project, _reviewed, verified, attempted) => {
     if (environmentId === "foreign") throw new Error("T3 environment changed");
     verified();
+    if (environmentId === "rejected-card") throw new Error("Card changed before send");
+    attempted();
+    if (environmentId === "lost-receipt") throw new Error("Connection closed after send");
     sent.push(command);
     return { sequence: 3 };
   } });
   const a = await decide(approvals, { environmentId: "A" });
   const b = await decide(approvals, { environmentId: "B", decision: "decline" });
   const refused = await decide(approvals, { environmentId: "foreign" });
+  const rejectedCard = await decide(approvals, { environmentId: "rejected-card" });
+  const lostReceipt = await decide(approvals, { environmentId: "lost-receipt" });
   assert.equal(refused.outcome, "failed");
+  assert.equal(rejectedCard.outcome, "failed");
+  assert.equal(lostReceipt.outcome, "dispatch-unknown");
+  assert.match(lostReceipt.detail, /Check the request in T3 before retrying/);
   database.close();
   database = new DatabaseSync(file);
   t.after(() => database.close());
-  const rows = database.prepare(`SELECT environment_id,environment_verified,attempt FROM approvals
-    WHERE outcome IN ('accepted', 'failed') ORDER BY id`).all().map(Object.values);
-  assert.deepEqual(rows, [[null, null, null], ["A", 1, a.attempt], ["B", 1, b.attempt], ["foreign", 0, refused.attempt]]);
+  const rows = database.prepare(`SELECT environment_id,environment_verified,send_attempted,attempt FROM approvals
+    WHERE outcome IN ('accepted', 'failed', 'dispatch-unknown') ORDER BY id`).all().map(Object.values);
+  assert.deepEqual(rows, [[null, null, null, null], ["A", 1, 1, a.attempt], ["B", 1, 1, b.attempt],
+    ["foreign", 0, 0, refused.attempt], ["rejected-card", 1, 0, rejectedCard.attempt], ["lost-receipt", 1, 1, lostReceipt.attempt]]);
   assert.deepEqual(sent.map(command => command.commandId), [a.attempt, b.attempt]);
 });
 
