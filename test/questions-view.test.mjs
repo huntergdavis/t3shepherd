@@ -241,7 +241,7 @@ async function mountDecisionIssues(
       const { tag, payload } = JSON.parse(message);
       let exit;
       if (tag === "issues.list") {
-        assert.equal(payload.projectId, "project");
+        assert.ok(payload.projectId === undefined || payload.projectId === "project");
         exit = listFailure?.() ?? { _tag: "Success", value: {
           entries: issues,
           trackers: [{ tracker: "github", configured: true }],
@@ -1151,6 +1151,62 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
+});
+
+test("nested decision completion invalidates older issue counts and preserves other projects", async (t) => {
+  const old = Promise.withResolvers();
+  const issue = decisionIssue(1, "Closed decision");
+  const other = { ...decisionIssue(2, "Other decision"), projectId: "other" };
+  let lists = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles: [{ project: "project", role: "Coordinator", thread: "original" }], decisionFixture: issue,
+    getWork: (tag, project) => projectWorkPage(project, tag),
+    getGlobalWork: () => ++lists === 1 ? old.promise : { entries: [issue, other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} },
+  });
+  await findControl(view.content, "Review decision").onclick();
+  view.content.querySelector("textarea").value = "yes";
+  await findControl(view.content, "Submit answer").onclick();
+  await settle(); await settle();
+  old.resolve({ entries: [issue], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  await settle(); await settle();
+  view.href.hash = "#play";
+  await view.refresh(); await settle();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+});
+
+test("nested native answer removes its request from the global badge", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, decisionFixture: decisionIssue(1, "Unused"),
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const draft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer");
+  draft.value = "yes";
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+  await findControl(view.content, "Submit answer").onclick();
+  await settle(); await settle();
+  assert.doesNotMatch(view.text(view.nav), /Questions \(1/);
+  assert.match(view.text(view.nav), /Questions \(…\)/);
+});
+
+test("an initial stale count cannot become exact during an unverified boundary", async (t) => {
+  const projection = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => hold ? bootstrap.promise : undefined,
+    getProjection: (value) => projection.promise.then(() => Response.json({ projection: { ...value, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } })),
+  });
+  hold = true;
+  view.switchEnvironment("B"); view.setPending(null);
+  const refresh = view.refresh();
+  await settle();
+  projection.resolve();
+  await settle(); await settle();
+  assert.match(view.text(view.nav), /Questions \(…\)/);
+  hold = false; bootstrap.resolve();
+  await refresh; await settle();
+  assert.doesNotMatch(view.text(view.nav), /Questions \(1/);
 });
 
 test("older Projects issue results cannot replace newer global Questions counts", async (t) => {
