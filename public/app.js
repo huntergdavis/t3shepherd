@@ -836,7 +836,8 @@ async function questionView(project, generation, target = content) {
       let focusLink, draft;
       const compatibleNativeOnly = previous && !previous.initiallyUnverified && !entry.approval && entry.nativeOnly && previous.fieldShape === fieldShape(entry);
       const shapeChanged = previous && source === "native" && !entry.unverified && sources.native.status !== "loading" && previous.shape !== requestShape(entry) && !compatibleNativeOnly;
-      if (previous && ((previous.initiallyUnverified && !entry.unverified) || shapeChanged)) {
+      const anonymousChanged = previous && source === "github" && issueIdentity(entry) === entry && previous.entry !== entry;
+      if (previous && ((previous.initiallyUnverified && !entry.unverified) || shapeChanged || anonymousChanged)) {
         if (shapeChanged) draft = captureDraft(previous.panel);
         const active = document.activeElement;
         if (previous.panel.contains(active) && active?.matches?.("a"))
@@ -867,7 +868,7 @@ async function questionView(project, generation, target = content) {
           let boundCoordinator;
           const canOpen = () => cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
-            sources.issues.status !== "loading" && sources.issues.entries.some((current) => current.url === entry.url);
+            sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry));
           const canRespond = () => canOpen() &&
             Boolean(boundCoordinator) && state.desk.roles.filter((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator").length === 1 &&
             state.desk.roles.some((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator" && r.thread === boundCoordinator);
@@ -878,7 +879,7 @@ async function questionView(project, generation, target = content) {
             if (opened) review.remove();
           });
           panel.append(row(review), form);
-          cards.set(key, { panel, attribution, review, canRespond, canOpen });
+          cards.set(key, { panel, attribution, review, canRespond, canOpen, entry });
         }
         entries.append(panel);
         if (focusLink) [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusLink.href && a.textContent === focusLink.text)?.focus();

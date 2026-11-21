@@ -4440,3 +4440,27 @@ test("review regression two anonymous blank-key rows", async t=>{
   const v=await mountShellList(t,"#questions/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg([a,b]),getScopedDetail:()=>a});
   assert.match(v.text(v.content),/First unknown/);assert.match(v.text(v.content),/Second unknown/);
 });
+test('review probe anonymous membership after reorder and removal in expanded project', async t=>{
+ const anon = title=>({...decisionIssue(61,title), key:'',url:undefined,displayKey:''});
+ const a=anon('Amber missing'),b=anon('Blue survivor'),c=anon('Coral added');
+ let rows=[a,b];
+ const v=await mountShellList(t,'#projects/project',undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg(rows),getScopedDetail:()=>b});
+ const check=async()=>{await findControl(v.content,'Refresh Questions').onclick();await settle();};
+ assert.match(v.text(v.content),/Amber missing/);
+ const retiredReview=findControl(v.content,'Review decision');
+ rows=[b,a];await check();
+ rows=[b,c];await check();
+ assert.deepEqual(['Amber missing','Blue survivor','Coral added'].map(x=>v.text(v.content).includes(x)),[false,true,true]);
+ const before=v.sockets.flatMap(socket=>socket.sent).length; await retiredReview.onclick(); await settle();
+ assert.equal(v.sockets.flatMap(socket=>socket.sent).length,before);
+});
+test('review probe partial backlog matrix and recovery',async t=>{
+ const make=(title,key,host='github.com',scope='owner/repo')=>({...decisionIssue(61,title),url:undefined,key,host,scope});
+ const rows=[make('Alpha keyed','9'),make('Beta host','9','other.example'),make('Gamma scope','9','github.com','other/repo'),make('Delta anon',''),make('Echo anon',undefined)];
+ let phase=0;
+ const v=await mountShellList(t,'#projects/project',undefined,{getWork:(tag,id)=>tag==='issues.list'?pg(phase===0?rows:phase===1?[{...rows[0],title:'New Alpha'}]:phase===4?[rows[1]]:[],phase>0&&phase<4?[{message:'tracker unavailable'}]:[]):projectWorkPage(id)});
+ for(phase=1;phase<=4;phase++){
+  v.advance(phase+1,false);v.emit({kind:'thread.updated',sequence:phase+1});await v.tick(500);
+  const s=v.text(v.content); assert.deepEqual(['Alpha keyed','New Alpha','Beta host','Gamma scope','Delta anon','Echo anon'].map(x=>s.includes(x)),phase===4?[false,false,true,false,false,false]:[false,true,true,true,true,true]);
+ }
+});
