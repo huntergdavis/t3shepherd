@@ -981,7 +981,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1013,7 +1013,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return Response.json({ ticket: "fixture" });
     }
     if (path === "/desk/api/status" && getStatus) return getStatus();
-    if (path === "/desk/api/decision/read" && decisionFixture) return Response.json({ answer: null });
+    if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); return Response.json({ lease: "fixture" }); }
     if (path === "/desk/api/decision/start" && decisionFixture) { if (holdDecisionStart) await holdDecisionStart(); return Response.json({ started: true }); }
     if (path === "/desk/api/decision/release" && decisionFixture) return Response.json({ released: true });
@@ -4897,3 +4897,54 @@ for (const route of ["#questions/project", "#projects/project"]) {
     assert.deepEqual(tags, stage === "issues.comment" ? ["issues.comment"] : ["issues.comment", "orchestration.dispatchCommand"]);
   });
 }
+
+for (const route of ["#questions/project", "#projects/project"]) for (const stage of ["claim", "start"]) test(`${route} refuses to recreate a previously observed marker removed during ${stage}`, async t => {
+  const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }], commentCount: 1 };
+  const gate = Promise.withResolvers(), started = Promise.withResolvers(), hold = () => { started.resolve(); return gate.promise; };
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => ({ answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true }),
+    holdDecisionClaim: stage === "claim" ? hold : undefined, holdDecisionStart: stage === "start" ? hold : undefined });
+  await findControl(v.content, "Review decision").onclick();
+  const pending = findControl(v.content, "Finish handoff").onclick(); await started.promise;
+  issue.comments[0].body = "Answer withdrawn"; gate.resolve(); await pending;
+  assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+});
+
+test("dirty team setup cannot create threads after its project is archived", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, modelSelection: { provider: "codex", model: "fixture" }, holdCreate: () => {} });
+  const role = v.content.querySelectorAll("input").find(x => x.placeholder === "Role, e.g. Coordinator"); role.value = "My draft";
+  const setup = findControl(v.content, "Set up missing team roles");
+  v.advance(2, true); v.emit({ kind: "project.updated", sequence: 2 }); await v.tick(500); await settle();
+  assert.equal(role.value, "My draft"); await setup.onclick();
+  assert.equal(v.sockets.flatMap(s => s.sent).filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create").length, 0);
+});
+
+test("dirty role assignment cannot bind an active thread after its project is archived", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, getDecisionThreads: () => [{ id: "active-thread", projectId: "project", title: "Active" }] });
+  const role = v.content.querySelectorAll("input").find(x => x.placeholder === "Role, e.g. Coordinator"); role.value = "Coordinator";
+  v.content.querySelector("select").value = "active-thread"; const assign = findControl(v.content, "Assign role");
+  v.advance(2, true); v.emit({ kind: "project.updated", sequence: 2 }); await v.tick(500); await settle();
+  assert.equal(role.value, "Coordinator"); await assign.onclick(); assert.deepEqual(v.roleAssignments, []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) test(`${route} finishes a saved answer when its marker remains unchanged`, async t => {
+  const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }], commentCount: 1 };
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => ({ answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true }) });
+  await findControl(v.content, "Review decision").onclick(); await findControl(v.content, "Finish handoff").onclick();
+  const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+  assert.deepEqual(tags, ["orchestration.dispatchCommand", "issues.setState"]);
+});
+
+test("team setup refuses an active project with an archived duplicate identity", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, modelSelection: { provider: "codex", model: "fixture" }, holdCreate: () => {}, extraProjects: [{ id: "project", title: "old", archivedAt: createdAt }] });
+  await findControl(v.content, "Set up missing team roles").onclick();
+  assert.equal(v.sockets.flatMap(s => s.sent).filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create").length, 0);
+});
+
+test("manual role assignment refuses a duplicated selected thread identity", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, getDecisionThreads: () => [{ id: "active-thread", projectId: "project", title: "Active" }, { id: "active-thread", projectId: "other", archivedAt: createdAt }] });
+  v.content.querySelectorAll("input").find(x => x.placeholder === "Role, e.g. Coordinator").value = "Coordinator";
+  v.content.querySelector("select").value = "active-thread";
+  await findControl(v.content, "Assign role").onclick(); assert.deepEqual(v.roleAssignments, []);
+});

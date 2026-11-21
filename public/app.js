@@ -1196,6 +1196,17 @@ function decisionTargetValid(snapshot, project, threadId) {
     threads[0].projectId === project && !threads[0].archivedAt && projects.length === 1 && !projects[0].archivedAt;
 }
 
+function activeProject(snapshot, project) {
+  const matches = snapshot?.rawProjects?.filter((item) => item.id === project);
+  return Array.isArray(matches) && matches.length === 1 && !matches[0].archivedAt;
+}
+
+function activeProjectThread(snapshot, project, threadId) {
+  const matches = snapshot?.rawThreads?.filter((item) => item.id === threadId);
+  return Boolean(threadId) && Array.isArray(matches) && matches.length === 1 &&
+    !matches[0].archivedAt && matches[0].projectId === project;
+}
+
 const completeDecisionHistory = (detail) => detail.commentsCursor === null && Array.isArray(detail.comments) &&
   Number.isSafeInteger(detail.commentCount) && detail.commentCount >= 0 && detail.commentCount === detail.comments.length;
 
@@ -1253,6 +1264,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       m.author?.login === detail.viewer &&
       m.body.startsWith(marker + "\n"),
   );
+  let markerObserved = Boolean(previous);
   const mismatchedReservation = typeof reservation.answer === "string" && reservation.content !== reviewedContent;
   if ((mismatchedReservation && (reservation.deliveryStarted || reservation.content == null)) ||
       (previous && (reservation.content !== reviewedContent || typeof reservation.answer !== "string"))) {
@@ -1325,6 +1337,9 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       const comments = (current.comments || []).filter((m) => m.author?.login === current.viewer && m.body?.startsWith(marker + "\n"));
       if (comments.some((m) => m.body.slice(marker.length + 1) !== answer))
         throw new Error("The GitHub answer differs from the saved decision. Review the issue before continuing.");
+      if (markerObserved && !comments.length)
+        throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
+      if (comments.length) markerObserved = true;
       return { completed, comment: comments.at(-1) };
     };
     const beforeClaim = await issueDecision(issue);
@@ -1367,6 +1382,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       await verifyTarget();
       if (!comment) {
         requireAuthority();
+        markerObserved = true;
         await rpc("issues.comment", {
           ...key,
           body: marker + "\n" + answer,
@@ -1806,7 +1822,8 @@ function projects(selected) {
       }
       select.dataset.initialValue = select.value;
       const canAssign = () => generation === version && state?.env.environmentId === assignmentEnvironment &&
-        boundaryVerified && boundaryReads === 0 && agents.contains(assign);
+        boundaryVerified && boundaryReads === 0 && agents.contains(assign) && activeProject(state, p.id) &&
+        activeProjectThread(state, p.id, select.value);
       const assign = action("Assign role", async () => {
         if (!canAssign()) return;
         const epoch = nextBoundaryRead;
@@ -1829,6 +1846,7 @@ function projects(selected) {
         ),
       );
       updateAssign();
+      select.addEventListener("change", updateAssign);
       questionRevalidators.add({ invalidate: updateAssign, revalidate: updateAssign });
     }
     const setup = tag("div");
@@ -1855,10 +1873,10 @@ function projects(selected) {
     if (missing.length && modelSelection) {
       const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
       const setupButton = action("Set up missing team roles", async () => {
-          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !content.contains(setupButton)) return;
+          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !content.contains(setupButton) || !activeProject(state, p.id)) return;
           const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
           const requireSetup = () => {
-            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !content.contains(setupButton))
+            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !content.contains(setupButton) || !activeProject(state, p.id))
               throw new Error("Environment or team setup changed. Review the project and try again.");
           };
           try {
@@ -1875,8 +1893,9 @@ function projects(selected) {
               Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
                 x.toString(16).padStart(2, "0"),
               ).join("");
-            const prior = state.threads.find((t) => t.id === id);
-            if (!prior)
+            const prior = state.rawThreads.filter((t) => t.id === id);
+            if (prior.length && !activeProjectThread(state, p.id, id)) throw new Error("The existing team thread is ambiguous or inactive.");
+            if (!prior.length)
               await dispatch({
                 type: "thread.create",
                 commandId: "create-" + id,
