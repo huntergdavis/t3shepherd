@@ -1126,7 +1126,7 @@ try {
   const stored = JSON.parse(globalThis.localStorage?.getItem("t3shepherd.dashboardOpen") || "{}");
   for (const [key, value] of Object.entries(stored)) if (typeof value === "boolean") dashboardOpen.set(key, value);
 } catch { /* Storage can be unavailable or contain invalid data. */ }
-let hostTimer;
+let hostTimer, resumeStatusPolling;
 function accordion(key, title, open = false) {
   const d = tag("details", "", "dashboard-section");
   d.dataset.dashboardKey = key;
@@ -1181,6 +1181,7 @@ function workspaceUsageLabel(usage) {
   return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
 }
 function startStatusPolling(generation, view, update = () => {}) {
+  resumeStatusPolling = () => startStatusPolling(generation, view, update);
   let statusSequence = 0;
   clearInterval(hostTimer);
   hostTimer = setInterval(async () => {
@@ -1396,14 +1397,21 @@ function projects(selected) {
         ),
     );
     if (missing.length && modelSelection) {
-      setup.append(
-        action("Set up missing team roles", async () => {
+      const setupButton = action("Set up missing team roles", async () => {
+          const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead;
+          const requireSetup = () => {
+            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !setup.contains(setupButton))
+              throw new Error("Environment or team setup changed. Review the project and try again.");
+          };
+          try {
           for (const role of missing) {
+            requireSetup();
             if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
             const seed = await crypto.subtle.digest(
               "SHA-256",
               new TextEncoder().encode(p.id + "/" + role),
             );
+            requireSetup();
             const id =
               "team-" +
               Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
@@ -1424,12 +1432,17 @@ function projects(selected) {
                 interactionMode: "default",
                 branch: null,
                 worktreePath: null,
-              });
+              }, requireSetup);
+            requireSetup();
             await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true });
+            requireSetup();
           }
           await refresh();
-        }),
-      );
+          } catch (error) {
+            if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
+          }
+        });
+      setup.append(setupButton);
     } else if (missing.length) {
       setup.append(
         tag(
@@ -1809,7 +1822,7 @@ async function refresh(snapshot) {
   let directTicket = snapshot === undefined ? beginBoundaryRead() : null;
   let next;
   if (!isShellView(view)) stopShellUpdates();
-  if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; }
+  if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null; }
   navBar(view);
   try {
     next = snapshot === undefined
@@ -1982,7 +1995,15 @@ async function refresh(snapshot) {
 }
 window.addEventListener("hashchange", () => refresh());
 window.addEventListener("pagehide", () => { ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
-window.addEventListener("pageshow", (event) => { if (event.persisted) refresh(); });
+window.addEventListener("pageshow", (event) => {
+  if (!event.persisted || !state) return;
+  const generation = version;
+  retryBoundary().catch(() => {}).finally(() => {
+    if (generation !== version) return;
+    if (isShellView(scope()[0])) startShellUpdates(generation);
+    resumeStatusPolling?.();
+  });
+});
 for (const event of ["input", "change", "focusout"])
   window.addEventListener(event, () => scheduleShellRefresh());
 refresh();

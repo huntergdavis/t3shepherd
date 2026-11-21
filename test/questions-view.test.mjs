@@ -100,7 +100,7 @@ async function mountQuestions(t, hash = "#questions/project") {
     hash,
   };
   Object.assign(globalThis, {
-    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag) },
+    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: (text) => new Element("text", text) },
     location: href,
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
@@ -905,7 +905,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture, holdDecisionClaim, modelSelection, holdCreate } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -932,8 +932,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       const result = recall(path, JSON.parse(options.body));
       return result instanceof Response ? result : Response.json(result);
     }
-    if (path === "/api/auth/websocket-ticket/rpc")
+    if (path === "/api/auth/websocket-ticket/rpc") {
+      if (holdTicket) await holdTicket();
       return Response.json({ ticket: "fixture" });
+    }
     if (path === "/desk/api/status" && getStatus) return getStatus();
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json({ answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await holdDecisionClaim; return Response.json({ lease: "fixture" }); }
@@ -1110,6 +1112,58 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
+});
+
+for (const delayed of ["ticket", "receipt"]) {
+  test(`team setup cannot cross environments while its create ${delayed} is pending`, async (t) => {
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map((role) => ({ project: "project", role, thread: "existing-" + role }));
+    const held = Promise.withResolvers(), started = Promise.withResolvers();
+    let hold = false;
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" },
+      holdCreate: () => { if (delayed === "receipt" && hold) { started.resolve(); return held.promise; } },
+      holdTicket: () => { if (delayed === "ticket" && hold) { started.resolve(); return held.promise; } },
+    });
+    hold = true;
+    const setup = findControl(view.content, "Set up missing team roles").onclick();
+    await started.promise;
+    hold = false;
+    view.switchEnvironment("B");
+    await view.refresh();
+    held.resolve();
+    await setup;
+    assert.deepEqual(view.roleAssignments, []);
+    const creates = view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "thread.create");
+    assert.equal(creates.length, delayed === "ticket" ? 0 : 1);
+    assert.doesNotMatch(view.notice.textContent, /Environment or team setup changed/);
+  });
+}
+
+test("persisted page restore retains a compatible native answer draft", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?", multiSelect: true, allowCustomAnswer: true, options: [{ label: "First", value: "first" }] }] }] } }),
+  });
+  const choice = view.content.querySelectorAll("input").find((input) => input.type === "checkbox");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  choice.checked = true;
+  draft.value = "keep this";
+  view.events.get("pagehide")({ persisted: true });
+  hold = true;
+  view.events.get("pageshow")({ persisted: true });
+  await settle();
+  assert.equal(findControl(view.content, "Submit answer").disabled, true);
+  hold = false;
+  held.resolve();
+  await settle(); await settle(); await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(choice), true);
+  assert.equal(choice.checked, true);
+  assert.equal(draft.value, "keep this");
+  assert.equal(findControl(view.content, "Submit answer").disabled, false);
 });
 
 for (const vacant of ["Coordinator", "Researcher"]) {
