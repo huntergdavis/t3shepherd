@@ -108,7 +108,7 @@ export async function rpc(tag, payload) {
 }
 // Read-only shell stream. Reconnect with a full snapshot so changes made
 // during a disconnect do not depend on replay retention.
-export function subscribeShell(onChange) {
+export function subscribeShell(onChange, onAuthFailure = () => {}) {
   let stopped = false;
   let socket, retryTimer, handshakeTimer;
   let backoff = 1000;
@@ -166,7 +166,8 @@ export function subscribeShell(onChange) {
           reconnect();
         }
       };
-    } catch {
+    } catch (error) {
+      if (!stopped && error.status === 401) onAuthFailure();
       reconnect();
     }
   }
@@ -271,11 +272,12 @@ export async function nativeQuestions(threads, project, get = api) {
   );
 }
 
-export async function readDesk({ deferQuestions = false, refreshProviders = false } = {}) {
+export async function readDesk({ deferQuestions = false, refreshProviders = false, onBootstrap = () => {} } = {}) {
   // The explicit re-projection is a same-origin POST, like every other desk write;
   // the bootstrap that follows sends the projection filtered to the shell's instances.
   if (refreshProviders) await api("/desk/api/bootstrap", { refresh: true });
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
+  onBootstrap(paired, env);
   if (!paired) return null;
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");

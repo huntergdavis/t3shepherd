@@ -1527,6 +1527,15 @@ function pairing() {
 }
 let stopShell, shellTimer, shellPause, shellRefreshButton;
 let shellGeneration = 0, shellDirty = false, shellReading = false;
+let shellAuthDirty = false;
+
+function invalidateWorkspaceOnBootstrap(generation, paired, env) {
+  if (generation !== version) return;
+  if (!paired || (state && env?.environmentId !== state.env.environmentId)) {
+    workspacePanel.replaceChildren();
+    workspacePanel.hidden = true;
+  }
+}
 
 function isShellView(view) {
   return view === "inbox" || view === "projects";
@@ -1553,6 +1562,7 @@ function stopShellUpdates() {
   clearTimeout(shellTimer);
   shellTimer = null;
   shellDirty = false;
+  shellAuthDirty = false;
 }
 
 function startShellUpdates(generation) {
@@ -1562,11 +1572,16 @@ function startShellUpdates(generation) {
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
     scheduleShellRefresh();
+  }, () => {
+    shellAuthDirty = true;
+    shellDirty = true;
+    scheduleShellRefresh();
   });
   scheduleShellRefresh();
 }
 
 function shellRefreshBlocked() {
+  if (shellAuthDirty) return false;
   if (scope()[0] === "workspace") return false;
   const paused = shellDirty && shellEditorBusy();
   shellPause.hidden = !paused;
@@ -1582,11 +1597,13 @@ function scheduleShellRefresh(delay = 500) {
     if (shellGeneration !== version || !isLiveShellView(scope()[0]) || shellRefreshBlocked()) return;
     const generation = version;
     shellDirty = false;
+    const authRevalidation = shellAuthDirty;
+    shellAuthDirty = false;
     shellReading = true;
     try {
-      const next = await readDesk({ deferQuestions: scope()[0] === "inbox" });
+      const next = await readDesk({ deferQuestions: scope()[0] === "inbox", onBootstrap: (paired, env) => invalidateWorkspaceOnBootstrap(generation, paired, env) });
       if (generation !== version) return;
-      if (scope()[0] !== "workspace" && shellEditorBusy()) {
+      if (next && scope()[0] !== "workspace" && shellEditorBusy()) {
         shellDirty = true;
         return;
       }
@@ -1595,7 +1612,10 @@ function scheduleShellRefresh(delay = 500) {
         await refresh(next, { preserveWorkspace: true });
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
-      if (generation === version) shellDirty = true;
+      if (generation === version) {
+        shellDirty = true;
+        shellAuthDirty ||= authRevalidation;
+      }
     } finally {
       shellReading = false;
       scheduleShellRefresh(1500);
@@ -1610,7 +1630,7 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
   navBar(view);
   try {
     const next = snapshot === undefined
-      ? await readDesk({ deferQuestions: view === "inbox" || view === "questions" })
+      ? await readDesk({ deferQuestions: view === "inbox" || view === "questions", onBootstrap: (paired, env) => invalidateWorkspaceOnBootstrap(generation, paired, env) })
       : snapshot;
     if (generation !== version) return;
     workspacePanel.hidden = true;

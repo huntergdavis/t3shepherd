@@ -1791,6 +1791,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   const fetches = [];
   let sequence = 1;
   let environmentId = "fixture";
+  let paired = true, ticketStatus = 200, projectionFailure = false;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
   const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length] });
@@ -1798,10 +1799,12 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   t.mock.method(globalThis, "fetch", async (path, options = {}) => {
     fetches.push(path);
     calls.push({ path, method: options.method || "GET" });
-    if (path === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
+    if (path === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" }, { status: ticketStatus });
+    if (path.startsWith("/api/orchestration/threads/") && projectionFailure)
+      return Response.json({ error: "unavailable" }, { status: 503 });
     assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
     return Response.json({
-      paired: true,
+      paired,
       env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
       desk: {
         roles: [{ project: "project", role: "Coordinator", thread: "coordinator" }],
@@ -1822,6 +1825,9 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     calls,
     sockets,
     switchEnvironment(id) { environmentId = id; },
+    unpair() { paired = false; },
+    setTicketStatus(status) { ticketStatus = status; },
+    failProjection() { projectionFailure = true; },
     advance(next) { sequence = next; },
     emit(item) {
       const stream = sockets.findLast((socket) =>
@@ -1969,6 +1975,24 @@ test("workspace updates its current lane in place and closes its shell subscript
 });
 
 for (const hidden of [false, true]) {
+  test(`ticket 401 revalidates pairing and clears ${hidden ? "hidden" : "open"} workspace`, async (t) => {
+    const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+    const frame = view.workspace.querySelector("iframe");
+    frame.contentWindow.location.pathname = "/fixture/coordinator";
+    frame.listeners.get("load")();
+    if (hidden) { view.href.hash = "#projects"; await view.refresh(); }
+    view.unpair();
+    view.setTicketStatus(401);
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    await view.tick(500);
+    assert.equal(view.workspace.querySelector("iframe"), null);
+    assert.equal(view.workspace.querySelector("#workspace-external"), null);
+    assert.match(view.text(), /pair/i);
+  });
+
   test(`environment reconnect discards ${hidden ? "hidden" : "open"} generic workspace frame`, async (t) => {
     const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
     const oldFrame = view.workspace.querySelector("iframe");
@@ -2002,6 +2026,41 @@ for (const hidden of [false, true]) {
     assert.doesNotMatch(view.text(view.workspace), /Pilot Pi/);
   });
 }
+
+test("transient shell ticket failure retains the workspace without revalidating pairing", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe");
+  const bootstraps = () => view.fetches.filter((path) => path.startsWith("/desk/api/bootstrap")).length;
+  const before = bootstraps();
+  view.setTicketStatus(503);
+  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+  stream.closed = true;
+  stream.onclose();
+  await view.tick(1000);
+  await view.tick(500);
+  assert.equal(bootstraps(), before);
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+});
+
+test("new environment bootstrap invalidates workspace before failed question projection", async (t) => {
+  const thread = laneThread();
+  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  thread.pendingRuntimeRequest = { requestId: "pending" };
+  view.failProjection();
+  view.switchEnvironment("new-env");
+  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+  stream.closed = true;
+  stream.onclose();
+  await view.tick(1000);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500);
+  assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(view.workspace.querySelector("#workspace-external"), null);
+});
 
 test("workspace suppresses lane identity until a requested navigation commits or cancels", async (t) => {
   const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
