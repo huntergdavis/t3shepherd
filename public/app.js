@@ -357,7 +357,7 @@ function navBar(view) {
   );
 }
 function compose(thread) {
-  const generation = version, environmentId = state.env.environmentId, lifecycle = pageLifecycleEpoch;
+  const generation = version, environmentId = state.env.environmentId;
   const text = tag("textarea");
   text.rows = 2;
   text.placeholder = "Message";
@@ -376,12 +376,12 @@ function compose(thread) {
   if (thread) select.value = thread;
   select.dataset.initialValue = select.value;
   const form = tag("div");
-  let sendEpoch;
+  let sendEpoch, sendLifecycle;
   form.append(
     select,
     text,
     action("Send", async () => {
-      const epoch = sendEpoch = nextBoundaryRead;
+      const epoch = sendEpoch = nextBoundaryRead, lifecycle = sendLifecycle = pageLifecycleEpoch;
       const current = () => generation === version && state?.env.environmentId === environmentId &&
         lifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
         epoch === nextBoundaryRead && content.contains(form);
@@ -414,7 +414,7 @@ function compose(thread) {
       feedback("Sent to " + address(recipient));
       await refresh();
     }, () => generation === version && state?.env.environmentId === environmentId &&
-      lifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
+      sendLifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
       sendEpoch === nextBoundaryRead && content.contains(form)),
   );
   return form;

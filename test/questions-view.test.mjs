@@ -3871,3 +3871,38 @@ test("Inbox compose cannot dispatch a held ticket after unpair", async (t) => {
     assert.doesNotMatch(v.text(v.notice), /Sent to/);
   } finally { held.resolve(); }
 });
+
+for (const kind of ["reply", "compose"]) test(`retained Inbox ${kind} sends after verified page restore`, async (t) => {
+  const v = await mountShellList(t, "#inbox", undefined, { decisionFixture: decisionIssue(1, "Fixture") });
+  const panel = kind === "reply" ? inboxRows(v)[0] : v.content.querySelectorAll("details").find((item) => item.querySelector("summary")?.textContent === "Compose");
+  if (kind === "compose") panel.querySelector("select").value = "worker";
+  panel.querySelector("textarea").value = "retained draft";
+  v.events.get("pagehide")({ persisted: true });
+  v.events.get("pageshow")({ persisted: true });
+  for (let i = 0; i < 8; i++) await settle();
+  assert.ok(v.content.contains(panel));
+  await findControl(panel, "Send").onclick();
+  const sent = v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch");
+  assert.equal(sent.length, 1, v.notice.textContent);
+  assert.equal(sent[0].payload.text, "retained draft");
+});
+
+test("an Inbox send started before page restore remains fenced after restore", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    decisionFixture: decisionIssue(1, "Fixture"),
+    holdTicket() { if (hold) { hold = false; started.resolve(); return held.promise; } },
+  });
+  const panel = inboxRows(v)[0]; panel.querySelector("textarea").value = "old attempt";
+  hold = true;
+  const sending = findControl(panel, "Send").onclick();
+  try {
+    await started.promise;
+    v.events.get("pagehide")({ persisted: true });
+    v.events.get("pageshow")({ persisted: true });
+    for (let i = 0; i < 8; i++) await settle();
+    held.resolve(); await sending; await settle();
+    assert.deepEqual(v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+  } finally { held.resolve(); }
+});
