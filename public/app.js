@@ -1363,6 +1363,25 @@ function showWorkspaceIdentity(path) {
   else identity.replaceChildren(tag("p", "Current workspace thread is unavailable in this desk."));
 }
 
+function showWorkspaceStatus(frame, openLink) {
+  const live = liveWorkspacePath(frame);
+  const pending = frame.dataset.pendingPath;
+  const current = workspacePanel.querySelector("#workspace-current");
+  const destination = workspacePanel.querySelector("#workspace-pending");
+  const stay = workspacePanel.querySelector("#workspace-stay");
+  const retry = workspacePanel.querySelector("#workspace-retry");
+  if (current) current.textContent = live ? "Current document: " + live : "Current document unavailable";
+  if (destination) {
+    destination.hidden = !pending;
+    destination.textContent = pending ? "Navigation pending or not completed: " + pending : "";
+  }
+  if (stay) stay.hidden = !pending || !live;
+  if (retry) retry.hidden = !pending;
+  openLink.hidden = !live;
+  if (live) openLink.href = location.origin + workspaceRoute(null, live, null).path;
+  showWorkspaceIdentity(canTrackWorkspace(frame) ? live : null);
+}
+
 function workspace(id) {
   let frame = workspacePanel.querySelector("iframe");
   let openLink = workspacePanel.querySelector("#workspace-external");
@@ -1383,13 +1402,11 @@ function workspace(id) {
       if (!ownsWorkspace()) return;
       const live = liveWorkspacePath(frame);
       if (frame.dataset.pendingPath && !committed) {
-        showWorkspaceIdentity(null);
+        showWorkspaceStatus(frame, openLink);
         return;
       }
       if (committed) delete frame.dataset.pendingPath;
-      const { path } = workspaceRoute(null, live, frame.getAttribute("src"));
-      openLink.href = location.origin + path;
-      showWorkspaceIdentity(canTrackWorkspace(frame) ? live : null);
+      showWorkspaceStatus(frame, openLink);
     };
     frame.addEventListener("load", () => {
       if (!ownsWorkspace()) return;
@@ -1406,18 +1423,30 @@ function workspace(id) {
     // geometry #15/#33/#39 verified against does not move.
     const identity = tag("span", "", "lane-inline");
     identity.id = "workspace-identity";
-    workspacePanel.append(row(openLink, identity), frame);
+    const current = tag("span");
+    current.id = "workspace-current";
+    const destination = tag("span");
+    destination.id = "workspace-pending";
+    const stay = action("Stay here", async () => {
+      if (!ownsWorkspace() || !frame.dataset.pendingPath || !liveWorkspacePath(frame)) return;
+      frame.contentWindow.stop();
+      delete frame.dataset.pendingPath;
+      location.hash = "#workspace";
+      showWorkspaceStatus(frame, openLink);
+    });
+    stay.id = "workspace-stay";
+    const retry = action("Retry destination", async () => {
+      if (!ownsWorkspace() || !frame.dataset.pendingPath) return;
+      frame.src = frame.dataset.pendingPath;
+      showWorkspaceStatus(frame, openLink);
+    });
+    retry.id = "workspace-retry";
+    workspacePanel.append(row(openLink, current, identity, destination, stay, retry), frame);
   } else if (route.load || (requested && frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)) {
     frame.dataset.pendingPath = route.path;
     frame.src = route.path;
   }
-  const live = liveWorkspacePath(frame);
-  const identity = workspacePanel.querySelector("#workspace-identity");
-  if (identity && !frame.dataset.pendingPath && id && !state.threads.some((t) => t.id === id))
-    identity.replaceChildren(tag("p", "Not in this desk's thread list."));
-  else if (identity && !id && !live && !frame.dataset.pendingPath) identity.replaceChildren();
-  else showWorkspaceIdentity(canTrackWorkspace(frame) && !frame.dataset.pendingPath ? live : null);
-  openLink.href = location.origin + route.path;
+  showWorkspaceStatus(frame, openLink);
   content.hidden = true;
   workspacePanel.hidden = false;
 }
@@ -1752,8 +1781,7 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
     if (view === "workspace" && preserveWorkspace && sameEnvironment && sameRenderedRoute) {
       const frame = workspacePanel.querySelector("iframe");
       if (frame) {
-        const live = liveWorkspacePath(frame);
-        showWorkspaceIdentity(canTrackWorkspace(frame) && !frame.dataset.pendingPath ? live : null);
+        showWorkspaceStatus(frame, workspacePanel.querySelector("#workspace-external"));
         content.hidden = true;
         workspacePanel.hidden = false;
         startShellUpdates(generation);
