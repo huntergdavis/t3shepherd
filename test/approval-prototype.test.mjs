@@ -44,7 +44,16 @@ const bindings = [
   { project: target.projectId, role: "Coordinator", thread: target.threadId },
 ];
 const capability = { type: "live", providerSessionId: "disposable-provider" };
-const pending = { ...target, kind: "command", status: "pending", responseCapability: capability };
+const createdAt = "2026-11-21T12:00:00.000Z";
+const cardUpdatedAt = "2026-11-21T12:00:01.000Z";
+const pending = { ...target, kind: "command", status: "pending", responseCapability: capability, createdAt, cardUpdatedAt };
+
+function authorized(dispatch) {
+  return async (command, context, beforeSend) => {
+    const refusal = beforeSend();
+    return refusal ? { outcome: refusal } : dispatch(command, context);
+  };
+}
 
 test("conditional transport receives the exact observed decision context", async t => {
   const db = new DatabaseSync(":memory:");
@@ -53,12 +62,12 @@ test("conditional transport receives the exact observed decision context", async
   let observed;
   const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter: {
     async readPending() { return { ...pending, nodeId: "node-1", itemId: "card-1", options }; },
-    async dispatchIfCurrent(command, context) { observed = { command, context }; return { sequence: 1 }; },
+    dispatchVerified: authorized((command, context) => { observed = { command, context }; return { sequence: 1 }; }),
   }});
   assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "dispatch-recorded");
   assert.deepEqual(observed.context, { environmentId: target.environmentId, projectId: target.projectId,
     threadId: target.threadId, requestId: target.requestId, nodeId: "node-1", itemId: "card-1",
-    providerSessionId: capability.providerSessionId, options, decision: "decline" });
+    kind: "command", createdAt, cardUpdatedAt, providerSessionId: capability.providerSessionId, options, cardContent: undefined, decision: "decline" });
   assert.notEqual(observed.context.options, options);
 });
 
@@ -71,7 +80,7 @@ test("conditional transport receives the validated snapshot even if role lookup 
     return bindings;
   }, adapter: {
     async readPending() { return card; },
-    async dispatchIfCurrent(_command, context) { received = context; return { sequence: 1 }; },
+    dispatchVerified: authorized((_command, context) => { received = context; return { sequence: 1 }; }),
   }});
   assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "dispatch-recorded");
   assert.deepEqual(received.options, [{ decision: "decline" }]);
@@ -91,11 +100,12 @@ test("the broker records either choice withdrawn at commit without recording a d
       return bindings;
     }, adapter: {
       async readPending() { return { ...pending, nodeId: "node-1", itemId: "card-1", options }; },
-      async dispatchIfCurrent(command, context) {
+      async dispatchVerified(command, context, beforeSend) {
         assert.equal(context.itemId, "card-1");
         assert.ok(context.options.some(option => option.decision === decision));
         if (!currentOptions.some(option => option.decision === command.decision))
           return { outcome: "choice-withdrawn" };
+        assert.equal(beforeSend(), null);
         committed = command.decision;
         return { sequence: 1 };
       },
@@ -106,7 +116,7 @@ test("the broker records either choice withdrawn at commit without recording a d
     assert.equal(committed, null);
     assert.equal(await broker.observeDelivery(result.attempt), "unverified");
     assert.deepEqual(db.prepare("SELECT outcome FROM prototype_approval_audit ORDER BY id").all()
-      .map(row => row.outcome), ["claimed", "dispatching", "choice-withdrawn"]);
+      .map(row => row.outcome), ["choice-withdrawn"]);
   }
 });
 
@@ -116,7 +126,7 @@ function fixture(t, overrides = {}) {
   const calls = [];
   const adapter = {
     readPending: async () => pending,
-    dispatchIfCurrent: async (command) => { calls.push(command); return { sequence: 0 }; },
+    dispatchVerified: authorized(command => { calls.push(command); return { sequence: 0 }; }),
     readDelivery: async () => null,
     ...overrides,
   };
@@ -170,7 +180,9 @@ test("prototype claims a denial before a concurrent accept and preserves it acro
   const commands = [];
   const adapter = {
     async readPending() { return pending; },
-    async dispatchIfCurrent(command) {
+    async dispatchVerified(command, _context, beforeSend) {
+      const refusal = beforeSend();
+      if (refusal) return { outcome: refusal };
       commands.push(command);
       if (command.decision === "decline") {
         entered.resolve();
@@ -198,7 +210,7 @@ test("prototype claims a denial before a concurrent accept and preserves it acro
 
 test("prototype audits missing confirmation as unknown and never issues a fresh replay", async (t) => {
   for (const invalid of [{}, { sequence: -1 }, { sequence: "7" }]) {
-    const { broker, rows } = fixture(t, { dispatchIfCurrent: async () => invalid });
+    const { broker, rows } = fixture(t, { dispatchVerified: authorized(() => invalid) });
     const result = await broker.respond({ ...target, decision: "accept" });
     assert.equal(result.outcome, "dispatch-unknown");
     assert.equal((await broker.respond({ ...target, decision: "accept" })).outcome, "duplicate");
@@ -232,7 +244,7 @@ test("an unregistered claim or revoked registration cannot dispatch", async (t) 
     db, readRoles: () => granted ? bindings : [],
     adapter: {
       async readPending() { granted = false; return pending; },
-      async dispatchIfCurrent(command) { calls.push(command); return { sequence: 1 }; },
+      dispatchVerified: authorized(command => { calls.push(command); return { sequence: 1 }; }),
     },
   });
   assert.equal((await revocable.respond({ ...target, decision: "decline" })).outcome, "role-unresolved");
@@ -248,7 +260,7 @@ test("the procedural hierarchy restricts coordinators to their own workers and r
     db, readRoles: () => roles,
     adapter: {
       async readPending(exact) { return { ...pending, ...exact }; },
-      async dispatchIfCurrent(command) { calls.push(command); return { sequence: 5 }; },
+      dispatchVerified: authorized(command => { calls.push(command); return { sequence: 5 }; }),
     },
   });
   const subordinate = { ...target, threadId: "worker", claimedActor: target.threadId, decision: "decline" };
@@ -292,7 +304,7 @@ function nativeApprovalFixture(t) {
   const cookie = "disposable-cookie";
   const card = {
     id: "card", type: "approval_request", status: "waiting", threadId: target.threadId,
-    requestId: target.requestId, requestKind: "command", nodeId: "node",
+    requestId: target.requestId, requestKind: "command", nodeId: "node", updatedAt: cardUpdatedAt,
   };
   const fixture = {
     environmentId: target.environmentId,
@@ -302,6 +314,9 @@ function nativeApprovalFixture(t) {
       turnItems: [card],
     },
     dropProjection: false,
+    dropReceipt: false,
+    onTicket: () => {},
+    onDispatch: () => {},
   };
   const requests = [];
   const frames = [];
@@ -322,8 +337,18 @@ function nativeApprovalFixture(t) {
         queueMicrotask(() => this.onclose?.());
         return;
       }
-      const value = frame.tag === "server.getConfig"
-        ? { environment: { environmentId: fixture.environmentId } } : fixture.projection;
+      let value;
+      if (frame.tag === "server.getConfig") value = { environment: { environmentId: fixture.environmentId } };
+      else if (frame.tag === "orchestration.getThreadProjection") value = fixture.projection;
+      else {
+        assert.equal(frame.tag, "orchestration.dispatchCommand");
+        fixture.onDispatch(frame.payload);
+        if (fixture.dropReceipt) {
+          queueMicrotask(() => this.onclose?.());
+          return;
+        }
+        value = { sequence: 17 };
+      }
       queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
         _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value },
       }) }));
@@ -332,6 +357,7 @@ function nativeApprovalFixture(t) {
   };
   const adapter = localT3ApprovalAdapter({ cookie, request: async (url, options) => {
     requests.push(url.pathname);
+    fixture.onTicket(requests.length);
     assert.equal(url.origin, "http://127.0.0.1:3773");
     assert.equal(options.headers.cookie, cookie);
     assert.equal(options.method, "POST");
@@ -341,26 +367,102 @@ function nativeApprovalFixture(t) {
   return { adapter, fixture, requests, frames, sockets, card, cookie };
 }
 
-test("the loopback adapter verifies environment and approval card on the same native socket", async (t) => {
-  const { adapter, requests, frames, sockets, cookie } = nativeApprovalFixture(t);
+for (const decision of ["accept", "decline"]) {
+  test(`native ${decision} verifies the final card and dispatches on the same socket`, async (t) => {
+    const { adapter, fixture, requests, frames, sockets, cookie, card } = nativeApprovalFixture(t);
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    card.options = [{ decision, label: "Current choice" }];
+    const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
+    fixture.onDispatch = command => {
+      const claim = db.prepare("SELECT attempt,decision FROM prototype_approval_audit WHERE outcome='claimed'").get();
+      assert.equal(claim.attempt, command.commandId);
+      assert.equal(claim.decision, decision);
+    };
+    const result = await broker.respond({ ...target, decision });
+    assert.equal(result.outcome, "dispatch-recorded");
+    assert.equal(result.sequence, 17);
+    assert.equal(requests.length, 2);
+    const reads = [["server.getConfig", {}], ["orchestration.getThreadProjection", { threadId: target.threadId }]];
+    assert.deepEqual(frames.map(({ frame }) => [frame.tag, frame.payload]), [...reads, ...reads,
+      ["orchestration.dispatchCommand", {
+        type: "runtime-request.respond", commandId: result.attempt, threadId: target.threadId,
+        requestId: target.requestId, decision,
+      }]]);
+    assert.equal(sockets.length, 2);
+    assert.deepEqual(frames.map(({ socket }) => sockets.indexOf(socket)), [0, 0, 1, 1, 1]);
+    assert.ok(sockets.every(socket => socket.closed));
+    assert.equal(await broker.observeDelivery(result.attempt), "unverified");
+    assert.ok(!JSON.stringify(db.prepare("SELECT * FROM prototype_approval_audit").all()).includes(cookie));
+  });
+}
+
+test("changes on the final native socket never claim or send", async (t) => {
+  const { adapter, fixture, frames, card } = nativeApprovalFixture(t);
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
-  const result = await broker.respond({ ...target, decision: "decline" });
-  assert.equal(result.outcome, "environment-binding-unavailable");
-  assert.deepEqual(requests, ["/api/auth/websocket-ticket/rpc"]);
-  assert.deepEqual(frames.map(({ frame }) => [frame.tag, frame.payload]), [
-    ["server.getConfig", {}], ["orchestration.getThreadProjection", { threadId: target.threadId }],
-  ]);
-  assert.equal(sockets.length, 1);
-  assert.ok(frames.every(({ socket }) => socket === sockets[0]));
-  assert.equal(sockets[0].closed, true);
-  assert.equal(await broker.observeDelivery(result.attempt), "unverified");
-  assert.ok(!JSON.stringify(db.prepare("SELECT * FROM prototype_approval_audit").all()).includes(cookie));
+  for (const [change, expected] of [
+    [() => { fixture.environmentId = "foreign"; }, "approval-changed"],
+    [() => { card.options = [{ decision: "decline" }]; }, "choice-withdrawn"],
+    [() => { card.prompt = "Changed request details"; }, "approval-changed"],
+    [() => { card.updatedAt = "2026-11-21T12:00:03.000Z"; }, "approval-changed"],
+    [() => { fixture.projection.runtimeRequests[0].createdAt = "2026-11-21T12:00:02.000Z"; }, "approval-changed"],
+  ]) {
+    fixture.environmentId = target.environmentId;
+    card.options = [{ decision: "accept" }];
+    card.prompt = "Initial request details";
+    card.updatedAt = cardUpdatedAt;
+    fixture.projection.runtimeRequests[0].createdAt = createdAt;
+    let tickets = 0;
+    fixture.onTicket = () => { if (++tickets === 2) change(); };
+    const result = await broker.respond({ ...target, decision: "accept" });
+    assert.equal(result.outcome, expected);
+    assert.equal(result.attempt, null);
+  }
+  assert.equal(db.prepare("SELECT count(*) AS count FROM prototype_approval_observations").get().count, 0);
+  assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
+});
+
+test("native recovery retries a lost preflight and reconciles a lost receipt without replay", async (t) => {
+  const { adapter, fixture, frames, card } = nativeApprovalFixture(t);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
+  const respond = () => broker.respond({ ...target, decision: "decline" });
+  const sends = () => frames.filter(({ frame }) => frame.tag === "orchestration.dispatchCommand").length;
+  fixture.onTicket = count => { if (count === 2) fixture.dropProjection = true; };
+  assert.equal((await respond()).outcome, "preflight-unavailable");
+  assert.equal(sends(), 0);
+  fixture.dropProjection = false;
+  fixture.dropReceipt = true;
+  const result = await respond();
+  assert.equal(result.outcome, "dispatch-unknown");
+  assert.equal(sends(), 1);
+  const retry = await createApprovalPrototype({ db, readRoles: () => bindings, adapter })
+    .respond({ ...target, decision: "accept" });
+  assert.equal(retry.outcome, "duplicate");
+  assert.equal(retry.attempt, result.attempt);
+  const inspect = () => broker.inspect({ claimedActor: target.claimedActor, attempt: result.attempt });
+  assert.equal((await inspect()).requestState, "pending");
+  const request = fixture.projection.runtimeRequests[0];
+  request.status = "resolved";
+  card.status = "resolved";
+  request.decision = "decline";
+  assert.deepEqual(await inspect(), {
+    attempt: result.attempt, outcome: "dispatch-unknown", sequence: null, requestState: "same-decision-observed",
+  });
+  request.decision = "accept";
+  assert.equal((await inspect()).requestState, "different-decision-observed");
+  request.createdAt = "2026-11-21T12:00:04.000Z";
+  assert.equal((await inspect()).requestState, "unverified");
+  assert.deepEqual(await broker.inspect({ claimedActor: "someone-else", attempt: result.attempt }),
+    { outcome: "attempt-unavailable" });
+  assert.equal(sends(), 1);
 });
 
 test("role failures before and after preflight audit the exact attempted decision without dispatch", async (t) => {
-  for (const failsAt of [1, 2]) {
+  for (const failsAt of [1, 2, 3]) {
     const db = new DatabaseSync(":memory:");
     t.after(() => db.close());
     let reads = 0;
@@ -373,12 +475,12 @@ test("role failures before and after preflight audit the exact attempted decisio
       },
       adapter: {
         async readPending() { preflights++; return pending; },
-        async dispatchIfCurrent() { assert.fail("role errors must never dispatch"); },
+        dispatchVerified: authorized(() => assert.fail("role errors must never dispatch")),
       },
     });
     const refusal = await broker.respond({ ...target, decision: "decline" });
     assert.equal(refusal.outcome, "roles-unavailable");
-    assert.equal(preflights, failsAt - 1);
+    assert.equal(preflights, failsAt === 1 ? 0 : 1);
     const rows = db.prepare("SELECT claimed_actor, target, decision, outcome FROM prototype_approval_audit").all();
     assert.deepEqual(rows.map(Object.values), [[
       target.claimedActor, JSON.stringify([target.environmentId, target.projectId, target.threadId, target.requestId]),
@@ -500,9 +602,11 @@ test("only the exact native approval item's options can authorize a decision bef
   assert.deepEqual(outcomes(), [
     "not-actionable", "not-actionable", "decision-unavailable", "decision-unavailable", "decision-unavailable",
   ]);
-  assert.equal((await respond("decline")).outcome, "environment-binding-unavailable");
-  assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
-  assert.ok(!outcomes().includes("claimed"));
+  assert.equal((await respond("decline")).outcome, "dispatch-recorded");
+  const sends = frames.filter(({ frame }) => frame.tag === "orchestration.dispatchCommand");
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].frame.payload.decision, "decline");
+  assert.equal(outcomes().filter(outcome => outcome === "claimed").length, 1);
 });
 
 test("loopback preflight refuses shared IDs on a foreign socket and never reconnects after a loss", async (t) => {
@@ -512,10 +616,9 @@ test("loopback preflight refuses shared IDs on a foreign socket and never reconn
   assert.deepEqual(frames.map(({ frame }) => frame.tag), ["server.getConfig"]);
   fixture.environmentId = target.environmentId;
   fixture.dropProjection = true;
-  await assert.rejects(adapter.readPending(target), /could not verify/);
+  await assert.rejects(adapter.readPending(target), /RPC did not complete/);
   assert.equal(sockets.length, 2);
   assert.ok(sockets.every(socket => socket.closed));
-  assert.equal(adapter.dispatchIfCurrent, undefined);
 });
 
 test("serve and respond reject an overlong DESK_DATA socket path without creating a truncated socket", (t) => {
@@ -570,18 +673,18 @@ test("broker accepts a 107-byte pathname and rejects a 108-byte multibyte pathna
   assert.deepEqual(await sendApproval(valid, {}), { outcome: "fixture" });
 });
 
-test("prototype scopes both role reads to the request environment", async t => {
+test("prototype scopes all role reads to the request environment", async t => {
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
   const seen = [];
   const broker = createApprovalPrototype({ db, readRoles(environmentId) { seen.push(environmentId); return environmentId === target.environmentId ? bindings : []; },
-    adapter: { async readPending() { return pending; }, async dispatchIfCurrent() { return { sequence: 1 }; } } });
+    adapter: { async readPending() { return pending; }, dispatchVerified: authorized(() => ({ sequence: 1 })) } });
   assert.equal((await broker.respond({ ...target, decision: "accept" })).outcome, "dispatch-recorded");
-  assert.deepEqual(seen, [target.environmentId, target.environmentId]);
+  assert.deepEqual(seen, [target.environmentId, target.environmentId, target.environmentId]);
 });
 
 test("a transport declaration and an unconditional operation cannot authorize a claim", async (t) => {
   const { broker, calls, rows } = fixture(t, {
-    dispatchIfCurrent: undefined,
+    dispatchVerified: undefined,
     environmentBoundDispatch: true,
     dispatch() { assert.fail("unconditional dispatch must not be called"); },
   });

@@ -1,7 +1,13 @@
 // The owner credential is sent only to the fixed local T3 service.
 const t3 = new URL("http://127.0.0.1:3773");
 
-function readApprovalSocket(url, target, timeoutMs) {
+export function offersApprovalDecision(options, decision) {
+  return (decision === "accept" || decision === "decline") &&
+    (options === undefined ||
+      (Array.isArray(options) && options.some(option => option?.decision === decision)));
+}
+
+function approvalSocketExchange(url, target, timeoutMs, onApproval) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     const timer = setTimeout(() => fail(), timeoutMs);
@@ -13,13 +19,13 @@ function readApprovalSocket(url, target, timeoutMs) {
       settled = true;
       clearTimeout(timer);
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
-      socket.close();
+      try { socket.close(); } catch {}
       if (error) reject(error);
       else resolve(result);
     }
 
     function fail() {
-      finish(new Error("T3 could not verify the pending approval."));
+      finish(new Error("T3 approval RPC did not complete."));
     }
 
     function send(id, tag, payload) {
@@ -51,7 +57,15 @@ function readApprovalSocket(url, target, timeoutMs) {
             send("2", "orchestration.getThreadProjection", { threadId: target.threadId });
           } else if (phase === "projection" && id === "2") {
             if (frame.exit?._tag !== "Success") return fail();
-            return finish(null, matchApproval(frame.exit.value, target));
+            const approval = matchApproval(frame.exit.value, target);
+            if (!onApproval) return finish(null, approval);
+            const next = onApproval(approval);
+            if (!next.command) return finish(null, next);
+            phase = "decision";
+            send("3", "orchestration.dispatchCommand", next.command);
+          } else if (phase === "decision" && id === "3") {
+            if (frame.exit?._tag !== "Success") return fail();
+            return finish(null, frame.exit.value);
           }
         }
       } catch {
@@ -73,35 +87,73 @@ function matchApproval(projection, { environmentId, projectId, threadId, request
   const cards = projection.turnItems.filter((item) => item?.type === "approval_request" &&
     item.threadId === threadId && item.requestId === requestId &&
     item.nodeId === request.nodeId && item.requestKind === request.kind);
-  if (cards.length !== 1 || cards[0].status !== "waiting" ||
-      typeof cards[0].id !== "string" || !cards[0].id) return null;
+  if (cards.length !== 1 || typeof cards[0].id !== "string" || !cards[0].id) return null;
   return {
     environmentId, projectId, threadId, requestId, nodeId: request.nodeId, itemId: cards[0].id,
     kind: request.kind, status: request.status, responseCapability: request.responseCapability,
+    cardStatus: cards[0].status, cardUpdatedAt: cards[0].updatedAt,
+    createdAt: request.createdAt, decision: request.decision,
     options: cards[0].options,
+    cardContent: JSON.stringify([cards[0].prompt, cards[0].reason, cards[0].appName, cards[0].options]),
   };
 }
 
+function sameApproval(approval, expected) {
+  return approval && typeof expected.createdAt === "string" &&
+    approval.nodeId === expected.nodeId && approval.itemId === expected.itemId &&
+    approval.kind === expected.kind && approval.createdAt === expected.createdAt;
+}
+
 export function localT3ApprovalAdapter({ cookie, request = fetch, timeoutMs = 6000 }) {
+  async function openApproval(target, onApproval) {
+    const response = await request(new URL("/api/auth/websocket-ticket/rpc", t3), {
+      method: "POST",
+      headers: { cookie, "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
+      body: "{}",
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) throw new Error("T3 approval RPC did not complete.");
+    const { ticket } = await response.json();
+    if (typeof ticket !== "string" || !ticket) throw new Error("T3 did not issue an RPC ticket.");
+    const url = new URL("/ws", t3);
+    url.protocol = "ws:";
+    url.searchParams.set("wsTicket", ticket);
+    url.searchParams.set("orchestrationProtocol", "2");
+    return approvalSocketExchange(url, target, timeoutMs, onApproval);
+  }
+
   return {
     async readPending(target) {
-      const response = await request(new URL("/api/auth/websocket-ticket/rpc", t3), {
-        method: "POST",
-        headers: { cookie, "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
-        body: "{}",
-        redirect: "error",
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      if (!response.ok) throw new Error("T3 could not verify the pending approval.");
-      const { ticket } = await response.json();
-      if (typeof ticket !== "string" || !ticket) throw new Error("T3 did not issue an RPC ticket.");
-      const url = new URL("/ws", t3);
-      url.protocol = "ws:";
-      url.searchParams.set("wsTicket", ticket);
-      url.searchParams.set("orchestrationProtocol", "2");
-      return readApprovalSocket(url, target, timeoutMs);
+      const approval = await openApproval(target);
+      return approval?.cardStatus === "waiting" ? approval : null;
     },
-    // The native command cannot require the observed choice at commit.
+    async dispatchVerified(command, expected, beforeSend) {
+      if (command.type !== "runtime-request.respond" || command.threadId !== expected.threadId ||
+          command.requestId !== expected.requestId || command.decision !== expected.decision ||
+          typeof expected.cardUpdatedAt !== "string" ||
+          !offersApprovalDecision(expected.options, command.decision))
+        return { outcome: "approval-changed" };
+      const response = await openApproval(expected, current => {
+        if (!sameApproval(current, expected) || current.status !== "pending" ||
+            current.cardStatus !== "waiting" || current.responseCapability?.type !== "live" ||
+            current.responseCapability.providerSessionId !== expected.providerSessionId)
+          return { outcome: "approval-changed" };
+        if (!offersApprovalDecision(current.options, command.decision))
+          return { outcome: "choice-withdrawn" };
+        if (current.cardUpdatedAt !== expected.cardUpdatedAt || current.cardContent !== expected.cardContent)
+          return { outcome: "approval-changed" };
+        // Recheck scope and write the durable claim synchronously on the same
+        // socket turn as the send. Native T3 checks pending state at dispatch.
+        const refusal = beforeSend();
+        return refusal ? { outcome: refusal } : { command };
+      });
+      return response ?? { outcome: "approval-changed" };
+    },
+    async readDecision(expected) {
+      const approval = await openApproval(expected);
+      return sameApproval(approval, expected) ? approval : null;
+    },
     readDelivery: async () => null,
   };
 }
