@@ -12,6 +12,8 @@ const baseline = new Map([
   ["packages/contracts/src/auth.ts", "132cc7322337b3a8f03e3a9e2d0cdc324707ba2c"],
   ["packages/contracts/src/baseSchemas.ts", "7b000a4a22edc7930794d315b699c488cd7fed09"],
   ["packages/contracts/src/clientRpcPermissions.ts", "0b6164871a0ad22f652cb7524d031e913782e2ec"],
+  ["packages/contracts/src/environment.ts", "b1b014cbc1312f56c5a2b4488cdbd9906bb14884"],
+  ["packages/contracts/src/environmentHttp.ts", "8b8cc6b97e2c1bc9b113e9d7076a243a0c83b9d4"],
   ["packages/contracts/src/orchestrationV2.ts", "39543e9a5f261754dafd552148fe759ff9b8edbc"],
   ["packages/contracts/src/providerPolicy.ts", "1b94f43aabd5c621fa584f6ab76e13e65e3c4d29"],
   ["packages/contracts/src/rpc.ts", "d4206b74f2f5718d85e4a705b3a1a32c8c372eea"],

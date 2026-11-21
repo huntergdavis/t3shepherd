@@ -18,6 +18,8 @@ test("upgrade source check refuses missing provenance and flags changed contract
     "packages/contracts/src/clientRpcPermissions.ts",
     "packages/contracts/src/auth.ts",
     "packages/contracts/src/baseSchemas.ts",
+    "packages/contracts/src/environment.ts",
+    "packages/contracts/src/environmentHttp.ts",
     "packages/contracts/src/providerPolicy.ts",
   ];
   for (const path of [...individuallyCheckedSources, "packages/contracts/src/orchestrationV2.ts", "packages/contracts/src/rpc.ts",
