@@ -29,12 +29,13 @@ let issueCache = {};
 const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
+const roleRenderers = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
-function coordinatorBindings(roles) {
+function roleBindings(roles) {
   if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
-  return JSON.stringify(roles.filter((r) => r.role.toLowerCase() === "coordinator")
-    .map((r) => [r.project, r.thread ?? null]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+  return JSON.stringify(roles.map((r) => [r.project, r.role.toLowerCase(), r.thread ?? null])
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 }
 function invalidateNativeQuestions() {
   boundaryVerified = false;
@@ -69,7 +70,9 @@ function endBoundaryRead(ticket, next) {
     invalidateNativeQuestions();
     return;
   }
+  const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
   state.desk.roles = candidate.next.desk.roles;
+  if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
 }
@@ -1177,6 +1180,45 @@ function workspaceUsageLabel(usage) {
   if (usage.pending) return "Calculating workspace disk use…";
   return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
 }
+function startStatusPolling(generation, view, update = () => {}) {
+  let statusSequence = 0;
+  clearInterval(hostTimer);
+  hostTimer = setInterval(async () => {
+    const request = ++statusSequence;
+    const boundaryAtStart = nextBoundaryRead;
+    try {
+      const next = await api("/desk/api/status");
+      if (generation !== version || request !== statusSequence || boundaryAtStart !== nextBoundaryRead || scope()[0] !== view) return;
+      if (typeof next.environmentId !== "string" || !next.environmentId.trim() || next.environmentId !== state.env.environmentId) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
+        return;
+      }
+      if (!boundaryVerified || roleBindings(next.roles) === null || roleBindings(next.roles) !== roleBindings(state.desk.roles)) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
+        return;
+      }
+      update(next);
+    } catch (error) {
+      if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view && [401, 403, 503].includes(error.status)) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
+      }
+      // Keep the last sample and its timestamp visible on other failures.
+    }
+  }, 15000);
+  hostTimer?.unref?.();
+}
 function projects(selected) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
@@ -1193,44 +1235,11 @@ function projects(selected) {
   hostPanel.append(tag("p", host.name), hostGrid);
   content.append(hostPanel);
   const generation = version;
-  let statusSequence = 0;
-  clearInterval(hostTimer);
-  hostTimer = setInterval(async () => {
-    const request = ++statusSequence;
-    const boundaryAtStart = nextBoundaryRead;
-    try {
-      const next = await api("/desk/api/status");
-      if (generation !== version || request !== statusSequence || boundaryAtStart !== nextBoundaryRead || scope()[0] !== "projects") return;
-      if (typeof next.environmentId !== "string" || !next.environmentId.trim() || next.environmentId !== state.env.environmentId) {
-        shellDirty = true;
-        shellBoundaryCheckNeeded = true;
-        ++nextBoundaryRead;
-        invalidateNativeQuestions();
-        scheduleShellRefresh();
-        return;
-      }
-      if (boundaryAtStart === nextBoundaryRead && (coordinatorBindings(next.roles) === null || coordinatorBindings(next.roles) !== coordinatorBindings(state.desk.roles))) {
-        shellDirty = true;
-        shellBoundaryCheckNeeded = true;
-        ++nextBoundaryRead;
-        invalidateNativeQuestions();
-        scheduleShellRefresh();
-        return;
-      }
-      updateHost(next.host);
-      for (const [dir, nodes] of usageNodes)
-        for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
-    } catch (error) {
-      if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === "projects" && [401, 403, 503].includes(error.status)) {
-        shellDirty = true;
-        shellBoundaryCheckNeeded = true;
-        ++nextBoundaryRead;
-        invalidateNativeQuestions();
-        scheduleShellRefresh();
-      }
-      // Keep the last sample and its timestamp visible on other failures.
-    }
-  }, 15000);
+  startStatusPolling(generation, "projects", (next) => {
+    updateHost(next.host);
+    for (const [dir, nodes] of usageNodes)
+      for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
+  });
   const providers = accordion("providers", "Providers", true);
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
@@ -1320,8 +1329,12 @@ function projects(selected) {
     const aliases = [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1), p.repositoryIdentity?.name].filter((value) => typeof value === "string" && value.trim()))];
     memorySearch(projectMemory, aliases);
     agents.append(tag("p", ts.length + " threads · " + ts.filter((t) => t.activeRunId).length + " running", "meta"), row(link("Inbox — all threads", h("inbox"))));
-    for (const r of state.desk.roles.filter((r) => r.project === p.id))
-      agents.append(
+    const roleRows = tag("div");
+    agents.append(roleRows);
+    function renderRoleRows() {
+      const active = document.activeElement;
+      const focusedHref = roleRows.contains(active) && active?.matches?.("a") ? active.getAttribute("href") : null;
+      roleRows.replaceChildren(...state.desk.roles.filter((r) => r.project === p.id).map((r) =>
         row(
           tag("strong", r.role),
           link(
@@ -1331,7 +1344,11 @@ function projects(selected) {
           tag("small", modelDescription(ts.find((t) => t.id === r.thread)), "meta"),
           ...(selected && r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
         ),
-      );
+      ));
+      if (focusedHref) ([...roleRows.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedHref) || agents.querySelector("summary"))?.focus();
+    }
+    renderRoleRows();
+    roleRenderers.add(renderRoleRows);
     if (ts.length) {
       const role = input("Role, e.g. Coordinator");
       const select = tag("select");
@@ -1357,6 +1374,10 @@ function projects(selected) {
         ),
       );
     }
+    const setup = tag("div");
+    agents.append(setup);
+    function renderRoleSetup() {
+    setup.replaceChildren();
     const modelSelection = p.defaultModelSelection || ts[0]?.modelSelection;
     const slots = [
       "Coordinator",
@@ -1375,9 +1396,10 @@ function projects(selected) {
         ),
     );
     if (missing.length && modelSelection) {
-      agents.append(
+      setup.append(
         action("Set up missing team roles", async () => {
           for (const role of missing) {
+            if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
             const seed = await crypto.subtle.digest(
               "SHA-256",
               new TextEncoder().encode(p.id + "/" + role),
@@ -1409,13 +1431,16 @@ function projects(selected) {
         }),
       );
     } else if (missing.length) {
-      agents.append(
+      setup.append(
         tag(
           "small",
           "Choose a default project model in T3 to set up the team.",
         ),
       );
     }
+    }
+    renderRoleSetup();
+    roleRenderers.add(renderRoleSetup);
     for (const t of ts) {
       agents.append(
         row(
@@ -1836,6 +1861,7 @@ async function refresh(snapshot) {
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();
+    roleRenderers.clear();
     if (directTicket) { endBoundaryRead(directTicket, next); directTicket = null; }
     navBar(view);
     content.replaceChildren();
@@ -1870,9 +1896,12 @@ async function refresh(snapshot) {
             if (generation === version) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
           });
     }
-    if (view === "questions") return await questionView(id, generation);
+    if (view === "questions") {
+      startStatusPolling(generation, "questions");
+      return await questionView(id, generation);
+    }
     let issueUpdate;
-    if (state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
+    if (view !== "play" && state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
       const cache = issueCache;
       cache.load ??= ownerIssues()
         .catch((e) => ({ entries: [], errors: [e.message] }))
@@ -1952,6 +1981,8 @@ async function refresh(snapshot) {
   }
 }
 window.addEventListener("hashchange", () => refresh());
+window.addEventListener("pagehide", () => { clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pageshow", (event) => { if (event.persisted) refresh(); });
 for (const event of ["input", "change", "focusout"])
   window.addEventListener(event, () => scheduleShellRefresh());
 refresh();

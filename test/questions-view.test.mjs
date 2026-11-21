@@ -105,6 +105,7 @@ async function mountQuestions(t, hash = "#questions/project") {
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
   t.after(() => {
+    events.get("pagehide")?.();
     delete globalThis.document;
     delete globalThis.location;
     delete globalThis.window;
@@ -1083,6 +1084,54 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
+});
+
+for (const route of ["#questions/project", "#questions"]) {
+  for (const inFlight of [false, true]) {
+    test(`${route} revalidates Coordinator changes ${inFlight ? "during" : "before"} a decision`, async (t) => {
+      const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+      const status = Promise.withResolvers(), claim = Promise.withResolvers();
+      const view = await mountShellList(t, route, undefined, {
+        roles, decisionFixture: decisionIssue(1, "Question decision"), getStatus: () => status.promise,
+        holdDecisionClaim: inFlight ? claim.promise : undefined,
+        getWork: (tag, project) => projectWorkPage(project, tag),
+      });
+      await settle();
+      await findControl(view.content, "Review decision").onclick();
+      const draft = view.content.querySelector("textarea");
+      draft.value = "keep draft";
+      const submit = findControl(view.content, "Submit answer");
+      const pending = inFlight ? submit.onclick() : null;
+      await settle();
+      await view.tick(15000);
+      roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+      status.resolve(Response.json({ environmentId: "fixture", roles, host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+      await settle();
+      assert.equal(submit.disabled, true);
+      assert.equal(draft.value, "keep draft");
+      if (inFlight) { claim.resolve(); await pending; } else await submit.onclick();
+      assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(item.tag)).length, 0);
+      await settle();
+      await settle();
+      await view.tick(1);
+    });
+  }
+}
+
+test("Projects updates role links after an equal-sequence status binding change", async (t) => {
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+  const status = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, { roles, getStatus: () => status.promise });
+  const links = () => [...view.content.descendants()].filter((node) => node.tag === "a").map((node) => node.href);
+  assert.ok(links().includes("#workspace/original"));
+  await view.tick(15000);
+  roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+  status.resolve(Response.json({ environmentId: "fixture", roles, host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+  await settle();
+  await view.tick(500);
+  await settle();
+  assert.ok(links().includes("#workspace/replacement"));
+  assert.ok(!links().includes("#workspace/original"));
 });
 
 for (const inFlight of [false, true]) {
