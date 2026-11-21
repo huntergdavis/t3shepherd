@@ -51,6 +51,7 @@ function fixture(t, overrides = {}) {
   t.after(() => db.close());
   const calls = [];
   const adapter = {
+    environmentBoundDispatch: true,
     readPending: async () => pending,
     dispatch: async (command) => { calls.push(command); return { sequence: 0 }; },
     readDelivery: async () => null,
@@ -105,6 +106,7 @@ test("prototype claims a denial before a concurrent accept and preserves it acro
   const entered = Promise.withResolvers();
   const commands = [];
   const adapter = {
+    environmentBoundDispatch: true,
     async readPending() { return pending; },
     async dispatch(command) {
       commands.push(command);
@@ -183,6 +185,7 @@ test("the procedural hierarchy restricts coordinators to their own workers and r
   const broker = createApprovalPrototype({
     db, readRoles: () => roles,
     adapter: {
+      environmentBoundDispatch: true,
       async readPending(exact) { return { ...pending, ...exact }; },
       async dispatch(command) { calls.push(command); return { sequence: 5 }; },
     },
@@ -503,7 +506,14 @@ test("prototype scopes both role reads to the request environment", async t => {
   const db = new DatabaseSync(":memory:"); t.after(() => db.close());
   const seen = [];
   const broker = createApprovalPrototype({ db, readRoles(environmentId) { seen.push(environmentId); return environmentId === target.environmentId ? bindings : []; },
-    adapter: { async readPending() { return pending; }, async dispatch() { return { sequence: 1 }; } } });
+    adapter: { environmentBoundDispatch: true, async readPending() { return pending; }, async dispatch() { return { sequence: 1 }; } } });
   assert.equal((await broker.respond({ ...target, decision: "accept" })).outcome, "dispatch-recorded");
   assert.deepEqual(seen, [target.environmentId, target.environmentId]);
+});
+
+test("an adapter without explicit environment-binding capability cannot claim or dispatch", async (t) => {
+  const { broker, calls, rows } = fixture(t, { environmentBoundDispatch: undefined });
+  assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "environment-binding-unavailable");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(rows().map(({ outcome }) => outcome), ["environment-binding-unavailable"]);
 });

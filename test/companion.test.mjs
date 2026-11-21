@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
@@ -9,6 +9,74 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { requestsFor } from "../public/t3.js";
+
+test("server recovers an old interrupted evidence backfill once and preserves later clears", async () => {
+  const dir = await mkdtemp(path.join(process.cwd(), ".migration-integration-"));
+  const database = path.join(dir, "roles.db");
+  const original = new DatabaseSync(database);
+  original.exec(`CREATE TABLE decisions(issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER,
+    content TEXT, delivery_started INTEGER NOT NULL DEFAULT 0, marker_seen INTEGER NOT NULL DEFAULT 0,
+    claim_version INTEGER NOT NULL DEFAULT 0);
+    INSERT INTO decisions VALUES('old-crash','old',NULL,NULL,'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,0,4);
+    INSERT INTO decisions VALUES('later-clear','old',NULL,NULL,'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',0,0,4);`);
+  original.close();
+  // cb9d037 performed these same two statements as separate autocommits.
+  // Kill the old process after its first statement, before its backfill.
+  const old = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('ALTER TABLE decisions ADD COLUMN evidence_pending INTEGER NOT NULL DEFAULT 0');
+    process.kill(process.pid, 'SIGKILL');
+    db.exec('UPDATE decisions SET evidence_pending=1');
+  `, database]);
+  assert.equal(old.signal, "SIGKILL");
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(req.url === "/api/auth/session" ? { authenticated: true, permissions: ["access:write"] } : { environmentId: "fixture" }));
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const reserve = http.createServer();
+  reserve.listen(0, "127.0.0.1");
+  await once(reserve, "listening");
+  const port = reserve.address().port;
+  await new Promise((resolve) => reserve.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    for (let restart = 0; restart < 2; restart++) {
+      const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port),
+        DESK_DATA: dir, T3_URL: `http://127.0.0.1:${upstream.address().port}` }, stdio: "ignore" });
+      try {
+        let ready = false;
+        for (let n = 0; n < 100 && !ready; n++) {
+          try { ready = (await fetch(origin + "/desk/")).ok; } catch {}
+          if (!ready) await new Promise((resolve) => setTimeout(resolve, 40));
+        }
+        assert.ok(ready, "desk must start");
+        const request = (operation, fields) => fetch(origin + "/desk/api/decision/" + operation, {
+          method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" },
+          body: JSON.stringify(fields),
+        });
+        assert.equal((await (await request("read", { issue: "old-crash" })).json()).markerSeen, true);
+        assert.equal((await request("claim", { issue: "old-crash", answer: "new", markerObserved: false,
+          content: "sha256:" + "b".repeat(64) })).status, 409);
+        if (restart === 0) {
+          const db = new DatabaseSync(database);
+          db.prepare("UPDATE decisions SET evidence_pending=0 WHERE issue=?").run("later-clear");
+          db.close();
+        } else {
+          assert.equal((await (await request("read", { issue: "later-clear" })).json()).markerSeen, false);
+        }
+      } finally {
+        child.kill("SIGTERM");
+        await once(child, "exit");
+      }
+    }
+  } finally {
+    await new Promise((resolve) => upstream.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("a question keeps its originating thread and offers only pending input requests", () => {
   const thread = { id: "t", projectId: "p" };

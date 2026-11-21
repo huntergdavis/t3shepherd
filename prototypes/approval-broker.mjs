@@ -98,7 +98,7 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
       const currentRefusal = scope();
       if (currentRefusal) return record(currentRefusal);
 
-      if (adapter.environmentBoundDispatch === false)
+      if (adapter.environmentBoundDispatch !== true)
         return record("environment-binding-unavailable");
 
       // One durable claim per exact target, across concurrent callers and reopen.
