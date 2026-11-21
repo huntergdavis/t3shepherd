@@ -966,7 +966,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1063,6 +1063,11 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       }
       if (decisionFixture && ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)) {
         queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { sequence: 1 } } }) }));
+        return;
+      }
+      if (request.tag === "issues.list" && !request.payload.projectId && failGlobalPage?.(request.payload)) {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id,
+          exit: { _tag: "Failure", cause: [] } }) }));
         return;
       }
       const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
@@ -3905,4 +3910,18 @@ test("an Inbox send started before page restore remains fenced after restore", a
     held.resolve(); await sending; await settle();
     assert.deepEqual(v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
   } finally { held.resolve(); }
+});
+
+for (const fault of ["later failure", "repeat cursor", "first failure"]) test(`Projects keeps partial global issue rows on ${fault}`, async (t) => {
+  const issue = decisionIssue(1, "Known decision");
+  const v = await mountShellList(t, "#projects", undefined, {
+    getWork: projectWorkPage,
+    failGlobalPage: (payload) => fault === "first failure" || (fault === "later failure" && Boolean(payload.cursors)),
+    getGlobalWork: (_environment, request) => ({
+      entries: request.payload.cursors ? [] : [issue, issue],
+      trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: { github: "again" },
+    }),
+  });
+  for (let i = 0; i < 6; i++) await settle();
+  assert.match(v.text(v.nav), fault === "first failure" ? /Questions \(…\)/ : /Questions \(1\+\)/);
 });

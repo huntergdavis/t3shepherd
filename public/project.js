@@ -9,11 +9,17 @@ export async function ownerIssues(get = rpc) {
     seenUrls = new Set();
   let cursors;
   do {
-    const page = await get("issues.list", {
-      state: "open",
-      limit: 100,
-      ...(cursors ? { cursors } : {}),
-    });
+    let page;
+    try {
+      page = await get("issues.list", {
+        state: "open",
+        limit: 100,
+        ...(cursors ? { cursors } : {}),
+      });
+    } catch (error) {
+      errors.push(error?.message || "GitHub issue listing failed.");
+      break;
+    }
     for (const issue of page.entries) {
       if (issue.tracker !== "github" || !issue.title.startsWith(prefix)) continue;
       // The same issue may occur on multiple cursor pages. Preserve entries
@@ -34,8 +40,10 @@ export async function ownerIssues(get = rpc) {
     );
     cursors = page.nextCursors;
     const key = JSON.stringify(cursors);
-    if (cursors && Object.keys(cursors).length && seen.has(key))
-      throw new Error("Issue tracker pagination did not advance.");
+    if (cursors && Object.keys(cursors).length && seen.has(key)) {
+      errors.push("Issue tracker pagination did not advance.");
+      break;
+    }
     seen.add(key);
   } while (cursors && Object.keys(cursors).length);
   return { entries, errors };
