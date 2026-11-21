@@ -259,6 +259,8 @@ function endBoundaryRead(ticket, next) {
   state.desk.roles = candidate.next.desk.roles;
   syncNativeDepartures(candidate.next.threads, state.threads);
   state.threads = candidate.next.threads;
+  state.rawThreads = candidate.next.rawThreads;
+  state.rawProjects = candidate.next.rawProjects;
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   reconcileNativeCounts(candidate.next.threads);
@@ -1186,10 +1188,10 @@ function sourceStatus(label, source, retry) {
 }
 
 function decisionTargetValid(snapshot, project, threadId) {
-  if (!threadId || !Array.isArray(snapshot?.desk?.roles) || !Array.isArray(snapshot?.threads) || !Array.isArray(snapshot?.projects)) return false;
+  if (!threadId || !Array.isArray(snapshot?.desk?.roles) || !Array.isArray(snapshot?.rawThreads) || !Array.isArray(snapshot?.rawProjects)) return false;
   const roles = snapshot.desk.roles.filter((r) => r.project === project && r.role?.toLowerCase() === "coordinator");
-  const threads = snapshot.threads.filter((thread) => thread.id === threadId);
-  const projects = snapshot.projects.filter((entry) => entry.id === project);
+  const threads = snapshot.rawThreads.filter((thread) => thread.id === threadId);
+  const projects = snapshot.rawProjects.filter((entry) => entry.id === project);
   return roles.length === 1 && roles[0].thread === threadId && threads.length === 1 &&
     threads[0].projectId === project && !threads[0].archivedAt && projects.length === 1 && !projects[0].archivedAt;
 }
@@ -1370,8 +1372,10 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
           body: marker + "\n" + answer,
         }, requireAuthority);
       }
-      verifyReviewedContent(await issueDecision(issue));
+      const afterComment = verifyReviewedContent(await issueDecision(issue));
       requireAuthority();
+      if (!afterComment.comment)
+        throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
       await verifyTarget();
       // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
       const bytes = new Uint8Array(
@@ -1386,7 +1390,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         b.toString(16).padStart(2, "0"),
       ).join("");
       requireAuthority();
-      await dispatch({
+      const receipt = await dispatch({
         type: "message.dispatch",
         commandId: "decision-" + id,
         messageId: "owner-" + id,
@@ -1398,8 +1402,12 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         dispatchMode: { type: "queue_after_active" },
       }, requireAuthority);
       requireAuthority();
-      const { completed } = verifyReviewedContent(await issueDecision(issue));
+      if (confirmationSequence(receipt) === null)
+        throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
+      const { completed, comment: confirmedComment } = verifyReviewedContent(await issueDecision(issue));
       requireAuthority();
+      if (!confirmedComment)
+        throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
       await verifyTarget();
       await rpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
       requireAuthority();

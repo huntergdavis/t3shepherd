@@ -577,8 +577,12 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
       if (failRelease) throw new Error("Release connection lost");
       return Response.json({ released: true });
     },
-    async handleRpc(tag) {
+    async handleRpc(tag, payload) {
       writes.push(tag);
+      if (tag === "issues.comment" && !failComment) {
+        issue.comments.push({ author: { login: issue.viewer }, body: payload.body });
+        issue.commentCount = issue.comments.length;
+      }
       if (holdComment && tag === "issues.comment") await holdComment;
       if (holdDispatch && tag === "orchestration.dispatchCommand") await holdDispatch;
       if (failComment && tag === "issues.comment")
@@ -977,7 +981,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, holdDecisionClaim, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1011,7 +1015,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/desk/api/status" && getStatus) return getStatus();
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json({ answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); return Response.json({ lease: "fixture" }); }
-    if (path === "/desk/api/decision/start" && decisionFixture) return Response.json({ started: true });
+    if (path === "/desk/api/decision/start" && decisionFixture) { if (holdDecisionStart) await holdDecisionStart(); return Response.json({ started: true }); }
     if (path === "/desk/api/decision/release" && decisionFixture) return Response.json({ released: true });
     if (path === "/desk/api/role" && (holdCreate || trackRoles)) {
       const payload = JSON.parse(options.body);
@@ -1076,7 +1080,15 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
         return;
       }
       if (decisionFixture && ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)) {
-        Promise.resolve(holdDecisionWrite?.(request)).then(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { sequence: 1 } } }) }));
+        Promise.resolve().then(async () => {
+          if (request.tag === "issues.comment") {
+            const current = await (getScopedDetail?.(request.payload) ?? decisionFixture);
+            current.comments.push({ author: { login: current.viewer }, body: request.payload.body });
+            current.commentCount = current.comments.length;
+          }
+          await holdDecisionWrite?.(request);
+          this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: request.tag === "orchestration.dispatchCommand" && getDecisionDispatchReceipt ? getDecisionDispatchReceipt() : { sequence: 1 } } }) });
+        });
         return;
       }
       if (request.tag === "issues.list" && !request.payload.projectId && failGlobalPage?.(request.payload)) {
@@ -4841,3 +4853,47 @@ for (const route of ["#questions/project", "#projects/project"]) for (const [sta
   const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
   assert.deepEqual(tags, expected);
 });
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  for (const kind of ["project", "thread"]) {
+    test(`${route} blocks an active and archived duplicate ${kind} before claim`, async t => {
+      const issue = { ...decisionIssue(1, "Duplicate identity"), viewer: "owner" }, extraProjects = [];
+      const threads = [{ id: "bound", projectId: "project" }];
+      if (kind === "project") extraProjects.push({ id: "project", title: "Archived", archivedAt: createdAt });
+      else threads.push({ id: "bound", projectId: "other", archivedAt: createdAt });
+      const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, extraProjects, getDecisionThreads: () => threads });
+      await findControl(v.content, "Review decision").onclick();
+      assert.equal(findControl(v.content, "Submit answer").disabled, true);
+    });
+    for (const stage of ["claim", "start", "issues.comment", "orchestration.dispatchCommand"]) test(`${route} stops after archived duplicate ${kind} arrives during ${stage}`, async t => {
+      const issue = { ...decisionIssue(1, "Duplicate identity"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers(), extraProjects = [];
+      const threads = [{ id: "bound", projectId: "project" }];
+      const hold = () => { started.resolve(); return gate.promise; };
+      const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, extraProjects, getDecisionThreads: () => threads,
+        holdDecisionClaim: stage === "claim" ? hold : undefined, holdDecisionStart: stage === "start" ? hold : undefined, holdDecisionWrite: r => r.tag === stage ? hold() : undefined });
+      await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+      const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+      if (kind === "project") extraProjects.push({ id: "project", title: "Archived", archivedAt: createdAt });
+      else threads.push({ id: "bound", projectId: "other", archivedAt: createdAt });
+      gate.resolve(); await pending;
+      const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+      assert.deepEqual(tags, stage === "orchestration.dispatchCommand" ? ["issues.comment", "orchestration.dispatchCommand"] : stage === "issues.comment" ? ["issues.comment"] : []);
+    });
+  }
+  for (const [label, receipt, close] of [["missing", {}, false], ["negative", { sequence: -1 }, false], ["valid", { sequence: 1 }, true]]) test(`${route} ${label} dispatch receipt ${close ? "permits" : "blocks"} close`, async t => {
+    const issue = { ...decisionIssue(1, "Receipt check"), viewer: "owner" };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, getDecisionDispatchReceipt: () => receipt });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    await findControl(v.content, "Submit answer").onclick();
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.tag === "issues.setState"), close);
+  });
+  for (const stage of ["issues.comment", "orchestration.dispatchCommand"]) test(`${route} stops when saved marker is removed during ${stage}`, async t => {
+    const issue = { ...decisionIssue(1, "Withdrawn answer"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionWrite: r => { if (r.tag === stage) { started.resolve(); return gate.promise; } } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    issue.comments[0].body = "Answer withdrawn"; gate.resolve(); await pending;
+    const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+    assert.deepEqual(tags, stage === "issues.comment" ? ["issues.comment"] : ["issues.comment", "orchestration.dispatchCommand"]);
+  });
+}

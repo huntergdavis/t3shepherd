@@ -299,6 +299,8 @@ export async function readDesk({ deferQuestions = false } = {}) {
     sequence: shell.snapshotSequence,
     threads,
     projects: shell.projects.filter((p) => !p.archivedAt),
+    rawThreads: shell.threads,
+    rawProjects: shell.projects,
     desk,
     env,
     questions: questionResult?.entries || [],
