@@ -369,6 +369,7 @@ const server = http.createServer(async (req, res) => {
       return proxyWorkspace(req, res, t3, before.environmentId, async () => {
         try {
           const after = await descriptor();
+          if (res.destroyed || res.writableEnded || req.aborted) return false;
           const currentRevision = observeEnvironment(observation, after.environmentId);
           return revision !== null && before.environmentId === after.environmentId &&
             currentRevision === revision;

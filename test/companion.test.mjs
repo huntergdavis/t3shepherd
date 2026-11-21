@@ -36,6 +36,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let descriptorHook;
   let authGate;
   let documentGate;
+  let partialWorkspace;
   let cancelledWorkspaceRequests = 0;
   let upstreamConnections = 0;
   const upstream = http.createServer((req, res) => {
@@ -88,6 +89,16 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     }
     if (req.url.startsWith("/api/orchestration/threads/")) {
       res.end(JSON.stringify({ projection: { thread: { projectId: "p" } } }));
+      return;
+    }
+    if (partialWorkspace?.has(req.url)) {
+      const slot = partialWorkspace.get(req.url);
+      slot.response = res;
+      res.on("close", () => slot.closed.resolve());
+      res.writeHead(200, { "content-security-policy": "frame-ancestors 'none'", "x-frame-options": "DENY", "content-type": "text/html" });
+      res.flushHeaders();
+      res.write("partial");
+      slot.started.resolve();
       return;
     }
     if (documentGate && req.url === "/" + envId + "/thread-1") {
@@ -147,6 +158,58 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     ]) {
       const res = await fetch(origin + route);
       assert.equal(res.headers.get("content-security-policy"), policy);
+    }
+    for (const mode of ["cancelled-valid", "cancelled-failure", "active-valid"]) {
+      const cancelOld = mode !== "active-valid";
+      const aSlot = { started: Promise.withResolvers(), closed: Promise.withResolvers() };
+      const bSlot = { started: Promise.withResolvers(), closed: Promise.withResolvers() };
+      partialWorkspace = new Map([["/" + envId + "/held-old", aSlot], ["/environment-B/held-new", bSlot]]);
+      const oldDescriptor = { started: Promise.withResolvers(), release: Promise.withResolvers(), finished: Promise.withResolvers() };
+      const newDescriptor = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+      const counts = new Map();
+      descriptorHook = (captured, res) => {
+        const count = (counts.get(captured.id) || 0) + 1;
+        counts.set(captured.id, count);
+        if (count !== 2) return false;
+        const gate = captured.id === envId ? oldDescriptor : newDescriptor;
+        res.once("finish", () => gate.finished?.resolve());
+        gate.started.resolve();
+        gate.release.promise.then(() => {
+          if (gate === oldDescriptor && mode === "cancelled-failure") res.writeHead(503);
+          res.end(JSON.stringify({ environmentId: captured.id }));
+        });
+        return true;
+      };
+      backend = { id: envId, name: "Agent A" };
+      const oldResponse = Promise.withResolvers();
+      const oldRequest = http.get(origin + "/" + envId + "/held-old", oldResponse.resolve);
+      oldRequest.on("error", (error) => { if (!cancelOld) oldResponse.reject(error); });
+      await aSlot.started.promise;
+      await oldDescriptor.started.promise;
+      backend = { id: "environment-B", name: "Agent B" };
+      const newResponse = fetch(origin + "/environment-B/held-new");
+      await bSlot.started.promise;
+      await newDescriptor.started.promise;
+      if (cancelOld) {
+        oldRequest.destroy();
+        await aSlot.closed.promise; // observes cancellation at the upstream document socket
+      } else aSlot.response.end("-done");
+      oldDescriptor.release.resolve();
+      await oldDescriptor.finished.promise;
+      if (cancelOld) await new Promise((resolve) => setTimeout(resolve, 100));
+      else {
+        const response = await oldResponse.promise;
+        assert.equal(response.headers["content-security-policy"], "frame-ancestors 'none'");
+        response.resume();
+      }
+      bSlot.response.end("-done");
+      newDescriptor.release.resolve();
+      const response = await newResponse;
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("content-security-policy"), cancelOld ? "frame-ancestors 'self'" : "frame-ancestors 'none'");
+      assert.equal(await response.text(), "partial-done");
+      descriptorHook = null;
+      partialWorkspace = null;
     }
     for (const succeeds of [true, false]) {
       const started = Promise.withResolvers(), release = Promise.withResolvers(), descriptorFinished = Promise.withResolvers();
