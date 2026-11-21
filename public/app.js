@@ -105,10 +105,6 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
       project, entries: queue.entries.filter((entry) => entry.projectId === project), errors: [],
     })));
   for (const result of results) {
-    // Track completion-related evidence without letting unrelated per-project
-    // refreshes replace a separately obtained global count.
-    if (!cache.projectEvidenceRows.has(result.project) &&
-        ![...(cache.completedAt?.values() || [])].some((item) => item.project === result.project)) continue;
     if (result.errors.length || startedEvidence < (cache.acceptedEvidence.get(result.project) ?? 0)) continue;
     for (const [url, completion] of cache.completedAt || []) {
       if (completion.project === result.project && completion.evidence <= startedEvidence && !result.entries.some((entry) => entry.url === url)) {

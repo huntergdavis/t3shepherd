@@ -966,7 +966,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1073,7 +1073,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
       if (work) {
         const page = request.payload.projectId && request.tag === "issues.list" && request.payload.limit === 100
-          ? { entries: request.payload.projectId === "project" && decisionFixture && !decisionFixture.omitFromList ? [decisionFixture] : [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
+          ? { entries: request.payload.projectId === "project" && decisionFixture && !decisionFixture.omitFromList ? [decisionFixture] : [], errors: scopedDecisionPartial ? [{ message: "scoped tracker unavailable" }] : [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
           : request.payload.projectId
           ? getWork(request.tag, request.payload.projectId, environmentId)
           : getGlobalWork?.(environmentId, request) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
@@ -3288,6 +3288,7 @@ test("Projects keeps cached rows visible while a snapshot waits on the global qu
   const empty = { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
   let globalReads = 0;
   const view = await mountShellList(t, "#projects/project", undefined, {
+    scopedDecisionPartial: true,
     getGlobalWork() {
       globalReads++;
       return refresh ? globalRead.promise : empty;
@@ -3330,7 +3331,8 @@ for (const oldCountCached of [false, true]) {
     const queue = (...entries) => ({ entries, errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
     const oldQueue = queue(issue("Old environment"));
     const view = await mountShellList(t, "#projects/project", undefined, {
-      getGlobalWork(environment) {
+      scopedDecisionPartial: true,
+    getGlobalWork(environment) {
         reads.push(environment);
         return environment === "fixture"
           ? oldCountCached ? oldQueue : oldRead.promise
@@ -3374,6 +3376,7 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
   const globalReads = [];
   const scopedReads = [];
   const view = await mountShellList(t, "#projects/project", undefined, {
+    scopedDecisionPartial: true,
     getGlobalWork(environment) {
       globalReads.push(environment);
       return {
@@ -3957,5 +3960,35 @@ test("a failed bootstrap fences an older issue count across desk recovery", asyn
   } finally {
     old.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
     fresh.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+  }
+});
+
+test("independent delayed empty global after scoped confirmation", async t=>{
+ const held=Promise.withResolvers();
+ const issue=decisionIssue(1,"Confirmed by scoped read");
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue,getWork:projectWorkPage,getGlobalWork:()=>held.promise});
+ assert.match(v.text(),/Confirmed by scoped read/);
+ await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(),/Confirmed by scoped read/);
+ held.resolve({entries:[],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}});
+ for(let n=0;n<5;n++) await settle();
+ console.log("visible decision:",v.text().includes("Confirmed by scoped read"),"nav:",v.text(v.nav));
+ assert.doesNotMatch(v.text(v.nav),/Questions \(0\)/);
+});
+
+test("newer empty scoped issue list supersedes older global rows but keeps other projects", async (t) => {
+  const held = Promise.withResolvers();
+  const issue = decisionIssue(1, "Old");
+  const other = { ...decisionIssue(2, "Other"), projectId: "other" };
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    getWork: projectWorkPage, getGlobalWork: () => held.promise,
+  });
+  try {
+    await findControl(v.content, "Refresh Questions").onclick();
+    held.resolve({ entries: [issue, other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+    for (let i = 0; i < 5; i++) await settle();
+    assert.match(v.text(v.nav), /Questions \(1\)/);
+  } finally {
+    held.resolve({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
   }
 });
