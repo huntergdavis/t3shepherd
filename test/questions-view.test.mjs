@@ -532,7 +532,7 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdStart, holdBootstrap, holdComment, holdTicket, persistClaims, otherOffline, route, issueBody = "" } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdStart, holdBootstrap, holdComment, holdDispatch, holdTicket, persistClaims, otherOffline, route, issueBody = "" } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
   issue.body = issueBody;
   const issues = [issue];
@@ -576,6 +576,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
     async handleRpc(tag) {
       writes.push(tag);
       if (holdComment && tag === "issues.comment") await holdComment;
+      if (holdDispatch && tag === "orchestration.dispatchCommand") await holdDispatch;
       if (failComment && tag === "issues.comment")
         return { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "Comment rejected" } }] };
       return { _tag: "Success", value: { sequence: 42 } };
@@ -3455,7 +3456,7 @@ test("independent review: old count carrying q after newer nested absence",async
 });
 test("independent review: older global page cannot republish a decision after scoped confirmed absence",async t=>{
  const old=Promise.withResolvers(), held=Promise.withResolvers(); let reads=0;
- const issue=decisionIssue(1,"Closed decision");
+ const issue={...decisionIssue(1,"Closed decision"),viewer:"owner"};
  const page={entries:[issue],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}};
  const v=await mountShellList(t,"#projects/project",undefined,{roles:[{project:"project",role:"Coordinator",thread:"original"}],decisionFixture:issue,getWork:(tag,id)=>projectWorkPage(id,tag),getGlobalWork:()=>++reads===1?old.promise:held.promise});
  await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";
@@ -4266,7 +4267,7 @@ test("review matrix global partial with verified closed detail",async t=>{
  assert.match(v.text(v.nav),/Questions \(2\+\)/);
 });
 test("global answer keeps a known sibling omitted by partial list", async t=>{
- const a=decisionIssue(901,"Answer this"), b={...decisionIssue(902,"Unresolved sibling"),projectId:"other"};
+ const a={...decisionIssue(901,"Answer this"),viewer:"owner"}, b={...decisionIssue(902,"Unresolved sibling"),projectId:"other"};
  const v=await mountShellList(t,"#projects",undefined,{roles:[{project:"project",role:"Coordinator",thread:"original"}],decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>projectId==="project"?pg([a]):pg([],[{message:"other tracker offline"}]),getScopedDetail:()=>a});
  assert.match(v.text(v.nav),/Questions \(2\)/);
  v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);assert.match(v.text(v.content),/other tracker offline/);
@@ -4324,7 +4325,7 @@ test("countercheck two unrelated missing URL rows",async t=>{
  assert.match(v.text(v.content),/Distinct first/);assert.match(v.text(v.content),/Distinct second/);
 });
 test("countercheck scoped shared decision sends to chosen checkout",async t=>{
- const a=decisionIssue(347,"Shared"),b={...a,projectId:"other"};
+ const a={...decisionIssue(347,"Shared"),viewer:"owner"},b={...a,projectId:"other"};
  const v=await mountShellList(t,"#questions/other",undefined,{roles:[{project:"project",role:"Coordinator",thread:"alpha"},{project:"other",role:"Coordinator",thread:"bravo"}],decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg([projectId==="other"?b:a]),getScopedDetail:({projectId})=>projectId==="other"?b:a});
  await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";await findControl(v.content,"Submit answer").onclick();await settle();
  const writes=v.sockets.flatMap(s=>s.sent);assert.ok(writes.some(r=>r.tag==="issues.setState" && r.payload.projectId==="other"));assert.deepEqual(writes.filter(r=>r.tag==="orchestration.dispatchCommand").map(r=>r.payload.threadId),["bravo"]);
@@ -4650,4 +4651,42 @@ test("partial anonymous rows distinguish number and normalize label object order
     assert.equal((content.match(/#22/g) || []).length, phase < 4 ? 2 : 1);
     assert.equal((content.match(/P0/g) || []).length, phase < 4 ? 1 : 0);
   }
+});
+
+for (const [label, change] of [["setState", i => { i.viewerPermissions.setState = false; }], ["comment", i => { i.viewerPermissions.comment = false; }], ["closing state", i => { i.states = []; }]]) {
+  test(`${label} loss during start prevents every external mutation`, async t => {
+    const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+    const pending = findControl(v.content, "Submit answer").onclick();
+    while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+    change(v.issue); gate.resolve(); await pending;
+    assert.deepEqual(v.writes, []);
+  });
+}
+
+test("fresh permission loss after a comment stops dispatch and close", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdComment: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("issues.comment")) await settle();
+  v.issue.viewerPermissions.setState = false; gate.resolve(); await pending;
+  assert.deepEqual(v.writes, ["issues.comment"]);
+});
+
+test("a conflicting newer answer marker during comment stops dispatch and close", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdComment: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("issues.comment")) await settle();
+  v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nCurrent answer" },
+    { author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, ["issues.comment"]);
+});
+
+test("a conflicting newer answer marker during dispatch stops issue close", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdDispatch: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("orchestration.dispatchCommand")) await settle();
+  v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nCurrent answer" },
+    { author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, ["issues.comment", "orchestration.dispatchCommand"]);
 });

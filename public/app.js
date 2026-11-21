@@ -1226,9 +1226,6 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   const text = tag("textarea");
   text.placeholder = "Your answer";
   text.setAttribute("aria-label", "Your answer");
-  const completed =
-    detail.states.find((s) => s.closeReason === "completed") ||
-    detail.states.find((s) => s.category === "closed");
   const marker = "<!-- t3shepard-owner-answer -->";
   const previous = detail.comments.findLast(
     (m) =>
@@ -1290,16 +1287,20 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     const verifyReviewedContent = (fresh) => {
       if (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body)
         throw new Error("This decision changed. Refresh Questions and review it again.");
+      const current = fresh.detail;
+      const completed = current.states?.find((s) => s.closeReason === "completed") ||
+        current.states?.find((s) => s.category === "closed");
+      if (!current.viewer || current.viewer !== detail.viewer || !current.viewerPermissions?.comment ||
+          !current.viewerPermissions?.setState || !completed?.name)
+        throw new Error("This issue requires current write access and a supported closing state.");
+      const comments = (current.comments || []).filter((m) => m.author?.login === current.viewer && m.body?.startsWith(marker + "\n"));
+      if (comments.some((m) => m.body.slice(marker.length + 1) !== answer))
+        throw new Error("The GitHub answer differs from the saved decision. Review the issue before continuing.");
+      return { completed, comment: comments.at(-1) };
     };
     const beforeClaim = await issueDecision(issue);
     requireAuthority();
     verifyReviewedContent(beforeClaim);
-    if (
-      !detail.viewerPermissions.comment ||
-      !detail.viewerPermissions.setState ||
-      !completed
-    )
-      throw new Error("This issue requires write access.");
     const key = ref(issue);
     let lease;
     try {
@@ -1331,17 +1332,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       requireAuthority();
       const afterStart = await issueDecision(issue);
       requireAuthority();
-      verifyReviewedContent(afterStart);
-      const comment = afterStart.detail.comments.findLast(
-        (m) =>
-          afterStart.detail.viewer &&
-          m.author?.login === afterStart.detail.viewer &&
-          m.body.startsWith(marker + "\n"),
-      );
-      if (comment && comment.body.slice(marker.length + 1) !== recorded)
-        throw new Error(
-          "The GitHub answer differs from the saved decision. Review the issue before continuing.",
-        );
+      const { comment } = verifyReviewedContent(afterStart);
       if (!comment) {
         requireAuthority();
         await rpc("issues.comment", {
@@ -1376,7 +1367,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         dispatchMode: { type: "queue_after_active" },
       }, requireAuthority);
       requireAuthority();
-      verifyReviewedContent(await issueDecision(issue));
+      const { completed } = verifyReviewedContent(await issueDecision(issue));
       requireAuthority();
       await rpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
       requireAuthority();
