@@ -1216,7 +1216,7 @@ test("a new shell summary cannot resurrect a completed request still present in 
   let requests = [q];
   let fail = false;
   const view = await mountShellList(t, "#projects/project", undefined, {
-    pendingRequest: q, decisionFixture: decisionIssue(1, "Unused"),
+    pendingRequest: q, decisionFixture: { ...decisionIssue(1, "Unused"), omitFromList: true },
     getProjection: (projection) => { if (fail) throw new Error("projection unavailable"); return Response.json({ projection: { ...projection, runtimeRequests: requests, turnItems: requests.map((request) => ({ type: "user_input_request", requestId: request.id, questions: [{ id: "answer", question: request.id === "q" ? "Question one?" : "Question two?" }] })) } }); },
   });
   view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer").value = "yes";
@@ -1243,7 +1243,7 @@ test("a new shell summary cannot resurrect a completed request still present in 
 test("nested native answer removes its request from the global badge", async (t) => {
   const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
   const view = await mountShellList(t, "#projects/project", undefined, {
-    pendingRequest: request, decisionFixture: decisionIssue(1, "Unused"),
+    pendingRequest: request, decisionFixture: { ...decisionIssue(1, "Unused"), omitFromList: true },
     getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
   });
   const draft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer");
@@ -3431,7 +3431,7 @@ test("independent review: old count carrying q after newer nested absence",async
  const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
  const gate=Promise.withResolvers(); let active=false,reads=0;
  const v=await mountShellList(t,"#projects/project",undefined,{
-  pendingRequest:q,decisionFixture:decisionIssue(1,"Unused"),getProjection:async p=>{
+  pendingRequest:q,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection:async p=>{
    let rs=[q]; if(active){ if(++reads===1) await gate.promise; else rs=[]; }
    return Response.json({projection:{...p,runtimeRequests:rs,turnItems:[{type:"user_input_request",requestId:"q",questions:[{id:"a",question:"Question one?"}]}]}});
   }});
@@ -3462,7 +3462,7 @@ test("independent cross-writer older count after newer scoped absence",async t=>
  const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}}, q2={...q,id:"q2"};
  let after=false, n=0;
  const old=Promise.withResolvers();
- const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,decisionFixture:decisionIssue(1,"Unused"),getWork:projectWorkPage,getProjection:async p=>{
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getWork:projectWorkPage,getProjection:async p=>{
  const idx=after?++n:0, requests=idx===0?[q]:idx===1?[q,q2]:[q2];
  if(idx===1)await old.promise;
  return Response.json({projection:{...p,runtimeRequests:requests,turnItems:requests.map(x=>({type:"user_input_request",requestId:x.id,questions:[{id:"answer",question:"Prompt "+x.id+"?"}]}))}});
@@ -3571,7 +3571,7 @@ test("audit timeout in project B persists after unrelated project A success", as
 
 test("audit reopened native after empty shell interval", async t=>{
  const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
- let projectionTime; const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection:p=>{ projectionTime=p.runtimeRequests[0]?.createdAt;return Response.json({projection:{...p,turnItems:p.runtimeRequests.length ? [{type:"user_input_request",requestId:q.id,questions:[{id:"a",question:"Reopen me?"}]}] : []}})}});
+ let projectionTime; const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection:p=>{ projectionTime=p.runtimeRequests[0]?.createdAt;return Response.json({projection:{...p,turnItems:p.runtimeRequests.length ? [{type:"user_input_request",requestId:q.id,questions:[{id:"a",question:"Reopen me?"}]}] : []}})}});
  v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
  await findControl(v.content,"Submit answer").onclick(); await settle();
  assert.doesNotMatch(v.text(),/Reopen me\?/);
@@ -3627,7 +3627,7 @@ test("independent: last pending thread leaves a verified zero badge",async t=>{
 test("boundary proof discovers replacement after empty snapshot",async t=>{
  const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
  let changed=false,afterReads=0;
- const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection(p){
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
    const id=changed?"B":"A";
    if(changed) afterReads++;
    return Response.json({projection:{...p,thread:{...p.thread,pendingRuntimeRequest:{...q,id}},runtimeRequests:[{...q,id}],turnItems:[{type:"user_input_request",requestId:id,questions:[{id:"field",question:"Request "+id+"?"}]}]}});
@@ -3660,7 +3660,7 @@ test("review independent older successful count and newer scoped failure", async
 test("independent: scoped retry retains replacement discovered on empty shell",async t=>{
  const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
  let changed=false,afterReads=0, offline=false, empty=false;
- const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection(p){
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
    if (offline) throw Error("offline retry");
    const id=changed?"B":"A";
    if(changed) afterReads++;
@@ -3682,7 +3682,7 @@ test("independent: scoped retry retains replacement discovered on empty shell",a
 test("repeated empty shell still revalidates projected request",async t=>{
  const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
  let changed=false,afterReads=0, offline=false, empty=false;
- const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection(p){
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
    if (offline) throw Error("offline retry");
    const id=changed?"B":"A";
    if(changed) afterReads++;
@@ -3704,7 +3704,7 @@ test("repeated empty shell still revalidates projected request",async t=>{
 for (const route of ["project","inbox","projects"]) test("external repeated-empty "+route,async t=>{
  const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
  let ids=["A"],fail=false,reads=0;
- const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection(p){
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
    reads++; if(fail) throw Error("projection offline");
    return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id})),turnItems:ids.map(id=>({type:"user_input_request",requestId:id,questions:[{id:"field",question:"External "+id+"?"}]}))}});
  }});
