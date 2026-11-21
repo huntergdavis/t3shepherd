@@ -13,12 +13,14 @@ test("upgrade source check refuses missing provenance and flags changed contract
   };
   git("init", "-q");
   git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.invalid");
-  const authorizationSources = [
+  const individuallyCheckedSources = [
     "apps/server/src/auth/RpcAuthorization.ts",
     "packages/contracts/src/clientRpcPermissions.ts",
     "packages/contracts/src/auth.ts",
+    "packages/contracts/src/baseSchemas.ts",
+    "packages/contracts/src/providerPolicy.ts",
   ];
-  for (const path of [...authorizationSources, "packages/contracts/src/orchestrationV2.ts", "packages/contracts/src/rpc.ts",
+  for (const path of [...individuallyCheckedSources, "packages/contracts/src/orchestrationV2.ts", "packages/contracts/src/rpc.ts",
     "packages/contracts/src/server.ts", "apps/server/src/auth/http.ts",
     "apps/server/src/auth/EnvironmentAuth.ts", "apps/server/src/auth/SessionStore.ts",
     "apps/server/src/ws.ts", "apps/server/src/orchestration-v2/Orchestrator.ts",
@@ -35,21 +37,21 @@ test("upgrade source check refuses missing provenance and flags changed contract
   assert.match(changed.stdout, /REVIEW packages\/contracts/);
   assert.match(changed.stdout, /runtime behavior.*NOT verified/);
   const previousRows = new Set(changed.stdout.trim().split("\n"));
-  for (const authorization of authorizationSources) {
+  for (const source of individuallyCheckedSources) {
     git("checkout", "-q", "--detach", sha);
-    writeFileSync(join(root, authorization), "synthetic isolated dispatch authorization change\n");
-    git("add", authorization);
-    git("commit", "-qm", "change only one authorization source");
+    writeFileSync(join(root, source), "synthetic isolated approval contract change\n");
+    git("add", source);
+    git("commit", "-qm", "change only one approval contract source");
     const isolated = git("rev-parse", "HEAD");
-    assert.equal(git("diff", "--name-only", sha, isolated), authorization);
+    assert.equal(git("diff", "--name-only", sha, isolated), source);
     const isolatedResult = run(root, isolated);
     assert.equal(isolatedResult.status, 1);
     assert.deepEqual(isolatedResult.stdout.trim().split("\n").filter(line => !previousRows.has(line)),
-      [`REVIEW ${authorization} ${git("rev-parse", `${isolated}:${authorization}`)}`]);
+      [`REVIEW ${source} ${git("rev-parse", `${isolated}:${source}`)}`]);
 
     git("checkout", "-q", "--detach", sha);
-    git("rm", "--", authorization);
-    git("commit", "-qm", "remove only one required authorization source");
+    git("rm", "--", source);
+    git("commit", "-qm", "remove only one required approval contract source");
     const missing = run(root, git("rev-parse", "HEAD"));
     assert.equal(missing.status, 2);
     assert.match(missing.stderr, /required source files/);

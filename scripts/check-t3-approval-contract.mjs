@@ -10,8 +10,10 @@ if (!source || !/^[0-9a-f]{40}$/i.test(revision ?? "") || process.argv.length !=
 }
 const baseline = new Map([
   ["packages/contracts/src/auth.ts", "132cc7322337b3a8f03e3a9e2d0cdc324707ba2c"],
+  ["packages/contracts/src/baseSchemas.ts", "7b000a4a22edc7930794d315b699c488cd7fed09"],
   ["packages/contracts/src/clientRpcPermissions.ts", "0b6164871a0ad22f652cb7524d031e913782e2ec"],
   ["packages/contracts/src/orchestrationV2.ts", "39543e9a5f261754dafd552148fe759ff9b8edbc"],
+  ["packages/contracts/src/providerPolicy.ts", "1b94f43aabd5c621fa584f6ab76e13e65e3c4d29"],
   ["packages/contracts/src/rpc.ts", "d4206b74f2f5718d85e4a705b3a1a32c8c372eea"],
   ["packages/contracts/src/server.ts", "6ba3a09f8053bbc671431f6247857a9e9bfccfe4"],
   ["apps/server/src/auth/http.ts", "b8b49a1d1b34730e8749dfdb929168589a23abf0"],
