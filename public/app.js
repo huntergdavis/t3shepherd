@@ -26,6 +26,8 @@ let state,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {};
+let nativeCountVersion = 0;
+const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
@@ -76,7 +78,27 @@ function endBoundaryRead(ticket, next) {
   state.threads = candidate.next.threads;
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
+  reconcileNativeCounts(candidate.next.threads);
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
+}
+function reconcileNativeCounts(threads) {
+  const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
+  const promise = nativeQuestions(threads);
+  const pending = () => promise;
+  targetState.loadQuestions = pending;
+  navBar(scope()[0]);
+  promise.then((result) => {
+    if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
+    targetState.questions = result.entries;
+    targetState.questionErrors = result.errors;
+    targetState.loadQuestions = null;
+    navBar(scope()[0]);
+  }).catch((error) => {
+    if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
+    targetState.questionErrors = [error.message];
+    targetState.loadQuestions = null;
+    navBar(scope()[0]);
+  });
 }
 async function retryBoundary() {
   const ticket = beginBoundaryRead();
@@ -99,13 +121,14 @@ function countLabel(project) {
   const native = state.questions.filter(
     (q) => !project || q.thread.projectId === project,
   ).length;
-  if (state.questionErrors?.length) return native ? native + "+" : "?";
-  if (!state.env.capabilities.issues) return native ? native + "+" : "…";
+  const known = native + issueQuestions(project).length;
+  if (state.questionErrors?.length) return known ? known + "+" : "?";
+  if (!state.env.capabilities.issues) return known ? known + "+" : "…";
   return !issueCache.queue || issueCache.queue.errors.length
-    ? native
-      ? native + "+"
+    ? known
+      ? known + "+"
       : "…"
-    : native + issueQuestions(project).length;
+    : known;
 }
 const viewLabels = {
   inbox: "Inbox", questions: "Questions", projects: "Projects",
@@ -567,6 +590,7 @@ async function questionView(project, generation, target = content) {
   let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
+  let globalIssueRevision;
   let latestVerifiedThreads = threads;
 
   function render() {
@@ -709,6 +733,7 @@ async function questionView(project, generation, target = content) {
         : questionSource(entries, source.errors);
     }
     if (!project && target === content) {
+      nextIssueRevision(issueCache);
       issueCache.queue = { entries: sources.issues.entries, errors: sources.issues.errors };
       navBar("questions");
     }
@@ -721,6 +746,7 @@ async function questionView(project, generation, target = content) {
     const remaining = sources.native.entries.filter((entry) => !answeredRequests.has(requestKey(entry)));
     sources.native = questionSource(remaining, sources.native.errors);
     if (!project && target === content) {
+      ++nativeCountVersion;
       state.questions = remaining; state.questionErrors = sources.native.errors; state.loadQuestions = null;
       navBar("questions");
     }
@@ -736,6 +762,7 @@ async function questionView(project, generation, target = content) {
   questionRevalidators.add({ invalidate: invalidateNative, revalidate: (latestThreads) => { latestVerifiedThreads = latestThreads; return loadNative(); } });
   async function loadNative(latestThreads = latestVerifiedThreads) {
     const load = ++nativeLoad;
+    if (!project && target === content) ++nativeCountVersion;
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
@@ -762,6 +789,7 @@ async function questionView(project, generation, target = content) {
 
   async function loadIssues() {
     const load = ++issueLoad;
+    if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
     sources.issues = loadingQuestions(sources.issues.entries);
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
@@ -777,6 +805,7 @@ async function questionView(project, generation, target = content) {
 
   function retryReports() {
     // A report may be missing from the issue list altogether after a list failure.
+    if (!project && target === content && !sources.issues.errors.length) globalIssueRevision = nextIssueRevision(issueCache);
     return sources.issues.errors.length ? loadIssues() : loadReports(++issueLoad);
   }
 
@@ -796,7 +825,7 @@ async function questionView(project, generation, target = content) {
       reports.entries.filter((entry) => !resolvedIssues.has(entry.url)),
       reports.errors,
     );
-    if (!project && target === content) {
+    if (!project && target === content && issueCache.revision === globalIssueRevision) {
       issueCache.queue = { entries: sources.issues.entries, errors: sources.issues.errors };
       issueCache.checkedAt = Date.now();
       navBar("questions");
@@ -1954,13 +1983,15 @@ async function refresh(snapshot) {
     let issueUpdate;
     if (view !== "play" && state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
       const cache = issueCache;
-      cache.load ??= ownerIssues()
-        .catch((e) => ({ entries: [], errors: [e.message] }))
-        .finally(() => {
-          cache.load = null;
-        });
-      issueUpdate = cache.load.then((queue) => {
-        if (cache !== issueCache) return;
+      if (!cache.load) {
+        const revision = nextIssueRevision(cache);
+        const load = ownerIssues().catch((e) => ({ entries: [], errors: [e.message] }))
+          .then((queue) => ({ queue, revision }))
+          .finally(() => { if (cache.load === load) cache.load = null; });
+        cache.load = load;
+      }
+      issueUpdate = cache.load.then(({ queue, revision }) => {
+        if (cache !== issueCache || cache.revision !== revision) return;
         cache.queue = queue;
         cache.checkedAt = Date.now();
         if (generation === version) navBar(view);

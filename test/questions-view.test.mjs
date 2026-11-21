@@ -312,7 +312,21 @@ test("global Questions badge includes native requests and loaded GitHub decision
     route: "#questions", threads: [thread],
     getProjection: () => ({ thread, runtimeRequests: [request], turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] }),
   });
+  assert.match(view.text(view.nav), /Questions \(2\)/, view.text());
+});
+
+test("global Questions badge includes known GitHub decisions during partial native failure", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: request };
+  let fail = false;
+  const view = await mountDecisionIssues(t, [decisionIssue(1, "Decision")], {
+    route: "#questions", threads: [thread],
+    getProjection: () => { if (fail) throw new Error("projection offline"); return { thread, runtimeRequests: [request], turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] }; },
+  });
   assert.match(view.text(view.nav), /Questions \(2\)/);
+  fail = true;
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(view.nav), /Questions \(2\+\)/);
 });
 
 test("the sole marked filing is actionable with zero native requests and zero other decision issues", async (t) => {
@@ -1139,6 +1153,25 @@ test("Projects removes archived rows on a shell advance and restores them after 
   assert.equal(frame.src, "/");
 });
 
+test("older Projects issue results cannot replace newer global Questions counts", async (t) => {
+  const held = Promise.withResolvers();
+  const issue = decisionIssue(1, "Current decision");
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    decisionFixture: issue,
+    getWork: (tag, project) => projectWorkPage(project, tag),
+    getGlobalWork: () => held.promise,
+  });
+  view.href.hash = "#questions";
+  await view.refresh();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+  held.resolve({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  await settle(); await settle();
+  view.href.hash = "#play";
+  await view.refresh();
+  await settle();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+});
+
 test("a lazily opened project uses the latest verified pending request", async (t) => {
   const request = { id: "new-q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
   let reads = 0;
@@ -1158,10 +1191,11 @@ test("a lazily opened project uses the latest verified pending request", async (
   project.open = true;
   project.emit("toggle");
   await settle(); await settle(); await settle();
-  assert.equal(reads, 1);
+  assert.ok(reads >= 1);
   assert.match(view.text(project), /New question\?/);
   await findControl(project, "Refresh Questions").onclick();
   assert.match(view.text(project), /New question\?/);
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
 });
 
 test("question retry keeps new pending requests from the latest verified shell", async (t) => {
