@@ -23,11 +23,11 @@ const content = document.querySelector("#content"),
 let state,
   version = 0,
   noticeTimer;
-let issueQueue,
-  issueCacheTime = 0;
-let currentIssueLoad;
+// Replace the whole cache on pairing or environment changes. Pending work owns its old object.
+let issueCache = {};
+const projectWorkCache = new Map();
 const issueQuestions = (project) =>
-  (issueQueue?.entries || []).filter(
+  (issueCache.queue?.entries || []).filter(
     (i) => !project || i.projectId === project,
   );
 function countLabel(project) {
@@ -36,7 +36,7 @@ function countLabel(project) {
     (q) => !project || q.thread.projectId === project,
   ).length;
   if (!state.env.capabilities.issues) return native ? native + "+" : "…";
-  return !issueQueue || issueQueue.errors.length
+  return !issueCache.queue || issueCache.queue.errors.length
     ? native
       ? native + "+"
       : "…"
@@ -648,6 +648,7 @@ function sourceStatus(label, source, retry) {
 }
 
 async function decisionCard(issue, heading, c, generation, onResolved) {
+  const cache = issueCache;
   const [{ detail, field }, reservation] = await Promise.all([
     issueDecision(issue),
     api("/desk/api/decision/read", { issue: issue.url }),
@@ -790,11 +791,11 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       // T3 can briefly return the pre-close list from its tracker cache.
       // The successful state mutation is authoritative for this render.
       if (generation === version) onResolved();
-      if (issueQueue) {
-        issueQueue.entries = issueQueue.entries.filter(
+      if (cache.queue) {
+        cache.queue.entries = cache.queue.entries.filter(
           (entry) => entry.url !== issue.url,
         );
-        issueCacheTime = Date.now();
+        cache.checkedAt = Date.now();
       }
       feedback("Decision recorded and sent");
     } finally {
@@ -928,7 +929,35 @@ function globalProjectLinks() {
   return [link("Memory — all projects", h("memory")), link("All threads", h("inbox"))];
 }
 
-function projects(selected) {
+function renderProjectWork(panel, groups, refreshing) {
+  panel.replaceChildren();
+  if (refreshing)
+    panel.append(tag("p", groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…", "meta"));
+  for (const group of groups) {
+    panel.append(tag("h3", group.title));
+    if (group.errors.length && group.entries.length)
+      panel.append(tag("p", "List may be stale. Showing available results.", "meta"));
+    for (const message of group.errors)
+      panel.append(tag("p", message, "muted"));
+    for (const entry of group.entries)
+      panel.append(
+        row(
+          external((entry.displayKey || "#" + entry.number) + " " + entry.title, entry.url),
+          tag(
+            "small",
+            entry.reviewDecision ||
+              entry.checksState ||
+              entry.assignees?.map((a) => a.login).join(", ") ||
+              "",
+          ),
+        ),
+      );
+    if (!group.entries.length && !group.errors.length)
+      panel.append(tag("p", "None open.", "muted"));
+  }
+}
+
+function projects(selected, generation, issueUpdate) {
   if (selected) content.append(link("All projects", h("projects")));
   else {
     content.append(row(...globalProjectLinks()));
@@ -966,10 +995,14 @@ function projects(selected) {
   )) {
     const c = card(),
       ts = state.threads.filter((t) => t.projectId === p.id);
+    const questions = link(countLabel(p.id) + " pending questions", h("questions", p.id));
+    issueUpdate?.then(() => {
+      if (generation === version) questions.textContent = countLabel(p.id) + " pending questions";
+    });
     c.append(
       tag("h2", p.title),
       row(
-        link(countLabel(p.id) + " pending questions", h("questions", p.id)),
+        questions,
         link("Project details", h("projects", p.id)),
       ),
       tag(
@@ -1108,7 +1141,10 @@ function projects(selected) {
       }
     }
     const work = tag("section");
+    const lists = tag("div");
+    lists.setAttribute("aria-live", "polite");
     c.append(work);
+    work.append(lists);
     const identity = p.repositoryIdentity;
     if (identity?.provider === "github" && identity.owner && identity.name)
       c.append(
@@ -1132,26 +1168,22 @@ function projects(selected) {
             "/issues",
         ),
       );
-    projectWork(p.id, state.env.capabilities.issues).then((groups) => {
-      for (const g of groups) {
-        work.append(tag("h3", g.title));
-        for (const msg of g.errors) work.append(tag("p", msg, "muted"));
-        for (const i of g.entries)
-          work.append(
-            row(
-              external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
-              tag(
-                "small",
-                i.reviewDecision ||
-                  i.checksState ||
-                  i.assignees?.map((a) => a.login).join(", ") ||
-                  "",
-              ),
-            ),
-          );
-        if (!g.entries.length && !g.errors.length)
-          work.append(tag("p", "None open.", "muted"));
-      }
+    const issuesAvailable = state.env.capabilities.issues;
+    const previous = (projectWorkCache.get(p.id) || []).filter(
+      (group) => issuesAvailable || group.title !== "Issues",
+    );
+    renderProjectWork(lists, previous, true);
+    projectWork(p.id, issuesAvailable).then((groups) => {
+      if (generation !== version) return;
+      const next = groups.map((group) => {
+        if (!group.errors.length) return group;
+        const cached = previous.find((entry) => entry.title === group.title);
+        const entries = new Map((cached?.entries || []).map((entry) => [entry.url, entry]));
+        for (const entry of group.entries) entries.set(entry.url, entry);
+        return { ...group, entries: [...entries.values()] };
+      });
+      projectWorkCache.set(p.id, next);
+      renderProjectWork(lists, next, false);
     });
     c.append(tag("small", "Project cost attribution unavailable."));
   }
@@ -1374,7 +1406,8 @@ function stopShellUpdates() {
 function startShellUpdates(generation) {
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
-    if (snapshot ? sequence === state?.sequence : sequence <= state?.sequence) return;
+    // A full snapshot can come from a new environment with the same sequence.
+    if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
     scheduleShellRefresh();
   });
@@ -1404,7 +1437,9 @@ function scheduleShellRefresh(delay = 500) {
         shellDirty = true;
         return;
       }
-      if (next?.sequence !== state?.sequence) await refresh(next);
+      if (!next || next.env.environmentId !== state?.env.environmentId ||
+          next.sequence !== state?.sequence)
+        await refresh(next);
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) shellDirty = true;
@@ -1431,11 +1466,18 @@ async function refresh(snapshot) {
       stopShellUpdates();
       workspacePanel.replaceChildren();
       state = null;
-      issueQueue = null;
-      issueCacheTime = 0;
+      issueCache = {};
+      projectWorkCache.clear();
       navBar(view);
       return pairing();
     }
+    if (!state || next.env.environmentId !== state.env.environmentId) {
+      issueCache = {};
+      projectWorkCache.clear();
+    }
+    const projectIds = new Set(next.projects.map((project) => project.id));
+    for (const cachedId of projectWorkCache.keys())
+      if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     state = next;
     navBar(view);
     content.replaceChildren();
@@ -1452,21 +1494,22 @@ async function refresh(snapshot) {
       content.append(shellPause);
     }
     if (view === "questions") return await questionView(id, generation);
-    if (state.env.capabilities.issues && Date.now() - issueCacheTime > 15000) {
-      currentIssueLoad ??= ownerIssues()
+    let issueUpdate;
+    if (state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
+      const cache = issueCache;
+      cache.load ??= ownerIssues()
         .catch((e) => ({ entries: [], errors: [e.message] }))
         .finally(() => {
-          currentIssueLoad = null;
+          cache.load = null;
         });
-      const update = currentIssueLoad.then((queue) => {
-        issueQueue = queue;
-        issueCacheTime = Date.now();
+      issueUpdate = cache.load.then((queue) => {
+        if (cache !== issueCache) return;
+        cache.queue = queue;
+        cache.checkedAt = Date.now();
         if (generation === version) navBar(view);
       });
-      if (view === "projects") await update;
-      if (generation !== version) return;
     }
-    if (view === "projects") projects(id);
+    if (view === "projects") projects(id, generation, issueUpdate);
     else if (view === "workspace") workspace(id);
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {
