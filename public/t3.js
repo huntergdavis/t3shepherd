@@ -55,8 +55,9 @@ function issueListError(cause) {
   }
 }
 
-export async function rpc(tag, payload) {
+export async function rpc(tag, payload, beforeSend = () => {}) {
   const url = await rpcSocketUrl();
+  beforeSend();
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     const timer = setTimeout(
@@ -70,10 +71,14 @@ export async function rpc(tag, payload) {
       if (error) reject(error);
       else resolve(value);
     }
-    ws.onopen = () =>
-      ws.send(
+    ws.onopen = () => {
+      try {
+        beforeSend();
+        ws.send(
         JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }),
-      );
+        );
+      } catch (error) { finish(error); }
+    };
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
@@ -179,12 +184,12 @@ export function subscribeShell(onChange) {
   };
 }
 
-export const dispatch = (command) =>
+export const dispatch = (command, beforeSend) =>
   rpc("orchestration.dispatchCommand", {
     commandId: crypto.randomUUID(),
     ...command,
-  });
-export async function respondToQuestion(threadId, requestId, answers) {
+  }, beforeSend);
+export async function respondToQuestion(threadId, requestId, answers, beforeSend) {
   // The public command routes by thread and request. T3 translates live
   // replies to the provider session and handles message replies internally.
   const result = await dispatch({
@@ -192,7 +197,7 @@ export async function respondToQuestion(threadId, requestId, answers) {
     threadId,
     requestId,
     answers,
-  });
+  }, beforeSend);
   if (!Number.isSafeInteger(result?.sequence) || result.sequence < 0)
     throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
 }

@@ -841,10 +841,11 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   problem.setAttribute("role", "alert");
   const submit = action("Submit answer", async () => {
     problem.textContent = "";
+    const epoch = nextBoundaryRead;
     try {
-      await submitDecision();
+      await submitDecision(epoch);
     } catch (error) {
-      problem.textContent = error.message;
+      if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
     }
   });
   submit.dataset.decisionResponse = "true";
@@ -859,8 +860,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   if (recorded !== undefined) showRecorded();
   c.append(choices, text, submit, problem);
 
-  async function submitDecision() {
-    const epoch = nextBoundaryRead;
+  async function submitDecision(epoch) {
     const requireAuthority = () => {
       if (!canRespond() || epoch !== nextBoundaryRead) throw new Error("Environment verification changed. Review the decision again before continuing.");
     };
@@ -912,7 +912,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         await rpc("issues.comment", {
           ...key,
           body: marker + "\n" + answer,
-        });
+        }, requireAuthority);
       }
       // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
       const bytes = new Uint8Array(
@@ -937,9 +937,10 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         createdBy: "user",
         creationSource: "web",
         dispatchMode: { type: "queue_after_active" },
-      });
+      }, requireAuthority);
       requireAuthority();
-      await rpc("issues.setState", { ...key, state: completed.name });
+      await rpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
+      requireAuthority();
       // T3 can briefly return the pre-close list from its tracker cache.
       // The successful state mutation is authoritative for this render.
       if (generation === version) onResolved();
@@ -985,12 +986,14 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
         problem.textContent = "";
         done.textContent = "";
         if (!canRespond()) { problem.textContent = "Request is being verified."; return; }
+        const epoch = nextBoundaryRead;
         try {
           const result = await api("/desk/api/approval", {
             threadId: q.thread.id,
             requestId: q.id,
             decision,
           });
+          if (!canRespond() || epoch !== nextBoundaryRead) return;
           if (confirmationSequence(result) === null) {
             // The server writes `failed` for this shape; if it ever answers 2xx
             // without a sequence, the desk still must not claim approval.
@@ -1005,7 +1008,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
             " just now · audit " +
             result.auditId;
         } catch (error) {
-          problem.textContent = error.message;
+          if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
         }
       });
     const approve = decide("accept", "Approve this request"), deny = decide("decline", "Deny this request");
@@ -1054,6 +1057,10 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   problem.setAttribute("role", "alert");
   const submit = action("Submit answer", async () => {
       if (!canRespond()) { problem.textContent = "Request is being verified."; return; }
+      const epoch = nextBoundaryRead;
+      const requireAuthority = () => {
+        if (!canRespond() || epoch !== nextBoundaryRead) throw new Error("Request verification changed. Review it again before responding.");
+      };
       const answers = {};
       for (const { field, choices, custom } of fields) {
         const selected = choices.filter((x) => x.checked).map((x) => x.value);
@@ -1068,9 +1075,10 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
       }
       problem.textContent = "";
       try {
-        await respondToQuestion(q.thread.id, q.id, answers);
+        await respondToQuestion(q.thread.id, q.id, answers, requireAuthority);
+        requireAuthority();
       } catch (error) {
-        problem.textContent = error.message;
+        if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
         return;
       }
       feedback("Answer submitted");

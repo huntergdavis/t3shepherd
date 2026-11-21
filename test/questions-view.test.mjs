@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { setImmediate as settle } from "node:timers/promises";
-import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS } from "../public/t3.js";
+import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 
 class Element {
@@ -70,6 +70,20 @@ class Element {
 }
 
 let viewNumber = 0;
+test("RPC checks authority again when the websocket opens", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "fixture" }));
+  const previousSocket = globalThis.WebSocket, previousLocation = globalThis.location;
+  let socket, allowed = true;
+  globalThis.location = { href: "http://desk.test/", protocol: "http:" };
+  globalThis.WebSocket = class { constructor() { socket = this; this.sent = []; } send(frame) { this.sent.push(frame); } close() {} };
+  t.after(() => { globalThis.WebSocket = previousSocket; globalThis.location = previousLocation; });
+  const result = rpc("issues.comment", {}, () => { if (!allowed) throw new Error("stale"); });
+  await settle();
+  allowed = false;
+  socket.onopen();
+  await assert.rejects(result, /stale/);
+  assert.deepEqual(socket.sent, []);
+});
 async function mountQuestions(t, hash = "#questions/project") {
   const content = new Element("section");
   const workspace = new Element("section");
@@ -184,7 +198,7 @@ async function mountDecisionIssues(
   issues,
   {
     failedDetail, listErrors = [], listFailure, getDetail = (issue) => issue,
-    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap,
+    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap, holdTicket,
   } = {},
 ) {
   const httpReads = [];
@@ -202,8 +216,10 @@ async function mountDecisionIssues(
     }
     if (handleAnswerApi && route.startsWith("/desk/api/decision/"))
       return handleAnswerApi(route, JSON.parse(options.body));
-    if (route === "/api/auth/websocket-ticket/rpc")
+    if (route === "/api/auth/websocket-ticket/rpc") {
+      if (holdTicket) await holdTicket();
       return Response.json({ ticket: "fixture" });
+    }
     assert.equal(route, "/desk/api/decision/read");
     return Response.json({ answer: null });
   });
@@ -368,7 +384,7 @@ test("an older Reported needs success arriving after a newer GitHub decisions fa
   assert.ok(findControl(card, "Submit answer"));
 });
 
-async function mountNativeAnswer(t, responseCapability, answerReply) {
+async function mountNativeAnswer(t, responseCapability, answerReply, holdTicket) {
   const { requestId, threadId } = t3Answer.request.payload;
   const request = {
     id: requestId, kind: "user_input", status: "pending", createdAt, responseCapability,
@@ -376,6 +392,7 @@ async function mountNativeAnswer(t, responseCapability, answerReply) {
   const thread = { id: threadId, projectId: "project", title: "Worker", pendingRuntimeRequest: request };
   const commands = [];
   const view = await mountDecisionIssues(t, [], {
+    holdTicket,
     threads: [thread],
     getProjection: () => ({
       thread,
@@ -395,6 +412,35 @@ async function mountNativeAnswer(t, responseCapability, answerReply) {
   if (answer) answer.value = "Yes";
   return { ...view, commands };
 }
+
+test("native answer is not sent if its ticket arrives after boundary invalidation", async (t) => {
+  const held = Promise.withResolvers(), requested = Promise.withResolvers();
+  let hold = false;
+  const view = await mountNativeAnswer(t, { type: "message" }, { _tag: "Success", value: { sequence: 1 } }, () => {
+    if (hold) { requested.resolve(); return held.promise; }
+  });
+  hold = true;
+  const submission = findControl(view.content, "Submit answer").onclick();
+  await requested.promise;
+  hold = false;
+  await view.refresh();
+  held.resolve();
+  await submission;
+  assert.deepEqual(view.commands, []);
+  assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+});
+
+test("a stale native answer receipt does not update the new view", async (t) => {
+  const receipt = Promise.withResolvers();
+  const view = await mountNativeAnswer(t, { type: "message" }, receipt.promise);
+  const submission = findControl(view.content, "Submit answer").onclick();
+  await settle();
+  assert.equal(view.commands.length, 1);
+  await view.refresh();
+  receipt.resolve({ _tag: "Success", value: { sequence: 1 } });
+  await submission;
+  assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+});
 
 for (const responseCapability of [
   { type: "live", providerSessionId: "provider-session" },
@@ -452,12 +498,13 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
   const writes = [];
   const claims = [];
   const view = await mountDecisionIssues(t, [issue], {
     holdBootstrap,
+    holdTicket,
     async handleAnswerApi(route, payload) {
       if (route.endsWith("/read")) {
         return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : null });
@@ -493,6 +540,25 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   const textarea = [...view.content.descendants()].find((node) => node.tag === "textarea");
   textarea.value = "Current answer";
   return { ...view, claims, writes, textarea };
+}
+
+for (const [stage, ticketNumber, sent] of [["comment", 2, []], ["dispatch", 3, ["issues.comment"]], ["close", 4, ["issues.comment", "orchestration.dispatchCommand"]]]) {
+  test(`GitHub decision ${stage} is not sent after a delayed ticket crosses boundary invalidation`, async (t) => {
+    const held = Promise.withResolvers(), requested = Promise.withResolvers();
+    let active = false, count = 0;
+    const view = await mountDecisionAnswer(t, { holdTicket: () => {
+      if (active && ++count === ticketNumber) { requested.resolve(); return held.promise; }
+    } });
+    active = true;
+    const submission = findControl(view.content, "Submit answer").onclick();
+    await requested.promise;
+    active = false;
+    await view.refresh();
+    held.resolve();
+    await submission;
+    assert.deepEqual(view.writes, sent);
+    assert.doesNotMatch(view.notice.textContent, /Decision recorded and sent/);
+  });
 }
 
 test("an in-flight GitHub decision stops before writes when the environment must be revalidated", async (t) => {
