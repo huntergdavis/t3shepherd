@@ -121,6 +121,38 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
     queue.entries = queue.entries.filter((entry) => entry.projectId !== project);
     queue.entries.push(...(cache.projectEvidenceRows.get(project) || []));
   }
+  for (const [project, observation] of cache.scopedIssueObservations || []) {
+    if (observation.evidence <= startedEvidence || (projects && !projects.has(project))) continue;
+    if (!observation.errors.length) continue; // Complete observations are handled above.
+    for (const entry of observation.rows) {
+      if (!queue.entries.some((item) => item.url === entry.url)) queue.entries.push(entry);
+    }
+    queue.errors.push(...observation.errors);
+  }
+}
+// A project refresh is also evidence for the global badge.  Keep other
+// projects intact and retain known rows if the scoped listing is partial.
+function publishScopedIssueEvidence(cache, queue, startedEvidence) {
+  if (!cache.queue || !queue.projectResults) return;
+  cache.scopedIssueObservations ??= new Map();
+  for (const result of queue.projectResults) {
+    const prior = cache.scopedIssueObservations.get(result.project);
+    if (startedEvidence < (prior?.evidence ?? 0) ||
+        startedEvidence < (cache.acceptedEvidence?.get(result.project) ?? 0)) continue;
+    const current = cache.queue.entries.filter((entry) => entry.projectId === result.project);
+    const rows = result.errors.length ? [...current] : [];
+    for (const entry of result.entries) {
+      const index = rows.findIndex((item) => item.url === entry.url);
+      if (index < 0) rows.push(entry); else rows[index] = entry;
+    }
+    cache.scopedIssueObservations.set(result.project, { evidence: startedEvidence, errors: result.errors, rows });
+    cache.queue.entries = cache.queue.entries.filter((entry) => entry.projectId !== result.project)
+      .concat(rows.filter((entry) => !cache.completed?.has(entry.url)));
+  }
+  cache.queue.baseErrors ??= [...cache.queue.errors];
+  cache.queue.errors = [...cache.queue.baseErrors, ...[...cache.scopedIssueObservations.values()].flatMap((item) => item.errors)];
+  cache.checkedAt = Date.now();
+  navBar(scope()[0]);
 }
 const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
@@ -233,8 +265,13 @@ function refreshIssueCounts(generation) {
   }
   return cache.load.then(({ queue, revision, evidence }) => {
     if (cache !== issueCache || cache.revision !== revision || !pageActive || !state) return;
+    const baseErrors = [...queue.errors];
+    if (!baseErrors.length) {
+      for (const [project, observation] of cache.scopedIssueObservations || [])
+        if (observation.evidence <= evidence) cache.scopedIssueObservations.delete(project);
+    }
     retireIssueCompletions(cache, queue, new Set(state.projects.map((project) => project.id)), evidence);
-    cache.queue = { ...queue, entries: queue.entries.filter((entry) => !cache.completed?.has(entry.url)) };
+    cache.queue = { ...queue, baseErrors, entries: queue.entries.filter((entry) => !cache.completed?.has(entry.url)) };
     cache.checkedAt = Date.now();
     if (generation === version) navBar(scope()[0]);
   });
@@ -973,6 +1010,7 @@ async function questionView(project, generation, target = content) {
     const queue = await decisionQuestions(selected, env.capabilities.issues);
     if (generation !== version || load !== issueLoad || cache !== issueCache) return;
     retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
+    if (project) publishScopedIssueEvidence(cache, queue, startedEvidence);
     for (const url of resolvedIssues) if (!cache.completed?.has(url)) resolvedIssues.delete(url);
     sources.issues = questionSource(
       queue.entries.filter((entry) => !resolvedIssues.has(entry.url) && !issueCache.completed?.has(entry.url)),

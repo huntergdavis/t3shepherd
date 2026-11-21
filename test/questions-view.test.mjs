@@ -3313,7 +3313,9 @@ test("Projects keeps cached rows visible while a snapshot waits on the global qu
       entries: [{ tracker: "github", title: "[Owner decision] A decision", projectId: "project" }],
     });
     await settle();
-    assert.match(view.text(view.nav), /Questions \(1\)/);
+    // A newer scoped issue listing is partial, so the older global result
+    // cannot establish an exact count.
+    assert.match(view.text(view.nav), /Questions \(1\+\)/);
     assert.match(view.text(), /Known issue.*Known PR/);
   } finally {
     globalRead.resolve(empty);
@@ -3991,4 +3993,26 @@ test("newer empty scoped issue list supersedes older global rows but keeps other
   } finally {
     held.resolve({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
   }
+});
+for(const partial of [false,true]) test('review settled global then scoped addition partial='+partial,async t=>{
+ const issue=decisionIssue(1,"Recently filed");
+ issue.omitFromList=true;
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue, scopedDecisionPartial:partial,getWork:projectWorkPage,getGlobalWork:()=>({entries:[],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}})});
+ for(let n=0;n<5;n++) await settle();
+ assert.match(v.text(v.nav),/Questions \(0\)/);
+ issue.omitFromList=false;
+ await findControl(v.content,"Refresh Questions").onclick();
+ for(let n=0;n<5;n++) await settle();
+ assert.match(v.text(),/Recently filed/);
+ assert.match(v.text(v.nav),partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
+});
+test("review settled global then scoped removal retains unrelated project",async t=>{
+ const issue=decisionIssue(1,"Now removed");
+ const other={...decisionIssue(2,"Other project issue"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue,getWork:projectWorkPage,getGlobalWork:()=>({entries:[issue,other],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}})});
+ await settle(); assert.match(v.text(v.nav),/Questions \(2\)/);
+ issue.omitFromList=true;
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Now removed/);
+ assert.match(v.text(v.nav),/Questions \(1\)/);
 });
