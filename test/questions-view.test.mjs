@@ -214,6 +214,7 @@ async function mountDecisionIssues(
     reply: async ({ id, tag, payload }) => {
       let exit;
       if (tag === "issues.list") {
+        if (!payload.projectId) return { _tag: "Exit", requestId: id, exit: { _tag: "Success", value: { entries: [], errors: [], trackers: [], nextCursors: {} } } };
         assert.equal(payload.projectId, "project");
         exit = listFailure?.() ?? { _tag: "Success", value: {
           entries: issues,
@@ -702,6 +703,7 @@ function pullRequestsExit(request) {
 // another, so the guard is written once and used by all of them.
 function guardRpcTeardown(t, { getView, sockets, activity, restore, away = null, oneWay = /^(orchestration\.subscribe|$)/ }) {
   t.after(async () => {
+    try {
     const view = getView();
     if (!view) return;
     if (away) {
@@ -723,17 +725,34 @@ function guardRpcTeardown(t, { getView, sockets, activity, restore, away = null,
     ];
     assert.deepEqual(missed, [], `every fixture call was answered (never answered: ${missed.join(", ")})`);
     const stopped = activity();
-    // A fake socket is a fixture handle, not the app's; release it so the process can
-    // exit, then prove that nothing starts up again on a fake timer tick.
-    for (const socket of sockets) socket.close();
+    assert.equal(sockets.filter((socket) => !socket.closed).length, 0, "app closes fixture sockets on teardown");
     // The fake socket stays installed here: it is restored only after the tick, so a
     // late app timer cannot fall through to the real WebSocket and dial out.
     t.mock.timers.tick(30000);
     await settle();
     assert.deepEqual(activity(), stopped, "Shell and project RPC activity must stop before DOM teardown");
-    restore();
+    } finally {
+      for (const socket of sockets) if (!socket.closed) socket.close();
+      restore();
+    }
   });
 }
+
+test("fixture teardown restores WebSocket after failed setup or cleanup assertion", async () => {
+  for (const hasView of [false, true]) {
+    let hook, restored = false;
+    const socket = { closed: false, sent: [], close() { this.closed = true; } };
+    const fakeTest = { after(fn) { hook = fn; }, mock: { timers: { tick() {} } } };
+    guardRpcTeardown(fakeTest, {
+      getView: () => hasView ? {} : null, sockets: [socket], activity: () => [],
+      restore: () => { restored = true; },
+    });
+    if (hasView) await assert.rejects(hook(), /app closes fixture sockets/);
+    else await hook();
+    assert.equal(restored, true);
+    assert.equal(socket.closed, true);
+  }
+});
 
 // The one way to install a fake orchestrator socket. It answers pullRequests.list
 // — the subscription a project render makes — records anything left unanswered, and
@@ -746,6 +765,7 @@ function mountShellFixture(
     extra = () => [],
     reply = pullRequestsExit,
     delivery = "microtask",
+    away = "#play",
     // Never answered by design: subscriptions stream, and a blank tag is not a call.
     oneWay = /^(orchestration\.subscribe|$)/,
   } = {},
@@ -779,6 +799,7 @@ function mountShellFixture(
     getView,
     sockets,
     oneWay,
+    away,
     restore: () => { globalThis.WebSocket = originalWebSocket; },
     activity: () => [sockets.length, ...sockets.map((socket) => socket.sent.length), ...extra()],
   });
@@ -832,6 +853,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
   };
   let sequence = 1;
   let environmentId = "fixture";
+  let paired = true;
+  let heldGet = null;
   let archived = false;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     reads++;
@@ -843,8 +866,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
       return Response.json({ ticket: "fixture" });
     assert.equal(path, "/desk/api/bootstrap");
     const archivedAt = archived ? createdAt : null;
-    return Response.json({
-      paired: true,
+    const body = {
+      paired,
       env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
       shell: {
@@ -855,7 +878,12 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
         ],
         threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }],
       },
-    });
+    };
+    if ((options?.method || "GET") === "GET" && heldGet) {
+      const gate = heldGet; heldGet = null;
+      await gate.promise;
+    }
+    return Response.json(body);
   });
   view = await mountQuestions(t, route);
   await view.refresh();
@@ -864,6 +892,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, g
     ...view,
     sockets,
     switchEnvironment(id) { environmentId = id; },
+    unpair() { paired = false; },
+    holdNextGet() { heldGet = Promise.withResolvers(); return heldGet; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
     emit(item) {
       const stream = sockets.findLast((socket) =>
@@ -1337,6 +1367,7 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
   const bounded = [];
   let reads = 0;
   let sequence = 1;
+  let environmentId = "fixture", paired = true;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
   const { sockets } = mountShellFixture(t, {
@@ -1350,8 +1381,8 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
       return Response.json({ ticket: "fixture" });
     if (route === "/desk/api/bootstrap")
       return Response.json({
-        paired: true,
-        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        paired,
+        env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
         shell: { snapshotSequence: sequence, projects, threads },
       });
@@ -1359,7 +1390,7 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     if (match) {
       const id = decodeURIComponent(match[1]);
       bounded.push(id);
-      return Response.json({ projection: projection(id) });
+      return Response.json({ projection: await projection(id) });
     }
     throw new Error("unexpected fetch: " + route);
   });
@@ -1370,6 +1401,8 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     ...view,
     bounded,
     sockets,
+    switchEnvironment(id) { environmentId = id; },
+    setPaired(value) { paired = value; },
     advance(next) { sequence = next; },
     emit(item) {
       sockets.at(-1)?.onmessage?.({
@@ -1393,6 +1426,36 @@ const inboxThread = (id, title, { minutes, updatedMinutes, role = "user", text, 
 });
 
 const inboxRows = (view) => view.content.querySelector("ol").children;
+
+for (const unpair of [false, true]) {
+  test(`Inbox discards previous environment drawer on ${unpair ? 'unpair' : 'environment switch'}`, async (t) => {
+    const view = await mountInbox(t, [inboxThread("alpha", "Alpha", { minutes: 1, updatedMinutes: 1, text: "hi", itemCount: 1 })], {
+      projection: () => ({ messages: [{ id: "m", role: "user", createdAt: new Date().toISOString(), text: "old private message" }] }),
+    });
+    await findControl(inboxRows(view)[0], "Messages (1)").onclick();
+    await settle();
+    assert.match(view.text(), /old private message/);
+    if (unpair) { view.setPaired(false); await view.refresh(); view.setPaired(true); }
+    else view.switchEnvironment("new-env");
+    await view.refresh();
+    assert.doesNotMatch(view.text(), /old private message/);
+    assert.equal(inboxRows(view)[0].querySelector("section").hidden, true);
+  });
+}
+
+test("a late drawer response cannot appear after an environment switch", async (t) => {
+  const old = Promise.withResolvers();
+  const view = await mountInbox(t, [inboxThread("alpha", "Alpha", { minutes: 1, updatedMinutes: 1, text: "hi", itemCount: 1 })], { projection: () => old.promise });
+  const pending = findControl(inboxRows(view)[0], "Messages (1)").onclick();
+  await settle();
+  view.switchEnvironment("new-env");
+  await view.refresh();
+  old.resolve({ messages: [{ id: "old", role: "user", createdAt: new Date().toISOString(), text: "late old message" }] });
+  await pending;
+  await settle();
+  assert.doesNotMatch(view.text(), /late old message/);
+  assert.equal(inboxRows(view)[0].querySelector("section").hidden, true);
+});
 
 test("Inbox renders compact rows ordered by the latest visible message", async (t) => {
   const view = await mountInbox(t, [
@@ -1800,6 +1863,20 @@ test("Projects shows role, agent, model, effort key and runtime mode for a lane"
     ["POST", "GET"],
     "the control asks the desk to re-project, then re-reads the filtered projection",
   );
+});
+
+test("a delayed agent-name refresh cannot restore a stale paired snapshot", async (t) => {
+  const view = await mountShellList(t, "#projects/project");
+  const gate = view.holdNextGet();
+  const pending = findControl(view.content, "Refresh agent names").onclick();
+  await settle();
+  view.unpair();
+  await view.refresh();
+  assert.match(view.text(), /Connect to your desk/);
+  gate.resolve();
+  await pending;
+  assert.match(view.text(), /Connect to your desk/);
+  assert.doesNotMatch(view.text(), /Fixture project|Coordinator/);
 });
 
 test("Inbox shows the lane identity from the bootstrap payload with no extra read", async (t) => {

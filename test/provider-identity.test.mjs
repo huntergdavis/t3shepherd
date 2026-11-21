@@ -1,6 +1,28 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createProviderIdentities } from "../provider-identity.mjs";
+import { createProviderIdentities, createEnvironmentProviderIdentities } from "../provider-identity.mjs";
+
+test("environment projection, misses and in-flight refreshes remain separate", async () => {
+  const late = Promise.withResolvers();
+  const calls = [];
+  const byEnvironment = createEnvironmentProviderIdentities({ request: async (cookie) => {
+    calls.push(cookie);
+    if (cookie === 'A-late') return late.promise;
+    return { providerInstances: { shared: { driver: 'pi', displayName: cookie } } };
+  } });
+  await byEnvironment('A').read('A', ['shared', 'missing']);
+  const old = byEnvironment('A').refresh('A-late', ['shared']);
+  const fresh = await byEnvironment('B').read('B', ['shared', 'missing']);
+  assert.equal(fresh.entries.shared.displayName, 'B');
+  assert.deepEqual(calls, ['A', 'A-late', 'B']);
+  late.resolve({ providerInstances: { shared: { driver: 'pi', displayName: 'A-late' } } });
+  await old;
+  assert.equal((await byEnvironment('B').read('B', ['shared'])).entries.shared.displayName, 'B');
+  const refreshed = await byEnvironment('B').refresh('B-new', ['shared']);
+  assert.equal(refreshed.entries.shared.displayName, 'B-new');
+  assert.equal((await byEnvironment('A').read('A', ['shared'])).entries.shared.displayName, 'A-late');
+  assert.throws(() => byEnvironment(''));
+});
 
 const settings = () => ({
   providerInstances: {

@@ -22,6 +22,7 @@ const content = document.querySelector("#content"),
   notice = document.querySelector("#notice");
 let state,
   version = 0,
+  agentNamesRequest = 0,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {};
@@ -1086,7 +1087,10 @@ function projects(selected, generation, issueUpdate) {
     row(
       identityStatus,
       action("Refresh agent names", async () => {
-        await refresh(await readDesk({ refreshProviders: true }));
+        const request = ++agentNamesRequest;
+        const startedAt = version;
+        const snapshot = await readDesk({ refreshProviders: true });
+        if (request === agentNamesRequest && startedAt === version) await refresh(snapshot);
       }),
     ),
   );
@@ -1587,6 +1591,7 @@ async function refresh(snapshot) {
       workspacePanel.replaceChildren();
       state = null;
       seenLanes.clear();
+      inboxDrawers.clear();
       issueCache = {};
       projectWorkCache.clear();
       navBar(view);
@@ -1594,6 +1599,7 @@ async function refresh(snapshot) {
     }
     if (!state || next.env.environmentId !== state.env.environmentId) {
       seenLanes.clear();
+      inboxDrawers.clear();
       issueCache = {};
       projectWorkCache.clear();
     }

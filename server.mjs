@@ -6,7 +6,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
-import { createProviderIdentities } from "./provider-identity.mjs";
+import { createEnvironmentProviderIdentities } from "./provider-identity.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -21,7 +21,7 @@ const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
 const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
 // Lane identity is projected server-side; the browser never sees T3 settings.
-const providerIdentities = createProviderIdentities({ t3 });
+const providerIdentities = createEnvironmentProviderIdentities({ t3 });
 const dir =
   process.env.DESK_DATA ||
   path.join(os.homedir(), ".local/share/t3shepard/desk");
@@ -135,7 +135,7 @@ async function api(req, res, route) {
       );
     }
     const referenced = (shell.threads || []).map((t) => t.providerInstanceId);
-    const identities = await providerIdentities.read(
+    const identities = await providerIdentities(environment.environmentId).read(
       sessionHeaders.cookie,
       referenced,
     );
@@ -200,7 +200,8 @@ async function api(req, res, route) {
   if (route === "bootstrap" && input?.refresh === true) {
     // Same gate as every other desk write (owner session, same origin, JSON).
     // No entries in the response: the next bootstrap sends the shell's instances.
-    const refreshed = await providerIdentities.refresh(sessionHeaders.cookie);
+    const environment = await descriptor();
+    const refreshed = await providerIdentities(environment.environmentId).refresh(sessionHeaders.cookie);
     return json(res, {
       refreshed: true,
       identitiesCheckedAt: refreshed.checkedAt,

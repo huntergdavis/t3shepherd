@@ -7,6 +7,15 @@
 
 const REQUEST_ID = "1";
 
+export function createEnvironmentProviderIdentities(options) {
+  const environments = new Map();
+  return (id) => {
+    if (typeof id !== "string" || !id) throw new Error("T3 environment is unavailable.");
+    if (!environments.has(id)) environments.set(id, createProviderIdentities(options));
+    return environments.get(id);
+  };
+}
+
 function project(settings) {
   const instances = settings?.providerInstances || {};
   const entries = {};
