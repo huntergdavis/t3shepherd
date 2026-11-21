@@ -6,6 +6,7 @@
 // failed - writes exactly one audit row, so there is no unaudited path here.
 import { randomUUID } from "node:crypto";
 import { confirmationSequence } from "./public/confirmation.js";
+import { t3SocketRequests } from "./lib/t3-socket.mjs";
 
 // Only per-request decisions. `acceptForSession` and `acceptAlways` are a
 // different decision and must never leave this surface.
@@ -37,71 +38,11 @@ function dispatchError(exit) {
   return null;
 }
 
-// One request/exit exchange over the same authenticated orchestration channel the
-// browser uses: a short-lived ticket, then the command.
-export async function dispatchOverT3(t3, cookie, command, timeoutMs = 8000) {
-  const ticketResponse = await fetch(new URL("/api/auth/websocket-ticket/rpc", t3), {
-    method: "POST",
-    headers: {
-      cookie: cookie || "",
-      "content-type": "application/json",
-      "x-t3-orchestration-protocol": "2",
-    },
-    body: "{}",
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!ticketResponse.ok) throw new Error("T3 is unavailable for approvals.");
-  const { ticket } = await ticketResponse.json();
-  if (typeof ticket !== "string" || !ticket)
-    throw new Error("T3 is unavailable for approvals.");
-  const url = new URL("/ws", t3);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.searchParams.set("wsTicket", ticket);
-  url.searchParams.set("orchestrationProtocol", "2");
-  return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url);
-    const timer = setTimeout(
-      () => finish(new Error("T3 did not confirm the decision.")),
-      timeoutMs,
-    );
-    function finish(error, value) {
-      clearTimeout(timer);
-      socket.onopen = socket.onerror = socket.onclose = socket.onmessage = null;
-      try {
-        socket.close();
-      } catch {
-        // A socket that never opened cannot be closed politely.
-      }
-      if (error) reject(error);
-      else resolve(value);
-    }
-    socket.onopen = () =>
-      socket.send(
-        JSON.stringify({
-          _tag: "Request",
-          id: "1",
-          tag: "orchestration.dispatchCommand",
-          payload: command,
-          headers: [],
-        }),
-      );
-    socket.onerror = socket.onclose = () =>
-      finish(new Error("T3 is unavailable for approvals."));
-    socket.onmessage = ({ data }) => {
-      try {
-        const decoded = JSON.parse(data);
-        for (const frame of Array.isArray(decoded) ? decoded : [decoded]) {
-          if (frame?._tag !== "Exit" || String(frame.requestId) !== "1") continue;
-          if (frame.exit?._tag === "Success") return finish(null, frame.exit.value);
-          return finish(
-            new Error(dispatchError(frame.exit) || "T3 declined the decision."),
-          );
-        }
-      } catch {
-        finish(new Error("T3 did not confirm the decision."));
-      }
-    };
-  });
+export async function dispatchOverT3(t3, cookie, command, environmentId, timeoutMs) {
+  const [receipt] = await t3SocketRequests(t3, cookie, environmentId, [
+    { tag: "orchestration.dispatchCommand", payload: command, rejection: dispatchError },
+  ], timeoutMs);
+  return receipt;
 }
 
 export function createApprovals({ db, dispatch, now = () => new Date().toISOString() }) {
@@ -136,7 +77,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
     // and `resolveThread` returns the shell thread for its projectId, or null.
     // Both are structural today: the only acting identity is the owner session,
     // which holds every project, so this guard bites on unknown threads only.
-    async decide({ actor, source, cookie, threadId, requestId, decision, scope, resolveThread }) {
+    async decide({ actor, source, cookie, environmentId, threadId, requestId, decision, scope, resolveThread }) {
       const base = {
         decided_at: now(),
         actor,
@@ -164,7 +105,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         );
       if (!base.thread || !base.request)
         return refuse("A thread id and a request id are required.");
-      const key = base.thread + ":" + base.request;
+      const key = JSON.stringify([environmentId, base.thread, base.request]);
       if (inFlight.has(key))
         return refuse(
           "A decision for this request is already in flight; its outcome is recorded when it settles.",
@@ -216,6 +157,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
               decision,
             },
             cookie,
+            environmentId,
           );
           const sequence = confirmationSequence(result);
           if (sequence === null) {

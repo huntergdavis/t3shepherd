@@ -6,6 +6,7 @@ import path from "node:path";
 import { mkdirSync, readFileSync, statfsSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
+import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 
@@ -61,7 +62,7 @@ for (const row of db.prepare("SELECT issue,content FROM decisions WHERE content 
 }
 const approvals = createApprovals({
   db,
-  dispatch: (command, cookie) => dispatchOverT3(t3, cookie, command),
+  dispatch: (command, cookie, environmentId) => dispatchOverT3(t3, cookie, command, environmentId),
 });
 const rememberProject = db.prepare(
   `INSERT INTO scoped_project_names(environment_id,id,title,repository,canonical) VALUES(?,?,?,?,?)
@@ -164,6 +165,20 @@ async function payload(req) {
     fail(400, "Invalid JSON.");
   }
 }
+async function readT3Shell(cookie, environmentId, threadId) {
+  const requests = [
+    ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
+    { tag: "orchestration.subscribeShell", payload: {}, snapshot: true },
+  ];
+  try {
+    const results = await t3SocketRequests(t3, cookie, environmentId, requests);
+    return { projection: threadId ? results[0] : null, shell: results.at(-1) };
+  } catch (error) {
+    fail(503, error.message);
+  }
+}
+const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
+
 async function api(req, res, route) {
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const auth = await fetch(new URL("/api/auth/session", t3), {
@@ -193,20 +208,9 @@ async function api(req, res, route) {
       },
       play: process.env.DESK_PLAY_URL || null,
     };
-    // Establish the first environment identity before requesting its shell.
-    // Starting these together can return a shell captured before this identity.
     const environment = await descriptor(true);
-    const response = await fetch(new URL("/api/orchestration/shell", t3), {
-      headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!response.ok)
-      fail(response.status, "T3 project access is unavailable.");
-    const shell = await response.json();
-    // Fail closed if the configured upstream changes during the shell read.
-    // The descriptor and shell endpoints do not provide a shared revision token.
-    const afterShell = await descriptor(true);
-    if (afterShell.environmentId !== environment.environmentId)
+    const { shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId);
+    if ((await descriptor(true)).environmentId !== environment.environmentId)
       fail(503, "T3 environment changed during the project read. Retry.");
     desk.roles = db.prepare("SELECT project,role,thread FROM bindings WHERE environment_id=? AND until IS NULL ORDER BY project,role").all(environment.environmentId);
     if (workspaceUsageEnvironment !== environment.environmentId) {
@@ -250,28 +254,33 @@ async function api(req, res, route) {
     // Owner-facing, per-request only. The acting identity is the owner desk
     // session, so the project-scope guard is structural scaffolding: it bites on
     // unknown threads today and would bind a scoped credential later.
-    const { threadId, requestId, decision } = input || {};
+    const { threadId, requestId, decision, expectedEnvironmentId } = input || {};
     let shellPromise;
     const shell = () =>
       (shellPromise ??= (async () => {
-        const response = await fetch(new URL("/api/orchestration/shell", t3), {
-          headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-          signal: AbortSignal.timeout(6000),
-        });
-        if (!response.ok) throw new Error("T3 project access is unavailable.");
-        return response.json();
+        if (typeof expectedEnvironmentId !== "string" || !expectedEnvironmentId.trim())
+          throw new Error("The originating T3 environment is required.");
+        if ((await descriptor(true)).environmentId !== expectedEnvironmentId)
+          throw new Error("T3 environment changed. Refresh Questions.");
+        const { shell } = await readT3Shell(sessionHeaders.cookie, expectedEnvironmentId);
+        if ((await descriptor(true)).environmentId !== expectedEnvironmentId)
+          throw new Error("T3 environment changed. Refresh Questions.");
+        return shell;
       })());
     const result = await approvals.decide({
       actor: "owner-desk-session",
       source: "desk-approval",
       cookie: sessionHeaders.cookie,
+      environmentId: expectedEnvironmentId,
       threadId,
       requestId,
       decision,
       scope: async () =>
-        new Set(((await shell()).projects || []).map((project) => project.id)),
-      resolveThread: async (id) =>
-        ((await shell()).threads || []).find((thread) => thread.id === id) || null,
+        new Set((await shell()).projects.filter((project) => !project.archivedAt).map((project) => project.id)),
+      resolveThread: async (id) => {
+        const matches = shellThreads(await shell()).filter((thread) => thread.id === id);
+        return matches.length === 1 && !matches[0].archivedAt ? matches[0] : null;
+      },
     });
     res.statusCode =
       result.outcome === "accepted" ? 200 : result.outcome === "failed" ? 502 : 400;
@@ -379,29 +388,16 @@ async function api(req, res, route) {
     const environment = await descriptor(true);
     if (environment.environmentId !== input.expectedEnvironmentId)
       fail(409, "T3 environment changed before role assignment. Retry.");
-    const r = await fetch(
-      new URL("/api/orchestration/threads/" + encodeURIComponent(thread), t3),
-      {
-        headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-        signal: AbortSignal.timeout(6000),
-      },
-    );
-    if (!r.ok) fail(400, "Thread is unavailable.");
-    const record = (await r.json()).projection?.thread;
+    const { projection, shell: currentShell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId, thread);
+    const record = projection?.thread;
     if (!record || record.id !== thread || record.archivedAt || record.projectId !== project)
       fail(400, "Choose an active thread in this project.");
-    const shellResponse = await fetch(new URL("/api/orchestration/shell", t3), {
-      headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-      signal: AbortSignal.timeout(6000),
-    });
-    if (!shellResponse.ok) fail(503, "T3 project access is unavailable.");
-    const currentShell = await shellResponse.json();
     if ((await descriptor(true)).environmentId !== environment.environmentId)
       fail(503, "T3 environment changed during role assignment. Retry.");
     if (!Array.isArray(currentShell.projects) || !Array.isArray(currentShell.threads))
       fail(503, "T3 project and thread identities are unavailable.");
     const projects = currentShell.projects.filter((item) => item.id === project);
-    const threads = currentShell.threads.filter((item) => item.id === thread);
+    const threads = shellThreads(currentShell).filter((item) => item.id === thread);
     if (projects.length !== 1 || projects[0].archivedAt || threads.length !== 1 ||
         threads[0].archivedAt || threads[0].projectId !== project)
       fail(400, "Choose a unique active project and thread in that project.");

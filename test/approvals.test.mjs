@@ -1,7 +1,44 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { createApprovals, PER_REQUEST_DECISIONS } from "../approvals.mjs";
+import { createApprovals, dispatchOverT3, PER_REQUEST_DECISIONS } from "../approvals.mjs";
+
+for (const decision of ["accept", "decline"]) {
+  test(`owner ${decision} verifies the environment on the sending socket`, async (t) => {
+    const before = globalThis.WebSocket;
+    const sockets = [];
+    let identity;
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "fixture" }));
+    globalThis.WebSocket = class {
+      frames = [];
+      constructor() { sockets.push(this); queueMicrotask(() => this.onopen?.()); }
+      send(raw) {
+        const frame = JSON.parse(raw);
+        this.frames.push(frame);
+        const value = frame.tag === "server.getConfig"
+          ? { environment: { environmentId: identity } }
+          : { sequence: 23 };
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
+          _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value },
+        }) }));
+      }
+      close() { this.closed = true; }
+    };
+    t.after(() => { globalThis.WebSocket = before; });
+    const command = { type: "runtime-request.respond", threadId: "shared-thread", requestId: "shared-request", decision };
+    const dispatch = () => dispatchOverT3(new URL("http://127.0.0.1:3773"), "fixture-cookie", command, "expected");
+    for (identity of ["foreign", undefined]) {
+      await assert.rejects(dispatch, /T3 environment changed/);
+      assert.deepEqual(sockets.at(-1).frames.map(frame => frame.tag), ["server.getConfig"]);
+      assert.equal(sockets.at(-1).closed, true);
+    }
+    identity = "expected";
+    assert.deepEqual(await dispatch(), { sequence: 23 });
+    assert.deepEqual(sockets.at(-1).frames.map(frame => [frame.tag, frame.payload]),
+      [["server.getConfig", {}], ["orchestration.dispatchCommand", command]]);
+    assert.equal(sockets.at(-1).closed, true);
+  });
+}
 
 const thread = { id: "worker", projectId: "project" };
 

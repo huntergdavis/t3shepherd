@@ -668,9 +668,11 @@ async function loadMessages(t, drawer) {
   drawer.error = null;
   renderDrawer(t, drawer);
   try {
-    const { projection } = await api(
-      "/api/orchestration/threads/" + encodeURIComponent(t.id) + "/bounded",
+    const projection = await rpcInEnvironment(drawer.environmentId)(
+      "orchestration.getThreadProjection", { threadId: t.id },
     );
+    if (projection.thread?.id !== t.id || projection.thread?.projectId !== t.projectId)
+      throw new Error("Thread message scope changed.");
     if (current()) drawer.messages = (projection?.messages || []).slice(-8);
   } catch (error) {
     if (current()) drawer.error = error.message;
@@ -1494,6 +1496,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
     const problem = tag("p");
     problem.setAttribute("role", "alert");
     const done = tag("p", "", "meta");
+    const environmentId = state.env.environmentId;
     const decide = (decision, label) =>
       action(label, async () => {
         problem.textContent = "";
@@ -1504,6 +1507,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
           const result = await api("/desk/api/approval", {
             threadId: q.thread.id,
             requestId: q.id,
+            expectedEnvironmentId: environmentId,
             decision,
           });
           if (!canRespond() || epoch !== nextBoundaryRead) return;

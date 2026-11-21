@@ -105,7 +105,7 @@ test("a question keeps its originating thread and offers only pending input requ
 test("proxy preserves sign-in and limits framing; roles require the paired owner and persist independently", async () => {
   let envId = "pilot-environment";
   let workspaceRoot = "/nonexistent-project-a";
-  let switchDuringShell = false;
+  let switchDuringShell = false, foreignTicket = false;
   let projectArchived = false, duplicateProject = false, duplicateThread = false, wrongDetailId = false;
   let descriptorGate = null, shellReads = 0;
   let delayedRoleLookup = null;
@@ -130,6 +130,10 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         return;
       }
       res.end(JSON.stringify({ environmentId: envId }));
+      return;
+    }
+    if (req.url === "/api/auth/websocket-ticket/rpc") {
+      res.end(JSON.stringify({ ticket: foreignTicket ? "other-environment" : envId }));
       return;
     }
     if (req.url === "/api/orchestration/shell") {
@@ -189,7 +193,36 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   prior.prepare("INSERT INTO decisions(issue,answer,content,delivery_started) VALUES(?,?,?,?)").run("legacy-issue", "legacy answer", JSON.stringify(["previous title", "previous body"]), 1);
   prior.prepare("INSERT INTO decisions(issue,answer,content,delivery_started) VALUES(?,?,?,?)").run("legacy-unstarted", "legacy answer", JSON.stringify(["previous title", "previous body"]), 0);
   prior.close();
-  const child = spawn(process.execPath, ["server.mjs"], {
+  const mockSocket = "data:text/javascript;base64," + Buffer.from(`
+    globalThis.WebSocket = class {
+      constructor(url) {
+        this.base = "http://" + url.host;
+        this.environmentId = url.searchParams.get("wsTicket");
+        queueMicrotask(() => this.onopen?.());
+      }
+      async send(raw) {
+        const frame = JSON.parse(raw);
+        const { tag, id, payload } = frame;
+        let reply;
+        if (tag === "server.getConfig") {
+          reply = { _tag: "Exit", requestId: id, exit: {
+            _tag: "Success", value: { environment: { environmentId: this.environmentId } },
+          } };
+        } else if (tag === "orchestration.getThreadProjection") {
+          const { projection } = await fetch(this.base + "/api/orchestration/threads/" + encodeURIComponent(payload.threadId)).then(res => res.json());
+          reply = { _tag: "Exit", requestId: id, exit: { _tag: "Success", value: projection } };
+        } else if (tag === "orchestration.subscribeShell") {
+          const snapshot = await fetch(this.base + "/api/orchestration/shell").then(res => res.json());
+          reply = { _tag: "Chunk", requestId: id, values: [{ kind: "snapshot", snapshot }] };
+        } else {
+          throw new Error("Unexpected desk fixture command " + tag);
+        }
+        this.onmessage?.({ data: JSON.stringify(reply) });
+      }
+      close() {}
+    };
+  `).toString("base64");
+  const child = spawn(process.execPath, ["--import", mockSocket, "server.mjs"], {
     env: {
       ...process.env,
       T3_URL: "http://127.0.0.1:" + upstream.address().port,
@@ -320,6 +353,13 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.equal(orderedBody.shell.projects[0].workspaceRoot, "/nonexistent-project-b");
     envId = "pilot-environment";
     workspaceRoot = "/nonexistent-project-a";
+    foreignTicket = true;
+    const beforeForeignTicket = shellReads;
+    const wrongUpstream = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
+    assert.equal(wrongUpstream.status, 503);
+    assert.match((await wrongUpstream.json()).error, /environment changed/i);
+    assert.equal(shellReads, beforeForeignTicket, "A metadata cannot be populated from an intervening B socket");
+    foreignTicket = false;
     switchDuringShell = true;
     assert.equal((await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).status, 503);
     envId = "pilot-environment";
@@ -365,6 +405,16 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       401,
       "pairing is required",
     );
+    const shellReadsBeforeForeignApproval = shellReads;
+    for (const decision of ["accept", "decline"]) {
+      const wrong = await approval(
+        { threadId: "original", requestId: "r1", decision, expectedEnvironmentId: "other-environment" },
+        { origin },
+      );
+      assert.equal(wrong.status, 502);
+      assert.match((await wrong.json()).error, /environment changed/i);
+    }
+    assert.equal(shellReads, shellReadsBeforeForeignApproval, "foreign owner decisions never reach the shell or dispatch");
     const wide = await approval(
       { threadId: "original", requestId: "r1", decision: "acceptForSession" },
       { origin },

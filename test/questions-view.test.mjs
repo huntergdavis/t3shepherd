@@ -2922,6 +2922,7 @@ test("pressing Approve sends one per-request accept for that request only", asyn
   assert.deepEqual(posts[0].body, {
     threadId: "worker",
     requestId: "request-1",
+    expectedEnvironmentId: "fixture",
     decision: "accept",
   });
   assert.equal(posts[0].method, "POST");
@@ -2936,6 +2937,7 @@ test("pressing Deny sends decline and never a session-wide grant", async (t) => 
   assert.deepEqual(posts[0].body, {
     threadId: "worker",
     requestId: "request-1",
+    expectedEnvironmentId: "fixture",
     decision: "decline",
   });
   assert.match(view.text(view.card), /Denied just now · audit 41/);
@@ -3005,11 +3007,11 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
         desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
         shell: { snapshotSequence: sequence, projects, threads },
       });
-    const match = /^\/api\/orchestration\/threads\/([^/]+)\/bounded$/.exec(route);
+    const match = /^\/api\/orchestration\/threads\/([^/]+)$/.exec(route);
     if (match) {
       const id = decodeURIComponent(match[1]);
       bounded.push(id);
-      return Response.json({ projection: projection(id) });
+      return Response.json({ projection: { thread: threads.find(thread => thread.id === id), ...projection(id) } });
     }
     throw new Error("unexpected fetch: " + route);
   });
@@ -3023,6 +3025,10 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     send(message) {
       const request = JSON.parse(message);
       this.sent.push(request);
+      if (request.tag === "orchestration.getThreadProjection") {
+        projectionExit(request).then((exit) => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit }) }));
+        return;
+      }
       const reply = pullRequestsExit(request);
       if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
     }
@@ -3038,7 +3044,7 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     sockets,
     advance(next) { sequence = next; },
     emit(item) {
-      sockets.at(-1)?.onmessage?.({
+      sockets.findLast(socket => socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"))?.onmessage?.({
         data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
       });
     },
@@ -3966,10 +3972,10 @@ for (const variant of ["cached", "in-flight", "unpair"]) test("review drawer bou
  const old=globalThis.fetch, held=Promise.withResolvers();
  let env="A", reads=[];
  globalThis.fetch=async(path,options)=>{
-   if(!path.endsWith("/bounded")) return old(path,options);
+   if(path !== "/api/orchestration/threads/worker") return old(path,options);
    const from=env; reads.push(from);
    if(variant==="in-flight" && from==="A") await held.promise;
-   return Response.json({projection:{messages:[{id:"m",role:"user",createdAt,text:from+"-only drawer message"}]}});
+   return Response.json({projection:{thread:{id:"worker",projectId:"project"},messages:[{id:"m",role:"user",createdAt,text:from+"-only drawer message"}]}});
  };
  try {
    const row=inboxRows(v)[0]; await findControl(row,"Messages").onclick();await settle();
@@ -3991,6 +3997,37 @@ for (const variant of ["cached", "in-flight", "unpair"]) test("review drawer bou
    assert.doesNotMatch(v.text(inboxRows(v)[0]), /A-only drawer message/);
    assert.deepEqual(reads, ["A", "B"]);
  }finally{held.resolve();globalThis.fetch=old;}
+});
+
+test("an Inbox drawer does not read or show a foreign projection before shell revalidation", async (t) => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let hold = false, projectionReads = 0;
+  const view = await mountShellList(t, "#inbox", undefined, {
+    holdTicket: () => {
+      if (hold) { entered.resolve(); return release.promise; }
+    },
+    getProjection: (projection) => {
+      projectionReads++;
+      return Response.json({ projection: {
+        ...projection, messages: [{ id: "m", role: "user", createdAt, text: "Foreign drawer text" }],
+      } });
+    },
+  });
+  hold = true;
+  await findControl(inboxRows(view)[0], "Messages").onclick();
+  await entered.promise;
+  hold = false;
+  view.switchEnvironment("B");
+  release.resolve();
+  await settle();
+  assert.equal(projectionReads, 0);
+  assert.doesNotMatch(view.text(), /Foreign drawer text/);
+  assert.match(view.text(), /T3 environment changed or could not be verified/);
+  await view.refresh();
+  await findControl(inboxRows(view)[0], "Messages").onclick();
+  await settle();
+  assert.equal(projectionReads, 1);
+  assert.match(view.text(), /Foreign drawer text/);
 });
 
 test("independent delayed Inbox reply cannot send after replacement by B", async t => {

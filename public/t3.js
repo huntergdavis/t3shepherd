@@ -315,6 +315,7 @@ export async function readDesk({ deferQuestions = false } = {}) {
     throw new Error("T3 environment identity is unavailable.");
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");
+  const rawThreads = [...shell.threads, ...(shell.archivedThreads || [])];
   const threads = shell.threads.filter((t) => !t.archivedAt);
   const pending = threads.filter((t) => t.pendingRuntimeRequest);
   const loadQuestions = () => nativeQuestions(threads, undefined, rpcInEnvironment(env.environmentId));
@@ -324,7 +325,7 @@ export async function readDesk({ deferQuestions = false } = {}) {
     sequence: shell.snapshotSequence,
     threads,
     projects: shell.projects.filter((p) => !p.archivedAt),
-    rawThreads: shell.threads,
+    rawThreads,
     rawProjects: shell.projects,
     desk,
     env,
