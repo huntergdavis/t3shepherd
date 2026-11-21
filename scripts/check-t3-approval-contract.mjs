@@ -9,6 +9,8 @@ if (!source || !/^[0-9a-f]{40}$/i.test(revision ?? "") || process.argv.length !=
   process.exit(2);
 }
 const baseline = new Map([
+  ["packages/contracts/src/auth.ts", "132cc7322337b3a8f03e3a9e2d0cdc324707ba2c"],
+  ["packages/contracts/src/clientRpcPermissions.ts", "0b6164871a0ad22f652cb7524d031e913782e2ec"],
   ["packages/contracts/src/orchestrationV2.ts", "39543e9a5f261754dafd552148fe759ff9b8edbc"],
   ["packages/contracts/src/rpc.ts", "d4206b74f2f5718d85e4a705b3a1a32c8c372eea"],
   ["packages/contracts/src/server.ts", "6ba3a09f8053bbc671431f6247857a9e9bfccfe4"],
