@@ -307,7 +307,7 @@ function feedback(text) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => (notice.textContent = ""), 6000);
 }
-function action(label, fn) {
+function action(label, fn, shouldSchedule = () => true) {
   const b = tag("button", label);
   b.type = "button";
   b.onclick = async () => {
@@ -320,7 +320,7 @@ function action(label, fn) {
     } finally {
       b.disabled = b.dataset.verificationBlocked === "true";
       delete b.dataset.actionPending;
-      scheduleShellRefresh();
+      if (shouldSchedule()) scheduleShellRefresh();
     }
   };
   return b;
@@ -357,6 +357,7 @@ function navBar(view) {
   );
 }
 function compose(thread) {
+  const generation = version, environmentId = state.env.environmentId, lifecycle = pageLifecycleEpoch;
   const text = tag("textarea");
   text.rows = 2;
   text.placeholder = "Message";
@@ -375,30 +376,46 @@ function compose(thread) {
   if (thread) select.value = thread;
   select.dataset.initialValue = select.value;
   const form = tag("div");
+  let sendEpoch;
   form.append(
     select,
     text,
     action("Send", async () => {
+      const epoch = sendEpoch = nextBoundaryRead;
+      const current = () => generation === version && state?.env.environmentId === environmentId &&
+        lifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
+        epoch === nextBoundaryRead && content.contains(form);
+      const requireCurrent = () => { if (!current()) throw new Error("The thread view changed. Review your message before sending."); };
+      requireCurrent();
       const recipient = state.threads.find((t) => t.id === select.value);
       if (!recipient || !text.value.trim())
         throw new Error("Choose a thread and enter a message.");
-      await dispatch({
-        type: "message.dispatch",
-        threadId: recipient.id,
-        messageId: crypto.randomUUID(),
-        text: text.value.trim(),
-        attachments: [],
-        createdBy: "user",
-        creationSource: "web",
-        dispatchMode: {
-          type: recipient.activeRunId
-            ? "queue_after_active"
-            : "start_immediately",
-        },
-      });
+      try {
+        await dispatch({
+          type: "message.dispatch",
+          threadId: recipient.id,
+          messageId: crypto.randomUUID(),
+          text: text.value.trim(),
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: {
+            type: recipient.activeRunId
+              ? "queue_after_active"
+              : "start_immediately",
+          },
+        }, requireCurrent);
+        requireCurrent();
+      } catch (error) {
+        // A stale completion must not surface feedback in a replacement view.
+        if (current()) throw error;
+        return;
+      }
       feedback("Sent to " + address(recipient));
       await refresh();
-    }),
+    }, () => generation === version && state?.env.environmentId === environmentId &&
+      lifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
+      sendEpoch === nextBoundaryRead && content.contains(form)),
   );
   return form;
 }

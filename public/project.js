@@ -5,7 +5,8 @@ const prefix = "[Owner decision] ";
 export async function ownerIssues(get = rpc) {
   const entries = [],
     errors = [],
-    seen = new Set();
+    seen = new Set(),
+    seenUrls = new Set();
   let cursors;
   do {
     const page = await get("issues.list", {
@@ -13,11 +14,16 @@ export async function ownerIssues(get = rpc) {
       limit: 100,
       ...(cursors ? { cursors } : {}),
     });
-    entries.push(
-      ...page.entries.filter(
-        (i) => i.tracker === "github" && i.title.startsWith(prefix),
-      ),
-    );
+    for (const issue of page.entries) {
+      if (issue.tracker !== "github" || !issue.title.startsWith(prefix)) continue;
+      // The same issue may occur on multiple cursor pages. Preserve entries
+      // without a usable URL rather than merging unrelated unknown identities.
+      if (typeof issue.url === "string" && issue.url) {
+        if (seenUrls.has(issue.url)) continue;
+        seenUrls.add(issue.url);
+      }
+      entries.push(issue);
+    }
     if (!page.trackers?.some((tracker) => tracker.tracker === "github" && tracker.configured))
       errors.push("GitHub issue tracker coverage unavailable.");
     errors.push(

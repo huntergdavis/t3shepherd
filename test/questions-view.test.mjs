@@ -966,7 +966,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, holdDecisionClaim, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0;
@@ -1042,7 +1042,9 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     sent = [];
     constructor() {
       sockets.push(this);
-      queueMicrotask(() => this.onopen?.());
+      const gate = holdSocketOpen?.();
+      if (gate) gate.then(() => this.onopen?.());
+      else queueMicrotask(() => this.onopen?.());
     }
     send(message) {
       const request = JSON.parse(message);
@@ -1069,7 +1071,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
           ? { entries: request.payload.projectId === "project" && decisionFixture && !decisionFixture.omitFromList ? [decisionFixture] : [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
           : request.payload.projectId
           ? getWork(request.tag, request.payload.projectId, environmentId)
-          : getGlobalWork?.(environmentId) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
+          : getGlobalWork?.(environmentId, request) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
         Promise.resolve(page).then((value) => this.onmessage?.({
           data: JSON.stringify({
             _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value },
@@ -3785,4 +3787,87 @@ for (const variant of ["cached", "in-flight", "unpair"]) test("review drawer bou
    assert.doesNotMatch(v.text(inboxRows(v)[0]), /A-only drawer message/);
    assert.deepEqual(reads, ["A", "B"]);
  }finally{held.resolve();globalThis.fetch=old;}
+});
+
+test("independent delayed Inbox reply cannot send after replacement by B", async t => {
+ const held=Promise.withResolvers(), started=Promise.withResolvers();
+ let hold=false;
+ const v=await mountShellList(t,"#inbox",undefined,{decisionFixture:decisionIssue(1,"Fixture"),holdTicket(){if(hold){started.resolve();return held.promise;}}});
+ const row=inboxRows(v)[0];
+ row.querySelector("textarea").value="fixture A draft";
+ hold=true;
+ const sending=findControl(row,"Send").onclick();
+ await started.promise;hold=false;
+ v.switchEnvironment("B");
+ v.sockets.findLast(s=>s.sent.some(i=>i.tag==="orchestration.subscribeShell")).onclose();
+ await v.tick(1000);v.emit({kind:"snapshot",snapshot:{snapshotSequence:1}});await v.tick(500);
+ assert.notEqual(inboxRows(v)[0],row);
+ held.resolve();await sending; await settle();
+ assert.deepEqual(v.sockets.flatMap(s=>s.sent).filter(i=>i.payload?.type==="message.dispatch").map(i=>[i.payload.threadId,i.payload.text]),[]);
+});
+
+for (const partial of [false, true]) test(`Projects deduplicates paginated decisions${partial ? " with partial coverage" : ""}`, async (t) => {
+  const issue = decisionIssue(1, "Paginated decision");
+  const v = await mountShellList(t, "#projects", undefined, {
+    getWork: projectWorkPage,
+    getGlobalWork: (_environment, request) => {
+      const later = Boolean(request.payload.cursors);
+      return { entries: [issue], errors: later && partial ? [{ message: "tracker offline" }] : [],
+        trackers: [{ tracker: "github", configured: true }], nextCursors: later ? {} : { github: "next" } };
+    },
+  });
+  await settle(); await settle();
+  assert.match(v.text(v.nav), partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
+});
+
+test("Inbox reply cannot dispatch if its socket opens after an environment switch", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    decisionFixture: decisionIssue(1, "Fixture"),
+    holdSocketOpen() { if (hold) { hold = false; started.resolve(); return held.promise; } },
+  });
+  const row = inboxRows(v)[0];
+  row.querySelector("textarea").value = "fixture A draft";
+  hold = true;
+  const sending = findControl(row, "Send").onclick();
+  try {
+    await started.promise;
+    v.switchEnvironment("B"); await v.refresh();
+    held.resolve(); await sending; await settle();
+    assert.deepEqual(v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+    assert.doesNotMatch(v.text(v.notice), /Sent to/);
+  } finally { held.resolve(); }
+});
+
+test("Inbox reply sends normally on a verified unchanged environment", async (t) => {
+  const v = await mountShellList(t, "#inbox", undefined, { decisionFixture: decisionIssue(1, "Fixture") });
+  const row = inboxRows(v)[0];
+  row.querySelector("textarea").value = "same environment";
+  await findControl(row, "Send").onclick(); await settle();
+  const sent = v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payload.threadId, "worker");
+  assert.equal(sent[0].payload.text, "same environment");
+});
+
+test("Inbox compose cannot dispatch a held ticket after unpair", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    decisionFixture: decisionIssue(1, "Fixture"),
+    holdTicket() { if (hold) { hold = false; started.resolve(); return held.promise; } },
+  });
+  const compose = v.content.querySelectorAll("details").find((item) => item.querySelector("summary")?.textContent === "Compose");
+  compose.querySelector("select").value = "worker";
+  compose.querySelector("textarea").value = "draft";
+  hold = true;
+  const sending = findControl(compose, "Send").onclick();
+  try {
+    await started.promise;
+    v.setPaired(false); await v.refresh();
+    held.resolve(); await sending; await settle();
+    assert.deepEqual(v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+    assert.doesNotMatch(v.text(v.notice), /Sent to/);
+  } finally { held.resolve(); }
 });
