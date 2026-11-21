@@ -4235,3 +4235,13 @@ test("review reopen before old global finishes",async t=>{
  assert.match(v.text(v.nav),/Questions \(2\+\)/);
  } finally {gate.resolve(pg([]));}
 });
+for (const globalHasA of [true, false]) test("complete positive then partial closure, global contains A=" + globalHasA,async t=>{
+ let closed=false; const gate=Promise.withResolvers();
+ const a=decisionIssue(911,"Closed on verified detail"),b={...decisionIssue(912,"Sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a],closed?[{message:"tracker partial"}]:[]),getScopedDetail:()=>closed?({...a,state:{category:"closed",label:"Closed"}}):a});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();await settle();
+ closed=true;await findControl(v.content,"Refresh Questions").onclick();await settle(); assert.doesNotMatch(v.text(v.content),/Closed on verified detail/); gate.resolve(pg(globalHasA ? [a,b] : [b]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ } finally {gate.resolve(pg([]));}
+});

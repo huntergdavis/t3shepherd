@@ -143,12 +143,14 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
   for (const [project, evidence] of cache.acceptedEvidence) {
     if (evidence <= startedEvidence || (projects && !projects.has(project))) continue;
     queue.entries = queue.entries.filter((entry) => entry.projectId !== project);
-    queue.entries.push(...(cache.projectEvidenceRows.get(project) || []));
+    queue.entries.push(...(cache.projectEvidenceRows.get(project) || []).filter((entry) =>
+      (cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) <= evidence));
   }
   for (const [project, observation] of cache.scopedIssueObservations || []) {
     if (observation.evidence <= startedEvidence || (projects && !projects.has(project))) continue;
     if (!observation.errors.length) continue; // Complete observations are handled above.
     for (const entry of observation.rows) {
+      if ((cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) > observation.evidence) continue;
       if (!queue.entries.some((item) => item.url === entry.url)) queue.entries.push(entry);
     }
     queue.errors.push(...observation.errors);
