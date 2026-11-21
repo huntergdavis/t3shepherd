@@ -162,11 +162,20 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
         if (claimed) return "duplicate";
         const refusal = scope();
         if (refusal) return refusal;
-        if (!claim.run(target, attempt, claimedActor, decision).changes) return "duplicate";
-        claimed = true;
-        saveObservation.run(attempt, JSON.stringify(approval));
-        record("dispatching", attempt);
-        return null;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const inserted = claim.run(target, attempt, claimedActor, decision).changes === 1;
+          if (inserted) {
+            saveObservation.run(attempt, JSON.stringify(approval));
+            record("dispatching", attempt);
+          }
+          db.exec("COMMIT");
+          claimed = inserted;
+          return inserted ? null : "duplicate";
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
       };
 
       try {

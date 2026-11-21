@@ -88,13 +88,14 @@ function matchApproval(projection, { environmentId, projectId, threadId, request
     item.threadId === threadId && item.requestId === requestId &&
     item.nodeId === request.nodeId && item.requestKind === request.kind);
   if (cards.length !== 1 || typeof cards[0].id !== "string" || !cards[0].id) return null;
+  const [card] = cards;
   return {
-    environmentId, projectId, threadId, requestId, nodeId: request.nodeId, itemId: cards[0].id,
+    environmentId, projectId, threadId, requestId, nodeId: request.nodeId, itemId: card.id,
     kind: request.kind, status: request.status, responseCapability: request.responseCapability,
-    cardStatus: cards[0].status, cardUpdatedAt: cards[0].updatedAt,
+    cardStatus: card.status, cardUpdatedAt: card.updatedAt,
     createdAt: request.createdAt, decision: request.decision,
-    options: cards[0].options,
-    cardContent: JSON.stringify([cards[0].prompt, cards[0].reason, cards[0].appName, cards[0].options]),
+    options: card.options,
+    cardContent: JSON.stringify([card.prompt, card.reason, card.appName, card.fullAccessOverride, card.options]),
   };
 }
 

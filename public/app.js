@@ -1731,8 +1731,16 @@ function projects(selected) {
     providerBoxes.set(name, box);
     providerGrid.append(box);
   }
+  const environmentId = state.env.environmentId;
+  const providerUnavailable = () => {
+    if (generation !== version) return;
+    for (const [name, box] of providerBoxes)
+      box.replaceChildren(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted"));
+  };
   rpc("server.getConfig", {}).then((config) => {
     if (generation !== version) return;
+    if (!environmentId || config?.environment?.environmentId !== environmentId)
+      return providerUnavailable();
     for (const [name, box] of providerBoxes) {
       const matches = (config.providers || []).filter((p) => {
         const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
@@ -1762,7 +1770,7 @@ function projects(selected) {
       if (!matches.length) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
       box.replaceChildren(...children);
     }
-  }).catch(() => { if (generation === version) for (const [name, box] of providerBoxes) box.replaceChildren(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted")); });
+  }).catch(providerUnavailable);
   providers.append(providerGrid);
   content.append(providers);
   const group = accordion("projects", "Projects", true);

@@ -984,7 +984,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1072,7 +1072,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       const request = JSON.parse(message);
       this.sent.push(request);
       if (request.tag === "server.getConfig") {
-        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { providers } } }) }));
+        const value = readProviderConfig ? readProviderConfig() : { environment: { environmentId }, providers };
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value } }) }));
         return;
       }
       if (request.tag === "orchestration.dispatchCommand" && request.payload.type === "thread.create" && holdCreate) {
@@ -2037,6 +2038,20 @@ test("provider cards identify reported window scope and absent credits and windo
   assert.match(view.text(), /Hourly usage not reported/);
   assert.match(view.text(), /Monthly usage not reported/);
 });
+
+for (const configEnvironment of ["foreign", undefined]) {
+  test(`Projects withholds provider data from a ${configEnvironment ? "different" : "missing"} environment`, async (t) => {
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      readProviderConfig: () => ({
+        environment: { environmentId: configEnvironment },
+        providers: [{ instanceId: "codex", displayName: "Another account" }],
+      }),
+    });
+    await settle();
+    assert.doesNotMatch(view.text(), /Another account|Loading provider usage/);
+    assert.match(view.text(), /Credits and usage limits unavailable/);
+  });
+}
 
 test("generic OpenCode exposes only its Go-specific windows in the Go card", async (t) => {
   const providers = [{ instanceId: "opencode", driver: "opencode", usageLimits: {

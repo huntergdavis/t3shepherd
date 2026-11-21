@@ -424,6 +424,51 @@ test("changes on the final native socket never claim or send", async (t) => {
   assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
 });
 
+for (const decision of ["accept", "decline"]) {
+  test(`the final socket refuses ${decision} when the approval explanation changes at the same timestamp`, async (t) => {
+    const { adapter, fixture, frames, card } = nativeApprovalFixture(t);
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    card.fullAccessOverride = "ask_rule";
+    card.options = [{ decision, label: "Current choice" }];
+    fixture.onTicket = count => {
+      if (count === 2) card.fullAccessOverride = "provider_check";
+    };
+    const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
+    const result = await broker.respond({ ...target, decision });
+    assert.equal(result.outcome, "approval-changed");
+    assert.equal(result.attempt, null);
+    assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
+    assert.deepEqual(db.prepare("SELECT outcome FROM prototype_approval_audit ORDER BY id").all().map(row => row.outcome),
+      ["approval-changed"]);
+  });
+}
+
+test("a failed durable preparation rolls back before send and permits an explicit retry", async (t) => {
+  const { adapter, frames } = nativeApprovalFixture(t);
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
+  const respond = () => broker.respond({ ...target, decision: "decline" });
+  for (const [table, when] of [
+    ["prototype_approval_observations", ""],
+    ["prototype_approval_audit", "WHEN NEW.outcome = 'dispatching'"],
+  ]) {
+    db.exec(`CREATE TEMP TRIGGER fail_preparation BEFORE INSERT ON ${table} ${when} BEGIN
+      SELECT RAISE(ABORT, 'disposable SQLite failure');
+    END`);
+    const result = await respond();
+    assert.equal(result.outcome, "preflight-unavailable");
+    assert.equal(result.attempt, null);
+    assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
+    assert.equal(db.prepare("SELECT count(*) AS count FROM prototype_approval_observations").get().count, 0);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM prototype_approval_audit WHERE outcome='claimed'").get().count, 0);
+    db.exec("DROP TRIGGER fail_preparation");
+  }
+  assert.equal((await respond()).outcome, "dispatch-recorded");
+  assert.equal(frames.filter(({ frame }) => frame.tag === "orchestration.dispatchCommand").length, 1);
+});
+
 test("native recovery retries a lost preflight and reconciles a lost receipt without replay", async (t) => {
   const { adapter, fixture, frames, card } = nativeApprovalFixture(t);
   const db = new DatabaseSync(":memory:");
