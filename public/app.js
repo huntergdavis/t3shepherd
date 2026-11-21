@@ -27,28 +27,57 @@ let state,
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {};
 let nativeCountVersion = 0;
-let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map();
+let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map();
 const nativeKey = (request) => JSON.stringify([request.thread.id, request.id]);
 function retireNativeCompletions(result, startedRevision, observation) {
   const verified = new Set(result.verifiedThreads || []);
   const present = new Set(result.entries.filter((entry) => !entry.unverified).map(nativeKey));
   for (const [key, revision] of completedNative)
     if (revision <= startedRevision && verified.has(JSON.parse(key)[0]) && observation >= (nativeAccepted.get(JSON.parse(key)[0]) ?? 0) && !present.has(key)) completedNative.delete(key);
-  for (const thread of verified) nativeAccepted.set(thread, Math.max(observation, nativeAccepted.get(thread) ?? 0));
+  for (const thread of verified) {
+    if (observation >= (nativeAccepted.get(thread) ?? 0)) {
+      nativeAccepted.set(thread, observation);
+      nativeEvidenceRows.set(thread, result.entries.filter((entry) => entry.thread.id === thread));
+    }
+  }
+  // A later scoped read owns this thread even if an older global read finishes last.
+  const observedThreads = new Set([...verified, ...result.entries.map((entry) => entry.thread.id)]);
+  result.entries = result.entries.filter((entry) => (nativeAccepted.get(entry.thread.id) ?? 0) <= observation);
+  for (const thread of observedThreads) {
+    if ((nativeAccepted.get(thread) ?? 0) > observation)
+      result.entries.push(...(nativeEvidenceRows.get(thread) || []));
+  }
 }
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
 function retireIssueCompletions(cache, queue, projects, startedEvidence) {
-  if (queue.errors.length) return;
   cache.acceptedEvidence ??= new Map();
-  const covered = projects || new Set([...(cache.completedAt?.values() || [])].map((item) => item.project));
-  for (const [url, completion] of cache.completedAt || []) {
-    if (covered.has(completion.project) && completion.evidence <= startedEvidence && startedEvidence >= (cache.acceptedEvidence.get(completion.project) ?? 0) && !queue.entries.some((entry) => entry.url === url)) {
-      cache.completed.delete(url);
-      cache.completedAt.delete(url);
+  cache.projectEvidenceRows ??= new Map();
+  const results = queue.projectResults || (queue.errors.length ? [] :
+    [...(projects || new Set([...(cache.completedAt?.values() || [])].map((item) => item.project)))].map((project) => ({
+      project, entries: queue.entries.filter((entry) => entry.projectId === project), errors: [],
+    })));
+  for (const result of results) {
+    // Track completion-related evidence without letting unrelated per-project
+    // refreshes replace a separately obtained global count.
+    if (!cache.projectEvidenceRows.has(result.project) &&
+        ![...(cache.completedAt?.values() || [])].some((item) => item.project === result.project)) continue;
+    if (result.errors.length || startedEvidence < (cache.acceptedEvidence.get(result.project) ?? 0)) continue;
+    for (const [url, completion] of cache.completedAt || []) {
+      if (completion.project === result.project && completion.evidence <= startedEvidence && !result.entries.some((entry) => entry.url === url)) {
+        cache.completed.delete(url);
+        cache.completedAt.delete(url);
+      }
     }
+    cache.acceptedEvidence.set(result.project, startedEvidence);
+    cache.projectEvidenceRows.set(result.project, result.entries);
   }
-  for (const project of covered) cache.acceptedEvidence.set(project, Math.max(startedEvidence, cache.acceptedEvidence.get(project) ?? 0));
+  // Do not publish an older global response over newer project-scoped evidence.
+  for (const [project, evidence] of cache.acceptedEvidence) {
+    if (evidence <= startedEvidence || (projects && !projects.has(project))) continue;
+    queue.entries = queue.entries.filter((entry) => entry.projectId !== project);
+    queue.entries.push(...(cache.projectEvidenceRows.get(project) || []));
+  }
 }
 const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
@@ -149,7 +178,7 @@ function refreshIssueCounts(generation) {
   }
   return cache.load.then(({ queue, revision, evidence }) => {
     if (cache !== issueCache || cache.revision !== revision || !pageActive) return;
-    retireIssueCompletions(cache, queue, null, evidence);
+    retireIssueCompletions(cache, queue, new Set(state.projects.map((project) => project.id)), evidence);
     cache.queue = { ...queue, entries: queue.entries.filter((entry) => !cache.completed?.has(entry.url)) };
     cache.checkedAt = Date.now();
     if (generation === version) navBar(scope()[0]);
@@ -633,7 +662,7 @@ async function questionView(project, generation, target = content) {
   let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
-  let globalIssueRevision;
+  let globalIssueRevision, globalIssueEvidence;
   let latestVerifiedThreads = threads;
 
   function render() {
@@ -830,6 +859,11 @@ async function questionView(project, generation, target = content) {
       queue.entries.filter((entry) => !completedNative.has(nativeKey(entry))),
       queue.errors,
     );
+    if (project && queue.verifiedThreads?.length) {
+      const verified = new Set(queue.verifiedThreads);
+      state.questions = [...state.questions.filter((entry) => !verified.has(entry.thread.id)), ...sources.native.entries];
+      navBar(scope()[0]);
+    }
     if (!project && target === content) {
       state.questions = sources.native.entries; state.questionErrors = sources.native.errors; state.loadQuestions = null;
       navBar("questions");
@@ -841,6 +875,7 @@ async function questionView(project, generation, target = content) {
     const load = ++issueLoad;
     if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
     const cache = issueCache, startedEvidence = nextIssueEvidence(cache);
+    if (!project && target === content) globalIssueEvidence = startedEvidence;
     sources.issues = loadingQuestions(sources.issues.entries);
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
@@ -879,7 +914,9 @@ async function questionView(project, generation, target = content) {
       reports.errors,
     );
     if (!project && target === content && issueCache.revision === globalIssueRevision) {
-      issueCache.queue = { entries: sources.issues.entries, errors: sources.issues.errors };
+      const queue = { entries: [...sources.issues.entries], errors: sources.issues.errors };
+      retireIssueCompletions(issueCache, queue, new Set(selected.map((item) => item.id)), globalIssueEvidence);
+      issueCache.queue = queue;
       issueCache.checkedAt = Date.now();
       navBar("questions");
     }
@@ -1964,6 +2001,7 @@ async function refresh(snapshot) {
       issueCache = {};
       completedNative = new Map();
       nativeAccepted = new Map();
+      nativeEvidenceRows = new Map();
       projectWorkCache.clear();
       projectQuestionCache.clear();
       questionRevalidators.clear();
@@ -1987,6 +2025,7 @@ async function refresh(snapshot) {
       issueCache = {};
       completedNative = new Map();
       nativeAccepted = new Map();
+      nativeEvidenceRows = new Map();
       projectWorkCache.clear();
       projectQuestionCache.clear();
     }

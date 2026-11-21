@@ -72,12 +72,12 @@ export async function decisionQuestions(projects, supportsIssues, get = rpc) {
     } catch (error) {
       errors.add(project.title + ": " + error.message);
     }
-    return { entries: [...entries.values()], errors: [...errors] };
+    return { project: project.id, entries: [...entries.values()], errors: [...errors] };
   }));
-  return questionSource(
+  return { ...questionSource(
     results.flatMap(({ entries }) => entries),
     results.flatMap(({ errors }) => errors),
-  );
+  ), projectResults: results };
 }
 
 // The fallback is read-only. GitHub owns filing permissions, author, and time.

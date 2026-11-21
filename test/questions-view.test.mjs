@@ -205,7 +205,7 @@ async function mountDecisionIssues(
   issues,
   {
     failedDetail, listErrors = [], listFailure, getDetail = (issue) => issue,
-    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap, holdTicket, route = "#questions/project",
+    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap, holdTicket, otherOffline = false, route = "#questions/project",
   } = {},
 ) {
   const httpReads = [];
@@ -215,7 +215,7 @@ async function mountDecisionIssues(
       paired: true,
       env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: true } },
       desk: { roles: [{ project: "project", role: "Coordinator", thread: "bound" }] },
-      shell: { projects: [{ id: "project", title: "Project" }], threads },
+      shell: { projects: [{ id: "project", title: "Project" }, ...(otherOffline ? [{ id: "other", title: "Other" }] : [])], threads },
     }); }
     if (getProjection && route === "/api/orchestration/threads/" + threads[0]?.id) {
       const projection = await getProjection();
@@ -241,11 +241,11 @@ async function mountDecisionIssues(
       const { tag, payload } = JSON.parse(message);
       let exit;
       if (tag === "issues.list") {
-        assert.ok(payload.projectId === undefined || payload.projectId === "project");
+        assert.ok(payload.projectId === undefined || payload.projectId === "project" || (otherOffline && payload.projectId === "other"));
         exit = listFailure?.() ?? { _tag: "Success", value: {
-          entries: issues,
+          entries: payload.projectId === "other" ? [] : issues,
           trackers: [{ tracker: "github", configured: true }],
-          errors: listErrors,
+          errors: payload.projectId === "other" ? [{ message: "offline" }] : listErrors,
           nextCursors: {},
         } };
       } else if (tag === "issues.detail") {
@@ -529,7 +529,7 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims, route } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims, otherOffline, route } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
   const issues = [issue];
   const writes = [];
@@ -538,6 +538,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   let saved;
   const view = await mountDecisionIssues(t, issues, {
     listErrors,
+    otherOffline,
     holdBootstrap,
     holdTicket,
     route,
@@ -1060,7 +1061,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
       if (work) {
         const page = request.payload.projectId && request.tag === "issues.list" && request.payload.limit === 100
-          ? { entries: request.payload.projectId === "project" && decisionFixture ? [decisionFixture] : [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
+          ? { entries: request.payload.projectId === "project" && decisionFixture && !decisionFixture.omitFromList ? [decisionFixture] : [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
           : request.payload.projectId
           ? getWork(request.tag, request.payload.projectId, environmentId)
           : getGlobalWork?.(environmentId) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
@@ -3398,4 +3399,62 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
       assert.doesNotMatch(view.text(view.nav), /Questions \(1\)/);
   assert.deepEqual(globalReads, ["fixture", "new-env"]);
   assert.deepEqual(scopedReads, ["fixture", "fixture", "new-env", "new-env"]);
+});
+
+test("independent review: complete A absence with B offline allows A reopen",async t=>{
+ const v=await mountDecisionAnswer(t,{route:"#questions",otherOffline:true});
+ await findControl(v.content,"Submit answer").onclick();
+ assert.equal(v.card("Decision answer"),undefined);
+ v.issues.splice(0);
+ await findControl(v.content,"Refresh Questions").onclick();
+ v.issues.push(v.issue);
+ await findControl(v.content,"Refresh Questions").onclick();
+ assert.ok(v.card("Decision answer"),v.text());
+});
+test("independent review: old count carrying q after newer nested absence",async t=>{
+ const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ const gate=Promise.withResolvers(); let active=false,reads=0;
+ const v=await mountShellList(t,"#projects/project",undefined,{
+  pendingRequest:q,decisionFixture:decisionIssue(1,"Unused"),getProjection:async p=>{
+   let rs=[q]; if(active){ if(++reads===1) await gate.promise; else rs=[]; }
+   return Response.json({projection:{...p,runtimeRequests:rs,turnItems:[{type:"user_input_request",requestId:"q",questions:[{id:"a",question:"Question one?"}]}]}});
+  }});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ active=true;
+ const submit=findControl(v.content,"Submit answer").onclick();
+ await settle(); await settle();
+ assert.equal(reads,2); assert.doesNotMatch(v.text(),/Question one\?/);
+ gate.resolve(); await submit; await settle(); await settle();
+ assert.doesNotMatch(v.text(v.nav),/Questions \(1/);
+});
+test("independent review: older global page cannot republish a decision after scoped confirmed absence",async t=>{
+ const old=Promise.withResolvers(), held=Promise.withResolvers(); let reads=0;
+ const issue=decisionIssue(1,"Closed decision");
+ const page={entries:[issue],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}};
+ const v=await mountShellList(t,"#projects/project",undefined,{roles:[{project:"project",role:"Coordinator",thread:"original"}],decisionFixture:issue,getWork:(tag,id)=>projectWorkPage(id,tag),getGlobalWork:()=>++reads===1?old.promise:held.promise});
+ await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";
+ await findControl(v.content,"Submit answer").onclick();await settle();
+ assert.equal(reads,2);
+ issue.omitFromList=true;
+ await findControl(v.content,"Refresh Questions").onclick();
+ assert.doesNotMatch(v.text(),/Closed decision/);
+ held.resolve(page);old.resolve(page);await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(0\)/);
+});
+
+test("independent cross-writer older count after newer scoped absence",async t=>{
+ const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}}, q2={...q,id:"q2"};
+ let after=false, n=0;
+ const old=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,decisionFixture:decisionIssue(1,"Unused"),getWork:projectWorkPage,getProjection:async p=>{
+ const idx=after?++n:0, requests=idx===0?[q]:idx===1?[q,q2]:[q2];
+ if(idx===1)await old.promise;
+ return Response.json({projection:{...p,runtimeRequests:requests,turnItems:requests.map(x=>({type:"user_input_request",requestId:x.id,questions:[{id:"answer",question:"Prompt "+x.id+"?"}]}))}});
+ }});
+ v.content.querySelectorAll("input").find(x=>x.placeholder==="Your answer").value="yes";
+ after=true;v.setPending(q2);
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.equal(n,2);assert.match(v.text(),/Prompt q2/);assert.doesNotMatch(v.text(),/Prompt q\?/);
+ old.resolve();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
 });
