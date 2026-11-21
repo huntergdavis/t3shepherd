@@ -25,6 +25,7 @@ let state,
   environmentLifetime = 0,
   observationSerial = 0,
   acceptedObservation = 0,
+  versionObservation = 0,
   agentNamesRequest = 0,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
@@ -1099,20 +1100,26 @@ function projects(selected, generation, issueUpdate) {
     const request = ++agentNamesRequest;
     let startedAt = version;
     const observation = ++observationSerial;
-    const snapshot = await readDesk({
+    let snapshot;
+    try { snapshot = await readDesk({
       refreshProviders: true,
       onBootstrap: (paired, env) => {
-        if (request !== agentNamesRequest || startedAt !== version || observation < acceptedObservation) return false;
+        if (request !== agentNamesRequest || observation < acceptedObservation ||
+            (startedAt !== version && !(versionObservation && versionObservation < observation))) return false;
+        startedAt = version;
         acceptedObservation = observation;
-        startedAt = invalidateWorkspaceOnBootstrap(startedAt, paired, env);
+        startedAt = invalidateWorkspaceOnBootstrap(startedAt, paired, env, observation);
       },
-    });
+    }); } catch (error) {
+      if (request !== agentNamesRequest || startedAt !== version || observation < acceptedObservation) return;
+      throw error;
+    }
     if (request !== agentNamesRequest || startedAt !== version || observation < acceptedObservation) return;
     if (snapshot && snapshot.env.environmentId === state?.env.environmentId && shellEditorBusy(namesButton)) {
       feedback("Agent names refresh paused while you have unsent edits.");
       return;
     }
-    await refresh(snapshot);
+    await refresh(snapshot, { sourceObservation: observation });
   });
   content.append(row(identityStatus, namesButton));
   if (!state.projects.length)
@@ -1561,7 +1568,7 @@ let shellGeneration = 0, shellDirty = false, shellReading = false;
 let shellRevalidate = false;
 let workspaceInvalidated = false;
 
-function invalidateWorkspaceOnBootstrap(generation, paired, env) {
+function invalidateWorkspaceOnBootstrap(generation, paired, env, observation) {
   if (generation !== version) return generation;
   if (!paired || (state && env?.environmentId !== state.env.environmentId)) {
     environmentLifetime++;
@@ -1574,6 +1581,7 @@ function invalidateWorkspaceOnBootstrap(generation, paired, env) {
     issueCache = {};
     projectWorkCache.clear();
     generation = ++version;
+    versionObservation = observation;
     shellGeneration = generation;
     content.hidden = false;
     content.replaceChildren(tag("p", "Revalidating desk connection…"), action("Retry", refresh));
@@ -1651,7 +1659,7 @@ function scheduleShellRefresh(delay = 500) {
       const next = await readDesk({ deferQuestions: scope()[0] === "inbox", onBootstrap: (paired, env) => {
         if (generation !== version || observation < acceptedObservation) return false;
         acceptedObservation = observation;
-        generation = invalidateWorkspaceOnBootstrap(generation, paired, env);
+        generation = invalidateWorkspaceOnBootstrap(generation, paired, env, observation);
       } });
       if (generation !== version || observation < acceptedObservation) return;
       if (next && next.env.environmentId === state?.env.environmentId &&
@@ -1661,7 +1669,7 @@ function scheduleShellRefresh(delay = 500) {
       }
       if (!next || next.env.environmentId !== state?.env.environmentId ||
           next.sequence !== state?.sequence || (workspaceInvalidated && scope()[0] === "workspace"))
-        await refresh(next, { preserveWorkspace: true });
+        await refresh(next, { preserveWorkspace: true, sourceObservation: observation });
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) {
@@ -1675,8 +1683,9 @@ function scheduleShellRefresh(delay = 500) {
   }, delay);
 }
 
-async function refresh(snapshot, { preserveWorkspace = false } = {}) {
+async function refresh(snapshot, { preserveWorkspace = false, sourceObservation = 0 } = {}) {
   let generation = ++version;
+  versionObservation = sourceObservation;
   const observation = ++observationSerial;
   const [view, id] = scope();
   if (!isLiveShellView(view)) stopShellUpdates();
@@ -1686,10 +1695,14 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
       ? await readDesk({ deferQuestions: view === "inbox" || view === "questions", onBootstrap: (paired, env) => {
         if (generation !== version || observation < acceptedObservation) return false;
         acceptedObservation = observation;
-        generation = invalidateWorkspaceOnBootstrap(generation, paired, env);
+        generation = invalidateWorkspaceOnBootstrap(generation, paired, env, observation);
       } })
       : snapshot;
-    if (generation !== version || observation < acceptedObservation) return;
+    if (generation !== version) return;
+    if (observation < acceptedObservation) {
+      if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
+      return;
+    }
     workspaceInvalidated = false;
     workspacePanel.hidden = true;
     content.hidden = false;
@@ -1795,6 +1808,10 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
     if (isLiveShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;
+    if (observation < acceptedObservation) {
+      if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
+      return;
+    }
     stopShellUpdates();
     environmentLifetime++;
     workspacePanel.replaceChildren();

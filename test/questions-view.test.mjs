@@ -1796,7 +1796,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   const fetches = [];
   let sequence = 1;
   let environmentId = "fixture";
-  let paired = true, ticketStatus = 200, bootstrapStatus = 200, projectionFailure = false, postUnpaired = false;
+  let paired = true, ticketStatus = 200, bootstrapStatus = 200, postStatus = 200, projectionFailure = false, postUnpaired = false;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
   const { sockets, holdNextOpen } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length], reply });
@@ -1818,12 +1818,11 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
     if (options.method === "POST" && postUnpaired) return Response.json({ paired: false });
     if (options.method === "POST") {
-      const response = Response.json({ refreshed: true, env: { environmentId } });
+      const response = postStatus === 200 ? Response.json({ refreshed: true, env: { environmentId } }) : Response.json({ error: "old failure" }, { status: postStatus });
       if (nextBootstrapGate?.method === "POST") { const gate = nextBootstrapGate; nextBootstrapGate = null; gate.started.resolve(); await gate.release.promise; }
       return response;
     }
-    if (bootstrapStatus !== 200) return Response.json({ error: "unavailable" }, { status: bootstrapStatus });
-    const response = Response.json({
+    const response = bootstrapStatus !== 200 ? Response.json({ error: "unavailable" }, { status: bootstrapStatus }) : Response.json({
       paired,
       env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
       desk: {
@@ -1853,6 +1852,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     unpair() { paired = false; },
     setTicketStatus(status) { ticketStatus = status; },
     setBootstrapStatus(status) { bootstrapStatus = status; },
+    setPostStatus(status) { postStatus = status; },
     setPostUnpaired() { postUnpaired = true; },
     failProjection() { projectionFailure = true; },
     advance(next) { sequence = next; },
@@ -2369,6 +2369,80 @@ test("newer same-environment shell observation fences an older names POST", asyn
     assert.equal(view.workspace.querySelector("iframe"), frame);
     assert.doesNotMatch(view.text(), /Revalidating desk connection/);
   } finally { gate.release.resolve(); await pending; }
+});
+
+for (const status of [200, 503]) {
+  test(`obsolete foreground ${status} preserves a newer names observation and draft`, async (t) => {
+    const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+    const frame = view.workspace.querySelector("iframe");
+    view.href.hash = "#projects/project";
+    await view.refresh();
+    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
+    role.value = "A draft";
+    view.switchEnvironment("new-env");
+    view.setBootstrapStatus(status);
+    const gate = view.holdNextBootstrap("GET");
+    const old = view.refresh();
+    try {
+      await gate.started.promise;
+      view.switchEnvironment("fixture");
+      view.setBootstrapStatus(200);
+      await findControl(view.content, "Refresh agent names").onclick();
+      gate.release.resolve();
+      await old;
+      assert.ok(view.content.contains(role));
+      assert.equal(role.value, "A draft");
+      assert.equal(view.workspace.querySelector("iframe"), frame);
+      assert.doesNotMatch(view.text(), /Desk unavailable/);
+      assert.ok(view.sockets.some((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell")));
+    } finally { gate.release.resolve(); await old; }
+  });
+}
+
+for (const method of ["POST", "GET"]) for (const status of [200, 503]) {
+  test(`obsolete names ${method} ${status} cannot overwrite newer foreground notice`, async (t) => {
+    const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+    if (method === "POST") view.setPostStatus(status); else view.setBootstrapStatus(status);
+    const gate = view.holdNextBootstrap(method);
+    const old = findControl(view.content, "Refresh agent names").onclick();
+    try {
+      await gate.started.promise;
+      view.switchEnvironment("new-env");
+      view.setPostStatus(200);
+      view.setBootstrapStatus(200);
+      await view.refresh();
+      view.notice.textContent = "Current notice";
+      gate.release.resolve();
+      await old;
+      assert.equal(view.notice.textContent, "Current notice");
+      assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
+    } finally { gate.release.resolve(); await old; }
+  });
+}
+
+test("newer pending names observation reconciles after older shell environment transition", async (t) => {
+  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
+  view.switchEnvironment("new-env");
+  const oldGate = view.holdNextBootstrap("GET");
+  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+  stream.closed = true;
+  stream.onclose();
+  await view.tick(1000);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500);
+  await oldGate.started.promise;
+  view.switchEnvironment("fixture");
+  const newGate = view.holdNextBootstrap("POST");
+  const newer = findControl(view.content, "Refresh agent names").onclick();
+  try {
+    await newGate.started.promise;
+    oldGate.release.resolve();
+    await settle();
+    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
+    newGate.release.resolve();
+    await newer;
+    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
+  } finally { oldGate.release.resolve(); newGate.release.resolve(); await newer; }
 });
 
 test("verified names POST retires old setup before a failing GET and allows retry", async (t) => {
