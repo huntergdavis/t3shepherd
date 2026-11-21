@@ -1532,6 +1532,10 @@ function isShellView(view) {
   return view === "inbox" || view === "projects";
 }
 
+function isLiveShellView(view) {
+  return isShellView(view) || view === "workspace";
+}
+
 function shellEditorBusy(ignoreButton = null) {
   const active = document.activeElement;
   return (
@@ -1563,6 +1567,7 @@ function startShellUpdates(generation) {
 }
 
 function shellRefreshBlocked() {
+  if (scope()[0] === "workspace") return false;
   const paused = shellDirty && shellEditorBusy();
   shellPause.hidden = !paused;
   shellRefreshButton.hidden = paused;
@@ -1570,24 +1575,24 @@ function shellRefreshBlocked() {
 }
 
 function scheduleShellRefresh(delay = 500) {
-  if (shellGeneration !== version || !isShellView(scope()[0])) return;
+  if (shellGeneration !== version || !isLiveShellView(scope()[0])) return;
   if (shellRefreshBlocked() || !shellDirty || shellTimer || shellReading) return;
   shellTimer = setTimeout(async () => {
     shellTimer = null;
-    if (shellGeneration !== version || !isShellView(scope()[0]) || shellRefreshBlocked()) return;
+    if (shellGeneration !== version || !isLiveShellView(scope()[0]) || shellRefreshBlocked()) return;
     const generation = version;
     shellDirty = false;
     shellReading = true;
     try {
       const next = await readDesk({ deferQuestions: scope()[0] === "inbox" });
       if (generation !== version) return;
-      if (shellEditorBusy()) {
+      if (scope()[0] !== "workspace" && shellEditorBusy()) {
         shellDirty = true;
         return;
       }
       if (!next || next.env.environmentId !== state?.env.environmentId ||
           next.sequence !== state?.sequence)
-        await refresh(next);
+        await refresh(next, { preserveWorkspace: true });
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) shellDirty = true;
@@ -1598,10 +1603,10 @@ function scheduleShellRefresh(delay = 500) {
   }, delay);
 }
 
-async function refresh(snapshot) {
+async function refresh(snapshot, { preserveWorkspace = false } = {}) {
   const generation = ++version,
     [view, id] = scope();
-  if (!isShellView(view)) stopShellUpdates();
+  if (!isLiveShellView(view)) stopShellUpdates();
   navBar(view);
   try {
     const next = snapshot === undefined
@@ -1621,7 +1626,8 @@ async function refresh(snapshot) {
       navBar(view);
       return pairing();
     }
-    if (!state || next.env.environmentId !== state.env.environmentId) {
+    const sameEnvironment = state && next.env.environmentId === state.env.environmentId;
+    if (!sameEnvironment) {
       seenLanes.clear();
       inboxDrawers.clear();
       issueCache = {};
@@ -1632,6 +1638,17 @@ async function refresh(snapshot) {
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     state = next;
     navBar(view);
+    if (view === "workspace" && preserveWorkspace && sameEnvironment) {
+      const frame = workspacePanel.querySelector("iframe");
+      if (frame) {
+        const live = liveWorkspacePath(frame);
+        showWorkspaceIdentity(canTrackWorkspace(frame) && !frame.dataset.pendingPath ? live : null);
+        content.hidden = true;
+        workspacePanel.hidden = false;
+        startShellUpdates(generation);
+        return;
+      }
+    }
     content.replaceChildren();
     if (view !== "workspace")
       content.append(
@@ -1694,7 +1711,7 @@ async function refresh(snapshot) {
       content.append(row(button));
       if (isShellView(view)) shellRefreshButton = button;
     }
-    if (isShellView(view)) startShellUpdates(generation);
+    if (isLiveShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;
     stopShellUpdates();

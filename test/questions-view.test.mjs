@@ -968,7 +968,7 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   const frame = view.workspace.querySelector("iframe");
   assert.ok(frame);
-  assert.ok(view.sockets.at(-1).closed);
+  assert.ok(!view.sockets.at(-1).closed, "Workspace keeps shell updates active");
   view.href.hash = "#projects";
   await view.refresh();
   await settle();
@@ -1406,7 +1406,9 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     setPaired(value) { paired = value; },
     advance(next) { sequence = next; },
     emit(item) {
-      sockets.at(-1)?.onmessage?.({
+      const stream = sockets.findLast((socket) =>
+        socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
+      stream?.onmessage?.({
         data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
       });
     },
@@ -1822,7 +1824,9 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
     switchEnvironment(id) { environmentId = id; },
     advance(next) { sequence = next; },
     emit(item) {
-      sockets.at(-1)?.onmessage?.({
+      const stream = sockets.findLast((socket) =>
+        !socket.closed && socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
+      stream?.onmessage?.({
         data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
       });
     },
@@ -1939,6 +1943,31 @@ test("the workspace row shows the lane identity and leaves the iframe alone", as
   assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"], "the iframe src is not re-assigned");
 });
 
+test("workspace updates its current lane in place and closes its shell subscription on exit", async (t) => {
+  const worker = laneThread({ id: "worker", title: "Worker", modelSelection: { model: "old-worker" } });
+  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
+  const frame = view.workspace.querySelector("iframe");
+  const listeners = new Map();
+  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  listeners.get("currententrychange")();
+  const stream = view.sockets.findLast((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+  assert.ok(stream, "Workspace subscribes to shell updates");
+  worker.modelSelection = { model: "new-worker" };
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.match(view.text(view.workspace), /new-worker/);
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"], "background refresh preserves frame navigation");
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/worker");
+  view.href.hash = "#play";
+  await view.refresh();
+  assert.ok(stream.closed, "leaving Workspace closes its subscription");
+});
+
 test("workspace suppresses lane identity until a requested navigation commits or cancels", async (t) => {
   const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
   const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
@@ -2033,8 +2062,7 @@ test("a newer snapshot updates the model with no read and notes the in-session c
   thread.modelSelection = { instanceId: "pilot-codex-recall", model: "next-model" };
   view.advance(3);
   view.emit({ kind: "thread.updated", sequence: 3 });
-  await view.tick(500);
-  await view.refresh();
+  await view.tick(1500);
   assert.match(view.text(view.workspace), /was gpt-6\.2-sol on pilot-codex-recall → now next-model on pilot-codex-recall/);
   assert.ok(
     !view.fetches.some((path) => path.includes("/api/orchestration/threads/")),
