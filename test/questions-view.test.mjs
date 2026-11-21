@@ -4181,3 +4181,24 @@ test("review65 archived errored project after complete remaining coverage",async
  await v.refresh();await settle();assert.ok(checked>before);assert.doesNotMatch(v.text(),/offline C/);
  assert.match(v.text(v.nav),/Questions \(1\)/);
 });
+test("independent archive while earlier count pending",async t=>{
+ const gate=Promise.withResolvers(), departing={id:"third",title:"Third"};
+ const gone={...decisionIssue(911,"Departed"),projectId:"third"}, kept={...decisionIssue(912,"Kept"),projectId:"other"};
+ let calls=0;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:kept,getWork:projectWorkPage,extraProjects:[departing],getGlobalWork:()=>{calls++;return gate.promise}});
+ try {
+ assert.equal(calls,1);departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
+ gate.resolve(pg([gone,kept]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ } finally {gate.resolve(pg([]));}
+});
+test("independent partial scope verified closure overlapping old global",async t=>{
+ const gate=Promise.withResolvers();
+ const a=decisionIssue(911,"Closed on verified detail"),b={...decisionIssue(912,"Sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a],[{message:"tracker partial"}]),getScopedDetail:()=>({...a,state:{category:"closed",label:"Closed"}})});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();await settle();
+ gate.resolve(pg([a,b]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ } finally {gate.resolve(pg([]));}
+});

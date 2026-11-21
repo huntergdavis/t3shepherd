@@ -148,6 +148,7 @@ function retireIssueCompletions(cache, queue, projects, startedEvidence) {
     }
     queue.errors.push(...observation.errors);
   }
+  queue.entries = queue.entries.filter((entry) => (cache.detailClosedAt?.get(entry.url)?.evidence ?? 0) <= startedEvidence);
 }
 // A project refresh is also evidence for the global badge.  Keep other
 // projects intact and retain known rows if the scoped listing is partial.
@@ -296,7 +297,8 @@ function refreshIssueCounts(generation) {
       retainKnownIssues(cache, queue);
     }
     retireIssueCompletions(cache, queue, new Set(state.projects.map((project) => project.id)), evidence);
-    cache.queue = { ...queue, baseErrors, entries: queue.entries.filter((entry) => !cache.completed?.has(entry.url)) };
+    const activeProjects = new Set(state.projects.map((project) => project.id));
+    cache.queue = { ...queue, baseErrors, entries: queue.entries.filter((entry) => activeProjects.has(entry.projectId) && !cache.completed?.has(entry.url)) };
     cache.checkedAt = Date.now();
     if (generation === version) navBar(scope()[0]);
   });
@@ -1064,6 +1066,8 @@ async function questionView(project, generation, target = content) {
     if (project && cache === issueCache && stale.size &&
         (cache.acceptedEvidence?.get(project) ?? 0) <= listEvidence &&
         (cache.scopedIssueObservations?.get(project)?.evidence ?? 0) <= listEvidence) {
+      cache.detailClosedAt ??= new Map();
+      for (const url of stale) cache.detailClosedAt.set(url, { project, evidence: detailEvidence });
       if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => entry.projectId !== project || !stale.has(entry.url));
       const observation = cache.scopedIssueObservations?.get(project);
       if (observation) {
@@ -2229,6 +2233,8 @@ async function refresh(snapshot) {
       if (!projectIds.has(cachedId)) projectQuestionCache.delete(cachedId);
     for (const map of [issueCache.scopedIssueObservations, issueCache.acceptedEvidence, issueCache.projectEvidenceRows])
       for (const id of map?.keys() || []) if (!projectIds.has(id)) map.delete(id);
+    for (const [url, detail] of issueCache.detailClosedAt || [])
+      if (!projectIds.has(detail.project)) issueCache.detailClosedAt.delete(url);
     if (issueCache.queue) {
       issueCache.queue.entries = issueCache.queue.entries.filter((entry) => projectIds.has(entry.projectId));
       if (issueCache.queue.baseErrors)
