@@ -66,13 +66,24 @@ function retireNativeCompletions(result, startedRevision, observation, includeNe
 }
 // A verified shell departure clears obsolete coverage errors, but completion
 // filters require a subsequent thread projection to prove request absence.
-function syncNativeDepartures(threads) {
-  const pending = new Set(threads.filter((thread) => thread.pendingRuntimeRequest).map((thread) => thread.id));
+function syncNativeDepartures(threads, previousThreads = []) {
+  const current = new Map(threads.map((thread) => [thread.id, thread]));
+  const previous = new Map(previousThreads.map((thread) => [thread.id, thread]));
   const tracked = new Set([...nativeOutcomeErrors.keys(), ...nativeEvidenceRows.keys()]);
   for (const thread of tracked) {
-    if (pending.has(thread)) continue;
-    nativeOutcomeErrors.delete(thread);
-    nativeEvidenceRows.delete(thread);
+    const next = current.get(thread);
+    // A repeated empty summary is not new evidence against a more recent
+    // projection. Clear only on an actual departure or a removed thread.
+    if (next && (next.pendingRuntimeRequest || !previous.get(thread)?.pendingRuntimeRequest)) continue;
+    const oldRequest = previous.get(thread)?.pendingRuntimeRequest;
+    const remaining = next && oldRequest
+      ? (nativeEvidenceRows.get(thread) || []).filter((entry) => entry.id !== oldRequest.id)
+      : [];
+    if (remaining.length) nativeEvidenceRows.set(thread, remaining);
+    else {
+      nativeOutcomeErrors.delete(thread);
+      nativeEvidenceRows.delete(thread);
+    }
     nativeOutcomeVersion.set(thread, ++nativeObservation);
   }
 }
@@ -163,8 +174,8 @@ function endBoundaryRead(ticket, next) {
   }
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
   state.desk.roles = candidate.next.desk.roles;
+  syncNativeDepartures(candidate.next.threads, state.threads);
   state.threads = candidate.next.threads;
-  syncNativeDepartures(candidate.next.threads);
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   reconcileNativeCounts(candidate.next.threads);
@@ -2092,8 +2103,8 @@ async function refresh(snapshot) {
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     for (const cachedId of projectQuestionCache.keys())
       if (!projectIds.has(cachedId)) projectQuestionCache.delete(cachedId);
+    syncNativeDepartures(next.threads, state?.threads);
     state = next;
-    syncNativeDepartures(next.threads);
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();
