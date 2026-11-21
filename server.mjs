@@ -67,7 +67,7 @@ async function descriptor() {
   if (!response.ok) fail(503, "T3 environment is unavailable.");
   const environment = await response.json();
   const environmentId = typeof environment?.environmentId === "string" ? environment.environmentId.trim() : "";
-  if (!/^[\w-]+$/.test(environmentId))
+  if (!environmentId)
     fail(503, "T3 environment is unavailable.");
   return { ...environment, environmentId };
 }

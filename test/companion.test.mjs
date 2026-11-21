@@ -144,6 +144,17 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       const res = await fetch(origin + route);
       assert.equal(res.headers.get("content-security-policy"), policy);
     }
+    backend = { id: "desk.prod", name: "Dotted environment" };
+    const dottedBootstrap = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
+    assert.equal(dottedBootstrap.status, 200);
+    assert.equal((await dottedBootstrap.json()).env.environmentId, "desk.prod");
+    const dottedRoot = await fetch(origin + "/");
+    assert.equal(dottedRoot.status, 200);
+    assert.equal(dottedRoot.headers.get("content-security-policy"), "frame-ancestors 'self'");
+    assert.equal(dottedRoot.headers.get("x-frame-options"), "SAMEORIGIN");
+    const dottedPath = await fetch(origin + "/desk.prod/thread-1", { headers: { accept: "text/html" } });
+    assert.equal(dottedPath.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    assert.equal(dottedPath.headers.get("x-frame-options"), "DENY");
     backend = { id: envId, name: "Agent A", descriptorUnavailable: true };
     const oauth = await fetch(origin + "/oauth/authorize", { headers: { accept: "text/html" } });
     assert.equal(oauth.status, 200);
