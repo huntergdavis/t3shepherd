@@ -1086,7 +1086,12 @@ function projects(selected, generation, issueUpdate) {
   const namesButton = action("Refresh agent names", async () => {
     const request = ++agentNamesRequest;
     const startedAt = version;
-    const snapshot = await readDesk({ refreshProviders: true });
+    const snapshot = await readDesk({
+      refreshProviders: true,
+      onBootstrap: (paired, env) => {
+        if (request === agentNamesRequest) invalidateWorkspaceOnBootstrap(startedAt, paired, env);
+      },
+    });
     if (request !== agentNamesRequest || startedAt !== version) return;
     if (snapshot && snapshot.env.environmentId === state?.env.environmentId && shellEditorBusy(namesButton)) {
       feedback("Agent names refresh paused while you have unsent edits.");
@@ -1528,12 +1533,14 @@ function pairing() {
 let stopShell, shellTimer, shellPause, shellRefreshButton;
 let shellGeneration = 0, shellDirty = false, shellReading = false;
 let shellAuthDirty = false;
+let workspaceInvalidated = false;
 
 function invalidateWorkspaceOnBootstrap(generation, paired, env) {
   if (generation !== version) return;
   if (!paired || (state && env?.environmentId !== state.env.environmentId)) {
     workspacePanel.replaceChildren();
     workspacePanel.hidden = true;
+    workspaceInvalidated = true;
   }
 }
 
@@ -1608,7 +1615,7 @@ function scheduleShellRefresh(delay = 500) {
         return;
       }
       if (!next || next.env.environmentId !== state?.env.environmentId ||
-          next.sequence !== state?.sequence)
+          next.sequence !== state?.sequence || (workspaceInvalidated && scope()[0] === "workspace"))
         await refresh(next, { preserveWorkspace: true });
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
@@ -1633,6 +1640,7 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
       ? await readDesk({ deferQuestions: view === "inbox" || view === "questions", onBootstrap: (paired, env) => invalidateWorkspaceOnBootstrap(generation, paired, env) })
       : snapshot;
     if (generation !== version) return;
+    workspaceInvalidated = false;
     workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {

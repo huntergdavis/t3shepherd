@@ -2060,6 +2060,30 @@ test("new environment bootstrap invalidates workspace before failed question pro
   assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
   assert.equal(view.workspace.querySelector("iframe"), null);
   assert.equal(view.workspace.querySelector("#workspace-external"), null);
+  thread.pendingRuntimeRequest = null;
+  view.switchEnvironment("fixture");
+  await view.tick(1500);
+  assert.ok(view.workspace.querySelector("iframe"), "same-sequence recovery restores Workspace");
+  assert.notEqual(view.workspace.querySelector("iframe"), frame);
+  assert.equal(view.workspace.hidden, false);
+  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/");
+});
+
+test("agent-name bootstrap invalidates hidden workspace before failed question projection", async (t) => {
+  const thread = laneThread();
+  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/fixture/coordinator";
+  frame.listeners.get("load")();
+  view.href.hash = "#projects/project";
+  await view.refresh();
+  thread.pendingRuntimeRequest = { requestId: "pending" };
+  view.failProjection();
+  view.switchEnvironment("new-env");
+  await findControl(view.content, "Refresh agent names").onclick();
+  assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(view.workspace.querySelector("#workspace-external"), null);
 });
 
 test("workspace suppresses lane identity until a requested navigation commits or cancels", async (t) => {
