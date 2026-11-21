@@ -2445,6 +2445,57 @@ test("newer pending names observation reconciles after older shell environment t
   } finally { oldGate.release.resolve(); newGate.release.resolve(); await newer; }
 });
 
+for (const status of [200, 503]) {
+  test(`newer foreground ${status} survives an older shell environment render`, async (t) => {
+    const route = status === 200 ? "#projects/project" : "#workspace";
+    const view = await mountLanes(t, { route, threads: [laneThread()] });
+    view.switchEnvironment("new-env");
+    const oldGate = view.holdNextBootstrap("GET");
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    await oldGate.started.promise;
+    view.switchEnvironment("fixture");
+    view.setBootstrapStatus(status);
+    const newGate = view.holdNextBootstrap("GET");
+    const newer = view.refresh();
+    try {
+      await newGate.started.promise;
+      oldGate.release.resolve();
+      await settle();
+      newGate.release.resolve();
+      await newer;
+      if (status === 200)
+        assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
+      else assert.match(view.text(), /Desk unavailable/);
+    } finally { oldGate.release.resolve(); newGate.release.resolve(); await newer; }
+  });
+}
+
+test("shell refresh fulfills an explicit Workspace destination while navigation read is pending", async (t) => {
+  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+  const frame = view.workspace.querySelector("iframe");
+  frame.contentWindow.location.pathname = "/";
+  frame.listeners.get("load")();
+  view.href.hash = "#workspace/coordinator";
+  const gate = view.holdNextBootstrap("GET");
+  const navigation = view.refresh();
+  try {
+    await gate.started.promise;
+    view.advance(2);
+    view.emit({ kind: "thread.updated", sequence: 2 });
+    await view.tick(500);
+    assert.equal(frame.srcAssignments.at(-1), "/fixture/coordinator");
+    gate.release.resolve();
+    await navigation;
+    assert.equal(view.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.at(-1), "/fixture/coordinator");
+  } finally { gate.release.resolve(); await navigation; }
+});
+
 test("newer shell observation reconciles after older names GET renders", async (t) => {
   const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
   view.switchEnvironment("new-env");

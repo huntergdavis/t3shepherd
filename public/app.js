@@ -1700,17 +1700,22 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
   try {
     const next = snapshot === undefined
       ? await readDesk({ deferQuestions: view === "inbox" || view === "questions", onBootstrap: (paired, env) => {
-        if (request !== foregroundRequest || generation !== version || observation < acceptedObservation) return false;
+        if (request !== foregroundRequest || observation < acceptedObservation ||
+            (generation !== version && !(versionObservation && versionObservation < observation))) return false;
+        generation = version;
         acceptedObservation = observation;
         generation = invalidateWorkspaceOnBootstrap(generation, paired, env, observation);
       } })
       : snapshot;
-    if (request !== foregroundRequest || generation !== version) return;
+    if (request !== foregroundRequest ||
+        (generation !== version && !(snapshot === undefined && versionObservation && versionObservation < observation))) return;
+    generation = version;
     if (observation < acceptedObservation) {
       if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
       if (snapshot === undefined && route !== renderedRoute) await refresh();
       return;
     }
+    const sameRenderedRoute = renderedRoute === route;
     generation = ++version;
     versionObservation = sourceObservation || observation;
     renderedRoute = route;
@@ -1743,7 +1748,7 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
     state = next;
     navBar(view);
-    if (view === "workspace" && preserveWorkspace && sameEnvironment) {
+    if (view === "workspace" && preserveWorkspace && sameEnvironment && sameRenderedRoute) {
       const frame = workspacePanel.querySelector("iframe");
       if (frame) {
         const live = liveWorkspacePath(frame);
@@ -1818,7 +1823,9 @@ async function refresh(snapshot, { preserveWorkspace = false, sourceObservation 
     }
     if (isLiveShellView(view)) startShellUpdates(generation);
   } catch (error) {
-    if (request !== foregroundRequest || generation !== version) return;
+    if (request !== foregroundRequest ||
+        (generation !== version && !(snapshot === undefined && versionObservation && versionObservation < observation))) return;
+    generation = version;
     if (observation < acceptedObservation) {
       if (state && isLiveShellView(scope()[0])) startShellUpdates(generation);
       if (snapshot === undefined && route !== renderedRoute) await refresh();
