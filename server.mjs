@@ -30,7 +30,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TE
   role TEXT NOT NULL, thread TEXT NOT NULL, since TEXT DEFAULT CURRENT_TIMESTAMP, until TEXT);
   CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);
   CREATE TABLE IF NOT EXISTS scoped_project_names (environment_id TEXT NOT NULL, id TEXT NOT NULL, title TEXT, repository TEXT, canonical TEXT, PRIMARY KEY(environment_id,id));
-  CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);`);
+  CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);
+  CREATE TABLE IF NOT EXISTS scoped_decisions (
+    environment_id TEXT NOT NULL, issue TEXT NOT NULL, answer TEXT NOT NULL, lease TEXT, deadline INTEGER,
+    content TEXT, delivery_started INTEGER NOT NULL DEFAULT 0, marker_seen INTEGER NOT NULL DEFAULT 0,
+    claim_version INTEGER NOT NULL DEFAULT 0, evidence_pending INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (environment_id, issue)
+  );`);
 const bindingColumns = new Set(db.prepare("PRAGMA table_info(bindings)").all().map((column) => column.name));
 if (!bindingColumns.has("environment_id")) db.exec("ALTER TABLE bindings ADD COLUMN environment_id TEXT");
 // Existing unscoped bindings cannot be assigned to an environment safely.
@@ -283,32 +289,40 @@ async function api(req, res, route) {
     const issue = input?.issue;
     if (typeof issue !== "string" || !issue || issue.length > 2048)
       fail(400, "Choose a decision issue.");
+    const expected = input.expectedEnvironmentId;
+    if (typeof expected !== "string" || !expected.trim()) fail(400, "The originating T3 environment is required.");
+    if ((await descriptor(true)).environmentId !== expected) fail(409, "T3 environment changed. Refresh Questions.");
+    // Legacy rows cannot establish which environment owns the unpublished answer.
+    if (db.prepare("SELECT 1 FROM decisions WHERE issue=?").get(issue)) {
+      if (route === "decision/read") return json(res, { answer: null, legacyUnassigned: true });
+      fail(409, "An older answer needs owner reconciliation before this decision can resume.");
+    }
     const row = db
-      .prepare("SELECT answer,content,delivery_started,marker_seen,claim_version,evidence_pending FROM decisions WHERE issue=?")
-      .get(issue);
+      .prepare("SELECT answer,content,delivery_started,marker_seen,claim_version,evidence_pending FROM scoped_decisions WHERE environment_id=? AND issue=?")
+      .get(expected, issue);
     if (route === "decision/read")
       return json(res, { answer: row?.answer ?? null, content: row?.content ?? null, deliveryStarted: Boolean(row?.delivery_started), markerSeen: Boolean(row?.marker_seen || row?.evidence_pending) });
     if (route === "decision/release" && typeof input.lease === "string") {
       db.prepare(
-        "UPDATE decisions SET lease=NULL,deadline=NULL WHERE issue=? AND lease=?",
-      ).run(issue, input.lease);
+        "UPDATE scoped_decisions SET lease=NULL,deadline=NULL WHERE environment_id=? AND issue=? AND lease=?",
+      ).run(expected, issue, input.lease);
       return json(res, { released: true });
     }
     if (route === "decision/start" && typeof input.lease === "string" && typeof input.content === "string") {
-      const started = db.prepare("UPDATE decisions SET delivery_started=1 WHERE issue=? AND lease=? AND content=? AND deadline>?")
-        .run(issue, input.lease, input.content, Date.now());
+      const started = db.prepare("UPDATE scoped_decisions SET delivery_started=1 WHERE environment_id=? AND issue=? AND lease=? AND content=? AND deadline>?")
+        .run(expected, issue, input.lease, input.content, Date.now());
       if (!started.changes) fail(409, "Decision claim changed or expired. Review it again.");
       return json(res, { started: true });
     }
     if (route === "decision/observe" && typeof input.lease === "string" && typeof input.content === "string") {
-      const seen = db.prepare("UPDATE decisions SET marker_seen=1,evidence_pending=0 WHERE issue=? AND lease=? AND content=? AND deadline>?")
-        .run(issue, input.lease, input.content, Date.now());
+      const seen = db.prepare("UPDATE scoped_decisions SET marker_seen=1,evidence_pending=0 WHERE environment_id=? AND issue=? AND lease=? AND content=? AND deadline>?")
+        .run(expected, issue, input.lease, input.content, Date.now());
       if (!seen.changes) fail(409, "Decision claim changed or expired. Review it again.");
       return json(res, { observed: true });
     }
     if (route === "decision/clear-uncertainty" && typeof input.lease === "string" && typeof input.content === "string") {
-      const cleared = db.prepare("UPDATE decisions SET evidence_pending=0 WHERE issue=? AND lease=? AND content=? AND deadline>? AND delivery_started=0 AND marker_seen=0")
-        .run(issue, input.lease, input.content, Date.now());
+      const cleared = db.prepare("UPDATE scoped_decisions SET evidence_pending=0 WHERE environment_id=? AND issue=? AND lease=? AND content=? AND deadline>? AND delivery_started=0 AND marker_seen=0")
+        .run(expected, issue, input.lease, input.content, Date.now());
       if (!cleared.changes) fail(409, "Decision evidence cannot be cleared. Review it again.");
       return json(res, { cleared: true });
     }
@@ -325,18 +339,18 @@ async function api(req, res, route) {
     let claimed, prior;
     db.exec("BEGIN IMMEDIATE");
     try {
-      prior = db.prepare("SELECT answer,content,delivery_started,marker_seen,claim_version,evidence_pending FROM decisions WHERE issue=?").get(issue);
+      prior = db.prepare("SELECT answer,content,delivery_started,marker_seen,claim_version,evidence_pending FROM scoped_decisions WHERE environment_id=? AND issue=?").get(expected, issue);
       claimed = db
       .prepare(
-        `INSERT INTO decisions(issue,answer,lease,deadline,content,delivery_started,marker_seen,claim_version,evidence_pending) VALUES(?,?,?,?,?,0,?,1,1)
-      ON CONFLICT(issue) DO UPDATE SET answer=excluded.answer,lease=excluded.lease,deadline=excluded.deadline,
-        marker_seen=CASE WHEN decisions.content=excluded.content THEN MAX(decisions.marker_seen,excluded.marker_seen) ELSE excluded.marker_seen END,
-        content=excluded.content,claim_version=decisions.claim_version+1,evidence_pending=1
-      WHERE (decisions.lease IS NULL OR decisions.deadline<=?) AND
-        ((decisions.content=excluded.content AND decisions.answer=excluded.answer) OR
-         (decisions.content IS NOT NULL AND decisions.content<>excluded.content AND decisions.delivery_started=0 AND decisions.marker_seen=0 AND decisions.evidence_pending=0))`,
+        `INSERT INTO scoped_decisions(environment_id,issue,answer,lease,deadline,content,delivery_started,marker_seen,claim_version,evidence_pending) VALUES(?,?,?,?,?,?,0,?,1,1)
+      ON CONFLICT(environment_id,issue) DO UPDATE SET answer=excluded.answer,lease=excluded.lease,deadline=excluded.deadline,
+        marker_seen=CASE WHEN scoped_decisions.content=excluded.content THEN MAX(scoped_decisions.marker_seen,excluded.marker_seen) ELSE excluded.marker_seen END,
+        content=excluded.content,claim_version=scoped_decisions.claim_version+1,evidence_pending=1
+      WHERE (scoped_decisions.lease IS NULL OR scoped_decisions.deadline<=?) AND
+        ((scoped_decisions.content=excluded.content AND scoped_decisions.answer=excluded.answer) OR
+         (scoped_decisions.content IS NOT NULL AND scoped_decisions.content<>excluded.content AND scoped_decisions.delivery_started=0 AND scoped_decisions.marker_seen=0 AND scoped_decisions.evidence_pending=0))`,
       )
-      .run(issue, answer, lease, now + 120_000, content, Number(input.markerObserved), now);
+      .run(expected, issue, answer, lease, now + 120_000, content, Number(input.markerObserved), now);
       db.exec("COMMIT");
     } catch (error) { db.exec("ROLLBACK"); throw error; }
     if (!claimed.changes)

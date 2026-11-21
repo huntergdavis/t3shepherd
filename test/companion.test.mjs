@@ -55,17 +55,22 @@ test("server recovers an old interrupted evidence backfill once and preserves la
         assert.ok(ready, "desk must start");
         const request = (operation, fields) => fetch(origin + "/desk/api/decision/" + operation, {
           method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" },
-          body: JSON.stringify(fields),
+          body: JSON.stringify({ ...fields, expectedEnvironmentId: "fixture" }),
         });
-        assert.equal((await (await request("read", { issue: "old-crash" })).json()).markerSeen, true);
+        assert.deepEqual(await (await request("read", { issue: "old-crash" })).json(),
+          { answer: null, legacyUnassigned: true });
+        const migrated = new DatabaseSync(database, { readOnly: true });
+        try {
+          assert.equal(migrated.prepare("SELECT evidence_pending FROM decisions WHERE issue=?").get("old-crash").evidence_pending, 1);
+          assert.equal(migrated.prepare("SELECT evidence_pending FROM decisions WHERE issue=?").get("later-clear").evidence_pending,
+            restart === 0 ? 1 : 0);
+        } finally { migrated.close(); }
         assert.equal((await request("claim", { issue: "old-crash", answer: "new", markerObserved: false,
           content: "sha256:" + "b".repeat(64) })).status, 409);
         if (restart === 0) {
           const db = new DatabaseSync(database);
           db.prepare("UPDATE decisions SET evidence_pending=0 WHERE issue=?").run("later-clear");
           db.close();
-        } else {
-          assert.equal((await (await request("read", { issue: "later-clear" })).json()).markerSeen, false);
         }
       } finally {
         child.kill("SIGTERM");
@@ -390,15 +395,30 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         },
         body: JSON.stringify({
           issue: "https://github.com/test/pilot/issues/1",
+          expectedEnvironmentId: envId,
           ...(operation === "claim" ? { markerObserved: false } : {}), ...fields,
         }),
       });
     }
     const fingerprint = (title, body = "") => "sha256:" + createHash("sha256").update(JSON.stringify([title, body])).digest("hex");
-    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: true, markerSeen: true });
-    assert.deepEqual(await (await decision("read", { issue: "legacy-unstarted" })).json(), { answer: "legacy answer", content: fingerprint("previous title", "previous body"), deliveryStarted: false, markerSeen: true });
+    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: null, legacyUnassigned: true });
+    assert.deepEqual(await (await decision("read", { issue: "legacy-unstarted" })).json(), { answer: null, legacyUnassigned: true });
     assert.equal((await decision("claim", { answer: "answer", content: "unbounded content" })).status, 400);
     const oldContent = fingerprint("old question"), newContent = fingerprint("x".repeat(20000)), newerContent = fingerprint("newer question");
+    const sameIssue = "https://github.com/test/pilot/issues/77";
+    const a = await (await decision("claim", { issue: sameIssue, answer: "only A", content: oldContent })).json();
+    assert.ok(a.lease);
+    envId = "other-environment";
+    assert.equal((await decision("read", { issue: sameIssue, expectedEnvironmentId: "pilot-environment" })).status, 409);
+    assert.equal((await (await decision("read", { issue: sameIssue })).json()).answer, null);
+    assert.equal((await decision("start", { issue: sameIssue, lease: a.lease, content: oldContent })).status, 409);
+    const b = await (await decision("claim", { issue: sameIssue, answer: "only B", content: oldContent })).json();
+    assert.ok(b.lease);
+    assert.equal((await (await decision("read", { issue: sameIssue })).json()).answer, "only B");
+    assert.deepEqual(await (await decision("read", { issue: "legacy-issue" })).json(), { answer: null, legacyUnassigned: true });
+    envId = "pilot-environment";
+    assert.equal((await (await decision("read", { issue: sameIssue })).json()).answer, "only A");
+    assert.equal((await decision("start", { issue: sameIssue, lease: a.lease, content: oldContent })).status, 200);
     const contenders = await Promise.all(
       ["first", "second"].map((answer) => decision("claim", { answer, content: oldContent })),
     );

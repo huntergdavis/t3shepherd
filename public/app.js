@@ -275,7 +275,7 @@ function reconcileNativeCounts(threads) {
   const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
   const completionRevision = nativeCompletionRevision;
   const observation = ++nativeObservation;
-  const promise = nativeQuestions(threads, undefined, undefined, evidenceThreads());
+  const promise = nativeQuestions(threads, undefined, rpcInEnvironment(targetState.env.environmentId), evidenceThreads());
   const pending = () => promise;
   targetState.loadQuestions = pending;
   navBar(scope()[0]);
@@ -495,7 +495,7 @@ function compose(thread) {
               ? "queue_after_active"
               : "start_immediately",
           },
-        }, requireCurrent);
+        }, requireCurrent, environmentId);
         requireCurrent();
       } catch (error) {
         // A stale completion must not surface feedback in a replacement view.
@@ -1012,7 +1012,7 @@ async function questionView(project, generation, target = content) {
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
-    const queue = await nativeQuestions(latestThreads, project, undefined, evidenceThreads());
+    const queue = await nativeQuestions(latestThreads, project, rpcInEnvironment(env.environmentId), evidenceThreads());
     if (generation !== version || load !== nativeLoad) return;
     const priorThreadErrors = new Map(nativeOutcomeErrors);
     retireNativeCompletions(queue, completionRevision, observation);
@@ -1213,13 +1213,20 @@ const completeDecisionHistory = (detail) => detail.commentsCursor === null && Ar
 async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator, canOpen) {
   const cache = issueCache;
   const environmentId = state.env.environmentId;
-  const readIssue = rpcInEnvironment(environmentId);
+  const issueRpc = rpcInEnvironment(environmentId);
+  const reservationApi = (operation, fields) => api("/desk/api/decision/" + operation, {
+    ...fields, issue: issue.url, expectedEnvironmentId: environmentId,
+  });
   const epoch = nextBoundaryRead;
   const [{ detail, field }, reservation] = await Promise.all([
-    issueDecision(issue, readIssue),
-    api("/desk/api/decision/read", { issue: issue.url }),
+    issueDecision(issue, issueRpc),
+    reservationApi("read"),
   ]);
   if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
+  if (reservation.legacyUnassigned) {
+    c.append(tag("p", "An older answer needs owner reconciliation before this decision can resume."));
+    return true;
+  }
   const contentHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([detail.title, detail.body])));
   const reviewedContent = "sha256:" + Array.from(new Uint8Array(contentHash), (b) => b.toString(16).padStart(2, "0")).join("");
   if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
@@ -1345,15 +1352,14 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       if (comments.length) markerObserved = true;
       return { completed, comment: comments.at(-1) };
     };
-    const beforeClaim = await issueDecision(issue, readIssue);
+    const beforeClaim = await issueDecision(issue, issueRpc);
     requireAuthority();
     verifyReviewedContent(beforeClaim);
     await verifyTarget();
     const key = ref(issue);
     let lease, claim;
     try {
-      claim = await api("/desk/api/decision/claim", {
-        issue: issue.url,
+      claim = await reservationApi("claim", {
         answer,
         content: reviewedContent,
         markerObserved,
@@ -1362,7 +1368,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     } catch (error) {
       if (error.status !== 409) throw error;
       requireAuthority();
-      const latest = await api("/desk/api/decision/read", { issue: issue.url });
+      const latest = await reservationApi("read");
       requireAuthority();
       if (typeof latest.answer !== "string") throw error;
       if (latest.content !== reviewedContent) throw new Error("A prior answer belongs to different decision content. Reconcile delivery before continuing.");
@@ -1383,34 +1389,34 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       ownClaimVersion = claim.claimVersion;
       recorded = answer;
       showRecorded();
-      const fresh = await issueDecision(issue, readIssue);
+      const fresh = await issueDecision(issue, issueRpc);
       requireAuthority();
       // A changed question can release an unstarted claim only after a complete
       // fresh history proves this viewer has no answer marker to preserve.
       if (!markerObserved && (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body) &&
           completeDecisionHistory(fresh.detail) && fresh.detail.viewer && fresh.detail.viewer === detail.viewer &&
           !fresh.detail.comments.some((m) => m.author?.login === detail.viewer && m.body?.startsWith(marker + "\n"))) {
-        await api("/desk/api/decision/clear-uncertainty", { issue: issue.url, lease, content: reviewedContent });
+        await reservationApi("clear-uncertainty", { lease, content: reviewedContent });
         requireAuthority();
       }
       verifyReviewedContent(fresh);
-      if (markerObserved) { await api("/desk/api/decision/observe", { issue: issue.url, lease, content: reviewedContent }); requireAuthority(); }
+      if (markerObserved) { await reservationApi("observe", { lease, content: reviewedContent }); requireAuthority(); }
       await verifyTarget();
-      await api("/desk/api/decision/start", { issue: issue.url, lease, content: reviewedContent });
+      await reservationApi("start", { lease, content: reviewedContent });
       requireAuthority();
-      const afterStart = await issueDecision(issue, readIssue);
+      const afterStart = await issueDecision(issue, issueRpc);
       requireAuthority();
       const { comment } = verifyReviewedContent(afterStart);
-      if (comment) { await api("/desk/api/decision/observe", { issue: issue.url, lease, content: reviewedContent }); requireAuthority(); }
+      if (comment) { await reservationApi("observe", { lease, content: reviewedContent }); requireAuthority(); }
       await verifyTarget();
       if (!comment) {
         requireAuthority();
-        await rpc("issues.comment", {
+        await issueRpc("issues.comment", {
           ...key,
           body: marker + "\n" + answer,
         }, requireAuthority, () => { markerObserved = true; commentMayHaveSent = true; });
       }
-      const afterComment = verifyReviewedContent(await issueDecision(issue, readIssue));
+      const afterComment = verifyReviewedContent(await issueDecision(issue, issueRpc));
       requireAuthority();
       if (!afterComment.comment)
         throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
@@ -1438,16 +1444,16 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
         createdBy: "user",
         creationSource: "web",
         dispatchMode: { type: "queue_after_active" },
-      }, requireAuthority);
+      }, requireAuthority, environmentId);
       requireAuthority();
       if (confirmationSequence(receipt) === null)
         throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
-      const { completed, comment: confirmedComment } = verifyReviewedContent(await issueDecision(issue, readIssue));
+      const { completed, comment: confirmedComment } = verifyReviewedContent(await issueDecision(issue, issueRpc));
       requireAuthority();
       if (!confirmedComment)
         throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
       await verifyTarget();
-      await rpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
+      await issueRpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
       requireAuthority();
       // T3 can briefly return the pre-close list from its tracker cache.
       // The successful state mutation is authoritative for this render.
@@ -1461,8 +1467,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       feedback("Decision recorded and sent");
     } finally {
       // A cleanup failure cannot undo delivery or replace its outcome.
-      if (generation === version && state?.env.environmentId === environmentId && boundaryVerified && boundaryReads === 0 && epoch === nextBoundaryRead) await api("/desk/api/decision/release", {
-        issue: issue.url,
+      if (generation === version && state?.env.environmentId === environmentId && boundaryVerified && boundaryReads === 0 && epoch === nextBoundaryRead) await reservationApi("release", {
         lease,
       }).catch(() => {});
     }
@@ -1583,7 +1588,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
       }
       problem.textContent = "";
       try {
-        await respondToQuestion(q.thread.id, q.id, answers, requireAuthority);
+        await respondToQuestion(q.thread.id, q.id, answers, requireAuthority, state.env.environmentId);
         requireAuthority();
       } catch (error) {
         if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
@@ -1939,7 +1944,7 @@ function projects(selected) {
                 interactionMode: "default",
                 branch: null,
                 worktreePath: null,
-              }, requireSetup);
+              }, requireSetup, environmentId);
             requireSetup();
             await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
             requireSetup();

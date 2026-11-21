@@ -108,18 +108,17 @@ test("native source returns approvals and inputs and preserves partial results",
     { ...thread, id: "offline", pendingRuntimeRequest: pending },
     { ...thread, id: "other", projectId: "other", pendingRuntimeRequest: pending },
   ];
-  const queue = await nativeQuestions(threads, "p", async (url) => {
-    assert.doesNotMatch(url, /other$/);
-    if (url.endsWith("/offline")) throw new Error("offline");
+  const queue = await nativeQuestions(threads, "p", async (tag, { threadId }) => {
+    assert.equal(tag, "orchestration.getThreadProjection");
+    assert.notEqual(threadId, "other");
+    if (threadId === "offline") throw new Error("offline");
     return {
-      projection: {
-        thread, turnItems: [],
-        runtimeRequests: [
-          pending,
-          { ...pending, id: "input", kind: "user_input", responseCapability: { type: "live" } },
-          { ...pending, id: "closed", status: "resolved" },
-        ],
-      },
+      thread, turnItems: [],
+      runtimeRequests: [
+        pending,
+        { ...pending, id: "input", kind: "user_input", responseCapability: { type: "live" } },
+        { ...pending, id: "closed", status: "resolved" },
+      ],
     };
   });
   assert.equal(queue.status, "unavailable");

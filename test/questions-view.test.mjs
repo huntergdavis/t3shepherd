@@ -93,6 +93,38 @@ test("RPC checks authority again when the websocket opens", async (t) => {
   await assert.rejects(result, /stale/);
   assert.deepEqual(socket.sent, []);
 });
+// The native socket fixture exposes the same projection data as the
+// synthetic HTTP mocks below, with the production RPC result shape.
+async function projectionExit({ payload }) {
+  try {
+    const response = await fetch("/api/orchestration/threads/" + encodeURIComponent(payload.threadId), {
+      signal: AbortSignal.timeout(DESK_FETCH_ABORT_MS),
+    });
+    if (!response.ok) throw new Error("projection unavailable");
+    return { _tag: "Success", value: (await response.json()).projection };
+  } catch (error) {
+    return { _tag: "Failure", cause: [{ _tag: "Fail", error: {
+      _tag: "OrchestrationV2GetThreadProjectionError", message: error.message,
+    } }] };
+  }
+}
+
+function installProjectionSocket(t) {
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    async send(message) {
+      const frame = JSON.parse(message);
+      const exit = frame.tag === "server.getConfig"
+        ? { _tag: "Success", value: { environment: { environmentId: "fixture" } } }
+        : await projectionExit(frame);
+      this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }) });
+    }
+    close() {}
+  };
+  t.after(() => { globalThis.WebSocket = originalSocket; });
+}
+
 async function mountQuestions(t, hash = "#questions/project") {
   const content = new Element("section");
   const workspace = new Element("section");
@@ -145,12 +177,14 @@ test("Questions shows a non-owner approval and distinguishes disabled Issues fro
         },
       });
     }
+    if (route === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
     assert.equal(route, "/api/orchestration/threads/worker");
     notifyProjection?.();
     await pendingProjection;
     if (failProjection) throw new Error("projection offline");
     return Response.json({ projection: { thread, runtimeRequests: [approval], turnItems: [] } });
   });
+  installProjectionSocket(t);
   const { content, refresh, text } = await mountQuestions(t);
   const started = new Promise((resolve) => { notifyProjection = resolve; });
   let finishProjection;
@@ -248,6 +282,8 @@ async function mountDecisionIssues(
       let exit;
       if (tag === "server.getConfig") {
         exit = { _tag: "Success", value: { environment: { environmentId: "fixture" } } };
+      } else if (tag === "orchestration.getThreadProjection") {
+        exit = await projectionExit({ payload });
       } else if (tag === "issues.list") {
         assert.ok(payload.projectId === undefined || payload.projectId === "project" || (otherOffline && payload.projectId === "other"));
         exit = listFailure?.() ?? { _tag: "Success", value: {
@@ -976,8 +1012,9 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
     if (!view) return;
     view.href.hash = "#play";
     await view.refresh();
-    const stopped = activity();
+    // Let the next page's navigation badge finish its native read.
     await settle();
+    const stopped = activity();
     const openSockets = sockets.filter((socket) => !socket.closed).length;
     t.mock.timers.tick(30000);
     await settle();
@@ -1076,6 +1113,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       if (request.tag === "server.getConfig") {
         const value = readProviderConfig ? readProviderConfig() : { environment: { environmentId }, providers };
         queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value } }) }));
+        return;
+      }
+      if (request.tag === "orchestration.getThreadProjection") {
+        projectionExit(request).then((exit) => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit }) }));
         return;
       }
       if (request.tag === "orchestration.dispatchCommand" && request.payload.type === "thread.create" && holdCreate) {
@@ -1898,10 +1939,12 @@ async function mountNativeTimeout(t, fetchProjection) {
         shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
       });
     }
+    if (route === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
     assert.equal(route, "/api/orchestration/threads/worker");
     started.resolve();
     return fetchProjection(options.signal, { thread, runtimeRequests: [approval], turnItems: [] });
   });
+  installProjectionSocket(t);
   const view = await mountQuestions(t);
   const rendering = view.refresh();
   await started.promise;
@@ -2052,6 +2095,47 @@ for (const configEnvironment of ["foreign", undefined]) {
     await settle();
     assert.doesNotMatch(view.text(), /Another account|Loading provider usage/);
     assert.match(view.text(), /Credits and usage limits unavailable/);
+  });
+}
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  test(`${route} cannot publish a foreign native projection or count through a delayed ticket`, async (t) => {
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+    let hold = false, currentLabel = "Current environment prompt";
+    const view = await mountShellList(t, route, undefined, {
+      pendingRequest,
+      getProjection: (projection) => Response.json({ projection: {
+        ...projection,
+        turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: currentLabel }] }],
+      } }),
+      holdTicket: () => {
+        if (hold) { started.resolve(); return release.promise; }
+      },
+    });
+    assert.match(view.text(), /Current environment prompt/);
+    const projections = () => view.sockets.flatMap(socket => socket.sent)
+      .filter(frame => frame.tag === "orchestration.getThreadProjection").length;
+    const before = projections();
+    hold = true;
+    const refresh = findControl(view.content, "Refresh Questions").onclick();
+    await Promise.race([started.promise, refresh]);
+    currentLabel = "Foreign environment prompt";
+    view.switchEnvironment("B");
+    hold = false;
+    release.resolve();
+    await refresh;
+    assert.equal(projections(), before);
+    assert.doesNotMatch(view.text(), /Foreign environment prompt/);
+    assert.match(view.text(), /Native T3 requests Unavailable/);
+    assert.match(view.text(view.nav), /Questions \(1\+\)/);
+    const stale = findControl(view.content, "Submit answer");
+    assert.ok(!stale || stale.disabled);
+
+    await view.refresh();
+    await settle();
+    assert.match(view.text(), /Foreign environment prompt/);
+    assert.ok(projections() > before);
   });
 }
 
@@ -2791,6 +2875,7 @@ async function mountApproval(t, { respond } = {}) {
         desk: { roles: [] },
         shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
       });
+    if (route === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
     if (route === "/api/orchestration/threads/worker")
       return Response.json({ projection: { thread, runtimeRequests: [approval], turnItems: [] } });
     if (route === "/desk/api/approval")
@@ -2799,6 +2884,7 @@ async function mountApproval(t, { respond } = {}) {
         : Response.json({ outcome: "accepted", auditId: 41, decision: calls.at(-1).body.decision, sequence: 12 });
     throw new Error("unexpected fetch: " + route);
   });
+  installProjectionSocket(t);
   const view = await mountQuestions(t, "#questions");
   await view.refresh();
   const card = [...view.content.descendants()].find((node) => node.tag === "article");
@@ -5030,6 +5116,53 @@ test("manual role assignment refuses a duplicated selected thread identity", asy
   v.content.querySelector("select").value = "active-thread";
   await findControl(v.content, "Assign role").onclick(); assert.deepEqual(v.roleAssignments, []);
 });
+
+test("a legacy reservation without an environment stays quarantined in Questions", async (t) => {
+  const issue = { ...decisionIssue(1, "Legacy answer"), viewer: "owner" };
+  const view = await mountShellList(t, "#questions/project", undefined, {
+    decisionFixture: issue, getWork: projectWorkPage,
+    roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+    getDecisionReservation: () => ({ answer: null, legacyUnassigned: true }),
+  });
+  await findControl(view.content, "Review decision").onclick();
+  assert.match(view.text(), /older answer needs owner reconciliation/);
+  assert.equal(findControl(view.content, "Finish handoff"), undefined);
+  assert.equal(findControl(view.content, "Submit answer"), undefined);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  const writeTags = ["issues.comment", "orchestration.dispatchCommand", "issues.setState"];
+  for (const [index, blocked] of writeTags.entries()) {
+    test(`${route} refuses ${blocked} on a foreign ticket after a matching decision preflight`, async (t) => {
+      const issue = { ...decisionIssue(1, "Switch during handoff"), viewer: "owner" };
+      const held = Promise.withResolvers(), entered = Promise.withResolvers();
+      let nextTicket = 0;
+      const view = await mountShellList(t, route, undefined, {
+        roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+        decisionFixture: issue, getWork: projectWorkPage,
+        holdDecisionStart: () => { nextTicket = 1; },
+        holdTicket: () => {
+          if (nextTicket > 0 && nextTicket++ === 2 + index * 2) {
+            entered.resolve();
+            return held.promise;
+          }
+        },
+      });
+      await findControl(view.content, "Review decision").onclick();
+      view.content.querySelector("textarea").value = "yes";
+      const submission = findControl(view.content, "Submit answer").onclick();
+      await Promise.race([entered.promise, submission]);
+      assert.equal(nextTicket, 3 + index * 2);
+      view.switchEnvironment("B");
+      held.resolve();
+      await submission;
+      const writes = view.sockets.filter(socket => socket.sent.some(frame => writeTags.includes(frame.tag)));
+      assert.deepEqual(writes.map(socket => socket.sent.at(-1).tag), writeTags.slice(0, index));
+      assert.ok(writes.every(socket => socket.sent[0].tag === "server.getConfig"));
+      assert.match(view.text(), /T3 environment changed or could not be verified/);
+    });
+  }
+}
 
 for (const route of ["#questions/project", "#projects/project"]) {
   test(`${route} retries on the same card after the comment ticket fails before send`, async t => {

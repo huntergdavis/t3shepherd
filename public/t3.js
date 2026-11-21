@@ -65,7 +65,7 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
     const ws = new WebSocket(url);
     const timer = setTimeout(
       () => finish(new Error("T3 did not confirm the request.")),
-      15000,
+      tag === "orchestration.getThreadProjection" ? NATIVE_QUESTIONS_DEADLINE_MS : DESK_FETCH_ABORT_MS,
     );
     function finish(error, value) {
       clearTimeout(timer);
@@ -114,8 +114,13 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
                     _tag === "Fail" && error?._tag === "OrchestrationV2DispatchCommandError",
                   )?.error
                 : undefined;
+              const rejectedProjection = tag === "orchestration.getThreadProjection" && Array.isArray(frame.exit.cause)
+                ? frame.exit.cause.find(({ _tag, error }) =>
+                    _tag === "Fail" && error?._tag === "OrchestrationV2GetThreadProjectionError",
+                  )?.error
+                : undefined;
               finish(new Error(
-                rejectedAnswer?.detail || rejectedAnswer?.message ||
+                rejectedProjection?.message || rejectedAnswer?.detail || rejectedAnswer?.message ||
                 (tag === "issues.list" ? issueListError(frame.exit.cause) : undefined) ||
                 "T3 declined the request. Check the thread in Workspace.",
               ));
@@ -204,12 +209,12 @@ export function subscribeShell(onChange) {
   };
 }
 
-export const dispatch = (command, beforeSend) =>
+export const dispatch = (command, beforeSend, environmentId) =>
   rpc("orchestration.dispatchCommand", {
     commandId: crypto.randomUUID(),
     ...command,
-  }, beforeSend);
-export async function respondToQuestion(threadId, requestId, answers, beforeSend) {
+  }, beforeSend, undefined, environmentId);
+export async function respondToQuestion(threadId, requestId, answers, beforeSend, environmentId) {
   // The public command routes by thread and request. T3 translates live
   // replies to the provider session and handles message replies internally.
   const result = await dispatch({
@@ -217,7 +222,7 @@ export async function respondToQuestion(threadId, requestId, answers, beforeSend
     threadId,
     requestId,
     answers,
-  }, beforeSend);
+  }, beforeSend, environmentId);
   if (!Number.isSafeInteger(result?.sequence) || result.sequence < 0)
     throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
 }
@@ -255,7 +260,7 @@ const approvalKinds = new Set([
   "command", "file-read", "file-change", "mcp-elicitation", "permission",
 ]);
 
-export async function nativeQuestions(threads, project, get = api, includeThreads = new Set()) {
+export async function nativeQuestions(threads, project, get, includeThreads = new Set()) {
   const results = await Promise.all(
     threads.filter((thread) =>
       (!project || thread.projectId === project) && (thread.pendingRuntimeRequest || includeThreads.has(thread.id)),
@@ -265,8 +270,8 @@ export async function nativeQuestions(threads, project, get = api, includeThread
         const deadline = new Promise((_, reject) => {
           timer = setTimeout(() => reject(new Error(`Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`)), NATIVE_QUESTIONS_DEADLINE_MS);
         });
-        const { projection } = await Promise.race([
-          Promise.resolve().then(() => get("/api/orchestration/threads/" + encodeURIComponent(thread.id))), deadline,
+        const projection = await Promise.race([
+          Promise.resolve().then(() => get("orchestration.getThreadProjection", { threadId: thread.id })), deadline,
         ]).finally(() => clearTimeout(timer));
         if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId)
           throw new Error("Native request scope changed.");
@@ -312,7 +317,7 @@ export async function readDesk({ deferQuestions = false } = {}) {
     throw new Error("This T3 version needs an adapter update.");
   const threads = shell.threads.filter((t) => !t.archivedAt);
   const pending = threads.filter((t) => t.pendingRuntimeRequest);
-  const loadQuestions = () => nativeQuestions(threads);
+  const loadQuestions = () => nativeQuestions(threads, undefined, rpcInEnvironment(env.environmentId));
   const loadAfterRender = deferQuestions && pending.length > 0;
   const questionResult = loadAfterRender ? null : await loadQuestions();
   return {
