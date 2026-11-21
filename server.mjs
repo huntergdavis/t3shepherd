@@ -364,6 +364,7 @@ const server = http.createServer(async (req, res) => {
       let before;
       try { before = await descriptor(); }
       catch { return proxyWorkspace(req, res, t3, null); }
+      if (res.destroyed || res.writableEnded || req.aborted) return;
       const revision = observeEnvironment(observation, before.environmentId);
       return proxyWorkspace(req, res, t3, before.environmentId, async () => {
         try {

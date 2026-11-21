@@ -36,7 +36,10 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let descriptorHook;
   let authGate;
   let documentGate;
+  let cancelledWorkspaceRequests = 0;
+  let upstreamConnections = 0;
   const upstream = http.createServer((req, res) => {
+    if (req.url.startsWith("/" + envId + "/cancel-probe-")) cancelledWorkspaceRequests++;
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
       const paired = req.headers.cookie === "paired" || req.headers.cookie === "paired-slow";
@@ -103,6 +106,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     });
     res.end("workspace");
   });
+  upstream.on("connection", () => { upstreamConnections++; });
   installBoundWebSocket(upstream, () => ({
     environment: { environmentId: backend.noEnvironment ? undefined : backend.id, orchestrationProtocolVersion: 2, capabilities: {} },
     settings: Object.hasOwn(backend, "settingsOverride") ? backend.settingsOverride : { providerInstances: backend.instances ?? { shared: { driver: "pi", displayName: backend.name } } },
@@ -143,6 +147,35 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     ]) {
       const res = await fetch(origin + route);
       assert.equal(res.headers.get("content-security-policy"), policy);
+    }
+    for (const succeeds of [true, false]) {
+      const started = Promise.withResolvers(), release = Promise.withResolvers(), descriptorFinished = Promise.withResolvers();
+      descriptorHook = (captured, res) => {
+        res.setHeader("connection", "close");
+        res.once("finish", descriptorFinished.resolve);
+        started.resolve();
+        release.promise.then(() => {
+          if (!succeeds) res.writeHead(503);
+          res.end(JSON.stringify({ environmentId: captured.id }));
+        });
+        return true;
+      };
+      const request = http.get(origin + "/" + envId + "/cancel-probe-" + succeeds);
+      request.on("error", () => {});
+      const closed = new Promise((resolve) => request.once("close", resolve));
+      await started.promise;
+      const connectionsBeforeRelease = upstreamConnections;
+      request.destroy();
+      await closed;
+      // Let the accepted server socket observe the client's close before the
+      // independent descriptor connection is released.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      descriptorHook = null;
+      release.resolve();
+      await descriptorFinished.promise;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(upstreamConnections, connectionsBeforeRelease, "no new upstream TCP connection after cancellation");
+      assert.equal(cancelledWorkspaceRequests, 0, "no upstream document request after client cancellation");
     }
     backend = { id: "desk.prod", name: "Dotted environment" };
     const dottedBootstrap = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
