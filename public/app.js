@@ -29,7 +29,7 @@ let issueCache = {};
 let nativeCountVersion = 0;
 let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map(), nativeOutcomeVersion = new Map(), nativeOutcomeErrors = new Map();
 const nativeKey = (request) => JSON.stringify([request.thread.id, request.id]);
-function retireNativeCompletions(result, startedRevision, observation) {
+function retireNativeCompletions(result, startedRevision, observation, includeNewer = false) {
   const verified = new Set(result.verifiedThreads || []);
   const present = new Set(result.entries.filter((entry) => !entry.unverified).map(nativeKey));
   for (const [key, revision] of completedNative)
@@ -52,8 +52,13 @@ function retireNativeCompletions(result, startedRevision, observation) {
       nativeEvidenceRows.set(thread, item.entries);
     }
   }
-  if (outcomes.length) {
+  if (outcomes.length || includeNewer) {
     const threads = new Set(outcomes.map((item) => item.threadId));
+    if (includeNewer) {
+      const active = new Set((state?.threads || []).map((thread) => thread.id));
+      for (const [thread, version] of nativeOutcomeVersion)
+        if (version > observation && active.has(thread)) threads.add(thread);
+    }
     result.entries = result.entries.filter((entry) => !threads.has(entry.thread.id));
     for (const thread of threads) result.entries.push(...(nativeEvidenceRows.get(thread) || []));
     result.errors = [...threads].flatMap((thread) => nativeOutcomeErrors.has(thread) ? [nativeOutcomeErrors.get(thread)] : []);
@@ -168,7 +173,7 @@ function reconcileNativeCounts(threads) {
   navBar(scope()[0]);
   promise.then((result) => {
     if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
-    retireNativeCompletions(result, completionRevision, observation);
+    retireNativeCompletions(result, completionRevision, observation, true);
     targetState.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
     targetState.questionErrors = result.errors;
     targetState.loadQuestions = null;
@@ -879,11 +884,18 @@ async function questionView(project, generation, target = content) {
     );
     if (project && !latestThreads.some((thread) => thread.pendingRuntimeRequest) &&
         completionThreads().size === 0) {
-      // The accepted shell has no native requests in any project. Supersede
-      // an older count read so an empty scoped refresh can settle the badge.
+      // The shell has no pending summaries, but a newer projection can still
+      // discover a request. Preserve per-thread evidence when settling a stale
+      // global count, including failures that leave coverage uncertain.
       ++nativeCountVersion;
-      state.questions = [];
-      state.questionErrors = [];
+      const currentThreads = new Set(latestThreads.map((thread) => thread.id));
+      state.questions = [...nativeEvidenceRows.entries()]
+        .filter(([thread]) => currentThreads.has(thread))
+        .flatMap(([, rows]) => rows)
+        .filter((entry) => !completedNative.has(nativeKey(entry)));
+      state.questionErrors = [...nativeOutcomeErrors.entries()]
+        .filter(([thread]) => currentThreads.has(thread))
+        .map(([, error]) => error);
       state.loadQuestions = null;
       navBar(scope()[0]);
     } else if (project && queue.threadResults?.length) {
@@ -2097,9 +2109,10 @@ async function refresh(snapshot) {
     if (["inbox", "projects", "questions"].includes(view)) {
       if (view === "inbox") performance.mark("inbox-ready");
       if (state.loadQuestions)
-        ((load, targetState, epoch, serial) => load()
+        ((load, targetState, epoch, serial, completionRevision, observation) => load()
           .then((result) => {
             if (generation !== version || state !== targetState || state.loadQuestions !== load || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified || boundaryReads) return;
+            retireNativeCompletions(result, completionRevision, observation, true);
             state.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
             state.questionErrors = result.errors;
             state.loadQuestions = null;
@@ -2110,7 +2123,7 @@ async function refresh(snapshot) {
           })
           .catch((error) => {
             if (generation === version && state === targetState && state.loadQuestions === load && epoch === nextBoundaryRead && serial === nativeCountVersion && boundaryVerified && !boundaryReads) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
-          }))(state.loadQuestions, state, nextBoundaryRead, nativeCountVersion);
+          }))(state.loadQuestions, state, nextBoundaryRead, nativeCountVersion, nativeCompletionRevision, ++nativeObservation);
     }
     if (view === "questions") {
       startStatusPolling(generation, "questions");

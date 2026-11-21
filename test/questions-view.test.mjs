@@ -3612,3 +3612,36 @@ test("independent: last pending thread leaves a verified zero badge",async t=>{
  console.log("settled, after explicit scoped refresh",v.text(v.nav));
  assert.match(v.text(v.nav),/Questions \(0\)/);
 });
+
+test("boundary proof discovers replacement after empty snapshot",async t=>{
+ const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let changed=false,afterReads=0;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:decisionIssue(1,"Unused"),getProjection(p){
+   const id=changed?"B":"A";
+   if(changed) afterReads++;
+   return Response.json({projection:{...p,thread:{...p.thread,pendingRuntimeRequest:{...q,id}},runtimeRequests:[{...q,id}],turnItems:[{type:"user_input_request",requestId:id,questions:[{id:"field",question:"Request "+id+"?"}]}]}});
+ }});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Request A\?/);
+ changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("review independent older successful count and newer scoped failure", async t => {
+ const old = Promise.withResolvers(); let phase="initial";
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"message"}};
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection:async p=>{
+   if(p.thread.id==="worker2" && phase==="old"){phase="started";await old.promise;}
+   else if(p.thread.id==="worker2" && phase==="fail")throw Error("newer read offline");
+   return Response.json({projection:p});
+ }});
+ try{
+ phase="old";v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);await settle();
+ assert.equal(phase,"started");
+ phase="fail";await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(),/newer read offline/);
+ old.resolve();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ }finally{old.resolve();}
+});
