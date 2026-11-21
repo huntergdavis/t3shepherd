@@ -19,17 +19,21 @@ try {
     if (!cookie || /[\r\n]/.test(cookie)) throw new Error("Invalid owner session input.");
     process.umask(0o077);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    function readRoles() {
+    function readRoles(environmentId) {
       const roles = new DatabaseSync(join(desk, "roles.db"), { readOnly: true });
       try {
-        return roles.prepare("SELECT project, role, thread FROM bindings WHERE until IS NULL").all();
+        return roles.prepare("SELECT project, role, thread FROM bindings WHERE environment_id=? AND until IS NULL").all(environmentId);
       } finally {
         roles.close();
       }
     }
     const db = new DatabaseSync(join(directory, "audit.db"));
     const broker = createApprovalPrototype({ db, readRoles, adapter: localT3ApprovalAdapter({ cookie }) });
-    const server = approvalSocket(broker.respond);
+    const server = approvalSocket(input => {
+      if (input.action === "inspect") return broker.inspect(input);
+      if (input.action === undefined) return broker.respond(input);
+      return { outcome: "invalid-request" };
+    });
     await listenApprovalSocket(server, socketPath);
     function shutdown() {
       server.close();
@@ -42,8 +46,13 @@ try {
     const result = await sendApproval(socketPath, { claimedActor, environmentId, projectId, threadId, requestId, decision });
     console.log(JSON.stringify(result));
     if (result.outcome !== "dispatch-recorded") process.exitCode = 1;
+  } else if (mode === "inspect" && args.length === 2) {
+    const [claimedActor, attempt] = args;
+    const result = await sendApproval(socketPath, { action: "inspect", claimedActor, attempt });
+    console.log(JSON.stringify(result));
+    if (!result.attempt) process.exitCode = 1;
   } else {
-    console.error("Usage: approval-broker.mjs serve (owner session on FD 3) | respond CLAIM ENV PROJECT THREAD REQUEST accept|decline");
+    console.error("Usage: approval-broker.mjs serve (owner session on FD 3) | respond CLAIM ENV PROJECT THREAD REQUEST accept|decline | inspect CLAIM ATTEMPT");
     process.exitCode = 1;
   }
 } catch (error) {

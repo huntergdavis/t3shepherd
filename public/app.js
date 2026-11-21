@@ -4,15 +4,18 @@ import {
   decisionMessage,
   decisionQuestions,
   issueDecision,
+  issueIdentity,
   loadingQuestions,
   ownerIssues,
   projectWork,
+  projectIssueTotal,
   questionRows,
   ref,
+  uniqueIssueEntries,
 } from "./project.js";
 import {
-  api, dispatch, nativeQuestions, NATIVE_QUESTIONS_DEADLINE_MS, questionSource,
-  readDesk, respondToQuestion, rpc, subscribeShell,
+  api, dispatch, nativeQuestions, questionSource,
+  readDesk, respondToQuestion, rpc, rpcInEnvironment, subscribeShell,
 } from "./t3.js";
 import { confirmationSequence } from "./confirmation.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
@@ -25,22 +28,332 @@ let state,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {};
+let nativeCountVersion = 0;
+let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map(), nativeOutcomeVersion = new Map(), nativeOutcomeErrors = new Map();
+const nativeKey = (request) => JSON.stringify([request.thread.id, request.id, request.thread.projectId]);
+function retireNativeCompletions(result, startedRevision, observation, includeNewer = false) {
+  const verified = new Set(result.verifiedThreads || []);
+  const present = new Set(result.entries.filter((entry) => !entry.unverified).map(nativeKey));
+  for (const [key, revision] of completedNative)
+    if (revision <= startedRevision && verified.has(JSON.parse(key)[0]) && observation >= (nativeOutcomeVersion.get(JSON.parse(key)[0]) ?? 0) && !present.has(key)) completedNative.delete(key);
+  const outcomes = result.threadResults || [];
+  for (const item of outcomes) {
+    const thread = item.threadId;
+    if (observation < (nativeOutcomeVersion.get(thread) ?? 0)) continue;
+    nativeOutcomeVersion.set(thread, observation);
+    if (item.error) {
+      nativeOutcomeErrors.set(thread, item.error);
+      // Keep previously known requests visible but never actionable on a failed read.
+      const rows = new Map((nativeEvidenceRows.get(thread) || []).map((entry) =>
+        [nativeKey(entry), { ...entry, unverified: true, nativeOnly: true }]));
+      for (const entry of item.entries) if (!rows.has(nativeKey(entry))) rows.set(nativeKey(entry), entry);
+      nativeEvidenceRows.set(thread, [...rows.values()]);
+    } else {
+      nativeOutcomeErrors.delete(thread);
+      nativeAccepted.set(thread, observation);
+      nativeEvidenceRows.set(thread, item.entries);
+    }
+  }
+  if (outcomes.length || includeNewer) {
+    const threads = new Set(outcomes.map((item) => item.threadId));
+    if (includeNewer) {
+      const active = new Set((state?.threads || []).map((thread) => thread.id));
+      for (const [thread, version] of nativeOutcomeVersion)
+        if (version > observation && active.has(thread)) threads.add(thread);
+    }
+    result.entries = result.entries.filter((entry) => !threads.has(entry.thread.id));
+    for (const thread of threads) result.entries.push(...(nativeEvidenceRows.get(thread) || []));
+    result.errors = [...threads].flatMap((thread) => nativeOutcomeErrors.has(thread) ? [nativeOutcomeErrors.get(thread)] : []);
+  }
+}
+// A verified shell departure clears obsolete coverage errors, but completion
+// filters require a subsequent thread projection to prove request absence.
+function syncNativeDepartures(threads, previousThreads = []) {
+  const current = new Map(threads.map((thread) => [thread.id, thread]));
+  const previous = new Map(previousThreads.map((thread) => [thread.id, thread]));
+  const tracked = new Set([...nativeOutcomeErrors.keys(), ...nativeEvidenceRows.keys()]);
+  for (const thread of tracked) {
+    const next = current.get(thread);
+    // A repeated empty summary is not new evidence against a more recent
+    // projection. Clear only on an actual departure or a removed thread.
+    const prior = previous.get(thread);
+    const sameProject = next && prior && next.projectId === prior.projectId;
+    if (next && (!prior || sameProject && (next.pendingRuntimeRequest || !prior.pendingRuntimeRequest))) continue;
+    const oldRequest = prior?.pendingRuntimeRequest;
+    const remaining = sameProject && oldRequest
+      ? (nativeEvidenceRows.get(thread) || []).filter((entry) => entry.id !== oldRequest.id)
+      : [];
+    if (remaining.length) nativeEvidenceRows.set(thread, remaining);
+    else {
+      nativeOutcomeErrors.delete(thread);
+      nativeEvidenceRows.delete(thread);
+    }
+    nativeOutcomeVersion.set(thread, ++nativeObservation);
+  }
+}
+const completionThreads = () => new Set([...completedNative.keys()].map((key) => JSON.parse(key)[0]));
+// A projection can reveal requests before the shell summary catches up. Keep
+// querying that thread until a later projection verifies the requests are gone.
+const evidenceThreads = () => new Set([
+  ...completionThreads(),
+  ...[...nativeEvidenceRows].filter(([, rows]) => rows.length).map(([thread]) => thread),
+  ...nativeOutcomeErrors.keys(),
+]);
+const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
+const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
+// Anonymous rows have no durable identity. Preserve the largest observed
+// multiplicity of each distinguishable row until complete coverage returns.
+function mergePartialIssues(observed, known) {
+  const rows = [...observed], groups = new Map();
+  const group = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
+  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey || "#" + entry.number,
+    typeof entry.state === "string" ? entry.state : entry.state?.name || entry.state?.category,
+    entry.reviewDecision, entry.checksState,
+    (entry.assignees || []).map((a) => a.login).filter(Boolean).sort(),
+    (Array.isArray(entry.labels) ? entry.labels : []).map((label) => typeof label === "string" ? label : label.name)
+      .filter((label) => /^p[0-9]\b/i.test(label || "")).sort()]);
+  for (const entry of known) {
+    const id = issueIdentity(entry);
+    if (id === entry) {
+      const key = group(entry);
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(entry);
+    } else if (!rows.some((item) => item.projectId === entry.projectId && issueIdentity(item) === id)) rows.push(entry);
+  }
+  for (const [key, prior] of groups) {
+    const current = observed.filter((entry) => issueIdentity(entry) === entry && group(entry) === key);
+    const available = new Map();
+    for (const entry of current) available.set(signature(entry), (available.get(signature(entry)) || 0) + 1);
+    for (const entry of prior) {
+      const sig = signature(entry), matches = available.get(sig) || 0;
+      if (matches) { available.set(sig, matches - 1); continue; }
+      rows.push(entry);
+    }
+  }
+  return rows;
+}
+function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
+  if (!queue.errors.length) return;
+  const complete = new Set((projectResults || []).filter((result) =>
+    !result.errors.length && (cache.acceptedEvidence?.get(result.project) ?? 0) <= startedEvidence
+  ).map((result) => result.project));
+  let known = [...(cache.queue?.entries || [])];
+  for (const observation of cache.scopedIssueObservations?.values() || [])
+    known = mergePartialIssues(observation.rows, known);
+  queue.entries = mergePartialIssues(queue.entries, known.filter((entry) => !complete.has(entry.projectId)));
+}
+function retireIssueCompletions(cache, queue, projects, startedEvidence) {
+  cache.acceptedEvidence ??= new Map();
+  cache.projectEvidenceRows ??= new Map();
+  // Filter the original response before overlaying newer project evidence.
+  // A later positive may legitimately represent a reopened decision.
+  queue.entries = queue.entries.filter((entry) =>
+    (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= startedEvidence &&
+    (cache.projectDepartedAt?.get(entry.projectId) ?? 0) <= startedEvidence);
+  const results = queue.projectResults || (queue.errors.length ? [] :
+    [...(projects || new Set([...(cache.completedAt?.values() || [])].map((item) => item.project)))].map((project) => ({
+      project, entries: queue.entries.filter((entry) => entry.projectId === project), errors: [],
+    })));
+  for (const result of results) {
+    if (result.errors.length || startedEvidence < (cache.acceptedEvidence.get(result.project) ?? 0)) continue;
+    for (const [url, completion] of cache.completedAt || []) {
+      if (completion.project === result.project && completion.evidence <= startedEvidence && !result.entries.some((entry) => entry.url === url)) {
+        cache.completed.delete(url);
+        cache.completedAt.delete(url);
+      }
+    }
+    cache.acceptedEvidence.set(result.project, startedEvidence);
+    cache.projectEvidenceRows.set(result.project, result.entries);
+    const observation = cache.scopedIssueObservations?.get(result.project);
+    if (observation && observation.evidence <= startedEvidence)
+      cache.scopedIssueObservations.delete(result.project);
+  }
+  // Do not publish an older global response over newer project-scoped evidence.
+  for (const [project, evidence] of cache.acceptedEvidence) {
+    if (evidence <= startedEvidence || (projects && !projects.has(project))) continue;
+    queue.entries = queue.entries.filter((entry) => entry.projectId !== project);
+    queue.entries.push(...(cache.projectEvidenceRows.get(project) || []).filter((entry) =>
+      (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= evidence));
+  }
+  for (const [project, observation] of cache.scopedIssueObservations || []) {
+    if (observation.evidence <= startedEvidence || (projects && !projects.has(project))) continue;
+    if (!observation.errors.length) continue; // Complete observations are handled above.
+    const newerRows = observation.rows.filter((entry) =>
+      (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= observation.evidence);
+    queue.entries = mergePartialIssues(newerRows, queue.entries);
+    queue.errors.push(...observation.errors);
+  }
+}
+// A project refresh is also evidence for the global badge.  Keep other
+// projects intact and retain known rows if the scoped listing is partial.
+function publishScopedIssueEvidence(cache, queue, startedEvidence) {
+  if (!queue.projectResults) return;
+  cache.scopedIssueObservations ??= new Map();
+  for (const result of queue.projectResults) {
+    const prior = cache.scopedIssueObservations.get(result.project);
+    if (startedEvidence < (prior?.evidence ?? 0) ||
+        startedEvidence < (cache.acceptedEvidence?.get(result.project) ?? 0)) continue;
+    const current = (cache.queue?.entries || prior?.rows || []).filter((entry) => entry.projectId === result.project);
+    const observed = result.entries.filter((entry) => (cache.detailClosedAt?.get(issueIdentity(entry))?.evidence ?? 0) <= startedEvidence);
+    const rows = result.errors.length ? mergePartialIssues(observed, current) : observed;
+    cache.scopedIssueObservations.set(result.project, { evidence: startedEvidence, errors: result.errors, rows });
+    if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => entry.projectId !== result.project)
+      .concat(rows.filter((entry) => !cache.completed?.has(entry.url)));
+  }
+  if (!cache.queue) return;
+  cache.queue.baseErrors ??= [...cache.queue.errors];
+  cache.queue.errors = [...cache.queue.baseErrors, ...[...cache.scopedIssueObservations.values()].flatMap((item) => item.errors)];
+  cache.checkedAt = Date.now();
+  navBar(scope()[0]);
+}
 const projectWorkCache = new Map();
+const projectQuestionCache = new Map();
+const questionRevalidators = new Set();
+const roleRenderers = new Set();
+let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
+let boundaryVerified = false, validatedRenderGeneration = 0;
+let pageLifecycleEpoch = 0, pageActive = true;
+function roleBindings(roles) {
+  if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
+  return JSON.stringify(roles.map((r) => [r.project, r.role.toLowerCase(), r.thread ?? null])
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+}
+function invalidateNativeQuestions() {
+  boundaryVerified = false;
+  const active = document.activeElement;
+  const key = active?.closest?.("article")?.dataset?.nativeKey;
+  if (key && active?.dataset?.nativeResponse)
+    interruptedQuestionFocus = { key, text: active.textContent, environmentId: state?.env.environmentId };
+  for (const item of questionRevalidators) item.invalidate();
+  if (state) navBar(scope()[0]);
+}
+function beginBoundaryRead() {
+  if (boundaryReads++ === 0) boundaryCandidate = null;
+  invalidateNativeQuestions();
+  return { id: ++nextBoundaryRead, generation: version };
+}
+function endBoundaryRead(ticket, next) {
+  if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) boundaryCandidate = { ticket, next };
+  if (--boundaryReads !== 0) return;
+  const candidate = boundaryCandidate;
+  boundaryCandidate = null;
+  // A shell/status invalidation supersedes reads before the debounce starts.
+  if (!candidate || candidate.ticket.id !== nextBoundaryRead) {
+    invalidateNativeQuestions();
+    return;
+  }
+  if (candidate.ticket.generation !== version) {
+    // Only a successfully validated newer render can restore its own authority.
+    boundaryVerified = Boolean(state && validatedRenderGeneration === version);
+    if (boundaryVerified) {
+      // A rerender can have no mounted question view, while newer projection
+      // evidence still needs a global count and coverage refresh.
+      reconcileNativeCounts(state.threads);
+      for (const item of questionRevalidators) item.revalidate(state.threads);
+    }
+    return;
+  }
+  if (!candidate?.next || candidate.next.env.environmentId !== state?.env.environmentId) {
+    invalidateNativeQuestions();
+    return;
+  }
+  const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
+  state.desk.roles = candidate.next.desk.roles;
+  syncNativeDepartures(candidate.next.threads, state.threads);
+  state.threads = candidate.next.threads;
+  state.rawThreads = candidate.next.rawThreads;
+  state.rawProjects = candidate.next.rawProjects;
+  if (rolesChanged) for (const render of roleRenderers) render();
+  boundaryVerified = true;
+  reconcileNativeCounts(candidate.next.threads);
+  for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
+}
+function updateQuestionLinks(questions) {
+  const asking = new Set(questions.map((question) => question.thread.id));
+  for (const link of content.querySelectorAll("[data-question-thread]"))
+    link.hidden = !asking.has(link.dataset.questionThread);
+}
+function reconcileNativeCounts(threads) {
+  const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
+  const completionRevision = nativeCompletionRevision;
+  const observation = ++nativeObservation;
+  const promise = nativeQuestions(threads, undefined, rpcInEnvironment(targetState.env.environmentId), evidenceThreads());
+  const pending = () => promise;
+  targetState.loadQuestions = pending;
+  navBar(scope()[0]);
+  promise.then((result) => {
+    if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
+    retireNativeCompletions(result, completionRevision, observation, true);
+    targetState.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
+    targetState.questionErrors = result.errors;
+    targetState.loadQuestions = null;
+    updateQuestionLinks(targetState.questions);
+    navBar(scope()[0]);
+  }).catch((error) => {
+    if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
+    targetState.questionErrors = [error.message];
+    targetState.loadQuestions = null;
+    navBar(scope()[0]);
+  });
+}
+async function retryBoundary() {
+  const ticket = beginBoundaryRead();
+  let next;
+  try {
+    next = await readDesk({ deferQuestions: true });
+    if (ticket.generation !== version || ticket.id !== nextBoundaryRead) return;
+    if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) await refresh(next);
+  } finally {
+    endBoundaryRead(ticket, next);
+  }
+}
+function refreshIssueCounts(generation) {
+  const cache = issueCache;
+  if (!cache.load) {
+    const revision = nextIssueRevision(cache);
+    const evidence = nextIssueEvidence(cache);
+    const load = ownerIssues(rpcInEnvironment(state.env.environmentId)).catch((e) => ({ entries: [], errors: [e.message] }))
+      .then((queue) => ({ queue, revision, evidence }))
+      .finally(() => { if (cache.load === load) cache.load = null; });
+    cache.load = load;
+  }
+  return cache.load.then(({ queue, revision, evidence }) => {
+    if (cache !== issueCache || cache.revision !== revision || !pageActive || !state) return;
+    const baseErrors = [...queue.errors];
+    if (!baseErrors.length) {
+      for (const [project, observation] of cache.scopedIssueObservations || [])
+        if (observation.evidence <= evidence) cache.scopedIssueObservations.delete(project);
+    } else {
+      // An incomplete list cannot establish that previously seen issues have
+      // disappeared.  Merge positives before applying newer scoped evidence,
+      // which may itself establish an authoritative absence for a project.
+      retainKnownIssues(cache, queue);
+    }
+    retireIssueCompletions(cache, queue, new Set(state.projects.map((project) => project.id)), evidence);
+    const activeProjects = new Set(state.projects.map((project) => project.id));
+    cache.queue = { ...queue, baseErrors, entries: queue.entries.filter((entry) => activeProjects.has(entry.projectId) && !cache.completed?.has(entry.url)) };
+    cache.checkedAt = Date.now();
+    if (generation === version) navBar(scope()[0]);
+  });
+}
+let pendingQuestionFocus, interruptedQuestionFocus;
 const issueQuestions = (project) =>
   (issueCache.queue?.entries || []).filter(
     (i) => !project || i.projectId === project,
   );
 function countLabel(project) {
-  if (state.loadQuestions) return "…";
+  if (!boundaryVerified || boundaryReads || state.loadQuestions) return "…";
   const native = state.questions.filter(
     (q) => !project || q.thread.projectId === project,
   ).length;
-  if (!state.env.capabilities.issues) return native ? native + "+" : "…";
+  const known = native + (project ? issueQuestions(project) : uniqueIssueEntries(issueQuestions())).length;
+  if (state.questionErrors?.length) return known ? known + "+" : "?";
+  if (!state.env.capabilities.issues) return known ? known + "+" : "…";
   return !issueCache.queue || issueCache.queue.errors.length
-    ? native
-      ? native + "+"
+    ? known
+      ? known + "+"
       : "…"
-    : native + issueQuestions(project).length;
+    : known;
 }
 const viewLabels = {
   inbox: "Inbox", questions: "Questions", projects: "Projects",
@@ -87,18 +400,20 @@ function feedback(text) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => (notice.textContent = ""), 6000);
 }
-function action(label, fn) {
+function action(label, fn, shouldSchedule = () => true) {
   const b = tag("button", label);
   b.type = "button";
   b.onclick = async () => {
     b.disabled = true;
+    b.dataset.actionPending = "true";
     try {
       await fn();
     } catch (e) {
       feedback(e.message);
     } finally {
-      b.disabled = false;
-      scheduleShellRefresh();
+      b.disabled = b.dataset.verificationBlocked === "true";
+      delete b.dataset.actionPending;
+      if (shouldSchedule()) scheduleShellRefresh();
     }
   };
   return b;
@@ -135,6 +450,7 @@ function navBar(view) {
   );
 }
 function compose(thread) {
+  const generation = version, environmentId = state.env.environmentId;
   const text = tag("textarea");
   text.rows = 2;
   text.placeholder = "Message";
@@ -153,30 +469,46 @@ function compose(thread) {
   if (thread) select.value = thread;
   select.dataset.initialValue = select.value;
   const form = tag("div");
+  let sendEpoch, sendLifecycle;
   form.append(
     select,
     text,
     action("Send", async () => {
+      const epoch = sendEpoch = nextBoundaryRead, lifecycle = sendLifecycle = pageLifecycleEpoch;
+      const current = () => generation === version && state?.env.environmentId === environmentId &&
+        lifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
+        epoch === nextBoundaryRead && content.contains(form);
+      const requireCurrent = () => { if (!current()) throw new Error("The thread view changed. Review your message before sending."); };
+      requireCurrent();
       const recipient = state.threads.find((t) => t.id === select.value);
       if (!recipient || !text.value.trim())
         throw new Error("Choose a thread and enter a message.");
-      await dispatch({
-        type: "message.dispatch",
-        threadId: recipient.id,
-        messageId: crypto.randomUUID(),
-        text: text.value.trim(),
-        attachments: [],
-        createdBy: "user",
-        creationSource: "web",
-        dispatchMode: {
-          type: recipient.activeRunId
-            ? "queue_after_active"
-            : "start_immediately",
-        },
-      });
+      try {
+        await dispatch({
+          type: "message.dispatch",
+          threadId: recipient.id,
+          messageId: crypto.randomUUID(),
+          text: text.value.trim(),
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          dispatchMode: {
+            type: recipient.activeRunId
+              ? "queue_after_active"
+              : "start_immediately",
+          },
+        }, requireCurrent, environmentId);
+        requireCurrent();
+      } catch (error) {
+        // A stale completion must not surface feedback in a replacement view.
+        if (current()) throw error;
+        return;
+      }
       feedback("Sent to " + address(recipient));
       await refresh();
-    }),
+    }, () => generation === version && state?.env.environmentId === environmentId &&
+      sendLifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
+      sendEpoch === nextBoundaryRead && content.contains(form)),
   );
   return form;
 }
@@ -184,6 +516,7 @@ function compose(thread) {
 // newer snapshot, so an open conversation and its fetched messages must outlive
 // the re-render without a second read.
 const inboxDrawers = new Map();
+const drawerKey = (thread) => JSON.stringify([thread.projectId, thread.id]);
 
 const relativeTime = (iso) => {
   const then = Date.parse(iso || "");
@@ -332,37 +665,40 @@ function messageItem(m, drawer) {
 }
 
 async function loadMessages(t, drawer) {
-  if (drawer.loading || inboxDrawers.get(t.id) !== drawer) return;
+  if (drawer.loading || inboxDrawers.get(drawerKey(t)) !== drawer || state?.env.environmentId !== drawer.environmentId) return;
+  const current = () => inboxDrawers.get(drawerKey(t)) === drawer && state?.env.environmentId === drawer.environmentId;
   drawer.loading = true;
   drawer.error = null;
   renderDrawer(t, drawer);
   try {
-    const { projection } = await api(
-      "/api/orchestration/threads/" + encodeURIComponent(t.id) + "/bounded",
+    const projection = await rpcInEnvironment(drawer.environmentId)(
+      "orchestration.getThreadProjection", { threadId: t.id },
     );
-    drawer.messages = (projection?.messages || []).slice(-8);
+    if (projection.thread?.id !== t.id || projection.thread?.projectId !== t.projectId)
+      throw new Error("Thread message scope changed.");
+    if (current()) drawer.messages = (projection?.messages || []).slice(-8);
   } catch (error) {
-    drawer.error = error.message;
+    if (current()) drawer.error = error.message;
   } finally {
     drawer.loading = false;
-    if (inboxDrawers.get(t.id) === drawer && drawer.panel &&
+    if (current() && drawer.panel &&
         content.contains(drawer.panel))
       renderDrawer(t, drawer);
   }
 }
 
 function toggleDrawer(t, panel, toggle, reply, answer) {
-  if (inboxDrawers.has(t.id)) {
-    inboxDrawers.delete(t.id);
+  if (inboxDrawers.has(drawerKey(t))) {
+    inboxDrawers.delete(drawerKey(t));
     panel.hidden = true;
     toggle.setAttribute("aria-expanded", "false");
     return;
   }
   const drawer = {
-    panel, toggle, reply, answer,
+    panel, toggle, reply, answer, environmentId: state.env.environmentId,
     messages: null, error: null, loading: false,
   };
-  inboxDrawers.set(t.id, drawer);
+  inboxDrawers.set(drawerKey(t), drawer);
   panel.hidden = false;
   toggle.setAttribute("aria-expanded", "true");
   renderDrawer(t, drawer);
@@ -398,7 +734,7 @@ function threadRow(t) {
     () =>
       toggleDrawer(t, panel, toggle, reply, answer),
   );
-  const drawer = inboxDrawers.get(t.id);
+  const drawer = inboxDrawers.get(drawerKey(t));
   panel.hidden = !drawer;
   toggle.setAttribute("aria-expanded", drawer ? "true" : "false");
   const actions = row(toggle, link("Open conversation", h("workspace", t.id)));
@@ -425,8 +761,9 @@ function inbox() {
   // The prune runs before the empty-state return, and always against the *full*
   // shell: a filtered membership set would drop every drawer outside the current
   // project, so switching projects would reset open conversations.
-  for (const id of [...inboxDrawers.keys()])
-    if (!state.threads.some((t) => t.id === id)) inboxDrawers.delete(id);
+  const activeDrawers = new Set(state.threads.map(drawerKey));
+  for (const key of inboxDrawers.keys())
+    if (!activeDrawers.has(key)) inboxDrawers.delete(key);
   if (!state.threads.length) {
     content.append(
       tag(
@@ -452,40 +789,67 @@ function inbox() {
     list.append(threadRow(t));
   content.append(list);
 }
-async function questionView(project, generation) {
+async function questionView(project, generation, target = content) {
   const { threads, projects, env } = state;
   const selected = projects.filter((p) => !project || p.id === project);
-  if (project)
-    content.append(row(
+  if (project && target === content)
+    target.append(row(
       link(projectName(project), h("projects", project)),
       link("All questions", h("questions")),
     ));
   if (project && !selected.length) {
-    content.append(tag("p", "This project is unavailable. Choose All questions."));
+    target.append(tag("p", "This project is unavailable. Choose All questions."));
     return;
   }
 
+  const cached = target !== content && project ? projectQuestionCache.get(project) : null;
   const sources = {
-    native: loadingQuestions(),
-    issues: loadingQuestions(),
-    coordinator: loadingQuestions(),
+    native: loadingQuestions((cached?.native || []).map((entry) => ({ ...entry, unverified: true, nativeOnly: true }))),
+    issues: loadingQuestions(cached?.issues || []),
+    coordinator: loadingQuestions(cached?.coordinator || []),
   };
   const status = tag("section"), entries = tag("section"), empty = tag("p");
-  content.append(status, entries, empty, row(action("Refresh Questions", refresh)));
+  target.append(status, entries, empty, row(action("Refresh Questions", () => target === content ? refresh() : Promise.all([loadNative(), loadIssues()]))));
   const cards = new Map();
   const resolvedIssues = new Set();
-  const answeredRequests = new Set();
-  const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
-  let verifiedIssueDetails = new Set();
+  const requestKey = nativeKey;
+  const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.thread.projectId, request.responseCapability || null, request.fields || [], request.approvalSnapshot || null]);
+  const fieldShape = (request) => JSON.stringify([Boolean(request.approval), request.fields || []]);
+  function captureDraft(panel) {
+    return new Map([...panel.querySelectorAll("fieldset")].map((box) => [box.dataset.fieldSignature,
+      [...box.querySelectorAll("input")].map((field) => ({ type: field.type, value: field.value, checked: field.checked }))]));
+  }
+  function restoreDraft(panel, draft) {
+    if (!draft) return;
+    for (const box of panel.querySelectorAll("fieldset")) {
+      const saved = draft.get(box.dataset.fieldSignature);
+      if (!saved) continue;
+      [...box.querySelectorAll("input")].forEach((field, index) => {
+        const prior = saved[index];
+        if (!prior || prior.type !== field.type) return;
+        if (["radio", "checkbox"].includes(field.type)) {
+          if (prior.value === field.value) field.checked = prior.checked;
+        } else field.value = prior.value;
+      });
+    }
+  }
+  let verifiedIssueDetails = new Set(cached?.verifiedIssueDetails || []);
   let issueLoad = 0;
   let nativeLoad = 0;
+  let globalIssueRevision, globalIssueEvidence, globalIssueResults, issueStartedEvidence;
+  let latestVerifiedThreads = threads;
 
   function render() {
     if (generation !== version) return;
+    if (target !== content && project) projectQuestionCache.set(project, {
+      native: sources.native.entries, issues: sources.issues.entries,
+      coordinator: sources.coordinator.entries, verifiedIssueDetails: [...verifiedIssueDetails],
+    });
     status.replaceChildren(
       sourceStatus("Native T3 requests", sources.native, loadNative),
       sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
       sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? retryReports : refresh),
+      ...(!boundaryVerified ? [row(tag("small", "Environment not verified; answers are disabled.", "meta"), action("Retry environment check", retryBoundary))] : []),
     );
     empty.textContent = caughtUp(Object.values(sources))
       ? project ? "You're caught up for " + projectName(project) + "." : "You're caught up."
@@ -498,7 +862,17 @@ async function questionView(project, generation) {
     );
     for (const { key, entry, source, reports } of rows) {
       const previous = cards.get(key);
-      if (previous && previous.unverified !== entry.unverified) {
+      let focusLink, draft;
+      const compatibleNativeOnly = previous && !previous.initiallyUnverified && !entry.approval && entry.nativeOnly && previous.fieldShape === fieldShape(entry);
+      const shapeChanged = previous && source === "native" && !entry.unverified && sources.native.status !== "loading" && previous.shape !== requestShape(entry) && !compatibleNativeOnly;
+      const anonymousChanged = previous && source === "github" && issueIdentity(entry) === entry && previous.entry !== entry;
+      const decisionChanged = previous && source === "github" &&
+        (previous.entry.title !== entry.title || previous.entry.body !== entry.body);
+      if (previous && ((previous.initiallyUnverified && !entry.unverified) || shapeChanged || anonymousChanged || decisionChanged)) {
+        if (shapeChanged) draft = captureDraft(previous.panel);
+        const active = document.activeElement;
+        if (previous.panel.contains(active) && active?.matches?.("a"))
+          focusLink = { href: active.getAttribute("href"), text: active.textContent };
         previous.panel.remove();
         cards.delete(key);
       }
@@ -507,8 +881,13 @@ async function questionView(project, generation) {
         const attribution = tag("div");
         panel.append(attribution);
         if (source === "native") {
-          nativeQuestionCard(entry, panel, () => answerRecorded(entry));
-          cards.set(key, { panel, attribution, unverified: entry.unverified });
+          panel.dataset.nativeKey = key;
+          const shape = requestShape(entry);
+          const canRespond = () => cards.get(key)?.panel === panel && generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
+            sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified && requestShape(current) === shape && (!current.nativeOnly && (current.approval || current.fields?.length)));
+          nativeQuestionCard(entry, panel, () => answerRecorded(entry), canRespond);
+          restoreDraft(panel, draft);
+          cards.set(key, { panel, attribution, initiallyUnverified: Boolean(entry.unverified), shape, fieldShape: fieldShape(entry) });
         } else {
           const heading = tag("h2", entry.title.slice("[Owner decision] ".length));
           panel.append(
@@ -517,18 +896,63 @@ async function questionView(project, generation) {
             external(entry.displayKey, entry.url),
           );
           const form = tag("section");
+          let boundCoordinator;
+          const canOpen = () => cards.get(key)?.panel === panel && generation === version &&
+            state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
+            sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry) && current.title === entry.title && current.body === entry.body);
+          const canRespond = () => canOpen() && decisionTargetValid(state, entry.projectId, boundCoordinator);
           const review = action("Review decision", async () => {
+            if (!canOpen()) return;
             form.replaceChildren();
-            await decisionCard(entry, heading, form, generation, () => resolveIssue(entry));
-            review.remove();
+            const opened = await decisionCard(entry, heading, form, generation, () => resolveIssue(entry), canRespond, (thread) => { boundCoordinator = thread; }, canOpen);
+            if (opened) review.remove();
           });
           panel.append(row(review), form);
-          cards.set(key, { panel, attribution, review });
+          cards.set(key, { panel, attribution, review, canRespond, canOpen, entry });
         }
         entries.append(panel);
+        if (focusLink) [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusLink.href && a.textContent === focusLink.text)?.focus();
       }
       const card = cards.get(key);
-      if (card.review) card.review.hidden = sources.coordinator.status === "loading";
+      if (source === "native") {
+        const verified = boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" && !entry.unverified && card.shape === requestShape(entry);
+        const actionable = verified && (!entry.nativeOnly && (entry.approval || entry.fields?.length));
+        for (const button of card.panel.querySelectorAll("[data-native-response]")) {
+          if (!actionable && document.activeElement === button) card.focusResponse = button.textContent;
+          button.dataset.verificationBlocked = String(!actionable);
+          button.disabled = !actionable || button.dataset.actionPending === "true";
+          if (actionable && card.focusResponse === button.textContent) {
+            if (document.activeElement === document.body) button.focus();
+            card.focusResponse = null;
+            interruptedQuestionFocus = null;
+          }
+        }
+        const marker = card.panel.querySelector("[data-native-verification]");
+        if (marker) {
+          marker.hidden = verified;
+          marker.textContent = verified ? "" : compatibleNativeOnly && sources.native.status !== "loading" && !entry.unverified
+            ? "Answer in T3; your draft is preserved here." : "Request not verified";
+        }
+        if (actionable && pendingQuestionFocus?.generation === generation && pendingQuestionFocus.key === key) {
+          const candidate = [...card.panel.querySelectorAll("button")].find((button) => button.textContent === pendingQuestionFocus.text && !button.disabled);
+          if (candidate && document.activeElement === document.body) candidate.focus();
+          if (candidate || document.activeElement !== document.body) pendingQuestionFocus = null;
+        }
+      }
+      if (source !== "native") {
+        const actionable = card.canRespond();
+        for (const button of card.panel.querySelectorAll("[data-decision-response]")) {
+          button.dataset.verificationBlocked = String(!actionable);
+          button.disabled = !actionable || button.dataset.actionPending === "true";
+        }
+        const marker = card.panel.querySelector("[data-decision-verification]");
+        if (marker) marker.hidden = actionable;
+      }
+      if (card.review) {
+        card.review.hidden = sources.coordinator.status === "loading";
+        card.review.dataset.verificationBlocked = String(!card.canOpen());
+        card.review.disabled = !card.canOpen() || card.review.dataset.actionPending === "true";
+      }
       const reportKey = JSON.stringify(reports);
       if (card.reportKey !== reportKey) {
         card.reportKey = reportKey;
@@ -548,6 +972,14 @@ async function questionView(project, generation) {
 
   function resolveIssue(issue) {
     resolvedIssues.add(issue.url);
+    const cache = issueCache;
+    nextIssueRevision(cache);
+    cache.completed ??= new Set();
+    cache.completed.add(issue.url);
+    cache.completedAt ??= new Map();
+    cache.completedAt.set(issue.url, { project: issue.projectId, evidence: nextIssueEvidence(cache) });
+    cache.load = null;
+    if (cache.queue) cache.queue = { ...cache.queue, entries: cache.queue.entries.filter((entry) => entry.url !== issue.url) };
     for (const key of ["issues", "coordinator"]) {
       const source = sources[key];
       const entries = source.entries.filter((entry) => entry.url !== issue.url);
@@ -555,50 +987,99 @@ async function questionView(project, generation) {
         ? loadingQuestions(entries)
         : questionSource(entries, source.errors);
     }
+    navBar(scope()[0]);
+    if (!cache.queue) refreshIssueCounts(version);
     render();
   }
 
   async function answerRecorded(request) {
     if (generation !== version) return;
-    answeredRequests.add(requestKey(request));
-    const remaining = sources.native.entries.filter((entry) => !answeredRequests.has(requestKey(entry)));
+    completedNative.set(nativeKey(request), ++nativeCompletionRevision);
+    ++nativeCountVersion;
+    state.questions = state.questions.filter((entry) => !completedNative.has(nativeKey(entry)));
+    const remaining = sources.native.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
     sources.native = questionSource(remaining, sources.native.errors);
+    reconcileNativeCounts(state.threads);
     render();
     await loadNative();
   }
 
-  async function loadNative() {
+  function invalidateNative() {
+    ++nativeLoad;
+    sources.native = loadingQuestions(sources.native.entries);
+    render();
+  }
+  questionRevalidators.add({ invalidate: invalidateNative, revalidate: (latestThreads) => { latestVerifiedThreads = latestThreads; return loadNative(); } });
+  async function loadNative(latestThreads = latestVerifiedThreads) {
     const load = ++nativeLoad;
+    const completionRevision = nativeCompletionRevision;
+    const observation = ++nativeObservation;
+    if (!project && target === content) ++nativeCountVersion;
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
-    // The source deadline follows the fetch abort so thread errors win.
-    let timer;
-    const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(questionSource(entries, [
-        `Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`,
-      ])), NATIVE_QUESTIONS_DEADLINE_MS);
-    });
-    const queue = await Promise.race([nativeQuestions(threads, project), timeout])
-      .finally(() => clearTimeout(timer));
+    const queue = await nativeQuestions(latestThreads, project, rpcInEnvironment(env.environmentId), evidenceThreads());
     if (generation !== version || load !== nativeLoad) return;
+    const priorThreadErrors = new Map(nativeOutcomeErrors);
+    retireNativeCompletions(queue, completionRevision, observation);
     sources.native = questionSource(
-      queue.entries.filter((entry) => !answeredRequests.has(requestKey(entry))),
+      queue.entries.filter((entry) => !completedNative.has(nativeKey(entry))),
       queue.errors,
     );
+    if (project && !latestThreads.some((thread) => thread.pendingRuntimeRequest) &&
+        completionThreads().size === 0) {
+      // The shell has no pending summaries, but a newer projection can still
+      // discover a request. Preserve per-thread evidence when settling a stale
+      // global count, including failures that leave coverage uncertain.
+      ++nativeCountVersion;
+      const currentThreads = new Set(latestThreads.map((thread) => thread.id));
+      state.questions = [...nativeEvidenceRows.entries()]
+        .filter(([thread]) => currentThreads.has(thread))
+        .flatMap(([, rows]) => rows)
+        .filter((entry) => !completedNative.has(nativeKey(entry)));
+      state.questionErrors = [...nativeOutcomeErrors.entries()]
+        .filter(([thread]) => currentThreads.has(thread))
+        .map(([, error]) => error);
+      state.loadQuestions = null;
+      navBar(scope()[0]);
+    } else if (project && queue.threadResults?.length) {
+      const observed = new Set(queue.threadResults.map((item) => item.threadId));
+      const priorKnown = new Set(priorThreadErrors.values());
+      const prefixes = latestThreads.filter((thread) => observed.has(thread.id)).map((thread) => thread.title + ": ");
+      const unknown = (state.questionErrors || []).filter((error) => !priorKnown.has(error) &&
+        !prefixes.some((prefix) => error.startsWith(prefix)) && !error.startsWith("Native T3 requests timed out after "));
+      state.questions = [...state.questions.filter((entry) => !observed.has(entry.thread.id)), ...sources.native.entries];
+      state.questionErrors = [...new Set([...unknown, ...nativeOutcomeErrors.values()])];
+      navBar(scope()[0]);
+    } else if (project && queue.errors.length) {
+      state.questionErrors = [...new Set([...(state.questionErrors || []), ...queue.errors])];
+      navBar(scope()[0]);
+    }
+    if (!project && target === content) {
+      state.questions = sources.native.entries; state.questionErrors = sources.native.errors; state.loadQuestions = null;
+      navBar("questions");
+    }
     render();
   }
 
   async function loadIssues() {
     const load = ++issueLoad;
+    if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
+    const cache = issueCache, startedEvidence = nextIssueEvidence(cache);
+    issueStartedEvidence = startedEvidence;
+    if (!project && target === content) globalIssueEvidence = startedEvidence;
     sources.issues = loadingQuestions(sources.issues.entries);
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
-    const queue = await decisionQuestions(selected, env.capabilities.issues);
-    if (generation !== version || load !== issueLoad) return;
+    const queue = await decisionQuestions(selected, env.capabilities.issues, rpcInEnvironment(env.environmentId));
+    if (generation !== version || load !== issueLoad || cache !== issueCache) return;
+    if (!project && target === content) globalIssueResults = queue.projectResults;
+    retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
+    if (project) publishScopedIssueEvidence(cache, queue, startedEvidence);
+    for (const url of resolvedIssues) if (!cache.completed?.has(url)) resolvedIssues.delete(url);
     sources.issues = questionSource(
-      queue.entries.filter((entry) => !resolvedIssues.has(entry.url)),
+      queue.entries.filter((entry) => !resolvedIssues.has(entry.url) && !issueCache.completed?.has(entry.url)),
       queue.errors,
     );
     await loadReports(load);
@@ -606,6 +1087,7 @@ async function questionView(project, generation) {
 
   function retryReports() {
     // A report may be missing from the issue list altogether after a list failure.
+    if (!project && target === content && !sources.issues.errors.length) globalIssueRevision = nextIssueRevision(issueCache);
     return sources.issues.errors.length ? loadIssues() : loadReports(++issueLoad);
   }
 
@@ -613,18 +1095,82 @@ async function questionView(project, generation) {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
-    const reports = await coordinatorQuestions(sources.issues);
+    const cache = issueCache, detailEvidence = nextIssueEvidence(cache), listEvidence = issueStartedEvidence;
+    const reports = await coordinatorQuestions(sources.issues, rpcInEnvironment(env.environmentId));
     if (generation !== version || load !== issueLoad) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
-    const stale = new Set(reports.stale.map(({ url }) => url));
+    const stale = new Set(reports.stale.map(issueIdentity));
+    if (project && cache === issueCache && stale.size &&
+        (cache.acceptedEvidence?.get(project) ?? 0) <= listEvidence &&
+        (cache.scopedIssueObservations?.get(project)?.evidence ?? 0) <= listEvidence) {
+      cache.detailClosedAt ??= new Map();
+      for (const key of stale) cache.detailClosedAt.set(key, { project, evidence: detailEvidence });
+      if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) =>
+        !stale.has(issueIdentity(entry)) || Math.max(cache.acceptedEvidence?.get(entry.projectId) ?? 0,
+          cache.scopedIssueObservations?.get(entry.projectId)?.evidence ?? 0) > detailEvidence);
+      const observation = cache.scopedIssueObservations?.get(project);
+      if (observation) {
+        observation.rows = observation.rows.filter((entry) => !stale.has(issueIdentity(entry)));
+        observation.evidence = detailEvidence;
+      }
+      if (cache.acceptedEvidence?.get(project) === listEvidence) {
+        cache.projectEvidenceRows.set(project, (cache.projectEvidenceRows.get(project) || []).filter((entry) => !stale.has(issueIdentity(entry))));
+        cache.acceptedEvidence.set(project, detailEvidence);
+      }
+      navBar(scope()[0]);
+    }
+    if (!project && cache === issueCache && issueCache.revision === globalIssueRevision) {
+      for (const issue of reports.stale) {
+        const id = issue.projectId;
+        if (!id || (cache.acceptedEvidence?.get(id) ?? 0) > listEvidence ||
+            (cache.scopedIssueObservations?.get(id)?.evidence ?? 0) > listEvidence) continue;
+        cache.detailClosedAt ??= new Map();
+        const key = issueIdentity(issue);
+        cache.detailClosedAt.set(key, { project: id, evidence: detailEvidence });
+        if (cache.queue) cache.queue.entries = cache.queue.entries.filter((entry) => issueIdentity(entry) !== key);
+        const observation = cache.scopedIssueObservations?.get(id);
+        if (observation) observation.rows = observation.rows.filter((entry) => issueIdentity(entry) !== key);
+        if (cache.projectEvidenceRows?.has(id))
+          cache.projectEvidenceRows.set(id, cache.projectEvidenceRows.get(id).filter((entry) => issueIdentity(entry) !== key));
+      }
+    }
     sources.issues = questionSource(
-      sources.issues.entries.filter((entry) => !stale.has(entry.url)),
+      sources.issues.entries.filter((entry) => !stale.has(issueIdentity(entry))),
       sources.issues.errors,
     );
     sources.coordinator = questionSource(
       reports.entries.filter((entry) => !resolvedIssues.has(entry.url)),
       reports.errors,
     );
+    if (!project && target === content && issueCache.revision === globalIssueRevision) {
+      // Keep each checkout association until project filtering is complete;
+      // the global view and badge deduplicate only when presenting them.
+      const entries = globalIssueResults
+        ? globalIssueResults.flatMap((result) => result.entries).filter((entry) =>
+            !stale.has(issueIdentity(entry)) && !resolvedIssues.has(entry.url) && !cache.completed?.has(entry.url))
+        : [...sources.issues.entries];
+      const queue = { entries, errors: sources.issues.errors };
+      retainKnownIssues(issueCache, queue, globalIssueResults, globalIssueEvidence);
+      retireIssueCompletions(issueCache, queue, new Set(selected.map((item) => item.id)), globalIssueEvidence);
+      queue.entries = queue.entries.filter((entry) => !issueCache.completed?.has(entry.url));
+      // Keep scope errors attached to their project so a later successful
+      // project refresh can clear its own failure without hiding siblings.
+      if (globalIssueResults) {
+        issueCache.scopedIssueObservations ??= new Map();
+        const ownedErrors = new Set(globalIssueResults.flatMap((result) => result.errors));
+        queue.baseErrors = sources.issues.errors.filter((error) => !ownedErrors.has(error));
+        for (const result of globalIssueResults) {
+          if (!result.errors.length || globalIssueEvidence < (issueCache.acceptedEvidence?.get(result.project) ?? 0) ||
+              globalIssueEvidence < (issueCache.scopedIssueObservations.get(result.project)?.evidence ?? 0)) continue;
+          issueCache.scopedIssueObservations.set(result.project, { evidence: globalIssueEvidence,
+            errors: result.errors, rows: queue.entries.filter((entry) => entry.projectId === result.project) });
+        }
+        queue.errors = [...queue.baseErrors, ...[...issueCache.scopedIssueObservations.values()].flatMap((item) => item.errors)];
+      }
+      issueCache.queue = queue;
+      issueCache.checkedAt = Date.now();
+      navBar("questions");
+    }
     render();
   }
 
@@ -647,13 +1193,49 @@ function sourceStatus(label, source, retry) {
   return item;
 }
 
-async function decisionCard(issue, heading, c, generation, onResolved) {
+function decisionTargetValid(snapshot, project, threadId) {
+  if (!threadId || !Array.isArray(snapshot?.desk?.roles) || !Array.isArray(snapshot?.rawThreads) || !Array.isArray(snapshot?.rawProjects)) return false;
+  const roles = snapshot.desk.roles.filter((r) => r.project === project && r.role?.toLowerCase() === "coordinator");
+  const threads = snapshot.rawThreads.filter((thread) => thread.id === threadId);
+  const projects = snapshot.rawProjects.filter((entry) => entry.id === project);
+  return roles.length === 1 && roles[0].thread === threadId && threads.length === 1 &&
+    threads[0].projectId === project && !threads[0].archivedAt && projects.length === 1 && !projects[0].archivedAt;
+}
+
+function activeProject(snapshot, project) {
+  const matches = snapshot?.rawProjects?.filter((item) => item.id === project);
+  return Array.isArray(matches) && matches.length === 1 && !matches[0].archivedAt;
+}
+
+function activeProjectThread(snapshot, project, threadId) {
+  const matches = snapshot?.rawThreads?.filter((item) => item.id === threadId);
+  return Boolean(threadId) && Array.isArray(matches) && matches.length === 1 &&
+    !matches[0].archivedAt && matches[0].projectId === project;
+}
+
+const completeDecisionHistory = (detail) => detail.commentsCursor === null && Array.isArray(detail.comments) &&
+  Number.isSafeInteger(detail.commentCount) && detail.commentCount >= 0 && detail.commentCount === detail.comments.length;
+
+async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator, canOpen) {
   const cache = issueCache;
+  const environmentId = state.env.environmentId;
+  const issueRpc = rpcInEnvironment(environmentId);
+  const reservationApi = (operation, fields) => api("/desk/api/decision/" + operation, {
+    ...fields, issue: issue.url, expectedEnvironmentId: environmentId,
+  });
+  const epoch = nextBoundaryRead;
   const [{ detail, field }, reservation] = await Promise.all([
-    issueDecision(issue),
-    api("/desk/api/decision/read", { issue: issue.url }),
+    issueDecision(issue, issueRpc),
+    reservationApi("read"),
   ]);
-  if (generation !== version) return;
+  if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
+  if (reservation.legacyUnassigned) {
+    c.append(tag("p", "An older answer needs owner reconciliation before this decision can resume."));
+    return true;
+  }
+  const contentHash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([detail.title, detail.body])));
+  const reviewedContent = "sha256:" + Array.from(new Uint8Array(contentHash), (b) => b.toString(16).padStart(2, "0")).join("");
+  if (generation !== version || epoch !== nextBoundaryRead || !canOpen()) return false;
   heading.textContent = field.question;
   c.append(
     tag(
@@ -665,34 +1247,50 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
         .trim(),
     ),
   );
-  const target = state.desk.roles.find(
+  const targets = state.desk.roles.filter(
     (r) =>
       r.project === issue.projectId &&
       r.role.toLowerCase() === "coordinator",
   );
-  if (!target) {
+  if (targets.length !== 1 || !targets[0].thread) {
     c.append(
       tag("p", "Bind a Coordinator in Projects to receive this answer."),
     );
-    return;
+    return true;
+  }
+  const target = targets[0];
+  bindCoordinator(target.thread);
+  if (detail.writable !== true) {
+    c.append(tag("p", "This issue is read-only in the current project.", "meta"));
+    return true;
   }
   const text = tag("textarea");
   text.placeholder = "Your answer";
   text.setAttribute("aria-label", "Your answer");
-  const completed =
-    detail.states.find((s) => s.closeReason === "completed") ||
-    detail.states.find((s) => s.category === "closed");
   const marker = "<!-- t3shepard-owner-answer -->";
+  if (!completeDecisionHistory(detail)) {
+    c.append(tag("p", "The full answer history is unavailable. Review this decision in GitHub before continuing.", "meta"));
+    return true;
+  }
   const previous = detail.comments.findLast(
     (m) =>
       detail.viewer &&
       m.author?.login === detail.viewer &&
       m.body.startsWith(marker + "\n"),
   );
+  let markerObserved = Boolean(previous);
+  const mismatchedReservation = typeof reservation.answer === "string" && reservation.content !== reviewedContent;
+  if ((mismatchedReservation && (reservation.deliveryStarted || reservation.content == null)) ||
+      (previous && (reservation.content !== reviewedContent || typeof reservation.answer !== "string")) ||
+      ((reservation.deliveryStarted || reservation.markerSeen) && !previous)) {
+    c.append(tag("p", "A prior answer cannot be safely matched to this decision. Reconcile its delivery before continuing.", "meta"));
+    return true;
+  }
   let recorded =
     previous?.body.slice(marker.length + 1) ??
-    reservation.answer ??
+    (mismatchedReservation ? undefined : reservation.answer) ??
     undefined;
+  let ownClaimVersion = null, commentMayHaveSent = false;
   const choices = tag("div");
   for (const option of field.options)
     choices.append(
@@ -702,14 +1300,21 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
     );
   const problem = tag("p");
   problem.setAttribute("role", "alert");
+  const verification = tag("p", "Answer disabled until the original Coordinator and environment are verified. Your draft is preserved.", "meta");
+  verification.dataset.decisionVerification = "true";
+  verification.hidden = canRespond();
   const submit = action("Submit answer", async () => {
     problem.textContent = "";
+    const epoch = nextBoundaryRead;
     try {
-      await submitDecision();
+      await submitDecision(epoch);
     } catch (error) {
-      problem.textContent = error.message;
+      if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
     }
   });
+  submit.dataset.decisionResponse = "true";
+  submit.dataset.verificationBlocked = String(!canRespond());
+  submit.disabled = !canRespond();
   function showRecorded() {
     choices.hidden = true;
     text.value = recorded;
@@ -717,53 +1322,111 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
     submit.textContent = "Finish handoff";
   }
   if (recorded !== undefined) showRecorded();
-  c.append(choices, text, submit, problem);
+  c.append(choices, text, submit, verification, problem);
+  return true;
 
-  async function submitDecision() {
+  async function submitDecision(epoch) {
+    const requireAuthority = () => {
+      if (!canRespond() || epoch !== nextBoundaryRead) throw new Error("Environment verification changed. Review the decision again before continuing.");
+    };
+    const verifyTarget = async () => {
+      requireAuthority();
+      const latest = await readDesk({ deferQuestions: true });
+      requireAuthority();
+      if (latest?.env?.environmentId !== environmentId || !decisionTargetValid(latest, issue.projectId, target.thread))
+        throw new Error("The Coordinator thread is no longer active in this project. Refresh and review the decision again.");
+    };
+    requireAuthority();
     const answer = recorded ?? text.value.trim();
     if (!answer) throw new Error("Enter an answer.");
-    if (
-      !detail.viewerPermissions.comment ||
-      !detail.viewerPermissions.setState ||
-      !completed
-    )
-      throw new Error("This issue requires write access.");
+    const verifyReviewedContent = (fresh) => {
+      if (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body)
+        throw new Error("This decision changed. Refresh Questions and review it again.");
+      const current = fresh.detail;
+      if (!completeDecisionHistory(current))
+        throw new Error("The full answer history is unavailable. Review this decision in GitHub before continuing.");
+      const completed = current.states?.find((s) => s.closeReason === "completed") ||
+        current.states?.find((s) => s.category === "closed");
+      if (current.writable !== true || !current.viewer || current.viewer !== detail.viewer || !current.viewerPermissions?.comment ||
+          !current.viewerPermissions?.setState || !completed?.name)
+        throw new Error("This issue requires current write access and a supported closing state.");
+      const comments = (current.comments || []).filter((m) => m.author?.login === current.viewer && m.body?.startsWith(marker + "\n"));
+      if (comments.some((m) => m.body.slice(marker.length + 1) !== answer))
+        throw new Error("The GitHub answer differs from the saved decision. Review the issue before continuing.");
+      if (markerObserved && !comments.length)
+        throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
+      if (comments.length) markerObserved = true;
+      return { completed, comment: comments.at(-1) };
+    };
+    const beforeClaim = await issueDecision(issue, issueRpc);
+    requireAuthority();
+    verifyReviewedContent(beforeClaim);
+    await verifyTarget();
     const key = ref(issue);
-    let lease;
+    let lease, claim;
     try {
-      ({ lease } = await api("/desk/api/decision/claim", {
-        issue: issue.url,
+      claim = await reservationApi("claim", {
         answer,
-      }));
+        content: reviewedContent,
+        markerObserved,
+      });
+      lease = claim.lease;
     } catch (error) {
       if (error.status !== 409) throw error;
-      const latest = await api("/desk/api/decision/read", { issue: issue.url });
+      requireAuthority();
+      const latest = await reservationApi("read");
+      requireAuthority();
       if (typeof latest.answer !== "string") throw error;
+      if (latest.content !== reviewedContent) throw new Error("A prior answer belongs to different decision content. Reconcile delivery before continuing.");
       recorded = latest.answer;
       showRecorded();
       if (recorded === answer) throw error;
       throw new Error("An answer is already recorded. Review it, then choose Finish handoff.");
     }
-    recorded = answer;
-    showRecorded();
     try {
-      const fresh = await issueDecision(issue);
-      const comment = fresh.detail.comments.findLast(
-        (m) =>
-          fresh.detail.viewer &&
-          m.author?.login === fresh.detail.viewer &&
-          m.body.startsWith(marker + "\n"),
-      );
-      if (comment && comment.body.slice(marker.length + 1) !== recorded)
-        throw new Error(
-          "The GitHub answer differs from the saved decision. Review the issue before continuing.",
-        );
+      requireAuthority();
+      if (typeof lease !== "string" || !lease || typeof claim.priorStarted !== "boolean" || typeof claim.priorPending !== "boolean" || typeof claim.markerSeen !== "boolean" ||
+          !Number.isSafeInteger(claim.previousVersion) || claim.previousVersion < 0 ||
+          !Number.isSafeInteger(claim.claimVersion) || claim.claimVersion !== claim.previousVersion + 1)
+        throw new Error("The decision claim could not be verified. Check the issue before continuing.");
+      const ownUnsentRetry = ownClaimVersion !== null && claim.previousVersion === ownClaimVersion && !commentMayHaveSent;
+      if (!markerObserved && (claim.markerSeen || ((claim.priorStarted || claim.priorPending) && !ownUnsentRetry)))
+        throw new Error("A prior answer cannot be safely matched to this decision. Reconcile its delivery before continuing.");
+      ownClaimVersion = claim.claimVersion;
+      recorded = answer;
+      showRecorded();
+      const fresh = await issueDecision(issue, issueRpc);
+      requireAuthority();
+      // A changed question can release an unstarted claim only after a complete
+      // fresh history proves this viewer has no answer marker to preserve.
+      if (!markerObserved && (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body) &&
+          completeDecisionHistory(fresh.detail) && fresh.detail.viewer && fresh.detail.viewer === detail.viewer &&
+          !fresh.detail.comments.some((m) => m.author?.login === detail.viewer && m.body?.startsWith(marker + "\n"))) {
+        await reservationApi("clear-uncertainty", { lease, content: reviewedContent });
+        requireAuthority();
+      }
+      verifyReviewedContent(fresh);
+      if (markerObserved) { await reservationApi("observe", { lease, content: reviewedContent }); requireAuthority(); }
+      await verifyTarget();
+      await reservationApi("start", { lease, content: reviewedContent });
+      requireAuthority();
+      const afterStart = await issueDecision(issue, issueRpc);
+      requireAuthority();
+      const { comment } = verifyReviewedContent(afterStart);
+      if (comment) { await reservationApi("observe", { lease, content: reviewedContent }); requireAuthority(); }
+      await verifyTarget();
       if (!comment) {
-        await rpc("issues.comment", {
+        requireAuthority();
+        await issueRpc("issues.comment", {
           ...key,
           body: marker + "\n" + answer,
-        });
+        }, requireAuthority, () => { markerObserved = true; commentMayHaveSent = true; });
       }
+      const afterComment = verifyReviewedContent(await issueDecision(issue, issueRpc));
+      requireAuthority();
+      if (!afterComment.comment)
+        throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
+      await verifyTarget();
       // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
       const bytes = new Uint8Array(
         await crypto.subtle.digest(
@@ -776,7 +1439,8 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       const id = Array.from(bytes.slice(0, 16), (b) =>
         b.toString(16).padStart(2, "0"),
       ).join("");
-      await dispatch({
+      requireAuthority();
+      const receipt = await dispatch({
         type: "message.dispatch",
         commandId: "decision-" + id,
         messageId: "owner-" + id,
@@ -786,8 +1450,17 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
         createdBy: "user",
         creationSource: "web",
         dispatchMode: { type: "queue_after_active" },
-      });
-      await rpc("issues.setState", { ...key, state: completed.name });
+      }, requireAuthority, environmentId);
+      requireAuthority();
+      if (confirmationSequence(receipt) === null)
+        throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
+      const { completed, comment: confirmedComment } = verifyReviewedContent(await issueDecision(issue, issueRpc));
+      requireAuthority();
+      if (!confirmedComment)
+        throw new Error("The saved answer comment is not visible. Check the issue before continuing.");
+      await verifyTarget();
+      await issueRpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
+      requireAuthority();
       // T3 can briefly return the pre-close list from its tracker cache.
       // The successful state mutation is authoritative for this render.
       if (generation === version) onResolved();
@@ -800,21 +1473,31 @@ async function decisionCard(issue, heading, c, generation, onResolved) {
       feedback("Decision recorded and sent");
     } finally {
       // A cleanup failure cannot undo delivery or replace its outcome.
-      await api("/desk/api/decision/release", {
-        issue: issue.url,
+      if (generation === version && state?.env.environmentId === environmentId && boundaryVerified && boundaryReads === 0 && epoch === nextBoundaryRead) await reservationApi("release", {
         lease,
       }).catch(() => {});
     }
   }
 }
 
-function nativeQuestionCard(q, c, onAnswered) {
+function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(tag("small", projectName(q.thread.projectId) + " · " + address(q.thread), "meta"));
-  if (q.unverified) c.append(tag("small", "Request not verified", "meta"));
+  const marker = tag("small", q.unverified ? "Request not verified" : "", "meta");
+  marker.dataset.nativeVerification = "true";
+  marker.hidden = !q.unverified;
+  c.append(marker);
   if (q.approval) {
     c.append(tag("h2", "Native approval"));
-    if (q.unverified) {
-      // The desk could not confirm this request's state, so it offers no decision.
+    if (q.card?.title && q.card.title !== q.card.prompt) c.append(tag("p", q.card.title));
+    if (q.card?.prompt) c.append(tag("pre", q.card.prompt));
+    if (q.card?.appName) c.append(tag("p", q.card.appName));
+    if (q.card?.reason) c.append(tag("p", q.card.reason));
+    if (q.card?.fullAccessOverride === "ask_rule")
+      c.append(tag("p", "An ask rule requires approval for this action."));
+    if (q.card?.fullAccessOverride === "provider_check")
+      c.append(tag("p", "The provider requires approval for this action."));
+    if (q.unverified || q.nativeOnly) {
+      // The desk cannot confirm an actionable response capability.
       c.append(link("Review approval in T3", h("workspace", q.thread.id)));
       return;
     }
@@ -825,16 +1508,26 @@ function nativeQuestionCard(q, c, onAnswered) {
     const problem = tag("p");
     problem.setAttribute("role", "alert");
     const done = tag("p", "", "meta");
+    const environmentId = state.env.environmentId;
     const decide = (decision, label) =>
       action(label, async () => {
         problem.textContent = "";
         done.textContent = "";
+        if (!canRespond()) { problem.textContent = "Request is being verified."; return; }
+        const epoch = nextBoundaryRead;
         try {
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(q.approvalSnapshot));
+          if (!canRespond() || epoch !== nextBoundaryRead) return;
+          const reviewedCard = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
           const result = await api("/desk/api/approval", {
             threadId: q.thread.id,
             requestId: q.id,
+            expectedEnvironmentId: environmentId,
+            expectedProjectId: q.thread.projectId,
+            reviewedCard,
             decision,
           });
+          if (!canRespond() || epoch !== nextBoundaryRead) return;
           if (confirmationSequence(result) === null) {
             // The server writes `failed` for this shape; if it ever answers 2xx
             // without a sequence, the desk still must not claim approval.
@@ -849,14 +1542,18 @@ function nativeQuestionCard(q, c, onAnswered) {
             " just now · audit " +
             result.auditId;
         } catch (error) {
-          problem.textContent = error.message;
+          if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
         }
       });
+    const controls = q.decisions.map((decision) => {
+      const option = q.card.options?.find(choice => choice.decision === decision);
+      const label = option?.label || (decision === "accept" ? "Approve this request" : "Deny this request");
+      const button = decide(decision, label);
+      button.dataset.nativeResponse = "true";
+      return option?.warning ? row(button, tag("small", option.warning)) : button;
+    });
     c.append(
-      row(
-        decide("accept", "Approve this request"),
-        decide("decline", "Deny this request"),
-      ),
+      row(...controls),
       problem,
       done,
       link("Review approval in T3", h("workspace", q.thread.id)),
@@ -873,6 +1570,7 @@ function nativeQuestionCard(q, c, onAnswered) {
   const fields = [];
   for (const field of q.fields) {
     const box = tag("fieldset");
+    box.dataset.fieldSignature = JSON.stringify(field);
     box.append(tag("legend", field.question));
     const choices = [];
     for (const o of field.options || []) {
@@ -896,8 +1594,12 @@ function nativeQuestionCard(q, c, onAnswered) {
   }
   const problem = tag("p");
   problem.setAttribute("role", "alert");
-  form.append(
-    action("Submit answer", async () => {
+  const submit = action("Submit answer", async () => {
+      if (!canRespond()) { problem.textContent = "Request is being verified."; return; }
+      const epoch = nextBoundaryRead;
+      const requireAuthority = () => {
+        if (!canRespond() || epoch !== nextBoundaryRead) throw new Error("Request verification changed. Review it again before responding.");
+      };
       const answers = {};
       for (const { field, choices, custom } of fields) {
         const selected = choices.filter((x) => x.checked).map((x) => x.value);
@@ -912,16 +1614,17 @@ function nativeQuestionCard(q, c, onAnswered) {
       }
       problem.textContent = "";
       try {
-        await respondToQuestion(q.thread.id, q.id, answers);
+        await respondToQuestion(q.thread.id, q.id, answers, requireAuthority, state.env.environmentId);
+        requireAuthority();
       } catch (error) {
-        problem.textContent = error.message;
+        if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
         return;
       }
       feedback("Answer submitted");
       await onAnswered();
-    }),
-  );
-  form.append(problem);
+    });
+  submit.dataset.nativeResponse = "true";
+  form.append(submit, problem);
   form.onsubmit = (e) => e.preventDefault();
   c.append(threadLink);
 }
@@ -929,123 +1632,249 @@ function globalProjectLinks() {
   return [link("Memory — all projects", h("memory")), link("All threads", h("inbox"))];
 }
 
-function renderProjectWork(panel, groups, refreshing) {
-  panel.replaceChildren();
-  if (refreshing)
-    panel.append(tag("p", groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…", "meta"));
-  for (const group of groups) {
-    panel.append(tag("h3", group.title));
-    if (group.errors.length && group.entries.length)
-      panel.append(tag("p", "List may be stale. Showing available results.", "meta"));
-    for (const message of group.errors)
-      panel.append(tag("p", message, "muted"));
-    for (const entry of group.entries)
-      panel.append(
-        row(
-          external((entry.displayKey || "#" + entry.number) + " " + entry.title, entry.url),
-          tag(
-            "small",
-            entry.reviewDecision ||
-              entry.checksState ||
-              entry.assignees?.map((a) => a.login).join(", ") ||
-              "",
-          ),
-        ),
-      );
-    if (!group.entries.length && !group.errors.length)
-      panel.append(tag("p", "None open.", "muted"));
-  }
+// Preserve accordion choices while live shell snapshots redraw the page.
+const dashboardOpen = new Map();
+try {
+  const stored = JSON.parse(globalThis.localStorage?.getItem("t3shepherd.dashboardOpen") || "{}");
+  for (const [key, value] of Object.entries(stored)) if (typeof value === "boolean") dashboardOpen.set(key, value);
+} catch { /* Storage can be unavailable or contain invalid data. */ }
+let hostTimer, resumeStatusPolling;
+function accordion(key, title, open = false) {
+  const d = tag("details", "", "dashboard-section");
+  d.dataset.dashboardKey = key;
+  d.open = dashboardOpen.has(key) ? dashboardOpen.get(key) : open;
+  d.append(tag("summary", title));
+  d.addEventListener("toggle", () => {
+    dashboardOpen.set(key, d.open);
+    try { globalThis.localStorage?.setItem("t3shepherd.dashboardOpen", JSON.stringify(Object.fromEntries(dashboardOpen))); } catch { /* Optional persistence. */ }
+  });
+  return d;
 }
-
-function projects(selected, generation, issueUpdate) {
-  if (selected) content.append(link("All projects", h("projects")));
-  else {
-    content.append(row(...globalProjectLinks()));
-    const projectIds = new Set(state.projects.map((project) => project.id));
-    const unbound = state.threads.filter((thread) => !projectIds.has(thread.projectId));
+function modelDescription(thread) {
+  const m = thread?.modelSelection || {};
+  const option = Array.isArray(m.options) ? m.options.find((o) => o.id === "effort" || o.id === "reasoningEffort")?.value : m.options?.effort;
+  return [...new Set([m.provider, m.providerInstanceId, thread?.providerInstanceId, m.model, m.modelId, thread?.model, m.reasoningEffort, m.effort, option]
+    .filter((x) => typeof x === "string" && x))].join(" · ") || "Model details unavailable";
+}
+function bytes(value) {
+  if (!Number.isFinite(value)) return "unavailable";
+  if (value < 1024) return value + " B";
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let n = value / 1024, i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return n.toFixed(1) + " " + units[i];
+}
+function historyCard(label, samples, key) {
+  const card = tag("article", "", "metric-card");
+  card.append(tag("h3", label));
+  const points = (samples || []).filter((s) => Number.isFinite(s.time) && Number.isFinite(s[key]));
+  if (!points.length) {
+    card.append(tag("p", "Collecting samples…", "muted"));
+    return card;
+  }
+  const ns = "http://www.w3.org/2000/svg";
+  const chart = document.createElementNS(ns, "svg");
+  chart.setAttribute("viewBox", "0 0 300 100");
+  chart.setAttribute("role", "img");
+  chart.setAttribute("aria-label", label + ", last 30 minutes. Latest " + points.at(-1)[key].toFixed(1) + " percent.");
+  const line = document.createElementNS(ns, "polyline");
+  const now = Date.now(), start = now - 30 * 60 * 1000;
+  line.setAttribute("points", points.map((s) => Math.max(0, Math.min(300, (s.time - start) / (now - start) * 300)) + "," + (100 - Math.max(0, Math.min(100, s[key])))).join(" "));
+  line.setAttribute("fill", "none");
+  line.setAttribute("stroke", "currentColor");
+  line.setAttribute("stroke-width", "2");
+  chart.append(line);
+  card.append(chart, tag("p", points.at(-1)[key].toFixed(1) + "% · sampled " + new Date(points.at(-1).time).toLocaleTimeString() + " · last 30 min (history since desk start)", "meta"));
+  return card;
+}
+function workspaceUsageLabel(usage) {
+  if (!usage) return "Project size unavailable.";
+  if (usage.pending) return "Calculating workspace disk use…";
+  return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
+}
+function startStatusPolling(generation, view, update = () => {}) {
+  resumeStatusPolling = () => startStatusPolling(generation, view, update);
+  let statusSequence = 0;
+  clearInterval(hostTimer);
+  if (!pageActive) return;
+  hostTimer = setInterval(async () => {
+    const request = ++statusSequence;
+    const boundaryAtStart = nextBoundaryRead;
+    try {
+      const next = await api("/desk/api/status");
+      if (generation !== version || request !== statusSequence || boundaryAtStart !== nextBoundaryRead || scope()[0] !== view) return;
+      if (typeof next.environmentId !== "string" || !next.environmentId.trim() || next.environmentId !== state.env.environmentId) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
+        return;
+      }
+      if (!boundaryVerified || roleBindings(next.roles) === null || roleBindings(next.roles) !== roleBindings(state.desk.roles)) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
+        return;
+      }
+      update(next);
+    } catch (error) {
+      if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
+      }
+      // Keep the last telemetry sample visible while authority is revalidated.
+    }
+  }, 15000);
+  hostTimer?.unref?.();
+}
+function projects(selected) {
+  const host = state.desk.host;
+  const hostPanel = accordion("host", "Host", true);
+  const hostGrid = tag("div", "", "host-grid");
+  const usageNodes = new Map();
+  function updateHost(host) {
+    const diskCard = tag("article", "", "metric-card");
+    diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
+    const tempCard = tag("article", "", "metric-card");
+    tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + new Date(host.temperature.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
+    hostGrid.replaceChildren(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"), diskCard, tempCard);
+  }
+  updateHost(host);
+  hostPanel.append(tag("p", host.name), hostGrid);
+  content.append(hostPanel);
+  const generation = version;
+  startStatusPolling(generation, "projects", (next) => {
+    updateHost(next.host);
+    for (const [dir, nodes] of usageNodes)
+      for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
+  });
+  const providers = accordion("providers", "Providers", true);
+  const providerGrid = tag("div", "", "provider-grid");
+  const providerBoxes = new Map();
+  for (const name of ["Claude", "Codex", "OpenCode Go"]) {
+    const box = tag("article", "", "card");
+    box.append(tag("h3", name), tag("p", "Loading provider usage…", "muted"));
+    providerBoxes.set(name, box);
+    providerGrid.append(box);
+  }
+  const environmentId = state.env.environmentId;
+  const providerUnavailable = () => {
+    if (generation !== version) return;
+    for (const [name, box] of providerBoxes)
+      box.replaceChildren(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted"));
+  };
+  rpc("server.getConfig", {}).then((config) => {
+    if (generation !== version) return;
+    if (!environmentId || config?.environment?.environmentId !== environmentId)
+      return providerUnavailable();
+    for (const [name, box] of providerBoxes) {
+      const matches = (config.providers || []).filter((p) => {
+        const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
+        const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
+        return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
+      });
+      const children = [tag("h3", name)];
+      for (const provider of matches) {
+        const usage = provider.usageLimits;
+        children.push(tag("strong", provider.displayName || provider.instanceId));
+        children.push(tag("p", "Usage is reported for this provider account or instance; project attribution is unavailable.", "meta"));
+        if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
+        children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
+        children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
+        if (usage.zeroSpendCap) children.push(tag("p", "Monthly spend cap: $0"));
+        const genericOpenCode = name === "OpenCode Go" && !/opencode.*go|go.*opencode/i.test([provider.instanceId, provider.driver, provider.displayName].filter(Boolean).join(" "));
+        const windows = (usage.windows || []).filter((window) => !genericOpenCode || /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
+        for (const window of windows) {
+          const scope = [window.modelIds?.length ? "models: " + window.modelIds.join(", ") : "", window.providerIds?.length ? "providers: " + window.providerIds.join(", ") : ""].filter(Boolean).join(" · ");
+          children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + window.resetsAt : "") + (scope ? " · " + scope : " · scope not specified")));
+        }
+        if (!windows.some((window) => window.windowDurationMins === 60))
+          children.push(tag("p", "Hourly usage not reported.", "meta"));
+        for (const [kind, label] of [["weekly", "Weekly"], ["monthly", "Monthly"]])
+          if (!windows.some((window) => window.kind === kind)) children.push(tag("p", label + " usage not reported.", "meta"));
+      }
+      if (!matches.length) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
+      box.replaceChildren(...children);
+    }
+  }).catch(providerUnavailable);
+  providers.append(providerGrid);
+  content.append(providers);
+  const group = accordion("projects", "Projects", true);
+  if (!selected) group.append(row(...globalProjectLinks()));
+  else group.append(link("All projects", h("projects")));
+  content.append(group);
+  if (!selected) {
+    const projectIds = new Set(state.projects.map((p) => p.id));
+    const unbound = state.threads.filter((t) => !projectIds.has(t.projectId));
     if (unbound.length) {
-      const group = card();
-      group.append(
-        tag("h2", "Project not in this desk's project list (archived or removed)"),
+      const orphan = tag("article", "", "card");
+      orphan.append(tag("h2", "Project not in this desk's project list (archived or removed)"),
         tag("p", unbound.length + " threads", "meta"),
-        ...unbound.map((thread) => row(link(thread.title, h("workspace", thread.id)))),
-      );
+        ...unbound.map((t) => row(link(t.title, h("workspace", t.id)))));
+      group.append(orphan);
     }
   }
-  const host = state.desk.host;
-  content.append(
-    tag(
-      "p",
-      host.name +
-        " · host load " +
-        host.load.toFixed(2) +
-        " · " +
-        Math.round((host.free / host.total) * 100) +
-        "% memory free",
-      "meta",
-    ),
-  );
-  if (!state.projects.length)
-    content.append(
-      tag("p", "No active T3 projects."),
-      link("Open Workspace", h("workspace")),
-    );
-  for (const p of state.projects.filter(
-    (p) => !selected || p.id === selected,
-  )) {
-    const c = card(),
-      ts = state.threads.filter((t) => t.projectId === p.id);
-    const questions = link(countLabel(p.id) + " pending questions", h("questions", p.id));
-    issueUpdate?.then(() => {
-      if (generation === version) questions.textContent = countLabel(p.id) + " pending questions";
-    });
-    c.append(
-      tag("h2", p.title),
-      row(
-        questions,
-        link("Project details", h("projects", p.id)),
-      ),
-      tag(
-        "p",
-        ts.length +
-          " threads · " +
-          ts.filter((t) => t.activeRunId).length +
-          " running",
-        "meta",
-      ),
-    );
-    if (!selected) {
-      c.append(link("Memory (this project)", h("projects", p.id)));
-      continue;
+  if (!state.projects.length) group.append(tag("p", "No active T3 projects."), link("Open Workspace", h("workspace")));
+  for (const p of state.projects.filter((p) => !selected || p.id === selected)) {
+    const ts = state.threads.filter((t) => t.projectId === p.id);
+    const project = accordion("project:" + p.id, p.title, Boolean(selected));
+    group.append(project);
+    project.append(row(link("View project questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
+    const agents = accordion(p.id + ":agents", "Agents", true);
+    const disk = accordion(p.id + ":disk", "Disk", true);
+    const questions = accordion(p.id + ":questions", "Questions", true);
+    const projectMemory = accordion(p.id + ":memory", "Memory", true);
+    const backlog = accordion(p.id + ":backlog", "Backlog", true);
+    project.append(agents, disk, questions, projectMemory, backlog);
+    const usage = tag("p", workspaceUsageLabel(p.workspaceUsage), "muted");
+    if (p.workspaceRoot) {
+      if (!usageNodes.has(p.workspaceRoot)) usageNodes.set(p.workspaceRoot, []);
+      usageNodes.get(p.workspaceRoot).push(usage);
     }
-    const projectMemory = tag("section");
-    projectMemory.append(tag("h3", "Memory"));
-    const aliases = [...new Set([
-      p.title,
-      p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
-      p.repositoryIdentity?.name,
-    ].filter((value) => typeof value === "string" && value.trim()))];
+    disk.append(tag("p", p.workspaceRoot || "Workspace path unavailable."),
+      tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " + new Date(p.workspaceDisk.sampledAt).toLocaleTimeString() : "Filesystem space unavailable.", "meta"),
+      usage);
+    let loaded = false;
+    function loadProject() {
+      if (!project.open || loaded) return;
+      loaded = true;
+      questionView(p.id, version, questions).catch((e) => questions.append(tag("p", e.message)));
+      loadWork();
+    }
+    project.addEventListener("toggle", loadProject);
+    const aliases = [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1), p.repositoryIdentity?.name].filter((value) => typeof value === "string" && value.trim()))];
     memorySearch(projectMemory, aliases);
-    c.append(
-      row(link("Inbox — all threads", h("inbox"))),
-      projectMemory,
-      tag("p", p.workspaceRoot, "muted"),
-      tag("h3", "Team"),
-    );
-    for (const r of state.desk.roles.filter((r) => r.project === p.id))
-      c.append(
+    agents.append(tag("p", ts.length + " threads · " + ts.filter((t) => t.activeRunId).length + " running", "meta"), row(link("Inbox — all threads", h("inbox"))));
+    const roleRows = tag("div");
+    agents.append(roleRows);
+    function renderRoleRows() {
+      const active = document.activeElement;
+      const focusedHref = roleRows.contains(active) && active?.matches?.("a") ? active.getAttribute("href") : null;
+      roleRows.replaceChildren(...state.desk.roles.filter((r) => r.project === p.id).map((r) =>
         row(
           tag("strong", r.role),
           link(
             ts.find((t) => t.id === r.thread)?.title || "Previous thread",
             h("workspace", r.thread),
           ),
-          ...(r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
+          tag("small", modelDescription(ts.find((t) => t.id === r.thread)), "meta"),
+          ...(selected && r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
         ),
-      );
+      ));
+      if (focusedHref) ([...roleRows.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedHref) || agents.querySelector("summary"))?.focus();
+    }
+    renderRoleRows();
+    roleRenderers.add(renderRoleRows);
     if (ts.length) {
       const role = input("Role, e.g. Coordinator");
       const select = tag("select");
+      const assignmentEnvironment = state.env.environmentId;
       select.setAttribute("aria-label", "Role thread");
       for (const t of ts) {
         const o = tag("option", t.title);
@@ -1053,21 +1882,38 @@ function projects(selected, generation, issueUpdate) {
         select.append(o);
       }
       select.dataset.initialValue = select.value;
-      c.append(
+      const canAssign = () => generation === version && state?.env.environmentId === assignmentEnvironment &&
+        boundaryVerified && boundaryReads === 0 && agents.contains(assign) && activeProject(state, p.id) &&
+        activeProjectThread(state, p.id, select.value);
+      const assign = action("Assign role", async () => {
+        if (!canAssign()) return;
+        const epoch = nextBoundaryRead;
+        try {
+          await api("/desk/api/role", { project: p.id, role: role.value.trim(), thread: select.value, expectedEnvironmentId: assignmentEnvironment });
+          if (canAssign() && epoch === nextBoundaryRead) await refresh();
+        } catch (error) {
+          if (canAssign() && epoch === nextBoundaryRead) throw error;
+        }
+      });
+      const updateAssign = () => {
+        assign.dataset.verificationBlocked = String(!canAssign());
+        assign.disabled = !canAssign() || assign.dataset.actionPending === "true";
+      };
+      agents.append(
         row(
           role,
           select,
-          action("Assign role", async () => {
-            await api("/desk/api/role", {
-              project: p.id,
-              role: role.value.trim(),
-              thread: select.value,
-            });
-            await refresh();
-          }),
+          assign,
         ),
       );
+      updateAssign();
+      select.addEventListener("change", updateAssign);
+      questionRevalidators.add({ invalidate: updateAssign, revalidate: updateAssign });
     }
+    const setup = tag("div");
+    agents.append(setup);
+    function renderRoleSetup() {
+    setup.replaceChildren();
     const modelSelection = p.defaultModelSelection || ts[0]?.modelSelection;
     const slots = [
       "Coordinator",
@@ -1086,20 +1932,31 @@ function projects(selected, generation, issueUpdate) {
         ),
     );
     if (missing.length && modelSelection) {
-      c.append(
-        action("Set up missing team roles", async () => {
+      const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
+      const setupButton = action("Set up missing team roles", async () => {
+          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !content.contains(setupButton) || !activeProject(state, p.id)) return;
+          const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
+          const requireSetup = () => {
+            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !content.contains(setupButton) || !activeProject(state, p.id))
+              throw new Error("Environment or team setup changed. Review the project and try again.");
+          };
+          try {
           for (const role of missing) {
+            requireSetup();
+            if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
             const seed = await crypto.subtle.digest(
               "SHA-256",
               new TextEncoder().encode(p.id + "/" + role),
             );
+            requireSetup();
             const id =
               "team-" +
               Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
                 x.toString(16).padStart(2, "0"),
               ).join("");
-            const prior = state.threads.find((t) => t.id === id);
-            if (!prior)
+            const prior = state.rawThreads.filter((t) => t.id === id);
+            if (prior.length && !activeProjectThread(state, p.id, id)) throw new Error("The existing team thread is ambiguous or inactive.");
+            if (!prior.length)
               await dispatch({
                 type: "thread.create",
                 commandId: "create-" + id,
@@ -1113,22 +1970,32 @@ function projects(selected, generation, issueUpdate) {
                 interactionMode: "default",
                 branch: null,
                 worktreePath: null,
-              });
-            await api("/desk/api/role", { project: p.id, role, thread: id });
+              }, requireSetup, environmentId);
+            requireSetup();
+            await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
+            requireSetup();
           }
           await refresh();
-        }),
-      );
+          } catch (error) {
+            if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
+            if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && content.contains(setupButton))
+              feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
+          }
+        });
+      setup.append(setupButton);
     } else if (missing.length) {
-      c.append(
+      setup.append(
         tag(
           "small",
           "Choose a default project model in T3 to set up the team.",
         ),
       );
     }
+    }
+    renderRoleSetup();
+    roleRenderers.add(renderRoleSetup);
     for (const t of ts) {
-      c.append(
+      agents.append(
         row(
           link(t.title, h("workspace", t.id)),
           tag("small", t.status, "meta"),
@@ -1137,17 +2004,18 @@ function projects(selected, generation, issueUpdate) {
       for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
         const url = item.url || item.pullRequest?.url;
         if (url)
-          c.append(row(external(item.displayKey || item.title || url, url)));
+          agents.append(row(external(item.displayKey || item.title || url, url)));
       }
     }
+    const counts = tag("p", state.env.capabilities.issues ? "Loading issue totals…" : "Open and closed issue totals unavailable.", "meta");
     const work = tag("section");
     const lists = tag("div");
     lists.setAttribute("aria-live", "polite");
-    c.append(work);
+    backlog.append(counts, work);
     work.append(lists);
     const identity = p.repositoryIdentity;
     if (identity?.provider === "github" && identity.owner && identity.name)
-      c.append(
+      backlog.append(
         external(
           "Repository knowledge",
           "https://github.com/" +
@@ -1168,26 +2036,46 @@ function projects(selected, generation, issueUpdate) {
             "/issues",
         ),
       );
-    const issuesAvailable = state.env.capabilities.issues;
-    const previous = (projectWorkCache.get(p.id) || []).filter(
-      (group) => issuesAvailable || group.title !== "Issues",
-    );
-    renderProjectWork(lists, previous, true);
-    projectWork(p.id, issuesAvailable).then((groups) => {
-      if (generation !== version) return;
-      const next = groups.map((group) => {
-        if (!group.errors.length) return group;
-        const cached = previous.find((entry) => entry.title === group.title);
-        const entries = new Map((cached?.entries || []).map((entry) => [entry.url, entry]));
-        for (const entry of group.entries) entries.set(entry.url, entry);
-        return { ...group, entries: [...entries.values()] };
+    function renderWork(groups, refreshing) {
+      lists.replaceChildren();
+      if (refreshing) lists.append(tag("p", groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…", "meta"));
+      for (const group of groups) {
+        lists.append(tag("h3", group.title));
+        if (group.errors.length && group.entries.length) lists.append(tag("p", "List may be stale. Showing available results.", "meta"));
+        for (const msg of group.errors) lists.append(tag("p", msg, "muted"));
+        for (const i of group.entries) lists.append(row(
+          external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
+          tag("small", (Array.isArray(i.labels) ? i.labels : []).map((label) => typeof label === "string" ? label : label.name).filter((label) => /^p[0-9]\b/i.test(label || "")).join(", "), "meta"),
+          tag("small", [(typeof i.state === "string" ? i.state : i.state?.name || i.state?.category), i.reviewDecision, i.checksState, i.assignees?.map((a) => a.login).join(", ")].filter(Boolean).join(" · "), "meta"),
+        ));
+        if (!group.entries.length && !group.errors.length) lists.append(tag("p", "None open.", "muted"));
+      }
+    }
+    function loadWork() {
+      const issuesAvailable = state.env.capabilities.issues;
+      const readWork = rpcInEnvironment(environmentId);
+      if (issuesAvailable) {
+        Promise.all([projectIssueTotal(p.id, "open", readWork), projectIssueTotal(p.id, "closed", readWork)]).then(([open, closed]) => {
+          if (generation === version) counts.textContent = open + " open · " + closed + " closed";
+        }).catch(() => { if (generation === version) counts.textContent = "Open and closed issue totals unavailable."; });
+      }
+      const previous = (projectWorkCache.get(p.id) || []).filter((group) => issuesAvailable || group.title !== "Issues");
+      renderWork(previous, true);
+      projectWork(p.id, issuesAvailable, readWork).then((groups) => {
+        if (generation !== version) return;
+        const next = groups.map((group) => {
+          if (!group.errors.length) return group;
+          const cached = previous.find((entry) => entry.title === group.title);
+          return { ...group, entries: mergePartialIssues(group.entries, cached?.entries || []) };
+        });
+        projectWorkCache.set(p.id, next);
+        renderWork(next, false);
       });
-      projectWorkCache.set(p.id, next);
-      renderProjectWork(lists, next, false);
-    });
-    c.append(tag("small", "Project cost attribution unavailable."));
+    }
+    loadProject();
   }
 }
+
 function liveWorkspacePath(frame) {
   try {
     const path = frame.contentWindow.location.pathname;
@@ -1378,19 +2266,22 @@ function pairing() {
   );
 }
 let stopShell, shellTimer, shellPause, shellRefreshButton;
-let shellGeneration = 0, shellDirty = false, shellReading = false;
+let shellGeneration = 0, shellDirty = false, shellReading = false, shellBoundaryCheckNeeded = false;
+let pendingDirectGeneration = 0;
 
 function isShellView(view) {
-  return view === "inbox" || view === "projects";
+  return view === "inbox" || view === "projects" || view === "questions";
 }
 
-function shellEditorBusy() {
+function shellEditorBusy(ignoreButton = null) {
   const active = document.activeElement;
   return (
     (content.contains(active) && active?.matches("input, textarea, select")) ||
-    Boolean(content.querySelector("button:disabled")) ||
+    [...content.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton && button.dataset.actionPending === "true") ||
     [...content.querySelectorAll("input, textarea, select")].some((field) =>
-      field.value !== (field.dataset.initialValue ?? field.defaultValue),
+      ["checkbox", "radio"].includes(field.type)
+        ? field.checked !== field.defaultChecked
+        : field.value !== (field.dataset.initialValue ?? field.defaultValue),
     )
   );
 }
@@ -1401,14 +2292,19 @@ function stopShellUpdates() {
   clearTimeout(shellTimer);
   shellTimer = null;
   shellDirty = false;
+  shellBoundaryCheckNeeded = false;
 }
 
 function startShellUpdates(generation) {
+  if (!pageActive) return;
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
     // A full snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
+    shellBoundaryCheckNeeded = true;
+    ++nextBoundaryRead;
+    invalidateNativeQuestions();
     scheduleShellRefresh();
   });
   scheduleShellRefresh();
@@ -1417,33 +2313,40 @@ function startShellUpdates(generation) {
 function shellRefreshBlocked() {
   const paused = shellDirty && shellEditorBusy();
   shellPause.hidden = !paused;
-  shellRefreshButton.hidden = paused;
+  if (shellRefreshButton) shellRefreshButton.hidden = paused;
   return paused;
 }
 
 function scheduleShellRefresh(delay = 500) {
-  if (shellGeneration !== version || !isShellView(scope()[0])) return;
-  if (shellRefreshBlocked() || !shellDirty || shellTimer || shellReading) return;
+  if (!pageActive || shellGeneration !== version || !isShellView(scope()[0])) return;
+  const blocked = shellRefreshBlocked();
+  if ((blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || !shellDirty || shellTimer || shellReading) return;
   shellTimer = setTimeout(async () => {
     shellTimer = null;
-    if (shellGeneration !== version || !isShellView(scope()[0]) || shellRefreshBlocked()) return;
+    if (shellGeneration !== version || !isShellView(scope()[0]) || (shellRefreshBlocked() && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version)) return;
     const generation = version;
+    shellBoundaryCheckNeeded = false;
     shellDirty = false;
     shellReading = true;
+    const ticket = beginBoundaryRead();
+    let next;
     try {
-      const next = await readDesk({ deferQuestions: scope()[0] === "inbox" });
-      if (generation !== version) return;
+      next = await readDesk({ deferQuestions: isShellView(scope()[0]) });
+      if (generation !== version || ticket.id !== nextBoundaryRead) return;
+      if (pendingDirectGeneration === generation || !next || next.env.environmentId !== state?.env.environmentId) {
+        await refresh(next);
+        return;
+      }
       if (shellEditorBusy()) {
         shellDirty = true;
         return;
       }
-      if (!next || next.env.environmentId !== state?.env.environmentId ||
-          next.sequence !== state?.sequence)
-        await refresh(next);
+      if (next.sequence !== state?.sequence) await refresh(next);
     } catch {
       // Keep the current list on a failed background read and retry with a delay.
       if (generation === version) shellDirty = true;
     } finally {
+      endBoundaryRead(ticket, next);
       shellReading = false;
       scheduleShellRefresh(1500);
     }
@@ -1451,34 +2354,98 @@ function scheduleShellRefresh(delay = 500) {
 }
 
 async function refresh(snapshot) {
+  if (snapshot === undefined) invalidateNativeQuestions();
+  boundaryVerified = false;
   const generation = ++version,
     [view, id] = scope();
+  if (snapshot === undefined) pendingDirectGeneration = generation;
+  let directTicket = snapshot === undefined ? beginBoundaryRead() : null;
+  let next;
   if (!isShellView(view)) stopShellUpdates();
+  if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null; }
   navBar(view);
   try {
-    const next = snapshot === undefined
-      ? await readDesk({ deferQuestions: view === "inbox" || view === "questions" })
+    next = snapshot === undefined
+      ? await readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) })
       : snapshot;
     if (generation !== version) return;
+    if (directTicket && directTicket.id !== nextBoundaryRead) {
+      if (isShellView(view)) startShellUpdates(generation);
+      return;
+    }
+    pendingDirectGeneration = 0;
     workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
       stopShellUpdates();
+      clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
       workspacePanel.replaceChildren();
       state = null;
       issueCache = {};
+      inboxDrawers.clear();
+      completedNative = new Map();
+      nativeAccepted = new Map();
+      nativeEvidenceRows = new Map();
+      nativeOutcomeVersion = new Map();
+      nativeOutcomeErrors = new Map();
       projectWorkCache.clear();
+      projectQuestionCache.clear();
+      questionRevalidators.clear();
       navBar(view);
       return pairing();
     }
+    const focusedAccordion = view === "projects" && content.contains(document.activeElement)
+      ? document.activeElement?.closest?.("summary")?.parentElement?.dataset?.dashboardKey : null;
+    const focusedLink = view === "projects" && content.contains(document.activeElement) && document.activeElement?.matches?.("a")
+      ? { href: document.activeElement.getAttribute("href"), text: document.activeElement.textContent } : null;
+    const focusedButton = view === "projects" && content.contains(document.activeElement) && document.activeElement?.matches?.("button")
+      ? { text: document.activeElement.textContent, section: document.activeElement.closest?.("details")?.dataset?.dashboardKey,
+          questionKey: document.activeElement.closest?.("article")?.dataset?.nativeKey } : null;
+    const interrupted = document.activeElement === document.body && interruptedQuestionFocus?.environmentId === next.env.environmentId
+      ? interruptedQuestionFocus : null;
+    const targetQuestion = focusedButton?.questionKey ? { key: focusedButton.questionKey, text: focusedButton.text } : interrupted;
+    pendingQuestionFocus = targetQuestion && next.env.environmentId === state?.env.environmentId
+      ? { generation, key: targetQuestion.key, text: targetQuestion.text } : null;
+    interruptedQuestionFocus = null;
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
+      inboxDrawers.clear();
+      completedNative = new Map();
+      nativeAccepted = new Map();
+      nativeEvidenceRows = new Map();
+      nativeOutcomeVersion = new Map();
+      nativeOutcomeErrors = new Map();
       projectWorkCache.clear();
+      projectQuestionCache.clear();
     }
     const projectIds = new Set(next.projects.map((project) => project.id));
+    for (const previous of state?.projects || []) {
+      if (!projectIds.has(previous.id)) {
+        issueCache.projectDepartedAt ??= new Map();
+        issueCache.projectDepartedAt.set(previous.id, nextIssueEvidence(issueCache));
+      }
+    }
     for (const cachedId of projectWorkCache.keys())
       if (!projectIds.has(cachedId)) projectWorkCache.delete(cachedId);
+    for (const cachedId of projectQuestionCache.keys())
+      if (!projectIds.has(cachedId)) projectQuestionCache.delete(cachedId);
+    for (const map of [issueCache.scopedIssueObservations, issueCache.acceptedEvidence, issueCache.projectEvidenceRows])
+      for (const id of map?.keys() || []) if (!projectIds.has(id)) map.delete(id);
+    for (const [url, detail] of issueCache.detailClosedAt || [])
+      if (!projectIds.has(detail.project)) issueCache.detailClosedAt.delete(url);
+    if (issueCache.queue) {
+      issueCache.queue.entries = issueCache.queue.entries.filter((entry) => projectIds.has(entry.projectId));
+      if (issueCache.queue.baseErrors)
+        issueCache.queue.errors = [...issueCache.queue.baseErrors,
+          ...[...(issueCache.scopedIssueObservations?.values() || [])].flatMap((item) => item.errors)];
+    }
+    syncNativeDepartures(next.threads, state?.threads);
     state = next;
+    boundaryVerified = true;
+    validatedRenderGeneration = generation;
+    questionRevalidators.clear();
+    roleRenderers.clear();
+    if (directTicket) { endBoundaryRead(directTicket, next); directTicket = null; }
     navBar(view);
     content.replaceChildren();
     if (view !== "workspace")
@@ -1493,23 +2460,45 @@ async function refresh(snapshot) {
       shellPause.hidden = true;
       content.append(shellPause);
     }
-    if (view === "questions") return await questionView(id, generation);
-    let issueUpdate;
-    if (state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
-      const cache = issueCache;
-      cache.load ??= ownerIssues()
-        .catch((e) => ({ entries: [], errors: [e.message] }))
-        .finally(() => {
-          cache.load = null;
-        });
-      issueUpdate = cache.load.then((queue) => {
-        if (cache !== issueCache) return;
-        cache.queue = queue;
-        cache.checkedAt = Date.now();
-        if (generation === version) navBar(view);
-      });
+    if (["inbox", "projects", "questions"].includes(view)) {
+      if (view === "inbox") performance.mark("inbox-ready");
+      if (state.loadQuestions)
+        ((load, targetState, epoch, serial, completionRevision, observation) => load()
+          .then((result) => {
+            if (generation !== version || state !== targetState || state.loadQuestions !== load || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified || boundaryReads) return;
+            retireNativeCompletions(result, completionRevision, observation, true);
+            state.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
+            state.questionErrors = result.errors;
+            state.loadQuestions = null;
+            updateQuestionLinks(state.questions);
+            navBar(view);
+          })
+          .catch((error) => {
+            if (generation === version && state === targetState && state.loadQuestions === load && epoch === nextBoundaryRead && serial === nativeCountVersion && boundaryVerified && !boundaryReads) { state.loadQuestions = null; state.questionErrors = [error.message]; navBar(view); feedback(error.message); }
+          }))(state.loadQuestions, state, nextBoundaryRead, nativeCountVersion, nativeCompletionRevision, ++nativeObservation);
     }
-    if (view === "projects") projects(id, generation, issueUpdate);
+    if (view === "questions") {
+      shellRefreshButton = null;
+      startStatusPolling(generation, "questions");
+      startShellUpdates(generation);
+      return await questionView(id, generation);
+    }
+    let issueUpdate;
+    if (view !== "play" && state.env.capabilities.issues && Date.now() - (issueCache.checkedAt ?? 0) > 15000) {
+      issueUpdate = refreshIssueCounts(generation);
+    }
+    if (view === "projects") {
+      projects(id);
+      if (focusedAccordion) {
+        const restored = [...content.querySelectorAll("details")].find((d) => d.dataset.dashboardKey === focusedAccordion);
+        restored?.querySelector("summary")?.focus();
+      } else if (focusedLink) {
+        [...content.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedLink.href && a.textContent === focusedLink.text)?.focus();
+      } else if (focusedButton?.section) {
+        const section = [...content.querySelectorAll("details")].find((d) => d.dataset.dashboardKey === focusedButton.section);
+        [...(section?.querySelectorAll("button") || [])].find((b) => b.textContent === focusedButton.text)?.focus();
+      }
+    }
     else if (view === "workspace") workspace(id);
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {
@@ -1519,33 +2508,37 @@ async function refresh(snapshot) {
           : tag("p", "Play has no configured game address."),
       );
     } else inbox();
-    if (view === "inbox") {
-      performance.mark("inbox-ready");
-      if (state.loadQuestions)
-        state
-          .loadQuestions()
-          .then((questions) => {
-            if (generation !== version) return;
-            state.questions = questions;
-            state.loadQuestions = null;
-            const asking = new Set(questions.map((q) => q.thread.id));
-            for (const a of content.querySelectorAll("[data-question-thread]"))
-              a.hidden = !asking.has(a.dataset.questionThread);
-            navBar(view);
-          })
-          .catch((error) => {
-            if (generation === version) feedback(error.message);
-          });
-    }
     if (view !== "workspace" && view !== "memory") {
-      const button = action("Refresh", refresh);
+      const button = action("Refresh", () => {
+        const current = version;
+        const ticket = beginBoundaryRead();
+        let snapshot;
+        return readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) }).then((next) => {
+          snapshot = next;
+          if (current !== version || ticket.id !== nextBoundaryRead) return;
+          if (!next || next.env.environmentId !== state?.env.environmentId) return refresh(next);
+          if (isShellView(view) && shellEditorBusy(button)) {
+            shellDirty = true;
+            shellRefreshBlocked();
+            return;
+          }
+          return refresh(next);
+        }).finally(() => endBoundaryRead(ticket, snapshot));
+      });
       content.append(row(button));
       if (isShellView(view)) shellRefreshButton = button;
     }
     if (isShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;
+    if (directTicket && directTicket.id !== nextBoundaryRead) {
+      if (isShellView(view)) startShellUpdates(generation);
+      return;
+    }
     stopShellUpdates();
+    clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
+    // Outstanding issue reads belong to the unavailable desk instance.
+    issueCache = {};
     state = null;
     workspacePanel.hidden = true;
     content.hidden = false;
@@ -1558,9 +2551,25 @@ async function refresh(snapshot) {
         external("Open T3", location.origin + "/"),
       ),
     );
+  } finally {
+    if (directTicket) endBoundaryRead(directTicket, next);
   }
 }
 window.addEventListener("hashchange", () => refresh());
+window.addEventListener("pagehide", () => { pageActive = false; ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pageshow", (event) => {
+  pageActive = true;
+  if (!event.persisted) return;
+  if (!state) { refresh(); return; }
+  const generation = version, lifecycle = ++pageLifecycleEpoch;
+  retryBoundary().catch(() => {
+    if (generation === version && lifecycle === pageLifecycleEpoch && pageActive && pendingDirectGeneration === generation) return refresh();
+  }).finally(() => {
+    if (generation !== version || lifecycle !== pageLifecycleEpoch) return;
+    if (isShellView(scope()[0])) startShellUpdates(generation);
+    resumeStatusPolling?.();
+  });
+});
 for (const event of ["input", "change", "focusout"])
   window.addEventListener(event, () => scheduleShellRefresh());
 refresh();

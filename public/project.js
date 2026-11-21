@@ -2,22 +2,53 @@
 import { questionSource, rpc } from "./t3.js";
 
 const prefix = "[Owner decision] ";
-export async function ownerIssues() {
+// Scoped tracker identities are only used when a URL is unavailable.
+export const issueIdentity = (entry) => typeof entry.url === "string" && entry.url
+  ? JSON.stringify(["url", entry.url])
+  : entry.key != null && entry.key !== "" ? JSON.stringify(["tracker", entry.projectId, entry.tracker, entry.host, entry.scope, entry.key]) : entry;
+// A GitHub issue may be returned once per checkout of the same repository.
+// Entries without a usable URL have no safe shared identity.
+export function uniqueIssueEntries(entries) {
+  const seen = new Set();
+  return entries.filter((entry) => {
+    if (typeof entry.url !== "string" || !entry.url) return true;
+    if (seen.has(entry.url)) return false;
+    seen.add(entry.url);
+    return true;
+  });
+}
+export async function ownerIssues(get = rpc) {
   const entries = [],
     errors = [],
-    seen = new Set();
+    seen = new Set(),
+    seenUrls = new Set();
   let cursors;
   do {
-    const page = await rpc("issues.list", {
-      state: "open",
-      limit: 100,
-      ...(cursors ? { cursors } : {}),
-    });
-    entries.push(
-      ...page.entries.filter(
-        (i) => i.tracker === "github" && i.title.startsWith(prefix),
-      ),
-    );
+    let page;
+    try {
+      page = await get("issues.list", {
+        state: "open",
+        limit: 100,
+        ...(cursors ? { cursors } : {}),
+      });
+    } catch (error) {
+      errors.push(error?.message || "GitHub issue listing failed.");
+      break;
+    }
+    for (const issue of page.entries) {
+      if (issue.tracker !== "github" || !issue.title.startsWith(prefix)) continue;
+      // The same issue may occur on multiple cursor pages. Preserve entries
+      // without a usable URL rather than merging unrelated unknown identities.
+      const identity = issueIdentity(issue);
+      if (identity !== issue) {
+        const association = JSON.stringify([issue.projectId, identity]);
+        if (seenUrls.has(association)) continue;
+        seenUrls.add(association);
+      }
+      entries.push(issue);
+    }
+    if (!page.trackers?.some((tracker) => tracker.tracker === "github" && tracker.configured))
+      errors.push("GitHub issue tracker coverage unavailable.");
     errors.push(
       ...page.errors.map((e) => e.message),
       ...page.trackers
@@ -26,8 +57,10 @@ export async function ownerIssues() {
     );
     cursors = page.nextCursors;
     const key = JSON.stringify(cursors);
-    if (cursors && Object.keys(cursors).length && seen.has(key))
-      throw new Error("Issue tracker pagination did not advance.");
+    if (cursors && Object.keys(cursors).length && seen.has(key)) {
+      errors.push("Issue tracker pagination did not advance.");
+      break;
+    }
     seen.add(key);
   } while (cursors && Object.keys(cursors).length);
   return { entries, errors };
@@ -51,7 +84,8 @@ export async function decisionQuestions(projects, supportsIssues, get = rpc) {
         for (const entry of page.entries) {
           if (entry.projectId === project.id && entry.tracker === "github" &&
               entry.state.category === "open" && entry.title.startsWith(prefix)) {
-            entries.set(entry.url, entry);
+            const identity = issueIdentity(entry);
+            entries.set(identity === entry ? Symbol() : identity, entry);
           }
         }
         for (const error of page.errors)
@@ -70,12 +104,12 @@ export async function decisionQuestions(projects, supportsIssues, get = rpc) {
     } catch (error) {
       errors.add(project.title + ": " + error.message);
     }
-    return { entries: [...entries.values()], errors: [...errors] };
+    return { project: project.id, entries: [...entries.values()], errors: [...errors] };
   }));
-  return questionSource(
-    results.flatMap(({ entries }) => entries),
+  return { ...questionSource(
+    uniqueIssueEntries(results.flatMap(({ entries }) => entries)),
     results.flatMap(({ errors }) => errors),
-  );
+  ), projectResults: results };
 }
 
 // The fallback is read-only. GitHub owns filing permissions, author, and time.
@@ -116,8 +150,8 @@ export function ref(issue) {
     key: issue.key,
   };
 }
-export async function issueDecision(issue) {
-  const detail = await rpc("issues.detail", ref(issue));
+export async function issueDecision(issue, get = rpc) {
+  const detail = await get("issues.detail", ref(issue));
   if (!sameIssue(issue, detail) || !detail.title.startsWith(prefix) || detail.state.category !== "open")
     throw new Error("This decision has changed. Refresh Questions.");
   // Dedicated decision issues use the first paragraph for context and optional Markdown task-list choices.
@@ -140,7 +174,7 @@ export function decisionMessage(text, issue) {
     "Owner decision for " + issue.displayKey + " (" + issue.url + ")\n\n" + text
   );
 }
-export async function projectWork(id, issuesAvailable = true) {
+export async function projectWork(id, issuesAvailable = true, get = rpc) {
   const requests = [
     ...(issuesAvailable ? [["Issues", "issues.list"]] : []),
     ["Pull requests", "pullRequests.list"],
@@ -148,24 +182,48 @@ export async function projectWork(id, issuesAvailable = true) {
   return Promise.all(
     requests.map(async ([title, tag]) => {
       try {
-        const page = await rpc(tag, {
+        const page = await get(tag, {
           projectId: id,
           state: "open",
           limit: 25,
         });
+        const missingTrackers = tag === "issues.list" && !page.trackers?.length
+          ? ["Issue tracker coverage unavailable."]
+          : tag === "pullRequests.list" && !page.providers?.length
+          ? ["Pull request provider coverage unavailable."] : [];
         const unavailable = (page.trackers || page.providers || [])
           .filter((p) => !p.configured)
           .map((p) => p.detail || "Account unavailable.");
         return {
           title,
           entries: page.entries.filter((entry) => entry.projectId === id),
-          errors: [...unavailable, ...page.errors.map((e) => e.message)],
+          errors: [...missingTrackers, ...unavailable, ...page.errors.map((e) => e.message)],
         };
       } catch (e) {
         return { title, entries: [], errors: [e.message] };
       }
     }),
   );
+}
+
+// Count each scoped issue once and reject partial, foreign or looping pages.
+export async function projectIssueTotal(projectId, state, get = rpc) {
+  let cursors;
+  const issues = new Set(), seen = new Set();
+  do {
+    const page = await get("issues.list", { projectId, state, limit: 100, ...(cursors ? { cursors } : {}) });
+    if (page.errors?.length || !page.trackers?.length || page.trackers.some((tracker) => !tracker.configured))
+      throw new Error("Issue totals unavailable");
+    for (const entry of page.entries) {
+      if (entry.projectId !== projectId || !entry.url) throw new Error("Unverified issue in totals");
+      issues.add(entry.url);
+    }
+    cursors = page.nextCursors;
+    const key = JSON.stringify(cursors);
+    if (cursors && Object.keys(cursors).length && seen.has(key)) throw new Error("Issue pagination did not advance");
+    seen.add(key);
+  } while (cursors && Object.keys(cursors).length);
+  return issues.size;
 }
 
 // The Coordinator fallback consumes read-only reports through this model.
@@ -178,7 +236,8 @@ export function caughtUp(sources) {
 }
 
 function sameIssue(issue, detail) {
-  return issue.projectId === detail.projectId &&
+  return issue.key != null && issue.key !== "" && detail.key != null && detail.key !== "" &&
+    issue.projectId === detail.projectId &&
     issue.tracker === detail.tracker &&
     issue.host?.toLowerCase() === detail.host?.toLowerCase() &&
     issue.scope?.toLowerCase() === detail.scope?.toLowerCase() &&
@@ -263,8 +322,9 @@ export function questionRows(native, issues, reports, verifiedIssueDetails) {
   for (const entry of native) {
     rows.set(nativeKey(entry.thread.projectId, entry.thread.id, entry.id), { entry, source: "native", reports: [] });
   }
-  for (const entry of issues) {
-    const key = issueReference(entry) ?? JSON.stringify(["issue", entry.projectId, entry.url]);
+  for (const [index, entry] of issues.entries()) {
+    const key = issueReference(entry) ?? JSON.stringify(["issue", entry.projectId, entry.url,
+      entry.host, entry.scope, entry.key != null && entry.key !== "" ? entry.key : index]);
     rows.set(key, { entry, source: "github", reports: [] });
   }
   const linkedFilings = new Set(reports.filter((report) => report.target).map((report) => report.key));

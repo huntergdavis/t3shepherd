@@ -66,6 +66,20 @@ test("failed issue pages retain previously verified rows and scope reads", async
   assert.equal(reports.entries.length, 1);
 });
 
+test("shared repository decisions deduplicate globally without losing scoped results or unknown identities", async () => {
+  const other = { id: "other", title: "Other" };
+  const decisions = await decisionQuestions([project, other], true, async (_tag, payload) => {
+    const shared = issue(1, payload.projectId);
+    const unknown = { ...issue(2, payload.projectId), url: undefined };
+    return { entries: [shared, unknown], trackers: [{ tracker: "github", configured: true }],
+      errors: payload.projectId === "other" ? [{ message: "partial" }] : [], nextCursors: {} };
+  });
+  assert.equal(decisions.entries.length, 3);
+  assert.deepEqual(decisions.projectResults.map((result) => result.entries.length), [2, 2]);
+  assert.equal(decisions.status, "unavailable");
+  assert.match(decisions.errors[0], /partial/);
+});
+
 test("a scoped GitHub tracker confirms empty, while an unconfigured tracker cannot", async () => {
   for (const configured of [true, false]) {
     const decisions = await decisionQuestions([project], true, async () => ({
@@ -94,21 +108,21 @@ test("native source returns approvals and inputs and preserves partial results",
     { ...thread, id: "offline", pendingRuntimeRequest: pending },
     { ...thread, id: "other", projectId: "other", pendingRuntimeRequest: pending },
   ];
-  const queue = await nativeQuestions(threads, "p", async (url) => {
-    assert.doesNotMatch(url, /other$/);
-    if (url.endsWith("/offline")) throw new Error("offline");
+  const queue = await nativeQuestions(threads, "p", async (tag, { threadId }) => {
+    assert.equal(tag, "orchestration.getThreadProjection");
+    assert.notEqual(threadId, "other");
+    if (threadId === "offline") throw new Error("offline");
     return {
-      projection: {
-        thread, turnItems: [],
-        runtimeRequests: [
-          pending,
-          { ...pending, id: "input", kind: "user_input", responseCapability: { type: "live" } },
-          { ...pending, id: "closed", status: "resolved" },
-        ],
-      },
+      thread, turnItems: [],
+      runtimeRequests: [
+        pending,
+        { ...pending, id: "input", kind: "user_input", responseCapability: { type: "live" } },
+        { ...pending, id: "closed", status: "resolved" },
+      ],
     };
   });
   assert.equal(queue.status, "unavailable");
+  assert.deepEqual(queue.verifiedThreads, [thread.id]);
   assert.deepEqual(queue.entries.map(({ id, approval, unverified }) => [id, approval, unverified]), [
     ["input", undefined, undefined], ["request", true, undefined], ["request", true, true],
   ]);
@@ -153,4 +167,24 @@ test("disabled Issues stays unavailable and cannot produce a caught-up queue", a
   assert.equal(decisions.status, "unavailable");
   assert.equal(reports.status, "unavailable");
   assert.equal(caughtUp([questionSource(), decisions, reports]), false);
+});
+
+
+test("project issue totals follow pages, deduplicate, and reject incomplete or foreign data", async () => {
+  const { projectIssueTotal } = await import("../public/project.js");
+  const item = (url, projectId = "p") => ({ url, projectId });
+  const page = (entries, extra = {}) => ({ entries, errors: [], trackers: [{ configured: true }], ...extra });
+  let call = 0;
+  assert.equal(await projectIssueTotal("p", "open", async () => ++call === 1
+    ? page([item("one")], { nextCursors: { github: "next" } }) : page([item("one"), item("two")])), 2);
+  await assert.rejects(projectIssueTotal("p", "open", async () => page([], { errors: [{ message: "offline" }] })));
+  await assert.rejects(projectIssueTotal("p", "open", async () => page([item("foreign", "other")])));
+  await assert.rejects(projectIssueTotal("p", "open", async () => page([], { nextCursors: { github: "same" } })));
+});
+
+
+test("global owner issue count marks an absent GitHub tracker as unavailable", async () => {
+  const { ownerIssues } = await import("../public/project.js");
+  const result = await ownerIssues(async () => ({ entries: [], errors: [], trackers: [], nextCursors: {} }));
+  assert.match(result.errors.join(" "), /GitHub issue tracker coverage unavailable/);
 });
