@@ -892,9 +892,7 @@ async function questionView(project, generation, target = content) {
           const canOpen = () => cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
             sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry) && current.title === entry.title && current.body === entry.body);
-          const canRespond = () => canOpen() &&
-            Boolean(boundCoordinator) && state.desk.roles.filter((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator").length === 1 &&
-            state.desk.roles.some((r) => r.project === entry.projectId && r.role.toLowerCase() === "coordinator" && r.thread === boundCoordinator);
+          const canRespond = () => canOpen() && decisionTargetValid(state, entry.projectId, boundCoordinator);
           const review = action("Review decision", async () => {
             if (!canOpen()) return;
             form.replaceChildren();
@@ -1187,6 +1185,14 @@ function sourceStatus(label, source, retry) {
   return item;
 }
 
+function decisionTargetValid(snapshot, project, threadId) {
+  if (!threadId || !Array.isArray(snapshot?.desk?.roles) || !Array.isArray(snapshot?.threads)) return false;
+  const roles = snapshot.desk.roles.filter((r) => r.project === project && r.role?.toLowerCase() === "coordinator");
+  const threads = snapshot.threads.filter((thread) => thread.id === threadId);
+  return roles.length === 1 && roles[0].thread === threadId && threads.length === 1 &&
+    threads[0].projectId === project && !threads[0].archivedAt;
+}
+
 async function decisionCard(issue, heading, c, generation, onResolved, canRespond, bindCoordinator, canOpen) {
   const cache = issueCache;
   const environmentId = state.env.environmentId;
@@ -1227,6 +1233,10 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   text.placeholder = "Your answer";
   text.setAttribute("aria-label", "Your answer");
   const marker = "<!-- t3shepard-owner-answer -->";
+  if (detail.commentsCursor !== null || !Array.isArray(detail.comments)) {
+    c.append(tag("p", "The full answer history is unavailable. Review this decision in GitHub before continuing.", "meta"));
+    return true;
+  }
   const previous = detail.comments.findLast(
     (m) =>
       detail.viewer &&
@@ -1281,6 +1291,13 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     const requireAuthority = () => {
       if (!canRespond() || epoch !== nextBoundaryRead) throw new Error("Environment verification changed. Review the decision again before continuing.");
     };
+    const verifyTarget = async () => {
+      requireAuthority();
+      const latest = await readDesk({ deferQuestions: true });
+      requireAuthority();
+      if (latest?.env?.environmentId !== environmentId || !decisionTargetValid(latest, issue.projectId, target.thread))
+        throw new Error("The Coordinator thread is no longer active in this project. Refresh and review the decision again.");
+    };
     requireAuthority();
     const answer = recorded ?? text.value.trim();
     if (!answer) throw new Error("Enter an answer.");
@@ -1288,6 +1305,8 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       if (fresh.detail.title !== detail.title || fresh.detail.body !== detail.body)
         throw new Error("This decision changed. Refresh Questions and review it again.");
       const current = fresh.detail;
+      if (current.commentsCursor !== null || !Array.isArray(current.comments))
+        throw new Error("The full answer history is unavailable. Review this decision in GitHub before continuing.");
       const completed = current.states?.find((s) => s.closeReason === "completed") ||
         current.states?.find((s) => s.category === "closed");
       if (!current.viewer || current.viewer !== detail.viewer || !current.viewerPermissions?.comment ||
@@ -1301,6 +1320,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
     const beforeClaim = await issueDecision(issue);
     requireAuthority();
     verifyReviewedContent(beforeClaim);
+    await verifyTarget();
     const key = ref(issue);
     let lease;
     try {
@@ -1328,11 +1348,13 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       const fresh = await issueDecision(issue);
       requireAuthority();
       verifyReviewedContent(fresh);
+      await verifyTarget();
       await api("/desk/api/decision/start", { issue: issue.url, lease, content: reviewedContent });
       requireAuthority();
       const afterStart = await issueDecision(issue);
       requireAuthority();
       const { comment } = verifyReviewedContent(afterStart);
+      await verifyTarget();
       if (!comment) {
         requireAuthority();
         await rpc("issues.comment", {
@@ -1342,6 +1364,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       }
       verifyReviewedContent(await issueDecision(issue));
       requireAuthority();
+      await verifyTarget();
       // T3 deduplicates a command ID. Use the same delivery identity when finishing a recorded decision.
       const bytes = new Uint8Array(
         await crypto.subtle.digest(
@@ -1369,6 +1392,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
       requireAuthority();
       const { completed } = verifyReviewedContent(await issueDecision(issue));
       requireAuthority();
+      await verifyTarget();
       await rpc("issues.setState", { ...key, state: completed.name }, requireAuthority);
       requireAuthority();
       // T3 can briefly return the pre-close list from its tracker cache.
