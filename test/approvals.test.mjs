@@ -1,13 +1,26 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { approvalSnapshot, matchApproval } from "../public/native-approval.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { createApprovals, dispatchOverT3, PER_REQUEST_DECISIONS } from "../approvals.mjs";
+import { APPROVAL_SCHEMA, createApprovals, dispatchOverT3, PER_REQUEST_DECISIONS } from "../approvals.mjs";
 
 for (const decision of ["accept", "decline"]) {
   test(`owner ${decision} verifies the environment on the sending socket`, async (t) => {
     const before = globalThis.WebSocket;
     const sockets = [];
-    let identity;
+    let identity, actualProject = "project";
+    const command = { type: "runtime-request.respond", threadId: "shared-thread", requestId: "shared-request", decision };
+    const request = { id: command.requestId, nodeId: "node", kind: "command", status: "pending",
+      createdAt: "2026-11-21T12:00:00Z", responseCapability: { type: "live", providerSessionId: "provider" } };
+    const card = { type: "approval_request", id: "card", nodeId: request.nodeId, threadId: command.threadId,
+      requestId: request.id, requestKind: request.kind, status: "waiting", prompt: "Original prompt", updatedAt: request.createdAt };
+    const projection = () => ({ thread: { id: command.threadId, projectId: actualProject }, runtimeRequests: [request], turnItems: [card] });
+    const fingerprint = () => createHash("sha256").update(approvalSnapshot(matchApproval(projection(), {
+      threadId: command.threadId, projectId: "project", requestId: request.id,
+    }))).digest("hex");
     t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "fixture" }));
     globalThis.WebSocket = class {
       frames = [];
@@ -17,7 +30,7 @@ for (const decision of ["accept", "decline"]) {
         this.frames.push(frame);
         const value = frame.tag === "server.getConfig"
           ? { environment: { environmentId: identity } }
-          : { sequence: 23 };
+          : frame.tag === "orchestration.getThreadProjection" ? projection() : { sequence: 23 };
         queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
           _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value },
         }) }));
@@ -25,17 +38,34 @@ for (const decision of ["accept", "decline"]) {
       close() { this.closed = true; }
     };
     t.after(() => { globalThis.WebSocket = before; });
-    const command = { type: "runtime-request.respond", threadId: "shared-thread", requestId: "shared-request", decision };
-    const dispatch = () => dispatchOverT3(new URL("http://127.0.0.1:3773"), "fixture-cookie", command, "expected");
+    const reviewed = fingerprint();
+    const dispatch = (snapshot = reviewed) =>
+      dispatchOverT3(new URL("http://127.0.0.1:3773"), "fixture-cookie", command, "expected", "project", snapshot);
     for (identity of ["foreign", undefined]) {
       await assert.rejects(dispatch, /T3 environment changed/);
       assert.deepEqual(sockets.at(-1).frames.map(frame => frame.tag), ["server.getConfig"]);
       assert.equal(sockets.at(-1).closed, true);
     }
     identity = "expected";
+    const reads = ["server.getConfig", "orchestration.getThreadProjection"];
+    actualProject = "replacement";
+    await assert.rejects(dispatch, /no longer active in the reviewed project/);
+    assert.deepEqual(sockets.at(-1).frames.map(frame => frame.tag), reads);
+    actualProject = "project";
+    for (const options of [[], [{ decision: decision === "accept" ? "decline" : "accept" }]]) {
+      card.options = options;
+      await assert.rejects(dispatch(fingerprint()), /card or its choices changed/);
+      assert.deepEqual(sockets.at(-1).frames.map(frame => frame.tag), reads);
+    }
+    card.options = [{ decision }];
+    await assert.rejects(dispatch(), /card or its choices changed/);
+    assert.deepEqual(sockets.at(-1).frames.map(frame => frame.tag), reads);
+    assert.deepEqual(await dispatch(fingerprint()), { sequence: 23 });
+    card.options = undefined;
     assert.deepEqual(await dispatch(), { sequence: 23 });
     assert.deepEqual(sockets.at(-1).frames.map(frame => [frame.tag, frame.payload]),
-      [["server.getConfig", {}], ["orchestration.dispatchCommand", command]]);
+      [["server.getConfig", {}], ["orchestration.getThreadProjection", { threadId: command.threadId }],
+        ["orchestration.dispatchCommand", command]]);
     assert.equal(sockets.at(-1).closed, true);
   });
 }
@@ -77,6 +107,33 @@ const decide = (approvals, over = {}) =>
     ...over,
   });
 
+test("owner audit preserves legacy unknowns and distinguishes verified origins after reopen", async (t) => {
+  const directory = mkdtempSync("/tmp/t3-owner-audit-");
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const file = join(directory, "audit.db");
+  let database = new DatabaseSync(file);
+  database.exec(APPROVAL_SCHEMA.replace(/^  environment_(?:id|verified).*\n/gm, ""));
+  database.exec("INSERT INTO approvals(decided_at,actor,source,decision,outcome) VALUES('old','owner','desk','decline','accepted')");
+  const sent = [];
+  const approvals = createApprovals({ db: database, dispatch: async (command, _cookie, environmentId, _project, _reviewed, verified) => {
+    if (environmentId === "foreign") throw new Error("T3 environment changed");
+    verified();
+    sent.push(command);
+    return { sequence: 3 };
+  } });
+  const a = await decide(approvals, { environmentId: "A" });
+  const b = await decide(approvals, { environmentId: "B", decision: "decline" });
+  const refused = await decide(approvals, { environmentId: "foreign" });
+  assert.equal(refused.outcome, "failed");
+  database.close();
+  database = new DatabaseSync(file);
+  t.after(() => database.close());
+  const rows = database.prepare(`SELECT environment_id,environment_verified,attempt FROM approvals
+    WHERE outcome IN ('accepted', 'failed') ORDER BY id`).all().map(Object.values);
+  assert.deepEqual(rows, [[null, null, null], ["A", 1, a.attempt], ["B", 1, b.attempt], ["foreign", 0, refused.attempt]]);
+  assert.deepEqual(sent.map(command => command.commandId), [a.attempt, b.attempt]);
+});
+
 test("an approval writes its intent row, then one accept dispatch, then the outcome", async (t) => {
   const { approvals, dispatched, rows, rowsAtDispatch } = setup();
   const result = await decide(approvals);
@@ -94,6 +151,7 @@ test("an approval writes its intent row, then one accept dispatch, then the outc
   assert.equal(before.length, 1);
   assert.equal(before[0].outcome, "dispatching");
   assert.equal(before[0].attempt, result.attempt);
+  assert.equal(command.commandId, result.attempt);
   assert.equal(before[0].decision, "accept");
   // Then the outcome row, same attempt, append-only.
   const audit = rows();

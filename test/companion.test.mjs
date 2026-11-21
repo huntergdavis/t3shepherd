@@ -408,7 +408,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const shellReadsBeforeForeignApproval = shellReads;
     for (const decision of ["accept", "decline"]) {
       const wrong = await approval(
-        { threadId: "original", requestId: "r1", decision, expectedEnvironmentId: "other-environment" },
+        { threadId: "original", requestId: "r1", decision, expectedEnvironmentId: "other-environment", expectedProjectId: "p", reviewedCard: "a".repeat(64) },
         { origin },
       );
       assert.equal(wrong.status, 502);

@@ -4,9 +4,10 @@
 // session, server-side, so no new credential exists and no approval can be
 // granted outside a deliberate press. Every attempt - accepted, refused or
 // failed - writes exactly one audit row, so there is no unaudited path here.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { confirmationSequence } from "./public/confirmation.js";
 import { t3SocketRequests } from "./lib/t3-socket.mjs";
+import { approvalSnapshot, canChooseApproval, matchApproval } from "./public/native-approval.js";
 
 // Only per-request decisions. `acceptForSession` and `acceptAlways` are a
 // different decision and must never leave this surface.
@@ -17,6 +18,8 @@ export const APPROVAL_SCHEMA = `CREATE TABLE IF NOT EXISTS approvals (
   decided_at TEXT NOT NULL,
   actor TEXT NOT NULL,
   source TEXT NOT NULL,
+  environment_id TEXT,
+  environment_verified INTEGER,
   project TEXT,
   thread TEXT,
   request TEXT,
@@ -38,18 +41,38 @@ function dispatchError(exit) {
   return null;
 }
 
-export async function dispatchOverT3(t3, cookie, command, environmentId, timeoutMs) {
-  const [receipt] = await t3SocketRequests(t3, cookie, environmentId, [
+export async function dispatchOverT3(t3, cookie, command, environmentId, projectId, reviewedCard, onIdentityVerified) {
+  if (typeof projectId !== "string" || !projectId.trim())
+    throw new Error("The originating T3 project is required.");
+  const [, receipt] = await t3SocketRequests(t3, cookie, environmentId, [
+    {
+      tag: "orchestration.getThreadProjection",
+      payload: { threadId: command.threadId },
+      validate(projection) {
+        const thread = projection?.thread;
+        if (thread?.id !== command.threadId || thread.projectId !== projectId || thread.archivedAt || thread.deletedAt)
+          throw new Error("The approval thread is no longer active in the reviewed project.");
+        const approval = matchApproval(projection, {
+          environmentId, projectId, threadId: command.threadId, requestId: command.requestId,
+        });
+        if (!canChooseApproval(approval, command.decision) ||
+            createHash("sha256").update(approvalSnapshot(approval)).digest("hex") !== reviewedCard)
+          throw new Error("The approval card or its choices changed. Review it again.");
+      },
+    },
     { tag: "orchestration.dispatchCommand", payload: command, rejection: dispatchError },
-  ], timeoutMs);
+  ], { onIdentityVerified });
   return receipt;
 }
 
 export function createApprovals({ db, dispatch, now = () => new Date().toISOString() }) {
   db.exec(APPROVAL_SCHEMA);
+  const columns = new Set(db.prepare("PRAGMA table_info(approvals)").all().map(column => column.name));
+  if (!columns.has("environment_id")) db.exec("ALTER TABLE approvals ADD COLUMN environment_id TEXT");
+  if (!columns.has("environment_verified")) db.exec("ALTER TABLE approvals ADD COLUMN environment_verified INTEGER");
   const insert = db.prepare(
-    `INSERT INTO approvals(decided_at,actor,source,project,thread,request,decision,outcome,attempt,detail)
-     VALUES(?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO approvals(decided_at,actor,source,environment_id,environment_verified,project,thread,request,decision,outcome,attempt,detail)
+     VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
   );
   const record = (row) =>
     Number(
@@ -57,6 +80,8 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         row.decided_at,
         row.actor,
         row.source,
+        row.environmentId ?? null,
+        row.environmentId ? Number(Boolean(row.environmentVerified)) : null,
         row.project ?? null,
         row.thread ?? null,
         row.request ?? null,
@@ -77,11 +102,12 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
     // and `resolveThread` returns the shell thread for its projectId, or null.
     // Both are structural today: the only acting identity is the owner session,
     // which holds every project, so this guard bites on unknown threads only.
-    async decide({ actor, source, cookie, environmentId, threadId, requestId, decision, scope, resolveThread }) {
+    async decide({ actor, source, cookie, environmentId, reviewedCard, threadId, requestId, decision, scope, resolveThread }) {
       const base = {
         decided_at: now(),
         actor,
         source,
+        environmentId: typeof environmentId === "string" && environmentId.trim() ? environmentId : null,
         thread: typeof threadId === "string" ? threadId : null,
         request: typeof requestId === "string" ? requestId : null,
         decision: typeof decision === "string" ? decision : "",
@@ -151,13 +177,16 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
           const result = await dispatch(
             {
               type: "runtime-request.respond",
-              commandId: randomUUID(),
+              commandId: attempt,
               threadId,
               requestId,
               decision,
             },
             cookie,
             environmentId,
+            project,
+            reviewedCard,
+            () => { base.environmentVerified = true; },
           );
           const sequence = confirmationSequence(result);
           if (sequence === null) {

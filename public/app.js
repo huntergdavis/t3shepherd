@@ -514,6 +514,7 @@ function compose(thread) {
 // newer snapshot, so an open conversation and its fetched messages must outlive
 // the re-render without a second read.
 const inboxDrawers = new Map();
+const drawerKey = (thread) => JSON.stringify([thread.projectId, thread.id]);
 
 const relativeTime = (iso) => {
   const then = Date.parse(iso || "");
@@ -662,8 +663,8 @@ function messageItem(m, drawer) {
 }
 
 async function loadMessages(t, drawer) {
-  if (drawer.loading || inboxDrawers.get(t.id) !== drawer || state?.env.environmentId !== drawer.environmentId) return;
-  const current = () => inboxDrawers.get(t.id) === drawer && state?.env.environmentId === drawer.environmentId;
+  if (drawer.loading || inboxDrawers.get(drawerKey(t)) !== drawer || state?.env.environmentId !== drawer.environmentId) return;
+  const current = () => inboxDrawers.get(drawerKey(t)) === drawer && state?.env.environmentId === drawer.environmentId;
   drawer.loading = true;
   drawer.error = null;
   renderDrawer(t, drawer);
@@ -685,8 +686,8 @@ async function loadMessages(t, drawer) {
 }
 
 function toggleDrawer(t, panel, toggle, reply, answer) {
-  if (inboxDrawers.has(t.id)) {
-    inboxDrawers.delete(t.id);
+  if (inboxDrawers.has(drawerKey(t))) {
+    inboxDrawers.delete(drawerKey(t));
     panel.hidden = true;
     toggle.setAttribute("aria-expanded", "false");
     return;
@@ -695,7 +696,7 @@ function toggleDrawer(t, panel, toggle, reply, answer) {
     panel, toggle, reply, answer, environmentId: state.env.environmentId,
     messages: null, error: null, loading: false,
   };
-  inboxDrawers.set(t.id, drawer);
+  inboxDrawers.set(drawerKey(t), drawer);
   panel.hidden = false;
   toggle.setAttribute("aria-expanded", "true");
   renderDrawer(t, drawer);
@@ -731,7 +732,7 @@ function threadRow(t) {
     () =>
       toggleDrawer(t, panel, toggle, reply, answer),
   );
-  const drawer = inboxDrawers.get(t.id);
+  const drawer = inboxDrawers.get(drawerKey(t));
   panel.hidden = !drawer;
   toggle.setAttribute("aria-expanded", drawer ? "true" : "false");
   const actions = row(toggle, link("Open conversation", h("workspace", t.id)));
@@ -758,8 +759,9 @@ function inbox() {
   // The prune runs before the empty-state return, and always against the *full*
   // shell: a filtered membership set would drop every drawer outside the current
   // project, so switching projects would reset open conversations.
-  for (const id of [...inboxDrawers.keys()])
-    if (!state.threads.some((t) => t.id === id)) inboxDrawers.delete(id);
+  const activeDrawers = new Set(state.threads.map(drawerKey));
+  for (const key of inboxDrawers.keys())
+    if (!activeDrawers.has(key)) inboxDrawers.delete(key);
   if (!state.threads.length) {
     content.append(
       tag(
@@ -809,7 +811,7 @@ async function questionView(project, generation, target = content) {
   const cards = new Map();
   const resolvedIssues = new Set();
   const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
-  const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.responseCapability || null, request.fields || []]);
+  const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.thread.projectId, request.responseCapability || null, request.fields || [], request.approvalSnapshot || null]);
   const fieldShape = (request) => JSON.stringify([Boolean(request.approval), request.fields || []]);
   function captureDraft(panel) {
     return new Map([...panel.querySelectorAll("fieldset")].map((box) => [box.dataset.fieldSignature,
@@ -1484,6 +1486,13 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(marker);
   if (q.approval) {
     c.append(tag("h2", "Native approval"));
+    if (q.card?.prompt) c.append(tag("pre", q.card.prompt));
+    if (q.card?.appName) c.append(tag("p", q.card.appName));
+    if (q.card?.reason) c.append(tag("p", q.card.reason));
+    if (q.card?.fullAccessOverride === "ask_rule")
+      c.append(tag("p", "An ask rule requires approval for this action."));
+    if (q.card?.fullAccessOverride === "provider_check")
+      c.append(tag("p", "The provider requires approval for this action."));
     if (q.unverified || q.nativeOnly) {
       // The desk cannot confirm an actionable response capability.
       c.append(link("Review approval in T3", h("workspace", q.thread.id)));
@@ -1504,10 +1513,15 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
         if (!canRespond()) { problem.textContent = "Request is being verified."; return; }
         const epoch = nextBoundaryRead;
         try {
+          const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(q.approvalSnapshot));
+          if (!canRespond() || epoch !== nextBoundaryRead) return;
+          const reviewedCard = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
           const result = await api("/desk/api/approval", {
             threadId: q.thread.id,
             requestId: q.id,
             expectedEnvironmentId: environmentId,
+            expectedProjectId: q.thread.projectId,
+            reviewedCard,
             decision,
           });
           if (!canRespond() || epoch !== nextBoundaryRead) return;
@@ -1528,10 +1542,15 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
           if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
         }
       });
-    const approve = decide("accept", "Approve this request"), deny = decide("decline", "Deny this request");
-    approve.dataset.nativeResponse = deny.dataset.nativeResponse = "true";
+    const controls = q.decisions.map((decision) => {
+      const option = q.card.options?.find(choice => choice.decision === decision);
+      const label = option?.label || (decision === "accept" ? "Approve this request" : "Deny this request");
+      const button = decide(decision, label);
+      button.dataset.nativeResponse = "true";
+      return option?.warning ? row(button, tag("small", option.warning)) : button;
+    });
     c.append(
-      row(approve, deny),
+      row(...controls),
       problem,
       done,
       link("Review approval in T3", h("workspace", q.thread.id)),

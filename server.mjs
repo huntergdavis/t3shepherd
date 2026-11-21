@@ -62,7 +62,7 @@ for (const row of db.prepare("SELECT issue,content FROM decisions WHERE content 
 }
 const approvals = createApprovals({
   db,
-  dispatch: (command, cookie, environmentId) => dispatchOverT3(t3, cookie, command, environmentId),
+  dispatch: (...args) => dispatchOverT3(t3, ...args),
 });
 const rememberProject = db.prepare(
   `INSERT INTO scoped_project_names(environment_id,id,title,repository,canonical) VALUES(?,?,?,?,?)
@@ -70,7 +70,7 @@ const rememberProject = db.prepare(
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "confirmation.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
@@ -254,12 +254,16 @@ async function api(req, res, route) {
     // Owner-facing, per-request only. The acting identity is the owner desk
     // session, so the project-scope guard is structural scaffolding: it bites on
     // unknown threads today and would bind a scoped credential later.
-    const { threadId, requestId, decision, expectedEnvironmentId } = input || {};
+    const { threadId, requestId, decision, expectedEnvironmentId, expectedProjectId, reviewedCard } = input || {};
     let shellPromise;
     const shell = () =>
       (shellPromise ??= (async () => {
         if (typeof expectedEnvironmentId !== "string" || !expectedEnvironmentId.trim())
           throw new Error("The originating T3 environment is required.");
+        if (typeof expectedProjectId !== "string" || !expectedProjectId.trim())
+          throw new Error("The originating T3 project is required.");
+        if (typeof reviewedCard !== "string" || !/^[0-9a-f]{64}$/.test(reviewedCard))
+          throw new Error("Review the current approval card in Questions.");
         if ((await descriptor(true)).environmentId !== expectedEnvironmentId)
           throw new Error("T3 environment changed. Refresh Questions.");
         const { shell } = await readT3Shell(sessionHeaders.cookie, expectedEnvironmentId);
@@ -272,14 +276,18 @@ async function api(req, res, route) {
       source: "desk-approval",
       cookie: sessionHeaders.cookie,
       environmentId: expectedEnvironmentId,
+      reviewedCard,
       threadId,
       requestId,
       decision,
-      scope: async () =>
-        new Set((await shell()).projects.filter((project) => !project.archivedAt).map((project) => project.id)),
+      scope: async () => {
+        const matches = (await shell()).projects.filter(project => project.id === expectedProjectId);
+        return new Set(matches.length === 1 && !matches[0].archivedAt ? [expectedProjectId] : []);
+      },
       resolveThread: async (id) => {
         const matches = shellThreads(await shell()).filter((thread) => thread.id === id);
-        return matches.length === 1 && !matches[0].archivedAt ? matches[0] : null;
+        return matches.length === 1 && matches[0].projectId === expectedProjectId && !matches[0].archivedAt
+          ? matches[0] : null;
       },
     });
     res.statusCode =

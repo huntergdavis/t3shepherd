@@ -1,11 +1,7 @@
+import { matchApproval, offersApprovalDecision } from "../public/native-approval.js";
+
 // The owner credential is sent only to the fixed local T3 service.
 const t3 = new URL("http://127.0.0.1:3773");
-
-export function offersApprovalDecision(options, decision) {
-  return (decision === "accept" || decision === "decline") &&
-    (options === undefined ||
-      (Array.isArray(options) && options.some(option => option?.decision === decision)));
-}
 
 function approvalSocketExchange(url, target, timeoutMs, onApproval) {
   return new Promise((resolve, reject) => {
@@ -73,30 +69,6 @@ function approvalSocketExchange(url, target, timeoutMs, onApproval) {
       }
     };
   });
-}
-
-function matchApproval(projection, { environmentId, projectId, threadId, requestId }) {
-  const thread = projection?.thread;
-  if (thread?.id !== threadId || thread.projectId !== projectId ||
-      thread.archivedAt || thread.deletedAt ||
-      !Array.isArray(projection.runtimeRequests) || !Array.isArray(projection.turnItems))
-    return null;
-  const requests = projection.runtimeRequests.filter((item) => item?.id === requestId);
-  if (requests.length !== 1 || !requests[0].nodeId) return null;
-  const [request] = requests;
-  const cards = projection.turnItems.filter((item) => item?.type === "approval_request" &&
-    item.threadId === threadId && item.requestId === requestId &&
-    item.nodeId === request.nodeId && item.requestKind === request.kind);
-  if (cards.length !== 1 || typeof cards[0].id !== "string" || !cards[0].id) return null;
-  const [card] = cards;
-  return {
-    environmentId, projectId, threadId, requestId, nodeId: request.nodeId, itemId: card.id,
-    kind: request.kind, status: request.status, responseCapability: request.responseCapability,
-    cardStatus: card.status, cardUpdatedAt: card.updatedAt,
-    createdAt: request.createdAt, decision: request.decision,
-    options: card.options,
-    cardContent: JSON.stringify([card.prompt, card.reason, card.appName, card.fullAccessOverride, card.options]),
-  };
 }
 
 function sameApproval(approval, expected) {

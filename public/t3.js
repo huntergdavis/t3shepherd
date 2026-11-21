@@ -1,3 +1,5 @@
+import { approvalKinds, approvalSnapshot, canChooseApproval, matchApproval } from "./native-approval.js";
+
 export const DESK_FETCH_ABORT_MS = 15000;
 // Give nativeQuestions time after the fetch abort to report per-thread errors
 // and retain unverified rows before the desk uses its source backstop.
@@ -256,10 +258,6 @@ export function questionSource(entries = [], errors = []) {
   };
 }
 
-const approvalKinds = new Set([
-  "command", "file-read", "file-change", "mcp-elicitation", "permission",
-]);
-
 export async function nativeQuestions(threads, project, get, includeThreads = new Set()) {
   const results = await Promise.all(
     threads.filter((thread) =>
@@ -281,8 +279,13 @@ export async function nativeQuestions(threads, project, get, includeThreads = ne
             ...requestsFor(thread, projection),
             ...projection.runtimeRequests
               .filter((r) => r.status === "pending" && approvalKinds.has(r.kind))
-              .map((r) => ({ thread, id: r.id, approval: true, createdAt: r.createdAt,
-                responseCapability: r.responseCapability, nativeOnly: !actionableCapability(r.responseCapability) })),
+              .map((r) => {
+                const card = matchApproval(projection, { projectId: thread.projectId, threadId: thread.id, requestId: r.id });
+                const decisions = ["accept", "decline"].filter((decision) => canChooseApproval(card, decision));
+                return { thread, id: r.id, approval: true, createdAt: r.createdAt,
+                  responseCapability: r.responseCapability, nativeOnly: !decisions.length,
+                  card, decisions, approvalSnapshot: card ? approvalSnapshot(card) : null };
+              }),
           ],
         };
       } catch (error) {

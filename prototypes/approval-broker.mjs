@@ -1,9 +1,8 @@
 // Local broker core. Role registration is procedural, and the caller is unverified.
 import { randomUUID } from "node:crypto";
 import { confirmationSequence } from "../public/confirmation.js";
-import { offersApprovalDecision } from "./approval-t3-adapter.mjs";
+import { approvalKinds, offersApprovalDecision } from "../public/native-approval.js";
 
-const approvalKinds = new Set(["command", "file-read", "file-change", "mcp-elicitation", "permission"]);
 const identifier = (value) => typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value;
 
 const workerRoles = new Set(["worker", "writer", "researcher", "reviewer", "reviewer 1", "reviewer 2"]);
