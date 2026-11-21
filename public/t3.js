@@ -55,8 +55,9 @@ function issueListError(cause) {
   }
 }
 
-export async function rpc(tag, payload) {
+export async function rpc(tag, payload, { isCurrent = () => true } = {}) {
   const url = await rpcSocketUrl();
+  if (!isCurrent()) throw new Error("The desk environment changed.");
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     const timer = setTimeout(
@@ -70,10 +71,12 @@ export async function rpc(tag, payload) {
       if (error) reject(error);
       else resolve(value);
     }
-    ws.onopen = () =>
+    ws.onopen = () => {
+      if (!isCurrent()) return finish(new Error("The desk environment changed."));
       ws.send(
         JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }),
       );
+    };
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
@@ -180,11 +183,11 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
   };
 }
 
-export const dispatch = (command) =>
+export const dispatch = (command, options) =>
   rpc("orchestration.dispatchCommand", {
     commandId: crypto.randomUUID(),
     ...command,
-  });
+  }, options);
 export async function respondToQuestion(threadId, requestId, answers) {
   // The public command routes by thread and request. T3 translates live
   // replies to the provider session and handles message replies internally.

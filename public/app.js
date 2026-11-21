@@ -22,6 +22,7 @@ const content = document.querySelector("#content"),
   notice = document.querySelector("#notice");
 let state,
   version = 0,
+  environmentLifetime = 0,
   agentNamesRequest = 0,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
@@ -1203,6 +1204,10 @@ function projects(selected, generation, issueUpdate) {
     if (missing.length && modelSelection) {
       c.append(
         action("Set up missing team roles", async () => {
+          const lifetime = environmentLifetime;
+          const environmentId = state.env.environmentId;
+          const isCurrent = () => lifetime === environmentLifetime && state?.env.environmentId === environmentId;
+          const ensureCurrent = () => { if (!isCurrent()) throw new Error("The desk environment changed."); };
           for (const role of missing) {
             const seed = await crypto.subtle.digest(
               "SHA-256",
@@ -1213,6 +1218,7 @@ function projects(selected, generation, issueUpdate) {
               Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
                 x.toString(16).padStart(2, "0"),
               ).join("");
+            ensureCurrent();
             const prior = state.threads.find((t) => t.id === id);
             if (!prior)
               await dispatch({
@@ -1228,9 +1234,11 @@ function projects(selected, generation, issueUpdate) {
                 interactionMode: "default",
                 branch: null,
                 worktreePath: null,
-              });
+              }, { isCurrent });
+            ensureCurrent();
             await api("/desk/api/role", { project: p.id, role, thread: id });
           }
+          ensureCurrent();
           await refresh();
         }),
       );
@@ -1542,6 +1550,7 @@ let workspaceInvalidated = false;
 function invalidateWorkspaceOnBootstrap(generation, paired, env) {
   if (generation !== version) return generation;
   if (!paired || (state && env?.environmentId !== state.env.environmentId)) {
+    environmentLifetime++;
     workspacePanel.replaceChildren();
     workspacePanel.hidden = true;
     workspaceInvalidated = true;
@@ -1553,7 +1562,7 @@ function invalidateWorkspaceOnBootstrap(generation, paired, env) {
     generation = ++version;
     shellGeneration = generation;
     content.hidden = false;
-    content.replaceChildren(tag("p", "Revalidating desk connection…"));
+    content.replaceChildren(tag("p", "Revalidating desk connection…"), action("Retry", refresh));
     navBar(scope()[0]);
   }
   return generation;
@@ -1661,6 +1670,7 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
     workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
+      environmentLifetime++;
       stopShellUpdates();
       workspacePanel.replaceChildren();
       state = null;
@@ -1673,6 +1683,7 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
     }
     const sameEnvironment = state && next.env.environmentId === state.env.environmentId;
     if (!sameEnvironment) {
+      environmentLifetime++;
       workspacePanel.replaceChildren();
       seenLanes.clear();
       inboxDrawers.clear();
@@ -1761,6 +1772,7 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
   } catch (error) {
     if (generation !== version) return;
     stopShellUpdates();
+    environmentLifetime++;
     workspacePanel.replaceChildren();
     state = null;
     workspacePanel.hidden = true;

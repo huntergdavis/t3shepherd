@@ -1787,7 +1787,7 @@ const laneThread = (over = {}) => ({
   ...over,
 });
 
-async function mountLanes(t, { route = "#inbox", threads, identities = laneIdentities } = {}) {
+async function mountLanes(t, { route = "#inbox", threads, identities = laneIdentities, reply = pullRequestsExit } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const fetches = [];
   let sequence = 1;
@@ -1795,7 +1795,7 @@ async function mountLanes(t, { route = "#inbox", threads, identities = laneIdent
   let paired = true, ticketStatus = 200, bootstrapStatus = 200, projectionFailure = false, postUnpaired = false;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
-  const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length] });
+  const { sockets } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length], reply });
   const calls = [];
   t.mock.method(globalThis, "fetch", async (path, options = {}) => {
     fetches.push(path);
@@ -2174,6 +2174,48 @@ test("agent-name bootstrap invalidates hidden workspace before failed question p
   assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
   assert.equal(view.workspace.querySelector("iframe"), null);
   assert.equal(view.workspace.querySelector("#workspace-external"), null);
+  const retry = findControl(view.content, "Retry");
+  assert.ok(retry, "the revalidation view offers an explicit retry");
+  thread.pendingRuntimeRequest = null;
+  await retry.onclick();
+  assert.doesNotMatch(view.text(), /Revalidating desk connection/);
+  assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
+});
+
+test("team setup does not assign a role after its environment is retired", async (t) => {
+  const receipt = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const thread = laneThread();
+  const view = await mountLanes(t, {
+    route: "#projects/project", threads: [thread],
+    reply(request) {
+      if (request.tag === "orchestration.dispatchCommand") { started.resolve(); return receipt.promise; }
+      return pullRequestsExit(request);
+    },
+  });
+  const setup = findControl(view.content, "Set up missing team roles");
+  const pending = setup.onclick();
+  try {
+    await started.promise;
+    assert.ok(view.sockets.some((socket) => socket.sent.some((item) => item.tag === "orchestration.dispatchCommand")));
+    thread.pendingRuntimeRequest = { requestId: "pending" };
+    view.failProjection();
+    view.switchEnvironment("new-env");
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    assert.match(view.text(), /Revalidating desk connection/);
+    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
+    await pending;
+    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 0);
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
+  } finally {
+    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
+    await pending;
+  }
 });
 
 test("agent-name unpaired POST clears hidden workspace without relying on follow-up GET", async (t) => {
