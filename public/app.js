@@ -598,7 +598,7 @@ async function questionView(project, generation, target = content) {
         if (source === "native") {
           panel.dataset.nativeKey = key;
           const shape = requestShape(entry);
-          const canRespond = () => generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
+          const canRespond = () => cards.get(key)?.panel === panel && generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
             sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified && requestShape(current) === shape && (!current.nativeOnly && (current.approval || current.fields?.length)));
           nativeQuestionCard(entry, panel, () => answerRecorded(entry), canRespond);
           restoreDraft(panel, draft);
@@ -1142,7 +1142,7 @@ function projects(selected) {
     try {
       const next = await api("/desk/api/status");
       if (generation !== version || request !== statusSequence || scope()[0] !== "projects") return;
-      if (!next.environmentId || next.environmentId !== state.env.environmentId) {
+      if (typeof next.environmentId !== "string" || !next.environmentId.trim() || next.environmentId !== state.env.environmentId) {
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
         ++nextBoundaryRead;
@@ -1153,7 +1153,16 @@ function projects(selected) {
       updateHost(next.host);
       for (const [dir, nodes] of usageNodes)
         for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
-    } catch { /* Keep the last sample and its timestamp visible. */ }
+    } catch (error) {
+      if (generation === version && request === statusSequence && scope()[0] === "projects" && [401, 403, 503].includes(error.status)) {
+        shellDirty = true;
+        shellBoundaryCheckNeeded = true;
+        ++nextBoundaryRead;
+        invalidateNativeQuestions();
+        scheduleShellRefresh();
+      }
+      // Keep the last sample and its timestamp visible on other failures.
+    }
   }, 15000);
   const providers = accordion("providers", "Providers", true);
   const providerGrid = tag("div", "", "provider-grid");
@@ -1699,17 +1708,24 @@ function scheduleShellRefresh(delay = 500) {
 }
 
 async function refresh(snapshot) {
+  if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
   const generation = ++version,
     [view, id] = scope();
+  let directTicket = snapshot === undefined ? beginBoundaryRead() : null;
+  let next;
   if (!isShellView(view)) stopShellUpdates();
   if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; }
   navBar(view);
   try {
-    const next = snapshot === undefined
+    next = snapshot === undefined
       ? await readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) })
       : snapshot;
     if (generation !== version) return;
+    if (directTicket && directTicket.id !== nextBoundaryRead) {
+      if (isShellView(view)) startShellUpdates(generation);
+      return;
+    }
     workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
@@ -1750,6 +1766,7 @@ async function refresh(snapshot) {
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();
+    if (directTicket) { endBoundaryRead(directTicket, next); directTicket = null; }
     navBar(view);
     content.replaceChildren();
     if (view !== "workspace")
@@ -1843,6 +1860,10 @@ async function refresh(snapshot) {
     if (isShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;
+    if (directTicket && directTicket.id !== nextBoundaryRead) {
+      if (isShellView(view)) startShellUpdates(generation);
+      return;
+    }
     stopShellUpdates();
     state = null;
     workspacePanel.hidden = true;
@@ -1856,6 +1877,8 @@ async function refresh(snapshot) {
         external("Open T3", location.origin + "/"),
       ),
     );
+  } finally {
+    if (directTicket) endBoundaryRead(directTicket, next);
   }
 }
 window.addEventListener("hashchange", () => refresh());

@@ -276,6 +276,8 @@ export async function nativeQuestions(threads, project, get = api) {
 export async function readDesk({ deferQuestions = false } = {}) {
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
   if (!paired) return null;
+  if (typeof env?.environmentId !== "string" || !env.environmentId.trim())
+    throw new Error("T3 environment identity is unavailable.");
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");
   const threads = shell.threads.filter((t) => !t.archivedAt);

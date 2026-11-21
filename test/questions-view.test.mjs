@@ -112,7 +112,7 @@ test("Questions shows a non-owner approval and distinguishes disabled Issues fro
     if (route === "/desk/api/bootstrap") {
       return Response.json({
         paired: true,
-        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles: [] },
         shell: {
           projects: [{ id: "project", title: "Project" }],
@@ -191,7 +191,7 @@ async function mountDecisionIssues(
     httpReads.push(route);
     if (route === "/desk/api/bootstrap") return Response.json({
       paired: true,
-      env: { orchestrationProtocolVersion: 2, capabilities: { issues: true } },
+      env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: true } },
       desk: { roles: [{ project: "project", role: "Coordinator", thread: "bound" }] },
       shell: { projects: [{ id: "project", title: "Project" }], threads },
     });
@@ -1042,7 +1042,7 @@ async function mountNativeTimeout(t, fetchProjection) {
     if (route === "/desk/api/bootstrap") {
       return Response.json({
         paired: true,
-        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles: [] },
         shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
       });
@@ -1201,6 +1201,117 @@ test("generic OpenCode exposes only its Go-specific windows in the Go card", asy
   await settle();
   assert.match(view.text(), /Go weekly: 43% used · providers: opencode-go/);
   assert.doesNotMatch(view.text(), /Other: 9%/);
+});
+
+test("direct refresh cannot commit a bootstrap superseded by a shell signal before debounce", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, captureBoundaryAtStart: true, holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep";
+  hold = true;
+  const direct = view.refresh();
+  await settle();
+  assert.equal(submit.disabled, true, "direct boundary read disables the visible action");
+  view.switchEnvironment("B");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  hold = false;
+  held.resolve();
+  await direct;
+  await settle();
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  await view.tick(500);
+  await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(draft), false, "successor boundary installs B");
+});
+
+test("a superseded direct bootstrap failure cannot replace the newer shell reconciliation", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? held.promise : undefined });
+  hold = true;
+  const direct = view.refresh();
+  await settle();
+  view.switchEnvironment("B");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  hold = false;
+  held.reject(new Error("old request failed"));
+  await direct;
+  assert.doesNotMatch(view.text(), /Desk unavailable/);
+  await view.tick(500);
+  await settle();
+  assert.match(view.text(), /Fixture project/);
+});
+
+test("missing or whitespace-only environment identity cannot render actionable controls", async (t) => {
+  const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request });
+  const old = findControl(view.content, "Approve this request");
+  view.switchEnvironment("  ");
+  await view.refresh();
+  assert.match(view.text(), /environment identity is unavailable/i);
+  await old.onclick();
+  assert.equal(view.approvalRequests.length, 0);
+});
+
+for (const code of [401, 403, 503]) {
+  test(`latest status ${code} invalidates authority and schedules reconciliation`, async (t) => {
+    const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
+    const status = Promise.withResolvers();
+    const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request, getStatus: () => status.promise });
+    const approve = findControl(view.content, "Approve this request");
+    await view.tick(15000);
+    status.resolve(Response.json({ error: "boundary unavailable" }, { status: code }));
+    await settle();
+    assert.equal(approve.disabled, true);
+    assert.match(view.text(), /Environment not verified/);
+    await approve.onclick();
+    assert.equal(view.approvalRequests.length, 0);
+    view.switchEnvironment("B");
+    await view.tick(500);
+    await settle();
+    assert.equal(view.content.querySelectorAll("button").includes(approve), false);
+  });
+}
+
+test("older failing status cannot invalidate a newer valid status", async (t) => {
+  const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const queue = [first, second];
+  const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request, getStatus: () => queue.shift().promise });
+  const approve = findControl(view.content, "Approve this request");
+  await view.tick(15000);
+  await view.tick(15000);
+  second.resolve(Response.json({ environmentId: "fixture", host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+  await settle();
+  first.resolve(Response.json({ error: "old" }, { status: 401 }));
+  await settle();
+  assert.equal(approve.disabled, false);
+});
+
+test("a removed request card handler cannot revive when the same schema returns", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let question = "Before?";
+  const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question }] }] } }),
+  });
+  const old = findControl(view.content, "Submit answer");
+  view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+  question = "After?";
+  await findControl(view.content, "Refresh Questions").onclick();
+  question = "Before?";
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.notEqual(findControl(view.content, "Submit answer"), old);
+  await old.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
 });
 
 test("shell invalidation supersedes a held boundary read before debounce and stays fail-closed", async (t) => {
@@ -1716,7 +1827,7 @@ async function mountApproval(t, { respond } = {}) {
     if (route === "/desk/api/bootstrap")
       return Response.json({
         paired: true,
-        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles: [] },
         shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
       });
