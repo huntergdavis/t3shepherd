@@ -4372,3 +4372,26 @@ test("late global before partial shared reopen",async t=>{
  for(const id of ["project","other"]){closed=id==="project";const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
  gate.resolve(pg([]));await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
 });
+
+test("additional repeated partial global URL-less known key",async t=>{
+ const a={...decisionIssue(88,"Only pending decision"),url:undefined};
+ let reads=0;
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>projectId==="project"?(reads++,pg([{...a}],[{message:"partial tracker"}])):pg([]),getScopedDetail:()=>a});
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ await findControl(v.content,"Refresh Questions").onclick();await settle();await settle();
+ assert.ok(reads>=2);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+test("additional two projects same missing URL key",async t=>{
+ const a={...decisionIssue(88,"A closed"),url:undefined},b={...a,projectId:"other",title:"[Owner decision] B open"};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a]:[b]),getScopedDetail:({projectId})=>projectId==="project"?{...a,state:{category:"closed"}}:b});
+ assert.match(v.text(v.content),/B open/);assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("independent partial repeat of identified URL-less issue",async t=>{
+ let now=Date.now(), phase=0; t.mock.method(Date,"now",()=>now);
+ const a={...decisionIssue(93,"URL-less stable tracker key"),url:undefined};
+ const v=await mountShellList(t,"#projects",undefined,{getWork:projectWorkPage,getGlobalWork:()=>pg([{...a}],phase?[{message:"partial"}]:[])});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ now+=16001;phase=1;await v.refresh();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});

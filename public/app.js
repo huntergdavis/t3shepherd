@@ -114,8 +114,7 @@ function retainKnownIssues(cache, queue, projectResults, startedEvidence) {
   ];
   for (const entry of known) {
     if (complete.has(entry.projectId)) continue;
-    if (entry.url && queue.entries.some((item) => item.projectId === entry.projectId && item.url === entry.url)) continue;
-    if (!entry.url && queue.entries.includes(entry)) continue;
+    if (queue.entries.some((item) => item.projectId === entry.projectId && issueIdentity(item) === issueIdentity(entry))) continue;
     queue.entries.push(entry);
   }
 }
