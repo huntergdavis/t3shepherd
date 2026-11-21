@@ -1207,14 +1207,14 @@ function startStatusPolling(generation, view, update = () => {}) {
       }
       update(next);
     } catch (error) {
-      if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view && [401, 403, 503].includes(error.status)) {
+      if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view) {
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
         ++nextBoundaryRead;
         invalidateNativeQuestions();
         if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
       }
-      // Keep the last sample and its timestamp visible on other failures.
+      // Keep the last telemetry sample visible while authority is revalidated.
     }
   }, 15000);
   hostTimer?.unref?.();
@@ -1425,7 +1425,7 @@ function projects(selected) {
                 branch: null,
                 worktreePath: null,
               });
-            await api("/desk/api/role", { project: p.id, role, thread: id });
+            await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true });
           }
           await refresh();
         }),
@@ -1981,7 +1981,7 @@ async function refresh(snapshot) {
   }
 }
 window.addEventListener("hashchange", () => refresh());
-window.addEventListener("pagehide", () => { clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pagehide", () => { ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
 window.addEventListener("pageshow", (event) => { if (event.persisted) refresh(); });
 for (const event of ["input", "change", "focusout"])
   window.addEventListener(event, () => scheduleShellRefresh());

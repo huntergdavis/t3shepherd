@@ -295,6 +295,8 @@ async function api(req, res, route) {
   if (route === "role") {
     const { project, thread } = input;
     const role = typeof input.role === "string" ? input.role.trim() : "";
+    if (input.ifVacant !== undefined && typeof input.ifVacant !== "boolean")
+      fail(400, "Invalid role assignment mode.");
     if (
       ![project, role, thread].every(
         (s) => typeof s === "string" && s.trim().length && s.length < 200,
@@ -314,6 +316,12 @@ async function api(req, res, route) {
       fail(400, "Choose an active thread in this project.");
     db.exec("BEGIN IMMEDIATE");
     try {
+      if (input.ifVacant && db.prepare(
+        "SELECT 1 FROM bindings WHERE project=? AND lower(role)=lower(?) AND until IS NULL",
+      ).get(project, role)) {
+        db.exec("COMMIT");
+        return json(res, { saved: false });
+      }
       const occupied = db
         .prepare(
           "SELECT project,role FROM bindings WHERE thread=? AND until IS NULL",

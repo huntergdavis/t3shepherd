@@ -32,6 +32,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let envId = "pilot-environment";
   let workspaceRoot = "/nonexistent-project-a";
   let switchDuringShell = false;
+  let delayedRoleLookup = null;
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -69,7 +70,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       return;
     }
     if (req.url.startsWith("/api/orchestration/threads/")) {
-      res.end(JSON.stringify({ projection: { thread: { projectId: "p" } } }));
+      const reply = () => res.end(JSON.stringify({ projection: { thread: { projectId: "p" } } }));
+      if (req.url.endsWith("/late") && delayedRoleLookup) {
+        delayedRoleLookup.started.resolve();
+        delayedRoleLookup.release.promise.then(reply);
+      } else reply();
       return;
     }
     res.writeHead(200, {
@@ -122,7 +127,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       403,
     );
-    async function bind(role, thread, from = origin) {
+    async function bind(role, thread, from = origin, ifVacant) {
       return fetch(origin + "/desk/api/role", {
         method: "POST",
         headers: {
@@ -130,7 +135,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
           "content-type": "application/json",
           origin: from,
         },
-        body: JSON.stringify({ role, thread, project: "p" }),
+        body: JSON.stringify({ role, thread, project: "p", ...(ifVacant === undefined ? {} : { ifVacant }) }),
       });
     }
     assert.equal(
@@ -140,6 +145,9 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.equal((await bind("Coordinator", "original")).status, 200);
     assert.equal((await bind("Reviewer 1", "original")).status, 409);
     assert.equal((await bind("coordinator", "replacement")).status, 200);
+    const skipped = await bind("Coordinator", "original", origin, true);
+    assert.equal(skipped.status, 200);
+    assert.deepEqual(await skipped.json(), { saved: false });
     const state = await (
       await fetch(origin + "/desk/api/status", {
         headers: { cookie: "paired" },
@@ -148,6 +156,17 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(state.roles, [
       { role: "coordinator", project: "p", thread: "replacement" },
     ]);
+    const inserted = await bind("Reviewer 1", "original", origin, true);
+    assert.equal(inserted.status, 200);
+    assert.deepEqual(await inserted.json(), { saved: true });
+    delayedRoleLookup = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+    const delayed = bind("Researcher", "late", origin, true);
+    await delayedRoleLookup.started.promise;
+    assert.equal((await bind("researcher", "rival")).status, 200);
+    delayedRoleLookup.release.resolve();
+    assert.deepEqual(await (await delayed).json(), { saved: false });
+    const afterRace = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.deepEqual(afterRace.roles.find((r) => r.role.toLowerCase() === "researcher"), { role: "researcher", project: "p", thread: "rival" });
     assert.equal(
       (
         await fetch(origin + "/desk/api/bootstrap", {
