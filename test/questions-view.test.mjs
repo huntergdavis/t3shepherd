@@ -1968,6 +1968,41 @@ test("workspace updates its current lane in place and closes its shell subscript
   assert.ok(stream.closed, "leaving Workspace closes its subscription");
 });
 
+for (const hidden of [false, true]) {
+  test(`environment reconnect discards ${hidden ? "hidden" : "open"} generic workspace frame`, async (t) => {
+    const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
+    const oldFrame = view.workspace.querySelector("iframe");
+    const oldLink = view.workspace.querySelector("#workspace-external");
+    oldFrame.contentWindow.location.pathname = "/fixture/coordinator";
+    oldFrame.listeners.get("load")();
+    assert.equal(oldLink.href, "http://desk.test/fixture/coordinator");
+    if (hidden) {
+      view.href.hash = "#projects";
+      await view.refresh();
+    }
+    view.switchEnvironment("new-env");
+    const stream = view.sockets.findLast((socket) => !socket.closed &&
+      socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    if (hidden) {
+      assert.equal(view.workspace.querySelector("iframe"), null, "hidden old frame is removed on environment change");
+      view.href.hash = "#workspace";
+      await view.refresh();
+    }
+    const frame = view.workspace.querySelector("iframe");
+    const link = view.workspace.querySelector("#workspace-external");
+    assert.notEqual(frame, oldFrame);
+    assert.notEqual(link, oldLink);
+    assert.deepEqual(frame.srcAssignments, ["/"]);
+    assert.equal(link.href, "http://desk.test/");
+    assert.doesNotMatch(view.text(view.workspace), /Pilot Pi/);
+  });
+}
+
 test("workspace suppresses lane identity until a requested navigation commits or cancels", async (t) => {
   const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
   const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });

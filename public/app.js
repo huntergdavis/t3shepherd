@@ -1628,6 +1628,7 @@ async function refresh(snapshot, { preserveWorkspace = false } = {}) {
     }
     const sameEnvironment = state && next.env.environmentId === state.env.environmentId;
     if (!sameEnvironment) {
+      workspacePanel.replaceChildren();
       seenLanes.clear();
       inboxDrawers.clear();
       issueCache = {};
