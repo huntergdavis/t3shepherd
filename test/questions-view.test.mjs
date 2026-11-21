@@ -4268,3 +4268,16 @@ test("global answer keeps a known sibling omitted by partial list", async t=>{
  assert.doesNotMatch(v.text(v.content),/Answer this/);
  assert.match(v.text(v.nav),/Questions \(1\+\)/);
 });
+test("independent same GitHub issue in two project checkouts",async t=>{
+ const a=decisionIssue(713,"Shared repository decision"),b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("shared repository expand second project changes badge",async t=>{
+ const a=decisionIssue(713,"Shared repository decision"),b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ const panel=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:other");panel.open=true;panel.emit("toggle");await settle();await settle();
+ assert.match(v.text(v.content),/Shared repository decision/);assert.match(v.text(v.nav),/Questions \(1\)/);
+});

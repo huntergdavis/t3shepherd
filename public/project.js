@@ -2,6 +2,17 @@
 import { questionSource, rpc } from "./t3.js";
 
 const prefix = "[Owner decision] ";
+// A GitHub issue may be returned once per checkout of the same repository.
+// Entries without a usable URL have no safe shared identity.
+export function uniqueIssueEntries(entries) {
+  const seen = new Set();
+  return entries.filter((entry) => {
+    if (typeof entry.url !== "string" || !entry.url) return true;
+    if (seen.has(entry.url)) return false;
+    seen.add(entry.url);
+    return true;
+  });
+}
 export async function ownerIssues(get = rpc) {
   const entries = [],
     errors = [],
@@ -67,7 +78,7 @@ export async function decisionQuestions(projects, supportsIssues, get = rpc) {
         for (const entry of page.entries) {
           if (entry.projectId === project.id && entry.tracker === "github" &&
               entry.state.category === "open" && entry.title.startsWith(prefix)) {
-            entries.set(entry.url, entry);
+            entries.set(typeof entry.url === "string" && entry.url ? entry.url : Symbol(), entry);
           }
         }
         for (const error of page.errors)
@@ -89,7 +100,7 @@ export async function decisionQuestions(projects, supportsIssues, get = rpc) {
     return { project: project.id, entries: [...entries.values()], errors: [...errors] };
   }));
   return { ...questionSource(
-    results.flatMap(({ entries }) => entries),
+    uniqueIssueEntries(results.flatMap(({ entries }) => entries)),
     results.flatMap(({ errors }) => errors),
   ), projectResults: results };
 }

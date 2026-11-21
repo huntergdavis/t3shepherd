@@ -66,6 +66,20 @@ test("failed issue pages retain previously verified rows and scope reads", async
   assert.equal(reports.entries.length, 1);
 });
 
+test("shared repository decisions deduplicate globally without losing scoped results or unknown identities", async () => {
+  const other = { id: "other", title: "Other" };
+  const decisions = await decisionQuestions([project, other], true, async (_tag, payload) => {
+    const shared = issue(1, payload.projectId);
+    const unknown = { ...issue(2, payload.projectId), url: undefined };
+    return { entries: [shared, unknown], trackers: [{ tracker: "github", configured: true }],
+      errors: payload.projectId === "other" ? [{ message: "partial" }] : [], nextCursors: {} };
+  });
+  assert.equal(decisions.entries.length, 3);
+  assert.deepEqual(decisions.projectResults.map((result) => result.entries.length), [2, 2]);
+  assert.equal(decisions.status, "unavailable");
+  assert.match(decisions.errors[0], /partial/);
+});
+
 test("a scoped GitHub tracker confirms empty, while an unconfigured tracker cannot", async () => {
   for (const configured of [true, false]) {
     const decisions = await decisionQuestions([project], true, async () => ({

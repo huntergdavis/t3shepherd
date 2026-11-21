@@ -10,6 +10,7 @@ import {
   projectIssueTotal,
   questionRows,
   ref,
+  uniqueIssueEntries,
 } from "./project.js";
 import {
   api, dispatch, nativeQuestions, questionSource,
@@ -319,7 +320,7 @@ function countLabel(project) {
   const native = state.questions.filter(
     (q) => !project || q.thread.projectId === project,
   ).length;
-  const known = native + issueQuestions(project).length;
+  const known = native + (project ? issueQuestions(project) : uniqueIssueEntries(issueQuestions())).length;
   if (state.questionErrors?.length) return known ? known + "+" : "?";
   if (!state.env.capabilities.issues) return known ? known + "+" : "…";
   return !issueCache.queue || issueCache.queue.errors.length
