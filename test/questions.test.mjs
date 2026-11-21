@@ -109,6 +109,7 @@ test("native source returns approvals and inputs and preserves partial results",
     };
   });
   assert.equal(queue.status, "unavailable");
+  assert.deepEqual(queue.verifiedThreads, [thread.id]);
   assert.deepEqual(queue.entries.map(({ id, approval, unverified }) => [id, approval, unverified]), [
     ["input", undefined, undefined], ["request", true, undefined], ["request", true, true],
   ]);

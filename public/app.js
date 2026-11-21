@@ -27,9 +27,29 @@ let state,
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {};
 let nativeCountVersion = 0;
-let completedNative = new Set();
+let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map();
 const nativeKey = (request) => JSON.stringify([request.thread.id, request.id]);
+function retireNativeCompletions(result, startedRevision, observation) {
+  const verified = new Set(result.verifiedThreads || []);
+  const present = new Set(result.entries.filter((entry) => !entry.unverified).map(nativeKey));
+  for (const [key, revision] of completedNative)
+    if (revision <= startedRevision && verified.has(JSON.parse(key)[0]) && observation >= (nativeAccepted.get(JSON.parse(key)[0]) ?? 0) && !present.has(key)) completedNative.delete(key);
+  for (const thread of verified) nativeAccepted.set(thread, Math.max(observation, nativeAccepted.get(thread) ?? 0));
+}
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
+const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
+function retireIssueCompletions(cache, queue, projects, startedEvidence) {
+  if (queue.errors.length) return;
+  cache.acceptedEvidence ??= new Map();
+  const covered = projects || new Set([...(cache.completedAt?.values() || [])].map((item) => item.project));
+  for (const [url, completion] of cache.completedAt || []) {
+    if (covered.has(completion.project) && completion.evidence <= startedEvidence && startedEvidence >= (cache.acceptedEvidence.get(completion.project) ?? 0) && !queue.entries.some((entry) => entry.url === url)) {
+      cache.completed.delete(url);
+      cache.completedAt.delete(url);
+    }
+  }
+  for (const project of covered) cache.acceptedEvidence.set(project, Math.max(startedEvidence, cache.acceptedEvidence.get(project) ?? 0));
+}
 const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
@@ -79,9 +99,6 @@ function endBoundaryRead(ticket, next) {
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
   state.desk.roles = candidate.next.desk.roles;
   state.threads = candidate.next.threads;
-  const pendingKeys = new Set(state.threads.filter((thread) => thread.pendingRuntimeRequest)
-    .map((thread) => JSON.stringify([thread.id, thread.pendingRuntimeRequest.id])));
-  for (const key of completedNative) if (!pendingKeys.has(key)) completedNative.delete(key);
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   reconcileNativeCounts(candidate.next.threads);
@@ -89,12 +106,15 @@ function endBoundaryRead(ticket, next) {
 }
 function reconcileNativeCounts(threads) {
   const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
+  const completionRevision = nativeCompletionRevision;
+  const observation = ++nativeObservation;
   const promise = nativeQuestions(threads);
   const pending = () => promise;
   targetState.loadQuestions = pending;
   navBar(scope()[0]);
   promise.then((result) => {
     if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
+    retireNativeCompletions(result, completionRevision, observation);
     targetState.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
     targetState.questionErrors = result.errors;
     targetState.loadQuestions = null;
@@ -121,16 +141,16 @@ function refreshIssueCounts(generation) {
   const cache = issueCache;
   if (!cache.load) {
     const revision = nextIssueRevision(cache);
+    const evidence = nextIssueEvidence(cache);
     const load = ownerIssues().catch((e) => ({ entries: [], errors: [e.message] }))
-      .then((queue) => ({ queue, revision }))
+      .then((queue) => ({ queue, revision, evidence }))
       .finally(() => { if (cache.load === load) cache.load = null; });
     cache.load = load;
   }
-  return cache.load.then(({ queue, revision }) => {
+  return cache.load.then(({ queue, revision, evidence }) => {
     if (cache !== issueCache || cache.revision !== revision || !pageActive) return;
+    retireIssueCompletions(cache, queue, null, evidence);
     cache.queue = { ...queue, entries: queue.entries.filter((entry) => !cache.completed?.has(entry.url)) };
-    if (!queue.errors.length) for (const url of cache.completed || [])
-      if (!queue.entries.some((entry) => entry.url === url)) cache.completed.delete(url);
     cache.checkedAt = Date.now();
     if (generation === version) navBar(scope()[0]);
   });
@@ -589,7 +609,6 @@ async function questionView(project, generation, target = content) {
   target.append(status, entries, empty, row(action("Refresh Questions", () => target === content ? refresh() : Promise.all([loadNative(), loadIssues()]))));
   const cards = new Map();
   const resolvedIssues = new Set();
-  const answeredRequests = new Set();
   const requestKey = (request) => JSON.stringify([request.thread.id, request.id]);
   const requestShape = (request) => JSON.stringify([Boolean(request.approval), Boolean(request.nativeOnly), request.responseCapability || null, request.fields || []]);
   const fieldShape = (request) => JSON.stringify([Boolean(request.approval), request.fields || []]);
@@ -753,6 +772,8 @@ async function questionView(project, generation, target = content) {
     nextIssueRevision(cache);
     cache.completed ??= new Set();
     cache.completed.add(issue.url);
+    cache.completedAt ??= new Map();
+    cache.completedAt.set(issue.url, { project: issue.projectId, evidence: nextIssueEvidence(cache) });
     cache.load = null;
     if (cache.queue) cache.queue = { ...cache.queue, entries: cache.queue.entries.filter((entry) => entry.url !== issue.url) };
     for (const key of ["issues", "coordinator"]) {
@@ -770,11 +791,10 @@ async function questionView(project, generation, target = content) {
 
   async function answerRecorded(request) {
     if (generation !== version) return;
-    answeredRequests.add(requestKey(request));
-    completedNative.add(nativeKey(request));
+    completedNative.set(nativeKey(request), ++nativeCompletionRevision);
     ++nativeCountVersion;
     state.questions = state.questions.filter((entry) => !completedNative.has(nativeKey(entry)));
-    const remaining = sources.native.entries.filter((entry) => !answeredRequests.has(requestKey(entry)));
+    const remaining = sources.native.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
     sources.native = questionSource(remaining, sources.native.errors);
     reconcileNativeCounts(state.threads);
     render();
@@ -789,6 +809,8 @@ async function questionView(project, generation, target = content) {
   questionRevalidators.add({ invalidate: invalidateNative, revalidate: (latestThreads) => { latestVerifiedThreads = latestThreads; return loadNative(); } });
   async function loadNative(latestThreads = latestVerifiedThreads) {
     const load = ++nativeLoad;
+    const completionRevision = nativeCompletionRevision;
+    const observation = ++nativeObservation;
     if (!project && target === content) ++nativeCountVersion;
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
@@ -803,8 +825,9 @@ async function questionView(project, generation, target = content) {
     const queue = await Promise.race([nativeQuestions(latestThreads, project), timeout])
       .finally(() => clearTimeout(timer));
     if (generation !== version || load !== nativeLoad) return;
+    retireNativeCompletions(queue, completionRevision, observation);
     sources.native = questionSource(
-      queue.entries.filter((entry) => !answeredRequests.has(requestKey(entry)) && !completedNative.has(nativeKey(entry))),
+      queue.entries.filter((entry) => !completedNative.has(nativeKey(entry))),
       queue.errors,
     );
     if (!project && target === content) {
@@ -817,12 +840,15 @@ async function questionView(project, generation, target = content) {
   async function loadIssues() {
     const load = ++issueLoad;
     if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
+    const cache = issueCache, startedEvidence = nextIssueEvidence(cache);
     sources.issues = loadingQuestions(sources.issues.entries);
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
     const queue = await decisionQuestions(selected, env.capabilities.issues);
-    if (generation !== version || load !== issueLoad) return;
+    if (generation !== version || load !== issueLoad || cache !== issueCache) return;
+    retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
+    for (const url of resolvedIssues) if (!cache.completed?.has(url)) resolvedIssues.delete(url);
     sources.issues = questionSource(
       queue.entries.filter((entry) => !resolvedIssues.has(entry.url) && !issueCache.completed?.has(entry.url)),
       queue.errors,
@@ -1936,7 +1962,8 @@ async function refresh(snapshot) {
       workspacePanel.replaceChildren();
       state = null;
       issueCache = {};
-      completedNative = new Set();
+      completedNative = new Map();
+      nativeAccepted = new Map();
       projectWorkCache.clear();
       projectQuestionCache.clear();
       questionRevalidators.clear();
@@ -1958,7 +1985,8 @@ async function refresh(snapshot) {
     interruptedQuestionFocus = null;
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
-      completedNative = new Set();
+      completedNative = new Map();
+      nativeAccepted = new Map();
       projectWorkCache.clear();
       projectQuestionCache.clear();
     }

@@ -531,10 +531,13 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
 
 async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdBootstrap, holdComment, holdTicket, persistClaims, route } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
+  const issues = [issue];
   const writes = [];
   const claims = [];
+  const listErrors = [];
   let saved;
-  const view = await mountDecisionIssues(t, [issue], {
+  const view = await mountDecisionIssues(t, issues, {
+    listErrors,
     holdBootstrap,
     holdTicket,
     route,
@@ -573,7 +576,7 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   await findControl(view.content, "Review decision").onclick();
   const textarea = [...view.content.descendants()].find((node) => node.tag === "textarea");
   textarea.value = "Current answer";
-  return { ...view, claims, writes, textarea };
+  return { ...view, claims, writes, textarea, issues, issue, listErrors };
 }
 
 for (const [stage, ticketNumber, sent] of [["comment", 2, []], ["dispatch", 3, ["issues.comment"]], ["close", 4, ["issues.comment", "orchestration.dispatchCommand"]]]) {
@@ -721,6 +724,25 @@ test("global Questions badge updates when a decision is completed", async (t) =>
   assert.match(view.text(view.nav), /Questions \(1\)/);
   await findControl(view.content, "Submit answer").onclick();
   assert.match(view.text(view.nav), /Questions \(0\)/);
+});
+
+test("a verified GitHub absence retires the completion filter so a later reopen appears", async (t) => {
+  const view = await mountDecisionAnswer(t, { route: "#questions" });
+  await findControl(view.content, "Submit answer").onclick();
+  view.issues.splice(0);
+  view.listErrors.push({ message: "partial tracker" });
+  await findControl(view.content, "Refresh Questions").onclick();
+  view.issues.push(view.issue);
+  view.listErrors.splice(0);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.doesNotMatch(view.text(view.nav), /Questions \(1\)/);
+  view.issues.splice(0);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(view.nav), /Questions \(0\)/);
+  view.issues.push(view.issue);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.ok(view.card("Decision answer"));
 });
 
 test("a rejected GitHub comment keeps the decision row with a persistent error", async (t) => {
@@ -1172,6 +1194,36 @@ test("nested decision completion invalidates older issue counts and preserves ot
   view.href.hash = "#play";
   await view.refresh(); await settle();
   assert.match(view.text(view.nav), /Questions \(1\)/);
+});
+
+test("a new shell summary cannot resurrect a completed request still present in a stale projection", async (t) => {
+  const q = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const q2 = { ...q, id: "q2" };
+  let requests = [q];
+  let fail = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: q, decisionFixture: decisionIssue(1, "Unused"),
+    getProjection: (projection) => { if (fail) throw new Error("projection unavailable"); return Response.json({ projection: { ...projection, runtimeRequests: requests, turnItems: requests.map((request) => ({ type: "user_input_request", requestId: request.id, questions: [{ id: "answer", question: request.id === "q" ? "Question one?" : "Question two?" }] })) } }); },
+  });
+  view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer").value = "yes";
+  await findControl(view.content, "Submit answer").onclick();
+  requests = [q, q2]; view.setPending(q2);
+  view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator").value = "dirty";
+  view.advance(2, false); view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500); await settle(); await settle();
+  assert.match(view.text(), /Question two\?/);
+  assert.doesNotMatch(view.text(), /Question one\?/);
+  assert.doesNotMatch(view.text(view.nav), /Questions \(2/);
+  fail = true;
+  await findControl(view.content, "Refresh Questions").onclick();
+  fail = false;
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.doesNotMatch(view.text(), /Question one\?/);
+  requests = [q2];
+  await findControl(view.content, "Refresh Questions").onclick();
+  requests = [q, q2];
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(), /Question one\?/);
 });
 
 test("nested native answer removes its request from the global badge", async (t) => {
