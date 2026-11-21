@@ -46,6 +46,40 @@ const bindings = [
 const capability = { type: "live", providerSessionId: "disposable-provider" };
 const pending = { ...target, kind: "command", status: "pending", responseCapability: capability };
 
+test("conditional transport receives the exact observed decision context", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const options = [{ decision: "decline", label: "No" }];
+  let observed;
+  const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter: {
+    environmentBoundDispatch: true,
+    async readPending() { return { ...pending, nodeId: "node-1", itemId: "card-1", options }; },
+    async dispatch(command, context) { observed = { command, context }; return { sequence: 1 }; },
+  }});
+  assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "dispatch-recorded");
+  assert.deepEqual(observed.context, { environmentId: target.environmentId, projectId: target.projectId,
+    threadId: target.threadId, requestId: target.requestId, nodeId: "node-1", itemId: "card-1",
+    providerSessionId: capability.providerSessionId, options, decision: "decline" });
+  assert.notEqual(observed.context.options, options);
+});
+
+test("conditional transport receives the validated snapshot even if role lookup mutates the source card", async t => {
+  const db = new DatabaseSync(":memory:"); t.after(() => db.close());
+  const card = { ...pending, nodeId: "node-1", options: [{ decision: "decline" }] };
+  let reads = 0, received;
+  const broker = createApprovalPrototype({ db, readRoles() {
+    if (++reads === 2) card.options[0].decision = "accept";
+    return bindings;
+  }, adapter: {
+    environmentBoundDispatch: true,
+    async readPending() { return card; },
+    async dispatch(_command, context) { received = context; return { sequence: 1 }; },
+  }});
+  assert.equal((await broker.respond({ ...target, decision: "decline" })).outcome, "dispatch-recorded");
+  assert.deepEqual(received.options, [{ decision: "decline" }]);
+  assert.equal(card.options[0].decision, "accept");
+});
+
 function fixture(t, overrides = {}) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
@@ -227,49 +261,73 @@ test("the local command relays only approval data to a disposable broker", async
   }
 });
 
-test("the loopback adapter verifies projection but refuses unbound dispatch", async (t) => {
+function nativeApprovalFixture(t) {
   const cookie = "disposable-cookie";
+  const card = {
+    id: "card", type: "approval_request", status: "waiting", threadId: target.threadId,
+    requestId: target.requestId, requestKind: "command", nodeId: "node",
+  };
+  const fixture = {
+    environmentId: target.environmentId,
+    projection: {
+      thread: { id: target.threadId, projectId: target.projectId },
+      runtimeRequests: [{ ...pending, id: target.requestId, nodeId: "node" }],
+      turnItems: [card],
+    },
+    dropProjection: false,
+  };
   const requests = [];
   const frames = [];
-  t.mock.method(globalThis, "fetch", async (url, options) => {
-    requests.push(url.pathname);
-    assert.equal(url.origin, "http://127.0.0.1:3773");
-    assert.equal(options.headers.cookie, cookie);
-    if (url.pathname === "/.well-known/t3/environment") return Response.json({ environmentId: target.environmentId });
-    if (url.pathname === "/api/orchestration/threads/thread") return Response.json({
-      projection: {
-        thread: { id: target.threadId, projectId: target.projectId },
-        runtimeRequests: [{ id: "unrelated", status: "pending" }, { ...pending, id: target.requestId, nodeId: "node" }],
-        turnItems: [{
-          type: "approval_request", threadId: target.threadId, requestId: target.requestId,
-          requestKind: "command", nodeId: "node",
-        }],
-      },
-    });
-    assert.equal(url.pathname, "/api/auth/websocket-ticket/rpc");
-    return Response.json({ ticket: "disposable-ticket" });
-  });
+  const sockets = [];
   const originalSocket = globalThis.WebSocket;
   t.after(() => { globalThis.WebSocket = originalSocket; });
   globalThis.WebSocket = class {
-    constructor() { queueMicrotask(() => this.onopen()); }
+    constructor(url) {
+      assert.equal(url.origin, "ws://127.0.0.1:3773");
+      assert.equal(url.searchParams.get("wsTicket"), "disposable-ticket");
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
     send(message) {
-      frames.push(JSON.parse(message));
-      queueMicrotask(() => this.onmessage({ data: JSON.stringify({
-        _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: { sequence: 6 } },
+      const frame = JSON.parse(message);
+      frames.push({ socket: this, frame });
+      if (fixture.dropProjection && frame.tag === "orchestration.getThreadProjection") {
+        queueMicrotask(() => this.onclose?.());
+        return;
+      }
+      const value = frame.tag === "server.getConfig"
+        ? { environment: { environmentId: fixture.environmentId } } : fixture.projection;
+      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
+        _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value },
       }) }));
     }
-    close() {}
+    close() { this.closed = true; }
   };
+  const adapter = localT3ApprovalAdapter({ cookie, request: async (url, options) => {
+    requests.push(url.pathname);
+    assert.equal(url.origin, "http://127.0.0.1:3773");
+    assert.equal(options.headers.cookie, cookie);
+    assert.equal(options.method, "POST");
+    assert.equal(url.pathname, "/api/auth/websocket-ticket/rpc");
+    return Response.json({ ticket: "disposable-ticket" });
+  }});
+  return { adapter, fixture, requests, frames, sockets, card, cookie };
+}
+
+test("the loopback adapter verifies environment and approval card on the same native socket", async (t) => {
+  const { adapter, requests, frames, sockets, cookie } = nativeApprovalFixture(t);
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter: localT3ApprovalAdapter({ cookie }) });
+  const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
   const result = await broker.respond({ ...target, decision: "decline" });
   assert.equal(result.outcome, "environment-binding-unavailable");
-  assert.deepEqual(requests, [
-    "/.well-known/t3/environment", "/api/orchestration/threads/thread", "/.well-known/t3/environment",
+  assert.deepEqual(requests, ["/api/auth/websocket-ticket/rpc"]);
+  assert.deepEqual(frames.map(({ frame }) => [frame.tag, frame.payload]), [
+    ["server.getConfig", {}], ["orchestration.getThreadProjection", { threadId: target.threadId }],
   ]);
-  assert.deepEqual(frames, []);
+  assert.equal(sockets.length, 1);
+  assert.ok(frames.every(({ socket }) => socket === sockets[0]));
+  assert.equal(sockets[0].closed, true);
   assert.equal(await broker.observeDelivery(result.attempt), "unverified");
   assert.ok(!JSON.stringify(db.prepare("SELECT * FROM prototype_approval_audit").all()).includes(cookie));
 });
@@ -390,10 +448,7 @@ test("disposable broker shuts down, preserves active sockets and recovers stale 
 test("only the exact native approval item's options can authorize a decision before a durable claim", async (t) => {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const exact = {
-    type: "approval_request", threadId: target.threadId, requestId: target.requestId,
-    requestKind: "command", nodeId: "node",
-  };
+  const { adapter, fixture, frames, card: exact } = nativeApprovalFixture(t);
   const allow = { decision: "accept", label: "Approve" };
   const decline = { decision: "decline", label: "Decline" };
   const unrelated = [
@@ -401,52 +456,38 @@ test("only the exact native approval item's options can authorize a decision bef
     { ...exact, requestId: "different-request", options: [allow] },
     { ...exact, threadId: "different-thread", options: [allow] },
   ];
-  let approvalItems = unrelated;
-  const calls = [];
-  const adapter = localT3ApprovalAdapter({
-    cookie: "disposable-cookie",
-    request: async (url) => Response.json(url.pathname === "/.well-known/t3/environment" ?
-      { environmentId: target.environmentId } : {
-        projection: {
-          thread: { id: target.threadId, projectId: target.projectId },
-          runtimeRequests: [{ ...pending, id: target.requestId, nodeId: "node" }],
-          turnItems: approvalItems,
-        },
-      }),
-    dispatch: async (_url, _cookie, command) => { calls.push(command); return { sequence: 7 }; },
-  });
+  fixture.projection.turnItems = unrelated;
   const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
   const respond = (decision) => broker.respond({ ...target, decision });
   const outcomes = () => db.prepare("SELECT outcome FROM prototype_approval_audit ORDER BY id").all()
     .map(({ outcome }) => outcome);
 
   assert.equal((await respond("accept")).outcome, "not-actionable");
-  approvalItems = [...unrelated, exact, exact];
+  fixture.projection.turnItems = [...unrelated, exact, exact];
   assert.equal((await respond("accept")).outcome, "not-actionable");
-  approvalItems = [...unrelated, { ...exact, options: [] }];
+  fixture.projection.turnItems = [...unrelated, { ...exact, options: [] }];
   assert.equal((await respond("accept")).outcome, "decision-unavailable");
   assert.equal((await respond("decline")).outcome, "decision-unavailable");
-  approvalItems = [...unrelated, { ...exact, options: [decline] }];
+  fixture.projection.turnItems = [...unrelated, { ...exact, options: [decline] }];
   assert.equal((await respond("accept")).outcome, "decision-unavailable");
-  assert.deepEqual(calls, []);
   assert.deepEqual(outcomes(), [
     "not-actionable", "not-actionable", "decision-unavailable", "decision-unavailable", "decision-unavailable",
   ]);
   assert.equal((await respond("decline")).outcome, "environment-binding-unavailable");
-  assert.deepEqual(calls, []);
+  assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
+  assert.ok(!outcomes().includes("claimed"));
 });
 
-test("loopback preflight rejects a descriptor change around a projection", async () => {
-  let reads = 0;
-  const adapter = localT3ApprovalAdapter({ cookie: "fixture", request: async (url) => {
-    if (url.pathname === "/.well-known/t3/environment")
-      return Response.json({ environmentId: ++reads === 1 ? "A" : "B" });
-    return Response.json({ projection: { thread: { id: target.threadId, projectId: target.projectId },
-      runtimeRequests: [{ ...pending, id: target.requestId, nodeId: "n" }],
-      turnItems: [{ type: "approval_request", threadId: target.threadId, requestId: target.requestId,
-        requestKind: "command", nodeId: "n" }] } });
-  }});
+test("loopback preflight refuses shared IDs on a foreign socket and never reconnects after a loss", async (t) => {
+  const { adapter, fixture, frames, sockets } = nativeApprovalFixture(t);
+  fixture.environmentId = "foreign";
   assert.equal(await adapter.readPending(target), null);
+  assert.deepEqual(frames.map(({ frame }) => frame.tag), ["server.getConfig"]);
+  fixture.environmentId = target.environmentId;
+  fixture.dropProjection = true;
+  await assert.rejects(adapter.readPending(target), /could not verify/);
+  assert.equal(sockets.length, 2);
+  assert.ok(sockets.every(socket => socket.closed));
   await assert.rejects(adapter.dispatch({}), /Environment-bound dispatch unavailable/);
 });
 

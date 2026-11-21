@@ -81,7 +81,10 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
 
       let pending;
       try {
-        pending = await adapter.readPending({ environmentId, projectId, threadId, requestId });
+        const observation = await adapter.readPending({ environmentId, projectId, threadId, requestId });
+        // Own a snapshot: an adapter or role lookup must not mutate the card
+        // between choice validation and handing it to a conditional transport.
+        pending = observation == null ? null : structuredClone(observation);
       } catch {
         return record("preflight-unavailable");
       }
@@ -109,6 +112,15 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
       try {
         const result = await adapter.dispatch({
           type: "runtime-request.respond", commandId: attempt, threadId, requestId, decision,
+        }, {
+          // A conditional transport needs the exact observed authority context;
+          // native runtime-request.respond itself does not carry these fields.
+          environmentId, projectId, threadId, requestId,
+          nodeId: pending.nodeId ?? null,
+          itemId: pending.itemId ?? null,
+          providerSessionId: pending.responseCapability.providerSessionId,
+          options: pending.options === undefined ? undefined : structuredClone(pending.options),
+          decision,
         });
         const sequence = confirmationSequence(result);
         if (sequence !== null) return record("dispatch-recorded", attempt, sequence);
