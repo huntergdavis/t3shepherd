@@ -96,7 +96,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   installBoundWebSocket(upstream, () => ({
     environment: { environmentId: backend.noEnvironment ? undefined : backend.id, orchestrationProtocolVersion: 2, capabilities: {} },
     settings: { providerInstances: backend.instances ?? { shared: { driver: "pi", displayName: backend.name } } },
-    shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot", marker: backend.id, repositoryIdentity: { displayName: "test/pilot", canonicalKey: "github.com/test/pilot" } }], threads: [{ id: "t", projectId: "p", providerInstanceId: backend.providerId ?? "shared" }] },
+    shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot", marker: backend.id, repositoryIdentity: { displayName: "test/pilot", canonicalKey: "github.com/test/pilot" } }], threads: [{ id: "t", projectId: "p", providerInstanceId: Object.hasOwn(backend, "providerId") ? backend.providerId : "shared" }] },
     gate: backend.gate,
     onConfig: backend.onConfig,
   }));
@@ -220,7 +220,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     descriptorHook = null;
     const invalidEntries = [null, [], { driver: 17 }, { driver: "" }, { driver: "bad slug" },
       { driver: "a".repeat(65) }, { driver: "pi", displayName: 17 }, { driver: "pi", displayName: " " },
-      { driver: "pi", accentColor: [] }, { driver: "pi", enabled: "yes" }];
+      { driver: "pi", accentColor: [] }, { driver: "pi", enabled: "yes" },
+      { driver: "pi", environment: 42 }, { driver: "pi", environment: [null] },
+      { driver: "pi", environment: [{ name: "1BAD", value: "" }] },
+      { driver: "pi", environment: [{ name: "A".repeat(129), value: "" }] },
+      { driver: "pi", environment: [{ name: "TOKEN", value: 42 }] },
+      { driver: "pi", environment: [{ name: "TOKEN", sensitive: "yes" }] },
+      { driver: "pi", environment: [{ name: "TOKEN", valueRedacted: "yes" }] },
+      { driver: "pi", environment: [{ name: "TOKEN", secret: { provider: "bad slug", reference: "path" } }] },
+      { driver: "pi", environment: [{ name: "TOKEN", secret: { provider: "ok", reference: "bad\npath" } }] }];
     for (const invalid of invalidEntries) {
       backend = { id: "environment-B", instances: { shared: invalid } };
       const get = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
@@ -231,7 +239,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       });
       assert.equal(post.status, 503);
     }
-    for (const providerId of [17, "bad slug", "x".repeat(65)]) {
+    for (const providerId of [undefined, null, 17, "bad slug", "x".repeat(65)]) {
       backend = { id: "environment-B", providerId };
       assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 503);
       assert.equal((await fetch(origin + "/desk/api/bootstrap", {
@@ -244,6 +252,16 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const absent = await getBootstrap();
     assert.equal(absent.env.environmentId, "environment-B");
     assert.deepEqual(absent.desk.identities, {}, "a missing referenced instance remains an honest fallback");
+    backend = { id: "environment-B", instances: { shared: { driver: "pi", displayName: "Named", config: 42, environment: [
+      { name: "_TOKEN", value: "", sensitive: true, valueRedacted: true, secret: { provider: "1password", reference: "vault/item" } },
+      { name: "PLAIN" },
+    ] } } };
+    const valid = await getBootstrap();
+    assert.equal(valid.desk.identities.shared.displayName, "Named");
+    assert.doesNotMatch(JSON.stringify(valid.desk.identities), /vault|TOKEN|config/);
+    assert.equal((await fetch(origin + "/desk/api/bootstrap", {
+      method: "POST", headers: { cookie: "paired", origin, "content-type": "application/json" }, body: JSON.stringify({ refresh: true }),
+    })).status, 200);
     backend = { id: envId, name: "Agent A" };
     await getBootstrap();
     for (const method of ["GET", "POST"]) {

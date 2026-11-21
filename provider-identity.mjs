@@ -1,11 +1,27 @@
 // Read the shell, environment and filtered identities from one T3 connection.
 
+function validSecretReference(secret) {
+  return secret && typeof secret === "object" && !Array.isArray(secret) &&
+    typeof secret.provider === "string" && secret.provider.length <= 64 && /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(secret.provider) &&
+    typeof secret.reference === "string" && secret.reference.trim().length > 0 && secret.reference.length <= 1024 && !/[\r\n]/.test(secret.reference);
+}
+
+function validProviderEnvironment(environment) {
+  return Array.isArray(environment) && environment.every((item) =>
+    item && typeof item === "object" && !Array.isArray(item) &&
+    typeof item.name === "string" && item.name.length <= 128 && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(item.name) &&
+    (item.value === undefined || typeof item.value === "string") &&
+    (item.sensitive === undefined || typeof item.sensitive === "boolean") &&
+    (item.valueRedacted === undefined || typeof item.valueRedacted === "boolean") &&
+    (item.secret === undefined || validSecretReference(item.secret))
+  );
+}
+
 function project(settings, threads) {
   const instances = settings.providerInstances;
   const entries = Object.create(null);
   for (const thread of threads) {
     const id = thread.providerInstanceId;
-    if (id === undefined || id === null) continue;
     if (typeof id !== "string" || id.length > 64 || !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(id))
       throw new Error("T3 provider identity cannot be verified.");
     if (!Object.hasOwn(instances, id)) continue;
@@ -16,7 +32,8 @@ function project(settings, threads) {
         typeof value.driver !== "string" || value.driver.length > 64 || !/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(value.driver) ||
         (value.displayName !== undefined && (typeof value.displayName !== "string" || !value.displayName.trim())) ||
         (value.accentColor !== undefined && (typeof value.accentColor !== "string" || !value.accentColor.trim())) ||
-        (value.enabled !== undefined && typeof value.enabled !== "boolean"))
+        (value.enabled !== undefined && typeof value.enabled !== "boolean") ||
+        (value.environment !== undefined && !validProviderEnvironment(value.environment)))
       throw new Error("T3 provider identity cannot be verified.");
     entries[id] = {
       id,
