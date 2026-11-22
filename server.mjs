@@ -10,6 +10,9 @@ import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 
+import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
+import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
+
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
 const origins = new Set([
@@ -40,8 +43,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TE
   );`);
 const bindingColumns = new Set(db.prepare("PRAGMA table_info(bindings)").all().map((column) => column.name));
 if (!bindingColumns.has("environment_id")) db.exec("ALTER TABLE bindings ADD COLUMN environment_id TEXT");
+if (!bindingColumns.has("approval_authority")) db.exec("ALTER TABLE bindings ADD COLUMN approval_authority INTEGER NOT NULL DEFAULT 0");
 // Existing unscoped bindings cannot be assigned to an environment safely.
 db.exec("BEGIN IMMEDIATE; DROP INDEX IF EXISTS current_role; CREATE UNIQUE INDEX IF NOT EXISTS current_role_scoped ON bindings(environment_id,project,role COLLATE NOCASE) WHERE until IS NULL; COMMIT");
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS current_approver_environment ON bindings(environment_id)
+  WHERE approval_authority=1 AND until IS NULL`);
 const decisionColumns = new Set(db.prepare("PRAGMA table_info(decisions)").all().map((column) => column.name));
 if (!decisionColumns.has("content")) db.exec("ALTER TABLE decisions ADD COLUMN content TEXT");
 if (!decisionColumns.has("delivery_started")) db.exec("ALTER TABLE decisions ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 0");
@@ -64,13 +70,15 @@ const approvals = createApprovals({
   db,
   dispatch: (command, cookie, ...scope) => dispatchOverT3(t3, cookie, command, ...scope),
 });
+const activeBindings = db.prepare(`SELECT project,role,thread,approval_authority AS approvalAuthority
+  FROM bindings WHERE environment_id=? AND until IS NULL ORDER BY project,role`);
 const rememberProject = db.prepare(
   `INSERT INTO scoped_project_names(environment_id,id,title,repository,canonical) VALUES(?,?,?,?,?)
    ON CONFLICT(environment_id,id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
@@ -212,7 +220,8 @@ async function api(req, res, route) {
     const { shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId);
     if ((await descriptor(true)).environmentId !== environment.environmentId)
       fail(503, "T3 environment changed during the project read. Retry.");
-    desk.roles = db.prepare("SELECT project,role,thread FROM bindings WHERE environment_id=? AND until IS NULL ORDER BY project,role").all(environment.environmentId);
+    desk.roles = activeBindings.all(environment.environmentId).map(({ approvalAuthority, ...binding }) =>
+      approvalAuthority === 1 ? { ...binding, approvalAuthority } : binding);
     if (workspaceUsageEnvironment !== environment.environmentId) {
       workspaceUsage = new Map();
       workspaceUsageEnvironment = environment.environmentId;
@@ -380,11 +389,37 @@ async function api(req, res, route) {
     return json(res, { lease, priorStarted: Boolean(prior?.delivery_started), priorPending: prior?.content === content && Boolean(prior?.evidence_pending), previousVersion: prior?.claim_version ?? 0,
       claimVersion: (prior?.claim_version ?? 0) + 1, markerSeen: prior?.content === content ? Boolean(prior?.marker_seen || input.markerObserved) : input.markerObserved });
   }
+  if (route === "approval/activity") {
+    const { expectedEnvironmentId, projectId, threadId, requestId, approverThreadId, reviewedCard } = input || {};
+    if (![expectedEnvironmentId, projectId, threadId, requestId, approverThreadId].every(
+      (id) => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
+    ) || typeof reviewedCard !== "string" || !/^[a-f0-9]{64}$/.test(reviewedCard))
+      fail(400, "Review the exact approval and select its registered recipient.");
+    return json(res, await deliverApprovalActivity(input, {
+      exchange: (environmentId, requests) => t3SocketRequests(t3, sessionHeaders.cookie, environmentId, requests),
+      readRoles: (environmentId) => activeBindings.all(environmentId),
+    }));
+  }
+  if (route === "role/revoke-approvals") {
+    const { expectedEnvironmentId, project, thread } = input || {};
+    if (![expectedEnvironmentId, project, thread].every((id) => typeof id === "string" && id.trim()))
+      fail(400, "Choose the exact registered Approvals binding.");
+    if ((await descriptor(true)).environmentId !== expectedEnvironmentId)
+      fail(409, "T3 environment changed before role revocation. Retry.");
+    const revoked = db.prepare(`UPDATE bindings SET until=CURRENT_TIMESTAMP
+      WHERE environment_id=? AND project=? AND thread=? AND lower(role)='approvals'
+        AND approval_authority=1 AND until IS NULL`).run(expectedEnvironmentId, project, thread);
+    if (revoked.changes !== 1) fail(409, "The Approvals binding changed. Refresh Projects.");
+    return json(res, { revoked: true });
+  }
   if (route === "role") {
     const { project, thread } = input;
     if (typeof input.expectedEnvironmentId !== "string" || !input.expectedEnvironmentId.trim())
       fail(400, "The originating T3 environment is required.");
     const role = typeof input.role === "string" ? input.role.trim() : "";
+    const registerApprovals = input.approvalAuthority === true;
+    if (registerApprovals !== isApprovalsRole(role) || (registerApprovals && input.ifVacant))
+      fail(400, "Use explicit Approvals registration for the environment-wide role.");
     if (input.ifVacant !== undefined && typeof input.ifVacant !== "boolean")
       fail(400, "Invalid role assignment mode.");
     if (
@@ -437,14 +472,18 @@ async function api(req, res, route) {
           .get(environment.environmentId, project)
       )
         fail(409, "A VP is already assigned in another project.");
+      if (registerApprovals && db.prepare(`SELECT 1 FROM bindings WHERE environment_id=? AND
+          approval_authority=1 AND project<>? AND until IS NULL`).get(environment.environmentId, project))
+        fail(409, "Approvals is already assigned in another project.");
       db.prepare(
         "UPDATE bindings SET until=CURRENT_TIMESTAMP WHERE environment_id=? AND project=? AND lower(role)=lower(?) AND until IS NULL",
       ).run(environment.environmentId, project, role);
-      db.prepare("INSERT INTO bindings(environment_id,project,role,thread) VALUES(?,?,?,?)").run(
+      db.prepare("INSERT INTO bindings(environment_id,project,role,thread,approval_authority) VALUES(?,?,?,?,?)").run(
         environment.environmentId,
         project,
-        role.trim(),
+        registerApprovals ? approvalsRole : role,
         thread,
+        Number(registerApprovals),
       );
       db.exec("COMMIT");
     } catch (error) {

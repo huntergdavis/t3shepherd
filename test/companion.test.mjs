@@ -110,14 +110,14 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let switchDuringShell = false, foreignTicket = false;
   let projectArchived = false, duplicateProject = false, duplicateThread = false, wrongDetailId = false;
   let descriptorGate = null, shellReads = 0;
-  let delayedRoleLookup = null, approvalGate = null;
+  let delayedRoleLookup = null, approvalGate = null, activityFixture = false;
   const createdAt = "2026-11-21T12:00:00.000Z";
   const request = { id: "r1", kind: "command", nodeId: "n1", status: "pending", createdAt,
     responseCapability: { type: "live", providerSessionId: "owner-fixture-session" } };
   const card = { id: "approval-1", threadId: "original", requestId: request.id, requestKind: request.kind,
     nodeId: request.nodeId, type: "approval_request", status: "waiting", updatedAt: createdAt, title: "Fixture command" };
   const ownerFrames = [];
-  const ownerProjection = (id) => ({ thread: { id, projectId: "p" }, runtimeRequests: [request], turnItems: [card] });
+  const ownerProjection = (id) => ({ thread: { id, projectId: activityFixture && ["approver", "vp"].includes(id) ? "home" : "p" }, runtimeRequests: [request], turnItems: [card] });
   const upstream = http.createServer((req, res) => {
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
@@ -160,9 +160,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
                 canonicalKey: "github.com/test/pilot",
               },
             },
+            ...(activityFixture ? [{ id: "home", title: "Home" }] : []),
             ...(duplicateProject ? [{ id: "p", title: "Archived duplicate", archivedAt: "2026-01-01T00:00:00Z" }] : []),
           ],
           threads: [...["original", "replacement", "rival", "late"].map((id) => ({ id, projectId: "p" })),
+            ...(activityFixture ? ["approver", "vp"].map(id => ({ id, projectId: "home" })) : []),
             ...(duplicateThread ? [{ id: "late", projectId: "other", archivedAt: "2026-01-01T00:00:00Z" }] : [])],
         });
       if (switchDuringShell) {
@@ -655,11 +657,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         },
       }),
     );
-    async function teamLookup() {
+    async function teamLookup(queryLines = queries) {
       const lookup = spawn(process.execPath, ["scripts/team-mcp.mjs"], { env: { ...process.env, DESK_DATA: dir, T3_URL: "http://127.0.0.1:" + upstream.address().port } });
       let stdout = "", stderr = "";
       lookup.stdout.on("data", (data) => { stdout += data; }); lookup.stderr.on("data", (data) => { stderr += data; });
-      lookup.stdin.end(queries.join("\n") + "\n");
+      lookup.stdin.end(queryLines.join("\n") + "\n");
       const [exitCode] = await once(lookup, "close"); assert.equal(exitCode, 0, stderr);
       return stdout.trim().split("\n").map((line) => {
         const response = JSON.parse(line);
@@ -679,6 +681,63 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     const otherResults = await teamLookup();
     assert.deepEqual(otherResults[0], ["rival"]);
     envId = "pilot-environment";
+    activityFixture = true;
+    request.id = card.requestId = "activity-request";
+    const post = (route, body, cookie = "paired") => fetch(origin + "/desk/api/" + route, {
+      method: "POST", headers: { cookie, "content-type": "application/json", origin },
+      body: JSON.stringify(body),
+    });
+    const role = (name, thread, project, approvalAuthority) => post("role", {
+      role: name, thread, project, expectedEnvironmentId: envId, approvalAuthority,
+    });
+    assert.equal((await role("VP", "vp", "home")).status, 200);
+    assert.equal((await role("Approvals", "approver", "home")).status, 400);
+    assert.equal((await role("Approvals", "vp", "home", true)).status, 409);
+    assert.equal((await role("Approvals", "approver", "home", true)).status, 200);
+    assert.equal((await role("Approvals", "late", "p", true)).status, 409);
+    const registered = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.deepEqual(registered.roles.filter(row => row.project === "home"), [
+      { project: "home", role: "Approvals", thread: "approver", approvalAuthority: 1 },
+      { project: "home", role: "VP", thread: "vp" },
+    ]);
+    const approvalsLookup = [JSON.stringify({
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "team_directory", arguments: { project: "p", role: "approvals" } },
+    })];
+    assert.deepEqual(await teamLookup(approvalsLookup), [["approver"]]);
+    const activity = { expectedEnvironmentId: envId, projectId: "p", threadId: "original", requestId: request.id,
+      reviewedCard: createHash("sha256").update(approvalSnapshot(matchApproval(ownerProjection("original"), {
+        projectId: "p", threadId: "original", requestId: request.id,
+      }))).digest("hex"), approverThreadId: "approver" };
+    const beforeActivity = ownerFrames.length;
+    assert.equal((await post("approval/activity", activity, "reader")).status, 403);
+    assert.equal((await post("approval/activity", { ...activity, approverThreadId: "vp" })).status, 409);
+    assert.equal((await post("approval/activity", { ...activity, reviewedCard: "0".repeat(64) })).status, 409);
+    assert.equal(ownerFrames.length, beforeActivity);
+    for (let retry = 0; retry < 2; retry++) {
+      const reply = await post("approval/activity", activity);
+      assert.equal(reply.status, 200, JSON.stringify(await reply.clone().json()));
+      assert.deepEqual(await reply.json(), { sequence: 17 });
+    }
+    const [first, second] = ownerFrames.slice(beforeActivity);
+    assert.deepEqual(first, second, "same activity retry uses the same native command identity");
+    assert.equal(first.type, "message.dispatch");
+    assert.equal(first.threadId, "approver");
+    assert.match(first.text, /"requestId":"activity-request"/);
+    assert.equal(first.decision, undefined);
+    envId = "other-environment";
+    assert.deepEqual(await teamLookup(approvalsLookup), [[]]);
+    assert.equal((await post("approval/activity", { ...activity, expectedEnvironmentId: envId })).status, 409);
+    assert.equal(ownerFrames.length, beforeActivity + 2);
+    envId = "pilot-environment";
+    assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "vp" })).status, 409);
+    assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "approver" })).status, 200);
+    assert.equal((await post("approval/activity", activity)).status, 409);
+    assert.deepEqual(await teamLookup(approvalsLookup), [[]]);
+    const revoked = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.deepEqual(revoked.roles.filter(row => row.project === "home"), [{ project: "home", role: "VP", thread: "vp" }]);
+
+
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       const stopped = once(child, "exit");

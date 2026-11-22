@@ -2894,7 +2894,7 @@ test("failed searches leave a persistent error and missing counts link to global
 });
 // ---- Per-request native approvals (issue #17) ----
 
-async function mountApproval(t, { respond, options: offered, cardMissing = false, prompt = "Inspect this file", title } = {}) {
+async function mountApproval(t, { respond, options: offered, cardMissing = false, prompt = "Inspect this file", title, activityRoles = [] } = {}) {
   const approval = { id: "request-1", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   const calls = [];
@@ -2908,8 +2908,9 @@ async function mountApproval(t, { respond, options: offered, cardMissing = false
       return Response.json({
         paired: true,
         env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-        desk: { roles: [] },
-        shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
+        desk: { roles: activityRoles },
+        shell: { projects: [{ id: "project", title: "Project" }, { id: "home", title: "Approvals home" }],
+          threads: [thread, { id: "approver", projectId: "home", title: "Approver" }] },
       });
     if (route === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
     if (route === "/api/orchestration/threads/worker") {
@@ -2918,6 +2919,7 @@ async function mountApproval(t, { respond, options: offered, cardMissing = false
         requestKind: request.kind, nodeId: request.nodeId, status: "waiting", updatedAt: createdAt, prompt, title, options: offered };
       return Response.json({ projection: { thread, runtimeRequests: [request], turnItems: cardMissing ? [] : [card] } });
     }
+    if (route === "/desk/api/approval/activity") return Response.json({ sequence: 12 });
     if (route === "/desk/api/approval")
       return respond
         ? respond(calls.at(-1).body)
@@ -5399,4 +5401,26 @@ for (const route of ["#questions/project", "#projects/project"]) test(`${route} 
   issue.comments = []; issue.commentCount = 0; await v.refresh(); await settle(); await findControl(v.content, "Review decision").onclick();
   assert.match(v.text(), /cannot be safely matched/i);
   assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+});
+
+
+test("Questions sends a verified cross-project handoff only when the owner presses Send to Approvals", async (t) => {
+  const view = await mountApproval(t, { activityRoles: [
+    { project: "home", role: "Approvals", thread: "approver", approvalAuthority: 1 },
+    { project: "project", role: "Writer", thread: "worker" },
+  ] });
+  const activity = () => view.calls.filter((call) => call.route === "/desk/api/approval/activity");
+  assert.deepEqual(activity(), []);
+  const send = findControl(view.card, "Send to Approvals");
+  assert.equal(send.hidden, false);
+  assert.equal(send.disabled, false);
+  await send.onclick();
+  const [call] = activity();
+  assert.match(call.body.reviewedCard, /^[a-f0-9]{64}$/);
+  assert.deepEqual({ ...call.body, reviewedCard: undefined }, {
+    expectedEnvironmentId: "fixture", projectId: "project", threadId: "worker",
+    requestId: "request-1", approverThreadId: "approver", reviewedCard: undefined,
+  });
+  assert.match(view.text(view.card), /T3 recorded the handoff. Provider delivery is unverified/);
+  assert.deepEqual(approvalPosts(view), []);
 });

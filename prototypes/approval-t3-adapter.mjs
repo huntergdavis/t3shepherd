@@ -1,4 +1,4 @@
-import { matchApproval, offersApprovalDecision } from "../public/native-approval.js";
+import { canChooseApproval, matchApproval, offersApprovalDecision } from "../public/native-approval.js";
 
 // The owner credential is sent only to the fixed local T3 service.
 const t3 = new URL("http://127.0.0.1:3773");
@@ -115,7 +115,8 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
           return { outcome: "approval-changed" };
         if (!offersApprovalDecision(current.options, command.decision))
           return { outcome: "choice-withdrawn" };
-        if (current.cardUpdatedAt !== expected.cardUpdatedAt || current.cardContent !== expected.cardContent)
+        if (!canChooseApproval(current, command.decision) ||
+            current.cardUpdatedAt !== expected.cardUpdatedAt || current.cardContent !== expected.cardContent)
           return { outcome: "approval-changed" };
         // Recheck scope and write the durable claim synchronously on the same
         // socket turn as the send. Native T3 checks pending state at dispatch.

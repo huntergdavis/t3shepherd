@@ -8,6 +8,7 @@ import { test } from "node:test";
 import { approvalSocket, listenApprovalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
+import { approvalDigest } from "../lib/approval-activity.mjs";
 import { migrateEvidencePending } from "../lib/decision-migration.mjs";
 
 test("interrupted evidence migration rolls back schema and quarantines nonzero legacy claims on restart", (t) => {
@@ -46,7 +47,8 @@ const bindings = [
 const capability = { type: "live", providerSessionId: "disposable-provider" };
 const createdAt = "2026-11-21T12:00:00.000Z";
 const cardUpdatedAt = "2026-11-21T12:00:01.000Z";
-const pending = { ...target, kind: "command", status: "pending", responseCapability: capability, createdAt, cardUpdatedAt };
+const pending = { ...target, kind: "command", status: "pending", cardStatus: "waiting",
+  title: "Read fixture file", responseCapability: capability, createdAt, cardUpdatedAt };
 
 function authorized(dispatch) {
   return async (command, context, beforeSend) => {
@@ -304,7 +306,7 @@ function nativeApprovalFixture(t, bearer = false) {
   const cookie = "disposable-cookie";
   const card = {
     id: "card", type: "approval_request", status: "waiting", threadId: target.threadId,
-    requestId: target.requestId, requestKind: "command", nodeId: "node", updatedAt: cardUpdatedAt,
+    requestId: target.requestId, requestKind: "command", nodeId: "node", updatedAt: cardUpdatedAt, title: pending.title,
   };
   const fixture = {
     environmentId: target.environmentId,
@@ -755,3 +757,112 @@ test("a transport declaration and an unconditional operation cannot authorize a 
   assert.deepEqual(calls, []);
   assert.deepEqual(rows().map(({ outcome }) => outcome), ["environment-binding-unavailable"]);
 });
+
+test("registered Approvals can accept workers and decline Coordinators across projects with exact audit scope", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const approver = { project: "home", role: "Approvals", approvalAuthority: 1, thread: "approver" };
+  const roles = [...bindings, approver, { project: "workers", thread: "worker", role: "Writer" }];
+  const calls = [];
+  const broker = createApprovalPrototype({
+    db, readRoles: () => roles,
+    adapter: {
+      readPending: async (request) => ({ ...pending, ...request, cardStatus: "waiting", title: "Review exact operation",
+        ...(request.threadId === target.threadId ? {
+          options: [{ decision: "decline", label: "Do not continue", warning: "Stops operation" }],
+          cardContent: "review fixture decline only",
+        } : {}),
+      }),
+      dispatchVerified: authorized(command => { calls.push(command); return { sequence: 23 }; }),
+    },
+  });
+  const response = async (input) => {
+    const request = { ...target, claimedActor: approver.thread, decision: "decline", ...input };
+    const review = await broker.review(request);
+    return broker.respond({ ...request, reviewedCard: review.reviewedCard });
+  };
+  assert.equal((await broker.respond({ ...target, claimedActor: approver.thread, decision: "decline" })).outcome, "review-required");
+  assert.equal((await broker.respond({ ...target, claimedActor: approver.thread, decision: "decline", reviewedCard: "0".repeat(64) })).outcome, "review-required");
+  const contextual = await broker.review({ ...target, claimedActor: approver.thread });
+  assert.deepEqual(contextual.choices, ["decline"]);
+  assert.deepEqual(contextual.options, [{ decision: "decline", label: "Do not continue", warning: "Stops operation" }]);
+  assert.equal((await broker.respond({ ...target, claimedActor: approver.thread, decision: "accept",
+    reviewedCard: contextual.reviewedCard })).outcome, "decision-unavailable");
+  assert.equal((await response({})).outcome, "dispatch-recorded");
+  assert.equal((await response({ decision: "accept" })).outcome, "duplicate");
+  assert.equal((await response({ threadId: "worker", projectId: "workers", decision: "accept" })).outcome, "dispatch-recorded");
+  assert.equal((await response({ threadId: target.claimedActor, projectId: "vp-project" })).outcome, "owner-required");
+  assert.equal((await response({ threadId: approver.thread, projectId: "home" })).outcome, "self-approval");
+  assert.equal((await response({ claimedActor: target.claimedActor, threadId: approver.thread, projectId: "home" })).outcome, "owner-required");
+  assert.equal((await response({ requestId: "always", decision: "acceptAlways" })).outcome, "invalid-request");
+  approver.approvalAuthority = 0;
+  assert.equal((await response({ requestId: "legacy-label" })).outcome, "outside-role-scope");
+  assert.deepEqual(calls.map(({ threadId, requestId, decision }) => [threadId, requestId, decision]),
+    [[target.threadId, target.requestId, "decline"], ["worker", target.requestId, "accept"]]);
+  const audit = db.prepare("SELECT claimed_actor,decision,sequence FROM prototype_approval_audit WHERE outcome='dispatch-recorded' ORDER BY id").all();
+  assert.deepEqual(audit.map(row => Object.values(row)), [["approver", "decline", 23], ["approver", "accept", 23]]);
+});
+
+for (const decision of ["accept", "decline"]) {
+  test(`Approvals cannot ${decision} a blank or placeholder card even with its matching digest`, async t => {
+    const { adapter, frames, card } = nativeApprovalFixture(t);
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const roles = [...bindings, { project: "home", thread: "approver", role: "Approvals", approvalAuthority: 1 }];
+    const broker = createApprovalPrototype({ db, adapter, readRoles: () => roles });
+    const input = { ...target, claimedActor: "approver", decision };
+    card.options = [{ decision }];
+    for (const prompt of ["   ", "Muse requests permission"]) {
+      card.title = "";
+      card.prompt = prompt;
+      const observed = await adapter.readPending(input);
+      assert.deepEqual(await broker.review(input), { outcome: "not-actionable" });
+      assert.equal((await broker.respond({ ...input, reviewedCard: approvalDigest(observed) })).outcome, "not-actionable");
+    }
+    assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
+    assert.deepEqual(db.prepare("SELECT outcome FROM prototype_approval_audit ORDER BY id").all().map(row => row.outcome),
+      ["not-actionable", "not-actionable"]);
+
+    card.prompt = "Inspect fixture file before proceeding.";
+    const review = await broker.review(input);
+    assert.equal(review.outcome, "review-ready");
+    assert.deepEqual(review.choices, [decision]);
+    assert.equal((await broker.respond({ ...input, reviewedCard: review.reviewedCard })).outcome, "dispatch-recorded");
+    assert.equal(frames.filter(({ frame }) => frame.tag === "orchestration.dispatchCommand").length, 1);
+  });
+
+  test(`final native socket refuses ${decision} for a matching but unactionable card`, async t => {
+    const { adapter, frames, card } = nativeApprovalFixture(t);
+    card.options = [{ decision }];
+    const command = { type: "runtime-request.respond", commandId: "fixture", threadId: target.threadId,
+      requestId: target.requestId, decision };
+    for (const prompt of ["", "Muse requests permission"]) {
+      card.title = "";
+      card.prompt = prompt;
+      const observed = await adapter.readPending(target);
+      const expected = { ...observed, decision, providerSessionId: capability.providerSessionId };
+      assert.deepEqual(await adapter.dispatchVerified(command, expected, () => assert.fail("must not claim")),
+        { outcome: "approval-changed" });
+    }
+    assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
+  });
+
+  test(`final socket refuses ${decision} when a reviewed card becomes a placeholder`, async t => {
+    const { adapter, fixture, frames, card } = nativeApprovalFixture(t);
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const roles = [...bindings, { project: "home", thread: "approver", role: "Approvals", approvalAuthority: 1 }];
+    const broker = createApprovalPrototype({ db, adapter, readRoles: () => roles });
+    const input = { ...target, claimedActor: "approver", decision };
+    card.options = [{ decision }];
+    const review = await broker.review(input);
+    assert.equal(review.outcome, "review-ready");
+    fixture.onTicket = count => {
+      if (count === 3) Object.assign(card, { title: "", prompt: "Muse requests permission" });
+    };
+    assert.equal((await broker.respond({ ...input, reviewedCard: review.reviewedCard })).outcome, "approval-changed");
+    assert.ok(!frames.some(({ frame }) => frame.tag === "orchestration.dispatchCommand"));
+    assert.deepEqual(db.prepare("SELECT outcome FROM prototype_approval_audit").all().map(row => row.outcome),
+      ["approval-changed"]);
+  });
+}
