@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isApprovalsRole } from "../public/team-roles.js";
 
 // Agents resolve addresses here, then send through their own T3 session.
 const db = new DatabaseSync(
@@ -16,7 +17,7 @@ const db = new DatabaseSync(
 const tool = {
   name: "team_directory",
   description:
-    "Resolve current VP or project team role addresses for use with your native T3 thread tools.",
+    "Resolve current VP or project team role addresses. Approvals resolves the environment-wide registered thread.",
   inputSchema: {
     type: "object",
     properties: {
@@ -62,17 +63,26 @@ for await (const line of lines) {
         if (req.params?.name !== tool.name) throw new Error("Unknown tool");
         const { project = null, role = null } = req.params.arguments || {};
         const environmentId = await currentEnvironment();
+        const approvals = typeof role === "string" && isApprovalsRole(role);
+        const hasAuthority = db.prepare("PRAGMA table_info(bindings)").all()
+          .some(column => column.name === "approval_authority");
+        const authority = hasAuthority ? "b.approval_authority" : "0";
         const rows = db
           .prepare(
-            `SELECT b.project, p.title, p.repository, b.role, b.thread
+            `SELECT b.project, p.title, p.repository, b.role, b.thread, ${authority} AS approvalAuthority
              FROM bindings b LEFT JOIN scoped_project_names p ON p.id=b.project AND p.environment_id=b.environment_id
-             WHERE b.environment_id=$environment AND b.until IS NULL AND ($project IS NULL OR b.project=$project
+             WHERE b.environment_id=$environment AND b.until IS NULL AND ($approvals=1 OR $project IS NULL OR b.project=$project
                OR p.title=$project COLLATE NOCASE OR p.repository=$project COLLATE NOCASE
                OR p.canonical=$project COLLATE NOCASE)
              AND ($role IS NULL OR b.role=$role COLLATE NOCASE)
+             AND (lower(b.role)<>'approvals' OR ${authority}=1)
              ORDER BY b.project,b.role`,
           )
-          .all({ $environment: environmentId, $project: project, $role: role });
+          .all({ $environment: environmentId, $project: project, $role: role, $approvals: Number(approvals) })
+          .map(({ approvalAuthority, ...binding }) => approvalAuthority === 1
+            ? { ...binding, approvalAuthority, scope: "environment" }
+            : binding);
+        if (approvals && rows.length > 1) throw new Error("Approvals binding is ambiguous");
         if (await currentEnvironment() !== environmentId) throw new Error("T3 environment changed");
         result = { content: [{ type: "text", text: JSON.stringify(rows) }] };
         break;

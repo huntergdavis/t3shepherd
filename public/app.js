@@ -17,6 +17,7 @@ import {
   api, dispatch, nativeQuestions, questionSource,
   readDesk, respondToQuestion, rpc, rpcInEnvironment, subscribeShell,
 } from "./t3.js";
+import { approvalsRole, isApprovalTarget, registeredApprover } from "./team-roles.js";
 import { confirmationSequence } from "./confirmation.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
@@ -215,7 +216,7 @@ let boundaryVerified = false, validatedRenderGeneration = 0;
 let pageLifecycleEpoch = 0, pageActive = true;
 function roleBindings(roles) {
   if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
-  return JSON.stringify(roles.map((r) => [r.project, r.role.toLowerCase(), r.thread ?? null])
+  return JSON.stringify(roles.map((r) => [r.project, r.role.toLowerCase(), r.thread ?? null, registeredApprover(r)])
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 }
 function invalidateNativeQuestions() {
@@ -927,6 +928,12 @@ async function questionView(project, generation, target = content) {
             interruptedQuestionFocus = null;
           }
         }
+        const activity = card.panel.querySelector("[data-approval-activity]");
+        if (activity) {
+          activity.hidden = !approvalActivityRecipient(entry);
+          activity.dataset.verificationBlocked = String(!actionable || activity.hidden);
+          activity.disabled = !actionable || activity.hidden || activity.dataset.actionPending === "true";
+        }
         const marker = card.panel.querySelector("[data-native-verification]");
         if (marker) {
           marker.hidden = verified;
@@ -1480,6 +1487,20 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   }
 }
 
+function approvalActivityRecipient(q) {
+  const bindings = state?.desk.roles || [];
+  const recipients = bindings.filter(registeredApprover);
+  const targets = bindings.filter((binding) => binding.thread === q.thread.id);
+  if (recipients.length !== 1 || targets.length !== 1 ||
+      !isApprovalTarget(targets[0].role) || targets[0].project !== q.thread.projectId) return null;
+  const [recipient] = recipients;
+  if (recipient.thread === q.thread.id ||
+      bindings.filter((binding) => binding.thread === recipient.thread).length !== 1 ||
+      !activeProject(state, recipient.project) || !activeProject(state, q.thread.projectId) ||
+      !activeProjectThread(state, recipient.project, recipient.thread)) return null;
+  return recipient.thread;
+}
+
 function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(tag("small", projectName(q.thread.projectId) + " · " + address(q.thread), "meta"));
   const marker = tag("small", q.unverified ? "Request not verified" : "", "meta");
@@ -1552,8 +1573,32 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
       button.dataset.nativeResponse = "true";
       return option?.warning ? row(button, tag("small", option.warning)) : button;
     });
+    const activityStatus = tag("p", "", "meta");
+    activityStatus.setAttribute("role", "status");
+    const sendActivity = action("Send to Approvals", async () => {
+      const recipient = approvalActivityRecipient(q), epoch = nextBoundaryRead;
+      const current = () => canRespond() && epoch === nextBoundaryRead && approvalActivityRecipient(q) === recipient;
+      if (!recipient || !current()) return;
+      activityStatus.textContent = "";
+      try {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(q.approvalSnapshot));
+        if (!current()) return;
+        const reviewedCard = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        const result = await api("/desk/api/approval/activity", {
+          expectedEnvironmentId: environmentId, projectId: q.thread.projectId, threadId: q.thread.id,
+          requestId: q.id, approverThreadId: recipient, reviewedCard,
+        });
+        if (current()) activityStatus.textContent = confirmationSequence(result) === null
+          ? "Delivery is unconfirmed. Check the Approvals thread."
+          : "T3 recorded the handoff. Provider delivery is unverified.";
+      } catch (error) {
+        if (current()) activityStatus.textContent = error.message;
+      }
+    });
+    sendActivity.dataset.approvalActivity = "true";
     c.append(
-      row(...controls),
+      row(...controls, sendActivity),
+      activityStatus,
       problem,
       done,
       link("Review approval in T3", h("workspace", q.thread.id)),
@@ -1858,13 +1903,26 @@ function projects(selected) {
       const focusedHref = roleRows.contains(active) && active?.matches?.("a") ? active.getAttribute("href") : null;
       roleRows.replaceChildren(...state.desk.roles.filter((r) => r.project === p.id).map((r) =>
         row(
-          tag("strong", r.role),
+          tag("strong", registeredApprover(r) ? "Approvals · all projects" : r.role),
           link(
             ts.find((t) => t.id === r.thread)?.title || "Previous thread",
             h("workspace", r.thread),
           ),
           tag("small", modelDescription(ts.find((t) => t.id === r.thread)), "meta"),
           ...(selected && r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
+          ...(registeredApprover(r) ? [action("Revoke Approvals", async () => {
+            const environmentId = state.env.environmentId, epoch = nextBoundaryRead;
+            const current = () => generation === version && state?.env.environmentId === environmentId &&
+              epoch === nextBoundaryRead && boundaryVerified && boundaryReads === 0 && content.contains(roleRows) &&
+              state.desk.roles.some(binding => registeredApprover(binding) && binding.project === r.project && binding.thread === r.thread);
+            if (!current()) return;
+            try {
+              await api("/desk/api/role/revoke-approvals", { expectedEnvironmentId: environmentId, project: r.project, thread: r.thread });
+              if (current()) await refresh();
+            } catch (error) {
+              if (current()) throw error;
+            }
+          })] : []),
         ),
       ));
       if (focusedHref) ([...roleRows.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedHref) || agents.querySelector("summary"))?.focus();
@@ -1885,25 +1943,31 @@ function projects(selected) {
       const canAssign = () => generation === version && state?.env.environmentId === assignmentEnvironment &&
         boundaryVerified && boundaryReads === 0 && agents.contains(assign) && activeProject(state, p.id) &&
         activeProjectThread(state, p.id, select.value);
-      const assign = action("Assign role", async () => {
+      const assignRole = async (roleName, approvalAuthority) => {
         if (!canAssign()) return;
         const epoch = nextBoundaryRead;
         try {
-          await api("/desk/api/role", { project: p.id, role: role.value.trim(), thread: select.value, expectedEnvironmentId: assignmentEnvironment });
+          await api("/desk/api/role", { project: p.id, role: roleName, thread: select.value, expectedEnvironmentId: assignmentEnvironment, ...(approvalAuthority ? { approvalAuthority } : {}) });
           if (canAssign() && epoch === nextBoundaryRead) await refresh();
         } catch (error) {
           if (canAssign() && epoch === nextBoundaryRead) throw error;
         }
-      });
+      };
+      const assign = action("Assign role", () => assignRole(role.value.trim()));
+      const register = action("Register Approvals for all projects", () => assignRole(approvalsRole, true));
       const updateAssign = () => {
-        assign.dataset.verificationBlocked = String(!canAssign());
-        assign.disabled = !canAssign() || assign.dataset.actionPending === "true";
+        const blocked = !canAssign();
+        for (const button of [assign, register]) {
+          button.dataset.verificationBlocked = String(blocked);
+          button.disabled = blocked || button.dataset.actionPending === "true";
+        }
       };
       agents.append(
         row(
           role,
           select,
           assign,
+          register,
         ),
       );
       updateAssign();

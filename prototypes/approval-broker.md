@@ -43,3 +43,26 @@ On Linux, the absolute socket pathname must fit in 107 bytes. Use a shorter `DES
 - **Stronger isolation, if desired later:** put VP/Coordinator clients and the broker/T3 control plane in separate protected execution domains. Bind grants to an OS-attested caller or an isolated client key and review the credential and audit stores separately. This is optional hardening and has not been verified.
 
 Obtain two independent whole-change reviews. Verify both decisions, role scope, environment and card changes, concurrent and restarted attempts, and receipt loss. Tests use a disposable Unix socket, SQLite databases, and mocked T3 transport. Verify the deployed route with disposable requests before enabling routine approvals.
+
+## Registered Approvals
+
+The owner can explicitly register one active **Approvals** thread from Projects in a T3 environment. Choose the thread in its home project and use **Register Approvals for all projects**. The ordinary role-name input and team setup cannot grant this authority. The desk preserves the separate VP binding. A historical freeform label does not confer the new authority. Use **Revoke Approvals** on the binding row before moving it to a different home project.
+
+Approvals can respond to registered workers and Coordinators in any project in the same environment. Targets registered as VP or Approvals belong to the owner, and self-approval is refused. Directory lookup for the Approvals role returns the registered home thread even when a different project is specified. The broker still audits the claimed thread and exact target, permits only native offered per-request accept or decline, and preserves declined or uncertain requests against automated replay. Shared-UID trust remains procedural.
+
+An owner can select **Send to Approvals** on a verified eligible Questions card. The desk rechecks the active source and destination in the same T3 environment, binds the exact reviewed card and sends its identifiers as a native thread message. This is an explicit handoff, with no watcher or automatic approval. The same card and recipient use the same native command identity for retries. A returned sequence confirms T3 recorded the message dispatch. It does not establish provider delivery or an approval decision.
+
+### Context review and one-minute checks
+
+The Approvals lane uses the broker's local client for each individual request. Start with the identifiers from the handoff.
+
+```sh
+node scripts/approval-broker.mjs review CLAIM ENV PROJECT THREAD REQUEST
+node scripts/approval-broker.mjs respond CLAIM ENV PROJECT THREAD REQUEST accept|decline REVIEWED_CARD
+```
+
+For the second command, choose one literal decision from the review output and pass its `reviewedCard` digest. Assess the request's purpose and consequences in context. Leave ambiguous or oversized requests for the owner. The broker requires the digest to match the exact current card before it can send a decision for the Approvals role. It rechecks binding and offered choice through the existing final socket. A matching digest confirms the card contents checked by the broker. The procedural model cannot prove the caller's identity or judgment. T3's native pending-state validation remains the final mutation boundary, and provider delivery is separate.
+
+The one-minute activity check is disabled by default. After review, deployment and verification, an authorized operator can opt in when starting the existing broker by setting both `DESK_APPROVAL_WATCH_ENVIRONMENT` and `DESK_APPROVAL_WATCH_THREAD` to the exact registered environment and thread. It requires the existing `DESK_APPROVAL_CREDENTIAL=bearer` FD 3 path. Never send that bearer to the lane. This code adds no live service unit or schedule.
+
+Each check scans the current native shell's pending-request hints for eligible registered threads across projects, then verifies their pending cards and sends one contextual message per eligible card to the pinned lane. The final socket rechecks both projects and threads, the binding and the card before a message is attempted. Checks single-flight and the durable activity table records the exact target, recipient and native dispatch outcome. An uncertain send is retained without automatic resend. The activity check never issues an approval decision. Check the owner desk or native UI for unavailable/unhinted requests and reconcile uncertain handoffs there before any retry.

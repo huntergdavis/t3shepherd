@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 
-const limit = 4096;
+export const approvalSocketLimit = 4096;
 
 // Linux sun_path holds 108 bytes including the terminating zero.
 function checkSocketPath(path) {
@@ -22,7 +22,7 @@ export function approvalSocket(respond) {
     let body = "";
     socket.on("data", async function receive(chunk) {
       body += chunk;
-      if (Buffer.byteLength(body) > limit) return socket.destroy();
+      if (Buffer.byteLength(body) > approvalSocketLimit) return socket.destroy();
       const end = body.indexOf("\n");
       if (end === -1) return;
       socket.off("data", receive);
@@ -48,7 +48,7 @@ export async function sendApproval(socketPath, input) {
   let body = "";
   for await (const chunk of socket) {
     body += chunk;
-    if (Buffer.byteLength(body) > limit) throw new Error("Invalid broker response.");
+    if (Buffer.byteLength(body) > approvalSocketLimit) throw new Error("Invalid broker response.");
   }
   return JSON.parse(body);
 }

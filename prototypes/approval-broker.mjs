@@ -1,11 +1,12 @@
 // Local broker core. Role registration is procedural, and the caller is unverified.
 import { randomUUID } from "node:crypto";
 import { confirmationSequence } from "../public/confirmation.js";
-import { approvalKinds, offersApprovalDecision } from "../public/native-approval.js";
+import { approvalKinds, canChooseApproval, offersApprovalDecision } from "../public/native-approval.js";
+
+import { approvalDigest } from "../lib/approval-activity.mjs";
+import { isApprovalTarget, isWorkerRole, registeredApprover } from "../public/team-roles.js";
 
 const identifier = (value) => typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value;
-
-const workerRoles = new Set(["worker", "writer", "researcher", "reviewer", "reviewer 1", "reviewer 2"]);
 
 function roleRefusal(bindings, actor, project, thread) {
   if (actor === thread) return "self-approval";
@@ -16,11 +17,13 @@ function roleRefusal(bindings, actor, project, thread) {
   const caller = callers[0];
   const callerRole = caller.role.toLowerCase();
   const targetRole = targets[0].role.toLowerCase();
-  if (targetRole === "vp") return "owner-required";
-  if (callerRole === "vp" && (targetRole === "coordinator" || workerRoles.has(targetRole))) return null;
-  if (callerRole === "coordinator" && caller.project === project && workerRoles.has(targetRole))
+  if (targetRole === "vp" || registeredApprover(targets[0])) return "owner-required";
+  const approver = registeredApprover(caller);
+  if (approver && bindings.filter(registeredApprover).length !== 1) return "role-unresolved";
+  if ((callerRole === "vp" || approver) && isApprovalTarget(targetRole)) return null;
+  if (callerRole === "coordinator" && caller.project === project && isWorkerRole(targetRole))
     return null;
-  if (targetRole !== "coordinator" && !workerRoles.has(targetRole)) return "role-unresolved";
+  if (!isApprovalTarget(targetRole)) return "role-unresolved";
   return "outside-role-scope";
 }
 
@@ -72,6 +75,31 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
     JSON.stringify([environmentId, projectId, threadId, requestId].map((id) => identifier(id) ? id : null));
 
   return {
+    async review(input) {
+      const { environmentId, projectId, threadId, requestId, claimedActor } = input;
+      if (![environmentId, projectId, threadId, requestId, claimedActor].every(identifier))
+        return { outcome: "invalid-request" };
+      const refusal = () => roleRefusal(readRoles(environmentId), claimedActor, projectId, threadId);
+      try {
+        const denied = refusal();
+        if (denied) return { outcome: denied };
+        const card = await adapter.readPending(input);
+        if (!card || targetKey(card) !== targetKey(input)) return { outcome: "not-actionable" };
+        const choices = ["accept", "decline"].filter((choice) => canChooseApproval(card, choice));
+        if (!choices.length) return { outcome: "not-actionable" };
+        const changed = refusal();
+        if (changed) return { outcome: changed };
+        return { outcome: "review-ready", identityVerified: false, reviewedCard: approvalDigest(card),
+          kind: card.kind, choices,
+          options: card.options?.filter(option => choices.includes(option?.decision)) ??
+            choices.map(decision => ({ decision })),
+          title: card.title, prompt: card.prompt, reason: card.reason, appName: card.appName,
+          fullAccessOverride: card.fullAccessOverride };
+      } catch {
+        return { outcome: "review-unavailable" };
+      }
+    },
+
     async inspect({ attempt, claimedActor }) {
       if (!identifier(attempt) || !identifier(claimedActor)) return { outcome: "invalid-request" };
       const stored = claimedAttempt.get(attempt, claimedActor);
@@ -111,9 +139,14 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
           (decision !== "accept" && decision !== "decline"))
         return record("invalid-request");
 
-      const scope = () => {
+      let reviewMatches = false;
+      const scope = (checkReview = false) => {
         try {
-          return roleRefusal(readRoles(environmentId), claimedActor, projectId, threadId);
+          const bindings = readRoles(environmentId);
+          return roleRefusal(bindings, claimedActor, projectId, threadId) ||
+            (checkReview && !reviewMatches &&
+              bindings.some(binding => binding.thread === claimedActor && registeredApprover(binding))
+              ? "review-required" : null);
         } catch {
           return "roles-unavailable";
         }
@@ -143,7 +176,8 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
       if (!offersApprovalDecision(pending.options, decision))
         return record("decision-unavailable");
 
-      const currentRefusal = scope();
+      reviewMatches = typeof input.reviewedCard === "string" && input.reviewedCard === approvalDigest(pending);
+      const currentRefusal = scope(true);
       if (currentRefusal) return record(currentRefusal);
 
       if (typeof adapter.dispatchVerified !== "function")
@@ -159,7 +193,7 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
       let claimed = false;
       const beforeSend = () => {
         if (claimed) return "duplicate";
-        const refusal = scope();
+        const refusal = scope(true);
         if (refusal) return refusal;
         db.exec("BEGIN IMMEDIATE");
         try {
@@ -184,7 +218,7 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
         if (!claimed) {
           if (result?.outcome === "duplicate") return duplicate();
           if (["choice-withdrawn", "approval-changed", "self-approval", "role-unresolved",
-            "roles-unavailable", "owner-required", "outside-role-scope"].includes(result?.outcome))
+            "roles-unavailable", "owner-required", "outside-role-scope", "review-required"].includes(result?.outcome))
             return record(result.outcome);
           return record("preflight-unavailable");
         }

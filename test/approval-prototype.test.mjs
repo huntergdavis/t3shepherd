@@ -755,3 +755,48 @@ test("a transport declaration and an unconditional operation cannot authorize a 
   assert.deepEqual(calls, []);
   assert.deepEqual(rows().map(({ outcome }) => outcome), ["environment-binding-unavailable"]);
 });
+
+test("registered Approvals can accept workers and decline Coordinators across projects with exact audit scope", async (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const approver = { project: "home", role: "Approvals", approvalAuthority: 1, thread: "approver" };
+  const roles = [...bindings, approver, { project: "workers", thread: "worker", role: "Writer" }];
+  const calls = [];
+  const broker = createApprovalPrototype({
+    db, readRoles: () => roles,
+    adapter: {
+      readPending: async (request) => ({ ...pending, ...request, cardStatus: "waiting", title: "Review exact operation",
+        ...(request.threadId === target.threadId ? {
+          options: [{ decision: "decline", label: "Do not continue", warning: "Stops operation" }],
+          cardContent: "review fixture decline only",
+        } : {}),
+      }),
+      dispatchVerified: authorized(command => { calls.push(command); return { sequence: 23 }; }),
+    },
+  });
+  const response = async (input) => {
+    const request = { ...target, claimedActor: approver.thread, decision: "decline", ...input };
+    const review = await broker.review(request);
+    return broker.respond({ ...request, reviewedCard: review.reviewedCard });
+  };
+  assert.equal((await broker.respond({ ...target, claimedActor: approver.thread, decision: "decline" })).outcome, "review-required");
+  assert.equal((await broker.respond({ ...target, claimedActor: approver.thread, decision: "decline", reviewedCard: "0".repeat(64) })).outcome, "review-required");
+  const contextual = await broker.review({ ...target, claimedActor: approver.thread });
+  assert.deepEqual(contextual.choices, ["decline"]);
+  assert.deepEqual(contextual.options, [{ decision: "decline", label: "Do not continue", warning: "Stops operation" }]);
+  assert.equal((await broker.respond({ ...target, claimedActor: approver.thread, decision: "accept",
+    reviewedCard: contextual.reviewedCard })).outcome, "decision-unavailable");
+  assert.equal((await response({})).outcome, "dispatch-recorded");
+  assert.equal((await response({ decision: "accept" })).outcome, "duplicate");
+  assert.equal((await response({ threadId: "worker", projectId: "workers", decision: "accept" })).outcome, "dispatch-recorded");
+  assert.equal((await response({ threadId: target.claimedActor, projectId: "vp-project" })).outcome, "owner-required");
+  assert.equal((await response({ threadId: approver.thread, projectId: "home" })).outcome, "self-approval");
+  assert.equal((await response({ claimedActor: target.claimedActor, threadId: approver.thread, projectId: "home" })).outcome, "owner-required");
+  assert.equal((await response({ requestId: "always", decision: "acceptAlways" })).outcome, "invalid-request");
+  approver.approvalAuthority = 0;
+  assert.equal((await response({ requestId: "legacy-label" })).outcome, "outside-role-scope");
+  assert.deepEqual(calls.map(({ threadId, requestId, decision }) => [threadId, requestId, decision]),
+    [[target.threadId, target.requestId, "decline"], ["worker", target.requestId, "accept"]]);
+  const audit = db.prepare("SELECT claimed_actor,decision,sequence FROM prototype_approval_audit WHERE outcome='dispatch-recorded' ORDER BY id").all();
+  assert.deepEqual(audit.map(row => Object.values(row)), [["approver", "decline", 23], ["approver", "accept", 23]]);
+});

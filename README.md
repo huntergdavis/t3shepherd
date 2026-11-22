@@ -93,3 +93,5 @@ and launcher retain the pilot's existing workspace, config and data paths.
 The MCP registration and server names and the stored owner-answer marker keep
 their original spelling so existing registrations and recorded answers remain
 valid. Historical links retain their original URLs.
+
+Projects supports [explicit environment-wide Approvals registration and per-request handoffs](prototypes/approval-broker.md#registered-approvals). The existing VP role remains separate.
