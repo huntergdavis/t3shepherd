@@ -28,8 +28,8 @@ export async function api(path, body, signal) {
   }
   return res.json();
 }
-async function rpcSocketUrl() {
-  const { ticket } = await api("/api/auth/websocket-ticket/rpc", {});
+async function rpcSocketUrl(signal) {
+  const { ticket } = await api("/api/auth/websocket-ticket/rpc", {}, signal);
   const url = new URL("/ws", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("wsTicket", ticket);
@@ -61,8 +61,9 @@ function issueListError(cause) {
 export const rpcInEnvironment = (environmentId) => (tag, payload, beforeSend, onSendAttempt) =>
   rpc(tag, payload, beforeSend, onSendAttempt, environmentId);
 
-export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}, environmentId) {
-  const url = await rpcSocketUrl();
+export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}, environmentId, signal) {
+  const url = await rpcSocketUrl(signal);
+  signal?.throwIfAborted();
   beforeSend();
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
@@ -70,7 +71,10 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
       () => finish(new Error("T3 did not confirm the request.")),
       tag === "orchestration.getThreadProjection" ? NATIVE_QUESTIONS_DEADLINE_MS : DESK_FETCH_ABORT_MS,
     );
+    const abort = () => finish(signal.reason);
+    signal?.addEventListener("abort", abort, { once: true });
     function finish(error, value) {
+      signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
       ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
       ws.close();
@@ -312,8 +316,8 @@ export async function nativeQuestions(threads, project, get, includeThreads = ne
   ), verifiedThreads: results.flatMap(({ verifiedThread }) => verifiedThread ? [verifiedThread] : []), threadResults: results };
 }
 
-export async function readDesk({ deferQuestions = false } = {}) {
-  const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
+export async function readDesk({ deferQuestions = false, signal } = {}) {
+  const { paired, shell, desk, env } = await api("/desk/api/bootstrap", undefined, signal);
   if (!paired) return null;
   if (typeof env?.environmentId !== "string" || !env.environmentId.trim())
     throw new Error("T3 environment identity is unavailable.");

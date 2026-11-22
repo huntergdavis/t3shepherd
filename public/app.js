@@ -37,7 +37,7 @@ function renderCompactHost(host) {
   for (const [key, value] of Object.entries(compactHostMetrics(host))) {
     const node = metricNodes[key];
     if (!node) continue;
-    node.hidden = value === null;
+    if (key === "temperature") node.dataset.missing = String(value === null);
     if (node.textContent !== (value ?? "")) node.textContent = value ?? "";
   }
   if (hostDetails && !hostDetails.hidden) {
@@ -81,24 +81,115 @@ function setCompactHost(next) {
     compactHostRefresh.start();
   }
 }
-if (hostToggle) hostToggle.onclick = () => {
-  hostDetails.hidden = !hostDetails.hidden;
-  hostToggle.setAttribute("aria-expanded", String(!hostDetails.hidden));
-  if (!hostDetails.hidden) renderCompactHost(compactHostSample);
-};
-const stripRoutes = new Map(["providers", "projects"].map(route => [route, document.querySelector("#" + route + "-toggle")]));
-for (const [route, button] of stripRoutes) {
-  if (button) button.onclick = () => {
-    location.hash = location.hash === "#" + route ? "#workspace" : "#" + route;
-  };
+const stripPanels = new Map(["host", "providers", "projects"].map(key => [key, {
+  panel: document.querySelector("#desk-" + key),
+  button: document.querySelector("#" + key + "-toggle"),
+  checkbox: document.querySelector("#" + key + "-check"),
+}]));
+const projectPanel = stripPanels.get("projects").panel;
+const panelsToggle = document.querySelector("#panels-toggle");
+const panelsPopover = document.querySelector("#panels-popover");
+const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
+const openPanels = new Set();
+const stripRefresh = new Map();
+const populatedPanels = new Set();
+
+function closePanelPicker(returnFocus = false) {
+  if (!panelsPopover || panelsPopover.hidden) return;
+  panelsPopover.hidden = true;
+  panelsToggle.setAttribute("aria-expanded", "false");
+  if (returnFocus) panelsToggle.focus();
 }
-function syncStripRoutes(view) {
-  for (const [route, button] of stripRoutes) {
-    const active = route === "providers" ? location.hash === "#providers" : view === "projects" && location.hash !== "#providers";
-    button?.setAttribute("aria-expanded", String(active));
+if (panelsToggle) panelsToggle.onclick = () => {
+  if (!panelsPopover.hidden) return closePanelPicker();
+  panelsPopover.hidden = false;
+  panelsToggle.setAttribute("aria-expanded", "true");
+  panelsPopover.querySelector("input")?.focus();
+};
+strip?.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !panelsPopover.hidden) {
+    event.preventDefault();
+    closePanelPicker(true);
+  }
+});
+document.addEventListener?.("pointerdown", event => {
+  if (panelsPopover && !panelsPopover.contains(event.target) && event.target !== panelsToggle)
+    closePanelPicker();
+});
+narrowStrip?.addEventListener("change", event => {
+  const active = document.activeElement;
+  const former = [...stripPanels.values()].find(({ button }) => button === active);
+  if (event.matches && former) panelsToggle.focus();
+  if (!event.matches && (active === panelsToggle || panelsPopover.contains(active))) {
+    closePanelPicker();
+    stripPanels.get("host").button.focus();
+  }
+});
+
+function setPanel(key, open) {
+  const { panel, button, checkbox } = stripPanels.get(key);
+  if (!panel) return;
+  if (!open && panel.contains(document.activeElement)) {
+    (narrowStrip?.matches ? panelsToggle : button)?.focus();
+  }
+  if (open) openPanels.add(key);
+  else openPanels.delete(key);
+  panel.hidden = !open;
+  button.setAttribute("aria-expanded", String(open));
+  checkbox.checked = open;
+  if (key === "host") {
+    if (open) renderCompactHost(compactHostSample);
+    return;
+  }
+  if (open && state && !populatedPanels.has(key)) {
+    populatedPanels.add(key);
+    const environmentId = state.env.environmentId, generation = version;
+    const visible = () => compactHostVisible() && !panel.hidden && generation === version;
+    const read = key === "providers" ? providerRenderer(panel) : null;
+    if (key === "projects") projects(undefined, panel);
+    stripRefresh.set(key, createHostRefresh({
+      visible,
+      read: async signal => {
+        if (read) return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
+        await retryBoundary(signal);
+      },
+      publish(result) {
+        if (!read) return;
+        if (result?.environment?.environmentId !== environmentId) {
+          invalidateNativeQuestions();
+          void refresh();
+        } else read(result);
+      },
+      failed(error) {
+        if (error.status === 401) void refresh(null);
+        else if (read) read(null);
+      },
+    }));
+  }
+  stripRefresh.get(key)?.visibilityChanged();
+}
+for (const [key, { button, checkbox }] of stripPanels) {
+  if (button) button.onclick = () => setPanel(key, !openPanels.has(key));
+  if (checkbox) checkbox.onchange = () => setPanel(key, checkbox.checked);
+}
+function resetStripPanels(clear = false) {
+  closePanelPicker();
+  if (clear) openPanels.clear();
+  for (const poll of stripRefresh.values()) poll.stop();
+  stripRefresh.clear();
+  populatedPanels.clear();
+  for (const [key, { panel }] of stripPanels) {
+    if (!panel) continue;
+    panel.hidden = true;
+    if (key !== "host") panel.replaceChildren();
+    if (clear) setPanel(key, false);
   }
 }
-document.addEventListener?.("visibilitychange", () => compactHostRefresh?.visibilityChanged());
+function syncStripVisibility() {
+  compactHostRefresh?.visibilityChanged();
+  for (const poll of stripRefresh.values()) poll.visibilityChanged();
+}
+document.addEventListener?.("visibilitychange", syncStripVisibility);
 let state,
   version = 0,
   noticeTimer;
@@ -372,11 +463,12 @@ function reconcileNativeCounts(threads) {
     navBar(scope()[0]);
   });
 }
-async function retryBoundary() {
+async function retryBoundary(signal) {
   const ticket = beginBoundaryRead();
   let next;
   try {
-    next = await readDesk({ deferQuestions: true });
+    next = await readDesk({ deferQuestions: true, signal });
+    if (signal?.aborted) { next = undefined; return; }
     if (ticket.generation !== version || ticket.id !== nextBoundaryRead) return;
     if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) await refresh(next);
   } finally {
@@ -1853,11 +1945,10 @@ function startStatusPolling(generation, view, update = () => {}) {
   }, 15000);
   hostTimer?.unref?.();
 }
-function projects(selected) {
+function legacyProjectPanels(usageNodes) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
   const hostGrid = tag("div", "", "host-grid");
-  const usageNodes = new Map();
   function updateHost(host) {
     const diskCard = tag("article", "", "metric-card");
     diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
@@ -1876,6 +1967,15 @@ function projects(selected) {
   });
   const providers = accordion("providers", "Providers", true);
   providers.id = "providers-panel";
+  const render = providerRenderer(providers);
+  const environmentId = state.env.environmentId;
+  rpc("server.getConfig", {}).then(config => {
+    if (generation === version) render(config?.environment?.environmentId === environmentId ? config : null);
+  }).catch(() => { if (generation === version) render(null); });
+  content.append(providers);
+}
+
+function providerRenderer(target) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
   for (const name of ["Claude", "Codex", "OpenCode Go"]) {
@@ -1884,18 +1984,10 @@ function projects(selected) {
     providerBoxes.set(name, box);
     providerGrid.append(box);
   }
-  const environmentId = state.env.environmentId;
-  const providerUnavailable = () => {
-    if (generation !== version) return;
-    for (const [name, box] of providerBoxes)
-      box.replaceChildren(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted"));
-  };
-  rpc("server.getConfig", {}).then((config) => {
-    if (generation !== version) return;
-    if (!environmentId || config?.environment?.environmentId !== environmentId)
-      return providerUnavailable();
+  target.append(providerGrid);
+  return config => {
     for (const [name, box] of providerBoxes) {
-      const matches = (config.providers || []).filter((p) => {
+      const matches = (config?.providers || []).filter((p) => {
         const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
         const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
         return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
@@ -1923,13 +2015,18 @@ function projects(selected) {
       if (!matches.length) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
       box.replaceChildren(...children);
     }
-  }).catch(providerUnavailable);
-  providers.append(providerGrid);
-  content.append(providers);
+  };
+}
+
+function projects(selected, target = content) {
+  const embedded = target !== content;
+  const generation = version, environmentId = state.env.environmentId;
+  const usageNodes = new Map();
+  if (!embedded) legacyProjectPanels(usageNodes);
   const group = accordion("projects", "Projects", true);
   if (!selected) group.append(row(...globalProjectLinks()));
   else group.append(link("All projects", h("projects")));
-  content.append(group);
+  target.append(group);
   if (!selected) {
     const projectIds = new Set(state.projects.map((p) => p.id));
     const unbound = state.threads.filter((t) => !projectIds.has(t.projectId));
@@ -1963,7 +2060,7 @@ function projects(selected) {
       usage);
     let loaded = false;
     function loadProject() {
-      if (!project.open || loaded) return;
+      if (!project.open || loaded || (embedded && target.hidden)) return;
       loaded = true;
       questionView(p.id, version, questions).catch((e) => questions.append(tag("p", e.message)));
       loadWork();
@@ -1989,7 +2086,7 @@ function projects(selected) {
           ...(registeredApprover(r) ? [action("Revoke Approvals", async () => {
             const environmentId = state.env.environmentId, epoch = nextBoundaryRead;
             const current = () => generation === version && state?.env.environmentId === environmentId &&
-              epoch === nextBoundaryRead && boundaryVerified && boundaryReads === 0 && content.contains(roleRows) &&
+              epoch === nextBoundaryRead && boundaryVerified && boundaryReads === 0 && target.contains(roleRows) &&
               state.desk.roles.some(binding => registeredApprover(binding) && binding.project === r.project && binding.thread === r.thread);
             if (!current()) return;
             try {
@@ -2074,10 +2171,10 @@ function projects(selected) {
     if (missing.length && modelSelection) {
       const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
       const setupButton = action("Set up missing team roles", async () => {
-          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !content.contains(setupButton) || !activeProject(state, p.id)) return;
+          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !target.contains(setupButton) || !activeProject(state, p.id)) return;
           const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
           const requireSetup = () => {
-            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !content.contains(setupButton) || !activeProject(state, p.id))
+            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !target.contains(setupButton) || !activeProject(state, p.id))
               throw new Error("Environment or team setup changed. Review the project and try again.");
           };
           try {
@@ -2118,7 +2215,7 @@ function projects(selected) {
           await refresh();
           } catch (error) {
             if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
-            if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && content.contains(setupButton))
+            if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && target.contains(setupButton))
               feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
           }
         });
@@ -2525,6 +2622,7 @@ async function refresh(snapshot) {
     if (view !== "workspace" && !strip) workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
+      resetStripPanels(true);
       setCompactHost(null);
       stopShellUpdates();
       clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
@@ -2596,6 +2694,7 @@ async function refresh(snapshot) {
       hostDetails?.querySelector("#workspace-external")?.remove();
     }
     workspaceEnvironment = next.env.environmentId;
+    resetStripPanels(Boolean(state && state.env.environmentId !== next.env.environmentId));
     state = next;
     boundaryVerified = true;
     validatedRenderGeneration = generation;
@@ -2605,7 +2704,7 @@ async function refresh(snapshot) {
     navBar(view);
     if (view === "workspace" || strip) workspace(view === "workspace" ? id : undefined, view === "workspace");
     setCompactHost(next);
-    syncStripRoutes(view);
+    for (const key of openPanels) setPanel(key, true);
     content.replaceChildren();
     if (view !== "workspace")
       content.append(
@@ -2700,6 +2799,7 @@ async function refresh(snapshot) {
     // Outstanding issue reads belong to the unavailable desk instance.
     issueCache = {};
     state = null;
+    resetStripPanels(true);
     setCompactHost(null);
     workspacePanel.hidden = true;
     content.hidden = false;
@@ -2717,10 +2817,10 @@ async function refresh(snapshot) {
   }
 }
 window.addEventListener("hashchange", () => refresh());
-window.addEventListener("pagehide", () => { pageActive = false; compactHostRefresh?.visibilityChanged(); ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pagehide", () => { pageActive = false; syncStripVisibility(); ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
-  compactHostRefresh?.visibilityChanged();
+  syncStripVisibility();
   if (!event.persisted) return;
   if (!state) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;

@@ -315,3 +315,60 @@ summary {
   overflow: auto;
   overscroll-behavior: contain;
 }
+
+#desk-strip {
+  position: relative;
+  column-gap: .4rem;
+}
+.compact-metrics { gap: .25rem; }
+.compact-metrics > span > span { display: inline-block; width: 4ch; text-align: end; }
+#metric-temperature { display: inline-block; width: 6ch; text-align: end; }
+#metric-temperature[data-missing="true"] { visibility: hidden; }
+.strip-controls { margin-inline-start: auto; }
+.strip-controls button, #panels-toggle {
+  min-height: 24px;
+  min-width: 24px;
+  margin: 0;
+  padding: .1rem .35rem;
+  font: inherit;
+  color: #c8d9d1;
+  background: transparent;
+  border: 1px solid #53645c;
+}
+.strip-controls button::before { content: "▸"; margin-inline-end: .25em; }
+.strip-controls button[aria-expanded="true"]::before { content: "▾"; }
+#panels-toggle, #panels-popover { display: none; }
+#panels-popover {
+  position: absolute;
+  z-index: 2;
+  inset-inline-end: .4rem;
+  inset-block-start: 100%;
+  max-width: calc(100% - .8rem);
+  margin: 0;
+  padding: .35rem .55rem;
+  background: #172023;
+  border: 1px solid #53645c;
+  border-radius: .35rem;
+}
+#panels-popover label {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  min-height: 24px;
+  cursor: pointer;
+}
+#panels-popover input { width: auto; min-width: 0; margin: 0; }
+.desk-panel {
+  max-height: min(24rem, 46dvh);
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 540px) {
+  #desk-strip { font-size: .73rem; column-gap: .25rem; }
+  #desk-strip .strip-controls { display: none; }
+  #panels-toggle { display: inline-block; margin-inline-start: auto; }
+  #panels-popover { display: block; }
+  .desk-panel :is(.actions, .row) > * { min-width: 0; max-width: 100%; }
+}
