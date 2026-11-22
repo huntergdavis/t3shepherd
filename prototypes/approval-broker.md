@@ -52,7 +52,7 @@ Approvals can respond to registered workers and Coordinators in any project in t
 
 An owner can select **Send to Approvals** on a verified eligible Questions card. The desk rechecks the active source and destination in the same T3 environment, binds the exact reviewed card and sends its identifiers as a native thread message. This is an explicit handoff, with no watcher or automatic approval. The same card and recipient use the same native command identity for retries. A returned sequence confirms T3 recorded the message dispatch. It does not establish provider delivery or an approval decision.
 
-### Context review and one-minute checks
+### Context review and three-minute checks
 
 The Approvals lane uses the broker's local client for each individual request. Start with the identifiers from the handoff.
 
@@ -63,7 +63,7 @@ node scripts/approval-broker.mjs respond CLAIM ENV PROJECT THREAD REQUEST accept
 
 For the second command, choose one literal decision from the review output and pass its `reviewedCard` digest. Assess the request's purpose and consequences in context. Leave ambiguous or oversized requests for the owner. The broker requires the digest to match the exact current card before it can send a decision for the Approvals role. It rechecks binding and offered choice through the existing final socket. A matching digest confirms the card contents checked by the broker. The procedural model cannot prove the caller's identity or judgment. T3's native pending-state validation remains the final mutation boundary, and provider delivery is separate.
 
-The one-minute activity check is disabled by default. After review, deployment and verification, an authorized operator can opt in when starting the existing broker by setting both `DESK_APPROVAL_WATCH_ENVIRONMENT` and `DESK_APPROVAL_WATCH_THREAD` to the exact registered environment and thread. It requires the existing `DESK_APPROVAL_CREDENTIAL=bearer` FD 3 path. Never send that bearer to the lane. This code adds no live service unit or schedule.
+The three-minute activity check is disabled by default. After review, deployment and verification, an authorized operator can opt in when starting the existing broker by setting both `DESK_APPROVAL_WATCH_ENVIRONMENT` and `DESK_APPROVAL_WATCH_THREAD` to the exact registered environment and thread. It requires the existing `DESK_APPROVAL_CREDENTIAL=bearer` FD 3 path. Never send that bearer to the lane. This code adds no live service unit or schedule.
 
 Each check scans the current native shell's pending-request hints for eligible registered threads across projects, then verifies their pending cards and sends one contextual message per eligible card to the pinned lane. The final socket rechecks both projects and threads, the binding and the card before a message is attempted. Checks single-flight and the durable activity table records the exact target, recipient and native dispatch outcome. An uncertain send is retained without automatic resend. The activity check never issues an approval decision. Check the owner desk or native UI for unavailable/unhinted requests and reconcile uncertain handoffs there before any retry.
 

@@ -74,9 +74,9 @@ function fixture(t, path = ":memory:") {
   return { db, options, sends, reads, state };
 }
 
-test("one-minute Approvals checker delivers each eligible pending card to the exact lane and records each handoff once", async t => {
+test("three-minute Approvals checker delivers each eligible pending card to the exact lane and records each handoff once", async t => {
   const { db, options, sends, reads } = fixture(t);
-  assert.equal(approvalCheckInterval, 60_000);
+  assert.equal(approvalCheckInterval, 180_000);
   assert.deepEqual(await createApprovalActivityPoller(options).check(), { recorded: 3, unavailable: 0 });
   assert.deepEqual(await createApprovalActivityPoller(options).check(), { recorded: 0, unavailable: 0 });
   assert.deepEqual([...new Set(reads)].sort(), ["approver", "coordinator", "worker"]);
@@ -84,7 +84,7 @@ test("one-minute Approvals checker delivers each eligible pending card to the ex
     && message.decision === undefined && message.dispatchMode.type === "queue_after_active"));
   assert.equal(new Set(sends.map(message => message.commandId)).size, 3);
   for (const { text } of sends) {
-    assert.match(text, /check every 60 seconds/);
+    assert.match(text, /check every 180 seconds/);
     assert.match(text, /Exact claimedActor .* "approver"/);
     assert.match(text, /Review argument order: claimedActor, environmentId, projectId, threadId, requestId/);
     assert.match(text, /Respond argument order: claimedActor, environmentId, projectId, threadId, requestId, DECISION, REVIEWED_CARD/);
