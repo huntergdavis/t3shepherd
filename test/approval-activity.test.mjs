@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { approvalCheckInterval, createApprovalActivityPoller } from "../lib/approval-activity.mjs";
+import { approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity } from "../lib/approval-activity.mjs";
 
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 
@@ -82,6 +83,16 @@ test("one-minute Approvals checker delivers each eligible pending card to the ex
   assert.ok(sends.every(message => message.type === "message.dispatch" && message.threadId === "approver"
     && message.decision === undefined && message.dispatchMode.type === "queue_after_active"));
   assert.equal(new Set(sends.map(message => message.commandId)).size, 3);
+  for (const { text } of sends) {
+    assert.match(text, /check every 60 seconds/);
+    assert.match(text, /Exact claimedActor .* "approver"/);
+    assert.match(text, /Review argument order: claimedActor, environmentId, projectId, threadId, requestId/);
+    assert.match(text, /Respond argument order: claimedActor, environmentId, projectId, threadId, requestId, DECISION, REVIEWED_CARD/);
+    assert.match(text, /set -- 'approver' 'A'/);
+    assert.match(text, /approval-broker\.mjs' review "\$@"/);
+    assert.match(text, /respond "\$@" "\$DECISION" "\$REVIEWED_CARD"/);
+    assert.match(text, /unconfirmed or duplicate, do not replay/);
+  }
   const rows = db.prepare("SELECT project,thread,request,outcome,sequence FROM approval_activity_handoffs ORDER BY rowid").all();
   assert.deepEqual(rows.map(row => Object.values(row)), [
     ["workers", "worker", "request", "dispatch-recorded", 4],
@@ -139,4 +150,40 @@ test("watcher delivers distinct long IDs losslessly and skips over-budget cards 
   const messages = sends.map(message => JSON.parse(message.text.slice(message.text.indexOf("{"))));
   assert.deepEqual(messages.filter(message => message.threadId === "worker").map(message => message.requestId), ids);
   assert.notEqual(sends[0].commandId, sends[1].commandId);
+});
+
+test("standalone handoff commands retain the full argument vector without inheriting decisions", t => {
+  const directory = mkdtempSync(join(tmpdir(), "approval-activity-command-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = join(directory, "stub's broker.mjs");
+  const deskData = join(directory, "desk $literal");
+  writeFileSync(script, "console.log(JSON.stringify([process.env.DESK_DATA, ...process.argv.slice(2)]));");
+  const approverThreadId = "bound'approver";
+  const environmentId = "environment $literal";
+  const projectId = "project;literal";
+  const threadId = "thread$(false)";
+  const requestId = longApprovalId() + "'\\literal";
+  const message = formatApprovalActivity({ approverThreadId, expectedEnvironmentId: environmentId,
+    projectId, threadId, requestId }, { script, deskData });
+  const [review, respond, inspect] = [...message.matchAll(/```sh\n([\s\S]*?)\n```/g)].map(match => match[1]);
+  assert.equal(JSON.parse(message.slice(message.indexOf("{"))).requestId, requestId);
+  assert.match(message, /VP and Approvals targets go to the owner/);
+  assert.match(message, /Preserve explicit denials/);
+  assert.match(message, /dispatch sequence alone does not establish provider delivery/);
+  const digest = "a".repeat(64);
+  const shell = spawnSync("/bin/sh", ["-eu", "-c", [
+    "DECISION=accept REVIEWED_CARD=must-not-carry ATTEMPT=old",
+    review,
+    'test -z "${DECISION+x}${REVIEWED_CARD+x}${ATTEMPT+x}"',
+    `DECISION=decline REVIEWED_CARD=${digest} ATTEMPT=fixture-attempt`,
+    respond,
+    inspect,
+  ].join("\n")], { encoding: "utf8" });
+  assert.equal(shell.status, 0, shell.stderr);
+  const target = [approverThreadId, environmentId, projectId, threadId, requestId];
+  assert.deepEqual(shell.stdout.trim().split("\n").map(line => JSON.parse(line)), [
+    [deskData, "review", ...target],
+    [deskData, "respond", ...target, "decline", digest],
+    [deskData, "inspect", approverThreadId, "fixture-attempt"],
+  ]);
 });
