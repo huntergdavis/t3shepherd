@@ -1,3 +1,4 @@
+import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
 import {
   caughtUp,
   coordinatorQuestions,
@@ -23,7 +24,81 @@ import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
   nav = document.querySelector("nav"),
-  notice = document.querySelector("#notice");
+  notice = document.querySelector("#notice"),
+  strip = document.querySelector("#desk-strip"),
+  hostDetails = document.querySelector("#desk-host"),
+  hostToggle = document.querySelector("#host-toggle");
+let compactHostRefresh, compactHostEnvironment, compactHostSample, workspaceEnvironment;
+const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
+  .map(key => [key, document.querySelector("#metric-" + key)]));
+const compactHostVisible = () => pageActive && document.visibilityState !== "hidden" && strip && !strip.hidden;
+function renderCompactHost(host) {
+  compactHostSample = host;
+  for (const [key, value] of Object.entries(compactHostMetrics(host))) {
+    const node = metricNodes[key];
+    if (!node) continue;
+    node.hidden = value === null;
+    if (node.textContent !== (value ?? "")) node.textContent = value ?? "";
+  }
+  if (hostDetails && !hostDetails.hidden) {
+    const grid = tag("div", "", "host-grid");
+    grid.append(historyCard("CPU", host?.history, "cpu"), historyCard("Memory", host?.history, "memory"));
+    const disk = tag("p", host?.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Disk metrics unavailable.");
+    const temp = host?.temperature ? tag("p", host.temperature.celsius + " °C · " + host.temperature.sensor) : null;
+    const open = hostDetails.querySelector("#workspace-external");
+    hostDetails.replaceChildren(tag("p", host?.name || "Host metrics unavailable."), grid, disk,
+      ...(temp ? [temp] : []), ...(open ? [open] : []));
+  }
+}
+function setCompactHost(next) {
+  if (!strip) return;
+  const environmentId = next?.env.environmentId;
+  strip.hidden = !environmentId;
+  if (!environmentId || environmentId !== compactHostEnvironment) {
+    compactHostRefresh?.stop();
+    compactHostRefresh = null;
+    compactHostEnvironment = environmentId;
+    hostDetails.hidden = true;
+    hostToggle.setAttribute("aria-expanded", "false");
+  }
+  renderCompactHost(next?.desk.host);
+  if (environmentId && !compactHostRefresh) {
+    compactHostRefresh = createHostRefresh({
+      visible: compactHostVisible,
+      read: signal => api("/desk/api/status?panel=host", undefined, signal),
+      publish(nextStatus) {
+        if (!nextStatus?.environmentId || nextStatus.environmentId !== compactHostEnvironment) {
+          invalidateNativeQuestions();
+          void refresh();
+          return;
+        }
+        renderCompactHost(nextStatus.host);
+      },
+      failed(error) {
+        if (error.status === 401) void refresh(null);
+      },
+    });
+    compactHostRefresh.start();
+  }
+}
+if (hostToggle) hostToggle.onclick = () => {
+  hostDetails.hidden = !hostDetails.hidden;
+  hostToggle.setAttribute("aria-expanded", String(!hostDetails.hidden));
+  if (!hostDetails.hidden) renderCompactHost(compactHostSample);
+};
+const stripRoutes = new Map(["providers", "projects"].map(route => [route, document.querySelector("#" + route + "-toggle")]));
+for (const [route, button] of stripRoutes) {
+  if (button) button.onclick = () => {
+    location.hash = location.hash === "#" + route ? "#workspace" : "#" + route;
+  };
+}
+function syncStripRoutes(view) {
+  for (const [route, button] of stripRoutes) {
+    const active = route === "providers" ? location.hash === "#providers" : view === "projects" && location.hash !== "#providers";
+    button?.setAttribute("aria-expanded", String(active));
+  }
+}
+document.addEventListener?.("visibilitychange", () => compactHostRefresh?.visibilityChanged());
 let state,
   version = 0,
   noticeTimer;
@@ -391,10 +466,10 @@ const row = (...nodes) => {
 const h = (view, id = "") =>
   "#" + view + (id ? "/" + encodeURIComponent(id) : "");
 function scope() {
-  const [view = "inbox", id = ""] = (location.hash.slice(1) || "inbox").split(
+  const [route = "workspace", id = ""] = (location.hash.slice(1) || "workspace").split(
     "/",
   );
-  return [view, decodeURIComponent(id)];
+  return [route === "providers" ? "projects" : route, decodeURIComponent(id)];
 }
 function feedback(text) {
   notice.textContent = text;
@@ -439,7 +514,7 @@ function input(label, type = "text") {
   return x;
 }
 function navBar(view) {
-  nav.replaceChildren(
+  nav?.replaceChildren(
     ...views.map((key) => {
       const a = link(
           viewLabels[key] + (key === "questions" && state ? " (" + countLabel() + ")" : ""),
@@ -1800,6 +1875,7 @@ function projects(selected) {
       for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
   });
   const providers = accordion("providers", "Providers", true);
+  providers.id = "providers-panel";
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
   for (const name of ["Claude", "Codex", "OpenCode Go"]) {
@@ -2150,9 +2226,9 @@ function liveWorkspacePath(frame) {
   }
 }
 
-function workspace(id) {
+function workspace(id, hideDesk = true) {
   let frame = workspacePanel.querySelector("iframe");
-  let openLink = workspacePanel.querySelector("#workspace-external");
+  let openLink = (hostDetails || workspacePanel).querySelector("#workspace-external");
   const requested = id ? workspaceThreadPath(state.env.environmentId, id) : null;
   const route = workspaceRoute(
     requested,
@@ -2169,6 +2245,7 @@ function workspace(id) {
       openLink.href = location.origin + path;
     };
     frame.addEventListener("load", () => {
+      performance.mark("workspace-loaded");
       syncLink();
       if (!liveWorkspacePath(frame)) return;
       // Same-document T3 navigation does not fire the iframe's load event.
@@ -2177,12 +2254,19 @@ function workspace(id) {
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, syncLink);
     frame.src = route.path;
-    workspacePanel.append(row(openLink), frame);
+    if (hostDetails) {
+      hostDetails.querySelector("#workspace-external")?.remove();
+      hostDetails.append(openLink);
+      workspacePanel.append(frame);
+    } else {
+      workspacePanel.append(row(openLink), frame);
+    }
+    performance.mark("workspace-mounted");
   } else if (route.load) {
     frame.src = route.path;
   }
   openLink.href = location.origin + route.path;
-  content.hidden = true;
+  content.hidden = hideDesk;
   workspacePanel.hidden = false;
 }
 const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
@@ -2438,12 +2522,15 @@ async function refresh(snapshot) {
       return;
     }
     pendingDirectGeneration = 0;
-    workspacePanel.hidden = true;
+    if (view !== "workspace" && !strip) workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
+      setCompactHost(null);
       stopShellUpdates();
       clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
       workspacePanel.replaceChildren();
+      workspaceEnvironment = undefined;
+      hostDetails?.querySelector("#workspace-external")?.remove();
       state = null;
       issueCache = {};
       inboxDrawers.clear();
@@ -2504,6 +2591,11 @@ async function refresh(snapshot) {
           ...[...(issueCache.scopedIssueObservations?.values() || [])].flatMap((item) => item.errors)];
     }
     syncNativeDepartures(next.threads, state?.threads);
+    if (workspaceEnvironment && next.env.environmentId !== workspaceEnvironment) {
+      workspacePanel.replaceChildren();
+      hostDetails?.querySelector("#workspace-external")?.remove();
+    }
+    workspaceEnvironment = next.env.environmentId;
     state = next;
     boundaryVerified = true;
     validatedRenderGeneration = generation;
@@ -2511,6 +2603,9 @@ async function refresh(snapshot) {
     roleRenderers.clear();
     if (directTicket) { endBoundaryRead(directTicket, next); directTicket = null; }
     navBar(view);
+    if (view === "workspace" || strip) workspace(view === "workspace" ? id : undefined, view === "workspace");
+    setCompactHost(next);
+    syncStripRoutes(view);
     content.replaceChildren();
     if (view !== "workspace")
       content.append(
@@ -2553,6 +2648,7 @@ async function refresh(snapshot) {
     }
     if (view === "projects") {
       projects(id);
+      if (location.hash === "#providers") content.querySelector("#providers-panel")?.scrollIntoView?.();
       if (focusedAccordion) {
         const restored = [...content.querySelectorAll("details")].find((d) => d.dataset.dashboardKey === focusedAccordion);
         restored?.querySelector("summary")?.focus();
@@ -2563,7 +2659,7 @@ async function refresh(snapshot) {
         [...(section?.querySelectorAll("button") || [])].find((b) => b.textContent === focusedButton.text)?.focus();
       }
     }
-    else if (view === "workspace") workspace(id);
+    else if (view === "workspace") return;
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {
       content.append(
@@ -2604,6 +2700,7 @@ async function refresh(snapshot) {
     // Outstanding issue reads belong to the unavailable desk instance.
     issueCache = {};
     state = null;
+    setCompactHost(null);
     workspacePanel.hidden = true;
     content.hidden = false;
     navBar(view);
@@ -2620,9 +2717,10 @@ async function refresh(snapshot) {
   }
 }
 window.addEventListener("hashchange", () => refresh());
-window.addEventListener("pagehide", () => { pageActive = false; ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pagehide", () => { pageActive = false; compactHostRefresh?.visibilityChanged(); ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
+  compactHostRefresh?.visibilityChanged();
   if (!event.persisted) return;
   if (!state) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;

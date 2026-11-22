@@ -5,7 +5,8 @@ export const DESK_FETCH_ABORT_MS = 15000;
 // and retain unverified rows before the desk uses its source backstop.
 export const NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS + 5000;
 
-export async function api(path, body) {
+export async function api(path, body, signal) {
+  const timeout = AbortSignal.timeout(DESK_FETCH_ABORT_MS);
   const res = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
     headers: {
@@ -13,7 +14,7 @@ export async function api(path, body) {
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(DESK_FETCH_ABORT_MS),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));

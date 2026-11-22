@@ -16,11 +16,21 @@
     <link rel="stylesheet" href="/desk/style.css" />
   </head>
   <body>
-    <header>
-      <a class="brand" href="#inbox">t3shepherd</a>
-      <nav aria-label="Workspace"></nav>
+    <header id="desk-strip" hidden>
+      <div class="compact-metrics" aria-label="Host metrics">
+        <span>CPU <span id="metric-cpu">—</span></span>
+        <span><abbr title="Memory">RAM</abbr> <span id="metric-ram">—</span></span>
+        <span>Disk <span id="metric-disk">—</span></span>
+        <span id="metric-temperature" aria-label="Temperature" hidden></span>
+      </div>
+      <div class="strip-controls" aria-label="Desk panels">
+        <button type="button" id="host-toggle" aria-expanded="false" aria-controls="desk-host">Host</button>
+        <button type="button" id="providers-toggle" aria-expanded="false" aria-controls="content">Providers</button>
+        <button type="button" id="projects-toggle" aria-expanded="false" aria-controls="content">Projects</button>
+      </div>
     </header>
     <main>
+      <section id="desk-host" aria-label="Host details" hidden></section>
       <section id="content" aria-live="polite">
         Connecting to your desk…
       </section>

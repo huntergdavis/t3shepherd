@@ -79,7 +79,7 @@ const rememberProject = db.prepare(
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "host-strip.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
@@ -217,6 +217,8 @@ async function api(req, res, route) {
       play: process.env.DESK_PLAY_URL || null,
     };
     const environment = await descriptor(true);
+    if (route === "status" && new URL(req.url, "http://desk").searchParams.get("panel") === "host")
+      return json(res, { environmentId: environment.environmentId, host: desk.host });
     const { shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId);
     if ((await descriptor(true)).environmentId !== environment.environmentId)
       fail(503, "T3 environment changed during the project read. Retry.");

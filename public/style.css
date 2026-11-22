@@ -283,3 +283,35 @@ summary {
 
 .dashboard-section, .actions, fieldset { min-width: 0; }
 .dashboard-section > *, .actions > * { min-width: 0; max-width: 100%; }
+
+#desk-strip {
+  display: flex;
+  gap: .25rem .75rem;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: .25rem .45rem;
+  font-size: .8rem;
+}
+.compact-metrics, .strip-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .15rem .5rem;
+  min-width: 0;
+}
+.compact-metrics > span, .strip-controls > * { white-space: nowrap; }
+.compact-metrics { font-variant-numeric: tabular-nums; }
+.strip-controls button { margin: 0; font-size: inherit; padding: .18rem .45rem; }
+.strip-controls a { padding: .18rem .25rem; }
+#desk-host {
+  max-height: min(22rem, 46dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+#workspace iframe { height: max(320px, calc(100dvh - 145px)); }
+#desk-strip:not([hidden]) + main:has(> #workspace:not([hidden])) > #content:not([hidden]) {
+  max-height: min(24rem, 46dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
