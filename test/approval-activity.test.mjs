@@ -1,3 +1,4 @@
+import { decodeApprovalRequestId, encodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -86,10 +87,10 @@ test("three-minute Approvals checker delivers each eligible pending card to the 
   for (const { text } of sends) {
     assert.match(text, /check every 180 seconds/);
     assert.match(text, /Exact claimedActor .* "approver"/);
-    assert.match(text, /Review argument order: claimedActor, environmentId, projectId, threadId, requestId/);
-    assert.match(text, /Respond argument order: claimedActor, environmentId, projectId, threadId, requestId, DECISION, REVIEWED_CARD/);
-    assert.match(text, /approval-broker\.mjs' review 'approver' 'A' /);
-    assert.match(text, /approval-broker\.mjs' respond 'approver' 'A' .* '' ''$/m);
+    assert.match(text, /Review argument order: claimedActor, environmentId, projectId, threadId, opaque request token/);
+    assert.match(text, /Respond argument order: claimedActor, environmentId, projectId, threadId, opaque request token, DECISION, REVIEWED_CARD/);
+    assert.match(text, /approval-broker\.mjs' review-v1 'approver' 'A' /);
+    assert.match(text, /approval-broker\.mjs' respond-v1 'approver' 'A' .* '' ''$/m);
     assert.match(text, /unconfirmed or duplicate, do not replay/);
   }
   const rows = db.prepare("SELECT project,thread,request,outcome,sequence FROM approval_activity_handoffs ORDER BY rowid").all();
@@ -160,7 +161,7 @@ test("single-line review, respond and inspect preserve percent escapes and exact
   writeFileSync(script, `
     const argv = process.argv.slice(2);
     const reply = { args: [process.env.DESK_DATA, ...argv] };
-    if (argv[0] === "review") Object.assign(reply, { outcome: "review-ready", choices: ["decline"], reviewedCard: "${digest}" });
+    if (argv[0] === "review-v1") Object.assign(reply, { outcome: "review-ready", choices: ["decline"], reviewedCard: "${digest}" });
     console.log(JSON.stringify(reply));
   `);
   const approverThreadId = "bound'approver";
@@ -187,14 +188,26 @@ test("single-line review, respond and inspect preserve percent escapes and exact
   const reviewed = run(review);
   assert.equal(reviewed.status, 0, reviewed.stderr);
   const reviewReply = JSON.parse(reviewed.stdout);
-  const target = [approverThreadId, environmentId, projectId, threadId, requestId];
+  const target = [approverThreadId, environmentId, projectId, threadId, encodeApprovalRequestId(requestId)];
   assert.deepEqual(reviewReply, {
-    args: [deskData, "review", ...target], outcome: "review-ready", choices: ["decline"], reviewedCard: digest,
+    args: [deskData, "review-v1", ...target], outcome: "review-ready", choices: ["decline"], reviewedCard: digest,
   });
+  assert.equal(decodeApprovalRequestId(reviewReply.args.at(-1)), requestId);
   const response = run(respond.replace(/'' ''$/, "'" + reviewReply.choices[0] + "' '" + reviewReply.reviewedCard + "'"));
   assert.equal(response.status, 0, response.stderr);
-  assert.deepEqual(JSON.parse(response.stdout).args, [deskData, "respond", ...target, "decline", digest]);
+  assert.deepEqual(JSON.parse(response.stdout).args, [deskData, "respond-v1", ...target, "decline", digest]);
   const inspection = run(inspect.replace(/''$/, "'fixture-attempt'"));
   assert.equal(inspection.status, 0, inspection.stderr);
   assert.deepEqual(JSON.parse(inspection.stdout).args, [deskData, "inspect", approverThreadId, "fixture-attempt"]);
+});
+
+test("versioned approval token rejects malformed, oversized and noncanonical UTF-8 encodings", () => {
+  assert.equal(decodeApprovalRequestId(encodeApprovalRequestId("é%253A")), "é%253A");
+  assert.equal(decodeApprovalRequestId(encodeApprovalRequestId("é".repeat(4096))).length, 4096);
+  const token = encodeApprovalRequestId("a");
+  const checksum = token.split(".")[1];
+  for (const invalid of ["", "YQ==", "YR", "a", "_w", "AA", "a".repeat(10924),
+    "Yg." + checksum, "YR." + checksum, token + "="]) {
+    assert.throws(() => decodeApprovalRequestId(invalid));
+  }
 });

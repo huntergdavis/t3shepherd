@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createConnection } from "node:net";
 import { once } from "node:events";
@@ -12,6 +12,8 @@ import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { approvalRequestIdLimit, validApprovalRequestId } from "../public/native-approval.js";
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 import { approvalDigest } from "../lib/approval-activity.mjs";
+import { encodeApprovalRequestId } from "../lib/approval-request-token.mjs";
+import { promisify } from "node:util";
 import { migrateEvidencePending } from "../lib/decision-migration.mjs";
 
 test("interrupted evidence migration rolls back schema and quarantines nonzero legacy claims on restart", (t) => {
@@ -977,4 +979,32 @@ test("broker socket bounds encoded bytes independently in each direction and pre
   for await (const _chunk of socket) { /* Drain the reply. */ }
   assert.equal(calls[1].requestId, "🧪");
   assert.deepEqual(await sendApproval(socketPath, { largeReply: true }), { outcome: "broker-response-too-large" });
+});
+
+test("versioned CLI sends only the canonical request ID to the socket", async t => {
+  const directory = socketFixtureDirectory();
+  const socketDirectory = join(directory, "approval-broker");
+  mkdirSync(socketDirectory);
+  const seen = [];
+  const server = approvalSocket(async input => {
+    seen.push(input);
+    return { outcome: input.action === "review" ? "review-ready" : "dispatch-recorded" };
+  });
+  t.after(async () => {
+    if (server.listening) await new Promise(done => server.close(done));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await listenApprovalSocket(server, join(socketDirectory, "broker.sock"));
+  const invoke = (mode, request, ...extra) => promisify(execFile)(process.execPath,
+    ["scripts/approval-broker.mjs", mode, "approver", "env", "project", "thread", request, ...extra],
+    { env: { ...process.env, DESK_DATA: directory } });
+  const requestId = longApprovalId() + "%253A%25253A";
+  const token = encodeApprovalRequestId(requestId);
+  await invoke("review-v1", token);
+  await invoke("respond-v1", token, "decline", "a".repeat(64));
+  await invoke("review", token);
+  await assert.rejects(invoke("review-v1", token + "="));
+  assert.deepEqual(seen.map(input => input.requestId), [requestId, requestId, token]);
+  assert.equal(seen[1].decision, "decline");
+  assert.equal(seen[1].reviewedCard, "a".repeat(64));
 });

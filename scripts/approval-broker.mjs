@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { approvalCheckInterval, createApprovalActivityPoller } from "../lib/approval-activity.mjs";
+import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
@@ -75,13 +76,15 @@ try {
     process.once("SIGTERM", shutdown);
     process.once("SIGINT", shutdown);
     console.error("Approval broker ready. Role claims are procedural and caller identity is unverified.");
-  } else if (mode === "review" && args.length === 5) {
-    const [claimedActor, environmentId, projectId, threadId, requestId] = args;
+  } else if (["review", "review-v1"].includes(mode) && args.length === 5) {
+    const [claimedActor, environmentId, projectId, threadId, request] = args;
+    const requestId = mode === "review-v1" ? decodeApprovalRequestId(request) : request;
     const result = await sendApproval(socketPath, { action: "review", claimedActor, environmentId, projectId, threadId, requestId });
     console.log(JSON.stringify(result));
     if (result.outcome !== "review-ready") process.exitCode = 1;
-  } else if (mode === "respond" && [6, 7].includes(args.length)) {
-    const [claimedActor, environmentId, projectId, threadId, requestId, decision, reviewedCard] = args;
+  } else if ((mode === "respond" && [6, 7].includes(args.length)) || (mode === "respond-v1" && args.length === 7)) {
+    const [claimedActor, environmentId, projectId, threadId, request, decision, reviewedCard] = args;
+    const requestId = mode === "respond-v1" ? decodeApprovalRequestId(request) : request;
     const result = await sendApproval(socketPath, { claimedActor, environmentId, projectId, threadId, requestId, decision, reviewedCard });
     console.log(JSON.stringify(result));
     if (result.outcome !== "dispatch-recorded") process.exitCode = 1;
