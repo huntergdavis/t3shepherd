@@ -4,7 +4,7 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { approvalCheckInterval, createApprovalActivityPoller } from "../lib/approval-activity.mjs";
+import { approvalCheckInterval, createApprovalActivityPoller, matchesApprovalHandoff, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
 import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
@@ -41,6 +41,21 @@ try {
       : localT3ApprovalAdapter({ cookie: credential });
     const broker = createApprovalPrototype({ db, readRoles, adapter });
     const server = approvalSocket(async input => {
+      if (input.action === "review-handoff" || input.action === "respond-handoff") {
+        const target = resolveApprovalHandoff(db, readRoles, input);
+        if (!target) return { outcome: "handoff-unavailable" };
+        if (input.action === "respond-handoff") {
+          if (!matchesApprovalHandoff(input.handoffReference, target, input.reviewedCard))
+            return { outcome: "handoff-changed" };
+          return broker.respond({ ...target, decision: input.decision, reviewedCard: input.reviewedCard });
+        }
+        const review = await broker.review(target);
+        if (review.outcome === "review-ready" &&
+            !matchesApprovalHandoff(input.handoffReference, target, review.reviewedCard))
+          return { outcome: "handoff-changed" };
+        return Buffer.byteLength(JSON.stringify(review) + "\n") > approvalSocketLimit
+          ? { outcome: "review-too-large" } : review;
+      }
       if (input.action === "review") {
         const review = await broker.review(input);
         // Refuse the whole review rather than silently omitting context.
@@ -76,6 +91,12 @@ try {
     process.once("SIGTERM", shutdown);
     process.once("SIGINT", shutdown);
     console.error("Approval broker ready. Role claims are procedural and caller identity is unverified.");
+  } else if ((mode === "review-handoff" && args.length === 2) ||
+      (mode === "respond-handoff" && args.length === 4)) {
+    const [claimedActor, handoffReference, decision, reviewedCard] = args;
+    const result = await sendApproval(socketPath, { action: mode, claimedActor, handoffReference, decision, reviewedCard });
+    console.log(JSON.stringify(result));
+    if (result.outcome !== (mode === "review-handoff" ? "review-ready" : "dispatch-recorded")) process.exitCode = 1;
   } else if (["review", "review-v1"].includes(mode) && args.length === 5) {
     const [claimedActor, environmentId, projectId, threadId, request] = args;
     const requestId = mode === "review-v1" ? decodeApprovalRequestId(request) : request;

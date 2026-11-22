@@ -1,3 +1,4 @@
+import { matchApproval } from "../public/native-approval.js";
 import { decodeApprovalRequestId, encodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,7 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity } from "../lib/approval-activity.mjs";
+import { approvalDigest, approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity, matchesApprovalHandoff, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
 
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 
@@ -87,10 +88,8 @@ test("three-minute Approvals checker delivers each eligible pending card to the 
   for (const { text } of sends) {
     assert.match(text, /check every 180 seconds/);
     assert.match(text, /Exact claimedActor .* "approver"/);
-    assert.match(text, /Review argument order: claimedActor, environmentId, projectId, threadId, opaque request token/);
-    assert.match(text, /Respond argument order: claimedActor, environmentId, projectId, threadId, opaque request token, DECISION, REVIEWED_CARD/);
-    assert.match(text, /approval-broker\.mjs' review-v1 'approver' 'A' /);
-    assert.match(text, /approval-broker\.mjs' respond-v1 'approver' 'A' .* '' ''$/m);
+    assert.match(text, /review-handoff 'approver' '[a-f0-9]{64}'/);
+    assert.match(text, /respond-handoff 'approver' '[a-f0-9]{64}' '' ''/);
     assert.match(text, /unconfirmed or duplicate, do not replay/);
   }
   const rows = db.prepare("SELECT project,thread,request,outcome,sequence FROM approval_activity_handoffs ORDER BY rowid").all();
@@ -210,4 +209,27 @@ test("versioned approval token rejects malformed, oversized and noncanonical UTF
     "Yg." + checksum, "YR." + checksum, token + "="]) {
     assert.throws(() => decodeApprovalRequestId(invalid));
   }
+});
+
+test("short reference resolves the canonical long target and binds the original card digest", async t => {
+  const { db, options, sends, state } = fixture(t);
+  const requestId = longApprovalId() + "%253A%25253A";
+  state.workerIds = [requestId];
+  await createApprovalActivityPoller(options).check();
+  const [message] = sends;
+  const reference = message.commandId.slice("approval-activity-".length);
+  assert.match(message.text, new RegExp("review-handoff 'approver' '" + reference + "'"));
+  const target = resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "approver" });
+  assert.deepEqual(target, { environmentId: "A", projectId: "workers", threadId: "worker", requestId, claimedActor: "approver" });
+  const digest = approvalDigest(matchApproval(projection(threads[1], [requestId]), target));
+  assert.equal(matchesApprovalHandoff(reference, target, digest), true);
+  assert.equal(matchesApprovalHandoff(reference, target, "b".repeat(64)), false);
+  assert.equal(matchesApprovalHandoff(reference, { ...target, requestId: requestId + "%25" }, digest), false);
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "vp" }), null);
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: "b".repeat(64), claimedActor: "approver" }), null);
+  db.prepare("UPDATE approval_activity_handoffs SET outcome='unconfirmed' WHERE id=?").run(message.commandId);
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "approver" }), null);
+  db.prepare("UPDATE approval_activity_handoffs SET outcome='dispatch-recorded' WHERE id=?").run(message.commandId);
+  state.roles = state.roles.filter(role => role.thread !== "approver");
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "approver" }), null);
 });
