@@ -152,12 +152,18 @@ test("watcher delivers distinct long IDs losslessly and skips over-budget cards 
   assert.notEqual(sends[0].commandId, sends[1].commandId);
 });
 
-test("standalone handoff commands retain the full argument vector without inheriting decisions", t => {
+test("review, respond and inspect preserve exact arguments in separate shells", t => {
   const directory = mkdtempSync(join(tmpdir(), "approval-activity-command-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const script = join(directory, "stub's broker.mjs");
   const deskData = join(directory, "desk $literal");
-  writeFileSync(script, "console.log(JSON.stringify([process.env.DESK_DATA, ...process.argv.slice(2)]));");
+  const digest = "a".repeat(64);
+  writeFileSync(script, `
+    const argv = process.argv.slice(2);
+    const reply = { args: [process.env.DESK_DATA, ...argv] };
+    if (argv[0] === "review") Object.assign(reply, { outcome: "review-ready", choices: ["decline"], reviewedCard: "${digest}" });
+    console.log(JSON.stringify(reply));
+  `);
   const approverThreadId = "bound'approver";
   const environmentId = "environment $literal";
   const projectId = "project;literal";
@@ -170,20 +176,25 @@ test("standalone handoff commands retain the full argument vector without inheri
   assert.match(message, /VP and Approvals targets go to the owner/);
   assert.match(message, /Preserve explicit denials/);
   assert.match(message, /dispatch sequence alone does not establish provider delivery/);
-  const digest = "a".repeat(64);
-  const shell = spawnSync("/bin/sh", ["-eu", "-c", [
-    "DECISION=accept REVIEWED_CARD=must-not-carry ATTEMPT=old",
-    review,
-    'test -z "${DECISION+x}${REVIEWED_CARD+x}${ATTEMPT+x}"',
-    `DECISION=decline REVIEWED_CARD=${digest} ATTEMPT=fixture-attempt`,
-    respond,
-    inspect,
-  ].join("\n")], { encoding: "utf8" });
-  assert.equal(shell.status, 0, shell.stderr);
+  const run = command => spawnSync("/bin/sh", ["-eu", "-c", command], {
+    encoding: "utf8", env: { ...process.env, DECISION: "accept", REVIEWED_CARD: "stale", ATTEMPT: "old" },
+  });
+  const emptyResponse = run(respond);
+  assert.equal(emptyResponse.status, 2, emptyResponse.stderr);
+  assert.equal(emptyResponse.stdout, "");
+  const reviewed = run(review);
+  assert.equal(reviewed.status, 0, reviewed.stderr);
+  const reviewReply = JSON.parse(reviewed.stdout);
   const target = [approverThreadId, environmentId, projectId, threadId, requestId];
-  assert.deepEqual(shell.stdout.trim().split("\n").map(line => JSON.parse(line)), [
-    [deskData, "review", ...target],
-    [deskData, "respond", ...target, "decline", digest],
-    [deskData, "inspect", approverThreadId, "fixture-attempt"],
-  ]);
+  assert.deepEqual(reviewReply, {
+    args: [deskData, "review", ...target], outcome: "review-ready", choices: ["decline"], reviewedCard: digest,
+  });
+  const response = run(respond.replace("DECISION=''", "DECISION='" + reviewReply.choices[0] + "'")
+    .replace("REVIEWED_CARD=''", "REVIEWED_CARD='" + reviewReply.reviewedCard + "'"));
+  assert.equal(response.status, 0, response.stderr);
+  assert.deepEqual(JSON.parse(response.stdout).args, [deskData, "respond", ...target, "decline", digest]);
+  assert.equal(run(inspect).status, 2);
+  const inspection = run(inspect.replace("ATTEMPT=''", "ATTEMPT='fixture-attempt'"));
+  assert.equal(inspection.status, 0, inspection.stderr);
+  assert.deepEqual(JSON.parse(inspection.stdout).args, [deskData, "inspect", approverThreadId, "fixture-attempt"]);
 });
