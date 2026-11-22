@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { approvalCheckInterval, createApprovalActivityPoller } from "../lib/approval-activity.mjs";
+import { approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity } from "../lib/approval-activity.mjs";
 
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 
@@ -82,6 +83,16 @@ test("one-minute Approvals checker delivers each eligible pending card to the ex
   assert.ok(sends.every(message => message.type === "message.dispatch" && message.threadId === "approver"
     && message.decision === undefined && message.dispatchMode.type === "queue_after_active"));
   assert.equal(new Set(sends.map(message => message.commandId)).size, 3);
+  for (const { text } of sends) {
+    assert.match(text, /check every 60 seconds/);
+    assert.match(text, /Exact claimedActor .* "approver"/);
+    assert.match(text, /Review argument order: claimedActor, environmentId, projectId, threadId, requestId/);
+    assert.match(text, /Respond argument order: claimedActor, environmentId, projectId, threadId, requestId, DECISION, REVIEWED_CARD/);
+    assert.match(text, /set -- 'approver' 'A'/);
+    assert.match(text, /approval-broker\.mjs' review "\$@"/);
+    assert.match(text, /respond "\$@" "\$DECISION" "\$REVIEWED_CARD"/);
+    assert.match(text, /unconfirmed or duplicate, do not replay/);
+  }
   const rows = db.prepare("SELECT project,thread,request,outcome,sequence FROM approval_activity_handoffs ORDER BY rowid").all();
   assert.deepEqual(rows.map(row => Object.values(row)), [
     ["workers", "worker", "request", "dispatch-recorded", 4],
@@ -139,4 +150,51 @@ test("watcher delivers distinct long IDs losslessly and skips over-budget cards 
   const messages = sends.map(message => JSON.parse(message.text.slice(message.text.indexOf("{"))));
   assert.deepEqual(messages.filter(message => message.threadId === "worker").map(message => message.requestId), ids);
   assert.notEqual(sends[0].commandId, sends[1].commandId);
+});
+
+test("review, respond and inspect preserve exact arguments in separate shells", t => {
+  const directory = mkdtempSync(join(tmpdir(), "approval-activity-command-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const script = join(directory, "stub's broker.mjs");
+  const deskData = join(directory, "desk $literal");
+  const digest = "a".repeat(64);
+  writeFileSync(script, `
+    const argv = process.argv.slice(2);
+    const reply = { args: [process.env.DESK_DATA, ...argv] };
+    if (argv[0] === "review") Object.assign(reply, { outcome: "review-ready", choices: ["decline"], reviewedCard: "${digest}" });
+    console.log(JSON.stringify(reply));
+  `);
+  const approverThreadId = "bound'approver";
+  const environmentId = "environment $literal";
+  const projectId = "project;literal";
+  const threadId = "thread$(false)";
+  const requestId = longApprovalId() + "'\\literal";
+  const message = formatApprovalActivity({ approverThreadId, expectedEnvironmentId: environmentId,
+    projectId, threadId, requestId }, { script, deskData });
+  const [review, respond, inspect] = [...message.matchAll(/```sh\n([\s\S]*?)\n```/g)].map(match => match[1]);
+  assert.equal(JSON.parse(message.slice(message.indexOf("{"))).requestId, requestId);
+  assert.match(message, /VP and Approvals targets go to the owner/);
+  assert.match(message, /Preserve explicit denials/);
+  assert.match(message, /dispatch sequence alone does not establish provider delivery/);
+  const run = command => spawnSync("/bin/sh", ["-eu", "-c", command], {
+    encoding: "utf8", env: { ...process.env, DECISION: "accept", REVIEWED_CARD: "stale", ATTEMPT: "old" },
+  });
+  const emptyResponse = run(respond);
+  assert.equal(emptyResponse.status, 2, emptyResponse.stderr);
+  assert.equal(emptyResponse.stdout, "");
+  const reviewed = run(review);
+  assert.equal(reviewed.status, 0, reviewed.stderr);
+  const reviewReply = JSON.parse(reviewed.stdout);
+  const target = [approverThreadId, environmentId, projectId, threadId, requestId];
+  assert.deepEqual(reviewReply, {
+    args: [deskData, "review", ...target], outcome: "review-ready", choices: ["decline"], reviewedCard: digest,
+  });
+  const response = run(respond.replace("DECISION=''", "DECISION='" + reviewReply.choices[0] + "'")
+    .replace("REVIEWED_CARD=''", "REVIEWED_CARD='" + reviewReply.reviewedCard + "'"));
+  assert.equal(response.status, 0, response.stderr);
+  assert.deepEqual(JSON.parse(response.stdout).args, [deskData, "respond", ...target, "decline", digest]);
+  assert.equal(run(inspect).status, 2);
+  const inspection = run(inspect.replace("ATTEMPT=''", "ATTEMPT='fixture-attempt'"));
+  assert.equal(inspection.status, 0, inspection.stderr);
+  assert.deepEqual(JSON.parse(inspection.stdout).args, [deskData, "inspect", approverThreadId, "fixture-attempt"]);
 });
