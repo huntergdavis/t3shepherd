@@ -175,6 +175,8 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
 
       if (!offersApprovalDecision(pending.options, decision))
         return record("decision-unavailable");
+      if (!canChooseApproval(pending, decision))
+        return record("not-actionable");
 
       reviewMatches = typeof input.reviewedCard === "string" && input.reviewedCard === approvalDigest(pending);
       const currentRefusal = scope(true);
