@@ -58,8 +58,8 @@ function issueListError(cause) {
   }
 }
 
-export const rpcInEnvironment = (environmentId) => (tag, payload, beforeSend, onSendAttempt) =>
-  rpc(tag, payload, beforeSend, onSendAttempt, environmentId);
+export const rpcInEnvironment = (environmentId, signal) => (tag, payload, beforeSend, onSendAttempt) =>
+  rpc(tag, payload, beforeSend, onSendAttempt, environmentId, signal);
 
 export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}, environmentId, signal) {
   const url = await rpcSocketUrl(signal);

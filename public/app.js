@@ -93,6 +93,7 @@ const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
 const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
+let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
 
 function closePanelPicker(returnFocus = false) {
   if (!panelsPopover || panelsPopover.hidden) return;
@@ -135,6 +136,7 @@ function setPanel(key, open) {
   if (open) openPanels.add(key);
   else openPanels.delete(key);
   panel.hidden = !open;
+  if (!open && key === "projects") embeddedProjects?.suspend();
   button.setAttribute("aria-expanded", String(open));
   checkbox.checked = open;
   if (key === "host") {
@@ -146,12 +148,13 @@ function setPanel(key, open) {
     const environmentId = state.env.environmentId, generation = version;
     const visible = () => compactHostVisible() && !panel.hidden && generation === version;
     const read = key === "providers" ? providerRenderer(panel) : null;
-    if (key === "projects") projects(undefined, panel);
+    if (key === "projects") embeddedProjects = projects(selectedStripProject, panel);
     stripRefresh.set(key, createHostRefresh({
       visible,
       read: async signal => {
         if (read) return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
-        await retryBoundary(signal);
+        const next = await retryBoundary(signal, true);
+        if (next && !signal.aborted && visible()) await embeddedProjects?.update(next, signal);
       },
       publish(result) {
         if (!read) return;
@@ -167,12 +170,18 @@ function setPanel(key, open) {
     }));
   }
   stripRefresh.get(key)?.visibilityChanged();
+  if (key === "projects") syncEmbeddedShell();
 }
 for (const [key, { button, checkbox }] of stripPanels) {
   if (button) button.onclick = () => setPanel(key, !openPanels.has(key));
   if (checkbox) checkbox.onchange = () => setPanel(key, checkbox.checked);
 }
 function resetStripPanels(clear = false) {
+  embeddedProjects?.suspend();
+  embeddedProjects = null;
+  stopEmbeddedShell?.();
+  stopEmbeddedShell = null;
+  clearTimeout(embeddedShellTimer);
   closePanelPicker();
   if (clear) openPanels.clear();
   for (const poll of stripRefresh.values()) poll.stop();
@@ -185,9 +194,26 @@ function resetStripPanels(clear = false) {
     if (clear) setPanel(key, false);
   }
 }
+function syncEmbeddedShell() {
+  if (!compactHostVisible() || !openPanels.has("projects")) {
+    stopEmbeddedShell?.();
+    stopEmbeddedShell = null;
+    clearTimeout(embeddedShellTimer);
+    return;
+  }
+  stopEmbeddedShell ??= subscribeShell((sequence, snapshot) => {
+    if (!snapshot && sequence <= state?.sequence) return;
+    ++nextBoundaryRead;
+    invalidateNativeQuestions();
+    clearTimeout(embeddedShellTimer);
+    embeddedShellTimer = setTimeout(() => stripRefresh.get("projects")?.request(), 500);
+  });
+}
 function syncStripVisibility() {
   compactHostRefresh?.visibilityChanged();
   for (const poll of stripRefresh.values()) poll.visibilityChanged();
+  if (!compactHostVisible()) embeddedProjects?.suspend();
+  syncEmbeddedShell();
 }
 document.addEventListener?.("visibilitychange", syncStripVisibility);
 let state,
@@ -399,7 +425,7 @@ function beginBoundaryRead() {
   invalidateNativeQuestions();
   return { id: ++nextBoundaryRead, generation: version };
 }
-function endBoundaryRead(ticket, next) {
+function endBoundaryRead(ticket, next, scoped = false) {
   if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) boundaryCandidate = { ticket, next };
   if (--boundaryReads !== 0) return;
   const candidate = boundaryCandidate;
@@ -432,8 +458,8 @@ function endBoundaryRead(ticket, next) {
   state.rawProjects = candidate.next.rawProjects;
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
-  reconcileNativeCounts(candidate.next.threads);
-  for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
+  if (!scoped) reconcileNativeCounts(candidate.next.threads);
+  for (const item of questionRevalidators) item.revalidate(candidate.next.threads, scoped);
 }
 function updateQuestionLinks(questions) {
   const asking = new Set(questions.map((question) => question.thread.id));
@@ -463,16 +489,21 @@ function reconcileNativeCounts(threads) {
     navBar(scope()[0]);
   });
 }
-async function retryBoundary(signal) {
+async function retryBoundary(signal, scoped = false) {
   const ticket = beginBoundaryRead();
   let next;
   try {
     next = await readDesk({ deferQuestions: true, signal });
     if (signal?.aborted) { next = undefined; return; }
     if (ticket.generation !== version || ticket.id !== nextBoundaryRead) return;
-    if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) await refresh(next);
+    if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) {
+      await refresh(next);
+      return;
+    }
+    if (scoped) { state.projects = next.projects; state.sequence = next.sequence; }
+    return next;
   } finally {
-    endBoundaryRead(ticket, next);
+    endBoundaryRead(ticket, next, scoped);
   }
 }
 function refreshIssueCounts(generation) {
@@ -561,7 +592,7 @@ function scope() {
   const [route = "workspace", id = ""] = (location.hash.slice(1) || "workspace").split(
     "/",
   );
-  return [route === "providers" ? "projects" : route, decodeURIComponent(id)];
+  return [route === "providers" && !strip ? "projects" : route, decodeURIComponent(id)];
 }
 function feedback(text) {
   notice.textContent = text;
@@ -957,7 +988,8 @@ function inbox() {
     list.append(threadRow(t));
   content.append(list);
 }
-async function questionView(project, generation, target = content) {
+async function questionView(project, generation, target = content, panel) {
+  const panelVisible = () => !panel || panel.visible();
   const { threads, projects, env } = state;
   const selected = projects.filter((p) => !project || p.id === project);
   if (project && target === content)
@@ -966,7 +998,7 @@ async function questionView(project, generation, target = content) {
       link("All questions", h("questions")),
     ));
   if (project && !selected.length) {
-    target.append(tag("p", "This project is unavailable. Choose All questions."));
+    target.append(tag("p", "This project is unavailable. Choose another project."));
     return;
   }
 
@@ -1051,7 +1083,7 @@ async function questionView(project, generation, target = content) {
         if (source === "native") {
           panel.dataset.nativeKey = key;
           const shape = requestShape(entry);
-          const canRespond = () => cards.get(key)?.panel === panel && generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
+          const canRespond = () => panelVisible() && cards.get(key)?.panel === panel && generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
             sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified && requestShape(current) === shape && (!current.nativeOnly && (current.approval || current.fields?.length)));
           nativeQuestionCard(entry, panel, () => answerRecorded(entry), canRespond);
           restoreDraft(panel, draft);
@@ -1065,7 +1097,7 @@ async function questionView(project, generation, target = content) {
           );
           const form = tag("section");
           let boundCoordinator;
-          const canOpen = () => cards.get(key)?.panel === panel && generation === version &&
+          const canOpen = () => panelVisible() && cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
             sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry) && current.title === entry.title && current.body === entry.body);
           const canRespond = () => canOpen() && decisionTargetValid(state, entry.projectId, boundCoordinator);
@@ -1183,8 +1215,17 @@ async function questionView(project, generation, target = content) {
     sources.native = loadingQuestions(sources.native.entries);
     render();
   }
-  questionRevalidators.add({ invalidate: invalidateNative, revalidate: (latestThreads) => { latestVerifiedThreads = latestThreads; return loadNative(); } });
-  async function loadNative(latestThreads = latestVerifiedThreads) {
+  const revalidator = { invalidate: invalidateNative, revalidate(latestThreads, scoped) {
+    latestVerifiedThreads = latestThreads;
+    if (!scoped && panelVisible()) return loadNative();
+  } };
+  questionRevalidators.add(revalidator);
+  panel?.register({
+    reload: (latest, signal) => Promise.all([loadNative(latest, signal), loadIssues(signal)]),
+    dispose: () => questionRevalidators.delete(revalidator),
+  });
+  async function loadNative(latestThreads = latestVerifiedThreads, signal = panel?.signal()) {
+    if (!panelVisible() || signal?.aborted) return;
     const load = ++nativeLoad;
     const completionRevision = nativeCompletionRevision;
     const observation = ++nativeObservation;
@@ -1192,8 +1233,8 @@ async function questionView(project, generation, target = content) {
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
-    const queue = await nativeQuestions(latestThreads, project, rpcInEnvironment(env.environmentId), evidenceThreads());
-    if (generation !== version || load !== nativeLoad) return;
+    const queue = await nativeQuestions(latestThreads, project, rpcInEnvironment(env.environmentId, signal), evidenceThreads());
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== nativeLoad) return;
     const priorThreadErrors = new Map(nativeOutcomeErrors);
     retireNativeCompletions(queue, completionRevision, observation);
     sources.native = questionSource(
@@ -1236,7 +1277,8 @@ async function questionView(project, generation, target = content) {
     render();
   }
 
-  async function loadIssues() {
+  async function loadIssues(signal = panel?.signal()) {
+    if (!panelVisible() || signal?.aborted) return;
     const load = ++issueLoad;
     if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
     const cache = issueCache, startedEvidence = nextIssueEvidence(cache);
@@ -1246,8 +1288,8 @@ async function questionView(project, generation, target = content) {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
-    const queue = await decisionQuestions(selected, env.capabilities.issues, rpcInEnvironment(env.environmentId));
-    if (generation !== version || load !== issueLoad || cache !== issueCache) return;
+    const queue = await decisionQuestions(selected, env.capabilities.issues, rpcInEnvironment(env.environmentId, signal));
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad || cache !== issueCache) return;
     if (!project && target === content) globalIssueResults = queue.projectResults;
     retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
     if (project) publishScopedIssueEvidence(cache, queue, startedEvidence);
@@ -1256,7 +1298,7 @@ async function questionView(project, generation, target = content) {
       queue.entries.filter((entry) => !resolvedIssues.has(entry.url) && !issueCache.completed?.has(entry.url)),
       queue.errors,
     );
-    await loadReports(load);
+    await loadReports(load, signal);
   }
 
   function retryReports() {
@@ -1265,13 +1307,14 @@ async function questionView(project, generation, target = content) {
     return sources.issues.errors.length ? loadIssues() : loadReports(++issueLoad);
   }
 
-  async function loadReports(load) {
+  async function loadReports(load, signal = panel?.signal()) {
+    if (!panelVisible() || signal?.aborted) return;
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
     const cache = issueCache, detailEvidence = nextIssueEvidence(cache), listEvidence = issueStartedEvidence;
-    const reports = await coordinatorQuestions(sources.issues, rpcInEnvironment(env.environmentId));
-    if (generation !== version || load !== issueLoad) return;
+    const reports = await coordinatorQuestions(sources.issues, rpcInEnvironment(env.environmentId, signal));
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
     const stale = new Set(reports.stale.map(issueIdentity));
     if (project && cache === issueCache && stale.size &&
@@ -2024,26 +2067,36 @@ function projects(selected, target = content) {
   const usageNodes = new Map();
   if (!embedded) legacyProjectPanels(usageNodes);
   const group = accordion("projects", "Projects", true);
-  if (!selected) group.append(row(...globalProjectLinks()));
+  if (!selected || embedded) group.append(row(...globalProjectLinks()));
   else group.append(link("All projects", h("projects")));
   target.append(group);
-  if (!selected) {
-    const projectIds = new Set(state.projects.map((p) => p.id));
-    const unbound = state.threads.filter((t) => !projectIds.has(t.projectId));
-    if (unbound.length) {
-      const orphan = tag("article", "", "card");
-      orphan.append(tag("h2", "Project not in this desk's project list (archived or removed)"),
-        tag("p", unbound.length + " threads", "meta"),
-        ...unbound.map((t) => row(link(t.title, h("workspace", t.id)))));
-      group.append(orphan);
-    }
+  const projectStatus = tag("div");
+  group.append(projectStatus);
+  const orphanNodes = new Map(), orphanRows = tag("div");
+  const orphan = tag("article", "", "card"), orphanCount = tag("p", "", "meta");
+  orphan.append(tag("h2", "Project not in this desk's project list (archived or removed)"), orphanCount, orphanRows);
+  const emptyProjects = tag("p", "No active T3 projects.");
+  projectStatus.append(orphan, emptyProjects);
+  function updateProjectStatus(projects) {
+    const ids = new Set(projects.map(p => p.id));
+    const unbound = !selected || embedded ? state.threads.filter(t => !ids.has(t.projectId)) : [];
+    orphan.hidden = !unbound.length;
+    orphanCount.textContent = unbound.length + " threads";
+    reconcileItems(orphanRows, orphanNodes, unbound, t => t.id, (t, existing) => {
+      if (!existing) existing = link(t.title, h("workspace", t.id));
+      if (existing.textContent !== t.title) existing.textContent = t.title;
+      return existing;
+    });
+    emptyProjects.hidden = Boolean(projects.length);
   }
-  if (!state.projects.length) group.append(tag("p", "No active T3 projects."), link("Open Workspace", h("workspace")));
-  for (const p of state.projects.filter((p) => !selected || p.id === selected)) {
-    const ts = state.threads.filter((t) => t.projectId === p.id);
-    const project = accordion("project:" + p.id, p.title, Boolean(selected));
+  const records = new Map();
+  const visible = () => !embedded || (!target.hidden && compactHostVisible() && generation === version);
+  function mountProject(p) {
+    let ts = state.threads.filter((t) => t.projectId === p.id);
+    const project = accordion("project:" + p.id, p.title, p.id === selected);
+    if (embedded && p.id === selected) project.open = true;
     group.append(project);
-    project.append(row(link("View project questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
+    if (!embedded) project.append(row(link("View project questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
     const agents = accordion(p.id + ":agents", "Agents", true);
     const disk = accordion(p.id + ":disk", "Disk", true);
     const questions = accordion(p.id + ":questions", "Questions", true);
@@ -2058,17 +2111,31 @@ function projects(selected, target = content) {
     disk.append(tag("p", p.workspaceRoot || "Workspace path unavailable."),
       tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " + new Date(p.workspaceDisk.sampledAt).toLocaleTimeString() : "Filesystem space unavailable.", "meta"),
       usage);
-    let loaded = false;
+    let loaded = false, controller, questionControls, loading;
+    const projectVisible = () => visible() && project.open && target.contains(project);
+    function suspend() { controller?.abort(); controller = null; }
     function loadProject() {
-      if (!project.open || loaded || (embedded && target.hidden)) return;
+      if (!projectVisible()) { suspend(); return; }
+      if (controller) return loading;
+      controller = new AbortController();
+      const { signal } = controller;
+      const firstLoad = !loaded;
       loaded = true;
-      questionView(p.id, version, questions).catch((e) => questions.append(tag("p", e.message)));
-      loadWork();
+      const questionsLoad = firstLoad
+        ? questionView(p.id, generation, questions, embedded ? {
+          visible: projectVisible, signal: () => controller?.signal,
+          register: controls => { questionControls = controls; },
+        } : undefined)
+        : questionControls?.reload(state.threads, signal);
+      return loading = Promise.all([questionsLoad, loadWork(signal)]).catch(error => {
+        if (!signal.aborted && projectVisible()) feedback(error.message);
+      });
     }
     project.addEventListener("toggle", loadProject);
     const aliases = [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1), p.repositoryIdentity?.name].filter((value) => typeof value === "string" && value.trim()))];
     memorySearch(projectMemory, aliases);
-    agents.append(tag("p", ts.length + " threads · " + ts.filter((t) => t.activeRunId).length + " running", "meta"), row(link("Inbox — all threads", h("inbox"))));
+    const threadSummary = tag("p", "", "meta");
+    agents.append(threadSummary, row(link("Inbox — all threads", h("inbox"))));
     const roleRows = tag("div");
     agents.append(roleRows);
     function renderRoleRows() {
@@ -2102,18 +2169,23 @@ function projects(selected, target = content) {
     }
     renderRoleRows();
     roleRenderers.add(renderRoleRows);
-    if (ts.length) {
+    let refreshAssignment;
+    if (ts.length || embedded) {
       const role = input("Role, e.g. Coordinator");
       const select = tag("select");
       const assignmentEnvironment = state.env.environmentId;
       select.setAttribute("aria-label", "Role thread");
-      for (const t of ts) {
-        const o = tag("option", t.title);
-        o.value = t.id;
-        select.append(o);
+      function updateOptions() {
+        const current = select.value;
+        const signature = JSON.stringify(ts.map(t => [t.id, t.title]));
+        if (select.dataset.options === signature) return;
+        select.dataset.options = signature;
+        select.replaceChildren(...ts.map(t => Object.assign(tag("option", t.title), { value: t.id })));
+        if (ts.some(t => t.id === current)) select.value = current;
       }
+      updateOptions();
       select.dataset.initialValue = select.value;
-      const canAssign = () => generation === version && state?.env.environmentId === assignmentEnvironment &&
+      const canAssign = () => projectVisible() && generation === version && state?.env.environmentId === assignmentEnvironment &&
         boundaryVerified && boundaryReads === 0 && agents.contains(assign) && activeProject(state, p.id) &&
         activeProjectThread(state, p.id, select.value);
       const assignRole = async (roleName, approvalAuthority) => {
@@ -2145,7 +2217,10 @@ function projects(selected, target = content) {
       );
       updateAssign();
       select.addEventListener("change", updateAssign);
-      questionRevalidators.add({ invalidate: updateAssign, revalidate: updateAssign });
+      const assignmentValidator = { invalidate: updateAssign, revalidate: updateAssign };
+      questionRevalidators.add(assignmentValidator);
+      refreshAssignment = () => { updateOptions(); updateAssign(); };
+      refreshAssignment.dispose = () => questionRevalidators.delete(assignmentValidator);
     }
     const setup = tag("div");
     agents.append(setup);
@@ -2231,19 +2306,24 @@ function projects(selected, target = content) {
     }
     renderRoleSetup();
     roleRenderers.add(renderRoleSetup);
-    for (const t of ts) {
-      agents.append(
-        row(
-          link(t.title, h("workspace", t.id)),
-          tag("small", t.status, "meta"),
-        ),
-      );
-      for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
-        const url = item.url || item.pullRequest?.url;
-        if (url)
-          agents.append(row(external(item.displayKey || item.title || url, url)));
-      }
+    const threadRows = tag("div"), threadNodes = new Map();
+    agents.append(threadRows);
+    function renderThreads() {
+      threadSummary.textContent = ts.length + " threads · " + ts.filter(t => t.activeRunId).length + " running";
+      reconcileItems(threadRows, threadNodes, ts, t => t.id, (t, existing) => {
+        if (!existing) existing = tag("div");
+        const signature = JSON.stringify([t.title, t.status, t.issues, t.pullRequests]);
+        if (existing.dataset.signature === signature) return existing;
+        existing.dataset.signature = signature;
+        existing.replaceChildren(row(link(t.title, h("workspace", t.id)), tag("small", t.status, "meta")));
+        for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
+          const url = item.url || item.pullRequest?.url;
+          if (url) existing.append(row(external(item.displayKey || item.title || url, url)));
+        }
+        return existing;
+      });
     }
+    renderThreads();
     const counts = tag("p", state.env.capabilities.issues ? "Loading issue totals…" : "Open and closed issue totals unavailable.", "meta");
     const work = tag("section");
     const lists = tag("div");
@@ -2273,33 +2353,47 @@ function projects(selected, target = content) {
             "/issues",
         ),
       );
+    const workStatus = tag("p", "", "meta"), workGroups = new Map();
+    lists.append(workStatus);
     function renderWork(groups, refreshing) {
-      lists.replaceChildren();
-      if (refreshing) lists.append(tag("p", groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…", "meta"));
-      for (const group of groups) {
-        lists.append(tag("h3", group.title));
-        if (group.errors.length && group.entries.length) lists.append(tag("p", "List may be stale. Showing available results.", "meta"));
-        for (const msg of group.errors) lists.append(tag("p", msg, "muted"));
-        for (const i of group.entries) lists.append(row(
-          external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
-          tag("small", (Array.isArray(i.labels) ? i.labels : []).map((label) => typeof label === "string" ? label : label.name).filter((label) => /^p[0-9]\b/i.test(label || "")).join(", "), "meta"),
-          tag("small", [(typeof i.state === "string" ? i.state : i.state?.name || i.state?.category), i.reviewDecision, i.checksState, i.assignees?.map((a) => a.login).join(", ")].filter(Boolean).join(" · "), "meta"),
-        ));
-        if (!group.entries.length && !group.errors.length) lists.append(tag("p", "None open.", "muted"));
-      }
+      workStatus.textContent = refreshing ? (groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…") : "";
+      reconcileItems(lists, workGroups, groups, group => group.title, (group, node) => {
+        if (!node) {
+          node = tag("section");
+          node.append(tag("h3", group.title), tag("p", "", "muted"), tag("div"));
+          node.workRows = new Map();
+        }
+        const [, summary, items] = node.children;
+        summary.textContent = group.errors.length
+          ? [group.entries.length ? "List may be stale. Showing available results." : "", ...group.errors].filter(Boolean).join(" ")
+          : group.entries.length ? "" : "None open.";
+        reconcileItems(items, node.workRows, group.entries, i => i.url || i.displayKey || i.number, (i, existing) => {
+          const title = (i.displayKey || "#" + i.number) + " " + i.title;
+          const labels = (Array.isArray(i.labels) ? i.labels : []).map(label => typeof label === "string" ? label : label.name)
+            .filter(label => /^p[0-9]\b/i.test(label || "")).join(", ");
+          const status = [typeof i.state === "string" ? i.state : i.state?.name || i.state?.category,
+            i.reviewDecision, i.checksState, i.assignees?.map(a => a.login).join(", ")].filter(Boolean).join(" · ");
+          if (!existing) return row(external(title, i.url), tag("small", labels, "meta"), tag("small", status, "meta"));
+          for (const [index, value] of [title, labels, status].entries())
+            if (existing.children[index].textContent !== value) existing.children[index].textContent = value;
+          return existing;
+        });
+        return node;
+      });
     }
-    function loadWork() {
+    function loadWork(signal) {
+      const current = () => !signal?.aborted && generation === version && projectVisible();
       const issuesAvailable = state.env.capabilities.issues;
-      const readWork = rpcInEnvironment(environmentId);
+      const readWork = rpcInEnvironment(environmentId, signal);
       if (issuesAvailable) {
         Promise.all([projectIssueTotal(p.id, "open", readWork), projectIssueTotal(p.id, "closed", readWork)]).then(([open, closed]) => {
-          if (generation === version) counts.textContent = open + " open · " + closed + " closed";
-        }).catch(() => { if (generation === version) counts.textContent = "Open and closed issue totals unavailable."; });
+          if (current()) counts.textContent = open + " open · " + closed + " closed";
+        }).catch(() => { if (current()) counts.textContent = "Open and closed issue totals unavailable."; });
       }
       const previous = (projectWorkCache.get(p.id) || []).filter((group) => issuesAvailable || group.title !== "Issues");
       renderWork(previous, true);
-      projectWork(p.id, issuesAvailable, readWork).then((groups) => {
-        if (generation !== version) return;
+      return projectWork(p.id, issuesAvailable, readWork).then((groups) => {
+        if (!current()) return;
         const next = groups.map((group) => {
           if (!group.errors.length) return group;
           const cached = previous.find((entry) => entry.title === group.title);
@@ -2310,6 +2404,73 @@ function projects(selected, target = content) {
       });
     }
     loadProject();
+    return {
+      project, suspend,
+      update(next) {
+        p = next;
+        ts = state.threads.filter(t => t.projectId === p.id);
+        const summary = project.querySelector("summary");
+        if (summary.textContent !== p.title) summary.textContent = p.title;
+        usage.textContent = workspaceUsageLabel(p.workspaceUsage);
+        renderThreads();
+        refreshAssignment?.();
+      },
+      async reload(signal) {
+        if (!projectVisible() || signal.aborted) return;
+        if (!controller) return loadProject();
+        await loading;
+        if (!projectVisible() || signal.aborted || !controller) return;
+        const combined = AbortSignal.any([signal, controller.signal]);
+        return loading = Promise.all([loadWork(combined), questionControls?.reload(state.threads, combined)]);
+      },
+      dispose() {
+        suspend();
+        questionControls?.dispose();
+        refreshAssignment?.dispose();
+        roleRenderers.delete(renderRoleRows);
+        roleRenderers.delete(renderRoleSetup);
+        project.remove();
+      },
+    };
+  }
+  function reconcileProjects(projects) {
+    updateProjectStatus(projects);
+    const active = projects.filter(p => embedded || !selected || p.id === selected);
+    const ids = new Set(active.map(p => p.id));
+    for (const [id, item] of records) if (!ids.has(id)) {
+      item.dispose();
+      records.delete(id);
+      projectWorkCache.delete(id);
+      projectQuestionCache.delete(id);
+    }
+    for (const p of active) {
+      if (records.has(p.id)) records.get(p.id).update(p);
+      else records.set(p.id, mountProject(p));
+    }
+  }
+  reconcileProjects(state.projects);
+  return {
+    suspend() { for (const item of records.values()) item.suspend(); },
+    async update(next, signal) {
+      if (!visible() || signal.aborted) return;
+      reconcileProjects(next.projects);
+      await Promise.all([...records.values()].map(item => item.reload(signal)));
+    },
+  };
+}
+function reconcileItems(container, nodes, items, keyFor, update) {
+  const active = new Set();
+  for (const item of items) {
+    const key = keyFor(item);
+    if (active.has(key)) continue;
+    active.add(key);
+    const current = nodes.get(key);
+    const next = update(item, current);
+    if (!current) { nodes.set(key, next); container.append(next); }
+  }
+  for (const [key, node] of nodes) if (!active.has(key)) {
+    node.remove();
+    nodes.delete(key);
   }
 }
 
@@ -2611,7 +2772,7 @@ async function refresh(snapshot) {
   navBar(view);
   try {
     next = snapshot === undefined
-      ? await readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) })
+      ? await readDesk({ deferQuestions: Boolean(strip) || ["inbox", "questions", "projects"].includes(view) })
       : snapshot;
     if (generation !== version) return;
     if (directTicket && directTicket.id !== nextBoundaryRead) {
@@ -2704,8 +2865,18 @@ async function refresh(snapshot) {
     navBar(view);
     if (view === "workspace" || strip) workspace(view === "workspace" ? id : undefined, view === "workspace");
     setCompactHost(next);
+    const panelRoute = strip && ["projects", "questions", "providers"].includes(view);
+    selectedStripProject = panelRoute && ["projects", "questions"].includes(view) ? id : undefined;
+    if (panelRoute) {
+      openPanels.add(view === "providers" ? "providers" : "projects");
+      if (view === "questions") history.replaceState(history.state, "", h("projects", id));
+    }
     for (const key of openPanels) setPanel(key, true);
     content.replaceChildren();
+    if (panelRoute) {
+      content.hidden = true;
+      return;
+    }
     if (view !== "workspace")
       content.append(
         tag("h1", viewLabels[view] || viewLabels.inbox),

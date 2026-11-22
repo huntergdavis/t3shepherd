@@ -139,7 +139,7 @@ function installProjectionSocket(t) {
   t.after(() => { globalThis.WebSocket = originalSocket; });
 }
 
-async function mountQuestions(t, hash = "#questions/project") {
+async function mountQuestions(t, hash = "#questions/project", strip = false) {
   const content = new Element("section");
   const workspace = new Element("section");
   const notice = new Element("p");
@@ -147,6 +147,14 @@ async function mountQuestions(t, hash = "#questions/project") {
     ["#content", content], ["#workspace", workspace],
     ["nav", new Element("nav")], ["#notice", notice],
   ]);
+  if (strip) {
+    for (const id of ["desk-strip", "desk-host", "desk-providers", "desk-projects", "panels-popover"])
+      elements.set("#" + id, new Element("section"));
+    for (const key of ["host", "providers", "projects", "panels"]) {
+      elements.set("#" + key + "-toggle", new Element("button"));
+      elements.set("#" + key + "-check", new Element("input"));
+    }
+  }
   const events = new Map();
   const href = {
     origin: "http://desk.test",
@@ -168,7 +176,7 @@ async function mountQuestions(t, hash = "#questions/project") {
   const text = (element = content) =>
     Array.from(element.descendants(), (node) => node.textContent).join(" ");
   await import("../public/app.js?fixture=" + ++viewNumber);
-  return { content, workspace, notice, nav: elements.get("nav"), refresh: events.get("hashchange"), text, href, events };
+  return { content, workspace, notice, elements, nav: elements.get("nav"), refresh: events.get("hashchange"), text, href, events };
 }
 
 test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
@@ -1038,7 +1046,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1180,7 +1188,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     close() { this.closed = true; }
   };
   t.after(() => { globalThis.WebSocket = originalWebSocket; });
-  view = await mountQuestions(t, route);
+  view = await mountQuestions(t, route, strip);
   await view.refresh();
   await settle();
   return {
@@ -5446,4 +5454,37 @@ test("Questions leaves a request beyond the desk ID budget to native T3", async 
   assert.equal(findControl(view.card, "Approve this request"), undefined);
   assert.equal(findControl(view.card, "Deny this request"), undefined);
   assert.deepEqual(approvalPosts(view), []);
+});
+
+test("embedded Projects keeps a role draft and iframe while reconciling a shell update", async t => {
+  const view = await mountShellList(t, "#workspace", null, { strip: true });
+  const projectPanel = view.elements.get("#desk-projects");
+  const button = view.elements.get("#projects-toggle");
+  const frame = view.workspace.querySelector("iframe");
+  assert.equal(projectPanel.hidden, true);
+  button.onclick();
+  await view.tick(0);
+  const project = [...projectPanel.descendants()].find(node => node.dataset.dashboardKey === "project:project");
+  assert.ok(project);
+  project.open = true;
+  project.emit("toggle");
+  await settle();
+  const field = project.querySelector("input");
+  field.value = "Reviewer 2";
+  view.advance(2, false);
+  view.emit({ kind: "event", sequence: 2 });
+  await view.tick(500);
+  await settle();
+  assert.equal(project.querySelector("input"), field);
+  assert.equal(field.value, "Reviewer 2");
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  view.advance(3, true);
+  view.emit({ kind: "event", sequence: 3 });
+  await view.tick(500);
+  await settle();
+  assert.equal(projectPanel.contains(project), false);
+  assert.equal(frame.srcAssignments.length, 1);
+  button.onclick();
+  assert.equal(projectPanel.hidden, true);
 });
