@@ -300,7 +300,7 @@ test("the local command relays only approval data to a disposable broker", async
   }
 });
 
-function nativeApprovalFixture(t) {
+function nativeApprovalFixture(t, bearer = false) {
   const cookie = "disposable-cookie";
   const card = {
     id: "card", type: "approval_request", status: "waiting", threadId: target.threadId,
@@ -355,16 +355,34 @@ function nativeApprovalFixture(t) {
     }
     close() { this.closed = true; }
   };
-  const adapter = localT3ApprovalAdapter({ cookie, request: async (url, options) => {
+  const adapter = localT3ApprovalAdapter({ ...(bearer ? { bearerToken: cookie } : { cookie }), request: async (url, options) => {
     requests.push(url.pathname);
     fixture.onTicket(requests.length);
     assert.equal(url.origin, "http://127.0.0.1:3773");
-    assert.equal(options.headers.cookie, cookie);
+    if (bearer) {
+      assert.equal(options.headers.authorization, `Bearer ${cookie}`);
+      assert.equal(options.headers.cookie, undefined);
+    } else assert.equal(options.headers.cookie, cookie);
     assert.equal(options.method, "POST");
     assert.equal(url.pathname, "/api/auth/websocket-ticket/rpc");
     return Response.json({ ticket: "disposable-ticket" });
   }});
   return { adapter, fixture, requests, frames, sockets, card, cookie };
+}
+
+for (const decision of ["accept", "decline"]) {
+  test(`bearer ${decision} uses the verified socket`, async t => {
+    const { adapter, frames, card } = nativeApprovalFixture(t, true);
+    card.options = [{ decision, label: "Current choice" }];
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const broker = createApprovalPrototype({ db, readRoles: () => bindings, adapter });
+    const result = await broker.respond({ ...target, decision });
+    assert.equal(result.outcome, "dispatch-recorded");
+    const sends = frames.filter(item => item.frame.tag === "orchestration.dispatchCommand");
+    assert.equal(sends.length, 1);
+    assert.ok(frames.some(item => item.socket === sends[0].socket && item.frame.tag === "orchestration.getThreadProjection"));
+  });
 }
 
 for (const decision of ["accept", "decline"]) {
