@@ -4,7 +4,7 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { approvalCheckInterval, createApprovalActivityPoller, matchesApprovalHandoff, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
+import { approvalCheckInterval, createApprovalActivityPoller, matchesApprovalHandoff, reconcileApprovalHandoff } from "../lib/approval-activity.mjs";
 import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
@@ -40,9 +40,22 @@ try {
       ? localT3ApprovalAdapter({ bearerToken: credential })
       : localT3ApprovalAdapter({ cookie: credential });
     const broker = createApprovalPrototype({ db, readRoles, adapter });
+    const environmentId = process.env.DESK_APPROVAL_WATCH_ENVIRONMENT;
+    const approverThreadId = process.env.DESK_APPROVAL_WATCH_THREAD;
+    const watchEnabled = environmentId !== undefined || approverThreadId !== undefined;
+    if (watchEnabled && (credentialType !== "bearer" || ![environmentId, approverThreadId].every(
+      id => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
+    ))) throw new Error("The approval watcher requires a scoped bearer and exact environment and recipient.");
+    const exchange = (env, requests, timeoutMs) => t3SocketRequests(new URL("http://127.0.0.1:3773"),
+      undefined, env, requests, { bearerToken: credential, timeoutMs });
+    const readHandoff = watchEnabled ? (env, requests) => {
+      if (env !== environmentId) throw new Error("Handoff environment changed.");
+      return exchange(env, requests, 4000);
+    } : undefined;
     const server = approvalSocket(async input => {
       if (input.action === "review-handoff" || input.action === "respond-handoff") {
-        const target = resolveApprovalHandoff(db, readRoles, input);
+        const target = await reconcileApprovalHandoff(db, readRoles, input,
+          input.claimedActor === approverThreadId ? readHandoff : undefined);
         if (!target) return { outcome: "handoff-unavailable" };
         if (input.action === "respond-handoff") {
           if (!matchesApprovalHandoff(input.handoffReference, target, input.reviewedCard))
@@ -67,15 +80,9 @@ try {
       if (input.action === undefined) return broker.respond(input);
       return { outcome: "invalid-request" };
     });
-    const environmentId = process.env.DESK_APPROVAL_WATCH_ENVIRONMENT;
-    const approverThreadId = process.env.DESK_APPROVAL_WATCH_THREAD;
-    const watchEnabled = environmentId !== undefined || approverThreadId !== undefined;
-    if (watchEnabled && (credentialType !== "bearer" || ![environmentId, approverThreadId].every(
-      id => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
-    ))) throw new Error("The approval watcher requires a scoped bearer and exact environment and recipient.");
     const poller = watchEnabled ? createApprovalActivityPoller({
       db, environmentId, approverThreadId, readRoles,
-      exchange: (env, requests) => t3SocketRequests(new URL("http://127.0.0.1:3773"), undefined, env, requests, { bearerToken: credential }),
+      exchange,
     }) : null;
     await listenApprovalSocket(server, socketPath);
     const check = () => poller.check().then(({ recorded, unavailable }) => {
