@@ -294,31 +294,31 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
+const issueSourceKey = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
+const anonymousIssueSignature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey || "#" + entry.number,
+  typeof entry.state === "string" ? entry.state : entry.state?.name || entry.state?.category,
+  entry.reviewDecision, entry.checksState,
+  (entry.assignees || []).map(a => a.login).filter(Boolean).sort(),
+  (Array.isArray(entry.labels) ? entry.labels : []).map(label => typeof label === "string" ? label : label.name)
+    .filter(label => /^p[0-9]\b/i.test(label || "")).sort()]);
 // Anonymous rows have no durable identity. Preserve the largest observed
 // multiplicity of each distinguishable row until complete coverage returns.
 function mergePartialIssues(observed, known) {
   const rows = [...observed], groups = new Map();
-  const group = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
-  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey || "#" + entry.number,
-    typeof entry.state === "string" ? entry.state : entry.state?.name || entry.state?.category,
-    entry.reviewDecision, entry.checksState,
-    (entry.assignees || []).map((a) => a.login).filter(Boolean).sort(),
-    (Array.isArray(entry.labels) ? entry.labels : []).map((label) => typeof label === "string" ? label : label.name)
-      .filter((label) => /^p[0-9]\b/i.test(label || "")).sort()]);
   for (const entry of known) {
     const id = issueIdentity(entry);
     if (id === entry) {
-      const key = group(entry);
+      const key = issueSourceKey(entry);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(entry);
     } else if (!rows.some((item) => item.projectId === entry.projectId && issueIdentity(item) === id)) rows.push(entry);
   }
   for (const [key, prior] of groups) {
-    const current = observed.filter((entry) => issueIdentity(entry) === entry && group(entry) === key);
+    const current = observed.filter((entry) => issueIdentity(entry) === entry && issueSourceKey(entry) === key);
     const available = new Map();
-    for (const entry of current) available.set(signature(entry), (available.get(signature(entry)) || 0) + 1);
+    for (const entry of current) available.set(anonymousIssueSignature(entry), (available.get(anonymousIssueSignature(entry)) || 0) + 1);
     for (const entry of prior) {
-      const sig = signature(entry), matches = available.get(sig) || 0;
+      const sig = anonymousIssueSignature(entry), matches = available.get(sig) || 0;
       if (matches) { available.set(sig, matches - 1); continue; }
       rows.push(entry);
     }
@@ -2367,7 +2367,15 @@ function projects(selected, target = content) {
         summary.textContent = group.errors.length
           ? [group.entries.length ? "List may be stale. Showing available results." : "", ...group.errors].filter(Boolean).join(" ")
           : group.entries.length ? "" : "None open.";
-        reconcileItems(items, node.workRows, group.entries, i => i.url || i.displayKey || i.number, (i, existing) => {
+        const occurrences = new Map();
+        const rowKey = i => {
+          const identity = issueIdentity(i);
+          const key = JSON.stringify([issueSourceKey(i), identity === i ? anonymousIssueSignature(i) : identity]);
+          const occurrence = (occurrences.get(key) ?? 0) + 1;
+          occurrences.set(key, occurrence);
+          return JSON.stringify([key, occurrence]);
+        };
+        reconcileItems(items, node.workRows, group.entries, rowKey, (i, existing) => {
           const title = (i.displayKey || "#" + i.number) + " " + i.title;
           const labels = (Array.isArray(i.labels) ? i.labels : []).map(label => typeof label === "string" ? label : label.name)
             .filter(label => /^p[0-9]\b/i.test(label || "")).join(", ");
