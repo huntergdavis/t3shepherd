@@ -7,7 +7,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { confirmationSequence } from "./public/confirmation.js";
 import { t3SocketRequests } from "./lib/t3-socket.mjs";
-import { approvalSnapshot, canChooseApproval, matchApproval } from "./public/native-approval.js";
+import { approvalSnapshot, canChooseApproval, matchApproval, validApprovalRequestId } from "./public/native-approval.js";
 
 // Only per-request decisions. `acceptForSession` and `acceptAlways` are a
 // different decision and must never leave this surface.
@@ -132,7 +132,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         source,
         environmentId: typeof environmentId === "string" && environmentId.trim() ? environmentId : null,
         thread: typeof threadId === "string" ? threadId : null,
-        request: typeof requestId === "string" ? requestId : null,
+        request: validApprovalRequestId(requestId) ? requestId : null,
         decision: typeof decision === "string" ? decision : "",
       };
       const refuse = (detail, project = null) => ({
@@ -153,7 +153,7 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
           "This surface sends only per-request accept or decline; session or always grants are a separate decision.",
         );
       if (!base.thread || !base.request)
-        return refuse("A thread id and a request id are required.");
+        return refuse("A thread ID and a valid approval request ID within the desk budget are required.");
       const key = JSON.stringify([environmentId, base.thread, base.request]);
       if (inFlight.has(key))
         return refuse(

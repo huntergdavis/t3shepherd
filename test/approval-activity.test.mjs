@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { approvalCheckInterval, createApprovalActivityPoller } from "../lib/approval-activity.mjs";
+
+import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 
 const environmentId = "A";
 const approverThreadId = "approver";
@@ -26,8 +31,8 @@ function projection(thread, ids) {
   return { thread, runtimeRequests, turnItems };
 }
 
-function fixture(t) {
-  const db = new DatabaseSync(":memory:");
+function fixture(t, path = ":memory:") {
+  const db = new DatabaseSync(path);
   t.after(() => db.close());
   const sends = [], reads = [];
   const state = { roles: [binding, ...threads.slice(1, 4).map(({ id, projectId, role }) => ({
@@ -51,7 +56,7 @@ function fixture(t) {
         } else if (command.tag === "orchestration.getThreadProjection") {
           const thread = threads.find(thread => thread.id === command.payload.threadId);
           reads.push(thread.id);
-          result = projection(thread, thread.id === "worker" ? ["request", "second", "closed-choices"] : ["request"]);
+          result = projection(thread, thread.id === "worker" ? state.workerIds ?? ["request", "second", "closed-choices"] : ["request"]);
         } else if (command.tag === "orchestration.dispatchCommand") {
           if (state.revokeAtSend) state.roles = [];
           command.onSendAttempt();
@@ -112,4 +117,26 @@ test("checker retains an uncertain handoff without automated resend on restart",
   assert.deepEqual(await createApprovalActivityPoller(options).check(), { recorded: 0, unavailable: 0 });
   assert.equal(sends.length, 3);
   assert.equal(db.prepare("SELECT count(*) AS count FROM approval_activity_handoffs WHERE outcome='unconfirmed'").get().count, 3);
+});
+
+test("watcher delivers distinct long IDs losslessly and skips over-budget cards after reopening the ledger", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "t3-activity-id-"));
+  const path = join(directory, "audit.db");
+  const { options, sends, state } = fixture(t, path);
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const ids = [longApprovalId("1"), longApprovalId("2")];
+  state.workerIds = [...ids, "x".repeat(8193)];
+  assert.deepEqual(await createApprovalActivityPoller(options).check(), { recorded: 3, unavailable: 0 });
+  const reopened = new DatabaseSync(path);
+  try {
+    assert.deepEqual(await createApprovalActivityPoller({ ...options, db: reopened }).check(),
+      { recorded: 0, unavailable: 0 });
+    assert.deepEqual(reopened.prepare("SELECT request FROM approval_activity_handoffs WHERE thread='worker' ORDER BY rowid")
+      .all().map(row => row.request), ids);
+  } finally {
+    reopened.close();
+  }
+  const messages = sends.map(message => JSON.parse(message.text.slice(message.text.indexOf("{"))));
+  assert.deepEqual(messages.filter(message => message.threadId === "worker").map(message => message.requestId), ids);
+  assert.notEqual(sends[0].commandId, sends[1].commandId);
 });

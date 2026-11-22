@@ -10,6 +10,7 @@ import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 
+import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 
@@ -158,17 +159,16 @@ function json(res, body) {
   res.setHeader("Content-Type", "application/json");
   res.end(JSON.stringify(body));
 }
-async function payload(req) {
-  req.setEncoding("utf8");
-  let body = "",
-    size = 0;
+async function payload(req, limit) {
+  const body = [];
+  let size = 0;
   for await (const chunk of req) {
-    size += Buffer.byteLength(chunk);
-    body += chunk;
-    if (size > 16_384) fail(413, "Request too large.");
+    size += chunk.length;
+    if (size > limit) fail(413, "Request too large.");
+    body.push(chunk);
   }
   try {
-    return JSON.parse(body);
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(body, size)));
   } catch {
     fail(400, "Invalid JSON.");
   }
@@ -258,7 +258,7 @@ async function api(req, res, route) {
     !req.headers["content-type"]?.startsWith("application/json")
   )
     fail(403, "Use the signed-in desk for this operation.");
-  const input = await payload(req);
+  const input = await payload(req, ["approval", "approval/activity"].includes(route) ? approvalRequestBodyLimit : 16_384);
   if (route === "approval") {
     // Owner-facing, per-request only. The acting identity is the owner desk
     // session, so the project-scope guard is structural scaffolding: it bites on
@@ -391,9 +391,9 @@ async function api(req, res, route) {
   }
   if (route === "approval/activity") {
     const { expectedEnvironmentId, projectId, threadId, requestId, approverThreadId, reviewedCard } = input || {};
-    if (![expectedEnvironmentId, projectId, threadId, requestId, approverThreadId].every(
+    if (![expectedEnvironmentId, projectId, threadId, approverThreadId].every(
       (id) => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
-    ) || typeof reviewedCard !== "string" || !/^[a-f0-9]{64}$/.test(reviewedCard))
+    ) || !validApprovalRequestId(requestId) || typeof reviewedCard !== "string" || !/^[a-f0-9]{64}$/.test(reviewedCard))
       fail(400, "Review the exact approval and select its registered recipient.");
     return json(res, await deliverApprovalActivity(input, {
       exchange: (environmentId, requests) => t3SocketRequests(t3, sessionHeaders.cookie, environmentId, requests),
