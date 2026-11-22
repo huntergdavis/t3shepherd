@@ -51,6 +51,11 @@ export function createHostRefresh({ visible, read, publish, failed, interval = H
     start: () => schedule(interval),
     visibilityChanged: () => schedule(0),
     request() { if (flight && visible()) resume = true; else schedule(0); },
+    cancel() {
+      clearTimeout(timer);
+      flight?.abort();
+      resume = false;
+    },
     stop() { stopped = true; schedule(0); },
   };
 }

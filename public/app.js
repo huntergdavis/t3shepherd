@@ -204,6 +204,8 @@ function syncEmbeddedShell() {
   stopEmbeddedShell ??= subscribeShell((sequence, snapshot) => {
     if (!snapshot && sequence <= state?.sequence) return;
     ++nextBoundaryRead;
+    stripRefresh.get("projects")?.cancel();
+    embeddedProjects?.suspend();
     invalidateNativeQuestions();
     clearTimeout(embeddedShellTimer);
     embeddedShellTimer = setTimeout(() => stripRefresh.get("projects")?.request(), 500);
