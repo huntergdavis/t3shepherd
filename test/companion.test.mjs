@@ -9,7 +9,8 @@ import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { requestsFor } from "../public/t3.js";
-import { approvalSnapshot, matchApproval } from "../public/native-approval.js";
+import { approvalRequestIdLimit, approvalSnapshot, matchApproval } from "../public/native-approval.js";
+import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 import { APPROVAL_SCHEMA } from "../approvals.mjs";
 
 test("server recovers an old interrupted evidence backfill once and preserves later clears", async () => {
@@ -682,7 +683,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(otherResults[0], ["rival"]);
     envId = "pilot-environment";
     activityFixture = true;
-    request.id = card.requestId = "activity-request";
+    request.id = card.requestId = longApprovalId();
     const post = (route, body, cookie = "paired") => fetch(origin + "/desk/api/" + route, {
       method: "POST", headers: { cookie, "content-type": "application/json", origin },
       body: JSON.stringify(body),
@@ -723,12 +724,31 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(first, second, "same activity retry uses the same native command identity");
     assert.equal(first.type, "message.dispatch");
     assert.equal(first.threadId, "approver");
-    assert.match(first.text, /"requestId":"activity-request"/);
+    assert.equal(JSON.parse(first.text.slice(first.text.indexOf("{"))).requestId, activity.requestId);
     assert.equal(first.decision, undefined);
+    const boundary = String.fromCharCode(92).repeat(approvalRequestIdLimit);
+    request.id = card.requestId = boundary;
+    const boundaryInput = { ...activity, requestId: boundary,
+      reviewedCard: createHash("sha256").update(approvalSnapshot(matchApproval(ownerProjection("original"), {
+        projectId: "p", threadId: "original", requestId: boundary,
+      }))).digest("hex") };
+    const oversized = boundary + "x";
+    assert.equal((await post("approval/activity", { ...boundaryInput, requestId: oversized })).status, 400);
+    const ownerInput = { threadId: "original", requestId: boundary, expectedEnvironmentId: envId,
+      expectedProjectId: "p", reviewedCard: boundaryInput.reviewedCard, decision: "decline" };
+    assert.ok(Buffer.byteLength(JSON.stringify(ownerInput)) > 16_384);
+    assert.equal((await post("approval", { ...ownerInput, requestId: oversized })).status, 400);
+    assert.equal((await post("approval", { ...ownerInput, requestId: "x".repeat(32_768) })).status, 413);
+    assert.equal(ownerFrames.length, beforeActivity + 2);
+    assert.equal((await post("approval/activity", boundaryInput)).status, 200);
+    assert.equal(JSON.parse(ownerFrames.at(-1).text.slice(ownerFrames.at(-1).text.indexOf("{"))).requestId, boundary);
+    assert.equal((await post("approval", ownerInput)).status, 200);
+    assert.equal(ownerFrames.at(-1).requestId, boundary);
+    assert.equal(ownerFrames.at(-1).decision, "decline");
     envId = "other-environment";
     assert.deepEqual(await teamLookup(approvalsLookup), [[]]);
     assert.equal((await post("approval/activity", { ...activity, expectedEnvironmentId: envId })).status, 409);
-    assert.equal(ownerFrames.length, beforeActivity + 2);
+    assert.equal(ownerFrames.length, beforeActivity + 4);
     envId = "pilot-environment";
     assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "vp" })).status, 409);
     assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "approver" })).status, 200);

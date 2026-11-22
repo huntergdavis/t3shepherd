@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
+import { createConnection } from "node:net";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { approvalSocket, listenApprovalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
+import { approvalSocketRequestLimit, approvalSocketLimit, approvalSocket, listenApprovalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
+import { approvalRequestIdLimit, validApprovalRequestId } from "../public/native-approval.js";
+import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 import { approvalDigest } from "../lib/approval-activity.mjs";
 import { migrateEvidencePending } from "../lib/decision-migration.mjs";
 
@@ -866,3 +869,112 @@ for (const decision of ["accept", "decline"]) {
       ["approval-changed"]);
   });
 }
+
+test("long Claude-shaped IDs survive socket review, both choices, database reopen and inspect without prefix collisions", async t => {
+  const directory = socketFixtureDirectory();
+  const socketPath = join(directory, "broker.sock");
+  const database = join(directory, "audit.db");
+  const { adapter, fixture, card, frames } = nativeApprovalFixture(t);
+  const approver = { project: "home", thread: "approver", role: "Approvals", approvalAuthority: 1 };
+  let broker, db;
+  const start = () => {
+    db = new DatabaseSync(database);
+    broker = createApprovalPrototype({ db, adapter, readRoles: () => [...bindings, approver] });
+  };
+  start();
+  const server = approvalSocket(input => input.action === "review" ? broker.review(input)
+    : input.action === "inspect" ? broker.inspect(input) : broker.respond(input));
+  server.listen(socketPath);
+  await once(server, "listening");
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const ids = [longApprovalId("1"), longApprovalId("2")];
+  assert.ok(ids[0].length > 256);
+  assert.equal(ids[0].slice(0, -1), ids[1].slice(0, -1));
+  const attempts = [];
+  for (const [index, decision] of ["accept", "decline"].entries()) {
+    const request = fixture.projection.runtimeRequests[0];
+    const requestId = ids[index];
+    request.id = card.requestId = requestId;
+    request.nodeId = card.nodeId = "node:runtime-request:" + encodeURIComponent(requestId);
+    card.id = "turn-item:runtime-request:" + encodeURIComponent(requestId);
+    card.options = [{ decision }];
+    const input = { ...target, requestId, claimedActor: approver.thread };
+    const review = await sendApproval(socketPath, { action: "review", ...input });
+    assert.equal(review.outcome, "review-ready");
+    assert.deepEqual(review.choices, [decision]);
+    const result = await sendApproval(socketPath, { ...input, decision, reviewedCard: review.reviewedCard });
+    assert.equal(result.outcome, "dispatch-recorded");
+    attempts.push(result.attempt);
+    if (index === 0) { db.close(); start(); }
+    assert.deepEqual(await sendApproval(socketPath, { action: "inspect", claimedActor: approver.thread, attempt: result.attempt }),
+      { outcome: "dispatch-recorded", attempt: result.attempt, sequence: 17, requestState: "pending" });
+    assert.equal((await sendApproval(socketPath, { ...input, decision, reviewedCard: review.reviewedCard })).outcome, "duplicate");
+  }
+  assert.deepEqual(frames.filter(({ frame }) => frame.tag === "orchestration.dispatchCommand")
+    .map(({ frame }) => [frame.payload.requestId, frame.payload.decision]), [[ids[0], "accept"], [ids[1], "decline"]]);
+  assert.deepEqual(db.prepare("SELECT target FROM prototype_approval_audit WHERE outcome='claimed' ORDER BY id")
+    .all().map(row => JSON.parse(row.target).at(-1)), ids);
+  assert.deepEqual(attempts.map(attempt => JSON.parse(db.prepare("SELECT approval FROM prototype_approval_observations WHERE attempt=?")
+    .get(attempt).approval).requestId), ids);
+});
+
+test("request ID byte limits reject invalid input before reading or dispatching", async t => {
+  const exact = "🧪".repeat(approvalRequestIdLimit / 4);
+  assert.equal(Buffer.byteLength(exact), approvalRequestIdLimit);
+  assert.equal(validApprovalRequestId(exact), true);
+  for (const requestId of [exact + "x", " " + exact, "embedded\0NUL", "\ud800"]) {
+    assert.equal(validApprovalRequestId(requestId), false);
+  }
+  const { broker, calls, rows } = fixture(t);
+  assert.equal((await broker.respond({ ...target, requestId: exact + "x", decision: "accept" })).outcome, "invalid-request");
+  assert.equal((await broker.review({ ...target, requestId: exact + "x" })).outcome, "invalid-request");
+  assert.deepEqual(calls, []);
+  assert.equal(JSON.parse(rows()[0].target).at(-1), null);
+});
+
+test("broker socket bounds encoded bytes independently in each direction and preserves split UTF-8", async t => {
+  const directory = socketFixtureDirectory(), socketPath = join(directory, "broker.sock");
+  const calls = [];
+  const server = approvalSocket(input => {
+    calls.push(input);
+    return input.largeReply ? { payload: "a".repeat(approvalSocketLimit) } : { outcome: "fixture" };
+  });
+  server.listen(socketPath);
+  await once(server, "listening");
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const requestId = String.fromCharCode(92).repeat(approvalRequestIdLimit);
+  assert.equal(validApprovalRequestId(requestId), true);
+  const padding = "a".repeat(approvalSocketRequestLimit - Buffer.byteLength(JSON.stringify({ requestId, padding: "" }) + "\n"));
+  assert.deepEqual(await sendApproval(socketPath, { requestId, padding }), { outcome: "fixture" });
+  assert.equal(calls[0].requestId, requestId);
+  await assert.rejects(sendApproval(socketPath, { requestId, padding: padding + "a" }), /too large/);
+  assert.equal(calls.length, 1);
+  const raw = async wire => {
+    const client = createConnection(socketPath);
+    await once(client, "connect");
+    client.write(wire);
+    const output = [];
+    for await (const chunk of client) output.push(chunk);
+    return Buffer.concat(output).toString("utf8");
+  };
+  assert.equal(await raw(JSON.stringify({ requestId, padding: padding + "a" }) + "\n"), "");
+  const invalid = Buffer.concat([Buffer.from('{"requestId":"'), Buffer.from([0xff]), Buffer.from('"}\n')]);
+  assert.deepEqual(JSON.parse(await raw(invalid)), { outcome: "broker-unavailable" });
+  assert.equal(calls.length, 1);
+
+  const socket = createConnection(socketPath);
+  await once(socket, "connect");
+  const chunks = [Buffer.from('{"requestId":"'), Buffer.from("🧪"), Buffer.from('"}\n')];
+  socket.write(Buffer.concat([chunks[0], chunks[1].subarray(0, 1)]));
+  socket.write(Buffer.concat([chunks[1].subarray(1), chunks[2]]));
+  for await (const _chunk of socket) { /* Drain the reply. */ }
+  assert.equal(calls[1].requestId, "🧪");
+  assert.deepEqual(await sendApproval(socketPath, { largeReply: true }), { outcome: "broker-response-too-large" });
+});

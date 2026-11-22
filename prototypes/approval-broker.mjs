@@ -1,7 +1,7 @@
 // Local broker core. Role registration is procedural, and the caller is unverified.
 import { randomUUID } from "node:crypto";
 import { confirmationSequence } from "../public/confirmation.js";
-import { approvalKinds, canChooseApproval, offersApprovalDecision } from "../public/native-approval.js";
+import { approvalKinds, canChooseApproval, offersApprovalDecision, validApprovalRequestId } from "../public/native-approval.js";
 
 import { approvalDigest } from "../lib/approval-activity.mjs";
 import { isApprovalTarget, isWorkerRole, registeredApprover } from "../public/team-roles.js";
@@ -72,12 +72,13 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
     WHERE attempt = ? AND outcome <> 'duplicate' ORDER BY id DESC LIMIT 1
   `);
   const targetKey = ({ environmentId, projectId, threadId, requestId }) =>
-    JSON.stringify([environmentId, projectId, threadId, requestId].map((id) => identifier(id) ? id : null));
+    JSON.stringify([...[environmentId, projectId, threadId].map(id => identifier(id) ? id : null),
+      validApprovalRequestId(requestId) ? requestId : null]);
 
   return {
     async review(input) {
       const { environmentId, projectId, threadId, requestId, claimedActor } = input;
-      if (![environmentId, projectId, threadId, requestId, claimedActor].every(identifier))
+      if (![environmentId, projectId, threadId, claimedActor].every(identifier) || !validApprovalRequestId(requestId))
         return { outcome: "invalid-request" };
       const refusal = () => roleRefusal(readRoles(environmentId), claimedActor, projectId, threadId);
       try {
@@ -135,7 +136,7 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
         return { outcome, attempt, sequence, identityVerified: false };
       };
 
-      if (![environmentId, projectId, threadId, requestId, claimedActor].every(identifier) ||
+      if (![environmentId, projectId, threadId, claimedActor].every(identifier) || !validApprovalRequestId(requestId) ||
           (decision !== "accept" && decision !== "decline"))
         return record("invalid-request");
 

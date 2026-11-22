@@ -1,3 +1,14 @@
+// RuntimeRequestId is unbounded in T3. This is the desk's local wire budget.
+export const approvalRequestIdLimit = 8 * 1024;
+export const approvalRequestBodyLimit = 32 * 1024;
+const encoder = new TextEncoder();
+
+export function validApprovalRequestId(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= approvalRequestIdLimit &&
+    value.trim() === value && !/[\u0000-\u001f\u007f\ud800-\udfff]/u.test(value) &&
+    encoder.encode(value).length <= approvalRequestIdLimit;
+}
+
 export const approvalKinds = new Set(["command", "file-read", "file-change", "mcp-elicitation", "permission"]);
 
 export function offersApprovalDecision(options, decision) {
@@ -7,6 +18,7 @@ export function offersApprovalDecision(options, decision) {
 }
 
 export function matchApproval(projection, { environmentId, projectId, threadId, requestId }) {
+  if (!validApprovalRequestId(requestId)) return null;
   const thread = projection?.thread;
   if (!thread || thread.id !== threadId || thread.projectId !== projectId ||
       thread.archivedAt || thread.deletedAt ||

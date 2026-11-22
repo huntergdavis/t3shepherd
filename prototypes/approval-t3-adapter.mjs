@@ -1,4 +1,4 @@
-import { canChooseApproval, matchApproval, offersApprovalDecision } from "../public/native-approval.js";
+import { canChooseApproval, matchApproval, offersApprovalDecision, validApprovalRequestId } from "../public/native-approval.js";
 
 // The owner credential is sent only to the fixed local T3 service.
 const t3 = new URL("http://127.0.0.1:3773");
@@ -80,6 +80,7 @@ function sameApproval(approval, expected) {
 export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, timeoutMs = 6000 }) {
   if (Boolean(cookie) === Boolean(bearerToken)) throw new Error("Provide exactly one T3 session credential.");
   async function openApproval(target, onApproval) {
+    if (!validApprovalRequestId(target.requestId)) return null;
     const response = await request(new URL("/api/auth/websocket-ticket/rpc", t3), {
       method: "POST",
       headers: { ...(bearerToken ? { authorization: `Bearer ${bearerToken}` } : { cookie }), "content-type": "application/json", "x-t3-orchestration-protocol": "2" },

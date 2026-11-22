@@ -1,3 +1,4 @@
+import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
@@ -2894,8 +2895,8 @@ test("failed searches leave a persistent error and missing counts link to global
 });
 // ---- Per-request native approvals (issue #17) ----
 
-async function mountApproval(t, { respond, options: offered, cardMissing = false, prompt = "Inspect this file", title, activityRoles = [] } = {}) {
-  const approval = { id: "request-1", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+async function mountApproval(t, { respond, options: offered, cardMissing = false, prompt = "Inspect this file", title, activityRoles = [], requestId = "request-1" } = {}) {
+  const approval = { id: requestId, kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   const calls = [];
   t.mock.method(globalThis, "fetch", async (route, options = {}) => {
@@ -5422,5 +5423,27 @@ test("Questions sends a verified cross-project handoff only when the owner press
     requestId: "request-1", approverThreadId: "approver", reviewedCard: undefined,
   });
   assert.match(view.text(view.card), /T3 recorded the handoff. Provider delivery is unverified/);
+  assert.deepEqual(approvalPosts(view), []);
+});
+
+
+test("Questions preserves a long Claude ID on approval and handoff", async (t) => {
+  const requestId = longApprovalId();
+  const view = await mountApproval(t, { requestId, activityRoles: [
+    { project: "home", role: "Approvals", thread: "approver", approvalAuthority: 1 },
+    { project: "project", role: "Writer", thread: "worker" },
+  ] });
+  await findControl(view.card, "Send to Approvals").onclick();
+  await findControl(view.card, "Deny this request").onclick();
+  assert.equal(view.calls.find(call => call.route === "/desk/api/approval/activity").body.requestId, requestId);
+  assert.equal(approvalPosts(view)[0].body.requestId, requestId);
+  assert.ok(view.text(view.card).includes(requestId));
+});
+
+test("Questions leaves a request beyond the desk ID budget to native T3", async (t) => {
+  const view = await mountApproval(t, { requestId: "x".repeat(8193) });
+  assert.match(view.text(view.card), /Review approval in T3/);
+  assert.equal(findControl(view.card, "Approve this request"), undefined);
+  assert.equal(findControl(view.card, "Deny this request"), undefined);
   assert.deepEqual(approvalPosts(view), []);
 });
