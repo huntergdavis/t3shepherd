@@ -1095,7 +1095,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return result instanceof Response ? result : Response.json(result);
     }
     if (path === "/api/auth/websocket-ticket/rpc") {
-      if (holdTicket) await holdTicket();
+      if (holdTicket) {
+        const override = await holdTicket(options?.signal);
+        if (override instanceof Response) return override;
+      }
       return Response.json({ ticket: "fixture" });
     }
     if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
@@ -6222,6 +6225,106 @@ test("a current Host mismatch starts a fresh bootstrap and keeps the iframe when
     revalidate.resolve();
   }
 });
+
+for (const outcome of ["older bootstrap succeeds", "newer bootstrap fails", "newer bootstrap remains pending"]) test(
+  `current Host 403 clears the owner desk when the ${outcome}`,
+  async t => {
+    const status = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+    let hold = false, statusReads = 0, bootstrapReads = 0, refresh;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { statusReads++; return status.promise; },
+      holdBootstrap() { bootstrapReads++; if (hold) return bootstrap.promise; },
+    });
+    try {
+      const before = bootstrapReads;
+      const startBootstrap = async () => {
+        hold = true;
+        refresh = findControl(v.content, "Refresh").onclick();
+        await settle();
+        assert.equal(bootstrapReads, before + 1);
+      };
+      if (outcome === "older bootstrap succeeds") await startBootstrap();
+      await v.tick(60_000);
+      assert.equal(statusReads, 1);
+      if (outcome !== "older bootstrap succeeds") await startBootstrap();
+      if (outcome !== "newer bootstrap remains pending") {
+        hold = false;
+        bootstrap.resolve(outcome === "newer bootstrap fails"
+          ? Response.json({ error: "Fixture unavailable" }, { status: 503 }) : undefined);
+        await refresh;
+      }
+      assert.ok(v.workspace.querySelector("iframe"));
+      status.resolve(Response.json({ error: "Fixture Host denial" }, { status: 403 }));
+      await v.tick(0);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Owner desk access required/);
+      hold = false;
+      bootstrap.resolve();
+      await refresh;
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Owner desk access required/);
+    } finally {
+      status.resolve();
+      bootstrap.resolve();
+      await refresh;
+    }
+  },
+);
+
+for (const [status, outcome] of [[401, "current"], [401, "stale"], [401, "canceled"], [403, "panel only"]]) test(
+  `Providers ticket ${status} handles the ${outcome} result without stale teardown`,
+  async t => {
+    const ticket = Promise.withResolvers();
+    let held = false, signal;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdTicket(ticketSignal) {
+        if (!held) return;
+        held = false;
+        signal = ticketSignal;
+        return ticket.promise;
+      },
+    });
+    const toggle = v.elements.get("#providers-toggle"), panel = v.elements.get("#desk-providers");
+    try {
+      const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
+      draft.value = "Keep this Inbox draft";
+      document.activeElement = draft;
+      held = true;
+      toggle.onclick();
+      await v.tick(0);
+      assert.equal(signal?.aborted, false);
+      if (outcome === "stale") {
+        await findControl(v.content, "Refresh").onclick();
+        assert.equal(signal.aborted, false);
+      } else if (outcome === "canceled") {
+        toggle.onclick();
+        assert.equal(signal.aborted, true);
+      }
+      ticket.resolve(Response.json({ error: "Fixture ticket denial" }, { status }));
+      await v.tick(0);
+      await settle();
+      if (outcome === "current") {
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.equal(panel.hidden, true);
+        assert.match(v.text(), /Enter a pairing code/);
+      } else {
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep this Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.doesNotMatch(v.text(), /Enter a pairing code|Owner desk access required/);
+        if (outcome === "panel only") assert.match(v.text(panel), /Credits and usage limits unavailable/);
+      }
+    } finally {
+      ticket.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
 
 test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {
   let reads = 0;

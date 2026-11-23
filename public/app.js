@@ -68,16 +68,15 @@ function setCompactHost(next) {
   }
   renderCompactHost(next?.desk.host);
   if (environmentId && !compactHostRefresh) {
-    // A newer verified snapshot supersedes both outcomes of this status read.
     let authority;
     compactHostRefresh = createHostRefresh({
       visible: compactHostVisible,
       read(signal) {
-        authority = deskAuthorityRevision;
+        authority = ++deskReadOrder;
         return api("/desk/api/status?panel=host", undefined, signal);
       },
       publish(nextStatus) {
-        if (authority !== deskAuthorityRevision) return;
+        if (authority < verifiedDeskRead) return;
         if (!nextStatus?.environmentId || nextStatus.environmentId !== compactHostEnvironment) {
           invalidateNativeQuestions();
           void refresh();
@@ -86,7 +85,7 @@ function setCompactHost(next) {
         renderCompactHost(nextStatus.host);
       },
       failed(error) {
-        if (authority === deskAuthorityRevision) handleDeskAccessLoss(error);
+        if (authority >= verifiedDeskRead) handleDeskAccessLoss(error);
       },
     });
     compactHostRefresh.start();
@@ -160,22 +159,26 @@ function setPanel(key, open) {
     const visible = () => compactHostVisible() && !panel.hidden && generation === version &&
       (key !== "projects" || embeddedProjects?.expanded());
     const read = key === "providers" ? providerRenderer(panel) : null;
+    let authority;
     if (key === "projects") embeddedProjects = projects(selectedStripProject, panel);
     stripRefresh.set(key, createHostRefresh({
       visible,
       read: async signal => {
-        if (read) return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
+        if (read) {
+          authority = ++deskReadOrder;
+          return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
+        }
         if (await retryBoundary(signal) && !signal.aborted && visible()) await embeddedProjects?.reload(signal);
       },
       publish(result) {
-        if (!read) return;
+        if (!read || authority < verifiedDeskRead) return;
         if (result?.environment?.environmentId !== environmentId) {
           invalidateNativeQuestions();
           void refresh();
         } else read(result);
       },
       failed(error) {
-        if (!read) return;
+        if (!read || authority < verifiedDeskRead) return;
         if (error.status === 401 && handleDeskAccessLoss(error)) return;
         read(null);
       },
@@ -419,7 +422,8 @@ const questionRevalidators = new Set();
 const roleRenderers = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
-let deskAuthorityRevision = 0;
+// Only a verified bootstrap supersedes Host or Providers reads issued before it.
+let deskReadOrder = 0, verifiedDeskRead = 0;
 let pageLifecycleEpoch = 0, pageActive = true;
 function roleBindings(roles) {
   if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
@@ -438,7 +442,7 @@ function invalidateNativeQuestions() {
 function beginBoundaryRead() {
   if (boundaryReads++ === 0) boundaryCandidate = null;
   invalidateNativeQuestions();
-  return { id: ++nextBoundaryRead, generation: version };
+  return { id: ++nextBoundaryRead, generation: version, order: ++deskReadOrder };
 }
 function currentBoundaryRead(ticket) {
   return ticket.id === nextBoundaryRead && ticket.generation === version &&
@@ -503,7 +507,7 @@ function commitBoundaryRead(candidate) {
   if (projects) state.sequence = candidate.next.sequence;
   embeddedProjects?.reconcile();
   if (rolesChanged) for (const render of roleRenderers) render();
-  deskAuthorityRevision++;
+  verifiedDeskRead = Math.max(verifiedDeskRead, candidate.ticket.order);
   boundaryVerified = true;
   if (!projects) reconcileNativeCounts(candidate.next.threads);
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged);
@@ -546,7 +550,7 @@ async function retryBoundary(signal) {
     next = await readDesk({ deferQuestions: true, signal });
     if (!currentBoundaryRead(ticket)) return;
     if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) {
-      await refresh(next);
+      await refresh(next, false, ticket);
       return;
     }
   } catch (error) {
@@ -2931,14 +2935,14 @@ function scheduleShellRefresh(delay = 500) {
       next = await readDesk({ deferQuestions: isShellView(scope()[0]) });
       if (!currentBoundaryRead(ticket)) return;
       if (pendingDirectGeneration === generation || !next || next.env.environmentId !== state?.env.environmentId) {
-        await refresh(next);
+        await refresh(next, false, ticket);
         return;
       }
       if (shellEditorBusy()) {
         shellDirty = true;
         return;
       }
-      if (next.sequence !== state?.sequence) await refresh(next);
+      if (next.sequence !== state?.sequence) await refresh(next, false, ticket);
     } catch (error) {
       if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
       // Keep the current list on a failed background read and retry with a delay.
@@ -2951,7 +2955,7 @@ function scheduleShellRefresh(delay = 500) {
   }, delay);
 }
 
-async function refresh(snapshot, ownerAccessRequired = false) {
+async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
   const generation = ++version,
@@ -3058,7 +3062,7 @@ async function refresh(snapshot, ownerAccessRequired = false) {
     workspaceEnvironment = next.env.environmentId;
     resetStripPanels(Boolean(state && state.env.environmentId !== next.env.environmentId));
     state = next;
-    deskAuthorityRevision++;
+    verifiedDeskRead = Math.max(verifiedDeskRead, (directTicket ?? snapshotTicket).order);
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();
@@ -3153,7 +3157,7 @@ async function refresh(snapshot, ownerAccessRequired = false) {
             shellRefreshBlocked();
             return;
           }
-          await refresh(snapshot);
+          await refresh(snapshot, false, ticket);
         } catch (error) {
           if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
           throw error;
