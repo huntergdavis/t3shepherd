@@ -7596,7 +7596,7 @@ async function mountPlay(t, url, probeResponse, beforeSettled) {
     if (route === "/desk/api/bootstrap") {
       return Response.json({
         paired: true,
-        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles: [], ...play.current() },
         shell: { projects: [], threads: [] },
       });
