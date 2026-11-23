@@ -25,6 +25,17 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 | `T3_CODEX_SESSIONS`, `T3_CLAUDE_PROJECTS`, `T3_PI_SESSIONS` | Optional native transcript roots for their respective providers |
 | `T3_OPENCODE_DB` | OpenCode source database opened read-only, defaults to `~/.local/share/opencode/opencode.db` |
 
+### OpenCode Go allowance
+
+```sh
+node scripts/opencode-go-usage.mjs
+node scripts/opencode-go-usage.mjs --json
+```
+
+The command reads the rolling 5-hour, weekly, and monthly allowance and reset times for the configured Go account. The owner desk's Providers panel uses the same read and checks it once a minute while visible. These figures apply to the shared Go allowance, without project-level attribution.
+
+Set `OPENCODE_GO_API_KEY` or point `OPENCODE_GO_API_KEY_FILE` to a private key file to select a specific account. Otherwise the reader looks for an `opencode-go` API-key entry in OpenCode's auth store, then in Pi's auth store. The desk reads credentials on the server.
+
 ## Use the pilot
 
 - **Inbox** sends to the selected role/thread and queues a message in a busy thread. Open recent messages for the actual exchange. Native approval requests link to the T3 workspace.
