@@ -1124,7 +1124,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     }
     assert.equal(path, "/desk/api/bootstrap");
     const startingEnvironment = environmentId;
-    if (holdBootstrap) await holdBootstrap();
+    if (holdBootstrap) await holdBootstrap(options?.signal);
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired,
@@ -5720,11 +5720,11 @@ for (const hadDefault of [true, false]) test(
   },
 );
 
-for (const winner of ["Projects shell read", "manual environment retry"])
+for (const winner of ["Projects shell read", "manual environment retry", "manual retry over a held Projects poll"])
 for (const hadModel of [true, false]) test(
   hadModel
-    ? `newer ${winner} supplies the team setup model after an older Inbox read drains`
-    : `newer ${winner} enables team setup after an older Inbox read drains`,
+    ? `newer ${winner} supplies the team setup model after the older read drains`
+    : `newer ${winner} enables team setup after the older read drains`,
   async t => {
     const older = Promise.withResolvers();
     let olderRead, holdNext = false, reads = 0;
@@ -5743,6 +5743,7 @@ for (const hadModel of [true, false]) test(
       .filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create")
       .map(r => r.payload);
     try {
+      const reverse = winner === "manual retry over a held Projects poll";
       v.updateWorker({ modelSelection: oldModel });
       toggle.onclick();
       await v.tick(0);
@@ -5762,20 +5763,24 @@ for (const hadModel of [true, false]) test(
       assert.equal(assign.disabled, false);
       const before = reads;
       holdNext = true;
-      olderRead = findControl(v.content, "Refresh").onclick();
-      await settle();
-      assert.equal(reads, before + 1);
+      if (!reverse) {
+        olderRead = findControl(v.content, "Refresh").onclick();
+        await settle();
+        assert.equal(reads, before + 1);
+      }
       v.updateWorker({ modelSelection: newModel });
       v.updateProject({ title: "Updated project" });
       v.advance(2, false);
-      if (winner === "manual environment retry") {
-        const retry = findControl(project, "Retry environment check");
-        assert.ok(retry);
-        await retry.onclick();
-      } else {
+      if (winner !== "manual environment retry") {
         v.emit({ kind: "thread.updated", sequence: 2 });
         await v.tick(500);
         await v.tick(0);
+      }
+      if (winner !== "Projects shell read") {
+        assert.equal(reads, before + 1);
+        const retry = findControl(project, "Retry environment check");
+        assert.ok(retry);
+        await retry.onclick();
       }
       assert.equal(reads, before + 2);
       assert.equal(assign.disabled, true);
@@ -5784,13 +5789,13 @@ for (const hadModel of [true, false]) test(
       await original?.onclick();
       assert.deepEqual(creates(), []);
       assert.deepEqual(v.roleAssignments, []);
-      // Return A from the held Inbox read after the newer read has returned B.
+      // Return A from the held read after the newer read has returned B.
       v.updateWorker({ modelSelection: oldModel });
       v.updateProject({ title: "Fixture project" });
       v.advance(1, false);
       older.resolve();
       await olderRead;
-      await settle();
+      await v.tick(0);
       assert.equal(reads, before + 2);
       const setup = setupControl();
       assert.ok(setup);
@@ -5821,6 +5826,69 @@ for (const hadModel of [true, false]) test(
     }
   },
 );
+
+test("closing Projects cancels the latest boundary and leaves Inbox send blocked until fresh verification", async t => {
+  const older = Promise.withResolvers();
+  let holdNext = false, reads = 0, olderRead, latestSignal;
+  const v = await mountShellList(t, "#inbox", null, {
+    strip: true,
+    holdBootstrap(signal) {
+      reads++;
+      latestSignal = signal;
+      if (holdNext) { holdNext = false; return older.promise; }
+    },
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  try {
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    const select = v.content.querySelector("select"), draft = v.content.querySelector("textarea");
+    select.value = "worker";
+    draft.value = "Keep this Inbox draft";
+    const send = findControl(v.content, "Send"), refreshInbox = findControl(v.content, "Refresh");
+    const before = reads;
+    holdNext = true;
+    olderRead = refreshInbox.onclick();
+    await settle();
+    assert.equal(reads, before + 1);
+    v.updateProject({ title: "Uncommitted project" });
+    v.advance(2, false);
+    v.emit({ kind: "thread.updated", sequence: 2 });
+    await v.tick(500);
+    await v.tick(0);
+    assert.equal(reads, before + 2);
+    assert.equal(latestSignal.aborted, false);
+    toggle.onclick();
+    assert.equal(panel.hidden, true);
+    assert.equal(latestSignal.aborted, true);
+    older.resolve();
+    await olderRead;
+    await v.tick(0);
+    assert.equal(reads, before + 2);
+    assert.equal(project.querySelector("summary").textContent, "Fixture project");
+    await send.onclick();
+    assert.match(v.notice.textContent, /thread view changed/);
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+    assert.equal(draft.value, "Keep this Inbox draft");
+    v.updateProject({ title: "Verified project" });
+    v.advance(3, false);
+    await refreshInbox.onclick();
+    await settle();
+    assert.equal(reads, before + 3);
+    assert.equal(project.querySelector("summary").textContent, "Verified project");
+    assert.equal(v.content.querySelector("textarea"), draft);
+    assert.equal(draft.value, "Keep this Inbox draft");
+    draft.value = "";
+    await send.onclick();
+    assert.match(v.notice.textContent, /Choose a thread and enter a message/);
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+  } finally {
+    older.resolve();
+    await olderRead;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
 
 test("a new Host sample updates details without replacing the workspace link's parent", async t => {
   let reads = 0;
