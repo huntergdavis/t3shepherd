@@ -2858,6 +2858,7 @@ function canTrackWorkspace(frame) {
 
 const workspacePendingDocuments = new WeakMap();
 const workspacePendingMonitors = new WeakMap();
+const workspaceReconcilers = new WeakMap();
 function rememberWorkspaceDocument(frame) {
   try { workspacePendingDocuments.set(frame, frame.contentWindow.document); }
   catch { workspacePendingDocuments.delete(frame); }
@@ -2874,6 +2875,7 @@ function showWorkspaceIdentity(path) {
 }
 
 function showWorkspaceStatus(frame, openLink) {
+  workspaceReconcilers.get(frame)?.(); // a document that committed before load is current now
   const live = liveWorkspacePath(frame);
   const liveUrl = liveWorkspaceUrl(frame);
   const pending = frame.dataset.pendingPath || (frame.dataset.unknownNavigation && "Destination unavailable");
@@ -2969,12 +2971,17 @@ function workspace(id, hideDesk = true) {
     const destination = tag("span");
     destination.id = "workspace-pending";
     const stay = action("Stay here", async () => {
-      if (!ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation) || !liveWorkspacePath(frame)) return;
+      if (!ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation)) return;
+      // A destination that already committed has nothing left to stop; stopping would only cut its load.
+      if (reconcileCommit() || !liveWorkspacePath(frame)) return;
       frame.contentWindow.stop();
       delete frame.dataset.pendingPath;
       delete frame.dataset.unknownNavigation;
       observeNavigation();
-      location.hash = "#workspace";
+      // Keep the route naming the document that stays; a reload then reopens it, not the T3 root.
+      const live = workspaceRoute(null, liveWorkspacePath(frame), null).path;
+      const thread = state?.threads.find((t) => workspaceThreadPath(state.env.environmentId, t.id) === live);
+      location.hash = thread ? h("workspace", thread.id) : "#workspace";
       showWorkspaceStatus(frame, openLink);
     });
     stay.id = "workspace-stay";
@@ -2985,16 +2992,26 @@ function workspace(id, hideDesk = true) {
       showWorkspaceStatus(frame, openLink);
     });
     retry.id = "workspace-retry";
-    const verifyPendingDocument = () => {
-      try {
-        if (workspacePendingDocuments.has(frame) && workspacePendingDocuments.get(frame) === frame.contentWindow.document) return true;
-      } catch {}
-      delete frame.dataset.pendingPath;
-      frame.dataset.unknownNavigation = "true";
+    // A navigation commits its document before load. If the committed document is the requested
+    // destination it is simply current; any other commit makes the destination unknown. Either way the
+    // new document needs navigation tracking now, not at load.
+    const reconcileCommit = () => {
+      if (!ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation)) return false;
+      let unchanged = false, readable = true;
+      try { unchanged = workspacePendingDocuments.has(frame) && workspacePendingDocuments.get(frame) === frame.contentWindow.document; }
+      catch { readable = false; }
+      if (unchanged) return false;
+      const committed = readable ? liveWorkspacePath(frame) : null;
+      delete frame.dataset.unknownNavigation;
+      if (committed && committed === frame.dataset.pendingPath) delete frame.dataset.pendingPath;
+      else { delete frame.dataset.pendingPath; frame.dataset.unknownNavigation = "true"; }
+      rememberWorkspaceDocument(frame);
       observeNavigation();
       showWorkspaceStatus(frame, openLink);
-      return false;
+      return true;
     };
+    workspaceReconcilers.set(frame, reconcileCommit);
+    const verifyPendingDocument = () => !reconcileCommit();
     let monitoring = false;
     const monitorPending = () => {
       if (monitoring || !window.setTimeout) return;
@@ -3278,6 +3295,12 @@ function startShellUpdates(generation) {
     shellBoundaryCheckNeeded = true;
     ++nextBoundaryRead;
     invalidateNativeQuestions();
+    scheduleShellRefresh();
+  }, () => {
+    // The stream's ticket was refused (401): read the desk to find out whether pairing ended.
+    if (!shellViewVisible()) return;
+    shellDirty = true;
+    shellBoundaryCheckNeeded = true;
     scheduleShellRefresh();
   });
   scheduleShellRefresh();

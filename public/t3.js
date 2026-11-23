@@ -145,7 +145,7 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
 }
 // Read-only shell stream. Reconnect with a full snapshot so changes made
 // during a disconnect do not depend on replay retention.
-export function subscribeShell(onChange) {
+export function subscribeShell(onChange, onAuthFailure = () => {}) {
   let stopped = false;
   let socket, retryTimer, handshakeTimer;
   let backoff = 1000;
@@ -203,7 +203,9 @@ export function subscribeShell(onChange) {
           reconnect();
         }
       };
-    } catch {
+    } catch (error) {
+      // A rejected ticket may mean the pairing ended; let the desk revalidate it. Other failures just reconnect.
+      if (!stopped && error.status === 401) onAuthFailure();
       reconnect();
     }
   }

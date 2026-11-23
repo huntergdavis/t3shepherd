@@ -1,0 +1,117 @@
+#!/usr/bin/env node
+// Real-Chromium check of the Workspace pending/Stay behaviour against a disposable fixture T3.
+// Not part of `npm test`: it needs Playwright. Usage:
+//   PLAYWRIGHT=/path/to/node_modules/playwright/index.mjs node scripts/verify-workspace-browser.mjs [REPO_DIR]
+// REPO_DIR defaults to the current directory; its server.mjs and public/ are exercised unmodified.
+// The upstream is a hand-written fixture, not a native T3 server. Exit code 1 means a check failed.
+import http from "node:http";
+import { spawn } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { once } from "node:events";
+
+const repo = resolve(process.argv[2] || ".");
+const playwright = process.env.PLAYWRIGHT;
+if (!playwright) { console.error("Set PLAYWRIGHT to the playwright index.mjs path."); process.exit(2); }
+const { chromium } = await import(playwright);
+const { installBoundWebSocket } = await import(join(repo, "test/fixtures/bound-websocket.mjs"));
+const SLOW_MS = Number(process.env.SLOW_MS || 3000);
+const env = { environmentId: "env-A", orchestrationProtocolVersion: 2, capabilities: { issues: false } };
+const json = (res, body) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
+const slow = { subresources: [], otherRequested: 0 };
+const upstream = http.createServer((req, res) => {
+  if (req.url === "/api/auth/session") return json(res, { authenticated: (req.headers.cookie || "").includes("paired"), permissions: ["access:write"] });
+  if (req.url === "/.well-known/t3/environment") return json(res, env);
+  if (req.url === "/api/auth/websocket-ticket/rpc") return json(res, { ticket: "fixture" });
+  const doc = { "content-type": "text/html", "content-security-policy": "frame-ancestors 'none'" };
+  if (req.url === "/env-A/worker") {
+    // Commits at once; the image keeps the load event waiting. After load the document navigates away to a
+    // destination whose response is delayed, so that navigation stays pending for a while.
+    res.writeHead(200, doc);
+    return res.end(`<!doctype html><title>worker</title><p>T3 worker</p><img src="/slow.png"><script>
+      addEventListener("load", () => { if (location.hash === "#leave") setTimeout(() => location.assign("/env-A/other"), 300); });</script>`);
+  }
+  if (req.url === "/env-A/other") { slow.otherRequested++; return setTimeout(() => { if (!res.destroyed) { res.writeHead(200, doc); res.end("<!doctype html><title>other</title><p>other</p>"); } }, 4000); }
+  if (req.url.startsWith("/slow.png")) {
+    const entry = { ended: false, closedEarly: false }; slow.subresources.push(entry);
+    res.on("close", () => { if (!entry.ended) entry.closedEarly = true; });
+    return setTimeout(() => { if (!res.destroyed) { entry.ended = true; res.writeHead(200, { "content-type": "image/png" }); res.end(Buffer.alloc(0)); } }, SLOW_MS);
+  }
+  json(res, {});
+});
+installBoundWebSocket(upstream, () => ({ environment: env, settings: { providerInstances: { shared: { driver: "pi", displayName: "Agent A" } } },
+  shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot" }],
+    threads: [{ id: "worker", projectId: "p", providerInstanceId: "shared", title: "Worker", status: "idle", updatedAt: "2026-11-21T00:00:00.000Z" }] } }));
+await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+const deskPort = await new Promise((r) => { const s = http.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
+const dataDir = mkdtempSync(join(tmpdir(), "verify-workspace-"));
+const child = spawn(process.execPath, ["server.mjs"], { cwd: repo, stdio: "ignore",
+  env: { ...process.env, PORT: String(deskPort), DESK_DATA: dataDir, T3_URL: "http://127.0.0.1:" + upstream.address().port } });
+const origin = "http://127.0.0.1:" + deskPort;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const failures = [], report = { slowMs: SLOW_MS };
+const check = (ok, message) => { if (!ok) failures.push(message); };
+const browser = await chromium.launch({ headless: true });
+const snapshot = (page) => page.evaluate(() => {
+  const q = (id) => document.getElementById(id), frame = document.querySelector("iframe");
+  const shown = (el) => (el ? (el.hidden ? "hidden" : "shown") : "absent");
+  let path = null, ready = null;
+  try { path = frame?.contentWindow?.location.pathname ?? null; ready = frame?.contentDocument?.readyState ?? null; } catch { path = "cross-origin"; }
+  return { framePath: path, ready, pending: q("workspace-pending")?.textContent ?? "", pendingShown: shown(q("workspace-pending")), stay: shown(q("workspace-stay")),
+    retry: shown(q("workspace-retry")), current: q("workspace-current")?.textContent ?? "", hash: location.hash };
+});
+try {
+  for (let n = 0; n < 100; n++) { try { if ((await fetch(origin + "/desk/")).ok) break; } catch {} await sleep(50); }
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  await context.addCookies([{ name: "paired", value: "1", url: origin }]);
+  const page = await context.newPage();
+  const errors = []; page.on("pageerror", (e) => errors.push(e.message));
+
+  // Phase 1: the requested document commits at once; its load waits on a slow subresource.
+  await page.goto(origin + "/desk/#workspace/worker", { waitUntil: "domcontentloaded" });
+  const timeline = [], t0 = Date.now();
+  for (let i = 0; i < 80; i++) {
+    const s = await snapshot(page); timeline.push({ t: Date.now() - t0, ...s });
+    if (s.ready === "complete" && i > 3) break;
+    await sleep(100);
+  }
+  const committed = timeline.filter((s) => s.framePath === "/env-A/worker" && s.ready !== "complete");
+  report.phase1 = { samples: timeline.length, committedBeforeLoad: committed.length };
+  check(committed.length > 3, "the fixture must show the document committed before load");
+  check(!timeline.some((s) => /Destination unavailable/.test(s.pending)), "commit-before-load must never show 'Destination unavailable'");
+  check(!committed.some((s) => s.stay === "shown"), "Stay here must not be offered once the requested document committed");
+  check(committed.every((s) => /Current document: \/env-A\/worker/.test(s.current)), "the committed document must be shown as current before load");
+  check(slow.subresources.every((s) => !s.closedEarly), "no subresource load may be cut by the desk");
+
+  // Phase 2: a real in-frame navigation stays pending; Stay here keeps the thread route across reload.
+  await page.evaluate(() => { const f = document.querySelector("iframe"); f.contentWindow.location.hash = "#leave"; });
+  await page.evaluate(() => document.querySelector("iframe").contentWindow.dispatchEvent(new Event("load")));
+  let pendingSeen = false;
+  for (let i = 0; i < 60 && !pendingSeen; i++) { const s = await snapshot(page); pendingSeen = s.stay === "shown" && /Navigation pending/.test(s.pending); if (!pendingSeen) await sleep(100); }
+  report.phase2 = { pendingSeen, otherRequested: slow.otherRequested };
+  if (pendingSeen) {
+    // The status controls live in the host strip's collapsed "Host details"; a user opens it to reach Stay here.
+    await page.getByText("Host details", { exact: true }).first().click().catch(() => {});
+    await sleep(300);
+    try { await page.locator("#workspace-stay").click({ timeout: 5000 }); }
+    catch (error) { check(false, "Stay here could not be clicked: " + error.message.split("\n")[0]); }
+    await sleep(800);
+    const after = await snapshot(page);
+    report.phase2.afterStay = after;
+    check(after.hash === "#workspace/worker", "Stay here must keep #workspace/worker, got " + after.hash);
+    check(after.framePath === "/env-A/worker", "Stay here must leave the current document in place");
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await sleep(1500);
+    const reloaded = await snapshot(page);
+    report.phase2.afterReload = reloaded;
+    check(reloaded.framePath === "/env-A/worker", "a reload must reopen the thread, not the T3 root; got " + reloaded.framePath);
+  } else check(false, "the in-frame navigation never showed as pending (fixture or tracking problem)");
+  check(errors.length === 0, "page errors: " + errors.join("; "));
+  report.pageErrors = errors; report.timelineHead = timeline.slice(0, 6);
+} finally {
+  await browser.close(); child.kill("SIGTERM"); await once(child, "exit").catch(() => {});
+  upstream.closeAllConnections(); upstream.close(); rmSync(dataDir, { recursive: true, force: true });
+}
+console.log(JSON.stringify({ ...report, failures }, null, 1));
+process.exit(failures.length ? 1 : 0);
