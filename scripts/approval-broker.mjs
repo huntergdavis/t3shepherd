@@ -4,7 +4,8 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { approvalCardTimeoutMs, approvalCheckInterval, createApprovalActivityPoller, reconcileApprovalHandoff, reportApprovalActivityCheck } from "../lib/approval-activity.mjs";
+import { approvalCardTimeoutMs, createApprovalActivityPoller, initialSnapshotTimeoutMs, reconcileApprovalHandoff } from "../lib/approval-activity.mjs";
+import { startApprovalShellWatcher } from "../lib/approval-shell-watcher.mjs";
 import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
@@ -38,8 +39,8 @@ try {
     if (watchEnabled && (credentialType !== "bearer" || ![environmentId, approverThreadId].every(
       id => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
     ))) throw new Error("The approval watcher requires a scoped bearer and exact environment and recipient.");
-    const exchange = (env, requests, timeoutMs, afterSnapshotTimeoutMs) => t3SocketRequests(new URL("http://127.0.0.1:3773"),
-      undefined, env, requests, { bearerToken: credential, timeoutMs, afterSnapshotTimeoutMs });
+    const exchange = (env, requests, timeoutMs, afterSnapshotTimeoutMs, signal) => t3SocketRequests(new URL("http://127.0.0.1:3773"),
+      undefined, env, requests, { bearerToken: credential, timeoutMs, afterSnapshotTimeoutMs, signal });
     const readHandoff = watchEnabled ? (env, requests) => {
       if (env !== environmentId) throw new Error("Handoff environment changed.");
       return exchange(env, requests, approvalCardTimeoutMs);
@@ -73,12 +74,14 @@ try {
       exchange,
     }) : null;
     await listenApprovalSocket(server, socketPath);
-    const check = () => reportApprovalActivityCheck(poller);
-    const timer = poller ? setInterval(check, approvalCheckInterval) : null;
-    if (poller) check();
+    const stopWatcher = poller && startApprovalShellWatcher({
+      poller,
+      subscribe: (onShellItems, signal) => exchange(environmentId, [
+        { tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems },
+      ], initialSnapshotTimeoutMs, undefined, signal),
+    });
     function shutdown() {
-      clearInterval(timer);
-      poller?.stop();
+      stopWatcher?.();
       server.close();
     }
     process.once("SIGTERM", shutdown);
