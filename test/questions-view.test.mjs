@@ -38,6 +38,20 @@ class Element {
     }
   }
 
+  get parentNode() { return this.parent?.children.includes(this) ? this.parent : null; }
+  get nextSibling() { return this.parentNode?.children[this.parent.children.indexOf(this) + 1] ?? null; }
+
+  insertBefore(child, anchor) {
+    if (child.parentNode) {
+      if (document.activeElement && child.contains(document.activeElement)) document.activeElement = null;
+      child.remove();
+    }
+    child.parent = this;
+    const index = anchor === null ? this.children.length : this.children.indexOf(anchor);
+    assert.ok(index >= 0, "insertion anchor must belong to the container");
+    this.children.splice(index, 0, child);
+  }
+
   replaceChildren(...children) {
     this.children = [];
     this.append(...children);
@@ -5756,5 +5770,43 @@ test("same-environment Issues capability changes update fallback, totals, backlo
   assert.equal(role.value, "Reviewer 2");
   assert.equal(v.workspace.querySelector("iframe"), frame);
   assert.equal(frame.srcAssignments.length, 1);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded backlog follows a prepend and reorder while retaining row identity, focus, and iframe", async t => {
+  const issue = (number, title) => ({ projectId: "project", number, title, url: "https://example.test/work/" + number });
+  const a = issue(1, "Backlog A"), b = issue(2, "Backlog B"), c = issue(3, "Backlog C");
+  let entries = [a, b];
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true,
+    getWork(tag, id) {
+      return tag === "issues.list" && id === "project"
+        ? { ...projectWorkPage(id), entries } : projectWorkPage(id);
+    },
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
+  const links = () => backlog.querySelectorAll("a").filter(node => node.textContent.includes("Backlog "));
+  const [linkA, linkB] = links();
+  assert.deepEqual(links().map(node => node.textContent), ["#1 Backlog A", "#2 Backlog B"]);
+  const role = panel.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  document.activeElement = linkB;
+  entries = [c, b, a];
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const [linkC, retainedB, retainedA] = links();
+  assert.deepEqual(links().map(node => node.textContent), ["#3 Backlog C", "#2 Backlog B", "#1 Backlog A"]);
+  assert.equal(linkC.href, c.url);
+  assert.equal(retainedB, linkB);
+  assert.equal(retainedA, linkA);
+  assert.equal(document.activeElement, linkB);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
   v.elements.get("#projects-toggle").onclick();
 });

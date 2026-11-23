@@ -2546,18 +2546,33 @@ function projects(selected, target = content) {
   };
 }
 function reconcileItems(container, nodes, items, keyFor, update) {
-  const active = new Set();
+  const active = new Set(), ordered = [];
   for (const item of items) {
     const key = keyFor(item);
     if (active.has(key)) continue;
     active.add(key);
     const current = nodes.get(key);
     const next = update(item, current);
-    if (!current) { nodes.set(key, next); container.append(next); }
+    if (!current) nodes.set(key, next);
+    ordered.push(next);
   }
   for (const [key, node] of nodes) if (!active.has(key)) {
     node.remove();
     nodes.delete(key);
+  }
+  // Use the focused row as a pivot so neither it nor its controls detach.
+  // The other rows can move around it even without state-preserving moveBefore.
+  const focus = document.activeElement;
+  const pivot = focus ? ordered.findIndex(node => node.parentNode === container && node.contains(focus)) : -1;
+  let anchor = null;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const node = ordered[i];
+    if (i !== pivot && (node.parentNode !== container || node.nextSibling !== anchor)) {
+      if (node.parentNode === container && typeof container.moveBefore === "function")
+        container.moveBefore(node, anchor);
+      else container.insertBefore(node, anchor);
+    }
+    anchor = node;
   }
 }
 
