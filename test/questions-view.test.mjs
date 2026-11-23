@@ -195,7 +195,8 @@ async function mountQuestions(t, hash = "#questions/project", strip = false) {
     hash,
   };
   Object.assign(globalThis, {
-    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: (text) => new Element("text", text) },
+    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: (text) => new Element("text", text),
+      visibilityState: "visible", addEventListener: (event, listener) => events.set(event, listener) },
     location: href,
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
@@ -1943,6 +1944,106 @@ test("manual Projects Refresh preserves an unsent choice and exposes explicit di
   assert.equal(choice.checked, true);
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
 });
+
+for (const scenario of ["hidden event", "queued timer", "in-flight denial while hidden", "in-flight denial after return", "focused draft", "same-sequence draft", "equal-sequence switch", "equal-sequence unpair"]) test(
+  `Inbox suspends shell work while hidden and revalidates on return: ${scenario}`,
+  async t => {
+    const held = Promise.withResolvers();
+    let bootstraps = 0, holdNext = false, readSignal;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        bootstraps++;
+        if (holdNext) { holdNext = false; readSignal = signal; return held.promise; }
+      },
+    });
+    const show = visible => {
+      document.visibilityState = visible ? "visible" : "hidden";
+      v.events.get("visibilitychange")();
+    };
+    const draft = v.content.querySelector("textarea"), frame = v.workspace.querySelector("iframe");
+    const stream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    try {
+      assert.ok(stream && frame);
+      const hasDraft = ["focused draft", "same-sequence draft", "equal-sequence switch", "equal-sequence unpair"].includes(scenario);
+      if (hasDraft) {
+        draft.value = "Keep this Inbox draft";
+        document.activeElement = draft;
+      }
+      const beforeHide = bootstraps;
+      const inFlight = scenario.startsWith("in-flight");
+      if (scenario === "queued timer" || inFlight) {
+        holdNext = inFlight;
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        if (holdNext) {
+          await v.tick(500);
+          assert.equal(bootstraps, beforeHide + 1);
+          assert.equal(readSignal.aborted, false);
+        }
+      }
+      show(false);
+      if (inFlight) assert.equal(readSignal.aborted, true);
+      if (scenario === "in-flight denial while hidden") {
+        held.resolve(Response.json({ error: "Late hidden denial" }, { status: 403 }));
+      }
+      if (!scenario.includes("sequence")) v.advance(2, false);
+      if (scenario !== "same-sequence draft") v.updateWorker({ title: "Renamed while hidden" });
+      if (scenario === "equal-sequence switch") v.switchEnvironment("other-environment");
+      if (scenario === "equal-sequence unpair") v.setPaired(false);
+      v.emit({ kind: "thread.updated", sequence: 2 });
+      const whileHidden = bootstraps;
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(bootstraps, whileHidden);
+      assert.equal(stream.closed, true);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      show(true);
+      await v.tick(500);
+      await settle();
+      assert.equal(bootstraps, whileHidden + 1);
+      if (scenario === "in-flight denial after return") {
+        held.resolve(Response.json({ error: "Late hidden denial" }, { status: 403 }));
+        await settle();
+        assert.doesNotMatch(v.text(), /Owner desk access required/);
+      }
+      if (scenario === "equal-sequence unpair") {
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), /Enter a pairing code/);
+      } else if (scenario === "equal-sequence switch") {
+        assert.equal(inboxName(), "Renamed while hidden");
+        assert.notEqual(v.content.querySelector("textarea"), draft);
+        assert.notEqual(v.workspace.querySelector("iframe"), frame);
+        assert.ok(v.workspace.querySelector("iframe"));
+      } else {
+        if (scenario.endsWith("draft")) {
+          assert.equal(v.content.querySelector("textarea"), draft);
+          assert.equal(draft.value, "Keep this Inbox draft");
+          assert.equal(document.activeElement, draft);
+          const pause = findControl(v.content, "Refresh and discard unsent edits").parent;
+          assert.equal(pause.hidden, scenario === "same-sequence draft");
+          if (scenario === "focused draft") {
+            assert.equal(inboxName(), "Fixture thread");
+            draft.value = "";
+            document.activeElement = null;
+            v.events.get("input")();
+            await v.tick(500);
+          }
+        }
+        assert.equal(inboxName(), scenario === "same-sequence draft" ? "Fixture thread" : "Renamed while hidden");
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+      }
+      const settledReads = bootstraps;
+      await v.tick(4000);
+      assert.equal(bootstraps, settledReads);
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
 
 test("Inbox shows that updates are paused while a draft is kept and applies them after it is cleared", async (t) => {
   const view = await mountShellList(t, "#inbox");

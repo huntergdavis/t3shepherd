@@ -231,7 +231,10 @@ function syncStripVisibility() {
   if (!compactHostVisible()) embeddedProjects?.suspend();
   syncEmbeddedShell();
 }
-document.addEventListener?.("visibilitychange", syncStripVisibility);
+document.addEventListener?.("visibilitychange", () => {
+  syncStripVisibility();
+  syncShellVisibility();
+});
 let state,
   version = 0,
   noticeTimer;
@@ -438,14 +441,14 @@ function invalidateNativeQuestions() {
   for (const item of questionRevalidators) item.invalidate();
   if (state) navBar(scope()[0]);
 }
-function beginBoundaryRead() {
+function beginBoundaryRead(signal) {
   if (boundaryReads++ === 0) boundaryCandidate = null;
   invalidateNativeQuestions();
-  return { id: ++nextBoundaryRead, generation: version, order: ++deskReadOrder };
+  return { id: ++nextBoundaryRead, generation: version, order: ++deskReadOrder, signal };
 }
 function currentBoundaryRead(ticket) {
   return ticket.id === nextBoundaryRead && ticket.generation === version &&
-    !ticket.projects?.signal.aborted;
+    !ticket.signal?.aborted;
 }
 function endBoundaryRead(ticket, next) {
   if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) {
@@ -465,7 +468,7 @@ function endBoundaryRead(ticket, next) {
 function commitBoundaryRead(candidate) {
   const projects = candidate.ticket.projects;
   // A shell/status invalidation supersedes reads before the debounce starts.
-  if (candidate.ticket.id !== nextBoundaryRead || projects?.signal.aborted) {
+  if (candidate.ticket.id !== nextBoundaryRead || candidate.ticket.signal?.aborted) {
     invalidateNativeQuestions();
     return;
   }
@@ -547,9 +550,9 @@ function reconcileNativeCounts(threads) {
   });
 }
 async function retryBoundary(signal) {
-  const ticket = beginBoundaryRead();
+  const ticket = beginBoundaryRead(signal);
   const commit = signal && Promise.withResolvers();
-  if (commit) ticket.projects = { signal, resolve: commit.resolve };
+  if (commit) ticket.projects = { resolve: commit.resolve };
   let next;
   try {
     next = await readDesk({ deferQuestions: true, signal });
@@ -2876,8 +2879,8 @@ function pairing() {
     ),
   );
 }
-let stopShell, shellTimer, shellPause, shellRefreshButton;
-let shellGeneration = 0, shellDirty = false, shellReading = false, shellBoundaryCheckNeeded = false;
+let stopShell, shellTimer, shellPause, shellRefreshButton, shellRead;
+let shellGeneration = 0, shellDirty = false, shellBoundaryCheckNeeded = false;
 let pendingDirectGeneration = 0;
 
 function isShellView(view) {
@@ -2903,6 +2906,8 @@ function stopShellUpdates() {
   stopShell = null;
   clearTimeout(shellTimer);
   shellTimer = null;
+  shellRead?.abort();
+  shellRead = null;
   shellDirty = false;
   shellBoundaryCheckNeeded = false;
 }
@@ -2911,10 +2916,32 @@ function usesEmbeddedPanels(view) {
   return Boolean(strip) && ["projects", "questions", "providers"].includes(view);
 }
 
+function legacyShellRoute() {
+  const [view] = scope();
+  return shellPause && isShellView(view) && !usesEmbeddedPanels(view);
+}
+
+function shellViewVisible() {
+  return pageActive && document.visibilityState !== "hidden" && legacyShellRoute();
+}
+
+function syncShellVisibility() {
+  if (!pageActive || !legacyShellRoute() || !state) return;
+  if (document.visibilityState === "hidden") {
+    stopShellUpdates();
+    ++nextBoundaryRead;
+    invalidateNativeQuestions();
+  } else {
+    shellBoundaryCheckNeeded = true;
+    startShellUpdates(version);
+  }
+}
+
 function startShellUpdates(generation) {
-  if (!pageActive || !shellPause || usesEmbeddedPanels(scope()[0])) return;
+  if (!shellViewVisible()) return;
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
+    if (!shellViewVisible()) return;
     // A full snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
@@ -2934,43 +2961,49 @@ function shellRefreshBlocked() {
 }
 
 function scheduleShellRefresh(delay = 500) {
-  if (!pageActive || !shellPause || shellGeneration !== version || !isShellView(scope()[0]) || usesEmbeddedPanels(scope()[0])) return;
+  if (!shellViewVisible() || shellGeneration !== version) return;
   const blocked = shellRefreshBlocked();
-  if ((blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || !shellDirty || shellTimer || shellReading) return;
+  if ((!shellDirty && !shellBoundaryCheckNeeded) ||
+      (blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || shellTimer || shellRead) return;
   shellTimer = setTimeout(async () => {
     shellTimer = null;
-    if (shellGeneration !== version || !isShellView(scope()[0]) || (shellRefreshBlocked() && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version)) return;
+    if (!shellViewVisible() || shellGeneration !== version ||
+        (shellRefreshBlocked() && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version)) return;
     const generation = version;
+    const repaintPending = shellDirty;
     shellBoundaryCheckNeeded = false;
     shellDirty = false;
-    shellReading = true;
-    const ticket = beginBoundaryRead();
+    const read = shellRead = new AbortController();
+    const ticket = beginBoundaryRead(read.signal);
     let next;
     try {
-      next = await readDesk({ deferQuestions: isShellView(scope()[0]) });
+      next = await readDesk({ deferQuestions: true, signal: read.signal });
       if (!currentBoundaryRead(ticket)) return;
       if (pendingDirectGeneration === generation || !next || next.env.environmentId !== state?.env.environmentId) {
         await refresh(next, false, ticket);
         return;
       }
-      if (shellEditorBusy()) {
+      const changed = next.sequence !== state.sequence;
+      if (shellEditorBusy() && (repaintPending || changed)) {
         shellDirty = true;
         return;
       }
-      if (next.sequence !== state?.sequence) await refresh(next, false, ticket);
+      if (changed) await refresh(next, false, ticket);
     } catch (error) {
       if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
       // Keep the current list on a failed background read and retry with a delay.
       shellDirty = true;
     } finally {
       endBoundaryRead(ticket, next);
-      if (pageActive && generation === version && shellGeneration === generation && ticket.id !== nextBoundaryRead) {
-        // A competing read can win verification without repainting this view.
-        shellDirty = true;
-        shellBoundaryCheckNeeded ||= !boundaryVerified;
+      if (shellRead === read) {
+        shellRead = null;
+        if (shellViewVisible() && generation === version && shellGeneration === generation && ticket.id !== nextBoundaryRead) {
+          // A competing read can win verification without repainting this view.
+          shellDirty ||= repaintPending;
+          shellBoundaryCheckNeeded ||= !boundaryVerified;
+        }
+        scheduleShellRefresh(1500);
       }
-      shellReading = false;
-      scheduleShellRefresh(1500);
     }
   }, delay);
 }
@@ -3224,7 +3257,7 @@ window.addEventListener("pagehide", () => { pageActive = false; syncStripVisibil
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
   syncStripVisibility();
-  if (!event.persisted) return;
+  if (!event.persisted || document.visibilityState === "hidden") return;
   if (!state) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;
   if (usesEmbeddedPanels(scope()[0]) && pendingDirectGeneration !== generation) return;
