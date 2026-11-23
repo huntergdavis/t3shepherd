@@ -2882,6 +2882,7 @@ function pairing() {
 let stopShell, shellTimer, shellPause, shellRefreshButton, shellRead;
 let shellGeneration = 0, shellDirty = false, shellBoundaryCheckNeeded = false;
 let pendingDirectGeneration = 0;
+let directShellRead, deferredShellBootstrap = false;
 
 function isShellView(view) {
   return view === "inbox" || view === "projects" || view === "questions";
@@ -2916,22 +2917,28 @@ function usesEmbeddedPanels(view) {
   return Boolean(strip) && ["projects", "questions", "providers"].includes(view);
 }
 
-function legacyShellRoute() {
-  const [view] = scope();
-  return shellPause && isShellView(view) && !usesEmbeddedPanels(view);
+function usesLegacyShell(view) {
+  return isShellView(view) && !usesEmbeddedPanels(view);
 }
 
 function shellViewVisible() {
-  return pageActive && document.visibilityState !== "hidden" && legacyShellRoute();
+  return pageActive && document.visibilityState !== "hidden" && shellPause && usesLegacyShell(scope()[0]);
 }
 
 function syncShellVisibility() {
-  if (!pageActive || !legacyShellRoute() || !state) return;
+  if (!pageActive || !usesLegacyShell(scope()[0])) return;
   if (document.visibilityState === "hidden") {
+    if (directShellRead) {
+      directShellRead.controller.abort();
+      directShellRead = null;
+      deferredShellBootstrap = true;
+    }
     stopShellUpdates();
     ++nextBoundaryRead;
     invalidateNativeQuestions();
-  } else {
+  } else if (deferredShellBootstrap) {
+    void refresh();
+  } else if (state && shellPause && !directShellRead) {
     shellBoundaryCheckNeeded = true;
     startShellUpdates(version);
   }
@@ -3009,22 +3016,32 @@ function scheduleShellRefresh(delay = 500) {
 }
 
 async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
+  const [view, id] = scope();
+  const legacyShell = usesLegacyShell(view);
+  if (snapshot === undefined && legacyShell && document.visibilityState === "hidden") {
+    deferredShellBootstrap = true;
+    return;
+  }
+  deferredShellBootstrap = false;
+  directShellRead?.controller.abort();
+  const controller = snapshot === undefined && legacyShell ? new AbortController() : null;
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
-  const generation = ++version,
-    [view, id] = scope();
+  const generation = ++version;
   if (snapshot === undefined) pendingDirectGeneration = generation;
-  let directTicket = snapshot === undefined ? beginBoundaryRead() : null;
+  let directTicket = snapshot === undefined ? beginBoundaryRead(controller?.signal) : null;
+  const read = controller && { controller, ticket: directTicket };
+  directShellRead = read;
   let next;
   if (!isShellView(view) || usesEmbeddedPanels(view)) stopShellUpdates();
   if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null; }
   navBar(view);
   try {
     next = snapshot === undefined
-      ? await readDesk({ deferQuestions: Boolean(strip) || ["inbox", "questions", "projects"].includes(view) })
+      ? await readDesk({ deferQuestions: Boolean(strip) || ["inbox", "questions", "projects"].includes(view), signal: controller?.signal })
       : snapshot;
     if (generation !== version) return;
-    if (directTicket && directTicket.id !== nextBoundaryRead) {
+    if (directTicket && !currentBoundaryRead(directTicket)) {
       if (isShellView(view)) startShellUpdates(generation);
       return;
     }
@@ -3225,7 +3242,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     if (isShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;
-    if (directTicket && directTicket.id !== nextBoundaryRead) {
+    if (directTicket && !currentBoundaryRead(directTicket)) {
       if (isShellView(view)) startShellUpdates(generation);
       return;
     }
@@ -3250,6 +3267,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     );
   } finally {
     if (directTicket) endBoundaryRead(directTicket, next);
+    if (directShellRead === read) directShellRead = null;
   }
 }
 window.addEventListener("hashchange", () => refresh());
@@ -3258,7 +3276,8 @@ window.addEventListener("pageshow", (event) => {
   pageActive = true;
   syncStripVisibility();
   if (!event.persisted || document.visibilityState === "hidden") return;
-  if (!state) { refresh(); return; }
+  if (directShellRead && currentBoundaryRead(directShellRead.ticket)) return;
+  if (!state || deferredShellBootstrap) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;
   if (usesEmbeddedPanels(scope()[0]) && pendingDirectGeneration !== generation) return;
   retryBoundary().catch(() => {

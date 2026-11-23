@@ -169,7 +169,7 @@ function installProjectionSocket(t) {
   t.after(() => { globalThis.WebSocket = originalSocket; });
 }
 
-async function mountQuestions(t, hash = "#questions/project", strip = false) {
+async function mountQuestions(t, hash = "#questions/project", strip = false, visibilityState = "visible") {
   const content = new Element("section");
   const workspace = new Element("section");
   const notice = new Element("p");
@@ -196,7 +196,7 @@ async function mountQuestions(t, hash = "#questions/project", strip = false) {
   };
   Object.assign(globalThis, {
     document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: (text) => new Element("text", text),
-      visibilityState: "visible", addEventListener: (event, listener) => events.set(event, listener) },
+      visibilityState, addEventListener: (event, listener) => events.set(event, listener) },
     location: href,
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
@@ -1083,7 +1083,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1231,8 +1231,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     close() { this.closed = true; }
   };
   t.after(() => { globalThis.WebSocket = originalWebSocket; });
-  view = await mountQuestions(t, route, strip);
-  await view.refresh();
+  view = await mountQuestions(t, route, strip, initialVisibility);
+  if (!initialOnly) await view.refresh();
   await settle();
   return {
     ...view,
@@ -1944,6 +1944,66 @@ test("manual Projects Refresh preserves an unsent choice and exposes explicit di
   assert.equal(choice.checked, true);
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
 });
+
+for (const scenario of ["initially hidden", "late success", "late denial", "late denial after return"]) test(
+  `first Inbox bootstrap stays suspended while hidden: ${scenario}`,
+  async t => {
+    const first = Promise.withResolvers(), resumed = Promise.withResolvers();
+    const initiallyHidden = scenario === "initially hidden";
+    const denial = scenario.includes("denial");
+    let reads = 0, firstSignal;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true, initialOnly: true, initialVisibility: initiallyHidden ? "hidden" : "visible",
+      holdBootstrap(signal) {
+        reads++;
+        if (!initiallyHidden && reads === 1) { firstSignal = signal; return first.promise; }
+        if (reads === (initiallyHidden ? 1 : 2)) return resumed.promise;
+      },
+    });
+    const visibility = state => {
+      document.visibilityState = state;
+      v.events.get("visibilitychange")();
+    };
+    const late = () => denial ? Response.json({ error: "Late initial denial" }, { status: 403 }) : undefined;
+    try {
+      assert.equal(reads, initiallyHidden ? 0 : 1);
+      if (!initiallyHidden) {
+        visibility("hidden");
+        if (scenario !== "late denial after return") first.resolve(late());
+      }
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(reads, initiallyHidden ? 0 : 1);
+      assert.equal(v.content.querySelector("ol"), null);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+      if (!initiallyHidden) assert.equal(firstSignal.aborted, true);
+      v.updateWorker({ title: "Freshly verified worker" });
+      visibility("visible");
+      visibility("visible");
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, initiallyHidden ? 1 : 2);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      resumed.resolve();
+      await settle();
+      await settle();
+      assert.match(v.text(v.content.querySelector("ol")), /Freshly verified worker/);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      if (scenario === "late denial after return") first.resolve(late());
+      await v.tick(4000);
+      assert.equal(reads, initiallyHidden ? 1 : 2);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+    } finally {
+      first.resolve();
+      resumed.resolve();
+      await settle();
+    }
+  },
+);
 
 for (const scenario of ["hidden event", "queued timer", "in-flight denial while hidden", "in-flight denial after return", "focused draft", "same-sequence draft", "equal-sequence switch", "equal-sequence unpair"]) test(
   `Inbox suspends shell work while hidden and revalidates on return: ${scenario}`,
