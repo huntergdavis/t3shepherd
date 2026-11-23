@@ -146,7 +146,8 @@ function setPanel(key, open) {
   if (open && state && !populatedPanels.has(key)) {
     populatedPanels.add(key);
     const environmentId = state.env.environmentId, generation = version;
-    const visible = () => compactHostVisible() && !panel.hidden && generation === version;
+    const visible = () => compactHostVisible() && !panel.hidden && generation === version &&
+      (key !== "projects" || embeddedProjects?.expanded());
     const read = key === "providers" ? providerRenderer(panel) : null;
     if (key === "projects") embeddedProjects = projects(selectedStripProject, panel);
     stripRefresh.set(key, createHostRefresh({
@@ -195,7 +196,7 @@ function resetStripPanels(clear = false) {
   }
 }
 function syncEmbeddedShell() {
-  if (!compactHostVisible() || !openPanels.has("projects")) {
+  if (!compactHostVisible() || !openPanels.has("projects") || !embeddedProjects?.expanded()) {
     stopEmbeddedShell?.();
     stopEmbeddedShell = null;
     clearTimeout(embeddedShellTimer);
@@ -2069,6 +2070,7 @@ function projects(selected, target = content) {
   const usageNodes = new Map();
   if (!embedded) legacyProjectPanels(usageNodes);
   const group = accordion("projects", "Projects", true);
+  if (embedded && selected) group.open = true;
   if (!selected || embedded) group.append(row(...globalProjectLinks()));
   else group.append(link("All projects", h("projects")));
   target.append(group);
@@ -2092,7 +2094,7 @@ function projects(selected, target = content) {
     emptyProjects.hidden = Boolean(projects.length);
   }
   const records = new Map();
-  const visible = () => !embedded || (!target.hidden && compactHostVisible() && generation === version);
+  const visible = () => !embedded || (group.open && !target.hidden && compactHostVisible() && generation === version);
   function mountProject(p) {
     let ts = state.threads.filter((t) => t.projectId === p.id);
     const project = accordion("project:" + p.id, p.title, p.id === selected);
@@ -2181,15 +2183,17 @@ function projects(selected, target = content) {
         const current = select.value;
         const signature = JSON.stringify(ts.map(t => [t.id, t.title]));
         if (select.dataset.options === signature) return;
+        const initial = select.dataset.options === undefined;
         select.dataset.options = signature;
-        select.replaceChildren(...ts.map(t => Object.assign(tag("option", t.title), { value: t.id })));
-        if (ts.some(t => t.id === current)) select.value = current;
+        const placeholder = Object.assign(tag("option", "Choose a thread"), { value: "" });
+        select.replaceChildren(placeholder, ...ts.map(t => Object.assign(tag("option", t.title), { value: t.id })));
+        select.value = ts.some(t => t.id === current) ? current : initial && !embedded ? ts[0]?.id ?? "" : "";
       }
       updateOptions();
       select.dataset.initialValue = select.value;
       const canAssign = () => projectVisible() && generation === version && state?.env.environmentId === assignmentEnvironment &&
         boundaryVerified && boundaryReads === 0 && agents.contains(assign) && activeProject(state, p.id) &&
-        activeProjectThread(state, p.id, select.value);
+        Boolean(select.value) && activeProjectThread(state, p.id, select.value);
       const assignRole = async (roleName, approvalAuthority) => {
         if (!canAssign()) return;
         const epoch = nextBoundaryRead;
@@ -2459,8 +2463,15 @@ function projects(selected, target = content) {
     }
   }
   reconcileProjects(state.projects);
+  function suspend() { for (const item of records.values()) item.suspend(); }
+  if (embedded) group.addEventListener("toggle", () => {
+    if (!group.open) suspend();
+    stripRefresh.get("projects")?.visibilityChanged();
+    syncEmbeddedShell();
+  });
   return {
-    suspend() { for (const item of records.values()) item.suspend(); },
+    expanded: () => group.open,
+    suspend,
     async update(next, signal) {
       if (!visible() || signal.aborted) return;
       reconcileProjects(next.projects);
@@ -2711,8 +2722,12 @@ function stopShellUpdates() {
   shellBoundaryCheckNeeded = false;
 }
 
+function usesEmbeddedPanels(view) {
+  return Boolean(strip) && ["projects", "questions", "providers"].includes(view);
+}
+
 function startShellUpdates(generation) {
-  if (!pageActive) return;
+  if (!pageActive || !shellPause || usesEmbeddedPanels(scope()[0])) return;
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
     // A full snapshot can come from a new environment with the same sequence.
@@ -2734,7 +2749,7 @@ function shellRefreshBlocked() {
 }
 
 function scheduleShellRefresh(delay = 500) {
-  if (!pageActive || shellGeneration !== version || !isShellView(scope()[0])) return;
+  if (!pageActive || !shellPause || shellGeneration !== version || !isShellView(scope()[0]) || usesEmbeddedPanels(scope()[0])) return;
   const blocked = shellRefreshBlocked();
   if ((blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || !shellDirty || shellTimer || shellReading) return;
   shellTimer = setTimeout(async () => {
@@ -2777,7 +2792,7 @@ async function refresh(snapshot) {
   if (snapshot === undefined) pendingDirectGeneration = generation;
   let directTicket = snapshot === undefined ? beginBoundaryRead() : null;
   let next;
-  if (!isShellView(view)) stopShellUpdates();
+  if (!isShellView(view) || usesEmbeddedPanels(view)) stopShellUpdates();
   if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null; }
   navBar(view);
   try {
@@ -2875,7 +2890,7 @@ async function refresh(snapshot) {
     navBar(view);
     if (view === "workspace" || strip) workspace(view === "workspace" ? id : undefined, view === "workspace");
     setCompactHost(next);
-    const panelRoute = strip && ["projects", "questions", "providers"].includes(view);
+    const panelRoute = usesEmbeddedPanels(view);
     selectedStripProject = panelRoute && ["projects", "questions"].includes(view) ? id : undefined;
     if (panelRoute) {
       openPanels.add(view === "providers" ? "providers" : "projects");
@@ -2884,6 +2899,7 @@ async function refresh(snapshot) {
     for (const key of openPanels) setPanel(key, true);
     content.replaceChildren();
     if (panelRoute) {
+      shellPause = shellRefreshButton = null;
       content.hidden = true;
       return;
     }
@@ -3005,12 +3021,15 @@ window.addEventListener("pageshow", (event) => {
   if (!event.persisted) return;
   if (!state) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;
+  if (usesEmbeddedPanels(scope()[0]) && pendingDirectGeneration !== generation) return;
   retryBoundary().catch(() => {
     if (generation === version && lifecycle === pageLifecycleEpoch && pageActive && pendingDirectGeneration === generation) return refresh();
   }).finally(() => {
     if (generation !== version || lifecycle !== pageLifecycleEpoch) return;
-    if (isShellView(scope()[0])) startShellUpdates(generation);
-    resumeStatusPolling?.();
+    if (!usesEmbeddedPanels(scope()[0])) {
+      if (isShellView(scope()[0])) startShellUpdates(generation);
+      resumeStatusPolling?.();
+    }
   });
 });
 for (const event of ["input", "change", "focusout"])

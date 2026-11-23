@@ -166,8 +166,11 @@ async function mountQuestions(t, hash = "#questions/project", strip = false) {
     location: href,
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
+  const oldHistory = globalThis.history;
+  if (strip) globalThis.history = { replaceState(_state, _title, hash) { href.hash = hash; } };
   t.after(() => {
     events.get("pagehide")?.();
+    if (strip) globalThis.history = oldHistory;
     delete globalThis.document;
     delete globalThis.location;
     delete globalThis.window;
@@ -1199,6 +1202,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     switchEnvironment(id) { environmentId = id; },
     clearSecond() { secondCleared = true; },
     moveProject(id) { project.id = thread.projectId = id; },
+    replaceWorker(id) { thread.id = id; },
     setPending(request) { thread.pendingRuntimeRequest = request; },
     setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
@@ -5487,4 +5491,100 @@ test("embedded Projects keeps a role draft and iframe while reconciling a shell 
   assert.equal(frame.srcAssignments.length, 1);
   button.onclick();
   assert.equal(projectPanel.hidden, true);
+});
+
+test("embedded role actions require reselection when the selected thread disappears", async t => {
+  const v = await mountShellList(t, "#projects/project", null, { strip: true, trackRoles: true });
+  const panel = v.elements.get("#desk-projects");
+  await v.tick(0);
+  const select = panel.querySelector("select"), role = panel.querySelector("input");
+  const assign = findControl(panel, "Assign role"), register = findControl(panel, "Register Approvals for all projects");
+  select.value = "worker";
+  select.emit("change");
+  role.value = "Reviewer 2";
+  assert.equal(assign.disabled, false);
+  v.replaceWorker("replacement");
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await settle();
+  await v.tick(0);
+  assert.equal(select.value, "");
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(assign.disabled, true);
+  assert.equal(register.disabled, true);
+  await assign.onclick();
+  await register.onclick();
+  assert.deepEqual(v.roleAssignments, []);
+  select.value = "replacement";
+  select.emit("change");
+  assert.equal(assign.disabled, false);
+  assert.equal(register.disabled, false);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("persisted Questions restore opens one embedded shell stream and preserves the iframe", async t => {
+  const v = await mountShellList(t, "#questions/project", null, { strip: true });
+  assert.equal(v.href.hash, "#projects/project");
+  const frame = v.workspace.querySelector("iframe");
+  const activeStreams = () => v.sockets.filter(socket => !socket.closed &&
+    socket.sent.some(request => request.tag === "orchestration.subscribeShell"));
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  v.events.get("pagehide")({ persisted: true });
+  assert.equal(activeStreams().length, 0);
+  v.events.get("pageshow")({ persisted: true });
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("collapsing the nested Projects group cancels its stream and prevents child reads until reopened", async t => {
+  let hold = false, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const pending = { id: "pending", kind: "user_input", status: "pending",
+    createdAt, responseCapability: { type: "message" } };
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, pendingRequest: pending,
+    async getProjection(projection) {
+      if (hold) await gate;
+      return Response.json({ projection });
+    },
+  });
+  await v.tick(0);
+  hold = true;
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const child = v.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(request => request.tag === "orchestration.getThreadProjection"));
+  assert.ok(child, "The child projection must be in flight before closing its ancestor");
+  const panel = v.elements.get("#desk-projects");
+  const group = panel.querySelector("details");
+  group.open = false;
+  group.emit("toggle");
+  assert.equal(child.closed, true);
+  hold = false;
+  release();
+  assert.ok(v.sockets.filter(socket => socket.sent.some(request => request.tag === "orchestration.subscribeShell"))
+    .every(socket => socket.closed));
+  const before = v.sockets.flatMap(socket => socket.sent).length;
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(60_000);
+  await v.tick(0);
+  assert.equal(v.sockets.flatMap(socket => socket.sent).length, before);
+  group.open = true;
+  group.emit("toggle");
+  await v.tick(0);
+  assert.ok(v.sockets.flatMap(socket => socket.sent).length > before);
+  v.elements.get("#projects-toggle").onclick();
 });
