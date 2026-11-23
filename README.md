@@ -20,7 +20,7 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 | `DESK_ORIGINS` | Comma-separated allowed external origins, including scheme and port, for a private HTTPS proxy such as Tailscale Serve |
 | `DESK_DATA` | Directory for the role registry and binding history; defaults to `~/.local/share/t3shepard/desk` |
 | `RECALL_URL`, `SHEEP_RECALL_TOKEN` | Server-side Sheep Recall connection for Memory; its bearer credential belongs in the service environment |
-| `DESK_PLAY_URL` | Address of the existing Pool of Radiance game interface |
+| `DESK_PLAY_URL` | Optional address of the existing Pool of Radiance game interface |
 | `T3_READER_TOKEN` | Ingestion timer’s T3 orchestration-read credential |
 | `T3_CODEX_SESSIONS`, `T3_CLAUDE_PROJECTS`, `T3_PI_SESSIONS` | Optional native transcript roots for their respective providers |
 | `T3_OPENCODE_DB` | OpenCode source database opened read-only, defaults to `~/.local/share/opencode/opencode.db` |
@@ -44,7 +44,7 @@ The [Go allowance calculation](https://github.com/anomalyco/opencode/blob/9f8db1
 - **Projects** shows active work, host pressure, repository knowledge, linked issues and PRs. In project detail, bind roles to existing threads or set up missing team slots using the project model. A role replacement retains the binding history. Worker credential grants and GitHub review rules are configured separately.
 - **Questions** shows native user-input requests from threads bound to VP or Coordinator. Each project count opens its own queue. The browser submits answers to the original T3 request. Permission approvals remain in T3.
 - On a T3 build advertising the **Issues** capability, a dedicated open GitHub issue titled `[Owner decision] Which format should we target?` also enters Questions. Put the context in the issue body and optional choices on Markdown task-list lines. Use a separate issue for the implementation work. The answer is recorded as a comment, delivered to the project's Coordinator, and the decision issue is closed. On older T3 releases, Projects links directly to the repository's Issues page.
-- **Workspace** loads the entire upstream app when selected. **Memory** browses recent sessions, searches historical passages and opens a citation with context. **Play** opens the configured game host.
+- **Workspace** loads the entire upstream app when selected. **Memory** browses recent sessions, searches historical passages and opens a citation with context. **Play** opens the configured address after a successful probe. Its Refresh button rechecks that address.
 
 ## Reporting an owner need in Questions
 

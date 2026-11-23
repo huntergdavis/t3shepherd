@@ -119,7 +119,13 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     nodeId: request.nodeId, type: "approval_request", status: "waiting", updatedAt: createdAt, title: "Fixture command" };
   const ownerFrames = [];
   const ownerProjection = (id) => ({ thread: { id, projectId: activityFixture && ["approver", "vp"].includes(id) ? "home" : "p" }, runtimeRequests: [request], turnItems: [card] });
+  const playRequests = [];
   const upstream = http.createServer((req, res) => {
+    if (req.url === "/fixture-play?keep=1") {
+      playRequests.push({ method: req.method, cookie: req.headers.cookie, auth: req.headers.authorization });
+      res.writeHead(204);
+      return res.end();
+    }
     if (req.url === "/api/auth/session") {
       res.setHeader("Content-Type", "application/json");
       const paired = req.headers.cookie === "paired";
@@ -265,6 +271,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       close() {}
     };
   `).toString("base64");
+  const playUrl = "http://127.0.0.1:" + upstream.address().port + "/fixture-play?keep=1";
   const startDesk = () => spawn(process.execPath, ["--import", mockSocket, "server.mjs"], {
     env: {
       ...process.env,
@@ -273,6 +280,7 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       DESK_DATA: dir,
       OPENCODE_GO_API_KEY: "",
       OPENCODE_GO_API_KEY_FILE: path.join(dir, "missing-go-key"),
+      DESK_PLAY_URL: playUrl,
     },
     stdio: "ignore",
   });
@@ -359,6 +367,20 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(state.roles, [
       { role: "coordinator", project: "p", thread: "replacement" },
     ]);
+    assert.equal(state.play, playUrl);
+    const headRequest = { method: "HEAD", cookie: undefined, auth: undefined };
+    assert.deepEqual(playRequests, [headRequest]);
+    const refreshPlay = (from) => fetch(origin + "/desk/api/play/refresh", {
+      method: "POST",
+      headers: { cookie: "paired", origin: from, "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal((await refreshPlay("http://other.invalid")).status, 403);
+    assert.deepEqual(playRequests, [headRequest]);
+    const { checkedAt, ...refreshedPlay } = await (await refreshPlay(origin)).json();
+    assert.deepEqual(refreshedPlay, { play: playUrl, playReason: null });
+    assert.ok(Number.isFinite(Date.parse(checkedAt)));
+    assert.deepEqual(playRequests, [headRequest, headRequest]);
     const inserted = await bind("Reviewer 1", "original", origin, true);
     assert.equal(inserted.status, 200);
     assert.deepEqual(await inserted.json(), { saved: true });
