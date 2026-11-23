@@ -77,12 +77,21 @@ try {
     if (s.ready === "complete" && i > 3) break;
     await sleep(100);
   }
+  // Invariants on every sample once the requested document has committed (before load): never a false
+  // "Destination unavailable", never Stay here. The status may lag the commit by up to one reconciliation
+  // tick (200 ms monitor, plus our 100 ms sampling), so "current" is required within CURRENT_BOUND_MS of
+  // the first committed sample, not on it.
+  const CURRENT_BOUND_MS = 500;
   const committed = timeline.filter((s) => s.framePath === "/env-A/worker" && s.ready !== "complete");
-  report.phase1 = { samples: timeline.length, committedBeforeLoad: committed.length };
+  const firstCommit = committed[0], firstCurrent = timeline.find((s) => /^Current document: \/env-A\/worker$/.test(s.current.trim()));
+  const lag = firstCommit && firstCurrent ? firstCurrent.t - firstCommit.t : null;
+  report.phase1 = { samples: timeline.length, committedBeforeLoad: committed.length, currentLagMs: lag, boundMs: CURRENT_BOUND_MS };
   check(committed.length > 3, "the fixture must show the document committed before load");
   check(!timeline.some((s) => /Destination unavailable/.test(s.pending)), "commit-before-load must never show 'Destination unavailable'");
   check(!committed.some((s) => s.stay === "shown"), "Stay here must not be offered once the requested document committed");
-  check(committed.every((s) => /Current document: \/env-A\/worker/.test(s.current)), "the committed document must be shown as current before load");
+  check(!committed.some((s) => s.pendingShown === "shown" && !/Navigation pending/.test(s.pending)), "no pending text other than the initial request may show after commit");
+  check(lag !== null && lag <= CURRENT_BOUND_MS, `the committed document must be shown as current within ${CURRENT_BOUND_MS} ms of commit; lag ${lag}`);
+  check(committed.filter((s) => s.t - firstCommit.t > CURRENT_BOUND_MS).every((s) => /Current document: \/env-A\/worker/.test(s.current)), "after the bound every committed sample must show the current document");
   check(slow.subresources.every((s) => !s.closedEarly), "no subresource load may be cut by the desk");
 
   // Phase 2: a real in-frame navigation stays pending; Stay here keeps the thread route across reload.
