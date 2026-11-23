@@ -8268,3 +8268,28 @@ test("Team setup stops after a held role reply and an environment recovery", asy
   assert.equal(creates.length, 1, "only the first missing role's thread was created; the second never starts after recovery");
   assert.equal(view.roleAssignments.length, 1, "no role is assigned after the held reply once the environment changed");
 });
+
+test("Workspace: an explicit navigation applies the requested route after a held read, and a shell update during the read changes nothing meanwhile", async (t) => {
+  let gate;
+  const view = await laneMount(t, "#workspace", { identities: laneIdentities(), holdBootstrap: () => gate?.promise });
+  const frame = view.workspace.querySelector("iframe");
+  frame.emit("load");
+  assert.deepEqual(frame.srcAssignments, ["/"], "the generic workspace opens the T3 root");
+  gate = Promise.withResolvers();
+  const held = gate;
+  view.href.hash = "#workspace/worker";
+  const navigation = view.refresh(); // the explicit destination's bootstrap read is held
+  await settle();
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.deepEqual(frame.srcAssignments, ["/"], "nothing navigates the frame while the read is held");
+  gate = undefined;
+  held.resolve();
+  await navigation;
+  await settle();
+  await view.tick(1000);
+  assert.deepEqual(frame.srcAssignments, ["/", "/fixture/worker"], "the requested route is applied once, after the read");
+  assert.equal(view.workspace.querySelector("iframe"), frame, "the same frame is reused");
+  assert.equal(view.href.hash, "#workspace/worker");
+});

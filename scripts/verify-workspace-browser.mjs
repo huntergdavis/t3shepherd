@@ -3,6 +3,7 @@
 // Not part of `npm test`: it needs Playwright. Usage:
 //   PLAYWRIGHT=/path/to/node_modules/playwright/index.mjs node scripts/verify-workspace-browser.mjs [REPO_DIR]
 // REPO_DIR defaults to the current directory; its server.mjs and public/ are exercised unmodified.
+// Scratch data goes under os.tmpdir(): set TMPDIR to a project-specific workspace path to keep it out of /tmp.
 // The upstream is a hand-written fixture, not a native T3 server. Exit code 1 means a check failed.
 import http from "node:http";
 import { spawn } from "node:child_process";
