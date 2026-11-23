@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { setImmediate as settle } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
+import { createPlayStatus } from "../play-status.mjs";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 import { workspaceThreadPath } from "../public/workspace.js";
 const decisionFingerprint = (issue) => "sha256:" + createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
@@ -8317,4 +8318,192 @@ test("Workspace: an initial request whose committed document is unreadable is te
   await view.refresh();
   assert.equal(frame.dataset.pendingPath, "/fixture/other");
   assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
+});
+
+const playDeskOrigin = "https://owner.desk.test:8443";
+async function mountPlay(t, url, probeResponse, beforeSettled) {
+  const probes = [];
+  const play = createPlayStatus(url, new Set([playDeskOrigin]), async (target, options) => {
+    probes.push({ target, method: options.method, redirect: options.redirect, credentials: options.credentials });
+    assert.equal(options.headers, undefined);
+    const { ok, status, headers } = await probeResponse();
+    return { ok, status, headers };
+  });
+  // Start the same probe the server starts when its listener is ready.
+  const startup = play.refresh();
+  t.mock.method(globalThis, "fetch", async (route, options) => {
+    if (route === "/desk/api/bootstrap") {
+      return Response.json({
+        paired: true,
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        desk: { roles: [], ...play.current() },
+        shell: { projects: [], threads: [] },
+      });
+    }
+    if (route === "/desk/api/status") {
+      assert.equal(options.method, "GET");
+      return Response.json(await play.read());
+    }
+    assert.equal(route, "/desk/api/play/refresh");
+    assert.equal(options.method, "POST");
+    return Response.json(await play.refresh());
+  });
+  const view = await mountQuestions(t, "#play");
+  const rendering = view.refresh();
+  if (beforeSettled) {
+    await settle();
+    await beforeSettled(view);
+  }
+  await rendering;
+  await startup;
+  return { ...view, probes, play };
+}
+
+function assertPlayDisabled(view, reason) {
+  const button = findControl(view.content, "Pool of Radiance is unavailable");
+  assert.ok(button);
+  assert.equal(button.disabled, true);
+  assert.match(view.text(), reason);
+  assert.equal(view.content.querySelector("a"), null);
+}
+
+function assertHeadProbes(probes, target, count = 1) {
+  assert.deepEqual(probes, Array.from({ length: count }, () => ({
+    target, method: "HEAD", redirect: "manual", credentials: "omit",
+  })));
+}
+
+test("unset Play is disabled with the issue 5 reason and no check timestamp", async (t) => {
+  const view = await mountPlay(t, undefined);
+  assert.equal(view.play.current().play, null);
+  assertPlayDisabled(view, /hosting decision in issue #5/);
+  assert.match(view.text(), /No Play address configured/);
+  await findControl(view.content, "Refresh").onclick();
+  assert.match(view.text(), /No Play address configured/);
+  assert.doesNotMatch(view.text(), /checked at/i);
+  assert.equal(view.play.current().checkedAt, null);
+  assert.deepEqual(view.probes, []);
+});
+
+test("Play redirects to either desk root stay disabled and show the newer check time after Refresh", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-17T12:00:00Z") });
+  const target = "http://100.91.92.49:8787/play";
+  let location = playDeskOrigin + "/desk/";
+  const view = await mountPlay(t, target, () =>
+    new Response(null, { status: 302, headers: { location } }),
+  );
+  assertPlayDisabled(view, /hosting decision in issue #5/);
+  assertHeadProbes(view.probes, target);
+  const before = view.text();
+  assert.match(before, /Last checked at/);
+  const previousCheck = Date.parse(view.play.current().checkedAt);
+  assert.ok(before.includes(new Date(previousCheck).toLocaleDateString()));
+  t.mock.timers.tick(24 * 60 * 60 * 1000);
+  location = playDeskOrigin + "/";
+  await findControl(view.content, "Refresh").onclick();
+  assertPlayDisabled(view, /hosting decision in issue #5/);
+  assert.match(view.text(), /Checked at/);
+  assert.notEqual(view.text(), before);
+  assert.ok(Date.parse(view.play.current().checkedAt) > previousCheck);
+  assertHeadProbes(view.probes, target, 2);
+});
+
+test("Play redirects outside the desk root show the sign-in reason and no link", async (t) => {
+  const target = "http://127.0.0.1:1234/play";
+  let location = "https://login.other.test/continue";
+  const view = await mountPlay(t, target, () =>
+    new Response(null, { status: 302, headers: { location } }),
+  );
+  assertPlayDisabled(view, /may require sign-in/);
+  assertHeadProbes(view.probes, target);
+  location = playDeskOrigin + "/sign-in";
+  await findControl(view.content, "Refresh").onclick();
+  assertPlayDisabled(view, /may require sign-in/);
+  assertHeadProbes(view.probes, target, 2);
+});
+
+test("a 2xx Play probe renders the exact configured URL and rechecks only on explicit Refresh", async (t) => {
+  const target = playDeskOrigin + "/play?view=board";
+  const view = await mountPlay(t, target.replace("owner.desk.test", "OWNER.DESK.TEST"), () =>
+    new Response(null, { status: 204 }),
+  );
+  const link = view.content.querySelector("a");
+  assert.equal(link.textContent, "Open Pool of Radiance");
+  assert.equal(link.href, target);
+  await view.refresh();
+  assertHeadProbes(view.probes, target);
+  await findControl(view.content, "Refresh").onclick();
+  assertHeadProbes(view.probes, target, 2);
+  assert.equal(view.content.querySelector("a").href, target);
+});
+
+test("a non-allowlisted Play target is refused before any probe request", async (t) => {
+  const view = await mountPlay(t, "http://100.128.0.1/play");
+  assertPlayDisabled(view, /Not checked — that address is not allowed/);
+  assert.equal(view.play.current().checkedAt, null);
+  assert.doesNotMatch(view.text(), /checked at/i);
+  assert.deepEqual(view.probes, []);
+});
+
+test("Play shows a checking message while the startup probe is pending", async (t) => {
+  const probe = Promise.withResolvers();
+  const target = "http://127.0.0.1:1234/play";
+  const view = await mountPlay(t, target, () => probe.promise, (pending) => {
+    try {
+      assert.match(pending.text(), /Checking the configured Play address/);
+      assert.equal(pending.content.querySelector("a"), null);
+    } finally {
+      probe.resolve(new Response(null, { status: 204 }));
+    }
+  });
+  assert.doesNotMatch(view.text(), /Checking the configured Play address/);
+  assert.equal(view.content.querySelector("a").href, target);
+});
+
+test("overlapping Play refreshes issue one HEAD and share its checked time", async () => {
+  const probe = Promise.withResolvers();
+  const target = "http://127.0.0.1:1234/play";
+  const requests = [];
+  const play = createPlayStatus(target, new Set(), (url, options) => {
+    requests.push({ url, method: options.method });
+    return probe.promise;
+  });
+  const first = play.refresh();
+  const second = play.refresh();
+  probe.resolve(new Response(null, { status: 204 }));
+  const [original, joined] = await Promise.all([first, second]);
+  assert.deepEqual(requests, [{ url: target, method: "HEAD" }]);
+  assert.equal(original, joined);
+  assert.ok(Number.isFinite(Date.parse(original.checkedAt)));
+});
+
+test("a 200 at a desk root disables Play while a 200 at a game path keeps the link", async (t) => {
+  await t.test("desk root", async (t) => {
+    const target = playDeskOrigin + "/";
+    const view = await mountPlay(t, target, () => new Response(null, { status: 200 }));
+    assertPlayDisabled(view, /hosting decision in issue #5/);
+    assertHeadProbes(view.probes, target);
+  });
+  await t.test("game path", async (t) => {
+    const target = playDeskOrigin + "/game";
+    const view = await mountPlay(t, target, () => new Response(null, { status: 200 }));
+    assert.equal(view.content.querySelector("a")?.href, target);
+    assertHeadProbes(view.probes, target);
+  });
+});
+
+test("a thrown Play probe disables Play and records the check", async (t) => {
+  const target = playDeskOrigin + "/game";
+  const view = await mountPlay(t, target, () => { throw new Error("connection lost"); });
+  assertPlayDisabled(view, /could not be reached/);
+  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
+  assertHeadProbes(view.probes, target);
+});
+
+test("a non-2xx Play probe disables Play and records the check", async (t) => {
+  const target = playDeskOrigin + "/game";
+  const view = await mountPlay(t, target, () => new Response(null, { status: 503 }));
+  assertPlayDisabled(view, /did not return a successful response/);
+  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
+  assertHeadProbes(view.probes, target);
 });
