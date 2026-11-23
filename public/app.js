@@ -137,7 +137,7 @@ narrowStrip?.addEventListener("change", event => {
   }
 });
 
-function setPanel(key, open) {
+function setPanel(key, open, hasFreshBootstrap = false) {
   const { panel, button, checkbox } = stripPanels.get(key);
   if (!panel) return;
   if (!open && panel.contains(document.activeElement)) {
@@ -183,7 +183,9 @@ function setPanel(key, open) {
       },
     }));
   }
-  stripRefresh.get(key)?.visibilityChanged();
+  const poll = stripRefresh.get(key);
+  if (key === "projects" && hasFreshBootstrap) poll?.start();
+  else poll?.visibilityChanged();
   if (key === "projects") syncEmbeddedShell();
 }
 for (const [key, { button, checkbox }] of stripPanels) {
@@ -233,7 +235,7 @@ function syncStripVisibility() {
 }
 document.addEventListener?.("visibilitychange", () => {
   syncStripVisibility();
-  syncShellVisibility();
+  syncDeskVisibility();
 });
 let state,
   version = 0,
@@ -514,6 +516,7 @@ function commitBoundaryRead(candidate) {
   boundaryVerified = true;
   if (!projects) reconcileNativeCounts(candidate.next.threads);
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged);
+  if (!hostTimer && shellViewVisible()) resumeStatusPolling?.();
   if (shellGeneration === version && candidate.next.sequence > state.sequence) {
     // Verification can advance the snapshot without rendering the shell view.
     shellDirty = true;
@@ -2052,10 +2055,12 @@ function workspaceUsageLabel(usage) {
   return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
 }
 function startStatusPolling(generation, view, update = () => {}) {
+  if (generation !== version || scope()[0] !== view) return;
   resumeStatusPolling = () => startStatusPolling(generation, view, update);
   let statusSequence = 0;
   clearInterval(hostTimer);
-  if (!pageActive) return;
+  hostTimer = null;
+  if (!pageActive || document.visibilityState === "hidden") return;
   hostTimer = setInterval(async () => {
     const request = ++statusSequence;
     const boundaryAtStart = nextBoundaryRead;
@@ -2623,8 +2628,11 @@ function projects(selected, target = content) {
   }
   reconcileProjects(state.projects);
   function suspend() { for (const item of records.values()) item.suspend(); }
+  let projectsOpen = group.open;
   if (embedded) group.addEventListener("toggle", () => {
-    if (!group.open) suspend();
+    if (group.open === projectsOpen) return;
+    projectsOpen = group.open;
+    if (!projectsOpen) suspend();
     stripRefresh.get("projects")?.visibilityChanged();
     syncEmbeddedShell();
   });
@@ -2882,7 +2890,7 @@ function pairing() {
 let stopShell, shellTimer, shellPause, shellRefreshButton, shellRead;
 let shellGeneration = 0, shellDirty = false, shellBoundaryCheckNeeded = false;
 let pendingDirectGeneration = 0;
-let directShellRead, deferredShellBootstrap = false;
+let directBootstrap, deferredBootstrap = false;
 
 function isShellView(view) {
   return view === "inbox" || view === "projects" || view === "questions";
@@ -2925,23 +2933,27 @@ function shellViewVisible() {
   return pageActive && document.visibilityState !== "hidden" && shellPause && usesLegacyShell(scope()[0]);
 }
 
-function suspendDirectShellBootstrap(defer) {
-  if (!directShellRead) return;
-  directShellRead.controller.abort();
-  directShellRead = null;
-  deferredShellBootstrap ||= defer;
+function suspendDirectBootstrap(defer) {
+  if (!directBootstrap) return;
+  directBootstrap.controller.abort();
+  directBootstrap = null;
+  deferredBootstrap ||= defer;
 }
 
-function syncShellVisibility() {
-  if (!pageActive || !usesLegacyShell(scope()[0])) return;
+function syncDeskVisibility() {
+  if (!pageActive) return;
+  const legacyShell = usesLegacyShell(scope()[0]);
   if (document.visibilityState === "hidden") {
-    suspendDirectShellBootstrap(true);
+    suspendDirectBootstrap(true);
+    if (!legacyShell) return;
     stopShellUpdates();
+    clearInterval(hostTimer);
+    hostTimer = null;
     ++nextBoundaryRead;
     invalidateNativeQuestions();
-  } else if (deferredShellBootstrap) {
+  } else if (deferredBootstrap) {
     void refresh();
-  } else if (state && shellPause && !directShellRead) {
+  } else if (legacyShell && state && shellPause && !directBootstrap) {
     shellBoundaryCheckNeeded = true;
     startShellUpdates(version);
   }
@@ -3020,21 +3032,22 @@ function scheduleShellRefresh(delay = 500) {
 
 async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   const [view, id] = scope();
-  const legacyShell = usesLegacyShell(view);
-  if (snapshot === undefined && legacyShell && document.visibilityState === "hidden") {
-    deferredShellBootstrap = true;
+  const visibilityManaged = Boolean(strip) || usesLegacyShell(view);
+  if (snapshot === undefined && visibilityManaged && document.visibilityState === "hidden") {
+    deferredBootstrap = true;
     return;
   }
-  deferredShellBootstrap = false;
-  directShellRead?.controller.abort();
-  const controller = snapshot === undefined && legacyShell ? new AbortController() : null;
+  const recoveringInitialBootstrap = deferredBootstrap && !state;
+  deferredBootstrap = false;
+  directBootstrap?.controller.abort();
+  const controller = snapshot === undefined && visibilityManaged ? new AbortController() : null;
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
   const generation = ++version;
   if (snapshot === undefined) pendingDirectGeneration = generation;
   let directTicket = snapshot === undefined ? beginBoundaryRead(controller?.signal) : null;
   const read = controller && { controller, ticket: directTicket };
-  directShellRead = read;
+  directBootstrap = read;
   let next;
   if (!isShellView(view) || usesEmbeddedPanels(view)) stopShellUpdates();
   if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null; }
@@ -3151,7 +3164,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
       openPanels.add(view === "providers" ? "providers" : "projects");
       if (view === "questions") history.replaceState(history.state, "", h("projects", id));
     }
-    for (const key of openPanels) setPanel(key, true);
+    for (const key of openPanels) setPanel(key, true, recoveringInitialBootstrap);
     content.replaceChildren();
     if (panelRoute) {
       shellPause = shellRefreshButton = null;
@@ -3270,27 +3283,28 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     );
   } finally {
     if (directTicket) endBoundaryRead(directTicket, next);
-    if (directShellRead === read) directShellRead = null;
+    if (directBootstrap === read) directBootstrap = null;
   }
 }
 window.addEventListener("hashchange", () => refresh());
 window.addEventListener("pagehide", () => {
   pageActive = false;
   // pagehide can precede visibilitychange, before a shell exists to resume.
-  suspendDirectShellBootstrap(!state);
+  suspendDirectBootstrap(!state);
   syncStripVisibility();
   ++pageLifecycleEpoch;
   ++nextBoundaryRead;
   invalidateNativeQuestions();
   clearInterval(hostTimer);
+  hostTimer = null;
   stopShellUpdates();
 });
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
   syncStripVisibility();
   if (!event.persisted || document.visibilityState === "hidden") return;
-  if (directShellRead && currentBoundaryRead(directShellRead.ticket)) return;
-  if (!state || deferredShellBootstrap) { refresh(); return; }
+  if (directBootstrap && currentBoundaryRead(directBootstrap.ticket)) return;
+  if (!state || deferredBootstrap) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;
   if (usesEmbeddedPanels(scope()[0]) && pendingDirectGeneration !== generation) return;
   retryBoundary().catch(() => {
@@ -3299,7 +3313,7 @@ window.addEventListener("pageshow", (event) => {
     if (generation !== version || lifecycle !== pageLifecycleEpoch) return;
     if (!usesEmbeddedPanels(scope()[0])) {
       if (isShellView(scope()[0])) startShellUpdates(generation);
-      resumeStatusPolling?.();
+      if (!hostTimer) resumeStatusPolling?.();
     }
   });
 });

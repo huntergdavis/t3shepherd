@@ -1945,6 +1945,115 @@ test("manual Projects Refresh preserves an unsent choice and exposes explicit di
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
 });
 
+for (const route of ["", "#workspace", "#projects/project", "#providers", "#questions/project"]) test(
+  `first ${route || "default Workspace"} bootstrap resumes once after a hidden persisted restore`,
+  async t => {
+    const first = Promise.withResolvers(), resume = Promise.withResolvers();
+    let reads = 0, originalSignal;
+    const v = await mountShellList(t, route, undefined, {
+      strip: true, initialOnly: true,
+      holdBootstrap(signal) {
+        if (++reads === 1) { originalSignal = signal; return first.promise; }
+        if (reads === 2) return resume.promise;
+      },
+    });
+    try {
+      assert.equal(reads, 1);
+      v.events.get("pagehide")({ persisted: true });
+      document.visibilityState = "hidden";
+      v.events.get("visibilitychange")();
+      first.resolve();
+      await settle();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, 1);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      document.visibilityState = "visible";
+      v.events.get("visibilitychange")();
+      v.events.get("visibilitychange")();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, 2);
+      assert.equal(originalSignal.aborted, true);
+      resume.resolve();
+      await settle();
+      await v.tick(0);
+      await v.tick(4000);
+      assert.equal(reads, 2);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      if (/^#(projects|questions)/.test(route)) {
+        assert.equal(v.elements.get("#desk-projects").hidden, false);
+        assert.match(v.text(v.elements.get("#desk-projects")), /Fixture project/);
+        // A browser can deliver the initial open toggle after mounting the group.
+        v.elements.get("#desk-projects").querySelector("details").emit("toggle");
+        await v.tick(0);
+        assert.equal(reads, 2);
+      } else if (route === "#providers") {
+        assert.equal(v.elements.get("#desk-providers").hidden, false);
+      }
+    } finally {
+      first.resolve();
+      resume.resolve();
+      for (const key of ["projects", "providers"])
+        if (!v.elements.get("#desk-" + key).hidden) v.elements.get("#" + key + "-toggle").onclick();
+      await settle();
+    }
+  },
+);
+
+test("legacy Projects resumes status polling after a hidden persisted restore", async t => {
+  let statusReads = 0;
+  const v = await mountShellList(t, "#projects/project", null, {
+    getStatus() {
+      statusReads++;
+      return Response.json({ environmentId: "fixture", roles: [], host: { name: "fixture", history: [] } });
+    },
+  });
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  const draft = v.content.querySelector("input");
+  draft.value = "Keep role draft";
+  document.activeElement = draft;
+  v.events.get("pagehide")({ persisted: true });
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  v.events.get("pageshow")({ persisted: true });
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(500);
+  await v.tick(15000);
+  assert.equal(statusReads, 2);
+  assert.equal(v.content.querySelector("input"), draft);
+  assert.equal(draft.value, "Keep role draft");
+  assert.equal(document.activeElement, draft);
+  document.activeElement = null;
+});
+
+test("legacy Questions does not retry status failures while hidden", async t => {
+  let statusReads = 0, bootstraps = 0;
+  const v = await mountShellList(t, "#questions/project", null, {
+    holdBootstrap() { bootstraps++; },
+    getStatus() { statusReads++; return Response.json({ error: "Fixture status failure" }, { status: 503 }); },
+  });
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  const before = bootstraps;
+  await v.tick(15000);
+  assert.equal(statusReads, 0);
+  assert.equal(bootstraps, before);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(500);
+  assert.equal(bootstraps, before + 1);
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  assert.equal(bootstraps, before + 2);
+});
+
 for (const scenario of [
   "initially hidden", "late success", "late denial", "late denial after return",
   "persisted late success", "persisted late denial", "persisted late denial after return",
