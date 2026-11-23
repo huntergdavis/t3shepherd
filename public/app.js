@@ -2372,15 +2372,29 @@ function projects(selected, target = content) {
     function renderThreads() {
       threadSummary.textContent = ts.length + " threads · " + ts.filter(t => t.activeRunId).length + " running";
       reconcileItems(threadRows, threadNodes, ts, t => t.id, (t, existing) => {
-        if (!existing) existing = tag("div");
-        const signature = JSON.stringify([t.title, t.status, t.issues, t.pullRequests]);
-        if (existing.dataset.signature === signature) return existing;
-        existing.dataset.signature = signature;
-        existing.replaceChildren(row(link(t.title, h("workspace", t.id)), tag("small", t.status, "meta")));
-        for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
-          const url = item.url || item.pullRequest?.url;
-          if (url) existing.append(row(external(item.displayKey || item.title || url, url)));
+        if (!existing) {
+          existing = tag("div");
+          existing.append(row(link(t.title, h("workspace", t.id)), tag("small", t.status, "meta")), tag("div"));
+          existing.threadWorkRows = new Map();
         }
+        const [heading, work] = existing.children;
+        const [workspaceLink, status] = heading.children;
+        if (workspaceLink.textContent !== t.title) workspaceLink.textContent = t.title;
+        if (status.textContent !== t.status) status.textContent = t.status;
+        const linked = [...(t.issues || []), ...(t.pullRequests || [])].flatMap(item => {
+          const url = item.url || item.pullRequest?.url;
+          return url ? [{ url, label: item.displayKey || item.title || url }] : [];
+        });
+        const occurrences = new Map();
+        reconcileItems(work, existing.threadWorkRows, linked, ({ url }) => {
+          const occurrence = (occurrences.get(url) ?? 0) + 1;
+          occurrences.set(url, occurrence);
+          return JSON.stringify([url, occurrence]);
+        }, ({ url, label }, current) => {
+          if (!current) return row(external(label, url));
+          if (current.children[0].textContent !== label) current.children[0].textContent = label;
+          return current;
+        });
         return existing;
       });
     }

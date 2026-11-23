@@ -1218,6 +1218,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     clearSecond() { secondCleared = true; },
     moveProject(id) { project.id = thread.projectId = id; },
     replaceWorker(id) { thread.id = id; },
+    updateWorker(fields) { Object.assign(thread, fields); },
     updateProject(fields) { Object.assign(project, fields); },
     setPending(request) { thread.pendingRuntimeRequest = request; },
     setPaired(value) { paired = value; },
@@ -5804,6 +5805,48 @@ test("embedded backlog follows a prepend and reorder while retaining row identit
   assert.equal(retainedB, linkB);
   assert.equal(retainedA, linkA);
   assert.equal(document.activeElement, linkB);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded Agents keeps the focused workspace link through same-ID thread metadata changes", async t => {
+  const v = await mountShellList(t, "#projects/project", null, { strip: true, secondWorker: true });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const agents = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:agents");
+  const workspaceLinks = () => agents.querySelectorAll("a").filter(node => node.href?.startsWith("#workspace/"));
+  assert.deepEqual(workspaceLinks().map(node => node.href), ["#workspace/worker", "#workspace/worker2"]);
+  const role = agents.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  const update = async (sequence, fields) => {
+    v.updateWorker(fields);
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+  };
+  const a = { url: "https://example.test/issues/1", displayKey: "#1" };
+  const b = { pullRequest: { url: "https://example.test/pulls/2" }, displayKey: "#2" };
+  await update(2, { issues: [a], pullRequests: [b] });
+  const attached = url => agents.querySelectorAll("a").find(node => node.href === url);
+  const originalPr = attached(b.pullRequest.url);
+  assert.ok(originalPr);
+
+  const [workerLink, secondLink] = workspaceLinks();
+  document.activeElement = workerLink;
+  await update(3, { title: "Renamed worker", status: "running", issues: [], pullRequests: [{ ...b, displayKey: "PR #2" }] });
+  const after = workspaceLinks();
+  assert.deepEqual(after.map(node => node.href), ["#workspace/worker", "#workspace/worker2"]);
+  assert.ok(after[0] === workerLink && after[1] === secondLink, "retained workspace link nodes must stay mounted");
+  assert.equal(workerLink.textContent, "Renamed worker");
+  assert.equal(workerLink.parentNode.querySelector("small").textContent, "running");
+  assert.equal(document.activeElement, workerLink);
+  assert.equal(attached(a.url), undefined);
+  assert.equal(attached(b.pullRequest.url), originalPr);
+  assert.equal(originalPr.textContent, "PR #2");
   assert.equal(role.value, "Reviewer 2");
   assert.equal(v.workspace.querySelector("iframe"), frame);
   assert.equal(frame.srcAssignments.length, 1);
