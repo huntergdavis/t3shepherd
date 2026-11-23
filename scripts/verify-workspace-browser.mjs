@@ -79,7 +79,8 @@ try {
   const timeline = [], t0 = Date.now();
   for (let i = 0; i < 80; i++) {
     const s = await snapshot(page); timeline.push({ t: Date.now() - t0, ...s });
-    if (s.ready === "complete" && i > 3) break;
+    // about:blank is also "complete"; only the requested document finishing loading ends the sampling.
+    if (s.ready === "complete" && s.framePath === "/env-A/worker") break;
     await sleep(100);
   }
   // Invariants on every sample once the requested document has committed (before load): never a false
@@ -132,11 +133,15 @@ try {
   const opaque = []; const o0 = Date.now();
   for (let i = 0; i < 40; i++) { opaque.push({ t: Date.now() - o0, ...(await snapshot(opaquePage)) }); await sleep(100); }
   const settled = opaque.at(-1);
-  report.phase3 = { final: settled, errors: opaqueErrors };
+  report.phase3 = { final: settled, errors: opaqueErrors, samples: opaque.map((x) => [x.t, x.framePath, x.pendingShown, x.retry, x.stay, x.pending.slice(0, 24)]) };
   check(opaqueErrors.length === 0, "an unreadable committed document must not raise page errors: " + opaqueErrors.join("; "));
-  const held = opaque.filter((s) => s.t > 1000 && s.t < 3500); // committed, image still held (4 s)
+  // Reconciliation lags the commit by at most one tick; measure from the commit, not from page start.
+  const opaqueCommit = opaque.find((s) => s.framePath === "cross-origin");
+  check(Boolean(opaqueCommit), "the sandboxed document must commit during the sampling window");
+  const held = opaque.filter((s) => opaqueCommit && s.t > opaqueCommit.t + CURRENT_BOUND_MS && s.t < opaqueCommit.t + 3000); // committed, image still held (4 s)
   check(held.length > 5 && held.every((s) => /Destination unavailable/.test(s.pending) && s.pendingShown === "shown"), "while the unreadable document is committed but not loaded the destination is unavailable");
-  check(opaque.filter((s) => s.t > 500).every((s) => s.retry !== "shown" && s.stay !== "shown"), "no Retry or Stay may remain for an unreadable committed document");
+  check(opaque.filter((s) => opaqueCommit && s.t > opaqueCommit.t + CURRENT_BOUND_MS).every((s) => s.retry !== "shown" && s.stay !== "shown"), `no Retry or Stay may remain more than ${CURRENT_BOUND_MS} ms after an unreadable document commits`);
+  check(!opaque.some((s) => s.stay === "shown"), "Stay here is never offered for an unreadable committed document");
   check(settled.retry !== "shown" && settled.stay !== "shown" && !/Maximum call stack/.test(JSON.stringify(settled)), "after load the controls stay withdrawn");
   await opaquePage.close();
 } finally {
