@@ -433,6 +433,10 @@ function beginBoundaryRead() {
   invalidateNativeQuestions();
   return { id: ++nextBoundaryRead, generation: version };
 }
+function currentBoundaryRead(ticket) {
+  return ticket.id === nextBoundaryRead && ticket.generation === version &&
+    !ticket.projects?.signal.aborted;
+}
 function endBoundaryRead(ticket, next) {
   if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) {
     boundaryCandidate?.ticket.projects?.resolve(false);
@@ -529,18 +533,17 @@ async function retryBoundary(signal) {
   const ticket = beginBoundaryRead();
   const commit = signal && Promise.withResolvers();
   if (commit) ticket.projects = { signal, resolve: commit.resolve };
-  const current = () => !signal?.aborted && ticket.generation === version && ticket.id === nextBoundaryRead;
   let next;
   try {
     next = await readDesk({ deferQuestions: true, signal });
-    if (!current()) return;
+    if (!currentBoundaryRead(ticket)) return;
     if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) {
       await refresh(next);
       return;
     }
   } catch (error) {
     // Access loss can tear down the desk, so only the current read may report it.
-    if (!current() || handleDeskAccessLoss(error)) return;
+    if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
     throw error;
   } finally {
     endBoundaryRead(ticket, next);
@@ -2918,7 +2921,7 @@ function scheduleShellRefresh(delay = 500) {
     let next;
     try {
       next = await readDesk({ deferQuestions: isShellView(scope()[0]) });
-      if (generation !== version || ticket.id !== nextBoundaryRead) return;
+      if (!currentBoundaryRead(ticket)) return;
       if (pendingDirectGeneration === generation || !next || next.env.environmentId !== state?.env.environmentId) {
         await refresh(next);
         return;
@@ -2928,9 +2931,10 @@ function scheduleShellRefresh(delay = 500) {
         return;
       }
       if (next.sequence !== state?.sequence) await refresh(next);
-    } catch {
+    } catch (error) {
+      if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
       // Keep the current list on a failed background read and retry with a delay.
-      if (generation === version) shellDirty = true;
+      shellDirty = true;
     } finally {
       endBoundaryRead(ticket, next);
       shellReading = false;
@@ -3129,21 +3133,24 @@ async function refresh(snapshot, ownerAccessRequired = false) {
       );
     } else inbox();
     if (view !== "workspace" && view !== "memory") {
-      const button = action("Refresh", () => {
-        const current = version;
+      const button = action("Refresh", async () => {
         const ticket = beginBoundaryRead();
         let snapshot;
-        return readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) }).then((next) => {
-          snapshot = next;
-          if (current !== version || ticket.id !== nextBoundaryRead) return;
-          if (!next || next.env.environmentId !== state?.env.environmentId) return refresh(next);
-          if (isShellView(view) && shellEditorBusy(button)) {
+        try {
+          snapshot = await readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) });
+          if (!currentBoundaryRead(ticket)) return;
+          if (snapshot && snapshot.env.environmentId === state?.env.environmentId && isShellView(view) && shellEditorBusy(button)) {
             shellDirty = true;
             shellRefreshBlocked();
             return;
           }
-          return refresh(next);
-        }).finally(() => endBoundaryRead(ticket, snapshot));
+          await refresh(snapshot);
+        } catch (error) {
+          if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
+          throw error;
+        } finally {
+          endBoundaryRead(ticket, snapshot);
+        }
       });
       content.append(row(button));
       if (isShellView(view)) shellRefreshButton = button;

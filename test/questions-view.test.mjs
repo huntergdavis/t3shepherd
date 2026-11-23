@@ -5994,6 +5994,84 @@ for (const newerRetry of [true, false]) test(
   },
 );
 
+for (const caller of ["manual Inbox Refresh", "Inbox background read"])
+for (const status of [401, 403])
+for (const outcome of status === 403 ? ["current", "losing", "after pagehide"] : ["current", "losing"]) test(
+  outcome === "current"
+    ? `${caller} clears the owner desk on a current ${status}`
+    : `${caller} ignores a ${status} ${outcome === "losing" ? "from a losing read" : outcome}`,
+  async t => {
+    const denial = Promise.withResolvers();
+    let holdNext = false, reads = 0, manual;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return denial.promise; } },
+    });
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const draft = v.content.querySelector("textarea"), frame = v.workspace.querySelector("iframe");
+      draft.value = "Keep my Inbox draft";
+      document.activeElement = draft;
+      assert.ok(frame);
+      const before = reads;
+      holdNext = true;
+      v.advance(2, false);
+      if (caller === "manual Inbox Refresh") {
+        const refresh = findControl(v.content, "Refresh");
+        assert.equal(refresh.hidden, false);
+        manual = refresh.onclick();
+        await settle();
+      } else {
+        inboxStream.onmessage({ data: JSON.stringify({
+          _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+        }) });
+        await v.tick(500);
+      }
+      assert.equal(reads, before + 1);
+      if (outcome === "losing") {
+        v.updateProject({ title: "Verified project" });
+        await findControl(project, "Retry environment check").onclick();
+        assert.equal(reads, before + 2);
+      } else if (outcome === "after pagehide") {
+        v.events.get("pagehide")({ persisted: true });
+      }
+      denial.resolve(Response.json({ error: "Fixture access denial" }, { status }));
+      await manual;
+      await v.tick(0);
+      await v.tick(1500);
+      assert.equal(reads, before + (outcome === "losing" ? 2 : 1));
+      if (outcome !== "current") {
+        assert.equal(panel.hidden, false);
+        assert.equal(project.querySelector("summary").textContent,
+          outcome === "losing" ? "Verified project" : "Fixture project");
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep my Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.notice.textContent, /Fixture access denial/);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
+      }
+    } finally {
+      denial.resolve();
+      await manual;
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
 test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {
   let reads = 0;
   const v = await mountShellList(t, "#projects/project", null, { strip: true,
