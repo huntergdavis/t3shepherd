@@ -2925,14 +2925,17 @@ function shellViewVisible() {
   return pageActive && document.visibilityState !== "hidden" && shellPause && usesLegacyShell(scope()[0]);
 }
 
+function suspendDirectShellBootstrap(defer) {
+  if (!directShellRead) return;
+  directShellRead.controller.abort();
+  directShellRead = null;
+  deferredShellBootstrap ||= defer;
+}
+
 function syncShellVisibility() {
   if (!pageActive || !usesLegacyShell(scope()[0])) return;
   if (document.visibilityState === "hidden") {
-    if (directShellRead) {
-      directShellRead.controller.abort();
-      directShellRead = null;
-      deferredShellBootstrap = true;
-    }
+    suspendDirectShellBootstrap(true);
     stopShellUpdates();
     ++nextBoundaryRead;
     invalidateNativeQuestions();
@@ -3271,7 +3274,17 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   }
 }
 window.addEventListener("hashchange", () => refresh());
-window.addEventListener("pagehide", () => { pageActive = false; syncStripVisibility(); ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pagehide", () => {
+  pageActive = false;
+  // pagehide can precede visibilitychange, before a shell exists to resume.
+  suspendDirectShellBootstrap(!state);
+  syncStripVisibility();
+  ++pageLifecycleEpoch;
+  ++nextBoundaryRead;
+  invalidateNativeQuestions();
+  clearInterval(hostTimer);
+  stopShellUpdates();
+});
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
   syncStripVisibility();

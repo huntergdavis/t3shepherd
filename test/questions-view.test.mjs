@@ -1945,11 +1945,16 @@ test("manual Projects Refresh preserves an unsent choice and exposes explicit di
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
 });
 
-for (const scenario of ["initially hidden", "late success", "late denial", "late denial after return"]) test(
+for (const scenario of [
+  "initially hidden", "late success", "late denial", "late denial after return",
+  "persisted late success", "persisted late denial", "persisted late denial after return",
+]) test(
   `first Inbox bootstrap stays suspended while hidden: ${scenario}`,
   async t => {
     const first = Promise.withResolvers(), resumed = Promise.withResolvers();
     const initiallyHidden = scenario === "initially hidden";
+    const persisted = scenario.startsWith("persisted");
+    const afterReturn = scenario.endsWith("after return");
     const denial = scenario.includes("denial");
     let reads = 0, firstSignal;
     const v = await mountShellList(t, "#inbox", undefined, {
@@ -1968,8 +1973,9 @@ for (const scenario of ["initially hidden", "late success", "late denial", "late
     try {
       assert.equal(reads, initiallyHidden ? 0 : 1);
       if (!initiallyHidden) {
+        if (persisted) v.events.get("pagehide")({ persisted: true });
         visibility("hidden");
-        if (scenario !== "late denial after return") first.resolve(late());
+        if (!afterReturn) first.resolve(late());
       }
       await v.tick(500);
       await v.tick(4000);
@@ -1977,6 +1983,12 @@ for (const scenario of ["initially hidden", "late success", "late denial", "late
       assert.equal(v.content.querySelector("ol"), null);
       assert.equal(v.workspace.querySelector("iframe"), null);
       assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+      if (persisted) {
+        v.events.get("pageshow")({ persisted: true });
+        await v.tick(500);
+        assert.equal(reads, 1);
+        assert.equal(v.content.querySelector("ol"), null);
+      }
       if (!initiallyHidden) assert.equal(firstSignal.aborted, true);
       v.updateWorker({ title: "Freshly verified worker" });
       visibility("visible");
@@ -1991,7 +2003,7 @@ for (const scenario of ["initially hidden", "late success", "late denial", "late
       assert.match(v.text(v.content.querySelector("ol")), /Freshly verified worker/);
       const frame = v.workspace.querySelector("iframe");
       assert.ok(frame);
-      if (scenario === "late denial after return") first.resolve(late());
+      if (afterReturn) first.resolve(late());
       await v.tick(4000);
       assert.equal(reads, initiallyHidden ? 1 : 2);
       assert.equal(v.workspace.querySelector("iframe"), frame);
