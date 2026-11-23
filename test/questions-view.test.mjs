@@ -6145,6 +6145,84 @@ for (const outcome of status === 403 ? ["current", "stale", "stale after redraw"
   },
 );
 
+for (const staleEnvironment of ["earlier-environment", "fixture"]) test(
+  `compact Host ignores a superseded success from ${staleEnvironment} and preserves the new Inbox draft`,
+  async t => {
+    const held = Promise.withResolvers();
+    let statusReads = 0, bootstraps = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { statusReads++; return held.promise; },
+      holdBootstrap() { bootstraps++; },
+    });
+    try {
+      v.elements.get("#host-toggle").onclick();
+      const panel = v.elements.get("#desk-host");
+      const link = panel.querySelector("#workspace-external"), frame = v.workspace.querySelector("iframe");
+      const originalDraft = v.content.querySelector("textarea");
+      await v.tick(60_000);
+      assert.equal(statusReads, 1);
+      v.advance(2, false);
+      const beforeRefresh = bootstraps;
+      await findControl(v.content, "Refresh").onclick();
+      assert.equal(bootstraps, beforeRefresh + 1);
+      const draft = v.content.querySelector("textarea");
+      assert.notEqual(draft, originalDraft);
+      draft.value = "Draft entered after verification";
+      document.activeElement = draft;
+      held.resolve(Response.json({ environmentId: staleEnvironment, host: { name: "Superseded Host sample" } }));
+      await v.tick(0);
+      await settle();
+      assert.equal(v.content.querySelector("textarea"), draft);
+      assert.equal(draft.value, "Draft entered after verification");
+      assert.equal(document.activeElement, draft);
+      assert.equal(bootstraps, beforeRefresh + 1);
+      assert.doesNotMatch(v.text(panel), /Superseded Host sample/);
+      assert.equal(panel.querySelector("#workspace-external"), link);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
+
+test("a current Host mismatch starts a fresh bootstrap and keeps the iframe when bootstrap verifies the same environment", async t => {
+  const status = Promise.withResolvers(), revalidate = Promise.withResolvers();
+  let holdBootstrap = false, bootstraps = 0, statusReads = 0;
+  const v = await mountShellList(t, "#inbox", null, {
+    strip: true,
+    getStatus() { statusReads++; return status.promise; },
+    holdBootstrap() { bootstraps++; if (holdBootstrap) return revalidate.promise; },
+  });
+  try {
+    v.elements.get("#host-toggle").onclick();
+    const panel = v.elements.get("#desk-host");
+    const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
+    await v.tick(60_000);
+    assert.equal(statusReads, 1);
+    const before = bootstraps;
+    holdBootstrap = true;
+    status.resolve(Response.json({ environmentId: "other-environment", host: { name: "Unverified Host sample" } }));
+    await v.tick(0);
+    assert.equal(bootstraps, before + 1);
+    assert.equal(v.content.querySelector("textarea"), draft);
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.doesNotMatch(v.text(panel), /Unverified Host sample/);
+    revalidate.resolve();
+    await settle();
+    await settle();
+    assert.notEqual(v.content.querySelector("textarea"), draft);
+    assert.equal(bootstraps, before + 1);
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  } finally {
+    status.resolve();
+    revalidate.resolve();
+  }
+});
+
 test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {
   let reads = 0;
   const v = await mountShellList(t, "#projects/project", null, { strip: true,

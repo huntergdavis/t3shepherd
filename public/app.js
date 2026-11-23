@@ -68,6 +68,7 @@ function setCompactHost(next) {
   }
   renderCompactHost(next?.desk.host);
   if (environmentId && !compactHostRefresh) {
+    // A newer verified snapshot supersedes both outcomes of this status read.
     let authority;
     compactHostRefresh = createHostRefresh({
       visible: compactHostVisible,
@@ -76,6 +77,7 @@ function setCompactHost(next) {
         return api("/desk/api/status?panel=host", undefined, signal);
       },
       publish(nextStatus) {
+        if (authority !== deskAuthorityRevision) return;
         if (!nextStatus?.environmentId || nextStatus.environmentId !== compactHostEnvironment) {
           invalidateNativeQuestions();
           void refresh();
@@ -84,7 +86,6 @@ function setCompactHost(next) {
         renderCompactHost(nextStatus.host);
       },
       failed(error) {
-        // A newer verified snapshot supersedes this status read's authority.
         if (authority === deskAuthorityRevision) handleDeskAccessLoss(error);
       },
     });
