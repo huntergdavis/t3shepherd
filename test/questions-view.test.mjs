@@ -5664,6 +5664,62 @@ test("same project metadata update refreshes Memory aliases, workspace disk, and
   v.elements.get("#projects-toggle").onclick();
 });
 
+for (const hadDefault of [true, false]) test(
+  hadDefault
+    ? "embedded team setup retains its focused button and creates with the updated project default"
+    : "embedded team setup becomes available and creates with the first thread's new model",
+  async t => {
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map(role => ({ project: "project", role, thread: "existing-" + role }));
+    const oldModel = { providerInstanceId: "fixture", model: "model-a" };
+    const newModel = { providerInstanceId: "fixture", model: "model-b" };
+    const v = await mountShellList(t, "#projects/project", null, {
+      strip: true, roles, modelSelection: hadDefault ? oldModel : undefined, holdCreate: () => {},
+    });
+    const panel = v.elements.get("#desk-projects");
+    try {
+      const setupControl = () => findControl(panel, "Set up missing team roles");
+      const original = setupControl();
+      let replaceSetup;
+      if (hadDefault) {
+        assert.ok(original);
+        document.activeElement = original;
+        replaceSetup = t.mock.method(original.parentNode, "replaceChildren");
+        v.updateProject({ defaultModelSelection: newModel });
+      } else {
+        assert.equal(original, undefined);
+        assert.match(v.text(panel), /Choose a default project model/);
+        v.updateWorker({ modelSelection: newModel });
+      }
+      v.advance(2, false);
+      v.emit({ kind: hadDefault ? "project.updated" : "thread.updated", sequence: 2 });
+      await v.tick(500);
+      await v.tick(0);
+      const setup = setupControl();
+      assert.ok(setup);
+      assert.doesNotMatch(v.text(panel), /Choose a default project model/);
+      if (hadDefault) {
+        assert.equal(setup, original);
+        assert.equal(document.activeElement, original);
+        assert.equal(replaceSetup.mock.callCount(), 0);
+        document.activeElement = null;
+      }
+      await setup.onclick();
+      const threadId = "team-" + createHash("sha256").update("project/Researcher").digest("hex").slice(0, 32);
+      assert.deepEqual(v.sockets.flatMap(s => s.sent)
+        .filter(request => request.tag === "orchestration.dispatchCommand" && request.payload.type === "thread.create")
+        .map(request => request.payload), [{
+          type: "thread.create", commandId: "create-" + threadId, createdBy: "user", creationSource: "web",
+          threadId, projectId: "project", title: "Researcher", modelSelection: newModel,
+          runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+        }]);
+    } finally {
+      document.activeElement = null;
+      if (!panel.hidden) v.elements.get("#projects-toggle").onclick();
+    }
+  },
+);
+
 test("a new Host sample updates details without replacing the workspace link's parent", async t => {
   let reads = 0;
   const v = await mountShellList(t, "#workspace", null, {

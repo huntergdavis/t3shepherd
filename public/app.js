@@ -2299,85 +2299,83 @@ function projects(selected, target = content) {
     }
     const setup = tag("div");
     agents.append(setup);
-    function renderRoleSetup() {
-    setup.replaceChildren();
-    const modelSelection = p.defaultModelSelection || ts[0]?.modelSelection;
-    const slots = [
-      "Coordinator",
-      "Researcher",
-      "Writer",
-      "Reviewer 1",
-      "Reviewer 2",
-    ];
-    if (!state.desk.roles.some((r) => r.role.toLowerCase() === "vp"))
-      slots.unshift("VP");
-    const missing = slots.filter(
-      (role) =>
-        !state.desk.roles.some(
-          (r) =>
-            r.project === p.id && r.role.toLowerCase() === role.toLowerCase(),
-        ),
-    );
-    if (missing.length && modelSelection) {
-      const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
-      const setupButton = action("Set up missing team roles", async () => {
-          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !target.contains(setupButton) || !activeProject(state, p.id)) return;
-          const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
-          const requireSetup = () => {
-            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !target.contains(setupButton) || !activeProject(state, p.id))
-              throw new Error("Environment or team setup changed. Review the project and try again.");
-          };
-          try {
-          for (const role of missing) {
-            requireSetup();
-            if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
-            const seed = await crypto.subtle.digest(
-              "SHA-256",
-              new TextEncoder().encode(p.id + "/" + role),
-            );
-            requireSetup();
-            const id =
-              "team-" +
-              Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
-                x.toString(16).padStart(2, "0"),
-              ).join("");
-            const prior = state.rawThreads.filter((t) => t.id === id);
-            if (prior.length && !activeProjectThread(state, p.id, id)) throw new Error("The existing team thread is ambiguous or inactive.");
-            if (!prior.length)
-              await dispatch({
-                type: "thread.create",
-                commandId: "create-" + id,
-                createdBy: "user",
-                creationSource: "web",
-                threadId: id,
-                projectId: p.id,
-                title: role,
-                modelSelection,
-                runtimeMode: "approval-required",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-              }, requireSetup, environmentId);
-            requireSetup();
-            await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
-            requireSetup();
-          }
-          await refresh();
-          } catch (error) {
-            if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
-            if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && target.contains(setupButton))
-              feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
-          }
-        });
-      setup.append(setupButton);
-    } else if (missing.length) {
-      setup.append(
-        tag(
-          "small",
-          "Choose a default project model in T3 to set up the team.",
-        ),
+    function roleSetupInputs() {
+      const slots = [
+        "Coordinator",
+        "Researcher",
+        "Writer",
+        "Reviewer 1",
+        "Reviewer 2",
+      ];
+      if (!state.desk.roles.some((r) => r.role.toLowerCase() === "vp"))
+        slots.unshift("VP");
+      const missing = slots.filter(
+        (role) =>
+          !state.desk.roles.some(
+            (r) =>
+              r.project === p.id && r.role.toLowerCase() === role.toLowerCase(),
+          ),
       );
+      return { missing, modelSelection: p.defaultModelSelection || ts[0]?.modelSelection };
     }
+    const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
+    const setupButton = action("Set up missing team roles", async () => {
+      if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !target.contains(setupButton) || !activeProject(state, p.id)) return;
+      const { missing, modelSelection } = roleSetupInputs();
+      if (!missing.length || !modelSelection) return;
+      const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
+      const requireSetup = () => {
+        if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !target.contains(setupButton) || !activeProject(state, p.id))
+          throw new Error("Environment or team setup changed. Review the project and try again.");
+      };
+      try {
+        for (const role of missing) {
+          requireSetup();
+          if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
+          const seed = await crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(p.id + "/" + role),
+          );
+          requireSetup();
+          const id =
+            "team-" +
+            Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
+              x.toString(16).padStart(2, "0"),
+            ).join("");
+          const prior = state.rawThreads.filter((t) => t.id === id);
+          if (prior.length && !activeProjectThread(state, p.id, id)) throw new Error("The existing team thread is ambiguous or inactive.");
+          if (!prior.length)
+            await dispatch({
+              type: "thread.create",
+              commandId: "create-" + id,
+              createdBy: "user",
+              creationSource: "web",
+              threadId: id,
+              projectId: p.id,
+              title: role,
+              modelSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            }, requireSetup, environmentId);
+          requireSetup();
+          await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
+          requireSetup();
+        }
+        await refresh();
+      } catch (error) {
+        if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
+        if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && target.contains(setupButton))
+          feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
+      }
+    });
+    const setupHint = tag("small", "Choose a default project model in T3 to set up the team.");
+    function renderRoleSetup() {
+      const { missing, modelSelection } = roleSetupInputs();
+      const control = !missing.length ? null : modelSelection ? setupButton : setupHint;
+      if ((setup.children[0] ?? null) !== control)
+        setup.replaceChildren(...(control ? [control] : []));
     }
     renderRoleSetup();
     roleRenderers.add(renderRoleSetup);
@@ -2521,6 +2519,7 @@ function projects(selected, target = content) {
         }
         renderThreads();
         renderRoleRows();
+        renderRoleSetup();
         refreshAssignment?.();
       },
       async reload(signal) {
