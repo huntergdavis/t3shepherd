@@ -1,0 +1,106 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import path from "node:path";
+import { once } from "node:events";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
+
+// Disposable desk against a fixture T3: bootstrap identity projection and the explicit
+// agent-name refresh. The fixture is a hand-written peer, not a native T3 server.
+test("bootstrap projects only referenced provider identities and fails closed on malformed settings", async () => {
+  let backend = { id: "environment-A", name: "Agent A" };
+  let shellReads = 0;
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/auth/session") {
+      const paired = req.headers.cookie === "paired";
+      return res.end(JSON.stringify({ authenticated: paired, permissions: paired ? ["access:write"] : [] }));
+    }
+    if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: backend.id }));
+    if (req.url === "/api/auth/websocket-ticket/rpc") return res.end(JSON.stringify({ ticket: "fixture" }));
+    res.end("{}");
+  });
+  installBoundWebSocket(upstream, () => {
+    shellReads++;
+    const b = backend;
+    return {
+      environment: { environmentId: b.id },
+      settings: "settingsOverride" in b ? b.settingsOverride : { providerInstances: b.instances ?? { shared: { driver: "pi", displayName: b.name } } },
+      shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot" }],
+        threads: [{ id: "t1", projectId: "p", providerInstanceId: "providerId" in b ? b.providerId : "shared" }] },
+    };
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const reserve = http.createServer();
+  reserve.listen(0, "127.0.0.1");
+  await once(reserve, "listening");
+  const port = reserve.address().port;
+  await new Promise((resolve) => reserve.close(resolve));
+  const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(os.tmpdir(), "lane-identity-"));
+  const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir,
+    T3_URL: "http://127.0.0.1:" + upstream.address().port }, stdio: "ignore" });
+  try {
+    for (let n = 0, ready = false; n < 100 && !ready; n++) {
+      try { ready = (await fetch(origin + "/desk/")).ok; } catch { await new Promise((resolve) => setTimeout(resolve, 40)); }
+    }
+    const get = () => fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } });
+    const refresh = (headers = {}) => fetch(origin + "/desk/api/bootstrap", { method: "POST",
+      headers: { cookie: "paired", origin, "content-type": "application/json", ...headers }, body: JSON.stringify({ refresh: true }) });
+    const ok = await (await get()).json();
+    assert.equal(ok.env.environmentId, "environment-A");
+    assert.deepEqual(ok.desk.identities.shared, { id: "shared", driver: "pi", displayName: "Agent A" });
+
+    for (const invalid of [null, [], { driver: 17 }, { driver: "" }, { driver: "bad slug" }, { driver: "a".repeat(65) },
+      { driver: "pi", displayName: 17 }, { driver: "pi", environment: 42 },
+      { driver: "pi", environment: [{ name: "1BAD", value: "" }] }, { driver: "pi", environment: [{ name: "TOKEN", value: 42 }] },
+      { driver: "pi", environment: [{ name: "TOKEN", secret: { provider: "ok", reference: "bad\npath" } }] }]) {
+      backend = { id: "environment-A", instances: { shared: invalid } };
+      assert.equal((await get()).status, 503, JSON.stringify(invalid));
+      assert.equal((await refresh()).status, 503, JSON.stringify(invalid));
+    }
+    for (const providerId of [undefined, null, 17, "bad slug", "x".repeat(65)]) {
+      backend = { id: "environment-A", providerId };
+      assert.equal((await get()).status, 503);
+    }
+    for (const settingsOverride of [null, [], { providerInstances: null }, { providerInstances: [] }, { providerInstances: 42 }]) {
+      backend = { id: "environment-A", settingsOverride };
+      assert.equal((await get()).status, 503);
+    }
+    backend = { id: "environment-A", instances: { shared: { driver: "pi" }, " shared ": { driver: "pi" } } };
+    assert.equal((await get()).status, 503, "ambiguous normalized keys fail closed");
+
+    backend = { id: "environment-A", instances: {} };
+    assert.deepEqual((await (await get()).json()).desk.identities, {}, "a missing referenced instance is an honest fallback");
+    backend = { id: "environment-A", settingsOverride: {} };
+    assert.deepEqual((await (await get()).json()).desk.identities, {}, "omitted providerInstances uses the native empty default");
+    backend = { id: "environment-A", providerId: "  shared \n", instances: { " shared ": { driver: "  pi \n", displayName: "  Named  ",
+      environment: [{ name: " TOKEN ", value: "", secret: { provider: " 1password ", reference: " vault/item \n" } }] } } };
+    const padded = await (await get()).json();
+    assert.equal(padded.shell.threads[0].providerInstanceId, "shared");
+    assert.deepEqual(padded.desk.identities.shared, { id: "shared", driver: "pi", displayName: "Named" });
+    backend = { id: "environment-A", instances: { shared: { driver: "pi", displayName: "Named", config: 42, environment: [
+      { name: "_TOKEN", value: "", sensitive: true, valueRedacted: true, secret: { provider: "1password", reference: "vault/item" } }, { name: "PLAIN" }] } } };
+    assert.doesNotMatch(JSON.stringify((await (await get()).json()).desk.identities), /vault|TOKEN|config/);
+
+    backend = { id: "environment-A", name: "Agent A" };
+    const accepted = await refresh();
+    assert.equal(accepted.status, 200);
+    const body = await accepted.json();
+    assert.deepEqual({ ...body, identitiesCheckedAt: typeof body.identitiesCheckedAt }, { refreshed: true, env: { environmentId: "environment-A" },
+      identitiesCheckedAt: "string", identitiesError: null });
+    assert.equal((await refresh({ origin: "http://other.invalid" })).status, 403);
+    assert.equal((await refresh({ "content-type": "text/plain" })).status, 403);
+    const unpaired = await fetch(origin + "/desk/api/bootstrap", { method: "POST", headers: { origin, "content-type": "application/json" }, body: "{\"refresh\":true}" });
+    assert.deepEqual(await unpaired.json(), { paired: false }, "an unpaired refresh reads nothing and reveals nothing");
+    assert.ok(shellReads > 0);
+  } finally {
+    child.kill("SIGTERM");
+    await once(child, "exit");
+    await new Promise((resolve) => upstream.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});

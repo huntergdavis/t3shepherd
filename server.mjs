@@ -1,12 +1,20 @@
 import http from "node:http";
 import os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import path from "node:path";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statfsSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
+import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { readBoundSnapshot } from "./provider-identity.mjs";
+import { migrateEvidencePending } from "./lib/decision-migration.mjs";
+import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
+
+import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
+import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
+import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -28,24 +36,107 @@ mkdirSync(dir, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(path.join(dir, "roles.db"));
 db.exec(`CREATE TABLE IF NOT EXISTS bindings (id INTEGER PRIMARY KEY, project TEXT NOT NULL,
   role TEXT NOT NULL, thread TEXT NOT NULL, since TEXT DEFAULT CURRENT_TIMESTAMP, until TEXT);
-  CREATE UNIQUE INDEX IF NOT EXISTS current_role ON bindings(project,role) WHERE until IS NULL;
   CREATE TABLE IF NOT EXISTS project_names (id TEXT PRIMARY KEY, title TEXT, repository TEXT, canonical TEXT);
-  CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);`);
+  CREATE TABLE IF NOT EXISTS scoped_project_names (environment_id TEXT NOT NULL, id TEXT NOT NULL, title TEXT, repository TEXT, canonical TEXT, PRIMARY KEY(environment_id,id));
+  CREATE TABLE IF NOT EXISTS decisions (issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER);
+  CREATE TABLE IF NOT EXISTS scoped_decisions (
+    environment_id TEXT NOT NULL, issue TEXT NOT NULL, answer TEXT NOT NULL, lease TEXT, deadline INTEGER,
+    content TEXT, delivery_started INTEGER NOT NULL DEFAULT 0, marker_seen INTEGER NOT NULL DEFAULT 0,
+    claim_version INTEGER NOT NULL DEFAULT 0, evidence_pending INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (environment_id, issue)
+  );`);
+const bindingColumns = new Set(db.prepare("PRAGMA table_info(bindings)").all().map((column) => column.name));
+if (!bindingColumns.has("environment_id")) db.exec("ALTER TABLE bindings ADD COLUMN environment_id TEXT");
+if (!bindingColumns.has("approval_authority")) db.exec("ALTER TABLE bindings ADD COLUMN approval_authority INTEGER NOT NULL DEFAULT 0");
+// Existing unscoped bindings cannot be assigned to an environment safely.
+db.exec("BEGIN IMMEDIATE; DROP INDEX IF EXISTS current_role; CREATE UNIQUE INDEX IF NOT EXISTS current_role_scoped ON bindings(environment_id,project,role COLLATE NOCASE) WHERE until IS NULL; COMMIT");
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS current_approver_environment ON bindings(environment_id)
+  WHERE approval_authority=1 AND until IS NULL`);
+const decisionColumns = new Set(db.prepare("PRAGMA table_info(decisions)").all().map((column) => column.name));
+if (!decisionColumns.has("content")) db.exec("ALTER TABLE decisions ADD COLUMN content TEXT");
+if (!decisionColumns.has("delivery_started")) db.exec("ALTER TABLE decisions ADD COLUMN delivery_started INTEGER NOT NULL DEFAULT 0");
+if (!decisionColumns.has("marker_seen")) db.exec("ALTER TABLE decisions ADD COLUMN marker_seen INTEGER NOT NULL DEFAULT 0");
+if (!decisionColumns.has("claim_version")) db.exec("ALTER TABLE decisions ADD COLUMN claim_version INTEGER NOT NULL DEFAULT 0");
+migrateEvidencePending(db);
+// Version zero predates marker tracking; its prior history is unknown.
+db.exec("UPDATE decisions SET marker_seen=1 WHERE claim_version=0");
+// Preserve claims created by the earlier full-content format without sending
+// that potentially large content through the bounded request body again.
+const migrateDecisionContent = db.prepare("UPDATE decisions SET content=? WHERE issue=? AND content=?");
+for (const row of db.prepare("SELECT issue,content FROM decisions WHERE content IS NOT NULL").iterate()) {
+  try {
+    const value = JSON.parse(row.content);
+    if (Array.isArray(value) && value.length === 2 && value.every((part) => typeof part === "string"))
+      migrateDecisionContent.run("sha256:" + createHash("sha256").update(row.content).digest("hex"), row.issue, row.content);
+  } catch { /* Fingerprints and unrecognized legacy rows remain unchanged. */ }
+}
 const approvals = createApprovals({
   db,
-  dispatch: (command, cookie) => dispatchOverT3(t3, cookie, command),
+  dispatch: (command, cookie, ...scope) => dispatchOverT3(t3, cookie, command, ...scope),
 });
+const activeBindings = db.prepare(`SELECT project,role,thread,approval_authority AS approvalAuthority
+  FROM bindings WHERE environment_id=? AND until IS NULL ORDER BY project,role`);
 const rememberProject = db.prepare(
-  `INSERT INTO project_names(id,title,repository,canonical) VALUES(?,?,?,?)
-   ON CONFLICT(id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
+  `INSERT INTO scoped_project_names(environment_id,id,title,repository,canonical) VALUES(?,?,?,?,?)
+   ON CONFLICT(environment_id,id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "t3.js", "project.js", "confirmation.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "host-strip.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
 );
+// Sample locally; history begins when this desk process starts, never backfills.
+const hostHistory = [];
+let previousCpu;
+function sampleHost() {
+  const cpus = os.cpus();
+  const total = cpus.reduce((sum, cpu) => sum + Object.values(cpu.times).reduce((a, b) => a + b, 0), 0);
+  const idle = cpus.reduce((sum, cpu) => sum + cpu.times.idle, 0);
+  const delta = previousCpu && total - previousCpu.total;
+  const cpu = delta > 0 ? Math.max(0, Math.min(100, 100 * (1 - (idle - previousCpu.idle) / delta))) : null;
+  previousCpu = { total, idle };
+  const now = Date.now();
+  hostHistory.push({ time: now, cpu, memory: 100 * (1 - os.freemem() / os.totalmem()) });
+  while (hostHistory.length && hostHistory[0].time < now - 30 * 60 * 1000) hostHistory.shift();
+}
+sampleHost();
+setInterval(sampleHost, 15000).unref();
+// du runs asynchronously, never follows symlinks, stays on the workspace filesystem,
+// and is bounded so a large tree cannot hold up bootstrap.
+let workspaceUsage = new Map();
+let workspaceUsageEnvironment;
+function measureWorkspace(dir) {
+  if (typeof dir !== "string" || !path.isAbsolute(dir)) return null;
+  const cached = workspaceUsage.get(dir);
+  if (cached && (cached.pending || Date.now() - cached.checkedAt < 60000)) return cached;
+  const entry = { pending: true, checkedAt: Date.now() };
+  workspaceUsage.set(dir, entry);
+  execFile("du", ["-skx", "--", dir], { timeout: 15000, maxBuffer: 4096 }, (error, stdout) => {
+    const match = !error && /^(\d+)\s/.exec(stdout);
+    Object.assign(entry, { pending: false, checkedAt: Date.now(), bytes: match ? Number(match[1]) * 1024 : null });
+  });
+  return entry;
+}
+function temperature() {
+  try {
+    for (const name of readdirSync("/sys/class/thermal").filter((x) => /^thermal_zone[0-9]+$/.test(x))) {
+      const base = "/sys/class/thermal/" + name;
+      const sensor = readFileSync(base + "/type", "utf8").trim();
+      if (sensor !== "x86_pkg_temp") continue;
+      const celsius = Number(readFileSync(base + "/temp", "utf8").trim()) / 1000;
+      if (Number.isFinite(celsius)) return { sensor, celsius, sampledAt: Date.now() };
+    }
+  } catch { /* Sensor not exposed to the desk. */ }
+  return null;
+}
+function filesystemStats(dir) {
+  try {
+    const fs = statfsSync(dir);
+    return { total: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize, sampledAt: Date.now() };
+  } catch { return null; }
+}
 let observationSerial = 0, latestObservation = 0, observedEnvironment = null, environmentRevision = 0;
 function observeEnvironment(serial, id) {
   // A late conflicting observation cannot select the current environment, but
@@ -78,21 +169,36 @@ function json(res, body) {
   res.setHeader("Content-Type", "application/json");
   res.end(JSON.stringify(body));
 }
-async function payload(req) {
-  req.setEncoding("utf8");
-  let body = "",
-    size = 0;
+async function payload(req, limit) {
+  const body = [];
+  let size = 0;
   for await (const chunk of req) {
-    size += Buffer.byteLength(chunk);
-    body += chunk;
-    if (size > 16_384) fail(413, "Request too large.");
+    size += chunk.length;
+    if (size > limit) fail(413, "Request too large.");
+    body.push(chunk);
   }
   try {
-    return JSON.parse(body);
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(body, size)));
   } catch {
     fail(400, "Invalid JSON.");
   }
 }
+async function readT3Shell(cookie, environmentId, threadId) {
+  const requests = [
+    ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
+    { tag: "orchestration.subscribeShell", payload: {}, snapshot: true },
+  ];
+  try {
+    const results = await t3SocketRequests(t3, cookie, environmentId, requests);
+    return { projection: threadId ? results[0] : null, shell: results.at(-1) };
+  } catch (error) {
+    fail(503, error.message);
+  }
+}
+const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
+
+const openCodeGoUsage = cachedOpenCodeGoUsage();
+
 async function api(req, res, route) {
   // Reserve ordering before authentication or request-body reads can suspend.
   // Reserving does not publish an environment; only authenticated results do.
@@ -110,38 +216,80 @@ async function api(req, res, route) {
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   if (!(session.permissions || []).includes("access:write"))
     fail(403, "An owner desk session is required.");
+  if (route === "opencode-go-usage" && req.method === "GET") {
+    const { environmentId } = await descriptor(true);
+    const usage = await openCodeGoUsage();
+    if ((await descriptor(true)).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the usage read. Retry.");
+    res.setHeader("cache-control", "no-store");
+    return json(res, { environmentId, usage });
+  }
   if (["status", "bootstrap"].includes(route) && req.method === "GET") {
     const desk = {
-      roles: db
-        .prepare(
-          "SELECT project,role,thread FROM bindings WHERE until IS NULL ORDER BY project,role",
-        )
-        .all(),
+      roles: [],
       host: {
         name: os.hostname(),
         load: os.loadavg()[0],
         cpus: os.availableParallelism(),
         free: os.freemem(),
         total: os.totalmem(),
+        history: hostHistory,
+        disk: filesystemStats("/"),
+        temperature: temperature(),
       },
       play: process.env.DESK_PLAY_URL || null,
     };
-    if (route === "status") return json(res, desk);
-    let bound;
-    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
-    catch { fail(503, "T3 environment and project identity cannot be verified."); }
-    const { environment, shell, entries } = bound;
-    if (observeEnvironment(observation, environment.environmentId) === null)
-      fail(503, "T3 environment changed during bootstrap.");
+    let environment, shell, entries;
+    if (route === "status") {
+      // Status carries no lane identity, so it keeps the plain environment-scoped read.
+      environment = await descriptor();
+      if (new URL(req.url, "http://desk").searchParams.get("panel") === "host")
+        return json(res, { environmentId: environment.environmentId, host: desk.host });
+      ({ shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId));
+      if ((await descriptor()).environmentId !== environment.environmentId)
+        fail(503, "T3 environment changed during the project read. Retry.");
+    } else {
+      // The descriptor is read first and last, and the identity socket must report the same
+      // environment before any shell is read from it.
+      let bound;
+      try {
+        const before = await descriptor();
+        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, 6000, before.environmentId);
+        const after = await descriptor();
+        if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
+          throw Object.assign(new Error("T3 environment changed during the project read."), { environmentChanged: true });
+      } catch (error) {
+        fail(503, error?.environmentChanged ? "T3 environment changed during the project read. Retry." : "T3 environment and project identity cannot be verified.");
+      }
+      ({ environment, shell, entries } = bound);
+      if (observeEnvironment(observation, environment.environmentId) === null)
+        fail(503, "T3 environment changed during bootstrap.");
+    }
+    desk.roles = activeBindings.all(environment.environmentId).map(({ approvalAuthority, ...binding }) =>
+      approvalAuthority === 1 ? { ...binding, approvalAuthority } : binding);
+    if (workspaceUsageEnvironment !== environment.environmentId) {
+      workspaceUsage = new Map();
+      workspaceUsageEnvironment = environment.environmentId;
+    }
+    const activeRoots = new Set((shell.projects || []).filter((p) => !p.archivedAt && typeof p.workspaceRoot === "string" && path.isAbsolute(p.workspaceRoot)).map((p) => p.workspaceRoot));
+    for (const root of workspaceUsage.keys()) if (!activeRoots.has(root)) workspaceUsage.delete(root);
     for (const p of shell.projects || []) {
+      if (p.archivedAt) continue;
+      p.workspaceUsage = measureWorkspace(p.workspaceRoot);
+      p.workspaceDisk = typeof p.workspaceRoot === "string" && path.isAbsolute(p.workspaceRoot)
+        ? filesystemStats(p.workspaceRoot) : null;
       const repo = p.repositoryIdentity;
       rememberProject.run(
+        environment.environmentId,
         p.id,
         p.title ?? null,
         repo?.displayName ?? null,
         repo?.canonicalKey ?? null,
       );
     }
+    desk.environmentId = environment.environmentId;
+    desk.workspaceUsage = Object.fromEntries([...workspaceUsage].filter(([root]) => activeRoots.has(root)));
+    if (route === "status") return json(res, desk);
     return json(res, {
       paired: true,
       desk: {
@@ -160,36 +308,49 @@ async function api(req, res, route) {
     !req.headers["content-type"]?.startsWith("application/json")
   )
     fail(403, "Use the signed-in desk for this operation.");
-  const input = await payload(req);
+  const input = await payload(req, ["approval", "approval/activity"].includes(route) ? approvalRequestBodyLimit : 16_384);
   if (route === "approval") {
     // Owner-facing, per-request only. The acting identity is the owner desk
     // session, so the project-scope guard is structural scaffolding: it bites on
     // unknown threads today and would bind a scoped credential later.
-    const { threadId, requestId, decision } = input || {};
+    const { threadId, requestId, decision, expectedEnvironmentId, expectedProjectId, reviewedCard } = input || {};
     let shellPromise;
     const shell = () =>
       (shellPromise ??= (async () => {
-        const response = await fetch(new URL("/api/orchestration/shell", t3), {
-          headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-          signal: AbortSignal.timeout(6000),
-        });
-        if (!response.ok) throw new Error("T3 project access is unavailable.");
-        return response.json();
+        if (typeof expectedEnvironmentId !== "string" || !expectedEnvironmentId.trim())
+          throw new Error("The originating T3 environment is required.");
+        if (typeof expectedProjectId !== "string" || !expectedProjectId.trim())
+          throw new Error("The originating T3 project is required.");
+        if (typeof reviewedCard !== "string" || !/^[0-9a-f]{64}$/.test(reviewedCard))
+          throw new Error("Review the current approval card in Questions.");
+        if ((await descriptor(true)).environmentId !== expectedEnvironmentId)
+          throw new Error("T3 environment changed. Refresh Questions.");
+        const { shell } = await readT3Shell(sessionHeaders.cookie, expectedEnvironmentId);
+        if ((await descriptor(true)).environmentId !== expectedEnvironmentId)
+          throw new Error("T3 environment changed. Refresh Questions.");
+        return shell;
       })());
     const result = await approvals.decide({
       actor: "owner-desk-session",
       source: "desk-approval",
       cookie: sessionHeaders.cookie,
+      environmentId: expectedEnvironmentId,
+      reviewedCard,
       threadId,
       requestId,
       decision,
-      scope: async () =>
-        new Set(((await shell()).projects || []).map((project) => project.id)),
-      resolveThread: async (id) =>
-        ((await shell()).threads || []).find((thread) => thread.id === id) || null,
+      scope: async () => {
+        const matches = (await shell()).projects.filter(project => project.id === expectedProjectId);
+        return new Set(matches.length === 1 && !matches[0].archivedAt ? [expectedProjectId] : []);
+      },
+      resolveThread: async (id) => {
+        const matches = shellThreads(await shell()).filter((thread) => thread.id === id);
+        return matches.length === 1 && matches[0].projectId === expectedProjectId && !matches[0].archivedAt
+          ? matches[0] : null;
+      },
     });
     res.statusCode =
-      result.outcome === "accepted" ? 200 : result.outcome === "failed" ? 502 : 400;
+      result.outcome === "accepted" ? 200 : result.outcome === "refused" ? 400 : 502;
     return json(res, {
       outcome: result.outcome,
       auditId: result.auditId,
@@ -219,30 +380,70 @@ async function api(req, res, route) {
     const issue = input?.issue;
     if (typeof issue !== "string" || !issue || issue.length > 2048)
       fail(400, "Choose a decision issue.");
+    const expected = input.expectedEnvironmentId;
+    if (typeof expected !== "string" || !expected.trim()) fail(400, "The originating T3 environment is required.");
+    if ((await descriptor(true)).environmentId !== expected) fail(409, "T3 environment changed. Refresh Questions.");
+    // Legacy rows cannot establish which environment owns the unpublished answer.
+    if (db.prepare("SELECT 1 FROM decisions WHERE issue=?").get(issue)) {
+      if (route === "decision/read") return json(res, { answer: null, legacyUnassigned: true });
+      fail(409, "An older answer needs owner reconciliation before this decision can resume.");
+    }
     const row = db
-      .prepare("SELECT answer FROM decisions WHERE issue=?")
-      .get(issue);
+      .prepare("SELECT answer,content,delivery_started,marker_seen,claim_version,evidence_pending FROM scoped_decisions WHERE environment_id=? AND issue=?")
+      .get(expected, issue);
     if (route === "decision/read")
-      return json(res, { answer: row?.answer ?? null });
+      return json(res, { answer: row?.answer ?? null, content: row?.content ?? null, deliveryStarted: Boolean(row?.delivery_started), markerSeen: Boolean(row?.marker_seen || row?.evidence_pending) });
     if (route === "decision/release" && typeof input.lease === "string") {
       db.prepare(
-        "UPDATE decisions SET lease=NULL,deadline=NULL WHERE issue=? AND lease=?",
-      ).run(issue, input.lease);
+        "UPDATE scoped_decisions SET lease=NULL,deadline=NULL WHERE environment_id=? AND issue=? AND lease=?",
+      ).run(expected, issue, input.lease);
       return json(res, { released: true });
+    }
+    if (route === "decision/start" && typeof input.lease === "string" && typeof input.content === "string") {
+      const started = db.prepare("UPDATE scoped_decisions SET delivery_started=1 WHERE environment_id=? AND issue=? AND lease=? AND content=? AND deadline>?")
+        .run(expected, issue, input.lease, input.content, Date.now());
+      if (!started.changes) fail(409, "Decision claim changed or expired. Review it again.");
+      return json(res, { started: true });
+    }
+    if (route === "decision/observe" && typeof input.lease === "string" && typeof input.content === "string") {
+      const seen = db.prepare("UPDATE scoped_decisions SET marker_seen=1,evidence_pending=0 WHERE environment_id=? AND issue=? AND lease=? AND content=? AND deadline>?")
+        .run(expected, issue, input.lease, input.content, Date.now());
+      if (!seen.changes) fail(409, "Decision claim changed or expired. Review it again.");
+      return json(res, { observed: true });
+    }
+    if (route === "decision/clear-uncertainty" && typeof input.lease === "string" && typeof input.content === "string") {
+      const cleared = db.prepare("UPDATE scoped_decisions SET evidence_pending=0 WHERE environment_id=? AND issue=? AND lease=? AND content=? AND deadline>? AND delivery_started=0 AND marker_seen=0")
+        .run(expected, issue, input.lease, input.content, Date.now());
+      if (!cleared.changes) fail(409, "Decision evidence cannot be cleared. Review it again.");
+      return json(res, { cleared: true });
     }
     if (route !== "decision/claim") fail(404, "Unknown decision operation.");
     const answer = input.answer;
     if (typeof answer !== "string" || !answer.trim())
       fail(400, "Enter an answer.");
+    const content = input.content;
+    if (typeof content !== "string" || !/^sha256:[0-9a-f]{64}$/.test(content))
+      fail(400, "Review the current decision before answering.");
+    if (typeof input.markerObserved !== "boolean") fail(400, "Review the answer history before claiming.");
     const lease = randomUUID(),
       now = Date.now();
-    const claimed = db
+    let claimed, prior;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      prior = db.prepare("SELECT answer,content,delivery_started,marker_seen,claim_version,evidence_pending FROM scoped_decisions WHERE environment_id=? AND issue=?").get(expected, issue);
+      claimed = db
       .prepare(
-        `INSERT INTO decisions(issue,answer,lease,deadline) VALUES(?,?,?,?)
-      ON CONFLICT(issue) DO UPDATE SET lease=excluded.lease,deadline=excluded.deadline
-      WHERE decisions.answer=excluded.answer AND (decisions.lease IS NULL OR decisions.deadline<=?)`,
+        `INSERT INTO scoped_decisions(environment_id,issue,answer,lease,deadline,content,delivery_started,marker_seen,claim_version,evidence_pending) VALUES(?,?,?,?,?,?,0,?,1,1)
+      ON CONFLICT(environment_id,issue) DO UPDATE SET answer=excluded.answer,lease=excluded.lease,deadline=excluded.deadline,
+        marker_seen=CASE WHEN scoped_decisions.content=excluded.content THEN MAX(scoped_decisions.marker_seen,excluded.marker_seen) ELSE excluded.marker_seen END,
+        content=excluded.content,claim_version=scoped_decisions.claim_version+1,evidence_pending=1
+      WHERE (scoped_decisions.lease IS NULL OR scoped_decisions.deadline<=?) AND
+        ((scoped_decisions.content=excluded.content AND scoped_decisions.answer=excluded.answer) OR
+         (scoped_decisions.content IS NOT NULL AND scoped_decisions.content<>excluded.content AND scoped_decisions.delivery_started=0 AND scoped_decisions.marker_seen=0 AND scoped_decisions.evidence_pending=0))`,
       )
-      .run(issue, answer, lease, now + 120_000, now);
+      .run(expected, issue, answer, lease, now + 120_000, content, Number(input.markerObserved), now);
+      db.exec("COMMIT");
+    } catch (error) { db.exec("ROLLBACK"); throw error; }
     if (!claimed.changes)
       fail(
         409,
@@ -250,35 +451,77 @@ async function api(req, res, route) {
           ? "An answer has already been recorded. Refresh Questions to see it."
           : "This answer is being delivered. Refresh Questions shortly.",
       );
-    return json(res, { lease });
+    return json(res, { lease, priorStarted: Boolean(prior?.delivery_started), priorPending: prior?.content === content && Boolean(prior?.evidence_pending), previousVersion: prior?.claim_version ?? 0,
+      claimVersion: (prior?.claim_version ?? 0) + 1, markerSeen: prior?.content === content ? Boolean(prior?.marker_seen || input.markerObserved) : input.markerObserved });
+  }
+  if (route === "approval/activity") {
+    const { expectedEnvironmentId, projectId, threadId, requestId, approverThreadId, reviewedCard } = input || {};
+    if (![expectedEnvironmentId, projectId, threadId, approverThreadId].every(
+      (id) => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
+    ) || !validApprovalRequestId(requestId) || typeof reviewedCard !== "string" || !/^[a-f0-9]{64}$/.test(reviewedCard))
+      fail(400, "Review the exact approval and select its registered recipient.");
+    return json(res, await deliverApprovalActivity(input, {
+      exchange: (environmentId, requests) => t3SocketRequests(t3, sessionHeaders.cookie, environmentId, requests),
+      readRoles: (environmentId) => activeBindings.all(environmentId),
+    }));
+  }
+  if (route === "role/revoke-approvals") {
+    const { expectedEnvironmentId, project, thread } = input || {};
+    if (![expectedEnvironmentId, project, thread].every((id) => typeof id === "string" && id.trim()))
+      fail(400, "Choose the exact registered Approvals binding.");
+    if ((await descriptor(true)).environmentId !== expectedEnvironmentId)
+      fail(409, "T3 environment changed before role revocation. Retry.");
+    const revoked = db.prepare(`UPDATE bindings SET until=CURRENT_TIMESTAMP
+      WHERE environment_id=? AND project=? AND thread=? AND lower(role)='approvals'
+        AND approval_authority=1 AND until IS NULL`).run(expectedEnvironmentId, project, thread);
+    if (revoked.changes !== 1) fail(409, "The Approvals binding changed. Refresh Projects.");
+    return json(res, { revoked: true });
   }
   if (route === "role") {
     const { project, thread } = input;
+    if (typeof input.expectedEnvironmentId !== "string" || !input.expectedEnvironmentId.trim())
+      fail(400, "The originating T3 environment is required.");
     const role = typeof input.role === "string" ? input.role.trim() : "";
+    const registerApprovals = input.approvalAuthority === true;
+    if (registerApprovals !== isApprovalsRole(role) || (registerApprovals && input.ifVacant))
+      fail(400, "Use explicit Approvals registration for the environment-wide role.");
+    if (input.ifVacant !== undefined && typeof input.ifVacant !== "boolean")
+      fail(400, "Invalid role assignment mode.");
     if (
       ![project, role, thread].every(
         (s) => typeof s === "string" && s.trim().length && s.length < 200,
       )
     )
       fail(400, "Choose a role and a thread.");
-    const r = await fetch(
-      new URL("/api/orchestration/threads/" + encodeURIComponent(thread), t3),
-      {
-        headers: { ...sessionHeaders, "x-t3-orchestration-protocol": "2" },
-        signal: AbortSignal.timeout(6000),
-      },
-    );
-    if (!r.ok) fail(400, "Thread is unavailable.");
-    const record = (await r.json()).projection?.thread;
-    if (!record || record.archivedAt || record.projectId !== project)
+    const environment = await descriptor(true);
+    if (environment.environmentId !== input.expectedEnvironmentId)
+      fail(409, "T3 environment changed before role assignment. Retry.");
+    const { projection, shell: currentShell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId, thread);
+    const record = projection?.thread;
+    if (!record || record.id !== thread || record.archivedAt || record.projectId !== project)
       fail(400, "Choose an active thread in this project.");
+    if ((await descriptor(true)).environmentId !== environment.environmentId)
+      fail(503, "T3 environment changed during role assignment. Retry.");
+    if (!Array.isArray(currentShell.projects) || !Array.isArray(currentShell.threads))
+      fail(503, "T3 project and thread identities are unavailable.");
+    const projects = currentShell.projects.filter((item) => item.id === project);
+    const threads = shellThreads(currentShell).filter((item) => item.id === thread);
+    if (projects.length !== 1 || projects[0].archivedAt || threads.length !== 1 ||
+        threads[0].archivedAt || threads[0].projectId !== project)
+      fail(400, "Choose a unique active project and thread in that project.");
     db.exec("BEGIN IMMEDIATE");
     try {
+      if (input.ifVacant && db.prepare(
+        "SELECT 1 FROM bindings WHERE environment_id=? AND project=? AND lower(role)=lower(?) AND until IS NULL",
+      ).get(environment.environmentId, project, role)) {
+        db.exec("COMMIT");
+        return json(res, { saved: false });
+      }
       const occupied = db
         .prepare(
-          "SELECT project,role FROM bindings WHERE thread=? AND until IS NULL",
+          "SELECT project,role FROM bindings WHERE environment_id=? AND thread=? AND until IS NULL",
         )
-        .get(thread);
+        .get(environment.environmentId, thread);
       if (
         occupied &&
         (occupied.project !== project ||
@@ -289,18 +532,23 @@ async function api(req, res, route) {
         role.toLowerCase() === "vp" &&
         db
           .prepare(
-            "SELECT 1 FROM bindings WHERE lower(role)='vp' AND project<>? AND until IS NULL",
+            "SELECT 1 FROM bindings WHERE environment_id=? AND lower(role)='vp' AND project<>? AND until IS NULL",
           )
-          .get(project)
+          .get(environment.environmentId, project)
       )
         fail(409, "A VP is already assigned in another project.");
+      if (registerApprovals && db.prepare(`SELECT 1 FROM bindings WHERE environment_id=? AND
+          approval_authority=1 AND project<>? AND until IS NULL`).get(environment.environmentId, project))
+        fail(409, "Approvals is already assigned in another project.");
       db.prepare(
-        "UPDATE bindings SET until=CURRENT_TIMESTAMP WHERE project=? AND lower(role)=lower(?) AND until IS NULL",
-      ).run(project, role);
-      db.prepare("INSERT INTO bindings(project,role,thread) VALUES(?,?,?)").run(
+        "UPDATE bindings SET until=CURRENT_TIMESTAMP WHERE environment_id=? AND project=? AND lower(role)=lower(?) AND until IS NULL",
+      ).run(environment.environmentId, project, role);
+      db.prepare("INSERT INTO bindings(environment_id,project,role,thread,approval_authority) VALUES(?,?,?,?,?)").run(
+        environment.environmentId,
         project,
-        role.trim(),
+        registerApprovals ? approvalsRole : role,
         thread,
+        Number(registerApprovals),
       );
       db.exec("COMMIT");
     } catch (error) {

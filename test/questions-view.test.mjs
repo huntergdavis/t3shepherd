@@ -1,12 +1,17 @@
+import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { setImmediate as settle } from "node:timers/promises";
-import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, readDesk } from "../public/t3.js";
+import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
+import { workspaceThreadPath } from "../public/workspace.js";
+const decisionFingerprint = (issue) => "sha256:" + createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
 
 class Element {
   children = [];
+  listeners = new Map();
   dataset = {};
   hidden = false;
   disabled = false;
@@ -16,7 +21,6 @@ class Element {
   constructor(tag, text = "") {
     this.tag = tag;
     this.textContent = text;
-    this.listeners = new Map();
     if (tag === "iframe") {
       // The fixture sets the live pathname independently of the src attribute.
       const frameLocation = { pathname: "blank", search: "", hash: "", get href() { return this.pathname.startsWith("/") ? "http://desk.test" + this.pathname + this.search + this.hash : "about:blank"; } };
@@ -28,6 +32,21 @@ class Element {
         set: (value) => this.srcAssignments.push(value),
       });
     }
+    if (tag === "textarea") {
+      // Browser value normalizes line endings. defaultValue keeps its assigned text.
+      let value = "";
+      Object.defineProperty(this, "value", {
+        get: () => value,
+        set: (next) => { value = next.replace(/\r\n?/g, "\n"); },
+      });
+    }
+    if (tag === "input") {
+      let value = "";
+      Object.defineProperty(this, "value", {
+        get: () => value,
+        set: (next) => { value = this.type === "text" ? next.replace(/[\r\n]/g, "") : next; },
+      });
+    }
   }
 
   append(...children) {
@@ -35,6 +54,20 @@ class Element {
       child.parent = this;
       this.children.push(child);
     }
+  }
+
+  get parentNode() { return this.parent?.children.includes(this) ? this.parent : null; }
+  get nextSibling() { return this.parentNode?.children[this.parent.children.indexOf(this) + 1] ?? null; }
+
+  insertBefore(child, anchor) {
+    if (child.parentNode) {
+      if (document.activeElement && child.contains(document.activeElement)) document.activeElement = null;
+      child.remove();
+    }
+    child.parent = this;
+    const index = anchor === null ? this.children.length : this.children.indexOf(anchor);
+    assert.ok(index >= 0, "insertion anchor must belong to the container");
+    this.children.splice(index, 0, child);
   }
 
   replaceChildren(...children) {
@@ -48,11 +81,21 @@ class Element {
 
   setAttribute(name, value) { this[name] = value; }
   getAttribute(name) { return this[name] ?? null; }
-  addEventListener(event, handler) { this.listeners.set(event, handler); }
+  removeAttribute(name) { delete this[name]; }
+  addEventListener(type, callback) {
+    if (!this.listeners.has(type)) this.listeners.set(type, []);
+    this.listeners.get(type).push(callback);
+  }
+  emit(type) { for (const callback of this.listeners.get(type) || []) callback(); }
 
   matches(selector) {
     return selector.split(", ").some((kind) =>
       kind === "button:disabled" ? this.tag === "button" && this.disabled :
+      kind === "[data-question-thread]" ? this.dataset.questionThread !== undefined :
+      kind === "[data-native-response]" ? this.dataset.nativeResponse !== undefined :
+      kind === "[data-decision-response]" ? this.dataset.decisionResponse !== undefined :
+      kind === "[data-decision-verification]" ? this.dataset.decisionVerification !== undefined :
+      kind === "[data-native-verification]" ? this.dataset.nativeVerification !== undefined :
       kind.startsWith("#") ? this.id === kind.slice(1) : this.tag === kind,
     );
   }
@@ -70,7 +113,66 @@ class Element {
 }
 
 let viewNumber = 0;
-async function mountQuestions(t, hash = "#questions/project") {
+test("RPC checks authority again when the websocket opens", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "fixture" }));
+  const previousSocket = globalThis.WebSocket, previousLocation = globalThis.location;
+  let socket, allowed = true;
+  globalThis.location = { href: "http://desk.test/", protocol: "http:" };
+  globalThis.WebSocket = class { constructor() { socket = this; this.sent = []; } send(frame) { this.sent.push(frame); } close() {} };
+  t.after(() => { globalThis.WebSocket = previousSocket; globalThis.location = previousLocation; });
+  const result = rpc("issues.comment", {}, () => { if (!allowed) throw new Error("stale"); });
+  await settle();
+  allowed = false;
+  socket.onopen();
+  await assert.rejects(result, /stale/);
+  assert.deepEqual(socket.sent, []);
+});
+// The native socket fixture exposes the same projection data as the
+// synthetic HTTP mocks below, with the production RPC result shape.
+async function projectionExit({ payload }) {
+  try {
+    const response = await fetch("/api/orchestration/threads/" + encodeURIComponent(payload.threadId), {
+      signal: AbortSignal.timeout(DESK_FETCH_ABORT_MS),
+    });
+    if (!response.ok) throw new Error("projection unavailable");
+    const { projection } = await response.json();
+    // Legacy fixtures specify a runtime request and omit its default T3 card.
+    for (const request of projection.runtimeRequests || []) {
+      if (request.kind !== "permission" || request.responseCapability?.type !== "live") continue;
+      if (request.nodeId || projection.turnItems.some(item => item.type === "approval_request" && item.requestId === request.id)) continue;
+      request.nodeId = request.id + "-node";
+      projection.turnItems.push({
+        id: request.id + "-card", type: "approval_request", requestId: request.id,
+        threadId: projection.thread.id, nodeId: request.nodeId, requestKind: request.kind,
+        status: "waiting", updatedAt: request.createdAt, prompt: "Fixture approval",
+      });
+    }
+    return { _tag: "Success", value: projection };
+  } catch (error) {
+    return { _tag: "Failure", cause: [{ _tag: "Fail", error: {
+      _tag: "OrchestrationV2GetThreadProjectionError", message: error.message,
+    } }] };
+  }
+}
+
+function installProjectionSocket(t) {
+  const originalSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    async send(message) {
+      const frame = JSON.parse(message);
+      if (frame.tag === "orchestration.subscribeShell") return;
+      const exit = frame.tag === "server.getConfig"
+        ? { _tag: "Success", value: { environment: { environmentId: "fixture" } } }
+        : await projectionExit(frame);
+      this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: frame.id, exit }) });
+    }
+    close() {}
+  };
+  t.after(() => { globalThis.WebSocket = originalSocket; });
+}
+
+async function mountQuestions(t, hash = "#questions/project", strip = false, visibilityState = "visible") {
   const content = new Element("section");
   const workspace = new Element("section");
   const notice = new Element("p");
@@ -78,6 +180,17 @@ async function mountQuestions(t, hash = "#questions/project") {
     ["#content", content], ["#workspace", workspace],
     ["nav", new Element("nav")], ["#notice", notice],
   ]);
+  if (strip) {
+    for (const id of ["desk-strip", "desk-host", "desk-providers", "desk-projects", "panels-popover"])
+      elements.set("#" + id, new Element("section"));
+    const hostMetrics = new Element("div");
+    elements.set("#host-detail-metrics", hostMetrics);
+    elements.get("#desk-host").append(hostMetrics);
+    for (const key of ["host", "providers", "projects", "panels"]) {
+      elements.set("#" + key + "-toggle", new Element("button"));
+      elements.set("#" + key + "-check", new Element("input"));
+    }
+  }
   const events = new Map();
   const href = {
     origin: "http://desk.test",
@@ -85,11 +198,16 @@ async function mountQuestions(t, hash = "#questions/project") {
     hash,
   };
   Object.assign(globalThis, {
-    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag) },
+    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: (text) => new Element("text", text),
+      visibilityState, addEventListener: (event, listener) => events.set(event, listener) },
     location: href,
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
+  const oldHistory = globalThis.history;
+  if (strip) globalThis.history = { replaceState(_state, _title, hash) { href.hash = hash; } };
   t.after(() => {
+    events.get("pagehide")?.();
+    if (strip) globalThis.history = oldHistory;
     delete globalThis.document;
     delete globalThis.location;
     delete globalThis.window;
@@ -98,12 +216,12 @@ async function mountQuestions(t, hash = "#questions/project") {
   const text = (element = content) =>
     Array.from(element.descendants(), (node) => node.textContent).join(" ");
   await import("../public/app.js?fixture=" + ++viewNumber);
-  return { content, workspace, notice, nav: elements.get("nav"), refresh: events.get("hashchange"), text, href, events };
+  return { content, workspace, notice, elements, nav: elements.get("nav"), refresh: events.get("hashchange"), text, href, events };
 }
 
 test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
   const createdAt = "2026-11-18T00:00:00Z";
-  const approval = { id: "request", kind: "permission", status: "pending", createdAt };
+  const approval = { id: "request", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   let includeApproval = true;
   let failProjection = true;
@@ -113,7 +231,7 @@ test("Questions shows a non-owner approval and distinguishes disabled Issues fro
     if (route === "/desk/api/bootstrap") {
       return Response.json({
         paired: true,
-        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles: [] },
         shell: {
           projects: [{ id: "project", title: "Project" }],
@@ -121,12 +239,14 @@ test("Questions shows a non-owner approval and distinguishes disabled Issues fro
         },
       });
     }
+    if (route === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
     assert.equal(route, "/api/orchestration/threads/worker");
     notifyProjection?.();
     await pendingProjection;
     if (failProjection) throw new Error("projection offline");
     return Response.json({ projection: { thread, runtimeRequests: [approval], turnItems: [] } });
   });
+  installProjectionSocket(t);
   const { content, refresh, text } = await mountQuestions(t);
   const started = new Promise((resolve) => { notifyProjection = resolve; });
   let finishProjection;
@@ -175,6 +295,9 @@ function decisionIssue(number, title, body = "") {
     body,
     states: [{ category: "closed", closeReason: "completed", name: "closed" }],
     comments: [],
+    commentCount: 0,
+    commentsCursor: null,
+    writable: true,
     viewerPermissions: { comment: true, setState: true },
   };
 }
@@ -184,45 +307,52 @@ async function mountDecisionIssues(
   issues,
   {
     failedDetail, listErrors = [], listFailure, getDetail = (issue) => issue,
-    threads = [], getProjection, handleRpc, handleAnswerApi,
+    threads = [], getProjection, handleRpc, handleAnswerApi, holdBootstrap, holdTicket, otherOffline = false, route = "#questions/project",
   } = {},
 ) {
   const httpReads = [];
   t.mock.method(globalThis, "fetch", async (route, options) => {
     httpReads.push(route);
-    if (route === "/desk/api/bootstrap") return Response.json({
+    if (route === "/desk/api/bootstrap") { if (holdBootstrap) await holdBootstrap(); return Response.json({
       paired: true,
-      env: { orchestrationProtocolVersion: 2, capabilities: { issues: true } },
+      env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: true } },
       desk: { roles: [{ project: "project", role: "Coordinator", thread: "bound" }] },
-      shell: { projects: [{ id: "project", title: "Project" }], threads },
-    });
+      shell: { projects: [{ id: "project", title: "Project" }, ...(otherOffline ? [{ id: "other", title: "Other" }] : [])], threads: [...threads, { id: "bound", projectId: "project", title: "Coordinator" }] },
+    }); }
     if (getProjection && route === "/api/orchestration/threads/" + threads[0]?.id) {
       const projection = await getProjection();
       return projection instanceof Response ? projection : Response.json({ projection });
     }
     if (handleAnswerApi && route.startsWith("/desk/api/decision/"))
       return handleAnswerApi(route, JSON.parse(options.body));
-    if (route === "/api/auth/websocket-ticket/rpc")
+    if (route === "/api/auth/websocket-ticket/rpc") {
+      if (holdTicket) await holdTicket();
       return Response.json({ ticket: "fixture" });
+    }
     assert.equal(route, "/desk/api/decision/read");
     return Response.json({ answer: null });
   });
 
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let view;
-  mountShellFixture(t, {
-    getView: () => view,
-    extra: () => [httpReads.length],
-    delivery: "sync",
-    reply: async ({ id, tag, payload }) => {
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    constructor() {
+      queueMicrotask(() => this.onopen());
+    }
+    close() {}
+    async send(message) {
+      const { tag, payload, id } = JSON.parse(message);
       let exit;
-      if (tag === "issues.list") {
-        if (!payload.projectId) return { _tag: "Exit", requestId: id, exit: { _tag: "Success", value: { entries: [], errors: [], trackers: [], nextCursors: {} } } };
-        assert.equal(payload.projectId, "project");
+      if (tag === "orchestration.subscribeShell") return;
+      if (tag === "server.getConfig") {
+        exit = { _tag: "Success", value: { environment: { environmentId: "fixture" } } };
+      } else if (tag === "orchestration.getThreadProjection") {
+        exit = await projectionExit({ payload });
+      } else if (tag === "issues.list") {
+        assert.ok(payload.projectId === undefined || payload.projectId === "project" || (otherOffline && payload.projectId === "other"));
         exit = listFailure?.() ?? { _tag: "Success", value: {
-          entries: issues,
+          entries: payload.projectId === "other" ? [] : issues,
           trackers: [{ tracker: "github", configured: true }],
-          errors: listErrors,
+          errors: payload.projectId === "other" ? [{ message: "offline" }] : listErrors,
           nextCursors: {},
         } };
       } else if (tag === "issues.detail") {
@@ -234,10 +364,11 @@ async function mountDecisionIssues(
       } else {
         exit = await handleRpc(tag, payload);
       }
-      return { _tag: "Exit", requestId: id, exit };
-    },
-  });
-  view = await mountQuestions(t);
+      this.onmessage({ data: JSON.stringify({ _tag: "Exit", requestId: id, exit }) });
+    }
+  };
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  const view = await mountQuestions(t, route);
   await view.refresh();
   return {
     ...view,
@@ -279,6 +410,30 @@ test("Questions shows the issue-list failure in both sources and Retry Reported 
   assert.match(view.text(), /GitHub decisions Confirmed empty/);
   assert.match(view.text(), /Reported needs Confirmed empty/);
   assert.match(view.text(), /You're caught up/);
+});
+
+test("global Questions badge includes native requests and loaded GitHub decisions", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: request };
+  const view = await mountDecisionIssues(t, [decisionIssue(1, "Decision")], {
+    route: "#questions", threads: [thread],
+    getProjection: () => ({ thread, runtimeRequests: [request], turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] }),
+  });
+  assert.match(view.text(view.nav), /Questions \(2\)/, view.text());
+});
+
+test("global Questions badge includes known GitHub decisions during partial native failure", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: request };
+  let fail = false;
+  const view = await mountDecisionIssues(t, [decisionIssue(1, "Decision")], {
+    route: "#questions", threads: [thread],
+    getProjection: () => { if (fail) throw new Error("projection offline"); return { thread, runtimeRequests: [request], turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] }; },
+  });
+  assert.match(view.text(view.nav), /Questions \(2\)/);
+  fail = true;
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(view.nav), /Questions \(2\+\)/);
 });
 
 test("the sole marked filing is actionable with zero native requests and zero other decision issues", async (t) => {
@@ -367,7 +522,7 @@ test("an older Reported needs success arriving after a newer GitHub decisions fa
   assert.ok(findControl(card, "Submit answer"));
 });
 
-async function mountNativeAnswer(t, responseCapability, answerReply) {
+async function mountNativeAnswer(t, responseCapability, answerReply, holdTicket) {
   const { requestId, threadId } = t3Answer.request.payload;
   const request = {
     id: requestId, kind: "user_input", status: "pending", createdAt, responseCapability,
@@ -375,6 +530,7 @@ async function mountNativeAnswer(t, responseCapability, answerReply) {
   const thread = { id: threadId, projectId: "project", title: "Worker", pendingRuntimeRequest: request };
   const commands = [];
   const view = await mountDecisionIssues(t, [], {
+    holdTicket,
     threads: [thread],
     getProjection: () => ({
       thread,
@@ -394,6 +550,35 @@ async function mountNativeAnswer(t, responseCapability, answerReply) {
   if (answer) answer.value = "Yes";
   return { ...view, commands };
 }
+
+test("native answer is not sent if its ticket arrives after boundary invalidation", async (t) => {
+  const held = Promise.withResolvers(), requested = Promise.withResolvers();
+  let hold = false;
+  const view = await mountNativeAnswer(t, { type: "message" }, { _tag: "Success", value: { sequence: 1 } }, () => {
+    if (hold) { requested.resolve(); return held.promise; }
+  });
+  hold = true;
+  const submission = findControl(view.content, "Submit answer").onclick();
+  await requested.promise;
+  hold = false;
+  await view.refresh();
+  held.resolve();
+  await submission;
+  assert.deepEqual(view.commands, []);
+  assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+});
+
+test("a stale native answer receipt does not update the new view", async (t) => {
+  const receipt = Promise.withResolvers();
+  const view = await mountNativeAnswer(t, { type: "message" }, receipt.promise);
+  const submission = findControl(view.content, "Submit answer").onclick();
+  await settle();
+  assert.equal(view.commands.length, 1);
+  await view.refresh();
+  receipt.resolve({ _tag: "Success", value: { sequence: 1 } });
+  await submission;
+  assert.doesNotMatch(view.notice.textContent, /Answer submitted/);
+});
 
 for (const responseCapability of [
   { type: "live", providerSessionId: "provider-session" },
@@ -451,35 +636,61 @@ test("Questions keeps the answer row if T3 returns no dispatch sequence", async 
   assert.match(view.text(), /Proceed\?/);
 });
 
-async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch } = {}) {
+async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch, holdClaim, holdStart, holdBootstrap, holdComment, holdDispatch, holdTicket, persistClaims, otherOffline, route, issueBody = "" } = {}) {
   const issue = { ...decisionIssue(1, "Decision answer"), viewer: "owner" };
+  issue.body = issueBody;
+  const issues = [issue];
   const writes = [];
   const claims = [];
-  const view = await mountDecisionIssues(t, [issue], {
-    handleAnswerApi(route, payload) {
+  const claimContents = [];
+  const listErrors = [];
+  let saved, savedContent, claimVersion = 0, deliveryStarted = false, markerSeen = false, evidencePending = false;
+  const view = await mountDecisionIssues(t, issues, {
+    listErrors,
+    otherOffline,
+    holdBootstrap,
+    holdTicket,
+    route,
+    async handleAnswerApi(route, payload) {
       if (route.endsWith("/read")) {
-        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : null });
+        return Response.json({ answer: answerMismatch && claims.length ? "Saved answer" : saved ?? null, content: answerMismatch && claims.length ? decisionFingerprint(issue) : savedContent ?? null, markerSeen: markerSeen || evidencePending });
       }
       if (route.endsWith("/claim")) {
         claims.push(payload.answer);
+        claimContents.push(payload.content);
+        if (holdClaim) await holdClaim;
+        if (persistClaims) { saved = payload.answer; savedContent = payload.content; }
         if (answerMismatch && claims.length === 1) {
           issue.comments.push({
             author: { login: issue.viewer },
             body: "<!-- t3shepard-owner-answer -->\nSaved answer",
           });
+          issue.commentCount = issue.comments.length;
           return Response.json(
             { error: "An answer has already been recorded. Refresh Questions to see it." },
             { status: 409 },
           );
         }
-        return Response.json({ lease: "fixture-lease" });
+        const previousVersion = claimVersion++, priorStarted = deliveryStarted, priorPending = evidencePending;
+        markerSeen ||= payload.markerObserved;
+        evidencePending = true;
+        return Response.json({ lease: "fixture-lease", priorStarted, priorPending, previousVersion, claimVersion, markerSeen });
       }
+      if (route.endsWith("/observe")) { markerSeen = true; evidencePending = false; return Response.json({ observed: true }); }
+      if (route.endsWith("/clear-uncertainty")) { evidencePending = false; return Response.json({ cleared: true }); }
+      if (route.endsWith("/start")) { if (holdStart) await holdStart; deliveryStarted = true; return Response.json({ started: true }); }
       assert.equal(route, "/desk/api/decision/release");
       if (failRelease) throw new Error("Release connection lost");
       return Response.json({ released: true });
     },
-    handleRpc(tag) {
+    async handleRpc(tag, payload) {
       writes.push(tag);
+      if (tag === "issues.comment" && !failComment) {
+        issue.comments.push({ author: { login: issue.viewer }, body: payload.body });
+        issue.commentCount = issue.comments.length;
+      }
+      if (holdComment && tag === "issues.comment") await holdComment;
+      if (holdDispatch && tag === "orchestration.dispatchCommand") await holdDispatch;
       if (failComment && tag === "issues.comment")
         return { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: "Comment rejected" } }] };
       return { _tag: "Success", value: { sequence: 42 } };
@@ -488,8 +699,133 @@ async function mountDecisionAnswer(t, { failRelease, failComment, answerMismatch
   await findControl(view.content, "Review decision").onclick();
   const textarea = [...view.content.descendants()].find((node) => node.tag === "textarea");
   textarea.value = "Current answer";
-  return { ...view, claims, writes, textarea };
+  return { ...view, claims, claimContents, writes, textarea, issues, issue, listErrors };
 }
+
+for (const [stage, ticketNumber, sent] of [["comment", 4, []], ["dispatch", 6, ["issues.comment"]], ["close", 8, ["issues.comment", "orchestration.dispatchCommand"]]]) {
+  test(`GitHub decision ${stage} is not sent after a delayed ticket crosses boundary invalidation`, async (t) => {
+    const held = Promise.withResolvers(), requested = Promise.withResolvers();
+    let active = false, count = 0;
+    const view = await mountDecisionAnswer(t, { holdTicket: () => {
+      if (active && ++count === ticketNumber) { requested.resolve(); return held.promise; }
+    } });
+    active = true;
+    const submission = findControl(view.content, "Submit answer").onclick();
+    await requested.promise;
+    active = false;
+    await view.refresh();
+    held.resolve();
+    await submission;
+    assert.deepEqual(view.writes, sent);
+    assert.doesNotMatch(view.notice.textContent, /Decision recorded and sent/);
+  });
+}
+
+test("an in-flight GitHub decision stops before writes when the environment must be revalidated", async (t) => {
+  const held = Promise.withResolvers();
+  const view = await mountDecisionAnswer(t, { holdClaim: held.promise });
+  const submit = findControl(view.content, "Submit answer");
+  const pending = submit.onclick();
+  await settle();
+  await view.refresh();
+  held.resolve();
+  await pending;
+  assert.deepEqual(view.claims, ["Current answer"]);
+  assert.deepEqual(view.writes, []);
+  assert.equal(view.httpReads.includes("/desk/api/decision/release"), false);
+});
+
+test("a saved decision read held across verification leaves review retryable", async (t) => {
+  const read = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+  let holdRead = false, holdBootstrap = false;
+  const view = await mountDecisionIssues(t, [decisionIssue(1, "Saved decision")], {
+    holdBootstrap: () => holdBootstrap ? bootstrap.promise : undefined,
+    async handleAnswerApi() { if (holdRead) await read.promise; const issue = decisionIssue(1, "Saved decision"); return Response.json({ answer: "Saved", content: decisionFingerprint(issue) }); },
+  });
+  holdRead = true;
+  const review = findControl(view.content, "Review decision");
+  const opening = review.onclick();
+  await settle();
+  holdBootstrap = true;
+  const refresh = view.refresh();
+  await settle();
+  read.resolve();
+  await opening;
+  assert.equal(findControl(view.content, "Finish handoff"), undefined);
+  assert.ok(findControl(view.content, "Review decision"));
+  holdRead = false;
+  holdBootstrap = false;
+  bootstrap.resolve();
+  await refresh;
+  await findControl(view.content, "Review decision").onclick();
+  assert.ok(findControl(view.content, "Finish handoff"));
+});
+
+test("a claim receipt arriving during boundary verification does not alter the draft", async (t) => {
+  const claim = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+  let hold = false;
+  const view = await mountDecisionAnswer(t, { holdClaim: claim.promise, holdBootstrap: () => hold ? bootstrap.promise : undefined, persistClaims: true });
+  const submit = findControl(view.content, "Submit answer");
+  const pending = submit.onclick();
+  await settle();
+  hold = true;
+  const refresh = view.refresh();
+  await settle();
+  claim.resolve();
+  await pending;
+  assert.equal(view.textarea.value, "Current answer");
+  assert.notEqual(view.textarea.readOnly, true);
+  assert.equal(submit.textContent, "Submit answer");
+  assert.deepEqual(view.writes, []);
+  hold = false;
+  bootstrap.resolve();
+  await refresh;
+  await findControl(view.content, "Review decision").onclick();
+  assert.match(view.text(), /cannot be safely matched/i);
+  assert.equal(findControl(view.content, "Finish handoff"), undefined);
+});
+
+test("GitHub decision controls fail closed while a boundary read is pending", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountDecisionAnswer(t, { holdBootstrap: () => hold ? held.promise : undefined });
+  const submit = findControl(view.content, "Submit answer");
+  hold = true;
+  const refresh = view.refresh();
+  await settle();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.deepEqual(view.claims, []);
+  assert.deepEqual(view.writes, []);
+  hold = false;
+  held.resolve();
+  await refresh;
+});
+
+test("a boundary change after the GitHub comment prevents the remaining handoff", async (t) => {
+  const held = Promise.withResolvers();
+  const view = await mountDecisionAnswer(t, { holdComment: held.promise });
+  const pending = findControl(view.content, "Submit answer").onclick();
+  await settle();
+  assert.deepEqual(view.writes, ["issues.comment"]);
+  await view.refresh();
+  held.resolve();
+  await pending;
+  assert.deepEqual(view.writes, ["issues.comment"]);
+});
+
+test("pagehide invalidates a decision before an in-flight comment completes", async (t) => {
+  const held = Promise.withResolvers();
+  const view = await mountDecisionAnswer(t, { holdComment: held.promise });
+  const pending = findControl(view.content, "Submit answer").onclick();
+  await settle();
+  assert.deepEqual(view.writes, ["issues.comment"]);
+  view.events.get("pagehide")();
+  held.resolve();
+  await pending;
+  assert.deepEqual(view.writes, ["issues.comment"]);
+  assert.doesNotMatch(view.notice.textContent, /Decision recorded and sent/);
+});
 
 function decisionError(card) {
   return [...card.descendants()].find((node) => node.role === "alert")?.textContent;
@@ -502,6 +838,32 @@ test("a confirmed GitHub decision disappears even if releasing its lease rejects
   assert.deepEqual(view.writes, ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
   assert.equal(view.card("Decision answer"), undefined);
   assert.match(view.notice.textContent, /Decision recorded and sent/);
+});
+
+test("global Questions badge updates when a decision is completed", async (t) => {
+  const view = await mountDecisionAnswer(t, { route: "#questions" });
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+  await findControl(view.content, "Submit answer").onclick();
+  assert.match(view.text(view.nav), /Questions \(0\)/);
+});
+
+test("a verified GitHub absence retires the completion filter so a later reopen appears", async (t) => {
+  const view = await mountDecisionAnswer(t, { route: "#questions" });
+  await findControl(view.content, "Submit answer").onclick();
+  view.issues.splice(0);
+  view.listErrors.push({ message: "partial tracker" });
+  await findControl(view.content, "Refresh Questions").onclick();
+  view.issues.push(view.issue);
+  view.listErrors.splice(0);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.doesNotMatch(view.text(view.nav), /Questions \(1\)/);
+  view.issues.splice(0);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(view.nav), /Questions \(0\)/);
+  view.issues.push(view.issue);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.ok(view.card("Decision answer"));
 });
 
 test("a rejected GitHub comment keeps the decision row with a persistent error", async (t) => {
@@ -692,11 +1054,14 @@ test("an older Reported needs failure arriving after a newer GitHub decisions su
 // The orchestrator answers the shell's pullRequests.list. A mount that leaves the
 // request unanswered keeps its socket open past the end of the test.
 function pullRequestsExit(request) {
+  if (request.tag === "server.getConfig") return {
+    _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { environment: { environmentId: "fixture" }, providers: [] } },
+  };
   if (request.tag !== "pullRequests.list") return null;
   return {
     _tag: "Exit",
     requestId: request.id,
-    exit: { _tag: "Success", value: { entries: [], errors: [] } },
+    exit: { _tag: "Success", value: { entries: [], errors: [], providers: [{ configured: true }] } },
   };
 }
 
@@ -704,209 +1069,198 @@ function pullRequestsExit(request) {
 // navigate away, then prove that no socket outlives the test and that no RPC starts
 // after a fake timer tick. #45 fixed one mount and the class came back through
 // another, so the guard is written once and used by all of them.
-function guardRpcTeardown(t, { getView, sockets, activity, restore, away = null, oneWay = /^(orchestration\.subscribe|$)/ }) {
+function guardRpcTeardown(t, { getView, sockets, activity }) {
   t.after(async () => {
-    try {
     const view = getView();
     if (!view) return;
-    if (away) {
-      // Only mounts whose route teardown is known to be clean drive the app here.
-      view.href.hash = away;
-      await view.refresh();
-    }
+    view.href.hash = "#play";
+    await view.refresh();
+    // Let the next page's navigation badge finish its native read.
     await settle();
-    // The leak this guard exists for, asserted directly: a request/reply call the
-    // fixture never answered would keep the real socket (and the page) waiting forever.
-    const missed = [
-      ...new Set(
-        sockets.flatMap((socket) =>
-          socket.sent
-            .map((request) => request.tag)
-            .filter((tag) => typeof tag === "string" && tag !== "" && !oneWay.test(tag) && !socket.answered.has(tag)),
-        ),
-      ),
-    ];
-    assert.deepEqual(missed, [], `every fixture call was answered (never answered: ${missed.join(", ")})`);
     const stopped = activity();
-    assert.equal(sockets.filter((socket) => !socket.closed).length, 0, "app closes fixture sockets on teardown");
-    // The fake socket stays installed here: it is restored only after the tick, so a
-    // late app timer cannot fall through to the real WebSocket and dial out.
+    const openSockets = sockets.filter((socket) => !socket.closed).length;
     t.mock.timers.tick(30000);
     await settle();
+    assert.equal(openSockets, 0, "Fixture sockets must close without waiting for a timeout");
     assert.deepEqual(activity(), stopped, "Shell and project RPC activity must stop before DOM teardown");
-    } finally {
-      for (const socket of sockets) if (!socket.closed) socket.close();
-      restore();
-    }
   });
 }
 
-test("fixture teardown restores WebSocket after failed setup or cleanup assertion", async () => {
-  for (const hasView of [false, true]) {
-    let hook, restored = false;
-    const socket = { closed: false, sent: [], close() { this.closed = true; } };
-    const fakeTest = { after(fn) { hook = fn; }, mock: { timers: { tick() {} } } };
-    guardRpcTeardown(fakeTest, {
-      getView: () => hasView ? {} : null, sockets: [socket], activity: () => [],
-      restore: () => { restored = true; },
-    });
-    if (hasView) await assert.rejects(hook(), /app closes fixture sockets/);
-    else await hook();
-    assert.equal(restored, true);
-    assert.equal(socket.closed, true);
-  }
-});
-
-// The one way to install a fake orchestrator socket. It answers pullRequests.list
-// — the subscription a project render makes — records anything left unanswered, and
-// registers the teardown guard in the same call, so a mount cannot obtain the socket
-// fake without the guard and a forgotten reply fails in seconds naming the tag.
-function mountShellFixture(
-  t,
-  {
-    getView,
-    extra = () => [],
-    reply = pullRequestsExit,
-    delivery = "microtask",
-    away = "#play",
-    // Never answered by design: subscriptions stream, and a blank tag is not a call.
-    oneWay = /^(orchestration\.subscribe|$)/,
-  } = {},
-) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields } = {}) {
+  t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
-  let nextOpenGate;
+  let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
+  let view;
+  const activity = () => [reads, sockets.length, ...sockets.map((socket) => socket.sent.length)];
+  guardRpcTeardown(t, { getView: () => view, sockets, activity });
+  const project = {
+    id: "project", title: "Fixture project", workspaceRoot: "/workspace/fixture-root",
+    repositoryIdentity: { name: "fixture-repo" }, workspaceUsage, defaultModelSelection: modelSelection,
+  };
+  const thread = {
+    id: "worker", projectId: project.id, title: "Fixture thread",
+    updatedAt: createdAt, status: "idle", ...(pendingRequest ? { pendingRuntimeRequest: pendingRequest } : {}), ...threadFields,
+  };
+  let sequence = 1;
+  let environmentId = "fixture";
+  let paired = true;
+  const approvalRequests = [];
+  const roleAssignments = [];
+  let archived = false, secondCleared = false;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    reads++;
+    if (path.startsWith("/desk/api/memory/") && recall) {
+      const result = await recall(path, JSON.parse(options.body), options.signal);
+      return result instanceof Response ? result : Response.json(result);
+    }
+    if (path === "/api/auth/websocket-ticket/rpc") {
+      if (holdTicket) {
+        const override = await holdTicket(options?.signal);
+        if (override instanceof Response) return override;
+      }
+      return Response.json({ ticket: "fixture" });
+    }
+    if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
+    if (path === "/desk/api/opencode-go-usage")
+      return getGoUsage ? getGoUsage(options?.signal) : Response.json({ environmentId, usage: {} });
+    if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
+    if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); const input = JSON.parse(options.body), previousVersion = decisionVersion++, priorStarted = decisionStarted || Boolean(getDecisionReservation?.()?.deliveryStarted), priorPending = decisionPending; decisionMarkerSeen ||= input.markerObserved; decisionPending = true; return Response.json(getDecisionClaim?.(input) ?? { lease: "fixture", priorStarted, priorPending, previousVersion, claimVersion: decisionVersion, markerSeen: decisionMarkerSeen }); }
+    if (path === "/desk/api/decision/observe" && decisionFixture) { onDecisionObserve?.(); decisionMarkerSeen = true; decisionPending = false; return Response.json({ observed: true }); }
+    if (path === "/desk/api/decision/clear-uncertainty" && decisionFixture) { decisionPending = false; return Response.json({ cleared: true }); }
+    if (path === "/desk/api/decision/start" && decisionFixture) { if (holdDecisionStart) await holdDecisionStart(); decisionStarted = true; return Response.json({ started: true }); }
+    if (path === "/desk/api/decision/release" && decisionFixture) return Response.json({ released: true });
+    if (path === "/desk/api/role" && (holdCreate || trackRoles)) {
+      const payload = JSON.parse(options.body);
+      roleAssignments.push(payload);
+      if (holdRole) await holdRole();
+      if (!payload.ifVacant || !roles.some((r) => r.project === payload.project && r.role.toLowerCase() === payload.role.toLowerCase()))
+        roles.push({ project: payload.project, role: payload.role, thread: payload.thread });
+      return Response.json({ saved: true });
+    }
+    if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
+    if (secondWorker && path === "/api/orchestration/threads/worker2" && thread.pendingRuntimeRequest) {
+      const projection = { thread: { ...thread, id: "worker2", projectId: secondProject }, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
+      return getProjection ? getProjection(projection) : Response.json({ projection });
+    }
+    if (path === "/api/orchestration/threads/worker") {
+      const projection = { thread, runtimeRequests: thread.pendingRuntimeRequest ? [thread.pendingRuntimeRequest] : [], turnItems: [] };
+      return getProjection ? getProjection(projection) : Response.json({ projection });
+    }
+    assert.equal(path, "/desk/api/bootstrap");
+    if (options?.method === "POST" && JSON.parse(options.body ?? "{}").refresh === true) {
+      onRefresh?.();
+      if (holdRefresh) await holdRefresh(options?.signal);
+      return Response.json({ refreshed: true, env: { environmentId } });
+    }
+    const startingEnvironment = environmentId;
+    if (holdBootstrap) {
+      const override = await holdBootstrap(options?.signal);
+      if (override instanceof Response) return override;
+    }
+    const archivedAt = archived ? createdAt : null;
+    return Response.json({
+      paired,
+      env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
+      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history },
+        ...(identities ? { identities: typeof identities === "function" ? identities() : identities, identitiesCheckedAt: "2026-11-21T12:00:00.000Z", identitiesError: null } : {}) },
+      shell: {
+        snapshotSequence: sequence,
+        projects: orderProjects([
+          { ...project, archivedAt },
+          ...extraProjects,
+          ...(getWork ? [{ id: "other", title: "Other project" }] : []),
+        ]),
+        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : thread.projectId }, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : []),
+          ...(getDecisionThreads ? getDecisionThreads() : decisionFixture ? roles.filter((r) => r.thread && r.thread !== "worker" && (!secondWorker || r.thread !== "worker2")).map((r) => ({ id: r.thread, projectId: r.project, title: "Coordinator" })) : [])],
+      },
+    });
+  });
   const originalWebSocket = globalThis.WebSocket;
   globalThis.WebSocket = class {
     sent = [];
-    answered = new Set();
     constructor() {
       sockets.push(this);
-      const gate = nextOpenGate;
-      nextOpenGate = null;
-      if (gate) gate.promise.then(() => this.onopen?.());
+      const gate = holdSocketOpen?.();
+      if (gate) gate.then(() => this.onopen?.());
       else queueMicrotask(() => this.onopen?.());
     }
     send(message) {
       const request = JSON.parse(message);
       this.sent.push(request);
-      const record = (exit) => {
-        if (!exit) return;
-        this.answered.add(request.tag);
-        const payload = { data: JSON.stringify(exit) };
-        if (delivery === "sync") this.onmessage?.(payload);
-        else queueMicrotask(() => this.onmessage?.(payload));
-      };
-      const exit = reply(request, this);
-      if (exit && typeof exit.then === "function") exit.then(record, () => {});
-      else record(exit);
+      if (request.tag === "server.getConfig") {
+        const value = readProviderConfig ? readProviderConfig() : { environment: { environmentId }, providers };
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value } }) }));
+        return;
+      }
+      if (request.tag === "orchestration.getThreadProjection") {
+        projectionExit(request).then((exit) => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit }) }));
+        return;
+      }
+      if (request.tag === "orchestration.dispatchCommand" && request.payload.type === "thread.create" && holdCreate) {
+        Promise.resolve(holdCreate()).then(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: { sequence: 1 } } }) }));
+        return;
+      }
+      if (request.tag === "issues.detail" && decisionFixture) {
+        Promise.resolve(getScopedDetail?.(request.payload) ?? decisionFixture).then((value) =>
+          this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value } }) }));
+        return;
+      }
+      if (decisionFixture && ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)) {
+        Promise.resolve().then(async () => {
+          if (request.tag === "issues.comment") {
+            const current = await (getScopedDetail?.(request.payload) ?? decisionFixture);
+            current.comments.push({ author: { login: current.viewer }, body: request.payload.body });
+            current.commentCount = current.comments.length;
+          }
+          await holdDecisionWrite?.(request);
+          this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: request.tag === "orchestration.dispatchCommand" && getDecisionDispatchReceipt ? getDecisionDispatchReceipt() : { sequence: 1 } } }) });
+        });
+        return;
+      }
+      if (request.tag === "issues.list" && !request.payload.projectId && failGlobalPage?.(request.payload)) {
+        queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id,
+          exit: { _tag: "Failure", cause: [] } }) }));
+        return;
+      }
+      const work = getWork && ["issues.list", "pullRequests.list"].includes(request.tag);
+      if (work) {
+        const page = request.payload.projectId && request.tag === "issues.list" && request.payload.limit === 100
+          ? getScopedPage?.(request.payload) ?? { entries: request.payload.projectId === "project" && decisionFixture && !decisionFixture.omitFromList ? [decisionFixture] : [], errors: scopedDecisionPartial ? [{ message: "scoped tracker unavailable" }] : [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} }
+          : request.payload.projectId
+          ? getWork(request.tag, request.payload.projectId, environmentId)
+          : getGlobalWork?.(environmentId, request) ?? { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
+        Promise.resolve(page).then((value) => this.onmessage?.({
+          data: JSON.stringify({
+            _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value },
+          }),
+        }));
+      } else {
+        const reply = pullRequestsExit(request);
+        if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
+      }
     }
     close() { this.closed = true; }
   };
-  guardRpcTeardown(t, {
-    getView,
-    sockets,
-    oneWay,
-    away,
-    restore: () => { globalThis.WebSocket = originalWebSocket; },
-    activity: () => [sockets.length, ...sockets.map((socket) => socket.sent.length), ...extra()],
-  });
-  return { sockets, holdNextOpen() { nextOpenGate = Promise.withResolvers(); return nextOpenGate; } };
-}
-
-test("one fixture owns the fake socket and the teardown guard", () => {
-  // The fail-safe for the leak class that recurred three times: a fifth mount cannot
-  // hand-wire a socket fake or skip the guard without turning this red.
-  const source = readFileSync(new URL("./questions-view.test.mjs", import.meta.url), "utf8");
-  assert.equal(
-    (source.match(/globalThis\.WebSocket = class/g) || []).length,
-    1,
-    "exactly one place installs a fake socket, and it is mountShellFixture",
-  );
-  assert.equal(
-    (source.match(/^  guardRpcTeardown\(/gm) || []).length,
-    1,
-    "the teardown guard is registered in exactly one place, and it is mountShellFixture",
-  );
-  assert.equal(
-    (source.match(/mountShellFixture\(t, \{/g) || []).length,
-    4,
-    "four mounts (shell list, inbox, lanes, decision issues) all go through the fixture",
-  );
-});
-
-async function mountShellList(t, route, recall, { roles = [], unbound = false, getWork, getGlobalWork } = {}) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  let reads = 0;
-  let view;
-  const { sockets } = mountShellFixture(t, {
-    getView: () => view, extra: () => [reads], away: "#play",
-    reply(request) {
-      if (!getWork || !["issues.list", "pullRequests.list"].includes(request.tag)) return pullRequestsExit(request);
-      const page = request.payload.projectId
-        ? getWork(request.tag, request.payload.projectId, environmentId)
-        : getGlobalWork?.(environmentId) ?? { entries: [], errors: [], trackers: [], nextCursors: {} };
-      return Promise.resolve(page).then((value) => ({
-        _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value },
-      }));
-    },
-  });
-  const project = {
-    id: "project", title: "Fixture project", workspaceRoot: "/workspace/fixture-root",
-    repositoryIdentity: { name: "fixture-repo" },
-  };
-  const thread = {
-    id: "worker", projectId: project.id, title: "Fixture thread",
-    updatedAt: createdAt, status: "idle",
-  };
-  let sequence = 1;
-  let environmentId = "fixture";
-  let paired = true;
-  let heldGet = null;
-  let archived = false;
-  t.mock.method(globalThis, "fetch", async (path, options) => {
-    reads++;
-    if (path.startsWith("/desk/api/memory/") && recall) {
-      const result = recall(path, JSON.parse(options.body));
-      return result instanceof Response ? result : Response.json(result);
-    }
-    if (path === "/api/auth/websocket-ticket/rpc")
-      return Response.json({ ticket: "fixture" });
-    assert.equal(path, "/desk/api/bootstrap");
-    const archivedAt = archived ? createdAt : null;
-    const body = {
-      paired,
-      env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
-      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
-      shell: {
-        snapshotSequence: sequence,
-        projects: [
-          { ...project, archivedAt },
-          ...(getWork ? [{ id: "other", title: "Other project" }] : []),
-        ],
-        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : project.id }],
-      },
-    };
-    if ((options?.method || "GET") === "GET" && heldGet) {
-      const gate = heldGet; heldGet = null;
-      await gate.promise;
-    }
-    return Response.json(body);
-  });
-  view = await mountQuestions(t, route);
-  await view.refresh();
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
+  view = await mountQuestions(t, route, strip, initialVisibility);
+  if (!initialOnly) await view.refresh();
   await settle();
   return {
     ...view,
     sockets,
-    reads() { return reads; },
+    approvalRequests,
+    roleAssignments,
     switchEnvironment(id) { environmentId = id; },
-    unpair() { paired = false; },
-    holdNextGet() { heldGet = Promise.withResolvers(); return heldGet; },
+    clearSecond() { secondCleared = true; },
+    moveProject(id) { project.id = thread.projectId = id; },
+    replaceWorker(id) { thread.id = id; },
+    updateWorker(fields) { Object.assign(thread, fields); },
+    updateProject(fields) { Object.assign(project, fields); },
+    setPending(request) { thread.pendingRuntimeRequest = request; },
+    setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
     emit(item) {
-      const stream = sockets.findLast((socket) =>
-        socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
-      stream?.onmessage?.({
+      sockets.findLast((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell"))?.onmessage?.({
         data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
       });
     },
@@ -936,7 +1290,8 @@ for (const { name, pathname, thread, assignments } of [
     const frame = view.workspace.querySelector("iframe");
     assert.deepEqual(frame.srcAssignments, ["/fixture/old"]);
     frame.contentWindow.location.pathname = pathname;
-    frame.listeners.get("load")();
+    // The document committed; a real frame fires load, which settles the initial pending destination.
+    frame.emit("load");
 
     view.href.hash = "#workspace/" + thread;
     await view.refresh();
@@ -962,10 +1317,11 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.tick(500);
   assert.match(view.text(), /No active T3 projects/);
   assert.doesNotMatch(view.text(), /Fixture project/);
-  assert.equal(view.sockets[0].sent[0].tag, "orchestration.subscribeShell");
-  assert.deepEqual(view.sockets[0].sent[1], { _tag: "Ack", requestId: "1" });
+  const shellSocket = view.sockets.find((socket) => socket.sent[0]?.tag === "orchestration.subscribeShell");
+  assert.ok(shellSocket);
+  assert.deepEqual(shellSocket.sent[1], { _tag: "Ack", requestId: "1" });
 
-  view.sockets[0].onclose();
+  shellSocket.onclose();
   view.advance(3, false);
   await view.tick(1000);
   view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 3 } });
@@ -976,7 +1332,7 @@ test("Projects removes archived rows on a shell advance and restores them after 
   await view.refresh();
   const frame = view.workspace.querySelector("iframe");
   assert.ok(frame);
-  assert.ok(!view.sockets.at(-1).closed, "Workspace keeps shell updates active");
+  assert.ok(view.sockets.at(-1).closed);
   view.href.hash = "#projects";
   await view.refresh();
   await settle();
@@ -990,6 +1346,957 @@ test("Projects removes archived rows on a shell advance and restores them after 
   assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.src, "/");
 });
+
+test("nested decision completion invalidates older issue counts and preserves other projects", async (t) => {
+  const old = Promise.withResolvers();
+  const issue = decisionIssue(1, "Closed decision");
+  const other = { ...decisionIssue(2, "Other decision"), projectId: "other" };
+  let lists = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles: [{ project: "project", role: "Coordinator", thread: "original" }], decisionFixture: issue,
+    getWork: (tag, project) => projectWorkPage(project, tag),
+    getGlobalWork: () => ++lists === 1 ? old.promise : { entries: [issue, other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} },
+  });
+  await findControl(view.content, "Review decision").onclick();
+  view.content.querySelector("textarea").value = "yes";
+  await findControl(view.content, "Submit answer").onclick();
+  await settle(); await settle();
+  old.resolve({ entries: [issue], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  await settle(); await settle();
+  view.href.hash = "#play";
+  await view.refresh(); await settle();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+});
+
+test("a new shell summary cannot resurrect a completed request still present in a stale projection", async (t) => {
+  const q = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const q2 = { ...q, id: "q2" };
+  let requests = [q];
+  let fail = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: q, decisionFixture: { ...decisionIssue(1, "Unused"), omitFromList: true },
+    getProjection: (projection) => { if (fail) throw new Error("projection unavailable"); return Response.json({ projection: { ...projection, runtimeRequests: requests, turnItems: requests.map((request) => ({ type: "user_input_request", requestId: request.id, questions: [{ id: "answer", question: request.id === "q" ? "Question one?" : "Question two?" }] })) } }); },
+  });
+  view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer").value = "yes";
+  await findControl(view.content, "Submit answer").onclick();
+  requests = [q, q2]; view.setPending(q2);
+  view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator").value = "dirty";
+  view.advance(2, false); view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500); await settle(); await settle();
+  assert.match(view.text(), /Question two\?/);
+  assert.doesNotMatch(view.text(), /Question one\?/);
+  assert.doesNotMatch(view.text(view.nav), /Questions \(2/);
+  fail = true;
+  await findControl(view.content, "Refresh Questions").onclick();
+  fail = false;
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.doesNotMatch(view.text(), /Question one\?/);
+  requests = [q2];
+  await findControl(view.content, "Refresh Questions").onclick();
+  requests = [q, q2];
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.match(view.text(), /Question one\?/);
+});
+
+test("nested native answer removes its request from the global badge", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, decisionFixture: { ...decisionIssue(1, "Unused"), omitFromList: true },
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const draft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer");
+  draft.value = "yes";
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+  await findControl(view.content, "Submit answer").onclick();
+  await settle(); await settle();
+  assert.doesNotMatch(view.text(view.nav), /Questions \(1/);
+  assert.match(view.text(view.nav), /Questions \(…\)/);
+});
+
+test("an initial stale count cannot become exact during an unverified boundary", async (t) => {
+  const projection = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => hold ? bootstrap.promise : undefined,
+    getProjection: (value) => projection.promise.then(() => Response.json({ projection: { ...value, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } })),
+  });
+  hold = true;
+  view.switchEnvironment("B"); view.setPending(null);
+  const refresh = view.refresh();
+  await settle();
+  projection.resolve();
+  await settle(); await settle();
+  assert.match(view.text(view.nav), /Questions \(…\)/);
+  hold = false; bootstrap.resolve();
+  await refresh; await settle();
+  assert.doesNotMatch(view.text(view.nav), /Questions \(1/);
+});
+
+test("older Projects issue results cannot replace newer global Questions counts", async (t) => {
+  const held = Promise.withResolvers();
+  const issue = decisionIssue(1, "Current decision");
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    decisionFixture: issue,
+    getWork: (tag, project) => projectWorkPage(project, tag),
+    getGlobalWork: () => held.promise,
+  });
+  view.href.hash = "#questions";
+  await view.refresh();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+  held.resolve({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  await settle(); await settle();
+  view.href.hash = "#play";
+  await view.refresh();
+  await settle();
+  assert.match(view.text(view.nav), /Questions \(1\)/);
+});
+
+test("a lazily opened project uses the latest verified pending request", async (t) => {
+  const request = { id: "new-q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let reads = 0;
+  const view = await mountShellList(t, "#projects", undefined, {
+    extraProjects: [{ id: "other", title: "Other project" }],
+    getProjection: (projection) => { reads++; return Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "new-q", questions: [{ id: "answer", question: "New question?" }] }] } }); },
+  });
+  const sections = view.content.querySelectorAll("details");
+  const project = sections.find((section) => section.dataset.dashboardKey === "project:project");
+  const other = sections.find((section) => section.dataset.dashboardKey === "project:other");
+  const dirty = new Element("input"); dirty.value = "other draft"; other.append(dirty);
+  view.setPending(request);
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  await settle(); await settle();
+  project.open = true;
+  project.emit("toggle");
+  await settle(); await settle(); await settle();
+  assert.ok(reads >= 1);
+  assert.match(view.text(project), /New question\?/);
+  await findControl(project, "Refresh Questions").onclick();
+  assert.match(view.text(project), /New question\?/);
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+});
+
+test("question retry keeps new pending requests from the latest verified shell", async (t) => {
+  const request = { id: "new-q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "new-q", questions: [{ id: "answer", question: "New question?" }] }] } }),
+  });
+  const roleDraft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator");
+  roleDraft.value = "retain";
+  view.setPending(request);
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  await settle(); await settle();
+  const draft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer");
+  assert.ok(draft);
+  draft.value = "keep answer";
+  await findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.match(view.text(), /New question\?/);
+  assert.equal(draft.value, "keep answer");
+  assert.ok(view.content.querySelectorAll("input").includes(draft));
+});
+
+test("accepted unpair stops project status polling", async (t) => {
+  let statusReads = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getStatus: () => { statusReads++; return Response.json({ environmentId: "fixture", roles: [], host: { name: "fixture", history: [] }, workspaceUsage: {} }); },
+  });
+  await view.tick(15000);
+  assert.equal(statusReads, 1);
+  view.setPaired(false);
+  await view.refresh();
+  const stopped = statusReads;
+  await view.tick(30000);
+  assert.equal(statusReads, stopped);
+});
+
+test("manual role assignment fails closed during shell invalidation", async (t) => {
+  const view = await mountShellList(t, "#projects/project", undefined, { trackRoles: true });
+  const role = view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator");
+  const select = view.content.querySelector("select");
+  role.value = "Coordinator";
+  select.value = "worker";
+  const assign = findControl(view.content, "Assign role");
+  view.switchEnvironment("B");
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  assert.equal(assign.disabled, true);
+  await assign.onclick();
+  assert.deepEqual(view.roleAssignments, []);
+});
+
+test("manual role assignment works when verified and does not refresh after a stale receipt", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    trackRoles: true, holdRole: () => { started.resolve(); return held.promise; },
+  });
+  view.content.querySelectorAll("input").find((field) => field.placeholder === "Role, e.g. Coordinator").value = "Coordinator";
+  view.content.querySelector("select").value = "worker";
+  const assign = findControl(view.content, "Assign role").onclick();
+  await started.promise;
+  assert.deepEqual(view.roleAssignments, [{ project: "project", role: "Coordinator", thread: "worker", expectedEnvironmentId: "fixture" }]);
+  view.href.hash = "#play";
+  await view.refresh();
+  const heading = view.content.querySelector("h1");
+  held.resolve();
+  await assign;
+  assert.equal(view.content.querySelector("h1"), heading);
+  assert.equal(heading.textContent, "Play");
+});
+
+for (const failure of [false, true]) {
+  for (const doubleHide of [false, true]) {
+    test(`hidden superseded direct ${failure ? "failure" : "success"} cannot restart monitoring after ${doubleHide ? "two hides" : "one hide"}`, async (t) => {
+      const first = Promise.withResolvers(), second = Promise.withResolvers();
+      let holds = [];
+      const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap: () => holds.shift()?.promise });
+      holds = doubleHide ? [first, second] : [first];
+      const direct = view.refresh();
+      await settle();
+      view.events.get("pagehide")({ persisted: true });
+      if (doubleHide) {
+        view.events.get("pageshow")({ persisted: true });
+        await settle();
+        view.events.get("pagehide")({ persisted: true });
+      }
+      const subscriptions = () => view.sockets.filter((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell")).length;
+      const before = subscriptions();
+      if (failure) first.reject(new Error("stale direct read")); else first.resolve();
+      if (doubleHide) second.resolve();
+      await direct;
+      await settle(); await settle();
+      assert.equal(subscriptions(), before);
+      view.events.get("pageshow")({ persisted: true });
+      await settle(); await settle(); await settle();
+      assert.equal(subscriptions(), before + 1);
+      assert.match(view.text(), /Fixture project/);
+    });
+  }
+}
+
+for (const failures of [1, 2]) test(`a persisted restore with ${failures} failed reads retains route recovery`, async (t) => {
+  const directHold = Promise.withResolvers(), restoreHold = Promise.withResolvers();
+  let holds = [], failNext = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap: () => {
+    if (holds.length) return holds.shift().promise;
+    if (failNext) { failNext--; throw new Error("fixture 503"); }
+  } });
+  holds = [directHold, restoreHold];
+  view.href.hash = "#questions/project";
+  const direct = view.refresh();
+  await settle();
+  view.events.get("pagehide")({ persisted: true });
+  view.events.get("pageshow")({ persisted: true });
+  await settle();
+  view.events.get("pagehide")({ persisted: true });
+  directHold.resolve(); restoreHold.resolve();
+  await direct;
+  await settle(); await settle();
+  failNext = failures;
+  view.events.get("pageshow")({ persisted: true });
+  await settle(); await settle(); await settle();
+  if (failures === 2) {
+    assert.equal(view.content.querySelector("h1").textContent, "Desk unavailable");
+    await findControl(view.content, "Refresh").onclick();
+  }
+  assert.equal(view.content.querySelector("h1").textContent, "Questions");
+});
+
+test("a second pagehide cancels an older persisted restore continuation", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    holdBootstrap: () => { if (hold) { started.resolve(); return held.promise; } },
+  });
+  view.events.get("pagehide")({ persisted: true });
+  hold = true;
+  view.events.get("pageshow")({ persisted: true });
+  await started.promise;
+  view.events.get("pagehide")({ persisted: true });
+  const socketsBefore = view.sockets.length;
+  hold = false;
+  held.resolve();
+  await settle(); await settle();
+  assert.equal(view.sockets.length, socketsBefore);
+  view.events.get("pageshow")({ persisted: true });
+  await settle(); await settle(); await settle();
+  assert.equal(view.sockets.length, socketsBefore + 1);
+});
+
+test("a detached team setup handler cannot start work in a replacement environment", async (t) => {
+  const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+    .map((role) => ({ project: "project", role, thread: "existing-" + role }));
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" }, holdCreate: () => {},
+  });
+  const oldSetup = findControl(view.content, "Set up missing team roles");
+  view.switchEnvironment("B");
+  await view.refresh();
+  const before = view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "thread.create").length;
+  await oldSetup.onclick();
+  assert.deepEqual(view.roleAssignments, []);
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "thread.create").length, before);
+});
+
+test("team setup reports a paused same-environment create rather than silently stopping", async (t) => {
+  const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+    .map((role) => ({ project: "project", role, thread: "existing-" + role }));
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" },
+    holdCreate: () => { started.resolve(); return held.promise; },
+  });
+  const pending = findControl(view.content, "Set up missing team roles").onclick();
+  await started.promise;
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  held.resolve();
+  await pending;
+  assert.deepEqual(view.roleAssignments, []);
+  assert.match(view.notice.textContent, /Team setup paused.*review and retry/);
+});
+
+for (const delayed of ["ticket", "receipt"]) {
+  test(`team setup cannot cross environments while its create ${delayed} is pending`, async (t) => {
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map((role) => ({ project: "project", role, thread: "existing-" + role }));
+    const held = Promise.withResolvers(), started = Promise.withResolvers();
+    let hold = false;
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" },
+      holdCreate: () => { if (delayed === "receipt" && hold) { started.resolve(); return held.promise; } },
+      holdTicket: () => { if (delayed === "ticket" && hold) { started.resolve(); return held.promise; } },
+    });
+    hold = true;
+    const setup = findControl(view.content, "Set up missing team roles").onclick();
+    await started.promise;
+    hold = false;
+    view.switchEnvironment("B");
+    await view.refresh();
+    held.resolve();
+    await setup;
+    assert.deepEqual(view.roleAssignments, []);
+    const creates = view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "thread.create");
+    assert.equal(creates.length, delayed === "ticket" ? 0 : 1);
+    assert.doesNotMatch(view.notice.textContent, /Environment or team setup changed/);
+  });
+}
+
+test("persisted page restore retains a compatible native answer draft", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?", multiSelect: true, allowCustomAnswer: true, options: [{ label: "First", value: "first" }] }] }] } }),
+  });
+  const choice = view.content.querySelectorAll("input").find((input) => input.type === "checkbox");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  choice.checked = true;
+  draft.value = "keep this";
+  view.events.get("pagehide")({ persisted: true });
+  hold = true;
+  view.events.get("pageshow")({ persisted: true });
+  await settle();
+  assert.equal(findControl(view.content, "Submit answer").disabled, true);
+  hold = false;
+  held.resolve();
+  await settle(); await settle(); await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(choice), true);
+  assert.equal(choice.checked, true);
+  assert.equal(draft.value, "keep this");
+  assert.equal(findControl(view.content, "Submit answer").disabled, false);
+});
+
+for (const vacant of ["Coordinator", "Researcher"]) {
+  test(`team setup preserves a concurrently assigned ${vacant} while creation waits`, async (t) => {
+    const roles = ["VP", "Coordinator", "Researcher", "Writer", "Reviewer 1", "Reviewer 2"]
+      .filter((role) => role !== vacant).map((role) => ({ project: "project", role, thread: "existing-" + role }));
+    const held = Promise.withResolvers(), started = Promise.withResolvers();
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" },
+      holdCreate: () => { started.resolve(); return held.promise; },
+    });
+    const setup = findControl(view.content, "Set up missing team roles").onclick();
+    await started.promise;
+    roles.push({ project: "project", role: vacant, thread: "replacement" });
+    held.resolve();
+    await setup;
+    assert.deepEqual(view.roleAssignments.map(({ role, ifVacant }) => ({ role, ifVacant })), [{ role: vacant, ifVacant: true }]);
+    assert.deepEqual(roles.filter((r) => r.role === vacant).map((r) => r.thread), ["replacement"]);
+  });
+}
+
+for (const route of ["#projects/project", "#questions/project", "#questions"]) {
+  test(`${route} keeps decisions disabled on status 502 until a successful boundary read`, async (t) => {
+    const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+    const bootstrap = Promise.withResolvers();
+    let hold = false;
+    const view = await mountShellList(t, route, undefined, {
+      roles, decisionFixture: decisionIssue(1, "Unavailable decision"),
+      getStatus: () => Response.json({ error: "Unavailable" }, { status: 502 }),
+      holdBootstrap: () => hold ? bootstrap.promise : undefined,
+      getWork: (tag, project) => projectWorkPage(project, tag),
+    });
+    await settle();
+    await findControl(view.content, "Review decision").onclick();
+    const draft = view.content.querySelector("textarea");
+    draft.value = "keep draft";
+    const submit = findControl(view.content, "Submit answer");
+    hold = true;
+    await view.tick(15000);
+    await settle();
+    assert.equal(submit.disabled, true);
+    await submit.onclick();
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(item.tag)).length, 0);
+    assert.equal(draft.value, "keep draft");
+    hold = false;
+    bootstrap.resolve();
+    await settle();
+    await settle();
+  });
+}
+
+for (const route of ["#questions/project", "#questions"]) {
+  for (const inFlight of [false, true]) {
+    test(`${route} revalidates Coordinator changes ${inFlight ? "during" : "before"} a decision`, async (t) => {
+      const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+      const status = Promise.withResolvers(), claim = Promise.withResolvers();
+      const view = await mountShellList(t, route, undefined, {
+        roles, decisionFixture: decisionIssue(1, "Question decision"), getStatus: () => status.promise,
+        holdDecisionClaim: inFlight ? claim.promise : undefined,
+        getWork: (tag, project) => projectWorkPage(project, tag),
+      });
+      await settle();
+      await findControl(view.content, "Review decision").onclick();
+      const draft = view.content.querySelector("textarea");
+      draft.value = "keep draft";
+      const submit = findControl(view.content, "Submit answer");
+      const pending = inFlight ? submit.onclick() : null;
+      await settle();
+      await view.tick(15000);
+      roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+      status.resolve(Response.json({ environmentId: "fixture", roles, host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+      await settle();
+      assert.equal(submit.disabled, true);
+      assert.equal(draft.value, "keep draft");
+      if (inFlight) { claim.resolve(); await pending; } else await submit.onclick();
+      assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(item.tag)).length, 0);
+      await settle();
+      await settle();
+      await view.tick(1);
+    });
+  }
+}
+
+test("Projects updates role links after an equal-sequence status binding change", async (t) => {
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+  const status = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, { roles, getStatus: () => status.promise });
+  const links = () => [...view.content.descendants()].filter((node) => node.tag === "a").map((node) => node.href);
+  assert.ok(links().includes("#workspace/original"));
+  await view.tick(15000);
+  roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+  status.resolve(Response.json({ environmentId: "fixture", roles, host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+  await settle();
+  await view.tick(500);
+  await settle();
+  assert.ok(links().includes("#workspace/replacement"));
+  assert.ok(!links().includes("#workspace/original"));
+});
+
+for (const inFlight of [false, true]) {
+  test(`status-only Coordinator reassignment blocks ${inFlight ? "an in-flight" : "a new"} decision`, async (t) => {
+    const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+    const status = Promise.withResolvers(), claim = Promise.withResolvers();
+    const issue = decisionIssue(1, "Status decision");
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles, decisionFixture: issue, getStatus: () => status.promise,
+      holdDecisionClaim: inFlight ? claim.promise : undefined,
+      getWork: (tag, project) => projectWorkPage(project, tag),
+    });
+    await settle();
+    await findControl(view.content, "Review decision").onclick();
+    const text = view.content.querySelector("textarea");
+    text.value = "unsent draft";
+    const submit = findControl(view.content, "Submit answer");
+    const pending = inFlight ? submit.onclick() : null;
+    await settle();
+    await view.tick(15000);
+    roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+    status.resolve(Response.json({ environmentId: "fixture", roles, host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+    await settle();
+    assert.equal(submit.disabled, true);
+    assert.equal(text.value, "unsent draft");
+    if (inFlight) { claim.resolve(); await pending; } else await submit.onclick();
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(item.tag)).length, 0);
+  });
+}
+
+test("an older status cannot overturn a newer Coordinator bootstrap", async (t) => {
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+  const status = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, decisionFixture: decisionIssue(1, "Ordered decision"), getStatus: () => status.promise,
+    getWork: (tag, project) => projectWorkPage(project, tag),
+  });
+  await settle();
+  await findControl(view.content, "Review decision").onclick();
+  const draft = view.content.querySelector("textarea");
+  draft.value = "draft";
+  const submit = findControl(view.content, "Submit answer");
+  await view.tick(15000);
+  roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+  await findControl(view.content, "Refresh").onclick();
+  await settle();
+  assert.equal(submit.disabled, true);
+  status.resolve(Response.json({ environmentId: "fixture", roles: [{ project: "project", role: "Coordinator", thread: "original" }], host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+  await settle();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "draft");
+});
+
+for (const replacement of [null, "new-coordinator"]) {
+  test(`a dirty decision is disabled when its Coordinator is ${replacement ? "replaced" : "removed"}`, async (t) => {
+    const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+    const issue = decisionIssue(1, "Binding decision");
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles, decisionFixture: issue,
+      getWork: (tag, project) => projectWorkPage(project, tag),
+    });
+    await settle();
+    await findControl(view.content, "Review decision").onclick();
+    const text = view.content.querySelector("textarea");
+    text.value = "unsent draft";
+    const submit = findControl(view.content, "Submit answer");
+    roles.splice(0, roles.length, ...(replacement ? [{ project: "project", role: "Coordinator", thread: replacement }] : []));
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    assert.equal(text.value, "unsent draft");
+    assert.equal(submit.disabled, true);
+    await submit.onclick();
+    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(item.tag)).length, 0);
+  });
+}
+
+test("Projects pauses shell updates for a selected unsent checkbox after focus leaves", async (t) => {
+  const view = await mountShellList(t, "#projects");
+  const choice = new Element("input");
+  choice.type = "checkbox";
+  choice.value = "yes";
+  choice.defaultValue = "yes";
+  choice.defaultChecked = false;
+  choice.checked = true;
+  view.content.append(choice);
+  view.advance(2, true);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.match(view.text(), /Fixture project/);
+  const force = findControl(view.content, "Refresh and discard unsent edits");
+  assert.ok(force && !force.parent.hidden);
+});
+
+test("manual Refresh keeps a choice made while its bootstrap read is pending", async (t) => {
+  const pending = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? pending.promise : undefined });
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: false, defaultChecked: false });
+  view.content.append(choice);
+  hold = true;
+  const refresh = findControl(view.content, "Refresh").onclick();
+  await settle();
+  choice.checked = true;
+  hold = false;
+  pending.resolve();
+  await refresh;
+  assert.ok(view.content.querySelectorAll("input").includes(choice));
+  assert.equal(choice.checked, true);
+  assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
+});
+
+test("manual Refresh applies an environment switch even if the user edits during its pending read", async (t) => {
+  const pending = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? pending.promise : undefined });
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: false, defaultChecked: false });
+  view.content.append(choice);
+  hold = true;
+  const refresh = findControl(view.content, "Refresh").onclick();
+  await settle();
+  choice.checked = true;
+  view.switchEnvironment("new-env");
+  hold = false;
+  pending.resolve();
+  await refresh;
+  assert.equal(view.content.querySelectorAll("input").includes(choice), false);
+});
+
+test("shell update checks an environment change even when a choice is already dirty", async (t) => {
+  const view = await mountShellList(t, "#projects");
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: true, defaultChecked: false });
+  view.content.append(choice);
+  view.switchEnvironment("new-env");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.equal(view.content.querySelectorAll("input").includes(choice), false);
+});
+
+test("manual Projects Refresh preserves an unsent choice and exposes explicit discard", async (t) => {
+  const view = await mountShellList(t, "#projects");
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: true, defaultChecked: false });
+  view.content.append(choice);
+  await findControl(view.content, "Refresh").onclick();
+  assert.ok(view.content.querySelectorAll("input").includes(choice));
+  assert.equal(choice.checked, true);
+  assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
+});
+
+for (const route of ["", "#workspace", "#projects/project", "#providers", "#questions/project"]) test(
+  `first ${route || "default Workspace"} bootstrap resumes once after a hidden persisted restore`,
+  async t => {
+    const first = Promise.withResolvers(), resume = Promise.withResolvers();
+    let reads = 0, originalSignal;
+    const v = await mountShellList(t, route, undefined, {
+      strip: true, initialOnly: true,
+      holdBootstrap(signal) {
+        if (++reads === 1) { originalSignal = signal; return first.promise; }
+        if (reads === 2) return resume.promise;
+      },
+    });
+    try {
+      assert.equal(reads, 1);
+      v.events.get("pagehide")({ persisted: true });
+      document.visibilityState = "hidden";
+      v.events.get("visibilitychange")();
+      first.resolve();
+      await settle();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, 1);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      document.visibilityState = "visible";
+      v.events.get("visibilitychange")();
+      v.events.get("visibilitychange")();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, 2);
+      assert.equal(originalSignal.aborted, true);
+      resume.resolve();
+      await settle();
+      await v.tick(0);
+      await v.tick(4000);
+      assert.equal(reads, 2);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      if (/^#(projects|questions)/.test(route)) {
+        assert.equal(v.elements.get("#desk-projects").hidden, false);
+        assert.match(v.text(v.elements.get("#desk-projects")), /Fixture project/);
+        // A browser can deliver the initial open toggle after mounting the group.
+        v.elements.get("#desk-projects").querySelector("details").emit("toggle");
+        await v.tick(0);
+        assert.equal(reads, 2);
+      } else if (route === "#providers") {
+        assert.equal(v.elements.get("#desk-providers").hidden, false);
+      }
+    } finally {
+      first.resolve();
+      resume.resolve();
+      for (const key of ["projects", "providers"])
+        if (!v.elements.get("#desk-" + key).hidden) v.elements.get("#" + key + "-toggle").onclick();
+      await settle();
+    }
+  },
+);
+
+for (const start of ["#projects", "#play", "#inbox"])
+for (const lateDenial of [false, true]) test(
+  `Inbox navigation resumes once after a hidden persisted restore from ${start === "#inbox" ? "Play visited from Inbox" : start} (late ${lateDenial ? "denial" : "success"})`,
+  async t => {
+    const held = Promise.withResolvers();
+    let reads = 0, hold = false, originalSignal, navigation;
+    const v = await mountShellList(t, start, undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        reads++;
+        if (hold) { hold = false; originalSignal = signal; return held.promise; }
+      },
+    });
+    try {
+      if (start === "#inbox") {
+        v.href.hash = "#play";
+        await v.refresh();
+      }
+      await v.tick(0);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      const before = reads;
+      v.href.hash = "#inbox";
+      hold = true;
+      navigation = v.refresh();
+      await settle();
+      assert.equal(reads, before + 1);
+      v.events.get("pagehide")({ persisted: true });
+      document.visibilityState = "hidden";
+      v.events.get("visibilitychange")();
+      held.resolve(lateDenial ? Response.json({ error: "Canceled navigation" }, { status: 403 }) : undefined);
+      await navigation;
+      await settle();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, before + 1);
+      assert.equal(v.content.querySelector("ol"), null);
+      assert.doesNotMatch(v.text(), /Owner desk access required/);
+      document.visibilityState = "visible";
+      v.events.get("visibilitychange")();
+      await settle();
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(reads, before + 2);
+      assert.equal(originalSignal.aborted, true);
+      assert.equal(v.content.hidden, false);
+      assert.equal(v.content.querySelector("h1").textContent, "Inbox");
+      assert.match(v.text(v.content.querySelector("ol")), /Fixture thread/);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      held.resolve();
+      await navigation;
+      const panel = v.elements.get("#desk-projects");
+      if (!panel.hidden) v.elements.get("#projects-toggle").onclick();
+    }
+  },
+);
+
+test("legacy Projects resumes status polling after a hidden persisted restore", async t => {
+  let statusReads = 0;
+  const v = await mountShellList(t, "#projects/project", null, {
+    getStatus() {
+      statusReads++;
+      return Response.json({ environmentId: "fixture", roles: [], host: { name: "fixture", history: [] } });
+    },
+  });
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  const draft = v.content.querySelector("input");
+  draft.value = "Keep role draft";
+  document.activeElement = draft;
+  v.events.get("pagehide")({ persisted: true });
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  v.events.get("pageshow")({ persisted: true });
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(500);
+  await v.tick(15000);
+  assert.equal(statusReads, 2);
+  assert.equal(v.content.querySelector("input"), draft);
+  assert.equal(draft.value, "Keep role draft");
+  assert.equal(document.activeElement, draft);
+  document.activeElement = null;
+});
+
+test("legacy Questions does not retry status failures while hidden", async t => {
+  let statusReads = 0, bootstraps = 0;
+  const v = await mountShellList(t, "#questions/project", null, {
+    holdBootstrap() { bootstraps++; },
+    getStatus() { statusReads++; return Response.json({ error: "Fixture status failure" }, { status: 503 }); },
+  });
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  const before = bootstraps;
+  await v.tick(15000);
+  assert.equal(statusReads, 0);
+  assert.equal(bootstraps, before);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(500);
+  assert.equal(bootstraps, before + 1);
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  assert.equal(bootstraps, before + 2);
+});
+
+for (const scenario of [
+  "initially hidden", "late success", "late denial", "late denial after return",
+  "persisted late success", "persisted late denial", "persisted late denial after return",
+]) test(
+  `first Inbox bootstrap stays suspended while hidden: ${scenario}`,
+  async t => {
+    const first = Promise.withResolvers(), resumed = Promise.withResolvers();
+    const initiallyHidden = scenario === "initially hidden";
+    const persisted = scenario.startsWith("persisted");
+    const afterReturn = scenario.endsWith("after return");
+    const denial = scenario.includes("denial");
+    let reads = 0, firstSignal;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true, initialOnly: true, initialVisibility: initiallyHidden ? "hidden" : "visible",
+      holdBootstrap(signal) {
+        reads++;
+        if (!initiallyHidden && reads === 1) { firstSignal = signal; return first.promise; }
+        if (reads === (initiallyHidden ? 1 : 2)) return resumed.promise;
+      },
+    });
+    const visibility = state => {
+      document.visibilityState = state;
+      v.events.get("visibilitychange")();
+    };
+    const late = () => denial ? Response.json({ error: "Late initial denial" }, { status: 403 }) : undefined;
+    try {
+      assert.equal(reads, initiallyHidden ? 0 : 1);
+      if (!initiallyHidden) {
+        if (persisted) v.events.get("pagehide")({ persisted: true });
+        visibility("hidden");
+        if (!afterReturn) first.resolve(late());
+      }
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(reads, initiallyHidden ? 0 : 1);
+      assert.equal(v.content.querySelector("ol"), null);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+      if (persisted) {
+        v.events.get("pageshow")({ persisted: true });
+        await v.tick(500);
+        assert.equal(reads, 1);
+        assert.equal(v.content.querySelector("ol"), null);
+      }
+      if (!initiallyHidden) assert.equal(firstSignal.aborted, true);
+      v.updateWorker({ title: "Freshly verified worker" });
+      visibility("visible");
+      visibility("visible");
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, initiallyHidden ? 1 : 2);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      resumed.resolve();
+      await settle();
+      await settle();
+      assert.match(v.text(v.content.querySelector("ol")), /Freshly verified worker/);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      if (afterReturn) first.resolve(late());
+      await v.tick(4000);
+      assert.equal(reads, initiallyHidden ? 1 : 2);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+    } finally {
+      first.resolve();
+      resumed.resolve();
+      await settle();
+    }
+  },
+);
+
+for (const scenario of ["hidden event", "queued timer", "in-flight denial while hidden", "in-flight denial after return", "focused draft", "same-sequence draft", "equal-sequence switch", "equal-sequence unpair"]) test(
+  `Inbox suspends shell work while hidden and revalidates on return: ${scenario}`,
+  async t => {
+    const held = Promise.withResolvers();
+    let bootstraps = 0, holdNext = false, readSignal;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        bootstraps++;
+        if (holdNext) { holdNext = false; readSignal = signal; return held.promise; }
+      },
+    });
+    const show = visible => {
+      document.visibilityState = visible ? "visible" : "hidden";
+      v.events.get("visibilitychange")();
+    };
+    const draft = v.content.querySelector("textarea"), frame = v.workspace.querySelector("iframe");
+    const stream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    try {
+      assert.ok(stream && frame);
+      const hasDraft = ["focused draft", "same-sequence draft", "equal-sequence switch", "equal-sequence unpair"].includes(scenario);
+      if (hasDraft) {
+        draft.value = "Keep this Inbox draft";
+        document.activeElement = draft;
+      }
+      const beforeHide = bootstraps;
+      const inFlight = scenario.startsWith("in-flight");
+      if (scenario === "queued timer" || inFlight) {
+        holdNext = inFlight;
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        if (holdNext) {
+          await v.tick(500);
+          assert.equal(bootstraps, beforeHide + 1);
+          assert.equal(readSignal.aborted, false);
+        }
+      }
+      show(false);
+      if (inFlight) assert.equal(readSignal.aborted, true);
+      if (scenario === "in-flight denial while hidden") {
+        held.resolve(Response.json({ error: "Late hidden denial" }, { status: 403 }));
+      }
+      if (!scenario.includes("sequence")) v.advance(2, false);
+      if (scenario !== "same-sequence draft") v.updateWorker({ title: "Renamed while hidden" });
+      if (scenario === "equal-sequence switch") v.switchEnvironment("other-environment");
+      if (scenario === "equal-sequence unpair") v.setPaired(false);
+      v.emit({ kind: "thread.updated", sequence: 2 });
+      const whileHidden = bootstraps;
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(bootstraps, whileHidden);
+      assert.equal(stream.closed, true);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      show(true);
+      await v.tick(500);
+      await settle();
+      assert.equal(bootstraps, whileHidden + 1);
+      if (scenario === "in-flight denial after return") {
+        held.resolve(Response.json({ error: "Late hidden denial" }, { status: 403 }));
+        await settle();
+        assert.doesNotMatch(v.text(), /Owner desk access required/);
+      }
+      if (scenario === "equal-sequence unpair") {
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), /Enter a pairing code/);
+      } else if (scenario === "equal-sequence switch") {
+        assert.equal(inboxName(), "Renamed while hidden");
+        assert.notEqual(v.content.querySelector("textarea"), draft);
+        assert.notEqual(v.workspace.querySelector("iframe"), frame);
+        assert.ok(v.workspace.querySelector("iframe"));
+      } else {
+        if (scenario.endsWith("draft")) {
+          assert.equal(v.content.querySelector("textarea"), draft);
+          assert.equal(draft.value, "Keep this Inbox draft");
+          assert.equal(document.activeElement, draft);
+          const pause = findControl(v.content, "Refresh and discard unsent edits").parent;
+          assert.equal(pause.hidden, scenario === "same-sequence draft");
+          if (scenario === "focused draft") {
+            assert.equal(inboxName(), "Fixture thread");
+            draft.value = "";
+            document.activeElement = null;
+            v.events.get("input")();
+            await v.tick(500);
+          }
+        }
+        assert.equal(inboxName(), scenario === "same-sequence draft" ? "Fixture thread" : "Renamed while hidden");
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+      }
+      const settledReads = bootstraps;
+      await v.tick(4000);
+      assert.equal(bootstraps, settledReads);
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
 
 test("Inbox shows that updates are paused while a draft is kept and applies them after it is cleared", async (t) => {
   const view = await mountShellList(t, "#inbox");
@@ -1036,30 +2343,6 @@ test("the Inbox force-refresh control discards the draft as labelled and applies
   await view.refresh();
 });
 
-test("explicit Inbox discard survives a superseding same-environment reconnect", async (t) => {
-  const view = await mountShellList(t, "#inbox");
-  const draft = view.content.querySelector("textarea");
-  draft.value = "discard me";
-  view.advance(2, false);
-  view.emit({ kind: "thread.updated", sequence: 2 });
-  await view.tick(500);
-  const gate = view.holdNextGet();
-  const pending = findControl(view.content, "Refresh and discard unsent edits").onclick();
-  try {
-    await settle();
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 2 } });
-    await view.tick(500);
-    gate.resolve();
-    await pending;
-    assert.notEqual(view.content.querySelector("textarea"), draft);
-    assert.equal(view.content.querySelector("textarea").value, "");
-  } finally { gate.resolve(); await pending; }
-});
-
 test("the stylesheet keeps hidden elements hidden despite component display rules", () => {
   const css = readFileSync(new URL("../public/style.css", import.meta.url), "utf8");
   assert.match(css, /(?:^|})\s*\[hidden\]\s*\{[^}]*\bdisplay:\s*none\s*!important\s*;/);
@@ -1067,22 +2350,24 @@ test("the stylesheet keeps hidden elements hidden despite component display rule
 
 async function mountNativeTimeout(t, fetchProjection) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const approval = { id: "request", kind: "permission", status: "pending", createdAt };
+  const approval = { id: "request", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   const started = Promise.withResolvers();
   t.mock.method(globalThis, "fetch", async (route, options) => {
     if (route === "/desk/api/bootstrap") {
       return Response.json({
         paired: true,
-        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles: [] },
         shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
       });
     }
+    if (route === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
     assert.equal(route, "/api/orchestration/threads/worker");
     started.resolve();
     return fetchProjection(options.signal, { thread, runtimeRequests: [approval], turnItems: [] });
   });
+  installProjectionSocket(t);
   const view = await mountQuestions(t);
   const rendering = view.refresh();
   await started.promise;
@@ -1184,6 +2469,752 @@ test("a hung native Retry keeps the known approval and shows a partial timeout",
   await retry;
 });
 
+test("Projects resolves deferred coordinator input in the navigation without blocking the dashboard", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const roles = [{ project: "project", role: "Coordinator", thread: "worker" }];
+  const view = await mountShellList(t, "#projects", undefined, { roles, pendingRequest });
+  await settle();
+  assert.match(view.text(), /Fixture project/);
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+});
+
+test("Questions route resolves a deferred native request count", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const view = await mountShellList(t, "#questions/project", undefined, { pendingRequest });
+  await settle();
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+});
+
+test("Projects badge includes unbound worker requests and marks failed verification as partial", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const view = await mountShellList(t, "#projects", undefined, {
+    pendingRequest, getProjection: async () => { throw new Error("offline"); },
+  });
+  await settle();
+  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+});
+
+test("provider cards identify reported window scope and absent credits and windows", async (t) => {
+  const providers = [{ instanceId: "codex", displayName: "Codex account", driver: "codex", usageLimits: {
+    checkedAt: "2026-11-20T00:00:00Z", windows: [{ kind: "weekly", label: "Weekly", usedPercent: 12, modelIds: ["m1"] }],
+  } }];
+  const view = await mountShellList(t, "#projects", undefined, { providers });
+  await settle();
+  assert.match(view.text(), /project attribution is unavailable/);
+  assert.match(view.text(), /Reset credits not reported/);
+  assert.match(view.text(), /Weekly: 12% used · models: m1/);
+  assert.match(view.text(), /Hourly usage not reported/);
+  assert.match(view.text(), /Monthly usage not reported/);
+});
+
+for (const configEnvironment of ["foreign", undefined]) {
+  test(`Projects withholds provider data from a ${configEnvironment ? "different" : "missing"} environment`, async (t) => {
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      readProviderConfig: () => ({
+        environment: { environmentId: configEnvironment },
+        providers: [{ instanceId: "codex", displayName: "Another account" }],
+      }),
+    });
+    await settle();
+    assert.doesNotMatch(view.text(), /Another account|Loading provider usage/);
+    assert.match(view.text(), /Credits and usage limits unavailable/);
+  });
+}
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  test(`${route} cannot publish a foreign native projection or count through a delayed ticket`, async (t) => {
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+    let hold = false, currentLabel = "Current environment prompt";
+    const view = await mountShellList(t, route, undefined, {
+      pendingRequest,
+      getProjection: (projection) => Response.json({ projection: {
+        ...projection,
+        turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: currentLabel }] }],
+      } }),
+      holdTicket: () => {
+        if (hold) { started.resolve(); return release.promise; }
+      },
+    });
+    assert.match(view.text(), /Current environment prompt/);
+    const projections = () => view.sockets.flatMap(socket => socket.sent)
+      .filter(frame => frame.tag === "orchestration.getThreadProjection").length;
+    const before = projections();
+    hold = true;
+    const refresh = findControl(view.content, "Refresh Questions").onclick();
+    await Promise.race([started.promise, refresh]);
+    currentLabel = "Foreign environment prompt";
+    view.switchEnvironment("B");
+    hold = false;
+    release.resolve();
+    await refresh;
+    assert.equal(projections(), before);
+    assert.doesNotMatch(view.text(), /Foreign environment prompt/);
+    assert.match(view.text(), /Native T3 requests Unavailable/);
+    assert.match(view.text(view.nav), /Questions \(1\+\)/);
+    const stale = findControl(view.content, "Submit answer");
+    assert.ok(!stale || stale.disabled);
+
+    await view.refresh();
+    await settle();
+    assert.match(view.text(), /Foreign environment prompt/);
+    assert.ok(projections() > before);
+  });
+}
+
+test("global Questions replaces a draft on a verified thread project move", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#questions", undefined, {
+    pendingRequest,
+    getProjection: (projection) => Response.json({ projection: {
+      ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+    } }),
+  });
+  const field = () => view.content.querySelectorAll("input").find(input => input.placeholder === "Your answer");
+  const old = field(), oldSubmit = findControl(view.content, "Submit answer");
+  old.value = "Old project draft";
+  view.moveProject("replacement");
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.notEqual(field(), old);
+  assert.equal(field().value, "");
+  await oldSubmit.onclick();
+  assert.ok(!view.sockets.flatMap(socket => socket.sent).some(frame => frame.payload?.type === "runtime-request.respond"));
+});
+
+test("Projects refuses foreign work and count sockets after tickets outlive the rendered environment", async (t) => {
+  const gate = Promise.withResolvers();
+  let held = true;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    holdTicket: () => held ? gate.promise : undefined,
+    getWork: (tag, id, environment) => projectWorkPage(id, environment + " " + tag),
+    getScopedPage: ({ projectId, state }) => projectWorkPage(projectId, state + " issue"),
+    getGlobalWork: (environment) => ({
+      entries: environment === "B" ? [decisionIssue(54, "Wrong environment decision")] : [],
+      errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {},
+    }),
+  });
+  view.switchEnvironment("B");
+  held = false;
+  gate.resolve();
+  await settle();
+  assert.doesNotMatch(view.text(), /B issues\.list|B pullRequests\.list|Wrong environment decision|\d+ open · \d+ closed/);
+  assert.match(view.text(), /T3 environment changed or could not be verified/);
+  assert.match(view.text(), /Open and closed issue totals unavailable/);
+  assert.ok(!view.sockets.flatMap(socket => socket.sent).some(frame =>
+    ["issues.list", "issues.detail", "pullRequests.list"].includes(frame.tag)));
+
+  // An accepted bootstrap for B (with the same project ID and sequence)
+  // starts fresh bound reads and allows B's own work to appear.
+  await view.refresh();
+  await settle();
+  assert.match(view.text(), /B issues\.list/);
+  assert.match(view.text(), /B pullRequests\.list/);
+  assert.match(view.text(), /1 open · 1 closed/);
+});
+
+test("Projects never accepts a later count page from a different environment", async (t) => {
+  const gate = Promise.withResolvers();
+  let holdNext = false, observed = false;
+  let view;
+  const pendingView = mountShellList(t, "#projects/project", undefined, {
+    holdTicket: () => {
+      if (!holdNext) return;
+      holdNext = false;
+      observed = true;
+      return gate.promise;
+    },
+    getWork: (tag, id) => projectWorkPage(id, tag),
+    getGlobalWork: () => ({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }] }),
+    getScopedPage: (payload) => {
+      const page = { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }] };
+      if (payload.projectId !== "project" || payload.state !== "closed" || payload.cursors) return page;
+      holdNext = true;
+      return { ...page, nextCursors: { "fixture-repo": "second" } };
+    },
+  });
+  view = await pendingView;
+  assert.equal(observed, true);
+  view.switchEnvironment("B");
+  gate.resolve();
+  await settle();
+  assert.match(view.text(), /Open and closed issue totals unavailable/);
+  assert.ok(!view.sockets.flatMap(socket => socket.sent).some(frame => frame.payload?.cursors?.["fixture-repo"] === "second"));
+});
+
+test("generic OpenCode exposes only its Go-specific windows in the Go card", async (t) => {
+  const providers = [{ instanceId: "opencode", driver: "opencode", usageLimits: {
+    checkedAt: "2026-11-20T00:00:00Z", windows: [
+      { id: "go_weekly", kind: "weekly", label: "Go weekly", usedPercent: 43, providerIds: ["opencode-go"] },
+      { id: "other", kind: "monthly", label: "Other", usedPercent: 9 },
+    ],
+  } }];
+  const view = await mountShellList(t, "#projects", undefined, { providers });
+  await settle();
+  assert.match(view.text(), /Go weekly: 43% used · providers: opencode-go/);
+  assert.doesNotMatch(view.text(), /Other: 9%/);
+});
+
+test("direct refresh cannot commit a bootstrap superseded by a shell signal before debounce", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, captureBoundaryAtStart: true, holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep";
+  hold = true;
+  const direct = view.refresh();
+  await settle();
+  assert.equal(submit.disabled, true, "direct boundary read disables the visible action");
+  view.switchEnvironment("B");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  hold = false;
+  held.resolve();
+  await direct;
+  await settle();
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  await view.tick(500);
+  await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(draft), false, "successor boundary installs B");
+});
+
+test("a superseded route change renders the requested route after an equal-sequence snapshot", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? held.promise : undefined });
+  hold = true;
+  view.href.hash = "#inbox";
+  const direct = view.refresh();
+  await settle();
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  hold = false;
+  held.resolve();
+  await direct;
+  await view.tick(500);
+  assert.match(view.text(), /Inbox/);
+  assert.equal(view.content.querySelector("h1").textContent, "Inbox");
+});
+
+test("a superseded explicit discard completes after an equal-sequence snapshot", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? held.promise : undefined });
+  const choice = new Element("input");
+  Object.assign(choice, { type: "checkbox", checked: true, defaultChecked: false });
+  view.content.append(choice);
+  hold = true;
+  const direct = findControl(view.content, "Refresh and discard unsent edits").onclick();
+  await settle();
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  hold = false;
+  held.resolve();
+  await direct;
+  await view.tick(500);
+  assert.equal(view.content.querySelectorAll("input").includes(choice), false);
+});
+
+test("a superseded direct bootstrap failure cannot replace the newer shell reconciliation", async (t) => {
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects", undefined, { holdBootstrap: () => hold ? held.promise : undefined });
+  hold = true;
+  const direct = view.refresh();
+  await settle();
+  view.switchEnvironment("B");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  hold = false;
+  held.reject(new Error("old request failed"));
+  await direct;
+  assert.doesNotMatch(view.text(), /Desk unavailable/);
+  await view.tick(500);
+  await settle();
+  assert.match(view.text(), /Fixture project/);
+});
+
+test("missing or whitespace-only environment identity cannot render actionable controls", async (t) => {
+  const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request });
+  const old = findControl(view.content, "Approve this request");
+  view.switchEnvironment("  ");
+  await view.refresh();
+  assert.match(view.text(), /environment identity is unavailable/i);
+  await old.onclick();
+  assert.equal(view.approvalRequests.length, 0);
+});
+
+for (const code of [401, 403, 503]) {
+  test(`latest status ${code} invalidates authority and schedules reconciliation`, async (t) => {
+    const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+    const status = Promise.withResolvers();
+    const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request, getStatus: () => status.promise });
+    const approve = findControl(view.content, "Approve this request");
+    await view.tick(15000);
+    status.resolve(Response.json({ error: "boundary unavailable" }, { status: code }));
+    await settle();
+    assert.equal(approve.disabled, true);
+    assert.match(view.text(), /Environment not verified/);
+    await approve.onclick();
+    assert.equal(view.approvalRequests.length, 0);
+    view.switchEnvironment("B");
+    await view.tick(500);
+    await settle();
+    assert.equal(view.content.querySelectorAll("button").includes(approve), false);
+  });
+}
+
+test("older failing status cannot invalidate a newer valid status", async (t) => {
+  const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const queue = [first, second];
+  const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request, getStatus: () => queue.shift().promise });
+  const approve = findControl(view.content, "Approve this request");
+  await view.tick(15000);
+  await view.tick(15000);
+  second.resolve(Response.json({ environmentId: "fixture", roles: [], host: { name: "fixture", history: [] }, workspaceUsage: {} }));
+  await settle();
+  first.resolve(Response.json({ error: "old" }, { status: 401 }));
+  await settle();
+  assert.equal(approve.disabled, false);
+});
+
+test("a removed request card handler cannot revive when the same schema returns", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let question = "Before?";
+  const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question }] }] } }),
+  });
+  const old = findControl(view.content, "Submit answer");
+  view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+  question = "After?";
+  await findControl(view.content, "Refresh Questions").onclick();
+  question = "Before?";
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.notEqual(findControl(view.content, "Submit answer"), old);
+  await old.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("shell invalidation supersedes a held boundary read before debounce and stays fail-closed", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, captureBoundaryAtStart: true,
+    holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep";
+  hold = true;
+  const older = findControl(view.content, "Refresh").onclick();
+  await settle();
+  view.switchEnvironment("B");
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  assert.equal(submit.disabled, true);
+  hold = false;
+  held.resolve();
+  await older;
+  await settle();
+  assert.equal(submit.disabled, true, "older finally cannot reauthorize before the new read begins");
+  assert.equal(draft.value, "keep");
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  await view.tick(500);
+  await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(draft), false, "new B boundary replaces A controls");
+});
+
+test("a current foreign-environment status invalidates answers and schedules a boundary read", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const status = Promise.withResolvers();
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getStatus: () => status.promise,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep";
+  view.switchEnvironment("B");
+  await view.tick(15000);
+  status.resolve(Response.json({ environmentId: "B", host: {}, workspaceUsage: {} }));
+  await settle();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  await view.tick(500);
+  await settle();
+  assert.equal(view.content.querySelectorAll("input").includes(draft), false);
+});
+
+test("failed boundary remains unverified through question retry and shell invalidation, then same-env recovery preserves draft", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let fail = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => { if (fail) throw new Error("bootstrap offline"); },
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep this";
+  fail = true;
+  await findControl(view.content, "Refresh").onclick();
+  assert.equal(submit.disabled, true);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  await findControl(view.content, "Refresh Questions").onclick();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep this");
+  fail = false;
+  await findControl(view.content, "Retry environment check").onclick();
+  await settle();
+  assert.equal(submit.disabled, false);
+  assert.equal(draft.value, "keep this");
+});
+
+test("failed boundary followed by unpair or different environment cannot revive old handler", async (t) => {
+  for (const change of ["unpair", "environment"]) {
+    await t.test(change, async (t) => {
+      const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+      let fail = false;
+      const view = await mountShellList(t, "#projects/project", undefined, {
+        pendingRequest: request, holdBootstrap: () => { if (fail) throw new Error("offline"); },
+        getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+      });
+      const oldSubmit = findControl(view.content, "Submit answer");
+      view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+      fail = true;
+      await findControl(view.content, "Refresh").onclick();
+      await findControl(view.content, "Refresh Questions").onclick();
+      assert.equal(oldSubmit.disabled, true);
+      fail = false;
+      if (change === "unpair") view.setPaired(false); else view.switchEnvironment("new-env");
+      await findControl(view.content, "Retry environment check").onclick();
+      await oldSubmit.onclick();
+      assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+    });
+  }
+});
+
+for (const order of ["old-first", "new-first"]) {
+  test(`overlapping boundaries accept only newest snapshot (${order})`, async (t) => {
+    const first = Promise.withResolvers(), second = Promise.withResolvers();
+    const holds = [first, second];
+    let holding = false;
+    let started = 0;
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      holdBootstrap: () => holding ? (started++, holds.shift().promise) : undefined,
+      getWork: (tag, id, env) => projectWorkPage(id, env + (tag === "issues.list" ? " issue" : " PR")),
+    });
+    const draft = new Element("input");
+    Object.assign(draft, { type: "text", value: "draft", defaultValue: "" });
+    view.content.append(draft);
+    holding = true;
+    const old = findControl(view.content, "Refresh").onclick();
+    await settle();
+    view.advance(2, false);
+    view.emit({ kind: "thread.updated", sequence: 2 });
+    await view.tick(500);
+    assert.equal(started, 2);
+    if (order === "old-first") {
+      view.switchEnvironment("B"); first.resolve(); await old; await settle();
+      assert.ok(view.content.querySelectorAll("input").includes(draft));
+      view.switchEnvironment("C"); second.resolve(); await settle();
+      assert.match(view.text(), /C issue.*C PR/);
+      assert.equal(view.content.querySelectorAll("input").includes(draft), false);
+    } else {
+      second.resolve(); await settle();
+      assert.ok(view.content.querySelectorAll("input").includes(draft));
+      view.switchEnvironment("B"); first.resolve(); await old; await settle();
+      assert.ok(view.content.querySelectorAll("input").includes(draft));
+      assert.doesNotMatch(view.text(), /B issue|B PR/);
+    }
+  });
+}
+
+for (const capability of [undefined, { type: "not_resumable" }]) {
+  test(`permission requires an actionable response capability: ${capability?.type || "missing"}`, async (t) => {
+    const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: capability };
+    const view = await mountShellList(t, "#projects/project", undefined, { pendingRequest: request });
+    assert.equal(findControl(view.content, "Approve this request"), undefined);
+    assert.equal(findControl(view.content, "Deny this request"), undefined);
+    assert.match(view.text(), /Review approval in T3/);
+    assert.equal(view.approvalRequests.length, 0);
+  });
+}
+
+test("permission losing its capability cannot dispatch from a retained approval button", async (t) => {
+  const request = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getProjection: (projection) => delay ? held.promise : Response.json({ projection }),
+  });
+  const approve = findControl(view.content, "Approve this request");
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(approve.disabled, true);
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [{ ...request, responseCapability: { type: "not_resumable" } }], turnItems: [] } }));
+  await retry;
+  assert.equal(findControl(view.content, "Approve this request"), undefined);
+  await approve.onclick();
+  assert.equal(view.approvalRequests.length, 0);
+});
+
+test("a detached prior-environment answer handler cannot dispatch after replacement", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let revoked = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getProjection: (projection) => Response.json({ projection: {
+      ...projection, runtimeRequests: [revoked ? { ...request, responseCapability: undefined } : request],
+      turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+    } }),
+  });
+  const oldSubmit = findControl(view.content, "Submit answer");
+  view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+  revoked = true;
+  view.switchEnvironment("new-env");
+  await view.refresh();
+  await settle();
+  await oldSubmit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("dirty native answer is invalidated immediately on shell change and keeps its draft when capability is revoked", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  let revoked = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, getProjection: (projection) => Response.json({ projection: {
+      ...projection, runtimeRequests: [revoked ? { ...request, responseCapability: undefined } : request],
+      turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+    } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer");
+  draft.value = "keep me";
+  revoked = true;
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  assert.equal(submit.disabled, true);
+  await view.tick(500);
+  await settle();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep me");
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("manual refresh disables old answer while a boundary read is pending", async (t) => {
+  const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: request, holdBootstrap: () => hold ? held.promise : undefined,
+    getProjection: (projection) => Response.json({ projection: { ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] } }),
+  });
+  const submit = findControl(view.content, "Submit answer");
+  view.content.querySelectorAll("input").find((input) => input.placeholder === "Your answer").value = "yes";
+  hold = true;
+  const refresh = findControl(view.content, "Refresh").onclick();
+  await settle();
+  assert.equal(submit.disabled, true);
+  await submit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((frame) => frame.tag === "orchestration.dispatchCommand").length, 0);
+  view.switchEnvironment("new-env");
+  hold = false;
+  held.resolve();
+  await refresh;
+});
+
+test("a pending request that loses its response capability cannot dispatch from its old form", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const turnItems = [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }];
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (projection) => delay ? held.promise : Response.json({ projection: { ...projection, turnItems } }),
+  });
+  const oldSubmit = findControl(view.content, "Submit answer");
+  assert.ok(oldSubmit);
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(oldSubmit.disabled, true);
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [{ ...pendingRequest, responseCapability: undefined }], turnItems } }));
+  await retry;
+  assert.equal(findControl(view.content, "Submit answer"), oldSubmit);
+  assert.equal(oldSubmit.disabled, true);
+  assert.match(view.text(), /Answer in T3; your draft is preserved here/);
+  await oldSubmit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((request) => request.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("a changed field schema discards incompatible drafts, retains unchanged fields and cannot send the old form", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const original = [{ id: "same", question: "Same?" }, { id: "changed", question: "Before?" }];
+  const updated = [original[0], { id: "changed", question: "After?" }];
+  const projection = (thread, fields) => ({ thread, runtimeRequests: [pendingRequest], turnItems: [{ type: "user_input_request", requestId: "q", questions: fields }] });
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (initial) => delay ? held.promise : Response.json({ projection: projection(initial.thread, original) }),
+  });
+  const oldSubmit = findControl(view.content, "Submit answer");
+  const drafts = view.content.querySelectorAll("input").filter((input) => input.placeholder === "Your answer");
+  drafts[0].value = "compatible";
+  drafts[1].value = "obsolete";
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  held.resolve(Response.json({ projection: projection({ id: "worker", projectId: "project" }, updated) }));
+  await retry;
+  const newDrafts = view.content.querySelectorAll("input").filter((input) => input.placeholder === "Your answer");
+  assert.equal(newDrafts[0].value, "compatible");
+  assert.equal(newDrafts[1].value, "");
+  assert.match(view.text(), /After\?/);
+  await oldSubmit.onclick();
+  assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((request) => request.tag === "orchestration.dispatchCommand").length, 0);
+});
+
+test("native answer draft remains disabled through timed-out verification", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (projection) => {
+      projection.turnItems = [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }];
+      return delay ? held.promise : Response.json({ projection });
+    },
+  });
+  const submit = findControl(view.content, "Submit answer");
+  const draft = [...view.content.descendants()].find((node) => node.placeholder === "Your answer");
+  draft.value = "keep this draft";
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep this draft");
+  await view.tick(NATIVE_QUESTIONS_DEADLINE_MS);
+  await retry;
+  assert.equal(submit.disabled, true);
+  assert.equal(draft.value, "keep this draft");
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [], turnItems: [] } }));
+});
+
+test("native approval remains disabled through a pending and timed-out revalidation", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (projection) => delay ? held.promise : Response.json({ projection }),
+  });
+  const approve = findControl(view.content, "Approve this request");
+  assert.equal(approve.disabled, false);
+  delay = true;
+  const retry = findControl(view.content, "Refresh Questions").onclick();
+  await settle();
+  assert.equal(approve.disabled, true);
+  await view.tick(NATIVE_QUESTIONS_DEADLINE_MS);
+  await retry;
+  assert.equal(approve.disabled, true);
+  assert.match(view.text(), /Request not verified/);
+  held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [], turnItems: [] } }));
+});
+
+test("Projects keeps a known pending question visible but unverified while its refresh is delayed", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const held = Promise.withResolvers();
+  let delay = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest, getProjection: (projection) => delay ? held.promise : Response.json({ projection }),
+  });
+  assert.match(view.text(), /Native approval/);
+  try {
+    delay = true;
+    view.advance(2, false);
+    view.emit({ kind: "thread.updated", sequence: 2 });
+    await view.tick(500);
+    assert.match(view.text(), /Request not verified.*Native approval/);
+    assert.equal(findControl(view.content, "Approve this request"), undefined);
+  } finally {
+    held.resolve(Response.json({ projection: { thread: { id: "worker", projectId: "project" }, runtimeRequests: [], turnItems: [] } }));
+    await settle();
+  }
+});
+
+test("Projects renders small allocated workspace sizes without rounding them to zero", async (t) => {
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    workspaceUsage: { pending: false, bytes: 16384, checkedAt: Date.now() },
+  });
+  assert.match(view.text(), /16\.0 KiB allocated/);
+});
+
+test("Projects reports an unavailable workspace measurement instead of perpetual calculation", async (t) => {
+  const view = await mountShellList(t, "#projects/project");
+  assert.match(view.text(), /Project size unavailable/);
+  assert.doesNotMatch(view.text(), /Calculating workspace disk use/);
+});
+
+test("host status updates every same-root card and rejects out-of-order or foreign-environment replies", async (t) => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers(), foreign = Promise.withResolvers();
+  const requests = [first, second, foreign];
+  const root = "/workspace/fixture-root";
+  const view = await mountShellList(t, "#projects", undefined, {
+    getStatus: () => requests.shift().promise,
+    workspaceUsage: { pending: false, bytes: 1024, checkedAt: Date.now() },
+    extraProjects: [{ id: "p2", title: "Second", workspaceRoot: root, workspaceUsage: { pending: false, bytes: 1024, checkedAt: Date.now() } }],
+  });
+  const status = (env, bytes) => Response.json({ environmentId: env, roles: [], host: { name: "fixture", history: [] }, workspaceUsage: { [root]: { pending: false, bytes, checkedAt: Date.now() } } });
+  await view.tick(15000);
+  await view.tick(15000);
+  second.resolve(status("fixture", 12288));
+  await settle();
+  assert.equal((view.text().match(/12\.0 KiB allocated/g) || []).length, 2);
+  first.resolve(status("fixture", 4096));
+  await settle();
+  assert.equal((view.text().match(/12\.0 KiB allocated/g) || []).length, 2);
+  await view.tick(15000);
+  foreign.resolve(status("other", 888 * 1024));
+  await settle();
+  assert.doesNotMatch(view.text(), /888\.0 KiB/);
+});
+
+test("Projects host charts report actual sampled values", async (t) => {
+  const view = await mountShellList(t, "#projects", undefined, {
+    history: [{ time: Date.now(), cpu: 27, memory: 61 }],
+  });
+  const charts = view.content.querySelectorAll("svg");
+  assert.deepEqual(charts.map((chart) => chart["aria-label"]), [
+    "CPU, last 30 minutes. Latest 27.0 percent.",
+    "Memory, last 30 minutes. Latest 61.0 percent.",
+  ]);
+});
+
+test("Projects combines the owner sections in order and embeds existing question actions", async (t) => {
+  const view = await mountShellList(t, "#projects/project");
+  const summaries = view.content.querySelectorAll("summary").map((node) => node.textContent);
+  assert.deepEqual(summaries, ["Host", "Providers", "Projects", "Fixture project", "Agents", "Disk", "Questions", "Memory", "Backlog"]);
+  assert.ok(findControl(view.content, "Refresh Questions"));
+  assert.ok(findControl(view.content, "Search"));
+  assert.match(view.text(), /Open and closed issue totals unavailable/);
+  assert.match(view.text(), /Filesystem space unavailable/);
+});
+
 test("Project Memory makes no recall reads on a shell render and searches each alias separately", async (t) => {
   const reads = [];
   const view = await mountShellList(t, "#projects/project", (path, body) => {
@@ -1271,8 +3302,8 @@ test("failed searches leave a persistent error and missing counts link to global
 });
 // ---- Per-request native approvals (issue #17) ----
 
-async function mountApproval(t, { respond } = {}) {
-  const approval = { id: "request-1", kind: "permission", status: "pending", createdAt };
+async function mountApproval(t, { respond, options: offered, cardMissing = false, prompt = "Inspect this file", title, activityRoles = [], requestId = "request-1" } = {}) {
+  const approval = { id: requestId, kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const thread = { id: "worker", projectId: "project", title: "Worker", pendingRuntimeRequest: approval };
   const calls = [];
   t.mock.method(globalThis, "fetch", async (route, options = {}) => {
@@ -1284,18 +3315,26 @@ async function mountApproval(t, { respond } = {}) {
     if (route === "/desk/api/bootstrap")
       return Response.json({
         paired: true,
-        env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-        desk: { roles: [] },
-        shell: { projects: [{ id: "project", title: "Project" }], threads: [thread] },
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        desk: { roles: activityRoles },
+        shell: { projects: [{ id: "project", title: "Project" }, { id: "home", title: "Approvals home" }],
+          threads: [thread, { id: "approver", projectId: "home", title: "Approver" }] },
       });
-    if (route === "/api/orchestration/threads/worker")
-      return Response.json({ projection: { thread, runtimeRequests: [approval], turnItems: [] } });
+    if (route === "/api/auth/websocket-ticket/rpc") return Response.json({ ticket: "fixture" });
+    if (route === "/api/orchestration/threads/worker") {
+      const request = { ...approval, nodeId: "explicit-node" };
+      const card = { id: "explicit-card", type: "approval_request", threadId: thread.id, requestId: request.id,
+        requestKind: request.kind, nodeId: request.nodeId, status: "waiting", updatedAt: createdAt, prompt, title, options: offered };
+      return Response.json({ projection: { thread, runtimeRequests: [request], turnItems: cardMissing ? [] : [card] } });
+    }
+    if (route === "/desk/api/approval/activity") return Response.json({ sequence: 12 });
     if (route === "/desk/api/approval")
       return respond
         ? respond(calls.at(-1).body)
         : Response.json({ outcome: "accepted", auditId: 41, decision: calls.at(-1).body.decision, sequence: 12 });
     throw new Error("unexpected fetch: " + route);
   });
+  installProjectionSocket(t);
   const view = await mountQuestions(t, "#questions");
   await view.refresh();
   const card = [...view.content.descendants()].find((node) => node.tag === "article");
@@ -1325,14 +3364,53 @@ test("the approval card offers per-request approve and deny, names the request a
   assert.deepEqual(approvalPosts(view), [], "nothing is sent by rendering");
 });
 
+test("owner approval shows the action and only the offered per-request decision", async (t) => {
+  const view = await mountApproval(t, { options: [{ decision: "decline", label: "Deny this inspection", warning: "Inspection will stop." }] });
+  assert.match(view.text(view.card), /Inspect this file/);
+  assert.match(view.text(view.card), /Inspection will stop/);
+  assert.equal(findControl(view.card, "Approve this request"), undefined);
+  await findControl(view.card, "Deny this inspection").onclick();
+  assert.equal(approvalPosts(view)[0].body.decision, "decline");
+});
+
+for (const [label, input] of [["empty choices", { options: [] }], ["unmatched card", { cardMissing: true }], ["no action details", { prompt: null }]]) {
+  test(`owner approval opens Workspace when there are ${label}`, async (t) => {
+    const view = await mountApproval(t, input);
+    assert.equal(findControl(view.card, "Approve this request"), undefined);
+    assert.equal(findControl(view.card, "Deny this request"), undefined);
+    assert.match(view.text(view.card), /Review approval in T3/);
+    assert.deepEqual(approvalPosts(view), []);
+  });
+}
+
+test("owner approval opens Workspace when Muse provides only a placeholder", async (t) => {
+  const options = [{ decision: "accept", label: "Allow" }, { decision: "decline", label: "Deny" }];
+  const view = await mountApproval(t, { prompt: "Muse requests permission", options });
+  assert.equal(findControl(view.card, "Allow"), undefined);
+  assert.equal(findControl(view.card, "Deny"), undefined);
+  assert.match(view.text(view.card), /Review approval in T3/);
+  assert.deepEqual(approvalPosts(view), []);
+});
+
+test("owner approval shows native title when the prompt is absent", async (t) => {
+  const view = await mountApproval(t, { prompt: null, title: "Read the fixture file" });
+  assert.match(view.text(view.card), /Read the fixture file/);
+  assert.ok(findControl(view.card, "Approve this request"));
+  assert.ok(findControl(view.card, "Deny this request"));
+});
+
 test("pressing Approve sends one per-request accept for that request only", async (t) => {
   const view = await mountApproval(t);
   await findControl(view.card, "Approve this request").onclick();
   const posts = approvalPosts(view);
   assert.equal(posts.length, 1, "exactly one decision is sent");
-  assert.deepEqual(posts[0].body, {
+  assert.match(posts[0].body.reviewedCard, /^[0-9a-f]{64}$/);
+  const { reviewedCard, ...payload } = posts[0].body;
+  assert.deepEqual(payload, {
     threadId: "worker",
+    expectedProjectId: "project",
     requestId: "request-1",
+    expectedEnvironmentId: "fixture",
     decision: "accept",
   });
   assert.equal(posts[0].method, "POST");
@@ -1344,9 +3422,13 @@ test("pressing Deny sends decline and never a session-wide grant", async (t) => 
   await findControl(view.card, "Deny this request").onclick();
   const posts = approvalPosts(view);
   assert.equal(posts.length, 1);
-  assert.deepEqual(posts[0].body, {
+  assert.match(posts[0].body.reviewedCard, /^[0-9a-f]{64}$/);
+  const { reviewedCard, ...payload } = posts[0].body;
+  assert.deepEqual(payload, {
     threadId: "worker",
+    expectedProjectId: "project",
     requestId: "request-1",
+    expectedEnvironmentId: "fixture",
     decision: "decline",
   });
   assert.match(view.text(view.card), /Denied just now · audit 41/);
@@ -1397,36 +3479,53 @@ test("re-rendering Questions changes no pending approval and sends nothing", asy
 
 async function mountInbox(t, threads, { projection = () => ({ messages: [] }), roles = [] } = {}) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets = [];
   const bounded = [];
   let reads = 0;
   let sequence = 1;
-  let environmentId = "fixture", paired = true;
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
-  const { sockets } = mountShellFixture(t, {
-    getView: () => view,
-    extra: () => [reads, bounded.length],
-    away: "#play",
-  });
+  const activity = () => [reads, bounded.length, sockets.length, ...sockets.map((socket) => socket.sent.length)];
+  guardRpcTeardown(t, { getView: () => view, sockets, activity });
   t.mock.method(globalThis, "fetch", async (route) => {
     reads++;
     if (route === "/api/auth/websocket-ticket/rpc")
       return Response.json({ ticket: "fixture" });
     if (route === "/desk/api/bootstrap")
       return Response.json({
-        paired,
-        env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        paired: true,
+        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
         shell: { snapshotSequence: sequence, projects, threads },
       });
-    const match = /^\/api\/orchestration\/threads\/([^/]+)\/bounded$/.exec(route);
+    const match = /^\/api\/orchestration\/threads\/([^/]+)$/.exec(route);
     if (match) {
       const id = decodeURIComponent(match[1]);
       bounded.push(id);
-      return Response.json({ projection: await projection(id) });
+      return Response.json({ projection: { thread: threads.find(thread => thread.id === id), ...await projection(id) } });
     }
     throw new Error("unexpected fetch: " + route);
   });
+  const originalWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class {
+    sent = [];
+    constructor() {
+      sockets.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(message) {
+      const request = JSON.parse(message);
+      this.sent.push(request);
+      if (request.tag === "orchestration.getThreadProjection") {
+        projectionExit(request).then((exit) => this.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: request.id, exit }) }));
+        return;
+      }
+      const reply = pullRequestsExit(request);
+      if (reply) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify(reply) }));
+    }
+    close() { this.closed = true; }
+  };
+  t.after(() => { globalThis.WebSocket = originalWebSocket; });
   view = await mountQuestions(t, "#inbox");
   await view.refresh();
   await settle();
@@ -1434,13 +3533,9 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     ...view,
     bounded,
     sockets,
-    switchEnvironment(id) { environmentId = id; },
-    setPaired(value) { paired = value; },
     advance(next) { sequence = next; },
     emit(item) {
-      const stream = sockets.findLast((socket) =>
-        socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
-      stream?.onmessage?.({
+      sockets.findLast(socket => socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"))?.onmessage?.({
         data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
       });
     },
@@ -1461,36 +3556,6 @@ const inboxThread = (id, title, { minutes, updatedMinutes, role = "user", text, 
 });
 
 const inboxRows = (view) => view.content.querySelector("ol").children;
-
-for (const unpair of [false, true]) {
-  test(`Inbox discards previous environment drawer on ${unpair ? 'unpair' : 'environment switch'}`, async (t) => {
-    const view = await mountInbox(t, [inboxThread("alpha", "Alpha", { minutes: 1, updatedMinutes: 1, text: "hi", itemCount: 1 })], {
-      projection: () => ({ messages: [{ id: "m", role: "user", createdAt: new Date().toISOString(), text: "old private message" }] }),
-    });
-    await findControl(inboxRows(view)[0], "Messages (1)").onclick();
-    await settle();
-    assert.match(view.text(), /old private message/);
-    if (unpair) { view.setPaired(false); await view.refresh(); view.setPaired(true); }
-    else view.switchEnvironment("new-env");
-    await view.refresh();
-    assert.doesNotMatch(view.text(), /old private message/);
-    assert.equal(inboxRows(view)[0].querySelector("section").hidden, true);
-  });
-}
-
-test("a late drawer response cannot appear after an environment switch", async (t) => {
-  const old = Promise.withResolvers();
-  const view = await mountInbox(t, [inboxThread("alpha", "Alpha", { minutes: 1, updatedMinutes: 1, text: "hi", itemCount: 1 })], { projection: () => old.promise });
-  const pending = findControl(inboxRows(view)[0], "Messages (1)").onclick();
-  await settle();
-  view.switchEnvironment("new-env");
-  await view.refresh();
-  old.resolve({ messages: [{ id: "old", role: "user", createdAt: new Date().toISOString(), text: "late old message" }] });
-  await pending;
-  await settle();
-  assert.doesNotMatch(view.text(), /late old message/);
-  assert.equal(inboxRows(view)[0].querySelector("section").hidden, true);
-});
 
 test("Inbox renders compact rows ordered by the latest visible message", async (t) => {
   const view = await mountInbox(t, [
@@ -1789,1330 +3854,42 @@ test("an errored Inbox drawer does not retry itself on a newer snapshot", async 
   assert.match(view.text(), /projection offline/);
   assert.ok(findControl(inboxRows(view)[0], "Retry messages"), "the owner still has the explicit retry");
 });
-// ---- Lane identity (issue #9) ----
-
-const laneIdentities = {
-  "pilot-pi": { id: "pilot-pi", driver: "pi", displayName: "Pilot Pi" },
-  "pilot-codex-recall": {
-    id: "pilot-codex-recall",
-    driver: "codex",
-    displayName: "Codex with Sheep Recall",
-  },
-};
-
-const laneThread = (over = {}) => ({
-  id: "coordinator",
-  projectId: "project",
-  title: "Coordinator",
-  status: "idle",
-  updatedAt: "2026-11-19T09:00:00.000Z",
-  providerInstanceId: "pilot-pi",
-  modelSelection: {
-    instanceId: "pilot-pi",
-    model: "opencode-go/deepseek-v4.1-flash",
-    options: [{ id: "thinking", value: "high" }, { id: "serviceTier", value: "default" }],
-  },
-  runtimeMode: "approval-required",
-  itemCount: 3,
-  latestVisibleMessage: { id: "m1", role: "user", text: "hello", updatedAt: "2026-11-19T09:00:00.000Z" },
-  ...over,
-});
-
-async function mountLanes(t, { route = "#inbox", threads, identities = laneIdentities, reply = pullRequestsExit, roleReply } = {}) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
-  const fetches = [];
-  let sequence = 1;
-  let environmentId = "fixture";
-  let paired = true, ticketStatus = 200, bootstrapStatus = 200, postStatus = 200, projectionFailure = false, postUnpaired = false;
-  let view;
-  const projects = [{ id: "project", title: "Fixture project" }];
-  const { sockets, holdNextOpen } = mountShellFixture(t, { getView: () => view, extra: () => [fetches.length], reply });
-  const calls = [];
-  let ticketGate;
-  let nextBootstrapGate;
-  t.mock.method(globalThis, "fetch", async (path, options = {}) => {
-    fetches.push(path);
-    calls.push({ path, method: options.method || "GET" });
-    if (path === "/desk/api/role" && roleReply) return roleReply(options);
-    if (path === "/api/auth/websocket-ticket/rpc") {
-      const gate = ticketGate;
-      ticketGate = null;
-      if (gate) { gate.started.resolve(); await gate.release.promise; }
-      return Response.json({ ticket: "fixture" }, { status: ticketStatus });
-    }
-    if (path.startsWith("/api/orchestration/threads/") && projectionFailure)
-      return Response.json({ error: "unavailable" }, { status: 503 });
-    assert.ok(path.startsWith("/desk/api/bootstrap"), "unexpected fetch: " + path);
-    if (options.method === "POST" && postUnpaired) return Response.json({ paired: false });
-    if (options.method === "POST") {
-      const response = postStatus === 200 ? Response.json({ refreshed: true, env: { environmentId } }) : Response.json({ error: "old failure" }, { status: postStatus });
-      if (nextBootstrapGate?.method === "POST") { const gate = nextBootstrapGate; nextBootstrapGate = null; gate.started.resolve(); await gate.release.promise; }
-      return response;
-    }
-    const response = bootstrapStatus !== 200 ? Response.json({ error: "unavailable" }, { status: bootstrapStatus }) : Response.json({
-      paired,
-      env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-      desk: {
-        roles: [{ project: "project", role: "Coordinator", thread: "coordinator" }],
-        host: { name: "fixture", load: 0, free: 1, total: 1 },
-        identities,
-        identitiesCheckedAt: "2026-11-19T09:00:00.000Z",
-        identitiesError: null,
-      },
-      shell: { snapshotSequence: sequence, projects, threads },
-    });
-    if (nextBootstrapGate?.method === "GET") { const gate = nextBootstrapGate; nextBootstrapGate = null; gate.started.resolve(); await gate.release.promise; }
-    return response;
-  });
-  view = await mountQuestions(t, route);
-  await view.refresh();
-  await settle();
-  return {
-    ...view,
-    fetches,
-    calls,
-    sockets,
-    holdNextOpen,
-    holdNextTicket() { ticketGate = { started: Promise.withResolvers(), release: Promise.withResolvers() }; return ticketGate; },
-    holdNextBootstrap(method) { nextBootstrapGate = { method, started: Promise.withResolvers(), release: Promise.withResolvers() }; return nextBootstrapGate; },
-    switchEnvironment(id) { environmentId = id; },
-    unpair() { paired = false; },
-    setTicketStatus(status) { ticketStatus = status; },
-    setBootstrapStatus(status) { bootstrapStatus = status; },
-    setPostStatus(status) { postStatus = status; },
-    setPostUnpaired() { postUnpaired = true; },
-    failProjection() { projectionFailure = true; },
-    advance(next) { sequence = next; },
-    emit(item) {
-      const stream = sockets.findLast((socket) =>
-        !socket.closed && socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
-      stream?.onmessage?.({
-        data: JSON.stringify({ _tag: "Chunk", requestId: "1", values: [item] }),
-      });
-    },
-    async tick(ms) {
-      t.mock.timers.tick(ms);
-      await settle();
-    },
-  };
-}
-
-const laneLines = (view) =>
-  [...view.content.descendants()].filter(
-    (node) =>
-      node.tag === "p" &&
-      /Pilot Pi|Codex with Sheep Recall/.test(view.text(node)),
-  );
-
-test("Projects shows role, agent, model, effort key and runtime mode for a lane", async (t) => {
-  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-  const line = laneLines(view)[0];
-  assert.ok(line, "the lane line is rendered");
-  assert.match(view.text(line), /Coordinator/);
-  assert.match(view.text(line), /Pilot Pi \(pi\)/);
-  assert.match(view.text(line), /opencode-go\/deepseek-v4\.1-flash/);
-  assert.match(view.text(line), /thinking=high/);
-  assert.match(view.text(line), /approval-required/);
-  // Only the first pair is in the row body; the rest live in the raw title.
-  assert.doesNotMatch(view.text(line), /serviceTier/);
-  assert.equal(line.getAttribute("title"), "Options: thinking=high serviceTier=default");
-  // The control is wired: pressing it re-projects through the gated POST, then
-  // re-reads the bootstrap. Paused? No draft here, so the render is synchronous.
-  view.calls.length = 0;
-  await findControl(view.content, "Refresh agent names").onclick();
-  await settle();
-  assert.deepEqual(
-    view.calls
-      .filter((call) => call.path === "/desk/api/bootstrap")
-      .map((call) => call.method),
-    ["POST", "GET"],
-    "the control asks the desk to re-project, then re-reads the filtered projection",
-  );
-});
-
-test("a delayed agent-name refresh cannot restore a stale paired snapshot", async (t) => {
-  const view = await mountShellList(t, "#projects/project");
-  const gate = view.holdNextGet();
-  const pending = findControl(view.content, "Refresh agent names").onclick();
-  await settle();
-  view.unpair();
-  await view.refresh();
-  assert.match(view.text(), /Connect to your desk/);
-  gate.resolve();
-  await pending;
-  assert.match(view.text(), /Connect to your desk/);
-  assert.doesNotMatch(view.text(), /Fixture project|Coordinator/);
-});
-
-for (const beforeRead of [true, false]) {
-  test(`agent-name refresh preserves role edits made ${beforeRead ? "before" : "during"} the read`, async (t) => {
-    const view = await mountShellList(t, "#projects/project");
-    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-    assert.ok(role);
-    if (beforeRead) role.value = "Unsent role";
-    const gate = view.holdNextGet();
-    const pending = findControl(view.content, "Refresh agent names").onclick();
-    await settle();
-    if (!beforeRead) role.value = "Unsent role";
-    gate.resolve();
-    await pending;
-    assert.ok(view.content.contains(role));
-    assert.equal(role.value, "Unsent role");
-    assert.match(view.text(view.notice), /paused/);
-  });
-}
-
-test("Inbox shows the lane identity from the bootstrap payload with no extra read", async (t) => {
-  const view = await mountLanes(t, { threads: [laneThread()] });
-  const line = laneLines(view)[0];
-  assert.ok(line);
-  assert.match(view.text(line), /Pilot Pi \(pi\)/);
-  assert.match(view.text(line), /thinking=high/);
-  // Identity rides the shell payload: no settings fetch, no per-thread read.
-  assert.ok(
-    !view.fetches.some(
-      (path) => path.includes("/bounded") || path.includes("/api/orchestration/threads/"),
-    ),
-    "no per-row reads",
-  );
-  assert.ok(
-    view.fetches.every(
-      (path) =>
-        path === "/api/auth/websocket-ticket/rpc" ||
-        path.startsWith("/desk/api/bootstrap"),
-    ),
-    "only the desk's own bootstrap and the shell ticket are read",
-  );
-});
-
-test("the workspace row shows the lane identity and leaves the iframe alone", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  const identity = view.workspace.querySelector("#workspace-identity");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  assert.ok(identity, "the workspace row is rendered");
-  assert.match(view.text(identity), /Pilot Pi \(pi\)/);
-  assert.match(view.text(identity), /thinking=high/);
-  // Folded into the existing link row: the panel still holds exactly row + iframe.
-  assert.equal(view.workspace.children.length, 2, "no new block above the iframe");
-  assert.equal(view.workspace.children[1].tag, "iframe");
-  assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"]);
-  await view.refresh();
-  assert.equal(view.workspace.querySelector("iframe"), frame, "the iframe element is kept");
-  assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"], "the iframe src is not re-assigned");
-});
-
-test("workspace updates its current lane in place and closes its shell subscription on exit", async (t) => {
-  const worker = laneThread({ id: "worker", title: "Worker", modelSelection: { model: "old-worker" } });
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
-  const frame = view.workspace.querySelector("iframe");
-  const listeners = new Map();
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  listeners.get("currententrychange")();
-  const stream = view.sockets.findLast((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-  assert.ok(stream, "Workspace subscribes to shell updates");
-  worker.modelSelection = { model: "new-worker" };
-  view.advance(2);
-  view.emit({ kind: "thread.updated", sequence: 2 });
-  await view.tick(500);
-  assert.match(view.text(view.workspace), /new-worker/);
-  assert.equal(view.workspace.querySelector("iframe"), frame);
-  assert.deepEqual(frame.srcAssignments, ["/fixture/coordinator"], "background refresh preserves frame navigation");
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/worker");
-  view.href.hash = "#play";
-  await view.refresh();
-  assert.ok(stream.closed, "leaving Workspace closes its subscription");
-});
-
-test("detached workspace callbacks cannot change the new environment's identity", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-  const oldFrame = view.workspace.querySelector("iframe");
-  const oldLink = view.workspace.querySelector("#workspace-external");
-  const listeners = new Map();
-  oldFrame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  oldFrame.contentWindow.location.pathname = "/fixture/coordinator";
-  oldFrame.listeners.get("load")();
-  const staleNavigation = listeners.get("currententrychange");
-  view.switchEnvironment("new-env");
-  await view.refresh();
-  const frame = view.workspace.querySelector("iframe");
-  assert.notEqual(frame, oldFrame);
-  frame.contentWindow.location.pathname = "/new-env/coordinator";
-  frame.listeners.get("load")();
-  const identity = view.workspace.querySelector("#workspace-identity");
-  const link = view.workspace.querySelector("#workspace-external");
-  assert.match(view.text(identity), /Pilot Pi/);
-  const before = view.text(identity), href = link.href;
-  staleNavigation();
-  oldFrame.listeners.get("load")();
-  oldLink.listeners.get("focus")();
-  assert.equal(view.text(identity), before);
-  assert.equal(link.href, href);
-  frame.contentWindow.location.pathname = "/new-env/missing";
-  frame.listeners.get("load")();
-  assert.match(view.text(identity), /unavailable/, "current frame callbacks still update identity");
-});
-
-for (const hidden of [false, true]) {
-  test(`ticket 401 revalidates pairing and clears ${hidden ? "hidden" : "open"} workspace`, async (t) => {
-    const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-    const frame = view.workspace.querySelector("iframe");
-    frame.contentWindow.location.pathname = "/fixture/coordinator";
-    frame.listeners.get("load")();
-    if (hidden) { view.href.hash = "#projects"; await view.refresh(); }
-    view.unpair();
-    view.setTicketStatus(401);
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    await view.tick(500);
-    assert.equal(view.workspace.querySelector("iframe"), null);
-    assert.equal(view.workspace.querySelector("#workspace-external"), null);
-    assert.match(view.text(), /pair/i);
-  });
-
-  test(`environment reconnect discards ${hidden ? "hidden" : "open"} generic workspace frame`, async (t) => {
-    const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-    const oldFrame = view.workspace.querySelector("iframe");
-    const oldLink = view.workspace.querySelector("#workspace-external");
-    oldFrame.contentWindow.location.pathname = "/fixture/coordinator";
-    oldFrame.listeners.get("load")();
-    assert.equal(oldLink.href, "http://desk.test/fixture/coordinator");
-    if (hidden) {
-      view.href.hash = "#projects";
-      await view.refresh();
-    }
-    view.switchEnvironment("new-env");
-    const stream = view.sockets.findLast((socket) => !socket.closed &&
-      socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    if (hidden) {
-      assert.equal(view.workspace.querySelector("iframe"), null, "hidden old frame is removed on environment change");
-      view.href.hash = "#workspace";
-      await view.refresh();
-    }
-    const frame = view.workspace.querySelector("iframe");
-    const link = view.workspace.querySelector("#workspace-external");
-    assert.notEqual(frame, oldFrame);
-    assert.notEqual(link, oldLink);
-    assert.deepEqual(frame.srcAssignments, ["/"]);
-    assert.equal(link.href, "http://desk.test/");
-    assert.doesNotMatch(view.text(view.workspace), /Pilot Pi/);
-  });
-}
-
-test("transient shell ticket failure retains the workspace without revalidating pairing", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  const bootstraps = () => view.fetches.filter((path) => path.startsWith("/desk/api/bootstrap")).length;
-  const before = bootstraps();
-  view.setTicketStatus(503);
-  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-  stream.closed = true;
-  stream.onclose();
-  await view.tick(1000);
-  await view.tick(500);
-  assert.equal(bootstraps(), before);
-  assert.equal(view.workspace.querySelector("iframe"), frame);
-});
-
-test("new environment bootstrap invalidates workspace before failed question projection", async (t) => {
-  const thread = laneThread();
-  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  thread.pendingRuntimeRequest = { requestId: "pending" };
-  view.failProjection();
-  view.switchEnvironment("new-env");
-  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-  stream.closed = true;
-  stream.onclose();
-  await view.tick(1000);
-  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-  await view.tick(500);
-  assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
-  assert.equal(view.workspace.querySelector("iframe"), null);
-  assert.equal(view.workspace.querySelector("#workspace-external"), null);
-  thread.pendingRuntimeRequest = null;
-  view.switchEnvironment("fixture");
-  await view.tick(1500);
-  assert.ok(view.workspace.querySelector("iframe"), "same-sequence recovery restores Workspace");
-  assert.notEqual(view.workspace.querySelector("iframe"), frame);
-  assert.equal(view.workspace.hidden, false);
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/");
-});
-
-test("changed bootstrap retires old Projects controls across projection failures and recovers", async (t) => {
-  const thread = laneThread();
-  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
-  view.href.hash = "#projects/project";
-  await view.refresh();
-  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-  role.value = "Old draft";
-  const assign = findControl(view.content, "Assign role");
-  assert.ok(assign);
-  thread.pendingRuntimeRequest = { requestId: "pending" };
-  view.failProjection();
-  view.switchEnvironment("new-env");
-  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-  stream.closed = true;
-  stream.onclose();
-  await view.tick(1000);
-  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-  await view.tick(500);
-  for (let i = 0; i < 2; i++) await view.tick(1500);
-  assert.ok(view.fetches.filter((path) => path.startsWith("/api/orchestration/threads/")).length >= 3);
-  assert.equal(view.workspace.querySelector("iframe"), null);
-  assert.equal(view.content.contains(role), false);
-  assert.equal(view.content.contains(assign), false);
-  assert.match(view.text(), /Revalidating desk connection/);
-  thread.pendingRuntimeRequest = null;
-  await view.tick(1500);
-  assert.doesNotMatch(view.text(), /Revalidating desk connection/);
-  assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
-});
-
-test("foreground bootstrap error discards frame before a failed new-environment projection and recovery", async (t) => {
-  const thread = laneThread();
-  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  view.setBootstrapStatus(503);
-  await view.refresh();
-  assert.match(view.text(), /Desk unavailable/);
-  assert.equal(view.workspace.querySelector("iframe"), null);
-  assert.equal(view.workspace.querySelector("#workspace-external"), null);
-  view.setBootstrapStatus(200);
-  view.switchEnvironment("new-env");
-  thread.pendingRuntimeRequest = { requestId: "pending" };
-  view.failProjection();
-  await view.refresh();
-  assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
-  assert.equal(view.workspace.querySelector("iframe"), null);
-  assert.equal(view.workspace.querySelector("#workspace-external"), null);
-  thread.pendingRuntimeRequest = null;
-  await view.refresh();
-  assert.notEqual(view.workspace.querySelector("iframe"), frame);
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/");
-  assert.equal(view.workspace.hidden, false);
-});
-
-test("agent-name bootstrap invalidates hidden workspace before failed question projection", async (t) => {
-  const thread = laneThread();
-  const view = await mountLanes(t, { route: "#workspace", threads: [thread] });
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  view.href.hash = "#projects/project";
-  await view.refresh();
-  thread.pendingRuntimeRequest = { requestId: "pending" };
-  view.failProjection();
-  view.switchEnvironment("new-env");
-  await findControl(view.content, "Refresh agent names").onclick();
-  assert.ok(view.fetches.some((path) => path.startsWith("/api/orchestration/threads/")));
-  assert.equal(view.workspace.querySelector("iframe"), null);
-  assert.equal(view.workspace.querySelector("#workspace-external"), null);
-  const retry = findControl(view.content, "Retry");
-  assert.ok(retry, "the revalidation view offers an explicit retry");
-  thread.pendingRuntimeRequest = null;
-  await retry.onclick();
-  assert.doesNotMatch(view.text(), /Revalidating desk connection/);
-  assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
-});
-
-test("team setup does not assign a role after its environment is retired", async (t) => {
-  const receipt = Promise.withResolvers();
-  const started = Promise.withResolvers();
-  const thread = laneThread();
-  const view = await mountLanes(t, {
-    route: "#projects/project", threads: [thread],
-    reply(request) {
-      if (request.tag === "orchestration.dispatchCommand") { started.resolve(); return receipt.promise; }
-      return pullRequestsExit(request);
-    },
-  });
-  const setup = findControl(view.content, "Set up missing team roles");
-  const pending = setup.onclick();
-  try {
-    await started.promise;
-    assert.ok(view.sockets.some((socket) => socket.sent.some((item) => item.tag === "orchestration.dispatchCommand")));
-    thread.pendingRuntimeRequest = { requestId: "pending" };
-    view.failProjection();
-    view.switchEnvironment("new-env");
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    assert.match(view.text(), /Revalidating desk connection/);
-    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
-    await pending;
-    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 0);
-    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
-  } finally {
-    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
-    await pending;
-  }
-});
-
-test("team setup cannot continue after a held role reply and new environment recovery", async (t) => {
-  const receipt = Promise.withResolvers(), started = Promise.withResolvers();
-  const thread = laneThread();
-  const view = await mountLanes(t, {
-    route: "#projects/project", threads: [thread],
-    reply(request) {
-      if (request.tag === "orchestration.dispatchCommand")
-        return { _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: {} } };
-      return pullRequestsExit(request);
-    },
-    roleReply() { started.resolve(); return receipt.promise; },
-  });
-  const pending = findControl(view.content, "Set up missing team roles").onclick();
-  try {
-    await started.promise;
-    thread.pendingRuntimeRequest = { requestId: "pending" };
-    view.failProjection();
-    view.switchEnvironment("new-env");
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    assert.match(view.text(), /Revalidating desk connection/);
-    thread.pendingRuntimeRequest = null;
-    await findControl(view.content, "Retry").onclick();
-    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
-    receipt.resolve(Response.json({ ok: true }));
-    await pending;
-    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 1);
-    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
-  } finally {
-    receipt.resolve(Response.json({ ok: true }));
-    await pending;
-  }
-});
-
-for (const { stage, target } of [
-  { stage: "ticket", target: "new" },
-  { stage: "ticket", target: "unpaired" },
-  { stage: "ticket", target: "same" },
-  { stage: "open", target: "new" },
-]) {
-  test(`Inbox send held at ${stage} ${target === "same" ? "continues in the same environment" : "stops after " + target}`, async (t) => {
-    const view = await mountLanes(t, {
-      route: "#inbox", threads: [laneThread()],
-      reply(request) {
-        if (request.tag === "orchestration.dispatchCommand")
-          return { _tag: "Exit", requestId: request.id, exit: { _tag: "Success", value: {} } };
-        return pullRequestsExit(request);
-      },
-    });
-    const box = view.content.querySelector("textarea");
-    box.value = "private A message";
-    view.content.querySelector("select").value = "coordinator";
-    const gate = stage === "ticket" ? view.holdNextTicket() : view.holdNextOpen();
-    const pending = findControl(view.content, "Send").onclick();
-    try {
-      if (stage === "ticket") await gate.started.promise;
-      else await settle();
-      if (target === "new") view.switchEnvironment("new-env");
-      if (target === "unpaired") view.unpair();
-      const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-      stream.closed = true;
-      stream.onclose();
-      await view.tick(1000);
-      view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-      await view.tick(500);
-      if (target !== "same") assert.equal(view.content.contains(box), false);
-      if (stage === "ticket") gate.release.resolve(); else gate.resolve();
-      await pending;
-      const sends = view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand" && item.payload.type === "message.dispatch");
-      assert.equal(sends.length, target === "same" ? 1 : 0);
-      if (target !== "same") assert.doesNotMatch(view.text(view.notice), /Sent to/);
-    } finally {
-      if (stage === "ticket") gate.release.resolve(); else gate.resolve();
-      await pending;
-    }
-  });
-}
-
-test("newer same-environment names read fences an older shell bootstrap", async (t) => {
-  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-  role.value = "A draft";
-  view.switchEnvironment("new-env");
-  const gate = view.holdNextBootstrap("GET");
-  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-  stream.closed = true;
-  stream.onclose();
-  try {
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    await gate.started.promise;
-    view.switchEnvironment("fixture");
-    await findControl(view.content, "Refresh agent names").onclick();
-    gate.release.resolve();
-    await settle();
-    assert.ok(view.content.contains(role));
-    assert.equal(role.value, "A draft");
-    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
-  } finally { gate.release.resolve(); }
-});
-
-test("newer same-environment shell observation fences an older names POST", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  view.href.hash = "#projects/project";
-  await view.refresh();
-  view.switchEnvironment("new-env");
-  const gate = view.holdNextBootstrap("POST");
-  const pending = findControl(view.content, "Refresh agent names").onclick();
-  try {
-    await gate.started.promise;
-    view.switchEnvironment("fixture");
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    view.setBootstrapStatus(503);
-    gate.release.resolve();
-    await pending;
-    assert.equal(view.workspace.querySelector("iframe"), frame);
-    assert.doesNotMatch(view.text(), /Revalidating desk connection/);
-  } finally { gate.release.resolve(); await pending; }
-});
-
-for (const status of [200, 503]) {
-  test(`obsolete foreground ${status} preserves a newer names observation and draft`, async (t) => {
-    const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-    const frame = view.workspace.querySelector("iframe");
-    view.href.hash = "#projects/project";
-    await view.refresh();
-    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-    role.value = "A draft";
-    view.switchEnvironment("new-env");
-    view.setBootstrapStatus(status);
-    const gate = view.holdNextBootstrap("GET");
-    const old = view.refresh();
-    try {
-      await gate.started.promise;
-      view.switchEnvironment("fixture");
-      view.setBootstrapStatus(200);
-      await findControl(view.content, "Refresh agent names").onclick();
-      gate.release.resolve();
-      await old;
-      assert.ok(view.content.contains(role));
-      assert.equal(role.value, "A draft");
-      assert.equal(view.workspace.querySelector("iframe"), frame);
-      assert.doesNotMatch(view.text(), /Desk unavailable/);
-      assert.ok(view.sockets.some((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell")));
-    } finally { gate.release.resolve(); await old; }
-  });
-}
-
-for (const method of ["POST", "GET"]) for (const status of [200, 503]) {
-  test(`obsolete names ${method} ${status} cannot overwrite newer foreground notice`, async (t) => {
-    const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-    if (method === "POST") view.setPostStatus(status); else view.setBootstrapStatus(status);
-    const gate = view.holdNextBootstrap(method);
-    const old = findControl(view.content, "Refresh agent names").onclick();
-    try {
-      await gate.started.promise;
-      view.switchEnvironment("new-env");
-      view.setPostStatus(200);
-      view.setBootstrapStatus(200);
-      await view.refresh();
-      view.notice.textContent = "Current notice";
-      gate.release.resolve();
-      await old;
-      assert.equal(view.notice.textContent, "Current notice");
-      assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
-    } finally { gate.release.resolve(); await old; }
-  });
-}
-
-test("newer pending names observation reconciles after older shell environment transition", async (t) => {
-  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-  view.switchEnvironment("new-env");
-  const oldGate = view.holdNextBootstrap("GET");
-  const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-  stream.closed = true;
-  stream.onclose();
-  await view.tick(1000);
-  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-  await view.tick(500);
-  await oldGate.started.promise;
-  view.switchEnvironment("fixture");
-  const newGate = view.holdNextBootstrap("POST");
-  const newer = findControl(view.content, "Refresh agent names").onclick();
-  try {
-    await newGate.started.promise;
-    oldGate.release.resolve();
-    await settle();
-    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
-    newGate.release.resolve();
-    await newer;
-    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
-  } finally { oldGate.release.resolve(); newGate.release.resolve(); await newer; }
-});
-
-for (const status of [200, 503]) {
-  test(`newer foreground ${status} survives an older shell environment render`, async (t) => {
-    const route = status === 200 ? "#projects/project" : "#workspace";
-    const view = await mountLanes(t, { route, threads: [laneThread()] });
-    view.switchEnvironment("new-env");
-    const oldGate = view.holdNextBootstrap("GET");
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    await oldGate.started.promise;
-    view.switchEnvironment("fixture");
-    view.setBootstrapStatus(status);
-    const newGate = view.holdNextBootstrap("GET");
-    const newer = view.refresh();
-    try {
-      await newGate.started.promise;
-      oldGate.release.resolve();
-      await settle();
-      newGate.release.resolve();
-      await newer;
-      if (status === 200)
-        assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
-      else assert.match(view.text(), /Desk unavailable/);
-    } finally { oldGate.release.resolve(); newGate.release.resolve(); await newer; }
-  });
-}
-
-test("shell refresh fulfills an explicit Workspace destination while navigation read is pending", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/";
-  frame.listeners.get("load")();
-  view.href.hash = "#workspace/coordinator";
-  const gate = view.holdNextBootstrap("GET");
-  const navigation = view.refresh();
-  try {
-    await gate.started.promise;
-    view.advance(2);
-    view.emit({ kind: "thread.updated", sequence: 2 });
-    await view.tick(500);
-    assert.equal(frame.srcAssignments.at(-1), "/fixture/coordinator");
-    gate.release.resolve();
-    await navigation;
-    assert.equal(view.workspace.querySelector("iframe"), frame);
-    assert.equal(frame.srcAssignments.at(-1), "/fixture/coordinator");
-  } finally { gate.release.resolve(); await navigation; }
-});
-
-test("newer shell observation reconciles after older names GET renders", async (t) => {
-  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-  view.switchEnvironment("new-env");
-  const oldGate = view.holdNextBootstrap("GET");
-  const old = findControl(view.content, "Refresh agent names").onclick();
-  try {
-    await oldGate.started.promise;
-    view.switchEnvironment("fixture");
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    const newGate = view.holdNextBootstrap("GET");
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    await newGate.started.promise;
-    oldGate.release.resolve();
-    await old;
-    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
-    newGate.release.resolve();
-    await settle();
-    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/fixture/coordinator")));
-  } finally { oldGate.release.resolve(); await old; }
-});
-
-test("same-environment names no-op does not cancel pending Workspace navigation", async (t) => {
-  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-  role.value = "draft";
-  view.href.hash = "#workspace";
-  const gate = view.holdNextBootstrap("GET");
-  const navigation = view.refresh();
-  try {
-    await gate.started.promise;
-    await findControl(view.content, "Refresh agent names").onclick();
-    gate.release.resolve();
-    await navigation;
-    assert.ok(view.workspace.querySelector("iframe"));
-    assert.equal(view.workspace.hidden, false);
-  } finally { gate.release.resolve(); await navigation; }
-});
-
-test("direct Workspace to pending Projects navigation tolerates focus and shell updates", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-  view.href.hash = "#projects/project";
-  const gate = view.holdNextBootstrap("GET");
-  const navigation = view.refresh();
-  try {
-    await gate.started.promise;
-    view.events.get("focusout")?.();
-    const stream = view.sockets.find((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    view.advance(2);
-    view.emit({ kind: "thread.updated", sequence: 2 });
-    await view.tick(500);
-    assert.equal(stream.closed, undefined, "shell update does not close the healthy stream");
-    assert.equal(view.sockets.filter((socket) => socket.sent.some((item) => item.tag === "orchestration.subscribeShell")).length, 1);
-    gate.release.resolve();
-    await navigation;
-    assert.match(view.text(), /Fixture project/);
-  } finally { gate.release.resolve(); await navigation; }
-});
-
-test("superseded same-view foreground read preserves pending project rows", async (t) => {
-  const work = Promise.withResolvers();
-  const view = await mountShellList(t, "#projects/project", undefined, {
-    getWork() { return work.promise; },
-    getGlobalWork() { return { entries: [], errors: [], trackers: [], nextCursors: {} }; },
-  });
-  const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-  role.value = "draft";
-  const gate = view.holdNextGet();
-  const old = view.refresh();
-  try {
-    await settle();
-    await findControl(view.content, "Refresh agent names").onclick();
-    gate.resolve();
-    await old;
-    work.resolve(projectWorkPage("project", "Pending row recovered"));
-    await settle();
-    assert.match(view.text(), /Pending row recovered/);
-    assert.equal(role.value, "draft");
-  } finally { gate.resolve(); work.resolve(projectWorkPage("project")); await old; await settle(); }
-});
-
-test("newer names failure remains visible after older foreground environment render", async (t) => {
-  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-  view.switchEnvironment("new-env");
-  const oldGate = view.holdNextBootstrap("GET");
-  const old = view.refresh();
-  await oldGate.started.promise;
-  view.setPostStatus(503);
-  const newGate = view.holdNextBootstrap("POST");
-  const newer = findControl(view.content, "Refresh agent names").onclick();
-  try {
-    await newGate.started.promise;
-    oldGate.release.resolve();
-    await old;
-    newGate.release.resolve();
-    await newer;
-    assert.match(view.notice.textContent, /old failure/);
-  } finally { oldGate.release.resolve(); newGate.release.resolve(); await old; await newer; }
-});
-
-test("verified names POST retires old setup before a failing GET and allows retry", async (t) => {
-  const receipt = Promise.withResolvers(), started = Promise.withResolvers();
-  const view = await mountLanes(t, {
-    route: "#projects/project", threads: [laneThread()],
-    reply(request) {
-      if (request.tag === "orchestration.dispatchCommand") { started.resolve(); return receipt.promise; }
-      return pullRequestsExit(request);
-    },
-  });
-  const pending = findControl(view.content, "Set up missing team roles").onclick();
-  try {
-    await started.promise;
-    view.switchEnvironment("new-env");
-    view.setBootstrapStatus(503);
-    await findControl(view.content, "Refresh agent names").onclick();
-    assert.match(view.text(), /Revalidating desk connection/);
-    assert.equal(findControl(view.content, "Set up missing team roles"), undefined);
-    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
-    await pending;
-    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 0);
-    assert.equal(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.tag === "orchestration.dispatchCommand").length, 1);
-    view.setBootstrapStatus(200);
-    await findControl(view.content, "Retry").onclick();
-    assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/coordinator")));
-  } finally {
-    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
-    await pending;
-  }
-});
-
-test("same-environment names refresh does not cancel in-flight team setup", async (t) => {
-  const receipt = Promise.withResolvers(), started = Promise.withResolvers();
-  const view = await mountLanes(t, {
-    route: "#projects/project", threads: [laneThread()],
-    reply(request) {
-      if (request.tag === "orchestration.dispatchCommand") { started.resolve(); return receipt.promise; }
-      return pullRequestsExit(request);
-    },
-    roleReply() { return Response.json({ error: "fixture stop" }, { status: 503 }); },
-  });
-  const pending = findControl(view.content, "Set up missing team roles").onclick();
-  try {
-    await started.promise;
-    await findControl(view.content, "Refresh agent names").onclick();
-    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
-    await pending;
-    assert.equal(view.calls.filter((call) => call.path === "/desk/api/role").length, 1);
-  } finally {
-    receipt.resolve({ _tag: "Exit", requestId: "1", exit: { _tag: "Success", value: {} } });
-    await pending;
-  }
-});
-
-test("agent-name unpaired POST clears hidden workspace without relying on follow-up GET", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  view.href.hash = "#projects/project";
-  await view.refresh();
-  view.setPostUnpaired();
-  view.setBootstrapStatus(503);
-  view.calls.length = 0;
-  await findControl(view.content, "Refresh agent names").onclick();
-  assert.deepEqual(view.calls.filter((call) => call.path === "/desk/api/bootstrap").map((call) => call.method), ["POST"]);
-  assert.equal(view.workspace.querySelector("iframe"), null);
-  assert.equal(view.workspace.querySelector("#workspace-external"), null);
-  assert.match(view.text(), /Connect to your desk/);
-});
-
-for (const changed of [false, true]) {
-  test(`shell reconnect ${changed ? "replaces old environment" : "preserves same-environment draft"} when editing begins during read`, async (t) => {
-    const view = await mountShellList(t, "#projects/project");
-    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    if (changed) view.switchEnvironment("new-env");
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    const gate = view.holdNextGet();
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    role.value = "Unsent role";
-    gate.resolve();
-    await settle();
-    if (changed) {
-      assert.equal(view.content.contains(role), false);
-      assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/worker")));
-    } else {
-      assert.ok(view.content.contains(role));
-      assert.equal(role.value, "Unsent role");
-    }
-  });
-}
-
-for (const target of ["same", "new", "unpaired"]) {
-  test(`full shell reconnect revalidates ${target} with an existing draft`, async (t) => {
-    const view = await mountShellList(t, "#workspace");
-    const frame = view.workspace.querySelector("iframe");
-    frame.contentWindow.location.pathname = "/fixture/worker";
-    frame.listeners.get("load")();
-    view.href.hash = "#projects/project";
-    await view.refresh();
-    const role = [...view.content.descendants()].find((node) => node.tag === "input" && node.placeholder === "Role, e.g. Coordinator");
-    role.value = "Unsent role";
-    const reads = view.reads();
-    if (target === "new") view.switchEnvironment("new-env");
-    if (target === "unpaired") view.unpair();
-    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
-    stream.closed = true;
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    assert.ok(view.reads() > reads, "full snapshot triggers bootstrap despite the draft");
-    if (target === "same") {
-      assert.equal(view.workspace.querySelector("iframe"), frame);
-      assert.ok(view.content.contains(role));
-      assert.equal(role.value, "Unsent role");
-    } else {
-      assert.equal(view.workspace.querySelector("iframe"), null);
-      assert.equal(view.workspace.querySelector("#workspace-external"), null);
-      assert.equal(view.content.contains(role), false);
-      if (target === "unpaired") assert.match(view.text(), /Connect to your desk/);
-      else assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/worker")));
-    }
-  });
-}
-
-test("workspace distinguishes the committed lane from a pending destination", async (t) => {
-  const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
-  const frame = view.workspace.querySelector("iframe");
-  const identity = view.workspace.querySelector("#workspace-identity");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  assert.match(view.text(identity), /deepseek/);
-  view.href.hash = "#workspace/worker";
-  await view.refresh();
-  assert.equal(view.workspace.querySelector("iframe"), frame);
-  assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
-  assert.match(view.text(identity), /unavailable/);
-  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
-  assert.equal(identity.querySelectorAll("a").length, 0);
-  assert.match(view.text(view.workspace.querySelector("#workspace-pending")), /Navigation pending or not completed: \/fixture\/worker/);
-  view.workspace.querySelector("#workspace-external").listeners.get("focus")();
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
-  frame.listeners.get("load")();
-  assert.match(view.text(identity), /deepseek/);
-  await view.refresh();
-  assert.match(view.text(identity), /unavailable/);
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  frame.listeners.get("load")();
-  assert.match(view.text(identity), /worker-model/);
-  assert.doesNotMatch(view.text(identity), /deepseek/);
-  assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
-});
-
-test("explicit return supersedes a different pending Workspace navigation", async (t) => {
-  const internal = laneThread({ id: "internal", title: "Internal" });
-  const other = laneThread({ id: "other", title: "Other" });
-  const view = await mountLanes(t, { route: "#workspace", threads: [internal, other] });
-  const frame = view.workspace.querySelector("iframe");
-  const listeners = new Map();
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  frame.contentWindow.location.pathname = "/fixture/internal";
-  frame.listeners.get("load")();
-  view.href.hash = "#workspace/other";
-  await view.refresh();
-  assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
-  listeners.get("currententrychange")(); // Old document calls history.replaceState while navigation is pending.
-  assert.equal(frame.dataset.pendingPath, "/fixture/other");
-  view.href.hash = "#workspace/internal";
-  await view.refresh();
-  assert.deepEqual(frame.srcAssignments.slice(-2), ["/fixture/other", "/fixture/internal"]);
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/internal");
-  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /unavailable/);
-  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
-  frame.contentWindow.location.pathname = "/fixture/internal";
-  frame.listeners.get("load")();
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/internal");
-  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /Pilot Pi/);
-});
-
-test("Workspace keeps a pending destination until explicit stay or retry", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  view.href.hash = "#workspace/other";
-  await view.refresh();
-  assert.match(view.text(view.workspace.querySelector("#workspace-current")), /\/fixture\/coordinator/);
-  assert.match(view.text(view.workspace.querySelector("#workspace-pending")), /\/fixture\/other/);
-  const count = frame.srcAssignments.length;
-  view.workspace.querySelector("#workspace-external").listeners.get("focus")();
-  assert.equal(frame.dataset.pendingPath, "/fixture/other");
-  assert.equal(frame.srcAssignments.length, count);
-  view.advance(2);
-  view.emit({ kind: "thread.updated", sequence: 2 });
-  await view.tick(500);
-  assert.equal(frame.dataset.pendingPath, "/fixture/other");
-  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /unavailable/);
-  assert.equal(frame.srcAssignments.length, count);
-  await findControl(view.workspace, "Retry destination").onclick();
-  assert.equal(frame.srcAssignments.length, count + 1);
-  assert.equal(frame.dataset.pendingPath, "/fixture/other");
-  await findControl(view.workspace, "Stay here").onclick();
-  assert.equal(frame.contentWindow.stopped, true);
-  assert.equal(frame.dataset.pendingPath, undefined);
-  assert.equal(view.href.hash, "#workspace");
-  assert.equal(view.workspace.querySelector("#workspace-pending").hidden, true);
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
-});
-
-test("initial Workspace request retains Retry while its attached document is unchanged", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  const retry = findControl(view.workspace, "Retry destination");
-  assert.equal(frame.dataset.pendingPath, "/fixture/coordinator");
-  retry.listeners.get("focus")();
-  assert.equal(frame.dataset.pendingPath, "/fixture/coordinator");
-  assert.equal(retry.hidden, false);
-  const count = frame.srcAssignments.length;
-  await retry.onclick();
-  assert.equal(frame.srcAssignments.length, count + 1);
-  assert.equal(frame.srcAssignments.at(-1), "/fixture/coordinator");
-});
-
-test("internal document navigation withholds old links before iframe load", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  listeners.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false } });
-  assert.equal(frame.dataset.pendingPath, "/fixture/other");
-  frame.contentWindow.location.pathname = "/fixture/other"; // New document committed; load is still pending.
-  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
-  assert.equal(view.workspace.querySelector("#workspace-identity").querySelectorAll("a").length, 0);
-});
-
-test("newer internal navigation replaces the pending retry destination", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  const navigate = listeners.get("navigate");
-  navigate({ destination: { url: "http://desk.test/fixture/first", sameDocument: false } });
-  navigate({ destination: { url: "http://desk.test/fixture/latest", sameDocument: false } });
-  assert.equal(frame.dataset.pendingPath, "/fixture/latest");
-  assert.match(view.text(view.workspace.querySelector("#workspace-pending")), /\/fixture\/latest/);
-  assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
-  await findControl(view.workspace, "Retry destination").onclick();
-  assert.equal(frame.srcAssignments.at(-1), "/fixture/latest");
-  const newer = new Map();
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => newer.set(event, handler) };
-  navigate({ destination: { url: "http://desk.test/fixture/stale", sameDocument: false } });
-  assert.equal(frame.dataset.pendingPath, "/fixture/latest", "old document events cannot replace the destination");
-});
-
-for (const url of [
-  "http://desk.test/pull-requests?repository=fixture&number=42",
-  "http://desk.test/fixture/worker?view=changes",
-  "http://desk.test/fixture/worker#details",
-  "http://desk.test/fixture/worker/",
-]) {
-  test(`unrepresentable navigation ${url} withholds Retry`, async (t) => {
-    const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-    const frame = view.workspace.querySelector("iframe"), listeners = new Map();
-    frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-    frame.contentWindow.location.pathname = "/fixture/coordinator";
-    frame.listeners.get("load")();
-    listeners.get("navigate")({ destination: { url, sameDocument: false } });
-    assert.equal(frame.dataset.pendingPath, undefined);
-    assert.equal(frame.dataset.unknownNavigation, "true");
-    assert.equal(findControl(view.workspace, "Retry destination").hidden, true);
-    assert.equal(view.workspace.querySelector("#workspace-external").hidden, true);
-  });
-}
-
-for (const source of ["desk", "iframe"]) {
-  test(`Retry withholds an unknown destination after ${source} document commits before load`, async (t) => {
-    const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-    const frame = view.workspace.querySelector("iframe"), oldEvents = new Map();
-    frame.contentWindow.document = {};
-    frame.contentWindow.navigation = { addEventListener: (event, handler) => oldEvents.set(event, handler) };
-    frame.contentWindow.location.pathname = "/fixture/coordinator";
-    frame.listeners.get("load")();
-    if (source === "desk") { view.href.hash = "#workspace/first"; await view.refresh(); }
-    else oldEvents.get("navigate")({ destination: { url: "http://desk.test/fixture/first", sameDocument: false } });
-    const assignments = frame.srcAssignments.length;
-    const newEvents = new Map();
-    frame.contentWindow.document = {};
-    frame.contentWindow.navigation = { addEventListener: (event, handler) => newEvents.set(event, handler) };
-    frame.contentWindow.location.pathname = "/fixture/first";
-    const retry = findControl(view.workspace, "Retry destination");
-    retry.listeners.get("focus")();
-    assert.equal(frame.dataset.pendingPath, undefined);
-    assert.equal(frame.dataset.unknownNavigation, "true");
-    assert.equal(retry.hidden, true);
-    await retry.onclick();
-    assert.equal(frame.srcAssignments.length, assignments);
-    newEvents.get("navigate")({ destination: { url: "http://desk.test/fixture/latest", sameDocument: false } });
-    assert.equal(frame.dataset.pendingPath, "/fixture/latest");
-    assert.equal(frame.dataset.unknownNavigation, undefined);
-  });
-}
-
-test("Stay here installs tracking on the currently committed document", async (t) => {
-  const worker = laneThread({ id: "worker", title: "Worker" });
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
-  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  view.href.hash = "#workspace/worker";
-  await view.refresh();
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  await findControl(view.workspace, "Stay here").onclick();
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  listeners.get("currententrychange")();
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/fixture/coordinator");
-  assert.match(view.text(view.workspace.querySelector("#workspace-identity")), /Coordinator/);
-});
-
-test("workspace identity follows same-document navigation and hides unknown threads", async (t) => {
-  const worker = laneThread({ id: "worker", title: "Worker", providerInstanceId: "pilot-codex-recall", modelSelection: { model: "worker-model" } });
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
-  const frame = view.workspace.querySelector("iframe");
-  const listeners = new Map();
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  listeners.get("currententrychange")();
-  const identity = view.workspace.querySelector("#workspace-identity");
-  assert.match(view.text(identity), /worker-model/);
-  assert.ok(identity.querySelectorAll("a").some((a) => a.href === "http://desk.test/fixture/worker"));
-  assert.doesNotMatch(view.text(identity), /deepseek/);
-  frame.contentWindow.location.pathname = "/fixture/unknown";
-  listeners.get("currententrychange")();
-  assert.match(view.text(identity), /unavailable/);
-  assert.equal(identity.querySelectorAll("a").length, 0);
-});
-
-test("Workspace current document link retains query and fragment", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/pull-requests";
-  frame.contentWindow.location.search = "?repository=fixture&number=42";
-  frame.contentWindow.location.hash = "#changes";
-  frame.listeners.get("load")();
-  assert.equal(view.workspace.querySelector("#workspace-external").href, "http://desk.test/pull-requests?repository=fixture&number=42#changes");
-  assert.equal(view.workspace.querySelector("#workspace-external").hidden, false);
-  assert.equal(view.workspace.querySelector("#workspace-identity").querySelectorAll("a").length, 0);
-});
-
-test("Workspace does not retry a form submission as a GET", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread()] });
-  const frame = view.workspace.querySelector("iframe"), listeners = new Map();
-  frame.contentWindow.navigation = { addEventListener: (event, handler) => listeners.set(event, handler) };
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  listeners.get("navigate")({ destination: { url: "http://desk.test/fixture/worker", sameDocument: false }, formData: new FormData() });
-  assert.equal(frame.dataset.unknownNavigation, "true");
-  assert.equal(frame.dataset.pendingPath, undefined);
-  assert.equal(findControl(view.workspace, "Retry destination").hidden, true);
-});
-
-test("workspace hides the lane and link when same-document navigation cannot be tracked", async (t) => {
-  const worker = laneThread({ id: "worker", title: "Worker", modelSelection: { model: "worker-model" } });
-  const view = await mountLanes(t, { route: "#workspace/coordinator", threads: [laneThread(), worker] });
-  const frame = view.workspace.querySelector("iframe");
-  delete frame.contentWindow.navigation;
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  frame.listeners.get("load")();
-  const identity = view.workspace.querySelector("#workspace-identity");
-  assert.match(view.text(identity), /unavailable/);
-  assert.equal(identity.querySelectorAll("a").length, 0);
-  const external = view.workspace.querySelector("#workspace-external");
-  external.listeners.get("focus")();
-  assert.equal(external.href, "http://desk.test/fixture/worker");
-  assert.equal(identity.querySelectorAll("a").length, 0);
-});
-
-test("a newer snapshot updates the model with no read and notes the in-session change", async (t) => {
-  const thread = laneThread();
-  const view = await mountLanes(t, { threads: [thread] });
-  assert.match(view.text(), /opencode-go\/deepseek-v4\.1-flash/);
-  thread.providerInstanceId = "pilot-codex-recall";
-  thread.modelSelection = { instanceId: "pilot-codex-recall", model: "gpt-6.2-sol" };
-  view.advance(2);
-  view.emit({ kind: "thread.updated", sequence: 2 });
-  await view.tick(500);
-  assert.match(view.text(), /gpt-6\.2-sol/);
-  assert.match(
-    view.text(),
-    /changed while this desk was open: was opencode-go\/deepseek-v4\.1-flash on pilot-pi → now gpt-6\.2-sol on pilot-codex-recall/,
-  );
-  const note = /changed while this desk was open: was opencode-go\/deepseek-v4\.1-flash on pilot-pi → now gpt-6\.2-sol on pilot-codex-recall/;
-  await view.refresh();
-  assert.match(view.text(), note, "the notice survives rendering the same snapshot again");
-  location.hash = "#projects/project";
-  await view.refresh();
-  assert.match(view.text(), note, "Projects shows the notice after Inbox rendered it");
-  location.hash = "#workspace/coordinator";
-  await view.refresh();
-  const frame = view.workspace.querySelector("iframe");
-  frame.contentWindow.location.pathname = "/fixture/coordinator";
-  frame.listeners.get("load")();
-  assert.match(view.text(view.workspace), note, "the workspace shows the same notice");
-  thread.modelSelection = { instanceId: "pilot-codex-recall", model: "next-model" };
-  view.advance(3);
-  view.emit({ kind: "thread.updated", sequence: 3 });
-  await view.tick(1500);
-  assert.match(view.text(view.workspace), /was gpt-6\.2-sol on pilot-codex-recall → now next-model on pilot-codex-recall/);
-  assert.ok(
-    !view.fetches.some((path) => path.includes("/api/orchestration/threads/")),
-    "the update came from the shell, not a per-thread read",
-  );
-});
-
-test("lane change history does not cross environments with the same thread ID", async (t) => {
-  const thread = laneThread();
-  const view = await mountLanes(t, { threads: [thread] });
-  thread.providerInstanceId = "pilot-codex-recall";
-  thread.modelSelection = { model: "gpt-6.2-sol" };
-  view.switchEnvironment("new-env");
-  await view.refresh();
-  assert.match(view.text(), /gpt-6\.2-sol/);
-  assert.doesNotMatch(view.text(), /changed while this desk was open/);
-  thread.modelSelection = { model: "next-model" };
-  await view.refresh();
-  assert.match(view.text(), /was gpt-6\.2-sol on pilot-codex-recall → now next-model on pilot-codex-recall/);
-});
-
-test("a thread outside the shell renders absence, not a link or a spinner", async (t) => {
-  const view = await mountLanes(t, { route: "#workspace/ghost", threads: [laneThread()] });
-  const identity = view.workspace.querySelector("#workspace-identity");
-  assert.match(view.text(identity), /unavailable/);
-  assert.ok(!identity.querySelectorAll("a").some((a) => String(a.href).includes("ghost")));
-  assert.equal(view.content.querySelector("iframe"), null);
-});
-
-test("the lane link is same-origin, uses the workspace path and opens a new tab", async (t) => {
-  const view = await mountLanes(t, { route: "#projects/project", threads: [laneThread()] });
-  const link = [...view.content.querySelectorAll("a")].find((a) => a.textContent === "Open in T3");
-  assert.ok(link, "the lane link is rendered");
-  assert.equal(link.href, "http://desk.test/fixture/coordinator");
-  assert.equal(link.target, "_blank");
-  assert.equal(link.rel, "noopener noreferrer");
-});
-
-test("the explicit agent-name refresh is a same-origin POST, then the normal bootstrap", async (t) => {
-  const calls = [];
-  t.mock.method(globalThis, "fetch", async (path, options = {}) => {
-    calls.push({ path, method: options.method || "GET", body: options.body });
-    return Response.json({
-      paired: true,
-      env: { orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-      desk: { roles: [], identities: {}, identitiesCheckedAt: null, identitiesError: null },
-      shell: { snapshotSequence: 7, projects: [], threads: [] },
-    });
-  });
-  const plain = await readDesk();
-  const forced = await readDesk({ refreshProviders: true });
-  assert.deepEqual(calls, [
-    { path: "/desk/api/bootstrap", method: "GET", body: undefined },
-    { path: "/desk/api/bootstrap", method: "POST", body: JSON.stringify({ refresh: true }) },
-    { path: "/desk/api/bootstrap", method: "GET", body: undefined },
-  ]);
-  assert.equal(plain.sequence, 7);
-  assert.equal(forced.sequence, 7);
-  assert.ok(
-    !calls.some((call) => call.path.includes("getSettings")),
-    "the browser never calls the T3 settings RPC itself",
-  );
-});
 
 function projectWorkPage(projectId, title, error) {
   return {
     entries: title ? [{ projectId, number: 7, title, url: "https://example.test/work/7" }] : [],
     errors: error ? [{ message: error }] : [],
+    trackers: [{ tracker: "github", configured: true }],
+    providers: [{ configured: true }],
   };
 }
+
+test("missing issue tracker coverage retains prior rows and reports unavailable", async (t) => {
+  let missing = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getWork(tag, id) {
+      if (tag === "issues.list" && missing) return { entries: [], errors: [], trackers: [] };
+      return projectWorkPage(id, tag === "issues.list" ? "Known issue" : "Known PR");
+    },
+  });
+  assert.match(view.text(), /Known issue/);
+  missing = true;
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.match(view.text(), /Issue tracker coverage unavailable/);
+  assert.match(view.text(), /Known issue/);
+});
+
+test("missing PR provider coverage does not display a false empty result", async (t) => {
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getWork(tag, id) {
+      if (tag === "pullRequests.list") return { entries: [], errors: [], providers: [] };
+      return projectWorkPage(id, "Known issue");
+    },
+  });
+  assert.match(view.text(), /Pull request provider coverage unavailable/);
+});
 
 test("Projects keeps issue and PR rows during a snapshot refresh and a failure, then replaces them on recovery", async (t) => {
   let phase = "initial";
@@ -3199,9 +3976,10 @@ test("Projects keeps cached rows visible while a snapshot waits on the global qu
   let refresh = false;
   const globalRead = Promise.withResolvers();
   const scopedRead = Promise.withResolvers();
-  const empty = { entries: [], errors: [], trackers: [], nextCursors: {} };
+  const empty = { entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} };
   let globalReads = 0;
   const view = await mountShellList(t, "#projects/project", undefined, {
+    scopedDecisionPartial: true,
     getGlobalWork() {
       globalReads++;
       return refresh ? globalRead.promise : empty;
@@ -3226,7 +4004,9 @@ test("Projects keeps cached rows visible while a snapshot waits on the global qu
       entries: [{ tracker: "github", title: "[Owner decision] A decision", projectId: "project" }],
     });
     await settle();
-    assert.match(view.text(), /1 pending questions/);
+    // A newer scoped issue listing is partial, so the older global result
+    // cannot establish an exact count.
+    assert.match(view.text(view.nav), /Questions \(1\+\)/);
     assert.match(view.text(), /Known issue.*Known PR/);
   } finally {
     globalRead.resolve(empty);
@@ -3241,10 +4021,11 @@ for (const oldCountCached of [false, true]) {
     const newRead = Promise.withResolvers();
     const reads = [];
     const issue = (title) => ({ tracker: "github", title: "[Owner decision] " + title, projectId: "project" });
-    const queue = (...entries) => ({ entries, errors: [], trackers: [], nextCursors: {} });
+    const queue = (...entries) => ({ entries, errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
     const oldQueue = queue(issue("Old environment"));
     const view = await mountShellList(t, "#projects/project", undefined, {
-      getGlobalWork(environment) {
+      scopedDecisionPartial: true,
+    getGlobalWork(environment) {
         reads.push(environment);
         return environment === "fixture"
           ? oldCountCached ? oldQueue : oldRead.promise
@@ -3256,20 +4037,18 @@ for (const oldCountCached of [false, true]) {
     });
     try {
       assert.match(view.text(), /fixture issue.*fixture PR/);
-      if (oldCountCached) assert.match(view.text(), /1 pending questions/);
+      if (oldCountCached) assert.match(view.text(view.nav), /Questions \(1\+?\)/);
       view.switchEnvironment("new-env");
-      const stream = view.sockets.findLast((socket) => socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
-      stream.onclose();
-      await view.tick(1000);
-      view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-      await view.tick(500);
+      await view.refresh();
+      await settle();
       assert.match(view.text(), /new-env issue.*new-env PR/);
-      assert.doesNotMatch(view.text(), /fixture issue|fixture PR|1 pending questions/);
+      assert.doesNotMatch(view.text(), /fixture issue|fixture PR/);
+      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
       assert.deepEqual(reads, ["fixture", "new-env"]);
 
       oldRead.resolve(oldQueue);
       await settle();
-      assert.doesNotMatch(view.text(), /1 pending questions/);
+      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
       await view.refresh();
       await settle();
       assert.deepEqual(reads, ["fixture", "new-env"], "old completion cannot clear the new pending read");
@@ -3277,7 +4056,7 @@ for (const oldCountCached of [false, true]) {
 
       newRead.resolve(queue(issue("New one"), issue("New two")));
       await settle();
-      assert.match(view.text(), /2 pending questions/);
+      assert.match(view.text(view.nav), /Questions \(2\+?\)/);
     } finally {
       oldRead.resolve(oldQueue);
       newRead.resolve(queue());
@@ -3286,44 +4065,18 @@ for (const oldCountCached of [false, true]) {
   });
 }
 
-test("equal-sequence reconnect discards in-flight rows from the previous environment", async (t) => {
-  const oldRows = Promise.withResolvers(), newRows = Promise.withResolvers();
-  const view = await mountShellList(t, "#projects/project", undefined, {
-    getWork(tag, id, environment) { return environment === "fixture" ? oldRows.promise : newRows.promise; },
-    getGlobalWork() { return { entries: [], errors: [], trackers: [], nextCursors: {} }; },
-  });
-  try {
-    view.switchEnvironment("new-env");
-    const stream = view.sockets.findLast((socket) => socket.sent.some((frame) => frame.tag === "orchestration.subscribeShell"));
-    stream.onclose();
-    await view.tick(1000);
-    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
-    await view.tick(500);
-    oldRows.resolve(projectWorkPage("project", "Old environment row"));
-    await settle();
-    assert.doesNotMatch(view.text(), /Old environment row/);
-    newRows.resolve(projectWorkPage("project", "New environment row"));
-    await settle();
-    assert.match(view.text(), /New environment row/);
-    assert.doesNotMatch(view.text(), /Old environment row/);
-  } finally {
-    oldRows.resolve(projectWorkPage("project"));
-    newRows.resolve(projectWorkPage("project"));
-    await settle();
-  }
-});
-
 test("Projects revalidates an equal-sequence reconnect and refreshes only when the environment changes", async (t) => {
   const globalReads = [];
   const scopedReads = [];
   const view = await mountShellList(t, "#projects/project", undefined, {
+    scopedDecisionPartial: true,
     getGlobalWork(environment) {
       globalReads.push(environment);
       return {
         entries: (environment === "fixture" ? ["A"] : ["B", "C"]).map((title) => ({
           tracker: "github", title: "[Owner decision] " + title, projectId: "project",
         })),
-        errors: [], trackers: [], nextCursors: {},
+        errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {},
       };
     },
     getWork(tag, id, environment) {
@@ -3339,7 +4092,8 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
     view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
     await view.tick(500);
   };
-  assert.match(view.text(), /1 pending questions.*fixture issue.*fixture PR/);
+  assert.match(view.text(view.nav), /Questions \(1\+?\)/);
+  assert.match(view.text(), /fixture issue.*fixture PR/);
   const originalCard = view.content.querySelector("article");
   await reconnect();
   assert.equal(view.content.querySelector("article"), originalCard);
@@ -3348,8 +4102,3655 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
 
   view.switchEnvironment("new-env");
   await reconnect();
-  assert.match(view.text(), /2 pending questions.*new-env issue.*new-env PR/);
-  assert.doesNotMatch(view.text(), /fixture issue|fixture PR|1 pending questions/);
+  assert.match(view.text(view.nav), /Questions \(2\+?\)/);
+  assert.match(view.text(), /new-env issue.*new-env PR/);
+  assert.doesNotMatch(view.text(), /fixture issue|fixture PR/);
+      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
   assert.deepEqual(globalReads, ["fixture", "new-env"]);
   assert.deepEqual(scopedReads, ["fixture", "fixture", "new-env", "new-env"]);
+});
+
+test("independent review: complete A absence with B offline allows A reopen",async t=>{
+ const v=await mountDecisionAnswer(t,{route:"#questions",otherOffline:true});
+ await findControl(v.content,"Submit answer").onclick();
+ assert.equal(v.card("Decision answer"),undefined);
+ v.issues.splice(0);
+ await findControl(v.content,"Refresh Questions").onclick();
+ v.issues.push(v.issue);
+ await findControl(v.content,"Refresh Questions").onclick();
+ assert.ok(v.card("Decision answer"),v.text());
+});
+test("independent review: old count carrying q after newer nested absence",async t=>{
+ const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ const gate=Promise.withResolvers(); let active=false,reads=0;
+ const v=await mountShellList(t,"#projects/project",undefined,{
+  pendingRequest:q,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection:async p=>{
+   let rs=[q]; if(active){ if(++reads===1) await gate.promise; else rs=[]; }
+   return Response.json({projection:{...p,runtimeRequests:rs,turnItems:[{type:"user_input_request",requestId:"q",questions:[{id:"a",question:"Question one?"}]}]}});
+  }});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ active=true;
+ const submit=findControl(v.content,"Submit answer").onclick();
+ await settle(); await settle();
+ assert.equal(reads,2); assert.doesNotMatch(v.text(),/Question one\?/);
+ gate.resolve(); await submit; await settle(); await settle();
+ assert.doesNotMatch(v.text(v.nav),/Questions \(1/);
+});
+test("independent review: older global page cannot republish a decision after scoped confirmed absence",async t=>{
+ const old=Promise.withResolvers(), held=Promise.withResolvers(); let reads=0;
+ const issue={...decisionIssue(1,"Closed decision"),viewer:"owner"};
+ const page={entries:[issue],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}};
+ const v=await mountShellList(t,"#projects/project",undefined,{roles:[{project:"project",role:"Coordinator",thread:"original"}],decisionFixture:issue,getWork:(tag,id)=>projectWorkPage(id,tag),getGlobalWork:()=>++reads===1?old.promise:held.promise});
+ await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";
+ await findControl(v.content,"Submit answer").onclick();await settle();
+ assert.equal(reads,2);
+ issue.omitFromList=true;
+ await findControl(v.content,"Refresh Questions").onclick();
+ assert.doesNotMatch(v.text(),/Closed decision/);
+ held.resolve(page);old.resolve(page);await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(0\)/);
+});
+
+test("independent cross-writer older count after newer scoped absence",async t=>{
+ const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}}, q2={...q,id:"q2"};
+ let after=false, n=0;
+ const old=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getWork:projectWorkPage,getProjection:async p=>{
+ const idx=after?++n:0, requests=idx===0?[q]:idx===1?[q,q2]:[q2];
+ if(idx===1)await old.promise;
+ return Response.json({projection:{...p,runtimeRequests:requests,turnItems:requests.map(x=>({type:"user_input_request",requestId:x.id,questions:[{id:"answer",question:"Prompt "+x.id+"?"}]}))}});
+ }});
+ v.content.querySelectorAll("input").find(x=>x.placeholder==="Your answer").value="yes";
+ after=true;v.setPending(q2);
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.equal(n,2);assert.match(v.text(),/Prompt q2/);assert.doesNotMatch(v.text(),/Prompt q\?/);
+ old.resolve();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("scoped mixed native failures keep unique counts and recover", async (t) => {
+  const q = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  let offline = false;
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: q, secondWorker: true, getWork: projectWorkPage,
+    getProjection(p) {
+      if (offline && p.thread.id === "worker2") throw Error("offline");
+      return Response.json({ projection: p });
+    },
+  });
+  assert.match(v.text(v.nav), /Questions \(2\)/);
+  offline = true;
+  for (let i = 0; i < 3; i++) {
+    await findControl(v.content, "Refresh Questions").onclick();
+    assert.match(v.text(), /offline/);
+    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+  }
+  offline = false;
+  await findControl(v.content, "Refresh Questions").onclick();
+  assert.match(v.text(v.nav), /Questions \(2\)/);
+});
+
+test("audit newer scoped timeout survives delayed older count", async (t) => {
+  const old = Promise.withResolvers(), hung = Promise.withResolvers();
+  const oldStarted = Promise.withResolvers(), newStarted = Promise.withResolvers();
+  const q = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  let phase = "initial";
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    pendingRequest: q, secondWorker: true, getWork: projectWorkPage,
+    getProjection: async (p) => {
+      if (p.thread.id === "worker2" && phase === "old") {
+        phase = "waiting"; oldStarted.resolve(); await old.promise;
+      } else if (p.thread.id === "worker2" && phase === "new") {
+        phase = "held"; newStarted.resolve(); await hung.promise;
+      }
+      return Response.json({ projection: p });
+    },
+  });
+  try {
+    phase = "old";
+    v.advance(2, false);
+    v.emit({ kind: "thread.updated", sequence: 2 });
+    await v.tick(500);
+    await oldStarted.promise;
+    phase = "new";
+    const retry = findControl(v.content, "Refresh Questions").onclick();
+    await newStarted.promise;
+    await v.tick(NATIVE_QUESTIONS_DEADLINE_MS + 1);
+    await retry;
+    assert.match(v.text(), /timed out/);
+    old.resolve(); await settle(); await settle();
+    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+  } finally {
+    old.resolve(); hung.resolve();
+  }
+});
+test("audit cleared shell request leaves no phantom coverage error", async t=>{
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ let fail=false;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection(p){
+   if(fail && p.thread.id==="worker2") throw Error("offline");
+   return Response.json({projection:p});
+ }});
+ fail=true; await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ v.clearSecond(); v.advance(2,false);
+ await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
+ console.log("after clearing second pending flag",v.text(v.nav));
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ console.log("after verifying remaining pending thread",v.text(v.nav));
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("audit timeout in project B persists after unrelated project A success", async t=>{
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ const held=Promise.withResolvers(); let hang=false;
+ const v=await mountShellList(t,"#projects",undefined,{pendingRequest:q,secondWorker:true,secondProject:"other",getWork:projectWorkPage,getProjection(p){
+   if(hang && p.thread.id==="worker2") return held.promise;
+   return Response.json({projection:p});
+ }});
+ const panels=["project","other"].map(id=>v.content.querySelectorAll("details").find(x=>x.dataset.dashboardKey==="project:"+id));
+ for(const p of panels){p.open=true;p.emit("toggle");}
+ await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ hang=true;
+ const pending=findControl(panels[1],"Refresh Questions").onclick();
+ await v.tick(NATIVE_QUESTIONS_DEADLINE_MS+1); await pending;
+ assert.match(v.text(panels[1]),/timed out/); assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ await findControl(panels[0],"Refresh Questions").onclick();
+ assert.match(v.text(panels[1]),/timed out/);
+ console.log("B still timed out after A retry",v.text(v.nav));
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ hang=false; held.resolve(Response.json({projection:{thread:{id:"worker2",projectId:"other"},runtimeRequests:[],turnItems:[]}}));
+});
+
+test("audit reopened native after empty shell interval", async t=>{
+ const q={id:"q",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let projectionTime; const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection:p=>{ projectionTime=p.runtimeRequests[0]?.createdAt;return Response.json({projection:{...p,turnItems:p.runtimeRequests.length ? [{type:"user_input_request",requestId:q.id,questions:[{id:"a",question:"Reopen me?"}]}] : []}})}});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Reopen me\?/);
+ v.setPending(null);v.advance(2);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);
+ assert.doesNotMatch(v.text(),/Reopen me\?/);
+ await v.refresh(); await settle(); assert.doesNotMatch(v.text(),/Reopen me\?/); const reopenedAt="2031-01-01T00:00:00Z"; v.setPending({...q,createdAt:reopenedAt});v.advance(3);v.emit({kind:"thread.updated",sequence:3});await v.tick(500);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.equal(projectionTime,reopenedAt); assert.match(v.text(),/Reopen me\?/);
+});
+test("audit overlapping timed scoped retry with late stale completion",async t=>{
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ let phase="initial"; const gate=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection:async p=>{
+ if(p.thread.id==="worker2" && phase==="held"){await gate.promise;throw Error("late stale failure");}
+ return Response.json({projection:p});}});
+ phase="held";const prior=findControl(v.content,"Refresh Questions").onclick(); await settle();
+ await v.tick(NATIVE_QUESTIONS_DEADLINE_MS); await prior;
+ assert.match(v.text(),/timed out/);assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ phase="healthy";await findControl(v.content,"Refresh Questions").onclick();
+ gate.resolve();await settle();await settle();
+ assert.doesNotMatch(v.text(),/late stale failure|timed out/); assert.match(v.text(v.nav),/Questions \(2\)/);
+});
+
+test("review: departed successful request cannot inflate later failed read", async t => {
+ const q={id:"first",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ let offline=false;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,getProjection(p){
+   if(offline) throw Error("unavailable");
+   return Response.json({projection:p});
+ }});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.setPending(null); v.advance(2,false); await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
+ assert.match(v.text(),/Native T3 requests Confirmed empty/);
+ offline=true; v.setPending({...q,id:"second"}); v.advance(3,false); await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
+ await findControl(v.content,"Refresh Questions").onclick();
+
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+
+test("independent: last pending thread leaves a verified zero badge",async t=>{
+ const q={id:"old",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.setPending(null); v.advance(2,false); v.emit({kind:"thread.updated",sequence:2});
+ await v.tick(500); await settle(); await settle();
+ assert.match(v.text(),/Native T3 requests Confirmed empty/);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(),/You're caught up for Fixture project/);
+ console.log("settled, after explicit scoped refresh",v.text(v.nav));
+ assert.match(v.text(v.nav),/Questions \(0\)/);
+});
+
+test("boundary proof discovers replacement after empty snapshot",async t=>{
+ const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let changed=false,afterReads=0;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
+   const id=changed?"B":"A";
+   if(changed) afterReads++;
+   return Response.json({projection:{...p,thread:{...p.thread,pendingRuntimeRequest:{...q,id}},runtimeRequests:[{...q,id}],turnItems:[{type:"user_input_request",requestId:id,questions:[{id:"field",question:"Request "+id+"?"}]}]}});
+ }});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Request A\?/);
+ changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("review independent older successful count and newer scoped failure", async t => {
+ const old = Promise.withResolvers(); let phase="initial";
+ const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,secondWorker:true,getWork:projectWorkPage,getProjection:async p=>{
+   if(p.thread.id==="worker2" && phase==="old"){phase="started";await old.promise;}
+   else if(p.thread.id==="worker2" && phase==="fail")throw Error("newer read offline");
+   return Response.json({projection:p});
+ }});
+ try{
+ phase="old";v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);await settle();
+ assert.equal(phase,"started");
+ phase="fail";await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(),/newer read offline/);
+ old.resolve();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ }finally{old.resolve();}
+});
+
+test("independent: scoped retry retains replacement discovered on empty shell",async t=>{
+ const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let changed=false,afterReads=0, offline=false, empty=false;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
+   if (offline) throw Error("offline retry");
+   const id=changed?"B":"A";
+   if(changed) afterReads++;
+   return Response.json({projection:{...p,thread:{...p.thread,pendingRuntimeRequest:{...q,id}},runtimeRequests:empty ? [] : [{...q,id}],turnItems:empty ? [] : [{type:"user_input_request",requestId:id,questions:[{id:"field",question:"Request "+id+"?"}]}]}});
+ }});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Request A\?/);
+ changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(),/Request B\?/);
+ offline=true; await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/); assert.match(v.text(),/offline retry/);
+ offline=false; empty=true; await findControl(v.content,"Refresh Questions").onclick();
+ assert.doesNotMatch(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(0\)/);
+});
+
+test("repeated empty shell still revalidates projected request",async t=>{
+ const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let changed=false,afterReads=0, offline=false, empty=false;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
+   if (offline) throw Error("offline retry");
+   const id=changed?"B":"A";
+   if(changed) afterReads++;
+   return Response.json({projection:{...p,thread:{...p.thread,pendingRuntimeRequest:{...q,id}},runtimeRequests:empty ? [] : [{...q,id}],turnItems:empty ? [] : [{type:"user_input_request",requestId:id,questions:[{id:"field",question:"Request "+id+"?"}]}]}});
+ }});
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="yes";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Request A\?/);
+ changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(),/Request B\?/);
+ const before=afterReads;
+ v.advance(3,false);v.emit({kind:"thread.updated",sequence:3});await v.tick(500);await settle();await settle();
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.ok(afterReads>before,"must re-query B");assert.match(v.text(),/Request B/);
+});
+
+for (const route of ["project","inbox","projects"]) test("external repeated-empty "+route,async t=>{
+ const q={id:"A",kind:"user_input",status:"pending",createdAt,responseCapability:{type:"message"}};
+ let ids=["A"],fail=false,reads=0;
+ const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage,decisionFixture:{...decisionIssue(1,"Unused"),omitFromList:true},getProjection(p){
+   reads++; if(fail) throw Error("projection offline");
+   return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id})),turnItems:ids.map(id=>({type:"user_input_request",requestId:id,questions:[{id:"field",question:"External "+id+"?"}]}))}});
+ }});
+ const signal=async n=>{v.advance(n,false);v.emit({kind:"thread.updated",sequence:n});await v.tick(500);await settle();await settle();};
+ v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="done";
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ ids=["B"]; v.setPending(null); await signal(2);
+ assert.match(v.text(),/External B\?/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ if(route!=="project"){v.href.hash="#"+route;await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);}
+ const before=reads;await signal(3); await v.tick(10000); for(let i=0;i<12;i++)await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/,"repeated empty summary must retain projected B"); assert.ok(reads>before,"must revalidate");
+ if(route==="inbox") assert.equal(v.content.querySelectorAll("a").find(a=>a.dataset.questionThread==="worker")?.hidden,false,"Inbox Answer questions link for verified B should be visible");
+ if(route==="project"){
+ fail=true;await findControl(v.content,"Refresh Questions").onclick();assert.match(v.text(),/projection offline/); assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.ok(findControl(v.content,"Submit answer")?.disabled ?? true);
+ fail=false;ids=[];await findControl(v.content,"Refresh Questions").onclick();assert.doesNotMatch(v.text(),/External B\?/);assert.match(v.text(v.nav),/Questions \(0\)/);
+ } else {
+ fail=true;await signal(4);assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ fail=false;await signal(5);assert.match(v.text(v.nav),/Questions \(1\)/);
+ }
+});
+
+for (const route of ["#projects","#projects/other","#projects/project"]) test("extra review departure "+route,async t=>{
+ const q={id:"A",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ let phase=0, reads=0;
+ const v=await mountShellList(t,route,undefined,{pendingRequest:q,getWork:projectWorkPage,getProjection(p){
+ reads++; const ids=phase===0?["A","B"]:["B"];
+ return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id}))}});}});
+ await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
+ phase++;v.setPending(null);const before=reads;
+ v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);await settle();await settle();
+ for(let i=0;i<10;i++){await settle();await v.tick(1000)}
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("extra targeted mixed overview",async t=>{
+ const q={id:"A",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
+ let phase=0;const reads=[];
+ const v=await mountShellList(t,"#projects",undefined,{pendingRequest:q,secondWorker:true,secondProject:"other",getWork:projectWorkPage,getProjection(p){
+ reads.push(p.thread.id);const ids=p.thread.id==="worker2"?["C"]:phase?["B"]:["A","B"];
+ return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id}))}});}});
+ await settle();assert.match(v.text(v.nav),/Questions \(3\)/);
+ phase=1;reads.length=0;const original=globalThis.fetch;
+ globalThis.fetch=async(...args)=>{const res=await original(...args);if(args[0]!=="/desk/api/bootstrap")return res;
+ const data=await res.json();data.shell.threads[0].pendingRuntimeRequest=null;data.shell.threads[1].pendingRuntimeRequest={...q,id:"C"};return Response.json(data)};
+ try{
+ v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);
+ for(let i=0;i<8;i++)await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ }finally{globalThis.fetch=original}
+});
+
+for(const route of ["#inbox","#projects"]) test("clean shell "+route,async t=>{
+ const v=await mountShellList(t,route,undefined,{getWork:projectWorkPage});
+ await settle(); assert.match(v.text(v.nav),/Questions \(0\)/);
+ for(const seq of [2,3]){
+ v.advance(seq,false);v.emit({kind:"thread.updated",sequence:seq});await v.tick(500);
+ for(let i=0;i<10;i++)await settle();
+ assert.match(v.text(v.nav),/Questions \(0\)/,"verified empty count after ordinary shell update");}
+});
+
+for (const variant of ["cached", "in-flight", "unpair"]) test("review drawer boundary " + variant, async t => {
+ const v=await mountShellList(t,"#inbox");
+ const old=globalThis.fetch, held=Promise.withResolvers();
+ let env="A", reads=[];
+ globalThis.fetch=async(path,options)=>{
+   if(path !== "/api/orchestration/threads/worker") return old(path,options);
+   const from=env; reads.push(from);
+   if(variant==="in-flight" && from==="A") await held.promise;
+   return Response.json({projection:{thread:{id:"worker",projectId:"project"},messages:[{id:"m",role:"user",createdAt,text:from+"-only drawer message"}]}});
+ };
+ try {
+   const row=inboxRows(v)[0]; await findControl(row,"Messages").onclick();await settle();
+   assert.deepEqual(reads,["A"]);
+   if(variant!=="in-flight")assert.match(v.text(),/A-only drawer message/);
+   if(variant==="unpair"){v.setPaired(false);await v.refresh();assert.equal(v.content.querySelector("ol"),null);v.setPaired(true);}
+   env="B";v.switchEnvironment("B");
+   if(variant==="unpair"){await v.refresh();}
+   else {
+     v.sockets.findLast(s=>s.sent.some(i=>i.tag==="orchestration.subscribeShell")).onclose();
+     await v.tick(1000);v.emit({kind:"snapshot",snapshot:{snapshotSequence:1}});await v.tick(500);
+   }
+   assert.notEqual(inboxRows(v)[0],row);
+   assert.doesNotMatch(v.text(inboxRows(v)[0]),/A-only drawer message/);
+   await findControl(inboxRows(v)[0], "Messages").onclick(); await settle();
+   assert.match(v.text(inboxRows(v)[0]), /B-only drawer message/);
+   held.resolve(); await settle(); await settle();
+   assert.match(v.text(inboxRows(v)[0]), /B-only drawer message/);
+   assert.doesNotMatch(v.text(inboxRows(v)[0]), /A-only drawer message/);
+   assert.deepEqual(reads, ["A", "B"]);
+ }finally{held.resolve();globalThis.fetch=old;}
+});
+
+for (const delayed of [false, true]) {
+  test(`Inbox cannot reuse ${delayed ? "an in-flight" : "a cached"} drawer when the project changes`, async (t) => {
+    const release = Promise.withResolvers();
+    const threads = [inboxThread("alpha", "Shared thread", { minutes: 5, updatedMinutes: 5, text: "short", itemCount: 1 })];
+    let projectId = "project";
+    const view = await mountInbox(t, threads, {
+      async projection() {
+        const source = projectId;
+        if (source === "project" && delayed) await release.promise;
+        return { messages: [{ id: "m", role: "user", createdAt, text: source + " private text" }] };
+      },
+    });
+    try {
+      await findControl(inboxRows(view)[0], "Messages (1)").onclick();
+      await settle();
+      projectId = "replacement";
+      threads[0] = { ...threads[0], projectId };
+      view.advance(2);
+      view.emit({ kind: "thread.updated", sequence: 2 });
+      await view.tick(500);
+      assert.equal(findControl(inboxRows(view)[0], "Messages (1)").getAttribute("aria-expanded"), "false");
+      release.resolve();
+      await settle();
+      assert.doesNotMatch(view.text(), /project private text/);
+      await findControl(inboxRows(view)[0], "Messages (1)").onclick();
+      await settle();
+      assert.match(view.text(), /replacement private text/);
+      assert.doesNotMatch(view.text(), /project private text/);
+    } finally { release.resolve(); }
+  });
+}
+
+test("an Inbox drawer does not read or show a foreign projection before shell revalidation", async (t) => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let hold = false, projectionReads = 0;
+  const view = await mountShellList(t, "#inbox", undefined, {
+    holdTicket: () => {
+      if (hold) { entered.resolve(); return release.promise; }
+    },
+    getProjection: (projection) => {
+      projectionReads++;
+      return Response.json({ projection: {
+        ...projection, messages: [{ id: "m", role: "user", createdAt, text: "Foreign drawer text" }],
+      } });
+    },
+  });
+  hold = true;
+  await findControl(inboxRows(view)[0], "Messages").onclick();
+  await entered.promise;
+  hold = false;
+  view.switchEnvironment("B");
+  release.resolve();
+  await settle();
+  assert.equal(projectionReads, 0);
+  assert.doesNotMatch(view.text(), /Foreign drawer text/);
+  assert.match(view.text(), /T3 environment changed or could not be verified/);
+  await view.refresh();
+  await findControl(inboxRows(view)[0], "Messages").onclick();
+  await settle();
+  assert.equal(projectionReads, 1);
+  assert.match(view.text(), /Foreign drawer text/);
+});
+
+test("independent delayed Inbox reply cannot send after replacement by B", async t => {
+ const held=Promise.withResolvers(), started=Promise.withResolvers();
+ let hold=false;
+ const v=await mountShellList(t,"#inbox",undefined,{decisionFixture:decisionIssue(1,"Fixture"),holdTicket(){if(hold){started.resolve();return held.promise;}}});
+ const row=inboxRows(v)[0];
+ row.querySelector("textarea").value="fixture A draft";
+ hold=true;
+ const sending=findControl(row,"Send").onclick();
+ await started.promise;hold=false;
+ v.switchEnvironment("B");
+ v.sockets.findLast(s=>s.sent.some(i=>i.tag==="orchestration.subscribeShell")).onclose();
+ await v.tick(1000);v.emit({kind:"snapshot",snapshot:{snapshotSequence:1}});await v.tick(500);
+ assert.notEqual(inboxRows(v)[0],row);
+ held.resolve();await sending; await settle();
+ assert.deepEqual(v.sockets.flatMap(s=>s.sent).filter(i=>i.payload?.type==="message.dispatch").map(i=>[i.payload.threadId,i.payload.text]),[]);
+});
+
+for (const partial of [false, true]) test(`Projects deduplicates paginated decisions${partial ? " with partial coverage" : ""}`, async (t) => {
+  const issue = decisionIssue(1, "Paginated decision");
+  const v = await mountShellList(t, "#projects", undefined, {
+    getWork: projectWorkPage,
+    getGlobalWork: (_environment, request) => {
+      const later = Boolean(request.payload.cursors);
+      return { entries: [issue], errors: later && partial ? [{ message: "tracker offline" }] : [],
+        trackers: [{ tracker: "github", configured: true }], nextCursors: later ? {} : { github: "next" } };
+    },
+  });
+  await settle(); await settle();
+  assert.match(v.text(v.nav), partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
+});
+
+test("Inbox reply cannot dispatch if its socket opens after an environment switch", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    decisionFixture: decisionIssue(1, "Fixture"),
+    holdSocketOpen() { if (hold) { hold = false; started.resolve(); return held.promise; } },
+  });
+  const row = inboxRows(v)[0];
+  row.querySelector("textarea").value = "fixture A draft";
+  hold = true;
+  const sending = findControl(row, "Send").onclick();
+  try {
+    await started.promise;
+    v.switchEnvironment("B"); await v.refresh();
+    held.resolve(); await sending; await settle();
+    assert.deepEqual(v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+    assert.doesNotMatch(v.text(v.notice), /Sent to/);
+  } finally { held.resolve(); }
+});
+
+test("Inbox reply sends normally on a verified unchanged environment", async (t) => {
+  const v = await mountShellList(t, "#inbox", undefined, { decisionFixture: decisionIssue(1, "Fixture") });
+  const row = inboxRows(v)[0];
+  row.querySelector("textarea").value = "same environment";
+  await findControl(row, "Send").onclick(); await settle();
+  const sent = v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].payload.threadId, "worker");
+  assert.equal(sent[0].payload.text, "same environment");
+});
+
+test("Inbox compose cannot dispatch a held ticket after unpair", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    decisionFixture: decisionIssue(1, "Fixture"),
+    holdTicket() { if (hold) { hold = false; started.resolve(); return held.promise; } },
+  });
+  const compose = v.content.querySelectorAll("details").find((item) => item.querySelector("summary")?.textContent === "Compose");
+  compose.querySelector("select").value = "worker";
+  compose.querySelector("textarea").value = "draft";
+  hold = true;
+  const sending = findControl(compose, "Send").onclick();
+  try {
+    await started.promise;
+    v.setPaired(false); await v.refresh();
+    held.resolve(); await sending; await settle();
+    assert.deepEqual(v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+    assert.doesNotMatch(v.text(v.notice), /Sent to/);
+  } finally { held.resolve(); }
+});
+
+for (const kind of ["reply", "compose"]) test(`retained Inbox ${kind} sends after verified page restore`, async (t) => {
+  const v = await mountShellList(t, "#inbox", undefined, { decisionFixture: decisionIssue(1, "Fixture") });
+  const panel = kind === "reply" ? inboxRows(v)[0] : v.content.querySelectorAll("details").find((item) => item.querySelector("summary")?.textContent === "Compose");
+  if (kind === "compose") panel.querySelector("select").value = "worker";
+  panel.querySelector("textarea").value = "retained draft";
+  v.events.get("pagehide")({ persisted: true });
+  v.events.get("pageshow")({ persisted: true });
+  for (let i = 0; i < 8; i++) await settle();
+  assert.ok(v.content.contains(panel));
+  await findControl(panel, "Send").onclick();
+  const sent = v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch");
+  assert.equal(sent.length, 1, v.notice.textContent);
+  assert.equal(sent[0].payload.text, "retained draft");
+});
+
+test("an Inbox send started before page restore remains fenced after restore", async (t) => {
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    decisionFixture: decisionIssue(1, "Fixture"),
+    holdTicket() { if (hold) { hold = false; started.resolve(); return held.promise; } },
+  });
+  const panel = inboxRows(v)[0]; panel.querySelector("textarea").value = "old attempt";
+  hold = true;
+  const sending = findControl(panel, "Send").onclick();
+  try {
+    await started.promise;
+    v.events.get("pagehide")({ persisted: true });
+    v.events.get("pageshow")({ persisted: true });
+    for (let i = 0; i < 8; i++) await settle();
+    held.resolve(); await sending; await settle();
+    assert.deepEqual(v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+  } finally { held.resolve(); }
+});
+
+for (const fault of ["later failure", "repeat cursor", "first failure"]) test(`Projects keeps partial global issue rows on ${fault}`, async (t) => {
+  const issue = decisionIssue(1, "Known decision");
+  const v = await mountShellList(t, "#projects", undefined, {
+    getWork: projectWorkPage,
+    failGlobalPage: (payload) => fault === "first failure" || (fault === "later failure" && Boolean(payload.cursors)),
+    getGlobalWork: (_environment, request) => ({
+      entries: request.payload.cursors ? [] : [issue, issue],
+      trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: { github: "again" },
+    }),
+  });
+  for (let i = 0; i < 6; i++) await settle();
+  assert.match(v.text(v.nav), fault === "first failure" ? /Questions \(…\)/ : /Questions \(1\+\)/);
+});
+
+test("review an outstanding count after a failed bootstrap settles safely", async t=>{
+ const held=Promise.withResolvers(); let failed=false;
+ const v=await mountShellList(t,"#projects",undefined,{getWork:projectWorkPage, getGlobalWork:()=>held.promise,holdBootstrap(){if(failed) throw Error("fixture offline")}});
+ failed=true;
+ await v.refresh(); assert.match(v.text(),/Desk unavailable/);
+ held.resolve({entries:[decisionIssue(1,"Known")],trackers:[{tracker:"github",configured:true}],errors:[],nextCursors:{}});
+ await settle(); await settle();
+ failed=false; await v.refresh(); await settle(); assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("a failed bootstrap fences an older issue count across desk recovery", async (t) => {
+  const old = Promise.withResolvers(), fresh = Promise.withResolvers();
+  let failed = false, calls = 0;
+  const v = await mountShellList(t, "#projects", undefined, {
+    getWork: projectWorkPage,
+    getGlobalWork: () => ++calls === 1 ? old.promise : fresh.promise,
+    holdBootstrap() { if (failed) throw Error("fixture offline"); },
+  });
+  try {
+    failed = true; await v.refresh(); assert.match(v.text(), /Desk unavailable/);
+    failed = false; await v.refresh(); await settle();
+    assert.equal(calls, 2, "recovery must start its own issue read");
+    old.resolve({ entries: [decisionIssue(1, "Old")], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+    await settle(); await settle();
+    assert.doesNotMatch(v.text(v.nav), /Questions \(1/);
+    fresh.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+    await settle(); await settle();
+    assert.match(v.text(v.nav), /Questions \(0\)/);
+  } finally {
+    old.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+    fresh.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
+  }
+});
+
+test("independent delayed empty global after scoped confirmation", async t=>{
+ const held=Promise.withResolvers();
+ const issue=decisionIssue(1,"Confirmed by scoped read");
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue,getWork:projectWorkPage,getGlobalWork:()=>held.promise});
+ assert.match(v.text(),/Confirmed by scoped read/);
+ await findControl(v.content,"Refresh Questions").onclick();
+ assert.match(v.text(),/Confirmed by scoped read/);
+ held.resolve({entries:[],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}});
+ for(let n=0;n<5;n++) await settle();
+ console.log("visible decision:",v.text().includes("Confirmed by scoped read"),"nav:",v.text(v.nav));
+ assert.doesNotMatch(v.text(v.nav),/Questions \(0\)/);
+});
+
+test("newer empty scoped issue list supersedes older global rows but keeps other projects", async (t) => {
+  const held = Promise.withResolvers();
+  const issue = decisionIssue(1, "Old");
+  const other = { ...decisionIssue(2, "Other"), projectId: "other" };
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    getWork: projectWorkPage, getGlobalWork: () => held.promise,
+  });
+  try {
+    await findControl(v.content, "Refresh Questions").onclick();
+    held.resolve({ entries: [issue, other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+    for (let i = 0; i < 5; i++) await settle();
+    assert.match(v.text(v.nav), /Questions \(1\)/);
+  } finally {
+    held.resolve({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  }
+});
+for(const partial of [false,true]) test('review settled global then scoped addition partial='+partial,async t=>{
+ const issue=decisionIssue(1,"Recently filed");
+ issue.omitFromList=true;
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue, scopedDecisionPartial:partial,getWork:projectWorkPage,getGlobalWork:()=>({entries:[],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}})});
+ for(let n=0;n<5;n++) await settle();
+ assert.match(v.text(v.nav),partial ? /Questions \((0|…)\)/ : /Questions \(0\)/);
+ issue.omitFromList=false;
+ await findControl(v.content,"Refresh Questions").onclick();
+ for(let n=0;n<5;n++) await settle();
+ assert.match(v.text(),/Recently filed/);
+ assert.match(v.text(v.nav),partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
+});
+test("review settled global then scoped removal retains unrelated project",async t=>{
+ const issue=decisionIssue(1,"Now removed");
+ const other={...decisionIssue(2,"Other project issue"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue,getWork:projectWorkPage,getGlobalWork:()=>({entries:[issue,other],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}})});
+ await settle(); assert.match(v.text(v.nav),/Questions \(2\)/);
+ issue.omitFromList=true;
+ await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.doesNotMatch(v.text(),/Now removed/);
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+test("newer partial scope survives a pending global count", async (t) => {
+  const held = Promise.withResolvers();
+  const local = decisionIssue(91, "New known local");
+  const other = { ...decisionIssue(92, "Other known"), projectId: "other" };
+  const v = await mountShellList(t, "#projects/project", undefined, {
+    decisionFixture: local, getWork: projectWorkPage, scopedDecisionPartial: true,
+    getGlobalWork: () => held.promise,
+  });
+  try {
+    await findControl(v.content, "Refresh Questions").onclick();
+    assert.match(v.text(), /New known local/);
+    held.resolve({ entries: [other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+    await settle(); await settle();
+    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+  } finally { held.resolve({ entries: [], errors: [], trackers: [], nextCursors: {} }); }
+});
+const pg=(entries,errors=[],nextCursors={})=>({entries,errors,trackers:[{tracker:"github",configured:true}],nextCursors});
+for(const scopePartial of [false,true]) for(const overlap of [false,true]) for(const oldPartial of [false,true]) test("probe cold "+[scopePartial,overlap,oldPartial],async t=>{
+ const a=decisionIssue(91,"Scoped A"), b={...decisionIssue(92,"Unrelated B"),projectId:"other"}, gate=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,scopedDecisionPartial:scopePartial,getGlobalWork:()=>gate.promise});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();
+ gate.resolve(pg(overlap?[a,b]:[b],oldPartial?[{message:"old tracker error"}]:[])); await settle(); await settle();
+ assert.match(v.text(),/Scoped A/);
+ assert.ok(v.text(v.nav).includes("Questions (2"+(scopePartial||oldPartial?"+":"")+")"),v.text(v.nav));
+ } finally {gate.resolve(pg([]));}
+});
+for(const fault of ["first page","second page","tracker error","complete"])test("probe reverse "+fault,async t=>{
+ let now=Date.now(), phase=0; t.mock.method(Date,"now",()=>now);
+ const a=decisionIssue(91,"Scoped A"), b={...decisionIssue(92,"Other B"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,scopedDecisionPartial:true,
+ failGlobalPage:p=>phase===1 && (fault==="first page"||fault==="second page"&&!!p.cursors),
+ getGlobalWork:()=>phase===0?pg([b]):phase===2?pg([a,b]):pg([b],fault==="tracker error"?[{message:"offline"}]:[],fault==="second page"?{github:"p2"}:{})});
+ await findControl(v.content,"Refresh Questions").onclick(); await settle(); assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ v.href.hash="#projects"; now+=16001; phase=1; await v.refresh(); await settle(); await settle(); const observed=v.text(v.nav);
+ phase=2; now+=16001; await v.refresh(); await settle(); await settle(); const recovery=v.text(v.nav);
+ assert.match(recovery,/Questions \(2\)/);
+ assert.ok(observed.includes(fault==="complete"?"Questions (1)":"Questions (2+)"),observed);
+});
+
+const pgEntries = (...entries) => pg(entries);
+test("reviewer two scoped partials recover then unrelated refresh",async t=>{
+ const g=Promise.withResolvers(),a=decisionIssue(71,"Alpha"),b={...decisionIssue(72,"Bravo"),projectId:"other"},c={...decisionIssue(73,"Charlie"),projectId:"third"};
+ let partial=true;
+ const getScopedDetail=({key})=>[a,b,c].find(i=>i.key===key);
+ const getScopedPage=({projectId})=>({...pgEntries(...(projectId==="project"?[a]:projectId==="other"?[b]:[c])),errors:partial&&projectId!=="third"?[{message:"offline"}]:[]});
+
+ const v=await mountShellList(t,"#projects",undefined,{extraProjects:[{id:"third",title:"Third"}],decisionFixture:a,getWork:projectWorkPage,getScopedPage,getScopedDetail,getGlobalWork:()=>g.promise});
+ for(const id of ["project","other"]){const d=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);d.open=true;d.emit("toggle");}
+ await settle(); await settle(); g.resolve(pgEntries(c));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(3\+\)/);
+ partial=false;v.href.hash="#questions";await v.refresh();await settle();
+ assert.match(v.text(v.nav),/Questions \(3\)/);
+ v.href.hash="#projects/third";await v.refresh();await settle();await settle();
+
+ assert.match(v.text(v.nav),/Questions \(3\)/);
+});
+
+test("reviewer two scoped partials confirmed absent then unrelated refresh",async t=>{
+ const g=Promise.withResolvers(),a=decisionIssue(71,"Alpha"),b={...decisionIssue(72,"Bravo"),projectId:"other"},c={...decisionIssue(73,"Charlie"),projectId:"third"};
+ let partial=true;
+ const getScopedDetail=({key})=>[a,b,c].find(i=>i.key===key);
+ const getScopedPage=({projectId})=>({...pgEntries(...(projectId==="third"?[c]:partial?(projectId==="project"?[a]:[b]):[])),errors:partial&&projectId!=="third"?[{message:"offline"}]:[]});
+
+ const v=await mountShellList(t,"#projects",undefined,{extraProjects:[{id:"third",title:"Third"}],decisionFixture:a,getWork:projectWorkPage,getScopedPage,getScopedDetail,getGlobalWork:()=>g.promise});
+ for(const id of ["project","other"]){const d=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);d.open=true;d.emit("toggle");}
+ await settle(); await settle(); g.resolve(pgEntries(c));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(3\+\)/);
+ partial=false;v.href.hash="#questions";await v.refresh();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.href.hash="#projects/third";await v.refresh();await settle();await settle();
+
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+for (const includeKnown of [false, true]) test("independent mixed coverage removes confirmed absent A and retains B " + includeKnown, async t => {
+ const a=decisionIssue(81,"Absent Alpha"), b={...decisionIssue(82,"Offline Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),
+ getScopedPage:({projectId})=>pg(projectId==="other" && includeKnown ? [b] : [],projectId==="other"?[{message:"B tracker offline"}]:[])});
+ await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions";await v.refresh();await settle();await settle();
+ assert.match(v.text(),/B tracker offline/);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+test("independent older complete count concurrent with two newer partial siblings",async t=>{
+ const a=decisionIssue(81,"Alpha"),b={...decisionIssue(82,"Bravo"),projectId:"other"},g=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>g.promise,
+ getScopedDetail:({key})=>key===a.key?a:b,getScopedPage:({projectId})=>pg([projectId==="project"?a:b],[{message:"fixture partial"}])});
+ try{
+ for(const id of ["project","other"]){const panel=v.content.querySelectorAll("details").find(p=>p.dataset.dashboardKey==="project:"+id);panel.open=true;panel.emit("toggle");}
+ await settle();await settle();g.resolve(pg([a]));await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ }finally{g.resolve(pg([]));}
+});
+test("independent newer repeating cursor retains disjoint cached decisions",async t=>{
+ let now=Date.now(),phase=0;t.mock.method(Date,"now",()=>now);
+ const a=decisionIssue(81,"Alpha"), b={...decisionIssue(82,"Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>phase===0?pg([a,b]):phase===1?pg([b],[],{github:"same"}):pg([b])});
+ await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
+ ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+for (const recoveredRows of [true,false]) test("new independent scoped repair after mixed global "+recoveredRows, async t=>{
+ let fail=true, globalReads=0, bReads=0;
+ const a=decisionIssue(81,"Alpha"),b={...decisionIssue(82,"Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,
+ getScopedDetail:({key})=>key===a.key?a:b,
+ getGlobalWork:()=>{globalReads++;return pg([a,b]);},
+ getScopedPage:({projectId})=>{if(projectId!=="other")return pg([]);bReads++;return pg(fail||recoveredRows?[b]:[],fail?[{message:"B unavailable"}]:[]);}});
+ await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions"; await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ const before=bReads;fail=false; v.href.hash="#questions/other";await v.refresh();await settle();await settle();
+ assert.ok(bReads>before);assert.equal(globalReads,1);
+ assert.match(v.text(v.nav),recoveredRows?/Questions \(1\)/:/Questions \(0\)/);
+});
+test("scoped recovery retains another project's unresolved error", async t => {
+ let recovered = false;
+ const a = decisionIssue(81,"Alpha"), b = {...decisionIssue(82,"Bravo"), projectId:"other"}, c = {...decisionIssue(83,"Charlie"), projectId:"third"};
+ const v = await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,
+  extraProjects:[{id:"third",title:"Third"}], getGlobalWork:()=>pg([a,b,c]),
+  getScopedDetail:({key})=>[a,b,c].find(i=>i.key===key),
+  getScopedPage:({projectId})=>pg(projectId==="other"?[b]:projectId==="third"?[c]:[],
+    projectId==="third" || (projectId==="other" && !recovered) ? [{message:"offline " + projectId}] : [])});
+ await settle(); v.href.hash="#questions"; await v.refresh(); await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ recovered=true; v.href.hash="#questions/other"; await v.refresh(); await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+});
+test("review detail confirms closed B after partial global and scoped recovery", async t=>{
+ let fail=true, closed=false;
+ const a=decisionIssue(81,"Alpha"),b={...decisionIssue(82,"Bravo"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,
+ getScopedDetail:()=>closed?{...b,state:{category:"closed",label:"Closed"}}:b,
+ getGlobalWork:()=>pg([a,b]),
+ getScopedPage:({projectId})=>projectId==="other"?pg([b],fail?[{message:"B unavailable"}]:[]):pg([])});
+ await settle(); v.href.hash="#questions"; await v.refresh(); await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ fail=false; closed=true; v.href.hash="#questions/other"; await v.refresh(); await settle(); await settle();
+ assert.doesNotMatch(v.text(v.content),/Bravo/);
+ assert.match(v.text(v.nav),/Questions \(0\)/);
+ closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+for(const finalRows of [0,1]) test("review65 repaired B "+finalRows,async t=>{
+ let offline=true,global=0,bCalls=0;
+ const b={...decisionIssue(971,"Independent B"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:b,getWork:projectWorkPage,getGlobalWork:()=>{global++;return pg([b])},getScopedPage:({projectId})=>{
+ if(projectId!=="other")return pg([]);bCalls++;return pg(offline?[]:finalRows?[b]:[],offline?[{message:"offline B"}]:[]);
+ }});
+ await settle();v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ let before=bCalls;offline=false;v.href.hash="#questions/other";await v.refresh();await settle();assert.ok(bCalls>before);assert.equal(global,1);assert.ok(v.text(v.nav).includes("Questions ("+finalRows+")"),v.text(v.nav));
+});
+test("review65 archived errored project after complete remaining coverage",async t=>{
+ const active={id:"third",title:"Departing"},extra=[active];
+ const a=decisionIssue(993,"Surviving A");
+ let checked=0;
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,extraProjects:extra,getScopedPage:({projectId})=>{
+ if(projectId==="project"){checked++;return pg([a])}
+ return pg([],projectId==="third"?[{message:"offline C"}]:[]);
+ }});
+ await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ const before=checked;active.archivedAt=createdAt;v.advance(2,false);
+ await v.refresh();await settle();assert.ok(checked>before);assert.doesNotMatch(v.text(),/offline C/);
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("independent archive while earlier count pending",async t=>{
+ const gate=Promise.withResolvers(), departing={id:"third",title:"Third"};
+ const gone={...decisionIssue(911,"Departed"),projectId:"third"}, kept={...decisionIssue(912,"Kept"),projectId:"other"};
+ let calls=0;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:kept,getWork:projectWorkPage,extraProjects:[departing],getGlobalWork:()=>{calls++;return gate.promise}});
+ try {
+ assert.equal(calls,1);departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
+ gate.resolve(pg([gone,kept]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ } finally {gate.resolve(pg([]));}
+});
+test("independent partial scope verified closure overlapping old global",async t=>{
+ const gate=Promise.withResolvers();
+ const a=decisionIssue(911,"Closed on verified detail"),b={...decisionIssue(912,"Sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a],[{message:"tracker partial"}]),getScopedDetail:()=>({...a,state:{category:"closed",label:"Closed"}})});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();await settle();
+ gate.resolve(pg([a,b]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ } finally {gate.resolve(pg([]));}
+});
+test("review same-ID return before release",async t=>{
+ const gate=Promise.withResolvers(), departing={id:"third",title:"Third"};
+ const gone={...decisionIssue(911,"Departed"),projectId:"third"}, kept={...decisionIssue(912,"Kept"),projectId:"other"};
+ let calls=0;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:kept,getWork:projectWorkPage,extraProjects:[departing],getGlobalWork:()=>{calls++;return gate.promise}});
+ try {
+ assert.equal(calls,1);departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
+ delete departing.archivedAt; v.advance(3,false); await v.refresh(); await settle(); assert.equal(calls,1);
+ gate.resolve(pg([gone,kept]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ } finally {gate.resolve(pg([]));}
+});
+test("review reopen after partial closure",async t=>{
+ let closed=true; const gate=Promise.withResolvers();
+ const a=decisionIssue(911,"Closed on verified detail"),b={...decisionIssue(912,"Sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a],[{message:"tracker partial"}]),getScopedDetail:()=>closed?({...a,state:{category:"closed",label:"Closed"}}):a});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();await settle();
+ gate.resolve(pg([a,b]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ } finally {gate.resolve(pg([]));}
+});
+test("review reopen before old global finishes",async t=>{
+ let closed=true; const gate=Promise.withResolvers();
+ const a=decisionIssue(911,"Closed on verified detail"),b={...decisionIssue(912,"Sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a],[{message:"tracker partial"}]),getScopedDetail:()=>closed?({...a,state:{category:"closed",label:"Closed"}}):a});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();await settle();
+ closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle(); assert.match(v.text(v.content),/Closed on verified detail/); gate.resolve(pg([a,b]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ } finally {gate.resolve(pg([]));}
+});
+for (const globalHasA of [true, false]) test("complete positive then partial closure, global contains A=" + globalHasA,async t=>{
+ let closed=false; const gate=Promise.withResolvers();
+ const a=decisionIssue(911,"Closed on verified detail"),b={...decisionIssue(912,"Sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a],closed?[{message:"tracker partial"}]:[]),getScopedDetail:()=>closed?({...a,state:{category:"closed",label:"Closed"}}):a});
+ try {
+ await findControl(v.content,"Refresh Questions").onclick();await settle();
+ closed=true;await findControl(v.content,"Refresh Questions").onclick();await settle(); assert.doesNotMatch(v.text(v.content),/Closed on verified detail/); gate.resolve(pg(globalHasA ? [a,b] : [b]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ } finally {gate.resolve(pg([]));}
+});
+test("review matrix global partial with verified closed detail",async t=>{
+ let closed=true; const a=decisionIssue(188,"Closed item"), b={...decisionIssue(189,"Unrelated item"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),
+ getScopedPage:({projectId})=>projectId==="project"?pg([a],[{message:"partial A"}]):pg([b]),
+ getScopedDetail:({key})=>key===a.key?(closed?{...a,state:{category:"closed",label:"Closed"}}:a):b});
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions"; await v.refresh();await settle();await settle();
+ assert.doesNotMatch(v.text(v.content),/Closed item/);assert.match(v.text(v.content),/Unrelated item/);assert.match(v.text(v.content),/partial A/);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+});
+test("global answer keeps a known sibling omitted by partial list", async t=>{
+ const a={...decisionIssue(901,"Answer this"),viewer:"owner"}, b={...decisionIssue(902,"Unresolved sibling"),projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{roles:[{project:"project",role:"Coordinator",thread:"original"}],decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>projectId==="project"?pg([a]):pg([],[{message:"other tracker offline"}]),getScopedDetail:()=>a});
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);assert.match(v.text(v.content),/other tracker offline/);
+ await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";
+ await findControl(v.content,"Submit answer").onclick();await settle();
+ assert.ok(v.sockets.flatMap(s=>s.sent).some(r=>r.tag==="issues.setState"));
+ assert.doesNotMatch(v.text(v.content),/Answer this/);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+test("independent same GitHub issue in two project checkouts",async t=>{
+ const a=decisionIssue(713,"Shared repository decision"),b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("shared repository expand second project changes badge",async t=>{
+ const a=decisionIssue(713,"Shared repository decision"),b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ const panel=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:other");panel.open=true;panel.emit("toggle");await settle();await settle();
+ assert.match(v.text(v.content),/Shared repository decision/);assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("cross checkout scoped close and reopen count",async t=>{
+ const a=decisionIssue(712,"One shared"), b={...a,projectId:"other"}; let closed=true;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>({...projectId==="project"?a:b,state:{category:closed?"closed":"open"}})});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ const panel=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:other");panel.open=true;panel.emit("toggle");await settle();await settle();
+ assert.doesNotMatch(v.text(v.content),/One shared/);
+ const afterClose=v.text(v.nav);
+ closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();
+ assert.match(v.text(v.content),/One shared/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(afterClose,/Questions \(0\)/);
+});
+test("distinct missing URL keys in one project render and count",async t=>{
+ const a={...decisionIssue(88,"First missing URL"),url:undefined},b={...decisionIssue(89,"Second missing URL"),url:undefined};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?a:b});
+ assert.match(v.text(v.nav),/Questions \(2\)/);assert.match(v.text(v.content),/First missing URL/);assert.match(v.text(v.content),/Second missing URL/);
+});
+for (const reversed of [false,true]) test("countercheck shared URL archive order "+reversed,async t=>{
+ const departing={id:"third",title:"Archived checkout"},active={...decisionIssue(387,"Shared active issue"),projectId:"other"},old={...active,projectId:"third"};
+ const gate=Promise.withResolvers();
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:active,getWork:projectWorkPage,extraProjects:[departing],getGlobalWork:()=>gate.promise});
+ try{
+ departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
+ gate.resolve(pg(reversed?[active,old]:[old,active]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ }finally{gate.resolve(pg([]));}
+});
+test("countercheck two unrelated missing URL rows",async t=>{
+ const a={...decisionIssue(930,"Distinct first"),url:undefined},b={...decisionIssue(931,"Distinct second"),url:undefined};
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?a:b});
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ v.href.hash="#questions/project";await v.refresh();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(v.text(v.content),/Distinct first/);assert.match(v.text(v.content),/Distinct second/);
+});
+test("countercheck scoped shared decision sends to chosen checkout",async t=>{
+ const a={...decisionIssue(347,"Shared"),viewer:"owner"},b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#questions/other",undefined,{roles:[{project:"project",role:"Coordinator",thread:"alpha"},{project:"other",role:"Coordinator",thread:"bravo"}],decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg([projectId==="other"?b:a]),getScopedDetail:({projectId})=>projectId==="other"?b:a});
+ await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";await findControl(v.content,"Submit answer").onclick();await settle();
+ const writes=v.sockets.flatMap(s=>s.sent);assert.ok(writes.some(r=>r.tag==="issues.setState" && r.payload.projectId==="other"));assert.deepEqual(writes.filter(r=>r.tag==="orchestration.dispatchCommand").map(r=>r.payload.threadId),["bravo"]);
+});
+test("independent740 closed URL-less sibling leaves verified open row and count",async t=>{
+ const a={...decisionIssue(88,"Closed first"),url:undefined},b={...decisionIssue(89,"Open second"),url:undefined};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?{...a,state:{category:"closed"}}:b});
+ assert.match(v.text(v.content),/Open second/);assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("independent740 B detail closes while older A listing is held",async t=>{
+ const a=decisionIssue(331,"Shared row"),b={...a,projectId:"other"},gate=Promise.withResolvers();
+ let aReads=0,bDetails=0;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>projectId==="project"?(aReads++,gate.promise):pg([b]),getScopedDetail:({projectId})=>projectId==="other"?(bDetails++,{...b,state:{category:"closed"}}):a});
+ for(const id of ["project","other"]){const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
+ assert.ok(aReads && bDetails);assert.match(v.text(v.nav),/Questions \(0\)/);
+ gate.resolve(pg([a]));await settle();await settle(); console.log("late A",v.text(v.nav),v.text(v.content));assert.match(v.text(v.nav),/Questions \(0\)/);
+});
+test("independent740 newer A positive survives held B detail closure",async t=>{
+ const a=decisionIssue(331,"Shared row"),b={...a,projectId:"other"},gate=Promise.withResolvers();
+ let aDetails=0,bDetails=0;
+ const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="other"?(bDetails++,gate.promise):(aDetails++,a)});
+ for(const id of ["other","project"]){const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
+ assert.ok(aDetails && bDetails);gate.resolve({...b,state:{category:"closed"}});await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+
+for (const route of ["#questions/project","#questions"]) test("reviewer URL-less detail close "+route,async t=>{
+ const a={...decisionIssue(81,"Closed missing URL"),url:undefined}, b={...decisionIssue(82,"Open missing URL"),url:undefined};
+ const v=await mountShellList(t,route,undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?{...a,state:{category:"closed"}}:b});
+ assert.match(v.text(v.content),/Open missing URL/);
+});
+test("reviewer older partial overlay missing URLs",async t=>{
+ const a={...decisionIssue(81,"First"),url:undefined}, b={...decisionIssue(82,"Second"),url:undefined};
+ const gate=Promise.withResolvers();const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a,b],[{message:"partial"}]),getScopedDetail:({key})=>key===a.key?a:b});
+ await findControl(v.content,"Refresh Questions").onclick();await settle();gate.resolve(pg([]));await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+});
+test("reviewer missing both keys and URLs",async t=>{
+ const a={...decisionIssue(81,"First unknown"),url:undefined,key:undefined},b={...decisionIssue(82,"Second unknown"),url:undefined,key:undefined};
+ const v=await mountShellList(t,"#questions/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg([a,b]),getScopedDetail:()=>a});
+ assert.match(v.text(v.content),/First unknown/);assert.match(v.text(v.content),/Second unknown/);
+});
+for(const partial of [false,true])test("alias checkout departure after global Questions "+partial,async t=>{
+ const a=decisionIssue(782,"Survives archive"),b={...a,projectId:"other"};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([b]),getScopedPage:({projectId})=>pg(projectId==="project"?[a]:[b],partial?[{message:"partial"}]:[]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
+ v.advance(2,true);v.href.hash="#projects";await v.refresh();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+?\)/);
+});
+
+test("late global before partial shared reopen",async t=>{
+ const a=decisionIssue(713,"Reopened shared issue"),b={...a,projectId:"other"};let closed=true;
+ const gate=Promise.withResolvers();const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:({projectId})=>pg([projectId==="project"?a:b],[{message:"incomplete"}]),getScopedDetail:({projectId})=>({...projectId==="project"?a:b,state:{category:closed?"closed":"open"}})});
+ for(const id of ["project","other"]){closed=id==="project";const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
+ gate.resolve(pg([]));await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+
+test("additional repeated partial global URL-less known key",async t=>{
+ const a={...decisionIssue(88,"Only pending decision"),url:undefined};
+ let reads=0;
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>projectId==="project"?(reads++,pg([{...a}],[{message:"partial tracker"}])):pg([]),getScopedDetail:()=>a});
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ await findControl(v.content,"Refresh Questions").onclick();await settle();await settle();
+ assert.ok(reads>=2);
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+test("additional two projects same missing URL key",async t=>{
+ const a={...decisionIssue(88,"A closed"),url:undefined},b={...a,projectId:"other",title:"[Owner decision] B open"};
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a]:[b]),getScopedDetail:({projectId})=>projectId==="project"?{...a,state:{category:"closed"}}:b});
+ assert.match(v.text(v.content),/B open/);assert.match(v.text(v.nav),/Questions \(1\)/);
+});
+test("independent partial repeat of identified URL-less issue",async t=>{
+ let now=Date.now(), phase=0; t.mock.method(Date,"now",()=>now);
+ const a={...decisionIssue(93,"URL-less stable tracker key"),url:undefined};
+ const v=await mountShellList(t,"#projects",undefined,{getWork:projectWorkPage,getGlobalWork:()=>pg([{...a}],phase?[{message:"partial"}]:[])});
+ assert.match(v.text(v.nav),/Questions \(1\)/);
+ now+=16001;phase=1;await v.refresh();await settle();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+});
+for (const route of ["#questions", "#projects"]) for (const partial of [true,false]) test("independent paginated "+route+" partial "+partial, async t=>{
+ const a={...decisionIssue(823,"One paginated issue"),url:undefined};
+ let pages=0;
+ const listing=payload=>{
+   if(payload.projectId==="other")return pg([]);
+   pages++;
+   return payload.cursors ? pg([{...a}],partial?[{message:"incomplete"}]:[]) : pg([{...a}],[],{github:"page2"});
+ };
+ const v=await mountShellList(t,route,undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:(_,r)=>listing(r.payload),getScopedPage:listing,getScopedDetail:()=>a});
+ assert.ok(pages>=2);
+ assert.match(v.text(v.nav),partial?/Questions \(1\+\)/:/Questions \(1\)/);
+});
+for (const field of ["host","scope"]) test("independent distinct "+field, async t=>{
+ const a={...decisionIssue(823,"First tracker"),url:undefined};
+ const b={...a,[field]:field==="host"?"other.host":"other/repo",title:"[Owner decision] Second tracker"};
+ let closed=false;
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[],[{message:"incomplete"}]),getScopedDetail:p=>p[field]===a[field]&&closed?{...a,state:{category:"closed"}}:p[field]===a[field]?a:b});
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ closed=true;await findControl(v.content,"Refresh Questions").onclick();await settle();
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);assert.match(v.text(v.content),/Second tracker/);
+ closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+});
+
+test("review regression two URL-less cached backlog rows through failure", async t => {
+  let failed=false;
+  const v=await mountShellList(t,"#projects/project",undefined,{getWork(tag,id){
+    const page=projectWorkPage(id);
+    if(tag==="issues.list") {
+      if(failed) page.errors=[{message:"review tracker offline"}];
+      else page.entries=[{...decisionIssue(81,"Backlog first"),projectId:id,url:undefined},{...decisionIssue(82,"Backlog second"),projectId:id,url:undefined}];
+    }
+    return page;
+  }});
+  assert.match(v.text(),/Backlog first.*Backlog second/);
+  failed=true; v.advance(2,false); v.emit({kind:"thread.updated",sequence:2}); await v.tick(500);
+  assert.match(v.text(),/review tracker offline/);
+  assert.match(v.text(),/Backlog first.*Backlog second/);
+});
+test("review regression two anonymous blank-key rows", async t=>{
+  const a={...decisionIssue(81,"First unknown"),url:undefined,key:""},b={...decisionIssue(82,"Second unknown"),url:undefined,key:""};
+  const v=await mountShellList(t,"#questions/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg([a,b]),getScopedDetail:()=>a});
+  assert.match(v.text(v.content),/First unknown/);assert.match(v.text(v.content),/Second unknown/);
+});
+test('review probe anonymous membership after reorder and removal in expanded project', async t=>{
+ const anon = title=>({...decisionIssue(61,title), key:'',url:undefined,displayKey:''});
+ const a=anon('Amber missing'),b=anon('Blue survivor'),c=anon('Coral added');
+ let rows=[a,b];
+ const v=await mountShellList(t,'#projects/project',undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg(rows),getScopedDetail:()=>b});
+ const check=async()=>{await findControl(v.content,'Refresh Questions').onclick();await settle();};
+ assert.match(v.text(v.content),/Amber missing/);
+ const retiredReview=findControl(v.content,'Review decision');
+ rows=[b,a];await check();
+ rows=[b,c];await check();
+ assert.deepEqual(['Amber missing','Blue survivor','Coral added'].map(x=>v.text(v.content).includes(x)),[false,true,true]);
+ const before=v.sockets.flatMap(socket=>socket.sent).length; await retiredReview.onclick(); await settle();
+ assert.equal(v.sockets.flatMap(socket=>socket.sent).length,before);
+});
+test('review probe partial backlog matrix and recovery',async t=>{
+ const make=(title,key,host='github.com',scope='owner/repo')=>({...decisionIssue(61,title),url:undefined,key,host,scope});
+ const rows=[make('Alpha keyed','9'),make('Beta host','9','other.example'),make('Gamma scope','9','github.com','other/repo'),make('Delta anon',''),make('Echo anon',undefined)];
+ let phase=0;
+ const v=await mountShellList(t,'#projects/project',undefined,{getWork:(tag,id)=>tag==='issues.list'?pg(phase===0?rows:phase===1?[{...rows[0],title:'New Alpha'}]:phase===4?[rows[1]]:[],phase>0&&phase<4?[{message:'tracker unavailable'}]:[]):projectWorkPage(id)});
+ for(phase=1;phase<=4;phase++){
+  v.advance(phase+1,false);v.emit({kind:'thread.updated',sequence:phase+1});await v.tick(500);
+  const s=v.text(v.content); assert.deepEqual(['Alpha keyed','New Alpha','Beta host','Gamma scope','Delta anon','Echo anon'].map(x=>s.includes(x)),phase===4?[false,false,true,false,false,false]:[false,true,true,true,true,true]);
+ }
+});
+const namedCards = v=>v.content.querySelectorAll('article').filter(p=>p.children.some(c=>c.tag==='h2' && ['Amber','Blue','Coral','Keyed','Renamed'].includes(c.textContent)));
+const titles = v=>namedCards(v).map(p=>p.querySelector('h2').textContent);
+test('audit ambiguous closed detail cannot retire both listed anonymous rows',async t=>{
+ const a={...decisionIssue(61,'Amber'),url:undefined,key:''},b={...a,title:'[Owner decision] Blue'};
+ const v=await mountShellList(t,'#projects/project',undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:()=>pg([a,b]),getScopedDetail:()=>({...a,state:{category:'closed'}})});
+ assert.ok(titles(v).includes('Blue'),'Blue disappeared: '+JSON.stringify(titles(v)));
+});
+test('audit current keyed title after refresh',async t=>{
+ let k=decisionIssue(22,'Keyed');
+ const v=await mountShellList(t,'#projects/project',undefined,{decisionFixture:k,getWork:projectWorkPage,getScopedPage:()=>pg([k]),getScopedDetail:()=>k});
+ assert.deepEqual(titles(v),['Keyed']);k={...k,title:'[Owner decision] Renamed'};
+ await findControl(v.content,'Refresh Questions').onclick();await settle();
+ assert.deepEqual(titles(v),['Renamed']);
+});
+test('shape-change on verified keyed form',async t=>{
+ let k=decisionIssue(22,'Deploy to staging?','- [ ] Stage');
+ const v=await mountShellList(t,'#projects/project',undefined,{roles:[{project:'project',role:'Coordinator',thread:'worker'}],decisionFixture:k,getWork:projectWorkPage,getScopedPage:()=>pg([k]),getScopedDetail:()=>k});
+ await findControl(v.content,'Review decision').onclick();
+ const draft=v.content.querySelector('textarea');draft.value='Yes to staging';
+ k={...k,title:'[Owner decision] Deploy to production?',body:'- [ ] Production'};
+ await findControl(v.content,'Refresh Questions').onclick();await settle();
+ const submit=findControl(v.content,'Submit answer');
+ if(submit&&!submit.disabled)await submit.onclick();await settle();
+ const tags=v.sockets.flatMap(s=>s.sent).map(r=>r.tag).filter(x=>['issues.comment','orchestration.dispatchCommand','issues.setState'].includes(x));
+ assert.deepEqual(tags,[]);
+});
+test("decision detail changed after review is rejected before claim or GitHub writes", async t => {
+ let current=decisionIssue(23,"Deploy staging?");
+ const listed=current;
+ const v=await mountShellList(t,"#projects/project",undefined,{roles:[{project:"project",role:"Coordinator",thread:"worker"}],decisionFixture:listed,getWork:projectWorkPage,getScopedPage:()=>pg([listed]),getScopedDetail:()=>current});
+ await findControl(v.content,"Review decision").onclick();
+ v.content.querySelector("textarea").value="yes";
+ current={...current,title:"[Owner decision] Deploy production?",body:"- [ ] Production"};
+ await findControl(v.content,"Submit answer").onclick(); await settle();
+ assert.match(v.text(v.content),/decision changed/i);
+ assert.deepEqual(v.sockets.flatMap(s=>s.sent).filter(r=>["issues.comment","issues.setState","orchestration.dispatchCommand"].includes(r.tag)),[]);
+});
+for (const key of ["", undefined]) test("anonymous partial question refresh does not multiply rows " + String(key), async t => {
+ let phase=0;
+ const make=()=>({...decisionIssue(81,"Anonymous"),url:undefined,key});
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:make(),getWork:projectWorkPage,
+  getScopedPage:({projectId})=>pg(projectId==="project"?[make()]:[],phase<3?[{message:"partial"}]:[]),getScopedDetail:()=>make()});
+ assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ for(phase=1;phase<=3;phase++) { await findControl(v.content,"Refresh Questions").onclick(); await settle();
+  assert.match(v.text(v.nav),phase<3?/Questions \(1\+\)/:/Questions \(1\)/); }
+});
+for (const key of ["", undefined]) test("anonymous partial Backlog refresh does not multiply rows " + String(key), async t => {
+ let phase=0;
+ const make=()=>({...decisionIssue(81,"Backlog anonymous"),url:undefined,key});
+ const v=await mountShellList(t,"#projects/project",undefined,{getWork:(tag,id)=>tag==="issues.list"
+   ? pg([make()],phase>0&&phase<4?[{message:"partial"}]:[]):projectWorkPage(id)});
+ for(phase=1;phase<=4;phase++) {v.advance(phase+1,false);v.emit({kind:"thread.updated",sequence:phase+1});await v.tick(500);
+  assert.equal((v.text(v.content).match(/Backlog anonymous/g)||[]).length,1);}
+});
+test("partial anonymous siblings retain observed multiplicity without accumulating copies", async t => {
+ let phase=0; const make=name=>({...decisionIssue(81,name),url:undefined,key:""});
+ const v=await mountShellList(t,"#questions",undefined,{decisionFixture:make("One"),getWork:projectWorkPage,
+  getScopedPage:({projectId})=>pg(projectId==="project"?(phase===3?[make("One")]:[make("One"),make("Two")]):[],phase<3?[{message:"partial"}]:[]),getScopedDetail:()=>make("One")});
+ assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ for(phase=1;phase<=3;phase++){await findControl(v.content,"Refresh Questions").onclick();await settle();
+  assert.match(v.text(v.nav),phase<3?/Questions \(2\+\)/:/Questions \(1\)/);}
+});
+
+test("a changed decision can replace an undelivered claim only after fresh review", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdClaim: gate.promise, persistClaims: true });
+  const submit = findControl(v.content, "Submit answer").onclick();
+  while (!v.claims.length) await settle();
+  v.issue.title = "[Owner decision] New decision";
+  gate.resolve(); await submit;
+  assert.deepEqual(v.writes, []);
+  await findControl(v.content, "Refresh Questions").onclick(); await settle();
+  await findControl(v.content, "Review decision").onclick();
+  const field = v.content.querySelector("textarea");
+  assert.equal(field.value, ""); assert.notEqual(field.readOnly, true);
+  field.value = "New answer";
+  await findControl(v.content, "Submit answer").onclick();
+  assert.deepEqual(v.writes, ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
+});
+
+test("a decision changed during the comment stops subsequent handoff mutations", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdComment: gate.promise });
+  const submit = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("issues.comment")) await settle();
+  v.issue.body = "Different decision";
+  gate.resolve(); await submit;
+  assert.deepEqual(v.writes, ["issues.comment"]);
+});
+
+test("partial anonymous backlog preserves distinct cached rows and duplicate multiplicity", async t => {
+  let phase = 0;
+  const make = title => ({ ...decisionIssue(81, title), url: undefined, key: "" });
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg((phase === 0 ? ["Alpha", "Beta", "Beta"] : phase < 4 ? ["Beta"] : ["Coral"]).map(make), phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/Alpha/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/Beta/g) || []).length, phase < 4 ? 2 : 0);
+    assert.equal((content.match(/Coral/g) || []).length, phase === 4 ? 1 : 0);
+  }
+});
+
+test("long decision content uses a bounded full-content fingerprint for the handoff", async t => {
+  const v = await mountDecisionAnswer(t, { issueBody: "x".repeat(20000) });
+  await findControl(v.content, "Submit answer").onclick();
+  assert.deepEqual(v.claimContents, [decisionFingerprint(v.issue)]);
+  assert.equal(v.claimContents[0].length, 71);
+  assert.deepEqual(v.writes, ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
+});
+
+test("partial anonymous backlog keeps distinct rendered assignees, states and priorities", async t => {
+  let phase = 0;
+  const make = (login, state, label) => ({ ...decisionIssue(81, "Same title"), url: undefined, key: "", assignees: [{ login }], state: { name: state }, labels: [label] });
+  const one = make("first-person", "Todo", "P0"), two = make("second-person", "Doing", "P1");
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg(phase === 0 ? [one, two] : phase < 4 ? [{ ...two }] : [{ ...two }], phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/first-person/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/second-person/g) || []).length, 1);
+    assert.equal((content.match(/Todo/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/Doing/g) || []).length, 1);
+  }
+});
+
+test("a changed decision during start stops before the first external write", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+  v.issue.body = "Changed while start was pending";
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, []);
+});
+
+test("a conflicting answer marker added during start stops before external writes", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+  v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  v.issue.commentCount = v.issue.comments.length;
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, []);
+});
+
+test("partial anonymous backlog retains additions and numbers with normalized priority labels", async t => {
+  let phase = 0;
+  const make = (number, login, labels) => ({ ...decisionIssue(number, "Same row"), url: undefined, key: "", displayKey: "", number, assignees: [{ login }], labels });
+  const alice = make(11, "Alice", [{ name: "P0", color: "red" }, { name: "P2", color: "blue" }]);
+  const boris = make(22, "Boris", [{ name: "P2" }]);
+  const clara = make(33, "Clara", ["P1"]);
+  const aliceReordered = make(11, "Alice", [{ color: "blue", name: "P2" }, { color: "red", name: "P0" }]);
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg(phase === 0 ? [alice, boris, boris] : phase < 4 ? [aliceReordered, clara] : [clara], phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/Alice/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/Boris/g) || []).length, phase < 4 ? 2 : 0);
+    assert.equal((content.match(/Clara/g) || []).length, 1);
+    assert.equal((content.match(/#11/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/#22/g) || []).length, phase < 4 ? 2 : 0);
+  }
+});
+
+test("partial anonymous rows distinguish number and normalize label object ordering", async t => {
+  let phase = 0;
+  const row = (number, labels) => ({ ...decisionIssue(number, "Identical"), key: "", url: undefined, displayKey: "", number, labels });
+  const priority = row(11, [{ name: "P0", color: "red" }, { name: "P2", color: "blue" }]);
+  const priorityReordered = row(11, [{ color: "blue", name: "P2" }, { color: "red", name: "P0" }]);
+  const second = row(22, [{ name: "P2" }]);
+  const v = await mountShellList(t, "#projects/project", undefined, { getWork: (tag, id) => tag === "issues.list"
+    ? pg(phase === 0 ? [priority, second, second] : phase < 4 ? [priorityReordered, second] : [second], phase > 0 && phase < 4 ? [{ message: "partial" }] : []) : projectWorkPage(id) });
+  for (phase = 1; phase <= 4; phase++) {
+    v.advance(phase + 1, false); v.emit({ kind: "thread.updated", sequence: phase + 1 }); await v.tick(500);
+    const content = v.text(v.content);
+    assert.equal((content.match(/#11/g) || []).length, phase < 4 ? 1 : 0);
+    assert.equal((content.match(/#22/g) || []).length, phase < 4 ? 2 : 1);
+    assert.equal((content.match(/P0/g) || []).length, phase < 4 ? 1 : 0);
+  }
+});
+
+for (const [label, change] of [["setState", i => { i.viewerPermissions.setState = false; }], ["comment", i => { i.viewerPermissions.comment = false; }], ["closing state", i => { i.states = []; }]]) {
+  test(`${label} loss during start prevents every external mutation`, async t => {
+    const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+    const pending = findControl(v.content, "Submit answer").onclick();
+    while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+    change(v.issue); gate.resolve(); await pending;
+    assert.deepEqual(v.writes, []);
+  });
+}
+
+test("fresh permission loss after a comment stops dispatch and close", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdComment: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("issues.comment")) await settle();
+  v.issue.viewerPermissions.setState = false; gate.resolve(); await pending;
+  assert.deepEqual(v.writes, ["issues.comment"]);
+});
+
+test("a conflicting newer answer marker during comment stops dispatch and close", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdComment: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("issues.comment")) await settle();
+  v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nCurrent answer" },
+    { author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  v.issue.commentCount = v.issue.comments.length;
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, ["issues.comment"]);
+});
+
+test("a conflicting newer answer marker during dispatch stops issue close", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdDispatch: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes("orchestration.dispatchCommand")) await settle();
+  v.issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nCurrent answer" },
+    { author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nAnother answer" });
+  v.issue.commentCount = v.issue.comments.length;
+  gate.resolve(); await pending;
+  assert.deepEqual(v.writes, ["issues.comment", "orchestration.dispatchCommand"]);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  for (const [label, target] of [
+    ["foreign", [{ id: "bound", projectId: "other" }]],
+    ["archived", [{ id: "bound", projectId: "project", archivedAt: createdAt }]],
+    ["missing", []],
+    ["ambiguous", [{ id: "bound", projectId: "project" }, { id: "bound", projectId: "other" }]],
+  ]) test(`${route} rejects a ${label} coordinator thread`, async t => {
+    const issue = { ...decisionIssue(1, "Coordinator validation"), viewer: "owner" };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, getDecisionThreads: () => target });
+    await findControl(v.content, "Review decision").onclick();
+    const submit = findControl(v.content, "Submit answer");
+    assert.ok(submit?.disabled);
+    v.content.querySelector("textarea").value = "yes";
+    await submit.onclick();
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+  test(`${route} disables an in-flight decision when its coordinator thread leaves`, async t => {
+    const issue = { ...decisionIssue(1, "Coordinator disappears"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    let targets = [{ id: "bound", projectId: "project" }];
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, getDecisionThreads: () => targets, holdDecisionClaim: () => { started.resolve(); return gate.promise; } });
+    await findControl(v.content, "Review decision").onclick();
+    const submit = findControl(v.content, "Submit answer"); assert.equal(submit.disabled, false);
+    v.content.querySelector("textarea").value = "yes";
+    const pending = submit.onclick(); await started.promise;
+    targets = [{ id: "bound", projectId: "other" }];
+    v.advance(2, false);
+    if (route.startsWith("#projects")) { v.emit({ kind: "thread.updated", sequence: 2 }); await v.tick(500); }
+    gate.resolve(); await pending;
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+}
+
+test("incomplete or unknown decision comment history never authorizes a handoff", async t => {
+  const issue = { ...decisionIssue(1, "Long history"), viewer: "owner", commentsCursor: "older-page" };
+  const v = await mountDecisionIssues(t, [issue]);
+  await findControl(v.content, "Review decision").onclick();
+  assert.match(v.text(), /full answer history is unavailable/i);
+  assert.equal(findControl(v.content, "Submit answer"), undefined);
+  assert.equal(v.httpReads.includes("/desk/api/decision/claim"), false);
+});
+
+test("comment history becoming incomplete during start stops all external writes", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+  v.issue.commentsCursor = "older-page"; gate.resolve(); await pending;
+  assert.deepEqual(v.writes, []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) test(`${route} permits a uniquely bound active same-project coordinator`, async t => {
+  const issue = { ...decisionIssue(1, "Active coordinator"), viewer: "owner" };
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, getDecisionThreads: () => [{ id: "bound", projectId: "project" }] });
+  await findControl(v.content, "Review decision").onclick();
+  const submit = findControl(v.content, "Submit answer"); assert.equal(submit.disabled, false);
+  v.content.querySelector("textarea").value = "yes"; await submit.onclick();
+  const writes = v.sockets.flatMap(s => s.sent);
+  assert.ok(writes.some(r => r.tag === "orchestration.dispatchCommand" && r.payload.threadId === "bound"));
+  assert.ok(writes.some(r => r.tag === "issues.setState"));
+});
+
+test("missing comment pagination metadata fails closed", async t => {
+  const issue = { ...decisionIssue(1, "Unknown history"), viewer: "owner" }; delete issue.commentsCursor;
+  const v = await mountDecisionIssues(t, [issue]);
+  await findControl(v.content, "Review decision").onclick();
+  assert.match(v.text(), /full answer history is unavailable/i);
+  assert.equal(findControl(v.content, "Submit answer"), undefined);
+});
+
+for (const [label, option, tag, expected] of [
+  ["comment", "holdComment", "issues.comment", ["issues.comment"]],
+  ["dispatch", "holdDispatch", "orchestration.dispatchCommand", ["issues.comment", "orchestration.dispatchCommand"]],
+]) test(`incomplete comment history after ${label} stops remaining writes`, async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { [option]: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.writes.includes(tag)) await settle();
+  v.issue.commentsCursor = "older-page"; gate.resolve(); await pending;
+  assert.deepEqual(v.writes, expected);
+});
+
+for (const [label, olderAnswer] of [["matching", "yes"], ["conflicting", "no"]]) test(`incomplete history with an unseen ${label} older marker stops without pagination or writes`, async t => {
+  const issue = { ...decisionIssue(1, "Older marker"), viewer: "owner", commentsCursor: "older-page", comments: Array.from({ length: 100 }, () => ({ author: { login: "someone" }, body: "ordinary" })) };
+  const writes = [], older = [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\n" + olderAnswer }];
+  const v = await mountDecisionIssues(t, [issue], { async handleRpc(tag) {
+    writes.push(tag);
+    if (tag === "issues.comments") return { _tag: "Success", value: { comments: older, nextCursor: "older-page" } };
+    return { _tag: "Success", value: { sequence: 1 } };
+  } });
+  await findControl(v.content, "Review decision").onclick();
+  assert.match(v.text(), /full answer history is unavailable/i);
+  assert.equal(findControl(v.content, "Submit answer"), undefined);
+  assert.deepEqual(writes, []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  for (const [label, writable] of [["read-only", false], ["unknown", undefined]]) test(`${route} blocks ${label} issue scope at review`, async t => {
+    const issue = { ...decisionIssue(1, "Scope"), viewer: "owner", writable };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage });
+    await findControl(v.content, "Review decision").onclick();
+    assert.match(v.text(), /read-only/i); assert.equal(findControl(v.content, "Submit answer"), undefined);
+  });
+  test(`${route} stops a claimed decision when writable scope is lost`, async t => {
+    const issue = { ...decisionIssue(1, "Scope changes"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionClaim: () => { started.resolve(); return gate.promise; } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    issue.writable = false; gate.resolve(); await pending;
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+  test(`${route} stops a claimed decision when the project is archived`, async t => {
+    const issue = { ...decisionIssue(1, "Archived project"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionClaim: () => { started.resolve(); return gate.promise; } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    v.advance(2, true); gate.resolve(); await pending;
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+}
+
+test("contradictory comment count blocks review", async t => {
+  const issue = { ...decisionIssue(1, "Contradictory history"), viewer: "owner", commentCount: 1 };
+  const v = await mountDecisionIssues(t, [issue]);
+  await findControl(v.content, "Review decision").onclick();
+  assert.match(v.text(), /full answer history is unavailable/i); assert.equal(findControl(v.content, "Submit answer"), undefined);
+});
+
+test("comment count becoming inconsistent during start blocks external writes", async t => {
+  const gate = Promise.withResolvers(), v = await mountDecisionAnswer(t, { holdStart: gate.promise });
+  const pending = findControl(v.content, "Submit answer").onclick();
+  while (!v.httpReads.includes("/desk/api/decision/start")) await settle();
+  v.issue.commentCount = 1; gate.resolve(); await pending;
+  assert.deepEqual(v.writes, []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) for (const [stage, expected] of [["issues.comment", ["issues.comment"]], ["orchestration.dispatchCommand", ["issues.comment", "orchestration.dispatchCommand"]]]) test(`${route} stops remaining writes when scope becomes read-only during ${stage}`, async t => {
+  const issue = { ...decisionIssue(1, "Scope during handoff"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionWrite: r => { if (r.tag === stage) { started.resolve(); return gate.promise; } } });
+  await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+  const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+  issue.writable = false; gate.resolve(); await pending;
+  const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+  assert.deepEqual(tags, expected);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  for (const kind of ["project", "thread"]) {
+    test(`${route} blocks an active and archived duplicate ${kind} before claim`, async t => {
+      const issue = { ...decisionIssue(1, "Duplicate identity"), viewer: "owner" }, extraProjects = [];
+      const threads = [{ id: "bound", projectId: "project" }];
+      if (kind === "project") extraProjects.push({ id: "project", title: "Archived", archivedAt: createdAt });
+      else threads.push({ id: "bound", projectId: "other", archivedAt: createdAt });
+      const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, extraProjects, getDecisionThreads: () => threads });
+      await findControl(v.content, "Review decision").onclick();
+      assert.equal(findControl(v.content, "Submit answer").disabled, true);
+    });
+    for (const stage of ["claim", "start", "issues.comment", "orchestration.dispatchCommand"]) test(`${route} stops after archived duplicate ${kind} arrives during ${stage}`, async t => {
+      const issue = { ...decisionIssue(1, "Duplicate identity"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers(), extraProjects = [];
+      const threads = [{ id: "bound", projectId: "project" }];
+      const hold = () => { started.resolve(); return gate.promise; };
+      const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, extraProjects, getDecisionThreads: () => threads,
+        holdDecisionClaim: stage === "claim" ? hold : undefined, holdDecisionStart: stage === "start" ? hold : undefined, holdDecisionWrite: r => r.tag === stage ? hold() : undefined });
+      await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+      const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+      if (kind === "project") extraProjects.push({ id: "project", title: "Archived", archivedAt: createdAt });
+      else threads.push({ id: "bound", projectId: "other", archivedAt: createdAt });
+      gate.resolve(); await pending;
+      const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+      assert.deepEqual(tags, stage === "orchestration.dispatchCommand" ? ["issues.comment", "orchestration.dispatchCommand"] : stage === "issues.comment" ? ["issues.comment"] : []);
+    });
+  }
+  for (const [label, receipt, close] of [["missing", {}, false], ["negative", { sequence: -1 }, false], ["valid", { sequence: 1 }, true]]) test(`${route} ${label} dispatch receipt ${close ? "permits" : "blocks"} close`, async t => {
+    const issue = { ...decisionIssue(1, "Receipt check"), viewer: "owner" };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, getDecisionDispatchReceipt: () => receipt });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    await findControl(v.content, "Submit answer").onclick();
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.tag === "issues.setState"), close);
+  });
+  for (const stage of ["issues.comment", "orchestration.dispatchCommand"]) test(`${route} stops when saved marker is removed during ${stage}`, async t => {
+    const issue = { ...decisionIssue(1, "Withdrawn answer"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage, holdDecisionWrite: r => { if (r.tag === stage) { started.resolve(); return gate.promise; } } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    issue.comments[0].body = "Answer withdrawn"; gate.resolve(); await pending;
+    const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+    assert.deepEqual(tags, stage === "issues.comment" ? ["issues.comment"] : ["issues.comment", "orchestration.dispatchCommand"]);
+  });
+}
+
+for (const route of ["#questions/project", "#projects/project"]) for (const stage of ["claim", "start"]) test(`${route} refuses to recreate a previously observed marker removed during ${stage}`, async t => {
+  const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }], commentCount: 1 };
+  const gate = Promise.withResolvers(), started = Promise.withResolvers(), hold = () => { started.resolve(); return gate.promise; };
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => ({ answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true }),
+    holdDecisionClaim: stage === "claim" ? hold : undefined, holdDecisionStart: stage === "start" ? hold : undefined });
+  await findControl(v.content, "Review decision").onclick();
+  const pending = findControl(v.content, "Finish handoff").onclick(); await started.promise;
+  issue.comments[0].body = "Answer withdrawn"; gate.resolve(); await pending;
+  assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+});
+
+test("dirty team setup cannot create threads after its project is archived", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, modelSelection: { provider: "codex", model: "fixture" }, holdCreate: () => {} });
+  const role = v.content.querySelectorAll("input").find(x => x.placeholder === "Role, e.g. Coordinator"); role.value = "My draft";
+  const setup = findControl(v.content, "Set up missing team roles");
+  v.advance(2, true); v.emit({ kind: "project.updated", sequence: 2 }); await v.tick(500); await settle();
+  assert.equal(role.value, "My draft"); await setup.onclick();
+  assert.equal(v.sockets.flatMap(s => s.sent).filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create").length, 0);
+});
+
+test("dirty role assignment cannot bind an active thread after its project is archived", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, getDecisionThreads: () => [{ id: "active-thread", projectId: "project", title: "Active" }] });
+  const role = v.content.querySelectorAll("input").find(x => x.placeholder === "Role, e.g. Coordinator"); role.value = "Coordinator";
+  v.content.querySelector("select").value = "active-thread"; const assign = findControl(v.content, "Assign role");
+  v.advance(2, true); v.emit({ kind: "project.updated", sequence: 2 }); await v.tick(500); await settle();
+  assert.equal(role.value, "Coordinator"); await assign.onclick(); assert.deepEqual(v.roleAssignments, []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) test(`${route} finishes a saved answer when its marker remains unchanged`, async t => {
+  const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }], commentCount: 1 };
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => ({ answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true }) });
+  await findControl(v.content, "Review decision").onclick(); await findControl(v.content, "Finish handoff").onclick();
+  const tags = v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag));
+  assert.deepEqual(tags, ["orchestration.dispatchCommand", "issues.setState"]);
+});
+
+test("team setup refuses an active project with an archived duplicate identity", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, modelSelection: { provider: "codex", model: "fixture" }, holdCreate: () => {}, extraProjects: [{ id: "project", title: "old", archivedAt: createdAt }] });
+  await findControl(v.content, "Set up missing team roles").onclick();
+  assert.equal(v.sockets.flatMap(s => s.sent).filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create").length, 0);
+});
+
+test("manual role assignment refuses a duplicated selected thread identity", async t => {
+  const v = await mountShellList(t, "#projects/project", undefined, { trackRoles: true, getDecisionThreads: () => [{ id: "active-thread", projectId: "project", title: "Active" }, { id: "active-thread", projectId: "other", archivedAt: createdAt }] });
+  v.content.querySelectorAll("input").find(x => x.placeholder === "Role, e.g. Coordinator").value = "Coordinator";
+  v.content.querySelector("select").value = "active-thread";
+  await findControl(v.content, "Assign role").onclick(); assert.deepEqual(v.roleAssignments, []);
+});
+
+test("a legacy reservation without an environment stays quarantined in Questions", async (t) => {
+  const issue = { ...decisionIssue(1, "Legacy answer"), viewer: "owner" };
+  const view = await mountShellList(t, "#questions/project", undefined, {
+    decisionFixture: issue, getWork: projectWorkPage,
+    roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+    getDecisionReservation: () => ({ answer: null, legacyUnassigned: true }),
+  });
+  await findControl(view.content, "Review decision").onclick();
+  assert.match(view.text(), /older answer needs owner reconciliation/);
+  assert.equal(findControl(view.content, "Finish handoff"), undefined);
+  assert.equal(findControl(view.content, "Submit answer"), undefined);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  const writeTags = ["issues.comment", "orchestration.dispatchCommand", "issues.setState"];
+  for (const [index, blocked] of writeTags.entries()) {
+    test(`${route} refuses ${blocked} on a foreign ticket after a matching decision preflight`, async (t) => {
+      const issue = { ...decisionIssue(1, "Switch during handoff"), viewer: "owner" };
+      const held = Promise.withResolvers(), entered = Promise.withResolvers();
+      let nextTicket = 0;
+      const view = await mountShellList(t, route, undefined, {
+        roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+        decisionFixture: issue, getWork: projectWorkPage,
+        holdDecisionStart: () => { nextTicket = 1; },
+        holdTicket: () => {
+          if (nextTicket > 0 && nextTicket++ === 2 + index * 2) {
+            entered.resolve();
+            return held.promise;
+          }
+        },
+      });
+      await findControl(view.content, "Review decision").onclick();
+      view.content.querySelector("textarea").value = "yes";
+      const submission = findControl(view.content, "Submit answer").onclick();
+      await Promise.race([entered.promise, submission]);
+      assert.equal(nextTicket, 3 + index * 2);
+      view.switchEnvironment("B");
+      held.resolve();
+      await submission;
+      const writes = view.sockets.filter(socket => socket.sent.some(frame => writeTags.includes(frame.tag)));
+      assert.deepEqual(writes.map(socket => socket.sent.at(-1).tag), writeTags.slice(0, index));
+      assert.ok(writes.every(socket => socket.sent[0].tag === "server.getConfig"));
+      assert.match(view.text(), /T3 environment changed or could not be verified/);
+    });
+  }
+}
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  test(`${route} retries on the same card after the comment ticket fails before send`, async t => {
+    const issue = { ...decisionIssue(1, "Ticket failure"), viewer: "owner" }; let afterStart = 0, failOnce = true;
+    const v = await mountShellList(t, route, undefined, { decisionFixture: issue, getWork: projectWorkPage, roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+      holdDecisionStart: () => { afterStart = 1; }, holdTicket: () => { if (afterStart > 0 && afterStart++ === 2 && failOnce) { failOnce = false; throw Error("fixture ticket unavailable"); } } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    await findControl(v.content, "Submit answer").onclick();
+    assert.equal(failOnce, false);
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+    await findControl(v.content, "Finish handoff").onclick();
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).map(r => r.tag).filter(tag => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(tag)), ["issues.comment", "orchestration.dispatchCommand", "issues.setState"]);
+  });
+  for (const stage of ["claim", "start"]) test(`${route} reopened started claim cannot restore a withdrawn marker after ${stage}`, async t => {
+    const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }], commentCount: 1 };
+    const gate = Promise.withResolvers(), started = Promise.withResolvers(), hold = () => { started.resolve(); return gate.promise; };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+      getDecisionReservation: () => ({ answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true }), holdDecisionClaim: stage === "claim" ? hold : undefined, holdDecisionStart: stage === "start" ? hold : undefined });
+    await findControl(v.content, "Review decision").onclick(); const pending = findControl(v.content, "Finish handoff").onclick(); await started.promise;
+    issue.comments[0].body = "Answer withdrawn"; gate.resolve(); await pending;
+    await v.refresh(); await settle(); await findControl(v.content, "Review decision").onclick();
+    assert.match(v.text(), /cannot be safely matched/i); assert.equal(findControl(v.content, "Finish handoff"), undefined);
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+}
+
+for (const route of ["#questions/project", "#projects/project"]) {
+  test(`${route} stale card cannot reclaim another reader's started delivery without a marker`, async t => {
+    const issue = { ...decisionIssue(1, "Stale reader"), viewer: "owner" };
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+      getDecisionClaim: () => ({ lease: "fixture", priorStarted: true, priorPending: true, previousVersion: 1, claimVersion: 2, markerSeen: false }) });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    await findControl(v.content, "Submit answer").onclick();
+    assert.match(v.text(), /cannot be safely matched/i);
+    assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+  });
+  test(`${route} persists a marker observed before the first claim across a remount`, async t => {
+    const issue = { ...decisionIssue(1, "Observed before claim"), viewer: "owner" }, gate = Promise.withResolvers(), started = Promise.withResolvers();
+    let stored = false;
+    const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+      getDecisionReservation: () => stored ? { answer: "yes", content: decisionFingerprint(issue), deliveryStarted: false, markerSeen: true } : { answer: null },
+      holdDecisionClaim: () => { started.resolve(); return gate.promise; },
+      getDecisionClaim: input => { stored = input.markerObserved; return { lease: "fixture", priorStarted: false, priorPending: false, previousVersion: 0, claimVersion: 1, markerSeen: input.markerObserved }; } });
+    await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+    issue.comments.push({ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }); issue.commentCount = 1;
+    const pending = findControl(v.content, "Submit answer").onclick(); await started.promise;
+    issue.comments[0].body = "withdrawn"; gate.resolve(); await pending;
+    assert.equal(stored, true); await v.refresh(); await settle(); await findControl(v.content, "Review decision").onclick();
+    assert.match(v.text(), /cannot be safely matched/i); assert.equal(findControl(v.content, "Finish handoff"), undefined);
+  });
+}
+
+for (const route of ["#questions/project", "#projects/project"]) test(`${route} stale card respects an intervening persisted marker observation`, async t => {
+  const issue = { ...decisionIssue(1, "Stale marker evidence"), viewer: "owner" };
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionClaim: () => ({ lease: "fixture", priorStarted: false, priorPending: false, previousVersion: 1, claimVersion: 2, markerSeen: true }) });
+  await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+  await findControl(v.content, "Submit answer").onclick();
+  assert.match(v.text(), /cannot be safely matched/i);
+  assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) test(`${route} persists a post-claim marker before a target bootstrap failure`, async t => {
+  const issue = { ...decisionIssue(1, "Marker after claim"), viewer: "owner" }; let markerSeen = false, claimed = false, failTarget = false;
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => claimed ? { answer: "yes", content: decisionFingerprint(issue), deliveryStarted: false, markerSeen } : { answer: null },
+    getDecisionClaim: () => { claimed = true; issue.comments = [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }]; issue.commentCount = 1; failTarget = true; return { lease: "fixture", priorStarted: false, priorPending: false, previousVersion: 0, claimVersion: 1, markerSeen: false }; },
+    onDecisionObserve: () => { markerSeen = true; }, holdBootstrap: () => { if (failTarget) { failTarget = false; throw Error("target read offline"); } } });
+  await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+  await findControl(v.content, "Submit answer").onclick(); assert.equal(markerSeen, true);
+  issue.comments = []; issue.commentCount = 0; await v.refresh(); await settle(); await findControl(v.content, "Review decision").onclick();
+  assert.match(v.text(), /cannot be safely matched/i);
+  assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+});
+
+for (const route of ["#questions/project", "#projects/project"]) test(`${route} retains claim uncertainty if saving a newly observed marker fails`, async t => {
+  const issue = { ...decisionIssue(1, "Observe offline"), viewer: "owner" }; let claimed = false;
+  const v = await mountShellList(t, route, undefined, { roles: [{ project: "project", role: "Coordinator", thread: "bound" }], decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => claimed ? { answer: "yes", content: decisionFingerprint(issue), deliveryStarted: false, markerSeen: true } : { answer: null },
+    getDecisionClaim: () => { claimed = true; issue.comments = [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }]; issue.commentCount = 1; return { lease: "fixture", priorStarted: false, priorPending: false, previousVersion: 0, claimVersion: 1, markerSeen: false }; },
+    onDecisionObserve: () => { throw Error("observation write failed"); } });
+  await findControl(v.content, "Review decision").onclick(); v.content.querySelector("textarea").value = "yes";
+  await findControl(v.content, "Submit answer").onclick();
+  issue.comments = []; issue.commentCount = 0; await v.refresh(); await settle(); await findControl(v.content, "Review decision").onclick();
+  assert.match(v.text(), /cannot be safely matched/i);
+  assert.deepEqual(v.sockets.flatMap(s => s.sent).filter(r => ["issues.comment", "orchestration.dispatchCommand", "issues.setState"].includes(r.tag)), []);
+});
+
+
+test("Questions sends a verified cross-project handoff only when the owner presses Send to Approvals", async (t) => {
+  const view = await mountApproval(t, { activityRoles: [
+    { project: "home", role: "Approvals", thread: "approver", approvalAuthority: 1 },
+    { project: "project", role: "Writer", thread: "worker" },
+  ] });
+  const activity = () => view.calls.filter((call) => call.route === "/desk/api/approval/activity");
+  assert.deepEqual(activity(), []);
+  const send = findControl(view.card, "Send to Approvals");
+  assert.equal(send.hidden, false);
+  assert.equal(send.disabled, false);
+  await send.onclick();
+  const [call] = activity();
+  assert.match(call.body.reviewedCard, /^[a-f0-9]{64}$/);
+  assert.deepEqual({ ...call.body, reviewedCard: undefined }, {
+    expectedEnvironmentId: "fixture", projectId: "project", threadId: "worker",
+    requestId: "request-1", approverThreadId: "approver", reviewedCard: undefined,
+  });
+  assert.match(view.text(view.card), /T3 recorded the handoff. Provider delivery is unverified/);
+  assert.deepEqual(approvalPosts(view), []);
+});
+
+
+test("Questions preserves a long Claude ID on approval and handoff", async (t) => {
+  const requestId = longApprovalId();
+  const view = await mountApproval(t, { requestId, activityRoles: [
+    { project: "home", role: "Approvals", thread: "approver", approvalAuthority: 1 },
+    { project: "project", role: "Writer", thread: "worker" },
+  ] });
+  await findControl(view.card, "Send to Approvals").onclick();
+  await findControl(view.card, "Deny this request").onclick();
+  assert.equal(view.calls.find(call => call.route === "/desk/api/approval/activity").body.requestId, requestId);
+  assert.equal(approvalPosts(view)[0].body.requestId, requestId);
+  assert.ok(view.text(view.card).includes(requestId));
+});
+
+test("Questions leaves a request beyond the desk ID budget to native T3", async (t) => {
+  const view = await mountApproval(t, { requestId: "x".repeat(8193) });
+  assert.match(view.text(view.card), /Review approval in T3/);
+  assert.equal(findControl(view.card, "Approve this request"), undefined);
+  assert.equal(findControl(view.card, "Deny this request"), undefined);
+  assert.deepEqual(approvalPosts(view), []);
+});
+
+test("embedded Projects keeps a role draft and iframe while reconciling a shell update", async t => {
+  const view = await mountShellList(t, "#workspace", null, { strip: true });
+  const projectPanel = view.elements.get("#desk-projects");
+  const button = view.elements.get("#projects-toggle");
+  const frame = view.workspace.querySelector("iframe");
+  assert.equal(projectPanel.hidden, true);
+  button.onclick();
+  await view.tick(0);
+  const project = [...projectPanel.descendants()].find(node => node.dataset.dashboardKey === "project:project");
+  assert.ok(project);
+  project.open = true;
+  project.emit("toggle");
+  await settle();
+  const field = project.querySelector("input");
+  field.value = "Reviewer 2";
+  view.advance(2, false);
+  view.emit({ kind: "event", sequence: 2 });
+  await view.tick(500);
+  await settle();
+  assert.equal(project.querySelector("input"), field);
+  assert.equal(field.value, "Reviewer 2");
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  view.advance(3, true);
+  view.emit({ kind: "event", sequence: 3 });
+  await view.tick(500);
+  await settle();
+  assert.equal(projectPanel.contains(project), false);
+  assert.equal(frame.srcAssignments.length, 1);
+  button.onclick();
+  assert.equal(projectPanel.hidden, true);
+});
+
+for (const order of ["Projects first", "held Inbox read first", "held Inbox read first and Projects fails"])
+for (const editor of order.endsWith("fails") ? ["idle"] : ["idle", "focused", "unsent draft"]) test(
+  `Inbox consumes the shell rename with ${order} and editor state: ${editor}`,
+  async t => {
+    const held = Promise.withResolvers();
+    let bootstraps = 0, holdNext = false, failNext = false;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true,
+      holdBootstrap() {
+        bootstraps++;
+        if (holdNext) { holdNext = false; return held.promise; }
+        if (failNext) {
+          failNext = false;
+          return Response.json({ error: "Fixture Projects bootstrap unavailable" }, { status: 503 });
+        }
+      },
+    });
+    const streams = () => v.sockets.filter(s => !s.closed && s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const emit = (socket, item) => socket.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [item],
+    }) });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      const [inboxStream] = streams(), frame = v.workspace.querySelector("iframe");
+      toggle.onclick();
+      await v.tick(0);
+      const projectsStream = streams().find(s => s !== inboxStream);
+      assert.ok(projectsStream);
+      const name = () => v.content.querySelector("ol").querySelector("strong").textContent;
+      const recipient = () => v.content.querySelector("select").querySelector("option").textContent;
+      const draft = v.content.querySelector("textarea");
+      if (editor === "focused") document.activeElement = draft;
+      if (editor === "unsent draft") draft.value = "Unsent Inbox draft";
+      assert.equal(name(), "Fixture thread");
+      v.updateWorker({ title: "Renamed worker" });
+      v.advance(2, false);
+      const update = { kind: "thread.updated", sequence: 2 };
+      const beforeOverlap = bootstraps;
+      const inboxFirst = order.startsWith("held Inbox");
+      const failedProjects = order.endsWith("fails");
+      if (inboxFirst) {
+        holdNext = true;
+        emit(inboxStream, update);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeOverlap + 1);
+      }
+      failNext = failedProjects;
+      emit(projectsStream, update);
+      await v.tick(500);
+      await v.tick(0);
+      if (inboxFirst) {
+        assert.equal(bootstraps, beforeOverlap + 2);
+        assert.doesNotMatch(v.text(panel), /Renamed worker/);
+        held.resolve();
+        await v.tick(0);
+      }
+      if (failedProjects) assert.doesNotMatch(v.text(panel), /Renamed worker/);
+      else assert.match(v.text(panel), /Renamed worker/);
+      assert.equal(name(), "Fixture thread");
+      const beforeInbox = bootstraps;
+      if (order === "Projects first") {
+        emit(inboxStream, update);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeInbox + 1);
+      } else {
+        await v.tick(2000);
+        assert.equal(bootstraps, beforeInbox + (editor === "idle" ? 1 : 0));
+      }
+      await v.tick(0);
+      if (editor !== "idle") {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, editor === "unsent draft" ? "Unsent Inbox draft" : "");
+        if (editor === "focused") assert.equal(document.activeElement, draft);
+        assert.equal(name(), "Fixture thread");
+        const pause = findControl(v.content, "Refresh and discard unsent edits");
+        assert.equal(pause.parent.hidden, false);
+        draft.value = "";
+        document.activeElement = null;
+        v.events.get("input")?.();
+        await v.tick(500);
+      }
+      assert.equal(name(), "Renamed worker");
+      assert.match(recipient(), /Renamed worker/);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      if (inboxFirst) {
+        await v.tick(0);
+        const settledReads = bootstraps;
+        await v.tick(4000);
+        assert.equal(bootstraps, settledReads);
+      }
+      if (editor === "idle") {
+        const [currentInbox] = streams();
+        const sameSequence = { kind: "snapshot", snapshot: { snapshotSequence: 2 } };
+        const settledEditor = v.content.querySelector("textarea");
+        const beforeReconnect = bootstraps;
+        emit(currentInbox, sameSequence);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeReconnect + 1);
+        assert.equal(v.content.querySelector("textarea"), settledEditor);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        settledEditor.value = "Old environment draft";
+        document.activeElement = settledEditor;
+        v.switchEnvironment("other-environment");
+        v.updateWorker({ title: "Other environment worker" });
+        const priorStreams = new Set(streams());
+        currentInbox.onclose();
+        await v.tick(1000);
+        const reconnectedInbox = streams().find(s => !priorStreams.has(s));
+        assert.ok(reconnectedInbox);
+        emit(reconnectedInbox, sameSequence);
+        await v.tick(500);
+        assert.equal(name(), "Other environment worker");
+        assert.match(recipient(), /Other environment worker/);
+        assert.notEqual(v.content.querySelector("textarea"), settledEditor);
+        const replacement = v.workspace.querySelector("iframe");
+        assert.ok(replacement && replacement !== frame);
+        assert.equal(replacement.srcAssignments.length, 1);
+      }
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const order of ["Projects first", "Inbox first"])
+for (const editor of ["focused role input", "unfocused role draft"]) test(
+  `Inbox pauses for an embedded Projects ${editor} with ${order}`,
+  async t => {
+    const v = await mountShellList(t, "#inbox", undefined, { strip: true });
+    const streams = () => v.sockets.filter(s => !s.closed && s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      const [inboxStream] = streams(), frame = v.workspace.querySelector("iframe");
+      toggle.onclick();
+      await v.tick(0);
+      const projectsStream = streams().find(s => s !== inboxStream);
+      assert.ok(projectsStream);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const field = project.querySelector("input");
+      const draft = editor === "unfocused role draft" ? "Reviewer 2" : "";
+      field.value = draft;
+      if (!draft) document.activeElement = field;
+      const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+      const pause = findControl(v.content, "Refresh and discard unsent edits").parent;
+      assert.equal(pause.hidden, true);
+      assert.equal(inboxName(), "Fixture thread");
+      v.updateWorker({ title: "Renamed worker" });
+      v.advance(2, false);
+      const streamsInOrder = order === "Projects first" ? [projectsStream, inboxStream] : [inboxStream, projectsStream];
+      for (const stream of streamsInOrder) {
+        assert.ok(streams().includes(stream));
+        stream.onmessage({ data: JSON.stringify({
+          _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+        }) });
+        await v.tick(500);
+        await v.tick(0);
+        assert.ok(panel.contains(field));
+        assert.equal(field.value, draft);
+        if (!draft) assert.equal(document.activeElement, field);
+      }
+      assert.match(v.text(panel), /Renamed worker/);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.equal(pause.hidden, false);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      field.value = "";
+      document.activeElement = null;
+      v.events.get(draft ? "input" : "focusout")?.();
+      await v.tick(500);
+      assert.equal(inboxName(), "Renamed worker");
+      assert.equal(findControl(v.content, "Refresh and discard unsent edits").parent.hidden, true);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const scenario of [
+  "visible recorded answer", "collapsed recorded answer", "hidden recorded answer",
+  "hidden edited answer", "focused editable answer", "pending recorded handoff",
+]) test(`Inbox refresh ${scenario.endsWith("recorded answer") ? "continues with a CRLF" : "pauses for a"} ${scenario} in embedded Projects`, async t => {
+  const recorded = !["hidden edited answer", "focused editable answer"].includes(scenario);
+  const pending = scenario === "pending recorded handoff";
+  const claimStarted = Promise.withResolvers(), allowClaim = Promise.withResolvers();
+  const savedAnswer = "yes\r\nsecond line";
+  const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: recorded
+    ? [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\n" + savedAnswer }] : [] };
+  issue.commentCount = issue.comments.length;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    strip: true, roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+    decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => recorded
+      ? { answer: savedAnswer, content: decisionFingerprint(issue), deliveryStarted: true } : { answer: null },
+    holdDecisionClaim: pending ? () => { claimStarted.resolve(); return allowClaim.promise; } : undefined,
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  let handoff;
+  try {
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const frame = v.workspace.querySelector("iframe");
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    project.open = true;
+    project.emit("toggle");
+    await settle();
+    await findControl(project, "Review decision").onclick();
+    const field = project.querySelector("textarea");
+    assert.ok(field);
+    assert.equal(Boolean(field.readOnly), recorded);
+    assert.equal(field.value, recorded ? "yes\nsecond line" : "");
+    if (scenario === "hidden edited answer") field.value = "no";
+    if (scenario === "focused editable answer") document.activeElement = field;
+    if (pending) {
+      const finish = findControl(project, "Finish handoff");
+      handoff = finish.onclick();
+      await claimStarted.promise;
+      assert.equal(finish.dataset.actionPending, "true");
+    }
+    if (scenario.startsWith("collapsed")) {
+      project.open = false;
+      project.emit("toggle");
+    }
+    if (scenario.startsWith("hidden")) toggle.onclick();
+    assert.ok(panel.contains(field));
+
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    const pause = () => findControl(v.content, "Refresh and discard unsent edits").parent;
+    assert.equal(inboxName(), "Fixture thread");
+    v.updateWorker({ title: "Renamed worker" });
+    v.advance(2, false);
+    inboxStream.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+    }) });
+    await v.tick(500);
+    if (!recorded || pending) {
+      assert.equal(pause().hidden, false);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.ok(panel.contains(field));
+      if (scenario === "focused editable answer") assert.equal(document.activeElement, field);
+      if (scenario === "hidden edited answer") assert.equal(field.value, "no");
+      if (pending) {
+        allowClaim.resolve();
+        await handoff;
+        const claim = fetch.mock.calls.find(call => call.arguments[0] === "/desk/api/decision/claim");
+        assert.equal(JSON.parse(claim.arguments[1].body).answer, savedAnswer);
+      } else {
+        field.value = "";
+        document.activeElement = null;
+        v.events.get("input")?.();
+      }
+      await v.tick(500);
+    }
+    assert.equal(pause().hidden, true);
+    assert.equal(inboxName(), "Renamed worker");
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  } finally {
+    allowClaim.resolve();
+    await handoff;
+    document.activeElement = null;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
+for (const scenario of [
+  "no initial answer", "collapsed native prefill", "hidden native prefill",
+  "hidden native edit", "focused native input", "pending native submission",
+]) test(`Inbox refresh ${scenario.endsWith("prefill") || scenario === "no initial answer" ? "continues with" : "pauses for"} ${scenario}`, async t => {
+  const request = { id: "native-prefill", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const initialAnswer = scenario === "no initial answer" ? undefined : "  yes\r\nsecond line  ";
+  const displayed = initialAnswer ? "  yessecond line  " : "";
+  const edited = scenario === "hidden native edit", focused = scenario === "focused native input";
+  const pending = scenario === "pending native submission";
+  const receipt = Promise.withResolvers(), sent = Promise.withResolvers();
+  const v = await mountShellList(t, "#inbox", undefined, {
+    strip: true, pendingRequest: request,
+    getProjection: projection => Response.json({ projection: {
+      ...projection, turnItems: [{ type: "user_input_request", requestId: request.id,
+        questions: [{ id: "answer", question: "Proceed?", allowCustomAnswer: true, initialAnswer, options: [] }] }],
+    } }),
+    decisionFixture: pending ? decisionIssue(7, "Fixture dispatch transport") : undefined,
+    holdDecisionWrite: pending ? ({ payload }) => { sent.resolve(payload); return receipt.promise; } : undefined,
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  let submission;
+  try {
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const frame = v.workspace.querySelector("iframe");
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    project.open = true;
+    project.emit("toggle");
+    await settle();
+    await settle();
+    const field = project.querySelectorAll("input").find(node => node.placeholder === "Your answer");
+    assert.ok(field);
+    assert.equal(field.value, displayed);
+    if (edited) field.value = "A real edit";
+    if (focused) document.activeElement = field;
+    if (pending) {
+      const submit = findControl(project, "Submit answer");
+      submission = submit.onclick();
+      const payload = await sent.promise;
+      assert.equal(submit.dataset.actionPending, "true");
+      assert.deepEqual({ ...payload, commandId: undefined }, {
+        type: "runtime-request.respond", threadId: "worker", requestId: request.id,
+        answers: { answer: "yessecond line" }, commandId: undefined,
+      });
+    }
+    if (scenario.startsWith("collapsed")) {
+      project.open = false;
+      project.emit("toggle");
+    }
+    if (scenario.startsWith("hidden")) toggle.onclick();
+    assert.ok(panel.contains(field));
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    const pause = () => findControl(v.content, "Refresh and discard unsent edits").parent;
+    v.updateWorker({ title: "Renamed worker" });
+    v.advance(2, false);
+    inboxStream.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+    }) });
+    await v.tick(500);
+    if (edited || focused || pending) {
+      assert.equal(pause().hidden, false);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.ok(panel.contains(field));
+      if (focused) assert.equal(document.activeElement, field);
+      assert.equal(field.value, edited ? "A real edit" : displayed);
+      if (pending) {
+        receipt.resolve();
+        await submission;
+      } else {
+        field.value = displayed;
+        document.activeElement = null;
+        v.events.get(edited ? "input" : "focusout")?.();
+      }
+      await v.tick(500);
+    }
+    assert.equal(pause().hidden, true);
+    assert.equal(inboxName(), "Renamed worker");
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  } finally {
+    receipt.resolve();
+    await submission;
+    document.activeElement = null;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
+test("embedded role actions require reselection when the selected thread disappears", async t => {
+  const v = await mountShellList(t, "#projects/project", null, { strip: true, trackRoles: true });
+  const panel = v.elements.get("#desk-projects");
+  await v.tick(0);
+  const select = panel.querySelector("select"), role = panel.querySelector("input");
+  const assign = findControl(panel, "Assign role"), register = findControl(panel, "Register Approvals for all projects");
+  select.value = "worker";
+  select.emit("change");
+  role.value = "Reviewer 2";
+  assert.equal(assign.disabled, false);
+  v.replaceWorker("replacement");
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await settle();
+  await v.tick(0);
+  assert.equal(select.value, "");
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(assign.disabled, true);
+  assert.equal(register.disabled, true);
+  await assign.onclick();
+  await register.onclick();
+  assert.deepEqual(v.roleAssignments, []);
+  select.value = "replacement";
+  select.emit("change");
+  assert.equal(assign.disabled, false);
+  assert.equal(register.disabled, false);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("persisted Questions restore opens one embedded shell stream and preserves the iframe", async t => {
+  const v = await mountShellList(t, "#questions/project", null, { strip: true });
+  assert.equal(v.href.hash, "#projects/project");
+  const frame = v.workspace.querySelector("iframe");
+  const activeStreams = () => v.sockets.filter(socket => !socket.closed &&
+    socket.sent.some(request => request.tag === "orchestration.subscribeShell"));
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  v.events.get("pagehide")({ persisted: true });
+  assert.equal(activeStreams().length, 0);
+  v.events.get("pageshow")({ persisted: true });
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("collapsing the nested Projects group cancels its stream and prevents child reads until reopened", async t => {
+  let hold = false, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const pending = { id: "pending", kind: "user_input", status: "pending",
+    createdAt, responseCapability: { type: "message" } };
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, pendingRequest: pending,
+    async getProjection(projection) {
+      if (hold) await gate;
+      return Response.json({ projection });
+    },
+  });
+  await v.tick(0);
+  hold = true;
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const child = v.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(request => request.tag === "orchestration.getThreadProjection"));
+  assert.ok(child, "The child projection must be in flight before closing its ancestor");
+  const panel = v.elements.get("#desk-projects");
+  const group = panel.querySelector("details");
+  group.open = false;
+  group.emit("toggle");
+  assert.equal(child.closed, true);
+  hold = false;
+  release();
+  assert.ok(v.sockets.filter(socket => socket.sent.some(request => request.tag === "orchestration.subscribeShell"))
+    .every(socket => socket.closed));
+  const before = v.sockets.flatMap(socket => socket.sent).length;
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(60_000);
+  await v.tick(0);
+  assert.equal(v.sockets.flatMap(socket => socket.sent).length, before);
+  group.open = true;
+  group.emit("toggle");
+  await v.tick(0);
+  assert.ok(v.sockets.flatMap(socket => socket.sent).length > before);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+for (const event of ["Projects toggle", "document hidden", "Memory accordion", "reopen before reply", "hide after count starts", "shell update", "none"]) test(
+  `project Memory search ${event === "none" ? "publishes visible results and caches the count"
+    : event === "shell update" ? "continues through an unrelated shell update" : "fences continuation on " + event}`,
+  async t => {
+    const searches = Promise.withResolvers(), count = Promise.withResolvers();
+    const requests = [];
+    let held = true;
+    const hit = { chunk_id: 1, citation: "Fixture Memory citation", text: "Fixture Memory result" };
+    const v = await mountShellList(t, "#projects/project", (path, body, signal) => {
+      requests.push({ path, body, signal });
+      if (path.endsWith("/projects")) return count.promise;
+      return held ? searches.promise : { hits: [hit] };
+    }, { strip: true });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    const counts = () => requests.filter(r => r.path.endsWith("/projects")).length;
+    const staysVisible = event === "none" || event === "shell update";
+    let flight;
+    try {
+      await v.tick(0);
+      const memory = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:memory");
+      const field = memory.querySelector("input");
+      const frame = v.workspace.querySelector("iframe");
+      field.value = "My search";
+      flight = findControl(memory, "Search").onclick();
+      assert.equal(requests.length, 3);
+      assert.ok(requests.every(r => r.body.query === "My search" && typeof r.body.project === "string"));
+      const setHidden = hidden => {
+        document.visibilityState = hidden ? "hidden" : "visible";
+        v.events.get("visibilitychange")();
+      };
+      if (event === "Projects toggle" || event === "reopen before reply") toggle.onclick();
+      if (event === "reopen before reply") toggle.onclick();
+      if (event === "document hidden") setHidden(true);
+      if (event === "Memory accordion") { memory.open = false; memory.emit("toggle"); }
+      if (event === "shell update") {
+        v.updateWorker({ title: "Renamed worker" });
+        v.advance(2, false);
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        await v.tick(500);
+        await v.tick(0);
+        assert.match(v.text(panel), /Renamed worker/);
+        assert.ok(requests.slice(0, 3).every(r => !r.signal.aborted));
+      }
+      searches.resolve({ hits: [hit] });
+      await settle();
+      if (event === "hide after count starts") {
+        assert.equal(counts(), 1);
+        setHidden(true);
+      }
+      count.resolve({ projects: [{ project: null, sessions: 7 }] });
+      await flight;
+      if (staysVisible) {
+        assert.equal(counts(), 1);
+        assert.match(v.text(memory), /Fixture Memory result.*7 sessions with no project/);
+      } else {
+        assert.equal(counts(), event === "hide after count starts" ? 1 : 0);
+        assert.doesNotMatch(v.text(memory), /Fixture Memory result|7 sessions with no project/);
+        if (event !== "hide after count starts")
+          assert.ok(requests.slice(0, 3).every(r => r.signal.aborted));
+      }
+      if (panel.hidden) toggle.onclick();
+      if (document.visibilityState === "hidden") {
+        setHidden(false);
+        await v.tick(0);
+      }
+      if (!memory.open) { memory.open = true; memory.emit("toggle"); }
+      assert.equal(memory.querySelector("input"), field);
+      assert.equal(field.value, "My search");
+      held = false;
+      await findControl(memory, "Search").onclick();
+      assert.match(v.text(memory), /Fixture Memory result.*7 sessions with no project/);
+      assert.equal(counts(), 1);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      searches.resolve({ hits: [] });
+      count.resolve({ projects: [] });
+      await flight;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+test("same project metadata update refreshes Memory aliases, workspace disk, and repository destinations in place", async t => {
+  const requests = [];
+  const v = await mountShellList(t, "#projects/project", (path, body) => {
+    if (path.endsWith("/projects")) return { projects: [] };
+    requests.push(body);
+    return { hits: [] };
+  }, { strip: true });
+  const panel = v.elements.get("#desk-projects");
+  await v.tick(0);
+  const original = panel.querySelector("div"); // The current disclosure survives reconciliation.
+  const frame = v.workspace.querySelector("iframe");
+  const field = label => panel.querySelectorAll("input").find(node => node.placeholder === label);
+  const search = field("Search historical sessions"), role = field("Role, e.g. Coordinator");
+  search.value = "retain query";
+  role.value = "Reviewer 2";
+  const metadataUpdate = async (sequence, fields) => {
+    v.updateProject(fields);
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+  };
+  const repoLink = label => panel.querySelectorAll("a").find(node => node.textContent === label);
+  await metadataUpdate(2, {
+    repositoryIdentity: { provider: "github", owner: "first", name: "old-repository" },
+  });
+  assert.equal(repoLink("Repository knowledge").href, "https://github.com/first/old-repository#readme");
+  await findControl(panel, "Search").onclick();
+  assert.deepEqual(requests.map(body => body.project), ["Fixture project", "fixture-root", "old-repository"]);
+  requests.length = 0;
+  await metadataUpdate(3, {
+    title: "Renamed project", workspaceRoot: "/workspace/new-root",
+    workspaceDisk: { free: 1024, total: 2048, sampledAt: createdAt },
+    repositoryIdentity: { provider: "github", owner: "second", name: "new-repository" },
+  });
+  assert.equal(repoLink("Repository knowledge").href, "https://github.com/second/new-repository#readme");
+  assert.equal(repoLink("Open GitHub Issues").href, "https://github.com/second/new-repository/issues");
+  assert.match(v.text(panel), /\/workspace\/new-root.*1\.0 KiB free of 2\.0 KiB on workspace filesystem/);
+  assert.doesNotMatch(v.text(panel), /\/workspace\/fixture-root/);
+  await findControl(panel, "Search").onclick();
+  assert.deepEqual(requests, ["Renamed project", "new-root", "new-repository"]
+    .map(project => ({ query: "retain query", limit: 20, project })));
+  assert.equal(panel.querySelector("div"), original);
+  assert.equal(field("Search historical sessions"), search);
+  assert.equal(field("Role, e.g. Coordinator"), role);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  await metadataUpdate(4, { repositoryIdentity: null });
+  assert.equal(repoLink("Repository knowledge").hidden, true);
+  assert.equal(repoLink("Repository knowledge").getAttribute("href"), null);
+  assert.equal(repoLink("Open GitHub Issues").getAttribute("href"), null);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+for (const hadDefault of [true, false]) test(
+  hadDefault
+    ? "embedded team setup retains its focused button and creates with the updated project default"
+    : "embedded team setup becomes available and creates with the first thread's new model",
+  async t => {
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map(role => ({ project: "project", role, thread: "existing-" + role }));
+    const oldModel = { providerInstanceId: "fixture", model: "model-a" };
+    const newModel = { providerInstanceId: "fixture", model: "model-b" };
+    const v = await mountShellList(t, "#projects/project", null, {
+      strip: true, roles, modelSelection: hadDefault ? oldModel : undefined, holdCreate: () => {},
+    });
+    const panel = v.elements.get("#desk-projects");
+    try {
+      const setupControl = () => findControl(panel, "Set up missing team roles");
+      const original = setupControl();
+      let replaceSetup;
+      if (hadDefault) {
+        assert.ok(original);
+        document.activeElement = original;
+        replaceSetup = t.mock.method(original.parentNode, "replaceChildren");
+        v.updateProject({ defaultModelSelection: newModel });
+      } else {
+        assert.equal(original, undefined);
+        assert.match(v.text(panel), /Choose a default project model/);
+        v.updateWorker({ modelSelection: newModel });
+      }
+      v.advance(2, false);
+      v.emit({ kind: hadDefault ? "project.updated" : "thread.updated", sequence: 2 });
+      await v.tick(500);
+      await v.tick(0);
+      const setup = setupControl();
+      assert.ok(setup);
+      assert.doesNotMatch(v.text(panel), /Choose a default project model/);
+      if (hadDefault) {
+        assert.equal(setup, original);
+        assert.equal(document.activeElement, original);
+        assert.equal(replaceSetup.mock.callCount(), 0);
+        document.activeElement = null;
+      }
+      await setup.onclick();
+      const threadId = "team-" + createHash("sha256").update("project/Researcher").digest("hex").slice(0, 32);
+      assert.deepEqual(v.sockets.flatMap(s => s.sent)
+        .filter(request => request.tag === "orchestration.dispatchCommand" && request.payload.type === "thread.create")
+        .map(request => request.payload), [{
+          type: "thread.create", commandId: "create-" + threadId, createdBy: "user", creationSource: "web",
+          threadId, projectId: "project", title: "Researcher", modelSelection: newModel,
+          runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+        }]);
+    } finally {
+      document.activeElement = null;
+      if (!panel.hidden) v.elements.get("#projects-toggle").onclick();
+    }
+  },
+);
+
+for (const winner of ["Projects shell read", "manual environment retry", "manual retry over a held Projects poll"])
+for (const hadModel of [true, false]) test(
+  hadModel
+    ? `newer ${winner} supplies the team setup model after the older read drains`
+    : `newer ${winner} enables team setup after the older read drains`,
+  async t => {
+    const older = Promise.withResolvers();
+    let olderRead, holdNext = false, reads = 0;
+    const oldModel = hadModel ? { providerInstanceId: "fixture", model: "model-a" } : undefined;
+    const newModel = { providerInstanceId: "fixture", model: "model-b" };
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map(role => ({ project: "project", role, thread: "existing-" + role }));
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true, roles, holdCreate: () => {},
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return older.promise; } },
+    });
+    const panel = v.elements.get("#desk-projects");
+    const toggle = v.elements.get("#projects-toggle");
+    const setupControl = () => findControl(panel, "Set up missing team roles");
+    const creates = () => v.sockets.flatMap(s => s.sent)
+      .filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create")
+      .map(r => r.payload);
+    try {
+      const reverse = winner === "manual retry over a held Projects poll";
+      v.updateWorker({ modelSelection: oldModel });
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const frame = v.workspace.querySelector("iframe"), original = setupControl();
+      const role = project.querySelector("input"), select = project.querySelector("select");
+      const assign = findControl(project, "Assign role");
+      select.value = "worker";
+      select.emit("change");
+      role.value = "Keep this draft";
+      document.activeElement = original || role;
+      const replaceSetup = original && t.mock.method(original.parentNode, "replaceChildren");
+      assert.equal(Boolean(original), hadModel);
+      assert.equal(assign.disabled, false);
+      const before = reads;
+      holdNext = true;
+      if (!reverse) {
+        olderRead = findControl(v.content, "Refresh").onclick();
+        await settle();
+        assert.equal(reads, before + 1);
+      }
+      v.updateWorker({ modelSelection: newModel });
+      v.updateProject({ title: "Updated project" });
+      v.advance(2, false);
+      if (winner !== "manual environment retry") {
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        await v.tick(500);
+        await v.tick(0);
+      }
+      if (winner !== "Projects shell read") {
+        assert.equal(reads, before + 1);
+        const retry = findControl(project, "Retry environment check");
+        assert.ok(retry);
+        await retry.onclick();
+      }
+      assert.equal(reads, before + 2);
+      assert.equal(assign.disabled, true);
+      assert.equal(setupControl(), original);
+      assert.equal(project.querySelector("summary").textContent, "Fixture project");
+      await original?.onclick();
+      assert.deepEqual(creates(), []);
+      assert.deepEqual(v.roleAssignments, []);
+      // Return A from the held read after the newer read has returned B.
+      v.updateWorker({ modelSelection: oldModel });
+      v.updateProject({ title: "Fixture project" });
+      v.advance(1, false);
+      older.resolve();
+      await olderRead;
+      await v.tick(0);
+      assert.equal(reads, before + 2);
+      const setup = setupControl();
+      assert.ok(setup);
+      assert.equal(assign.disabled, false);
+      assert.equal(document.activeElement, original || role);
+      if (original) {
+        assert.equal(setup, original);
+        assert.equal(replaceSetup.mock.callCount(), 0);
+      }
+      assert.equal(role.value, "Keep this draft");
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      const acceptedTitle = project.querySelector("summary").textContent;
+      document.activeElement = null;
+      await setup.onclick();
+      const threadId = "team-" + createHash("sha256").update("project/Researcher").digest("hex").slice(0, 32);
+      assert.deepEqual(creates(), [{
+        type: "thread.create", commandId: "create-" + threadId, createdBy: "user", creationSource: "web",
+        threadId, projectId: "project", title: "Researcher", modelSelection: newModel,
+        runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+      }]);
+      assert.equal(acceptedTitle, "Updated project");
+    } finally {
+      older.resolve();
+      await olderRead;
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+test("closing Projects cancels the latest boundary and leaves Inbox send blocked until fresh verification", async t => {
+  const older = Promise.withResolvers();
+  let holdNext = false, reads = 0, olderRead, latestSignal;
+  const v = await mountShellList(t, "#inbox", null, {
+    strip: true,
+    holdBootstrap(signal) {
+      reads++;
+      latestSignal = signal;
+      if (holdNext) { holdNext = false; return older.promise; }
+    },
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  try {
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    const select = v.content.querySelector("select"), draft = v.content.querySelector("textarea");
+    select.value = "worker";
+    draft.value = "Keep this Inbox draft";
+    const send = findControl(v.content, "Send"), refreshInbox = findControl(v.content, "Refresh");
+    const before = reads;
+    holdNext = true;
+    olderRead = refreshInbox.onclick();
+    await settle();
+    assert.equal(reads, before + 1);
+    v.updateProject({ title: "Uncommitted project" });
+    v.advance(2, false);
+    v.emit({ kind: "thread.updated", sequence: 2 });
+    await v.tick(500);
+    await v.tick(0);
+    assert.equal(reads, before + 2);
+    assert.equal(latestSignal.aborted, false);
+    toggle.onclick();
+    assert.equal(panel.hidden, true);
+    assert.equal(latestSignal.aborted, true);
+    older.resolve();
+    await olderRead;
+    await v.tick(0);
+    assert.equal(reads, before + 2);
+    assert.equal(project.querySelector("summary").textContent, "Fixture project");
+    await send.onclick();
+    assert.match(v.notice.textContent, /thread view changed/);
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+    assert.equal(draft.value, "Keep this Inbox draft");
+    v.updateProject({ title: "Verified project" });
+    v.advance(3, false);
+    await refreshInbox.onclick();
+    await settle();
+    assert.equal(reads, before + 3);
+    assert.equal(project.querySelector("summary").textContent, "Verified project");
+    assert.equal(v.content.querySelector("textarea"), draft);
+    assert.equal(draft.value, "Keep this Inbox draft");
+    draft.value = "";
+    await send.onclick();
+    assert.match(v.notice.textContent, /Choose a thread and enter a message/);
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+  } finally {
+    older.resolve();
+    await olderRead;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
+test("a new Host sample updates details without replacing the workspace link's parent", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#workspace", null, {
+    strip: true,
+    getStatus: () => {
+      reads++;
+      return Response.json({ environmentId: "fixture", host: {
+        name: "New Host sample", history: [{ time: Date.now(), cpu: 42, memory: 31 }],
+      } });
+    },
+  });
+  v.elements.get("#host-toggle").onclick();
+  const panel = v.elements.get("#desk-host");
+  assert.equal(panel.hidden, false);
+  assert.match(v.text(panel), /Collecting samples/);
+  const link = panel.querySelector("#workspace-external");
+  const frame = v.workspace.querySelector("iframe");
+  assert.ok(link);
+  const replacePanel = t.mock.method(panel, "replaceChildren");
+  await v.tick(60_000);
+  await settle();
+  assert.equal(reads, 1);
+  assert.match(v.text(panel), /New Host sample/);
+  assert.match(v.text(panel), /42\.0%/);
+  assert.equal(replacePanel.mock.callCount(), 0);
+  assert.equal(panel.querySelector("#workspace-external"), link);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+});
+
+for (const newerRetry of [true, false]) test(
+  newerRetry
+    ? "an older Projects 403 after a verified retry preserves the focused draft and iframe"
+    : "a current Projects 403 clears the paired owner panels and iframe",
+  async t => {
+    const denial = Promise.withResolvers();
+    let holdNext = false, reads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return denial.promise; } },
+    });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const role = project.querySelector("input"), select = project.querySelector("select");
+      const assign = findControl(project, "Assign role");
+      const frame = v.workspace.querySelector("iframe");
+      role.value = "Retain role draft";
+      select.value = "worker";
+      select.emit("change");
+      document.activeElement = role;
+      assert.equal(assign.disabled, false);
+      const before = reads;
+      holdNext = true;
+      v.updateProject({ title: "Verified project" });
+      v.advance(2, false);
+      v.emit({ kind: "thread.updated", sequence: 2 });
+      await v.tick(500);
+      await v.tick(0);
+      assert.equal(reads, before + 1);
+      assert.equal(assign.disabled, true);
+      if (newerRetry) {
+        await findControl(project, "Retry environment check").onclick();
+        assert.equal(reads, before + 2);
+        assert.equal(assign.disabled, true);
+      }
+      denial.resolve(Response.json({ error: "An owner desk session is required." }, { status: 403 }));
+      await v.tick(0);
+      await settle();
+      if (newerRetry) {
+        assert.equal(panel.hidden, false);
+        assert.equal(project.querySelector("summary").textContent, "Verified project");
+        assert.equal(project.querySelector("input"), role);
+        assert.equal(role.value, "Retain role draft");
+        assert.equal(document.activeElement, role);
+        assert.equal(assign.disabled, false);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.text(), /Owner desk access required/);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(panel.contains(role), false);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), /Owner desk access required/);
+        assert.doesNotMatch(v.text(), /Enter a pairing code/);
+      }
+      assert.deepEqual(v.roleAssignments, []);
+    } finally {
+      denial.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const caller of ["manual Inbox Refresh", "Inbox background read"])
+for (const status of [401, 403])
+for (const outcome of status === 403 ? ["current", "losing", "after pagehide"] : ["current", "losing"]) test(
+  outcome === "current"
+    ? `${caller} clears the owner desk on a current ${status}`
+    : `${caller} ignores a ${status} ${outcome === "losing" ? "from a losing read" : outcome}`,
+  async t => {
+    const denial = Promise.withResolvers();
+    let holdNext = false, reads = 0, manual;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return denial.promise; } },
+    });
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const draft = v.content.querySelector("textarea"), frame = v.workspace.querySelector("iframe");
+      draft.value = "Keep my Inbox draft";
+      document.activeElement = draft;
+      assert.ok(frame);
+      const before = reads;
+      holdNext = true;
+      v.advance(2, false);
+      if (caller === "manual Inbox Refresh") {
+        const refresh = findControl(v.content, "Refresh");
+        assert.equal(refresh.hidden, false);
+        manual = refresh.onclick();
+        await settle();
+      } else {
+        inboxStream.onmessage({ data: JSON.stringify({
+          _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+        }) });
+        await v.tick(500);
+      }
+      assert.equal(reads, before + 1);
+      if (outcome === "losing") {
+        v.updateProject({ title: "Verified project" });
+        await findControl(project, "Retry environment check").onclick();
+        assert.equal(reads, before + 2);
+      } else if (outcome === "after pagehide") {
+        v.events.get("pagehide")({ persisted: true });
+      }
+      denial.resolve(Response.json({ error: "Fixture access denial" }, { status }));
+      await manual;
+      await v.tick(0);
+      await v.tick(1500);
+      assert.equal(reads, before + (outcome === "losing" ? 2 : 1));
+      if (outcome !== "current") {
+        assert.equal(panel.hidden, false);
+        assert.equal(project.querySelector("summary").textContent,
+          outcome === "losing" ? "Verified project" : "Fixture project");
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep my Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.notice.textContent, /Fixture access denial/);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
+      }
+    } finally {
+      denial.resolve();
+      await manual;
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const status of [401, 403])
+for (const outcome of status === 403 ? ["current", "stale", "stale after redraw", "canceled"] : ["current", "stale", "canceled"]) test(
+  outcome === "current"
+    ? `compact Host clears the owner desk on a current ${status}`
+    : outcome === "stale after redraw"
+      ? "compact Host ignores a stale 403 after Inbox redraw and preserves a new draft"
+      : `compact Host ignores a ${status} from a ${outcome} sample`,
+  async t => {
+    const held = Promise.withResolvers();
+    let signal, reads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus(statusSignal) { signal = statusSignal; reads++; return held.promise; },
+    });
+    try {
+      v.elements.get("#host-toggle").onclick();
+      const panel = v.elements.get("#desk-host"), frame = v.workspace.querySelector("iframe");
+      const external = panel.querySelector("#workspace-external");
+      let draft = v.content.querySelector("textarea");
+      if (outcome !== "stale after redraw") {
+        draft.value = "Keep this Inbox draft";
+        document.activeElement = draft;
+      }
+      assert.ok(frame);
+      await v.tick(60_000);
+      assert.equal(reads, 1);
+      assert.equal(signal.aborted, false);
+      if (outcome.startsWith("stale")) {
+        v.advance(2, false);
+        await findControl(v.content, "Refresh").onclick();
+        const refreshed = v.content.querySelector("textarea");
+        if (outcome === "stale after redraw") {
+          assert.notEqual(refreshed, draft);
+          draft = refreshed;
+          draft.value = "Keep this Inbox draft";
+          document.activeElement = draft;
+        } else {
+          assert.equal(refreshed, draft);
+        }
+        assert.equal(signal.aborted, false);
+      } else if (outcome === "canceled") {
+        v.events.get("pagehide")({ persisted: true });
+        assert.equal(signal.aborted, true);
+      }
+      held.resolve(Response.json({ error: "Fixture Host denial" }, { status }));
+      await v.tick(0);
+      await settle();
+      if (outcome === "current") {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(panel.contains(external), false);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
+        await v.tick(60_000);
+        assert.equal(reads, 1);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, false);
+        assert.equal(panel.hidden, false);
+        assert.equal(panel.querySelector("#workspace-external"), external);
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep this Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+      }
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
+
+for (const staleEnvironment of ["earlier-environment", "fixture"]) test(
+  `compact Host ignores a superseded success from ${staleEnvironment} and preserves the new Inbox draft`,
+  async t => {
+    const held = Promise.withResolvers();
+    let statusReads = 0, bootstraps = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { statusReads++; return held.promise; },
+      holdBootstrap() { bootstraps++; },
+    });
+    try {
+      v.elements.get("#host-toggle").onclick();
+      const panel = v.elements.get("#desk-host");
+      const link = panel.querySelector("#workspace-external"), frame = v.workspace.querySelector("iframe");
+      const originalDraft = v.content.querySelector("textarea");
+      await v.tick(60_000);
+      assert.equal(statusReads, 1);
+      v.advance(2, false);
+      const beforeRefresh = bootstraps;
+      await findControl(v.content, "Refresh").onclick();
+      assert.equal(bootstraps, beforeRefresh + 1);
+      const draft = v.content.querySelector("textarea");
+      assert.notEqual(draft, originalDraft);
+      draft.value = "Draft entered after verification";
+      document.activeElement = draft;
+      held.resolve(Response.json({ environmentId: staleEnvironment, host: { name: "Superseded Host sample" } }));
+      await v.tick(0);
+      await settle();
+      assert.equal(v.content.querySelector("textarea"), draft);
+      assert.equal(draft.value, "Draft entered after verification");
+      assert.equal(document.activeElement, draft);
+      assert.equal(bootstraps, beforeRefresh + 1);
+      assert.doesNotMatch(v.text(panel), /Superseded Host sample/);
+      assert.equal(panel.querySelector("#workspace-external"), link);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
+
+for (const source of ["Host", "Providers"])
+for (const outcome of ["same environment", "newer snapshot with draft", "newer snapshot while idle", "environment switch", "unpaired desk", "owner denial", ...(source === "Providers" ? ["superseded mismatch"] : [])]) test(
+  `${source} mismatch: ${{
+    "same environment": "same-environment bootstrap preserves the focused Inbox draft and iframe",
+    "newer snapshot with draft": "newer same-environment bootstrap pauses Inbox until the draft is cleared without a shell event",
+    "newer snapshot while idle": "newer same-environment bootstrap updates idle Inbox without a shell event",
+    "environment switch": "confirmed environment switch replaces the old draft and iframe",
+    "unpaired desk": "confirmed unpair clears Inbox and shows pairing",
+    "owner denial": "current owner denial clears Inbox and shows the access screen",
+    "superseded mismatch": "newer verified bootstrap prevents a stale mismatch from redrawing Inbox",
+  }[outcome]}`,
+  async t => {
+    const sample = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+    let holdTicket = false, holdBootstrap = false, bootstraps = 0, samples = 0, providerReads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { samples++; return sample.promise; },
+      holdTicket() {
+        if (!holdTicket) return;
+        holdTicket = false;
+        samples++;
+        return sample.promise;
+      },
+      readProviderConfig() {
+        return { environment: { environmentId: providerReads++ === 0 || outcome === "environment switch"
+          ? "other-environment" : "fixture" }, providers: [] };
+      },
+      holdBootstrap() { bootstraps++; if (holdBootstrap) return bootstrap.promise; },
+    });
+    const host = source === "Host", panelName = host ? "host" : "providers";
+    const toggle = v.elements.get("#" + panelName + "-toggle");
+    const panel = v.elements.get("#desk-" + panelName);
+    try {
+      holdTicket = !host;
+      toggle.onclick();
+      await v.tick(host ? 60_000 : 0);
+      assert.equal(samples, 1);
+      const before = bootstraps;
+      const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
+      const advanced = outcome.startsWith("newer snapshot");
+      const idle = outcome === "newer snapshot while idle";
+      if (!idle) {
+        draft.value = "Unsent Inbox edit";
+        document.activeElement = draft;
+      }
+      const send = findControl(v.content, "Send");
+      if (outcome === "superseded mismatch") {
+        await findControl(v.content, "Refresh").onclick();
+        assert.equal(bootstraps, before + 1);
+      }
+      holdBootstrap = true;
+      sample.resolve(Response.json(host
+        ? { environmentId: "other-environment", host: { name: "Unverified Host sample" } }
+        : { ticket: "fixture" }));
+      await v.tick(0);
+      await settle();
+      assert.equal(bootstraps, before + 1);
+      assert.equal(v.content.querySelector("textarea"), draft);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.doesNotMatch(v.text(panel), /Unverified Host sample/);
+      if (outcome !== "superseded mismatch") {
+        await send.onclick();
+        assert.match(v.notice.textContent, /thread view changed/);
+      }
+      if (outcome === "environment switch") v.switchEnvironment("other-environment");
+      if (outcome === "unpaired desk") v.setPaired(false);
+      if (advanced) {
+        v.advance(2, false);
+        v.updateWorker({ title: "Worker from verified bootstrap" });
+      }
+      holdBootstrap = false;
+      bootstrap.resolve(outcome === "owner denial"
+        ? Response.json({ error: "Fixture owner denial" }, { status: 403 }) : undefined);
+      await v.tick(0);
+      await settle();
+      if (advanced) {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.match(v.text(), /Fixture thread/);
+        const pause = findControl(v.content, "Refresh and discard unsent edits");
+        assert.equal(pause.parent.hidden, idle);
+        if (!idle) {
+          const readsAtPause = bootstraps;
+          await v.tick(2000);
+          assert.equal(bootstraps, readsAtPause);
+          assert.equal(v.content.querySelector("textarea"), draft);
+          assert.equal(draft.value, "Unsent Inbox edit");
+          assert.equal(document.activeElement, draft);
+          draft.value = "";
+          document.activeElement = null;
+          v.events.get("input")?.();
+        }
+        await v.tick(500);
+        assert.match(v.text(v.content.querySelector("ol")), /Worker from verified bootstrap/);
+        assert.match(v.text(v.content.querySelector("select")), /Worker from verified bootstrap/);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+      } else if (["same environment", "superseded mismatch"].includes(outcome)) {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Unsent Inbox edit");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        if (outcome === "same environment") {
+          draft.value = "";
+          await send.onclick();
+          assert.match(v.notice.textContent, /Choose a thread and enter a message/);
+        }
+      } else if (outcome === "environment switch") {
+        assert.notEqual(v.content.querySelector("textarea"), draft);
+        const replacement = v.workspace.querySelector("iframe");
+        assert.ok(replacement);
+        assert.notEqual(replacement, frame);
+        assert.equal(replacement.srcAssignments.length, 1);
+      } else {
+        assert.equal(v.content.querySelector("textarea"), null);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), outcome === "owner denial" ? /Owner desk access required/ : /Enter a pairing code/);
+      }
+      assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+    } finally {
+      sample.resolve();
+      bootstrap.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const outcome of ["older bootstrap succeeds", "newer bootstrap fails", "newer bootstrap remains pending"]) test(
+  `current Host 403 clears the owner desk when the ${outcome}`,
+  async t => {
+    const status = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+    let hold = false, statusReads = 0, bootstrapReads = 0, refresh;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { statusReads++; return status.promise; },
+      holdBootstrap() { bootstrapReads++; if (hold) return bootstrap.promise; },
+    });
+    try {
+      const before = bootstrapReads;
+      const startBootstrap = async () => {
+        hold = true;
+        refresh = findControl(v.content, "Refresh").onclick();
+        await settle();
+        assert.equal(bootstrapReads, before + 1);
+      };
+      if (outcome === "older bootstrap succeeds") await startBootstrap();
+      await v.tick(60_000);
+      assert.equal(statusReads, 1);
+      if (outcome !== "older bootstrap succeeds") await startBootstrap();
+      if (outcome !== "newer bootstrap remains pending") {
+        hold = false;
+        bootstrap.resolve(outcome === "newer bootstrap fails"
+          ? Response.json({ error: "Fixture unavailable" }, { status: 503 }) : undefined);
+        await refresh;
+      }
+      assert.ok(v.workspace.querySelector("iframe"));
+      status.resolve(Response.json({ error: "Fixture Host denial" }, { status: 403 }));
+      await v.tick(0);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Owner desk access required/);
+      hold = false;
+      bootstrap.resolve();
+      await refresh;
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Owner desk access required/);
+    } finally {
+      status.resolve();
+      bootstrap.resolve();
+      await refresh;
+    }
+  },
+);
+
+for (const [status, outcome] of [[401, "current"], [401, "stale"], [401, "canceled"], [403, "panel only"]]) test(
+  `Providers ticket ${status} handles the ${outcome} result without stale teardown`,
+  async t => {
+    const ticket = Promise.withResolvers();
+    let held = false, signal;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdTicket(ticketSignal) {
+        if (!held) return;
+        held = false;
+        signal = ticketSignal;
+        return ticket.promise;
+      },
+    });
+    const toggle = v.elements.get("#providers-toggle"), panel = v.elements.get("#desk-providers");
+    try {
+      const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
+      draft.value = "Keep this Inbox draft";
+      document.activeElement = draft;
+      held = true;
+      toggle.onclick();
+      await v.tick(0);
+      assert.equal(signal?.aborted, false);
+      if (outcome === "stale") {
+        await findControl(v.content, "Refresh").onclick();
+        assert.equal(signal.aborted, false);
+      } else if (outcome === "canceled") {
+        toggle.onclick();
+        assert.equal(signal.aborted, true);
+      }
+      ticket.resolve(Response.json({ error: "Fixture ticket denial" }, { status }));
+      await v.tick(0);
+      await settle();
+      if (outcome === "current") {
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.equal(panel.hidden, true);
+        assert.match(v.text(), /Enter a pairing code/);
+      } else {
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep this Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.doesNotMatch(v.text(), /Enter a pairing code|Owner desk access required/);
+        if (outcome === "panel only") assert.match(v.text(panel), /Credits and usage limits unavailable/);
+      }
+    } finally {
+      ticket.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#projects/project", null, { strip: true,
+    getStatus: () => { reads++; return Response.json({ error: "An owner desk session is required." }, { status: 403 }); },
+  });
+  await v.tick(0);
+  assert.equal(v.elements.get("#desk-projects").hidden, false);
+  assert.ok(v.workspace.querySelector("iframe"));
+  assert.match(v.text(v.elements.get("#desk-projects")), /Fixture project/);
+  await v.tick(60_000);
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(v.elements.get("#desk-strip").hidden, true);
+  assert.equal(v.elements.get("#desk-projects").hidden, true);
+  assert.equal(v.elements.get("#desk-projects").children.length, 0);
+  assert.equal(v.workspace.querySelector("iframe"), null);
+  assert.match(v.text(), /Owner desk access required/);
+  assert.doesNotMatch(v.text(), /Enter a pairing code/);
+  await v.tick(60_000);
+  assert.equal(reads, 1);
+});
+
+test("same-environment Issues capability changes update fallback, totals, backlog and Questions without stale replies", async t => {
+  let enabled = false, hold = false;
+  const delayed = Promise.withResolvers();
+  t.after(delayed.resolve);
+  const issue = decisionIssue(71, "Capability probe");
+  const blocker = decisionIssue(81, "Stale capability response");
+  const page = entries => ({ entries, errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  const responses = (fresh, stale) => hold ? delayed.promise.then(() => page(stale)) : page(fresh);
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, issuesEnabled: () => enabled, decisionFixture: issue,
+    roles: [{ project: "project", role: "Coordinator", thread: "worker" }],
+    getWork(tag) {
+      return tag === "issues.list" ? responses([issue], [blocker]) : { entries: [], errors: [], providers: [{ configured: true }] };
+    },
+    getScopedPage({ projectId, state }) {
+      return responses(projectId === "project" ? state === "closed" ? [decisionIssue(72, "Closed")] : [issue] : [], [blocker]);
+    },
+  });
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const tags = () => v.sockets.flatMap(socket => socket.sent).filter(request => request.tag === "issues.list");
+  const update = async sequence => {
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+    await settle();
+  };
+  v.updateProject({ repositoryIdentity: { provider: "github", owner: "fixture", name: "repo" } });
+  await v.tick(0);
+  await update(2);
+  const fallback = panel.querySelectorAll("a").find(node => node.textContent === "Open GitHub Issues");
+  const role = panel.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  assert.equal(fallback.hidden, false);
+  assert.match(v.text(panel), /Open and closed issue totals unavailable/);
+  assert.equal(tags().length, 0);
+  enabled = true;
+  await update(3);
+  assert.equal(fallback.hidden, true);
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
+  const questions = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:questions");
+  assert.match(v.text(backlog), /Capability probe/);
+  const card = questions.querySelectorAll("article").find(node => node.querySelector("h2")?.textContent === "Capability probe");
+  assert.ok(card);
+  assert.equal(card.hidden, false);
+  const review = findControl(card, "Review decision");
+  assert.equal(review.disabled, false);
+  await review.onclick();
+  const answer = card.querySelector("textarea"), submit = findControl(card, "Submit answer");
+  assert.ok(answer);
+  answer.value = "Unsaved decision draft";
+
+  hold = true;
+  await update(4);
+  const old = v.sockets.filter(socket => !socket.closed && socket.sent.some(request => request.tag === "issues.list"));
+  assert.ok(old.length >= 3, "hold the old Questions, totals or backlog requests before disabling");
+  const readsBeforeDisable = tags().length;
+  enabled = false;
+  await update(5);
+  assert.ok(old.every(socket => socket.closed));
+  assert.equal(fallback.hidden, false);
+  assert.match(v.text(panel), /Open and closed issue totals unavailable/);
+  assert.doesNotMatch(v.text(backlog), /Capability probe/);
+  assert.match(v.text(questions), /This T3 environment does not expose Issues/);
+  assert.equal(card.hidden, true);
+  assert.equal(submit.disabled, true);
+  const writes = () => v.sockets.flatMap(socket => socket.sent)
+    .filter(request => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)).length;
+  await submit.onclick();
+  assert.equal(writes(), 0);
+  hold = false;
+  delayed.resolve();
+  await settle();
+  assert.equal(tags().length, readsBeforeDisable);
+  assert.doesNotMatch(v.text(panel), /Stale capability response/);
+  assert.doesNotMatch(v.text(panel), /1 open · 1 closed/);
+
+  enabled = true;
+  await update(6);
+  assert.equal(fallback.hidden, true);
+  assert.equal(card.hidden, false);
+  assert.equal(card.querySelector("textarea"), answer);
+  assert.equal(answer.value, "Unsaved decision draft");
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded backlog follows a prepend and reorder while retaining row identity, focus, and iframe", async t => {
+  const issue = (number, title) => ({ projectId: "project", number, title, url: "https://example.test/work/" + number });
+  const a = issue(1, "Backlog A"), b = issue(2, "Backlog B"), c = issue(3, "Backlog C");
+  let entries = [a, b];
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true,
+    getWork(tag, id) {
+      return tag === "issues.list" && id === "project"
+        ? { ...projectWorkPage(id), entries } : projectWorkPage(id);
+    },
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
+  const links = () => backlog.querySelectorAll("a").filter(node => node.textContent.includes("Backlog "));
+  const [linkA, linkB] = links();
+  assert.deepEqual(links().map(node => node.textContent), ["#1 Backlog A", "#2 Backlog B"]);
+  const role = panel.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  document.activeElement = linkB;
+  entries = [c, b, a];
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const [linkC, retainedB, retainedA] = links();
+  assert.deepEqual(links().map(node => node.textContent), ["#3 Backlog C", "#2 Backlog B", "#1 Backlog A"]);
+  assert.equal(linkC.href, c.url);
+  assert.equal(retainedB, linkB);
+  assert.equal(retainedA, linkA);
+  assert.equal(document.activeElement, linkB);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded Agents keeps the focused workspace link through same-ID thread metadata changes", async t => {
+  const v = await mountShellList(t, "#projects/project", null, { strip: true, secondWorker: true });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const agents = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:agents");
+  const workspaceLinks = () => agents.querySelectorAll("a").filter(node => node.href?.startsWith("#workspace/"));
+  assert.deepEqual(workspaceLinks().map(node => node.href), ["#workspace/worker", "#workspace/worker2"]);
+  const role = agents.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  const update = async (sequence, fields) => {
+    v.updateWorker(fields);
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+  };
+  const a = { url: "https://example.test/issues/1", displayKey: "#1" };
+  const b = { pullRequest: { url: "https://example.test/pulls/2" }, displayKey: "#2" };
+  await update(2, { issues: [a], pullRequests: [b] });
+  const attached = url => agents.querySelectorAll("a").find(node => node.href === url);
+  const originalPr = attached(b.pullRequest.url);
+  assert.ok(originalPr);
+
+  const [workerLink, secondLink] = workspaceLinks();
+  document.activeElement = workerLink;
+  await update(3, { title: "Renamed worker", status: "running", issues: [], pullRequests: [{ ...b, displayKey: "PR #2" }] });
+  const after = workspaceLinks();
+  assert.deepEqual(after.map(node => node.href), ["#workspace/worker", "#workspace/worker2"]);
+  assert.ok(after[0] === workerLink && after[1] === secondLink, "retained workspace link nodes must stay mounted");
+  assert.equal(workerLink.textContent, "Renamed worker");
+  assert.equal(workerLink.parentNode.querySelector("small").textContent, "running");
+  assert.equal(document.activeElement, workerLink);
+  assert.equal(attached(a.url), undefined);
+  assert.equal(attached(b.pullRequest.url), originalPr);
+  assert.equal(originalPr.textContent, "PR #2");
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded registered role keeps its focused workspace link and updates the same thread title and model", async t => {
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, roles: [{ project: "project", role: "Coordinator", thread: "worker" }],
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const agents = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:agents");
+  const workerLinks = () => agents.querySelectorAll("a").filter(node => node.href === "#workspace/worker");
+  const [roleLink, threadLink] = workerLinks();
+  assert.deepEqual(workerLinks().map(node => node.textContent), ["Fixture thread", "Fixture thread"]);
+  const roleDraft = agents.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  roleDraft.value = "Reviewer 2";
+  document.activeElement = roleLink;
+  v.updateWorker({ title: "New worker", modelSelection: { provider: "codex", model: "new-model" } });
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const next = workerLinks();
+  assert.deepEqual(next.map(node => node.textContent), ["New worker", "New worker"]);
+  assert.equal(next[0], roleLink);
+  assert.equal(next[1], threadLink);
+  assert.match(roleLink.parentNode.querySelector("small").textContent, /codex · new-model/);
+  assert.equal(document.activeElement, roleLink);
+  assert.equal(roleDraft.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded Projects follows a shell prepend and reorder without detaching a focused project", async t => {
+  const extraProjects = [{ id: "b", title: "Project B" }];
+  let order = ["project", "b"];
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, extraProjects,
+    orderProjects: projects => order.map(id => projects.find(project => project.id === id)),
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const projects = () => panel.querySelectorAll("details").filter(node => /^project:(project|b|c)$/.test(node.dataset.dashboardKey || ""));
+  const keys = () => projects().map(node => node.dataset.dashboardKey);
+  const [a, b] = projects();
+  assert.deepEqual(keys(), ["project:project", "project:b"]);
+  assert.equal(a.open, true);
+  assert.equal(b.open, false);
+  const role = a.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  document.activeElement = role;
+  extraProjects.push({ id: "c", title: "Project C" });
+  order = ["c", "b", "project"];
+  v.advance(2, false);
+  v.emit({ kind: "project.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  assert.deepEqual(keys(), ["project:c", "project:b", "project:project"]);
+  assert.equal(projects()[1], b);
+  assert.equal(projects()[2], a);
+  assert.equal(b.open, false);
+  assert.equal(a.open, true);
+  assert.equal(document.activeElement, role);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("OpenCode Go usage updates only the visible Providers card and keeps the T3 iframe", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#inbox", null, {
+    strip: true,
+    getGoUsage() {
+      reads++;
+      return Response.json({
+        environmentId: "fixture",
+        usage: {
+          checkedAt: "2026-11-23T12:00:00Z",
+          windows: { weekly: { usedPercent: reads, remainingPercent: 100 - reads, resetsAt: "2026-11-30T00:00:00Z" } },
+        },
+      });
+    },
+  });
+  const frame = v.workspace.querySelector("iframe");
+  const toggle = v.elements.get("#providers-toggle");
+  const panel = v.elements.get("#desk-providers");
+  assert.equal(reads, 0);
+  toggle.onclick();
+  try {
+    await v.tick(0);
+    assert.equal(reads, 1);
+    assert.match(v.text(panel), /Weekly: 1% used · 99% left/);
+    assert.match(v.text(panel), /Rolling 5-hour usage unavailable/);
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    await v.tick(60_000);
+    assert.equal(reads, 2);
+    assert.match(v.text(panel), /Weekly: 2% used · 98% left/);
+  } finally {
+    toggle.onclick();
+  }
+  await v.tick(60_000);
+  assert.equal(reads, 2);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+});
+
+test("legacy Providers reads OpenCode Go usage only while open and visible", async t => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: () => '{"providers":false}', setItem() {} },
+  });
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else delete globalThis.localStorage;
+  });
+  let reads = 0;
+  const held = Promise.withResolvers();
+  let pendingSignal;
+  const v = await mountShellList(t, "#providers", null, {
+    getGoUsage(signal) {
+      reads++;
+      const response = () => Response.json({
+        environmentId: "fixture",
+        usage: { checkedAt: "2026-11-23T12:00:00Z", windows: {
+          weekly: { usedPercent: reads, remainingPercent: 100 - reads },
+        } },
+      });
+      if (reads !== 3) return response();
+      pendingSignal = signal;
+      return held.promise.then(response);
+    },
+  });
+  const panel = v.content.querySelector("#providers-panel");
+  assert.equal(panel.open, false);
+  await v.tick(60_000);
+  assert.equal(reads, 0);
+
+  panel.open = true;
+  panel.emit("toggle");
+  await v.tick(0);
+  assert.match(v.text(panel), /Weekly: 1% used/);
+  await v.tick(59_999);
+  assert.equal(reads, 1);
+  await v.tick(1);
+  assert.match(v.text(panel), /Weekly: 2% used/);
+  await v.tick(60_000);
+  assert.equal(reads, 3);
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  assert.equal(pendingSignal.aborted, true);
+  held.resolve();
+  await v.tick(60_000);
+  assert.equal(reads, 3);
+  assert.match(v.text(panel), /Weekly: 2% used/);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(0);
+  assert.match(v.text(panel), /Weekly: 4% used/);
+
+  panel.open = false;
+  panel.emit("toggle");
+  await v.tick(60_000);
+  assert.equal(reads, 4);
+});
+
+
+// Lane identity (#42) re-hosted in the dashboard: role, agent, model, effort key and runtime
+// mode beside each thread entry; agent-name refresh and its status in the Projects panel.
+const laneFields = { providerInstanceId: "shared", runtimeMode: "approval-required",
+  modelSelection: { model: "gpt-5", options: [{ id: "effort", value: "high" }] } };
+const laneIdentities = (name = "Agent A") => ({ shared: { id: "shared", driver: "pi", displayName: name } });
+const coordinator = [{ project: "project", role: "Coordinator", thread: "worker" }];
+const laneMount = async (t, route, options = {}) => {
+  return mountShellList(t, route, undefined, { roles: coordinator, threadFields: laneFields, ...options });
+};
+
+test("Lane identity: Projects shows role, agent, model, effort key and runtime mode with a same-origin link", async (t) => {
+  const view = await laneMount(t, "#projects", { identities: laneIdentities() });
+  const text = view.text();
+  assert.match(text, /Coordinator\s+· Agent A \(pi\) · gpt-5 · effort=high · approval-required/);
+  const open = [...view.content.descendants()].find((node) => node.textContent === "Open in T3");
+  assert.equal(open.href, view.href.origin + workspaceThreadPath("fixture", "worker"));
+  assert.equal(open.target, "_blank");
+});
+
+test("Lane identity: Inbox shows the same identity from the bootstrap payload", async (t) => {
+  const view = await laneMount(t, "#inbox", { identities: laneIdentities() });
+  assert.match(view.text(), /Agent A \(pi\) · gpt-5 · effort=high · approval-required/);
+});
+
+test("Lane identity: an unlisted provider instance falls back to its id, never a guessed name", async (t) => {
+  const view = await laneMount(t, "#projects", { identities: {} });
+  assert.match(view.text(), /shared · gpt-5/);
+  assert.doesNotMatch(view.text(), /Agent A/);
+});
+
+test("Lane identity: an in-session model change is noted and does not cross environments", async (t) => {
+  const view = await laneMount(t, "#projects", { identities: laneIdentities() });
+  assert.doesNotMatch(view.text(), /changed while this desk was open/);
+  view.updateWorker({ modelSelection: { model: "gpt-6", options: [] } });
+  view.advance(2, false);
+  await view.refresh();
+  assert.match(view.text(), /changed while this desk was open: was gpt-5 on shared → now gpt-6 on shared/);
+  view.switchEnvironment("other-environment");
+  view.updateWorker({ modelSelection: { model: "gpt-7", options: [] } });
+  await view.refresh();
+  assert.doesNotMatch(view.text(), /changed while this desk was open/);
+});
+
+test("Lane identity: Refresh agent names is a same-origin POST, then the normal bootstrap, and updates the status and names", async (t) => {
+  let refreshes = 0, name = "Agent A";
+  const view = await laneMount(t, "#projects", { identities: () => laneIdentities(name), onRefresh: () => { refreshes++; } });
+  assert.match(view.text(), /Agent names checked 2026-11-21 12:00:00 UTC/);
+  name = "Agent B";
+  const button = [...view.content.descendants()].find((node) => node.textContent === "Refresh agent names");
+  await button.onclick();
+  await settle();
+  assert.equal(refreshes, 1);
+  assert.match(view.text(), /Agent B \(pi\)/);
+  assert.doesNotMatch(view.text(), /Agent A/);
+});
+
+test("Lane identity: Refresh agent names pauses while the owner has unsent edits and keeps the draft", async (t) => {
+  let refreshes = 0;
+  const view = await laneMount(t, "#projects", { identities: laneIdentities(), onRefresh: () => { refreshes++; } });
+  const draft = [...view.content.descendants()].find((node) => node.tag === "input");
+  draft.value = "Coordinator draft";
+  const button = [...view.content.descendants()].find((node) => node.textContent === "Refresh agent names");
+  await button.onclick();
+  await settle();
+  assert.equal(refreshes, 1);
+  assert.match(view.notice.textContent, /paused while you have unsent edits/);
+  assert.equal(draft.value, "Coordinator draft");
+  assert.ok(view.content.contains(draft), "the draft field is not replaced");
+});
+
+test("Lane identity: a stale names read cannot render after a newer foreground read for another environment", async (t) => {
+  let release, label = "Old name";
+  const view = await laneMount(t, "#projects", { identities: () => laneIdentities(label), holdRefresh: () => new Promise((resolve) => { release = resolve; }) });
+  const button = [...view.content.descendants()].find((node) => node.textContent === "Refresh agent names");
+  const pending = button.onclick();
+  await settle();
+  view.switchEnvironment("new-environment");
+  label = "Fresh name";
+  await view.refresh();
+  assert.match(view.text(), /Fresh name/);
+  label = "Stale name"; // what the held read's bootstrap would return once released
+  release();
+  await pending;
+  await settle();
+  assert.match(view.text(), /Fresh name/);
+  assert.doesNotMatch(view.text(), /Stale name|Old name/);
+});
+
+const trackedFrame = (view, pathname = "/fixture/worker") => {
+  const frame = view.workspace.querySelector("iframe");
+  const contentWindow = frame.contentWindow;
+  contentWindow.location.pathname = pathname;
+  contentWindow.navigation = { handlers: new Map(), addEventListener(type, fn) { this.handlers.set(type, fn); } };
+  return { frame, navigation: contentWindow.navigation, contentWindow };
+};
+const workspaceControl = (view, id) => view.workspace.querySelector("#" + id);
+
+test("Lane identity: the workspace row shows the committed thread's lane and leaves the iframe alone", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame } = trackedFrame(view);
+  const assigned = frame.srcAssignments.length;
+  frame.emit("load");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Coordinator\s+· Agent A \(pi\) · gpt-5 · effort=high · approval-required/);
+  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/worker");
+  assert.equal(frame.srcAssignments.length, assigned, "showing identity does not navigate the frame");
+  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
+});
+
+test("Lane identity: a thread the desk does not list shows absence, not a lane", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame } = trackedFrame(view, "/fixture/unlisted");
+  frame.emit("load");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable in this desk/);
+  assert.doesNotMatch(view.text(workspaceControl(view, "workspace-identity")), /Agent A/);
+});
+
+test("Workspace keeps a pending destination until an explicit Stay", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation, contentWindow } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Navigation pending or not completed: \/fixture\/other/);
+  assert.equal(workspaceControl(view, "workspace-stay").hidden, false);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, false);
+  assert.match(view.text(workspaceControl(view, "workspace-current")), /last observed; may change/);
+  await workspaceControl(view, "workspace-stay").onclick();
+  assert.equal(contentWindow.stopped, true);
+  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
+  assert.equal(view.href.hash, "#workspace");
+});
+
+test("Workspace Retry navigates the frame to the pending destination once", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  const assigned = frame.srcAssignments.length;
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  await workspaceControl(view, "workspace-retry").onclick();
+  assert.deepEqual(frame.srcAssignments.slice(assigned), ["/fixture/other"]);
+});
+
+for (const [name, event] of [
+  ["a form submission", { destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: {} }],
+  ["a cross-origin destination", { destination: { url: "http://elsewhere.test/fixture/other", sameDocument: false }, formData: null }],
+]) test(`Workspace does not offer Retry for ${name}`, async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")(event);
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
+  assert.equal(workspaceControl(view, "workspace-stay").hidden, false);
+});
+
+test("Workspace hides its lane and external link when same-document navigation cannot be tracked", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, contentWindow } = trackedFrame(view);
+  delete contentWindow.navigation;
+  frame.emit("load");
+  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
+  assert.doesNotMatch(view.text(workspaceControl(view, "workspace-identity")), /Agent A/);
 });

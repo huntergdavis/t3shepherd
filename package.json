@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "test:approval-upgrade": "node --test test/approval-prototype.test.mjs test/approval-upgrade.test.mjs"
   },
   "engines": {
     "node": ">=22.13"

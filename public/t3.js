@@ -1,9 +1,12 @@
+import { approvalKinds, approvalSnapshot, canChooseApproval, matchApproval } from "./native-approval.js";
+
 export const DESK_FETCH_ABORT_MS = 15000;
 // Give nativeQuestions time after the fetch abort to report per-thread errors
 // and retain unverified rows before the desk uses its source backstop.
 export const NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS + 5000;
 
-export async function api(path, body) {
+export async function api(path, body, signal) {
+  const timeout = AbortSignal.timeout(DESK_FETCH_ABORT_MS);
   const res = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
     headers: {
@@ -11,7 +14,7 @@ export async function api(path, body) {
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(DESK_FETCH_ABORT_MS),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -25,8 +28,8 @@ export async function api(path, body) {
   }
   return res.json();
 }
-async function rpcSocketUrl() {
-  const { ticket } = await api("/api/auth/websocket-ticket/rpc", {});
+async function rpcSocketUrl(signal) {
+  const { ticket } = await api("/api/auth/websocket-ticket/rpc", {}, signal);
   const url = new URL("/ws", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("wsTicket", ticket);
@@ -55,33 +58,59 @@ function issueListError(cause) {
   }
 }
 
-export async function rpc(tag, payload, { isCurrent = () => true } = {}) {
-  const url = await rpcSocketUrl();
-  if (!isCurrent()) throw new Error("The desk environment changed.");
+export const rpcInEnvironment = (environmentId, signal) => (tag, payload, beforeSend, onSendAttempt) =>
+  rpc(tag, payload, beforeSend, onSendAttempt, environmentId, signal);
+
+export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}, environmentId, signal) {
+  const url = await rpcSocketUrl(signal);
+  signal?.throwIfAborted();
+  beforeSend();
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
     const timer = setTimeout(
       () => finish(new Error("T3 did not confirm the request.")),
-      15000,
+      tag === "orchestration.getThreadProjection" ? NATIVE_QUESTIONS_DEADLINE_MS : DESK_FETCH_ABORT_MS,
     );
+    const abort = () => finish(signal.reason);
+    signal?.addEventListener("abort", abort, { once: true });
     function finish(error, value) {
+      signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
       ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
       ws.close();
       if (error) reject(error);
       else resolve(value);
     }
+    let verifying = environmentId !== undefined;
+    function send(id, method, input) {
+      ws.send(JSON.stringify({ _tag: "Request", id, tag: method, payload: input, headers: [] }));
+    }
+    function sendRequest() {
+      beforeSend();
+      onSendAttempt();
+      send("1", tag, payload);
+    }
     ws.onopen = () => {
-      if (!isCurrent()) return finish(new Error("The desk environment changed."));
-      ws.send(
-        JSON.stringify({ _tag: "Request", id: "1", tag, payload, headers: [] }),
-      );
+      try {
+        if (verifying) {
+          beforeSend();
+          send("0", "server.getConfig", {});
+        } else sendRequest();
+      } catch (error) { finish(error); }
     };
     ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
         for (const frame of Array.isArray(data) ? data : [data]) {
-          if (frame._tag === "Exit" && String(frame.requestId) === "1") {
+          if (frame._tag !== "Exit") continue;
+          const id = String(frame.requestId);
+          if (verifying && id === "0") {
+            if (!environmentId || frame.exit?._tag !== "Success" ||
+                frame.exit.value?.environment?.environmentId !== environmentId)
+              return finish(new Error("T3 environment changed or could not be verified. Refresh the desk."));
+            verifying = false;
+            try { sendRequest(); } catch (error) { return finish(error); }
+          } else if (!verifying && id === "1") {
             if (frame.exit._tag === "Success") {
               finish(null, frame.exit.value);
             } else {
@@ -92,8 +121,13 @@ export async function rpc(tag, payload, { isCurrent = () => true } = {}) {
                     _tag === "Fail" && error?._tag === "OrchestrationV2DispatchCommandError",
                   )?.error
                 : undefined;
+              const rejectedProjection = tag === "orchestration.getThreadProjection" && Array.isArray(frame.exit.cause)
+                ? frame.exit.cause.find(({ _tag, error }) =>
+                    _tag === "Fail" && error?._tag === "OrchestrationV2GetThreadProjectionError",
+                  )?.error
+                : undefined;
               finish(new Error(
-                rejectedAnswer?.detail || rejectedAnswer?.message ||
+                rejectedProjection?.message || rejectedAnswer?.detail || rejectedAnswer?.message ||
                 (tag === "issues.list" ? issueListError(frame.exit.cause) : undefined) ||
                 "T3 declined the request. Check the thread in Workspace.",
               ));
@@ -111,7 +145,7 @@ export async function rpc(tag, payload, { isCurrent = () => true } = {}) {
 }
 // Read-only shell stream. Reconnect with a full snapshot so changes made
 // during a disconnect do not depend on replay retention.
-export function subscribeShell(onChange, onAuthFailure = () => {}) {
+export function subscribeShell(onChange) {
   let stopped = false;
   let socket, retryTimer, handshakeTimer;
   let backoff = 1000;
@@ -169,8 +203,7 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
           reconnect();
         }
       };
-    } catch (error) {
-      if (!stopped && error.status === 401) onAuthFailure();
+    } catch {
       reconnect();
     }
   }
@@ -183,12 +216,12 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
   };
 }
 
-export const dispatch = (command, options) =>
+export const dispatch = (command, beforeSend, environmentId) =>
   rpc("orchestration.dispatchCommand", {
     commandId: crypto.randomUUID(),
     ...command,
-  }, options);
-export async function respondToQuestion(threadId, requestId, answers) {
+  }, beforeSend, undefined, environmentId);
+export async function respondToQuestion(threadId, requestId, answers, beforeSend, environmentId) {
   // The public command routes by thread and request. T3 translates live
   // replies to the provider session and handles message replies internally.
   const result = await dispatch({
@@ -196,11 +229,15 @@ export async function respondToQuestion(threadId, requestId, answers) {
     threadId,
     requestId,
     answers,
-  });
+  }, beforeSend, environmentId);
   if (!Number.isSafeInteger(result?.sequence) || result.sequence < 0)
     throw new Error("T3 did not confirm the answer: missing or invalid dispatch sequence. Check the thread in Workspace.");
 }
 
+function actionableCapability(capability) {
+  return capability?.type === "message" ||
+    (capability?.type === "live" && Boolean(capability.providerSessionId));
+}
 export function requestsFor(thread, projection) {
   const items = new Map(
     projection.turnItems
@@ -213,12 +250,9 @@ export function requestsFor(thread, projection) {
       thread,
       id: r.id,
       createdAt: r.createdAt,
+      responseCapability: r.responseCapability,
       fields: items.get(r.id)?.questions || [],
-      nativeOnly:
-        !(
-          r.responseCapability?.type === "message" ||
-          (r.responseCapability?.type === "live" && r.responseCapability.providerSessionId)
-        ) || items.get(r.id)?.questionAnswer != null,
+      nativeOnly: !actionableCapability(r.responseCapability) || items.get(r.id)?.questionAnswer != null,
     }));
 }
 export function questionSource(entries = [], errors = []) {
@@ -229,32 +263,39 @@ export function questionSource(entries = [], errors = []) {
   };
 }
 
-const approvalKinds = new Set([
-  "command", "file-read", "file-change", "mcp-elicitation", "permission",
-]);
-
-export async function nativeQuestions(threads, project, get = api) {
+export async function nativeQuestions(threads, project, get, includeThreads = new Set()) {
   const results = await Promise.all(
     threads.filter((thread) =>
-      (!project || thread.projectId === project) && thread.pendingRuntimeRequest,
+      (!project || thread.projectId === project) && (thread.pendingRuntimeRequest || includeThreads.has(thread.id)),
     ).map(async (thread) => {
       try {
-        const { projection } = await get(
-          "/api/orchestration/threads/" + encodeURIComponent(thread.id),
-        );
+        let timer;
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Native T3 requests timed out after ${NATIVE_QUESTIONS_DEADLINE_MS / 1000} seconds.`)), NATIVE_QUESTIONS_DEADLINE_MS);
+        });
+        const projection = await Promise.race([
+          Promise.resolve().then(() => get("orchestration.getThreadProjection", { threadId: thread.id })), deadline,
+        ]).finally(() => clearTimeout(timer));
         if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId)
           throw new Error("Native request scope changed.");
         return {
+          threadId: thread.id, verifiedThread: thread.id,
           entries: [
             ...requestsFor(thread, projection),
             ...projection.runtimeRequests
               .filter((r) => r.status === "pending" && approvalKinds.has(r.kind))
-              .map((r) => ({ thread, id: r.id, approval: true, createdAt: r.createdAt })),
+              .map((r) => {
+                const card = matchApproval(projection, { projectId: thread.projectId, threadId: thread.id, requestId: r.id });
+                const decisions = ["accept", "decline"].filter((decision) => canChooseApproval(card, decision));
+                return { thread, id: r.id, approval: true, createdAt: r.createdAt,
+                  responseCapability: r.responseCapability, nativeOnly: !decisions.length,
+                  card, decisions, approvalSnapshot: card ? approvalSnapshot(card) : null };
+              }),
           ],
         };
       } catch (error) {
         const pending = thread.pendingRuntimeRequest;
-        const entries = pending.kind === "user_input" || approvalKinds.has(pending.kind)
+        const entries = pending && (pending.kind === "user_input" || approvalKinds.has(pending.kind))
           ? [{
               thread,
               id: pending.id,
@@ -265,64 +306,49 @@ export async function nativeQuestions(threads, project, get = api) {
               createdAt: pending.createdAt,
             }]
           : [];
-        return { entries, error: thread.title + ": " + error.message };
+        return { threadId: thread.id, entries, error: thread.title + ": " + error.message };
       }
     }),
   );
-  return questionSource(
+  return { ...questionSource(
     results.flatMap(({ entries }) => entries).sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
     results.flatMap(({ error }) => error ? [error] : []),
-  );
+  ), verifiedThreads: results.flatMap(({ verifiedThread }) => verifiedThread ? [verifiedThread] : []), threadResults: results };
 }
 
-export async function readDesk({ deferQuestions = false, refreshProviders = false, onBootstrap = () => {} } = {}) {
+export async function readDesk({ deferQuestions = false, refreshProviders = false, signal } = {}) {
   // The explicit re-projection is a same-origin POST, like every other desk write;
   // the bootstrap that follows sends the projection filtered to the shell's instances.
   if (refreshProviders) {
-    const result = await api("/desk/api/bootstrap", { refresh: true });
-    if (result.paired === false) {
-      if (onBootstrap(false) === false) throw new Error("A newer desk observation superseded this response.");
-      return null;
-    }
+    const result = await api("/desk/api/bootstrap", { refresh: true }, signal);
+    if (result.paired === false) return null;
     if (result.refreshed === true) {
       if (typeof result.env?.environmentId !== "string" || !result.env.environmentId.trim())
         throw new Error("The refreshed desk environment could not be verified.");
-      if (onBootstrap(true, result.env) === false) throw new Error("A newer desk observation superseded this response.");
     }
   }
-  const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
-  if (onBootstrap(paired, env) === false) throw new Error("A newer desk observation superseded this response.");
+  const { paired, shell, desk, env } = await api("/desk/api/bootstrap", undefined, signal);
   if (!paired) return null;
+  if (typeof env?.environmentId !== "string" || !env.environmentId.trim())
+    throw new Error("T3 environment identity is unavailable.");
   if (env.orchestrationProtocolVersion !== 2)
     throw new Error("This T3 version needs an adapter update.");
+  const rawThreads = [...shell.threads, ...(shell.archivedThreads || [])];
   const threads = shell.threads.filter((t) => !t.archivedAt);
-  const ownerThreads = new Set(
-    desk.roles
-      .filter((r) => ["vp", "coordinator"].includes(r.role.toLowerCase()))
-      .map((r) => r.thread),
-  );
-  const pending = threads.filter(
-    (t) => ownerThreads.has(t.id) && t.pendingRuntimeRequest,
-  );
-  const loadQuestions = async () => {
-    const groups = await Promise.all(
-      pending.map(async (thread) => {
-        const { projection } = await api(
-          "/api/orchestration/threads/" + encodeURIComponent(thread.id),
-        );
-        return requestsFor(thread, projection);
-      }),
-    );
-    return groups.flat().sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  };
+  const pending = threads.filter((t) => t.pendingRuntimeRequest);
+  const loadQuestions = () => nativeQuestions(threads, undefined, rpcInEnvironment(env.environmentId));
   const loadAfterRender = deferQuestions && pending.length > 0;
+  const questionResult = loadAfterRender ? null : await loadQuestions();
   return {
     sequence: shell.snapshotSequence,
     threads,
     projects: shell.projects.filter((p) => !p.archivedAt),
+    rawThreads,
+    rawProjects: shell.projects,
     desk,
     env,
-    questions: loadAfterRender ? [] : await loadQuestions(),
+    questions: questionResult?.entries || [],
+    questionErrors: questionResult?.errors || [],
     loadQuestions: loadAfterRender ? loadQuestions : null,
   };
 }

@@ -59,7 +59,7 @@ function project(instances, threads) {
 
 // The shell and config must be served by the same T3 WebSocket. Independent
 // HTTP requests, even bracketed by descriptors, cannot exclude an A-B-A swap.
-export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
+export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEnvironmentId) {
   const ticketResponse = await fetch(new URL("/api/auth/websocket-ticket/rpc", t3), {
     method: "POST", headers: { cookie: cookie || "", "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
     body: "{}", signal: AbortSignal.timeout(timeoutMs),
@@ -85,8 +85,9 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
     }
     socket.onopen = () => {
       try {
-        for (const [id, tag] of [["config", "server.getConfig"], ["shell", "orchestration.subscribeShell"]])
-          socket.send(JSON.stringify({ _tag: "Request", id, tag, payload: {}, headers: [] }));
+        // The shell is requested only after this socket's environment is known and, when the caller
+        // already verified one, matches it: nothing is read from a different environment's socket.
+        socket.send(JSON.stringify({ _tag: "Request", id: "config", tag: "server.getConfig", payload: {}, headers: [] }));
       } catch { finish(new Error("T3 identity is unavailable.")); }
     };
     socket.onerror = socket.onclose = () => finish(new Error("T3 identity is unavailable."));
@@ -99,6 +100,10 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
           if (frame?._tag === "Exit" && frame.requestId === "config") {
             if (frame.exit?._tag !== "Success") throw new Error("T3 identity is unavailable.");
             config = frame.exit.value;
+            const socketEnvironment = typeof config?.environment?.environmentId === "string" ? config.environment.environmentId.trim() : "";
+            if (expectedEnvironmentId !== undefined && socketEnvironment !== expectedEnvironmentId)
+              throw Object.assign(new Error("T3 environment changed during the project read."), { environmentChanged: true });
+            socket.send(JSON.stringify({ _tag: "Request", id: "shell", tag: "orchestration.subscribeShell", payload: {}, headers: [] }));
           }
           if (frame?._tag === "Exit" && frame.requestId === "shell") throw new Error("T3 shell is unavailable.");
           if (frame?._tag === "Chunk" && frame.requestId === "shell") {
@@ -122,7 +127,7 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000) {
           const entries = project(instances, threads);
           finish(null, { environment: { ...environment, environmentId }, shell: { ...shell, threads }, entries });
         }
-      } catch { finish(new Error("T3 identity cannot be verified.")); }
+      } catch (error) { finish(error?.environmentChanged ? error : new Error("T3 identity cannot be verified.")); }
     };
   });
 }

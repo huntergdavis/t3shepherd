@@ -3,7 +3,11 @@ import { once } from "node:events";
 import { lstatSync, unlinkSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 
-const limit = 4096;
+import { approvalRequestBodyLimit } from "../public/native-approval.js";
+
+export const approvalSocketLimit = 4096;
+export const approvalSocketRequestLimit = approvalRequestBodyLimit;
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 // Linux sun_path holds 108 bytes including the terminating zero.
 function checkSocketPath(path) {
@@ -16,41 +20,48 @@ function checkSocketPath(path) {
 
 export function approvalSocket(respond) {
   return createServer((socket) => {
-    socket.setEncoding("utf8");
     socket.setTimeout(30000, () => socket.destroy());
     socket.on("error", () => socket.destroy());
-    let body = "";
+    const body = [];
+    let size = 0;
     socket.on("data", async function receive(chunk) {
-      body += chunk;
-      if (Buffer.byteLength(body) > limit) return socket.destroy();
-      const end = body.indexOf("\n");
+      size += chunk.length;
+      if (size > approvalSocketRequestLimit) return socket.destroy();
+      body.push(chunk);
+      const end = chunk.indexOf(10);
       if (end === -1) return;
+      if (end !== chunk.length - 1) return socket.destroy();
       socket.off("data", receive);
       let result;
       try {
-        const input = JSON.parse(body.slice(0, end));
+        const input = JSON.parse(utf8.decode(Buffer.concat(body, size)));
         result = input && typeof input === "object" && !Array.isArray(input)
           ? await respond(input) : { outcome: "invalid-request" };
       } catch {
         result = { outcome: "broker-unavailable" };
       }
-      socket.end(JSON.stringify(result) + "\n");
+      const reply = JSON.stringify(result) + "\n";
+      socket.end(Buffer.byteLength(reply) > approvalSocketLimit
+        ? '{"outcome":"broker-response-too-large"}\n' : reply);
     });
   });
 }
 
 export async function sendApproval(socketPath, input) {
   checkSocketPath(socketPath);
+  const request = JSON.stringify(input) + "\n";
+  if (Buffer.byteLength(request) > approvalSocketRequestLimit) throw new Error("Approval broker request is too large.");
   const socket = createConnection(socketPath);
-  socket.setEncoding("utf8");
   socket.setTimeout(30000, () => socket.destroy(new Error("Approval broker timed out.")));
-  socket.once("connect", () => socket.write(JSON.stringify(input) + "\n"));
-  let body = "";
+  socket.once("connect", () => socket.write(request));
+  const body = [];
+  let size = 0;
   for await (const chunk of socket) {
-    body += chunk;
-    if (Buffer.byteLength(body) > limit) throw new Error("Invalid broker response.");
+    size += chunk.length;
+    if (size > approvalSocketLimit) throw new Error("Invalid broker response.");
+    body.push(chunk);
   }
-  return JSON.parse(body);
+  return JSON.parse(utf8.decode(Buffer.concat(body, size)));
 }
 
 // An abstract Linux socket serializes startup and is released by the kernel on exit.

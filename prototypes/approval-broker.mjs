@@ -1,11 +1,12 @@
 // Local broker core. Role registration is procedural, and the caller is unverified.
 import { randomUUID } from "node:crypto";
 import { confirmationSequence } from "../public/confirmation.js";
+import { approvalKinds, canChooseApproval, offersApprovalDecision, validApprovalRequestId } from "../public/native-approval.js";
 
-const approvalKinds = new Set(["command", "file-read", "file-change", "mcp-elicitation", "permission"]);
+import { approvalDigest, matchesApprovalHandoff, registeredHandoffRecipient } from "../lib/approval-activity.mjs";
+import { isApprovalTarget, isWorkerRole, registeredApprover } from "../public/team-roles.js";
+
 const identifier = (value) => typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value;
-
-const workerRoles = new Set(["worker", "writer", "researcher", "reviewer", "reviewer 1", "reviewer 2"]);
 
 function roleRefusal(bindings, actor, project, thread) {
   if (actor === thread) return "self-approval";
@@ -16,15 +17,17 @@ function roleRefusal(bindings, actor, project, thread) {
   const caller = callers[0];
   const callerRole = caller.role.toLowerCase();
   const targetRole = targets[0].role.toLowerCase();
-  if (targetRole === "vp") return "owner-required";
-  if (callerRole === "vp" && (targetRole === "coordinator" || workerRoles.has(targetRole))) return null;
-  if (callerRole === "coordinator" && caller.project === project && workerRoles.has(targetRole))
+  if (targetRole === "vp" || registeredApprover(targets[0])) return "owner-required";
+  const approver = registeredApprover(caller);
+  if (approver && bindings.filter(registeredApprover).length !== 1) return "role-unresolved";
+  if ((callerRole === "vp" || approver) && isApprovalTarget(targetRole)) return null;
+  if (callerRole === "coordinator" && caller.project === project && isWorkerRole(targetRole))
     return null;
-  if (targetRole !== "coordinator" && !workerRoles.has(targetRole)) return "role-unresolved";
+  if (!isApprovalTarget(targetRole)) return "role-unresolved";
   return "outside-role-scope";
 }
 
-export function createApprovalPrototype({ db, adapter, readRoles }) {
+export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS prototype_approval_audit (
       id INTEGER PRIMARY KEY,
@@ -38,6 +41,10 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS prototype_approval_claim
       ON prototype_approval_audit(target) WHERE outcome = 'claimed';
+    CREATE TABLE IF NOT EXISTS prototype_approval_observations (
+      attempt TEXT PRIMARY KEY,
+      approval TEXT NOT NULL
+    );
   `);
   const insert = db.prepare(`
     INSERT INTO prototype_approval_audit(target, attempt, claimed_actor, decision, outcome, sequence)
@@ -50,12 +57,84 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
   const recorded = db.prepare(`
     SELECT sequence FROM prototype_approval_audit WHERE attempt = ? AND outcome = 'dispatch-recorded'
   `);
+  const findClaim = db.prepare(`
+    SELECT attempt, claimed_actor AS actor FROM prototype_approval_audit WHERE target = ? AND outcome = 'claimed'
+  `);
+  const saveObservation = db.prepare("INSERT INTO prototype_approval_observations(attempt, approval) VALUES (?, ?)");
+  const claimedAttempt = db.prepare(`
+    SELECT claim.target, claim.decision, observed.approval
+    FROM prototype_approval_audit AS claim
+    LEFT JOIN prototype_approval_observations AS observed ON claim.attempt = observed.attempt
+    WHERE claim.attempt = ? AND claim.claimed_actor = ? AND claim.outcome = 'claimed'
+  `);
+  const latestAttempt = db.prepare(`
+    SELECT outcome, sequence FROM prototype_approval_audit
+    WHERE attempt = ? AND outcome <> 'duplicate' ORDER BY id DESC LIMIT 1
+  `);
   const targetKey = ({ environmentId, projectId, threadId, requestId }) =>
-    JSON.stringify([environmentId, projectId, threadId, requestId].map((id) => identifier(id) ? id : null));
+    JSON.stringify([...[environmentId, projectId, threadId].map(id => identifier(id) ? id : null),
+      validApprovalRequestId(requestId) ? requestId : null]);
 
   return {
-    async respond(input) {
-      const { environmentId, projectId, threadId, requestId, decision, claimedActor } = input;
+    async review(input, handoffReference) {
+      const { environmentId, projectId, threadId, requestId, claimedActor } = input;
+      if (![environmentId, projectId, threadId, claimedActor].every(identifier) || !validApprovalRequestId(requestId))
+        return { outcome: "invalid-request" };
+      const refusal = () => {
+        const bindings = readRoles(environmentId);
+        if (handoffReference !== undefined && !registeredHandoffRecipient(bindings, claimedActor))
+          return "handoff-unavailable";
+        return roleRefusal(bindings, claimedActor, projectId, threadId);
+      };
+      try {
+        const denied = refusal();
+        if (denied) return { outcome: denied };
+        const card = await adapter.readPending(input);
+        if (!card || targetKey(card) !== targetKey(input)) return { outcome: "not-actionable" };
+        const choices = ["accept", "decline"].filter((choice) => canChooseApproval(card, choice));
+        if (!choices.length) return { outcome: "not-actionable" };
+        const changed = refusal();
+        if (changed) return { outcome: changed };
+        const reviewedCard = approvalDigest(card);
+        if (handoffReference !== undefined && !matchesApprovalHandoff(handoffReference, input, reviewedCard))
+          return { outcome: "handoff-changed" };
+        return { outcome: "review-ready", identityVerified: false, reviewedCard,
+          kind: card.kind, choices,
+          options: card.options?.filter(option => choices.includes(option?.decision)) ??
+            choices.map(decision => ({ decision })),
+          title: card.title, prompt: card.prompt, reason: card.reason, appName: card.appName,
+          fullAccessOverride: card.fullAccessOverride };
+      } catch {
+        return { outcome: "review-unavailable" };
+      }
+    },
+
+    async inspect({ attempt, claimedActor }) {
+      if (!identifier(attempt) || !identifier(claimedActor)) return { outcome: "invalid-request" };
+      const stored = claimedAttempt.get(attempt, claimedActor);
+      if (!stored) return { outcome: "attempt-unavailable" };
+      const [environmentId, projectId, threadId] = JSON.parse(stored.target);
+      const canView = () => !roleRefusal(readRoles(environmentId), claimedActor, projectId, threadId);
+      try {
+        if (!canView()) return { outcome: "attempt-unavailable" };
+        let requestState = "unverified";
+        if (stored.approval && typeof adapter.readDecision === "function") {
+          const approval = await adapter.readDecision(JSON.parse(stored.approval)).catch(() => null);
+          if (approval?.status === "pending") requestState = "pending";
+          else if (approval?.status === "resolved") requestState = approval.decision === stored.decision
+            ? "same-decision-observed" : approval.decision ? "different-decision-observed" : "closed";
+          else if (["cancelled", "expired"].includes(approval?.status)) requestState = "closed";
+        }
+        if (!canView()) return { outcome: "attempt-unavailable" };
+        const { outcome, sequence } = latestAttempt.get(attempt);
+        return { outcome, sequence, attempt, requestState };
+      } catch {
+        return { outcome: "attempt-unavailable" };
+      }
+    },
+
+    async respond(input, handoffReference) {
+      const { environmentId, projectId, threadId, requestId, decision, claimedActor, reviewedCard } = input;
       const target = targetKey(input);
       const record = (outcome, attempt = null, sequence = null) => {
         insert.run(
@@ -65,23 +144,43 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
         return { outcome, attempt, sequence, identityVerified: false };
       };
 
-      if (![environmentId, projectId, threadId, requestId, claimedActor].every(identifier) ||
+      if (![environmentId, projectId, threadId, claimedActor].every(identifier) || !validApprovalRequestId(requestId) ||
           (decision !== "accept" && decision !== "decline"))
         return record("invalid-request");
 
-      const scope = () => {
+      const handoff = handoffReference !== undefined;
+      if (handoff && !matchesApprovalHandoff(handoffReference, input, reviewedCard)) return record("handoff-changed");
+
+      let reviewMatches = false;
+      const checkScope = (bindings, checkReview) => {
+        if (handoff && !registeredHandoffRecipient(bindings, claimedActor)) return "handoff-unavailable";
+        if (handoff && checkReview && !reviewMatches) return "handoff-changed";
+        return roleRefusal(bindings, claimedActor, projectId, threadId) ||
+          (checkReview && !reviewMatches &&
+            bindings.some(binding => binding.thread === claimedActor && registeredApprover(binding))
+            ? "review-required" : null);
+      };
+      const scope = (checkReview = false) => {
         try {
-          return roleRefusal(readRoles(), claimedActor, projectId, threadId);
+          return checkScope(readRoles(environmentId), checkReview);
         } catch {
           return "roles-unavailable";
         }
       };
       const initialRefusal = scope();
       if (initialRefusal) return record(initialRefusal);
+      const duplicate = () => {
+        const previous = findClaim.get(target);
+        return record("duplicate", previous?.actor === claimedActor ? previous.attempt : null);
+      };
+      if (findClaim.get(target)) return duplicate();
 
       let pending;
       try {
-        pending = await adapter.readPending({ environmentId, projectId, threadId, requestId });
+        const observation = await adapter.readPending({ environmentId, projectId, threadId, requestId });
+        // Own a snapshot: an adapter or role lookup must not mutate the card
+        // between choice validation and handing it to a conditional transport.
+        pending = observation == null ? null : structuredClone(observation);
       } catch {
         return record("preflight-unavailable");
       }
@@ -90,27 +189,65 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
           !identifier(pending.responseCapability.providerSessionId))
         return record("not-actionable");
 
-      // Native defaults apply only when the matching approval item omits options.
-      if (pending.options !== undefined && (!Array.isArray(pending.options) ||
-          !pending.options.some((option) => option?.decision === decision)))
+      if (!offersApprovalDecision(pending.options, decision))
         return record("decision-unavailable");
+      if (!canChooseApproval(pending, decision))
+        return record("not-actionable");
 
-      const currentRefusal = scope();
+      reviewMatches = typeof reviewedCard === "string" && reviewedCard === approvalDigest(pending);
+      const currentRefusal = scope(true);
       if (currentRefusal) return record(currentRefusal);
 
-      // One durable claim per exact target, across concurrent callers and reopen.
-      const attempt = randomUUID();
-      if (!claim.run(target, attempt, claimedActor, decision).changes) return record("duplicate");
+      if (typeof adapter.dispatchVerified !== "function")
+        return record("environment-binding-unavailable");
 
-      record("dispatching", attempt);
+      const attempt = randomUUID();
+      const approval = {
+        environmentId, projectId, threadId, requestId, kind: pending.kind,
+        nodeId: pending.nodeId ?? null, itemId: pending.itemId ?? null,
+        createdAt: pending.createdAt, cardUpdatedAt: pending.cardUpdatedAt,
+        providerSessionId: pending.responseCapability.providerSessionId,
+      };
+      let claimed = false;
+      const commitClaim = refusal => {
+        if (refusal) return refusal;
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const inserted = claim.run(target, attempt, claimedActor, decision).changes === 1;
+          if (inserted) {
+            saveObservation.run(attempt, JSON.stringify(approval));
+            record("dispatching", attempt);
+          }
+          db.exec("COMMIT");
+          claimed = inserted;
+          return inserted ? null : "duplicate";
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      };
+      const beforeSend = () => {
+        if (claimed) return "duplicate";
+        if (!handoff) return commitClaim(scope(true));
+        if (typeof withClaimRoles !== "function") return "roles-unavailable";
+        return withClaimRoles(environmentId, bindings => commitClaim(checkScope(bindings, true)));
+      };
+
       try {
-        const result = await adapter.dispatch({
+        const result = await adapter.dispatchVerified({
           type: "runtime-request.respond", commandId: attempt, threadId, requestId, decision,
-        });
+        }, { ...approval, options: pending.options, cardContent: pending.cardContent, decision }, beforeSend);
+        if (!claimed) {
+          if (result?.outcome === "duplicate") return duplicate();
+          if (["choice-withdrawn", "approval-changed", "handoff-unavailable", "handoff-changed", "self-approval", "role-unresolved",
+            "roles-unavailable", "owner-required", "outside-role-scope", "review-required"].includes(result?.outcome))
+            return record(result.outcome);
+          return record("preflight-unavailable");
+        }
         const sequence = confirmationSequence(result);
         if (sequence !== null) return record("dispatch-recorded", attempt, sequence);
       } catch {
-        // An adapter error alone does not prove the command failed before commit.
+        if (!claimed) return record("preflight-unavailable");
       }
       return record("dispatch-unknown", attempt);
     },
