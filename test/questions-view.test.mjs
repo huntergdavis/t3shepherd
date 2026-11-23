@@ -7754,3 +7754,20 @@ test("Workspace hides its lane and external link when same-document navigation c
   assert.equal(workspaceControl(view, "workspace-external").hidden, true);
   assert.doesNotMatch(view.text(workspaceControl(view, "workspace-identity")), /Agent A/);
 });
+
+test("Workspace lane identity and pending status live in the host strip when the strip is mounted, and are replaced on environment change", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities(), strip: true });
+  const host = view.elements.get("#desk-host");
+  const inHost = (id) => host.querySelector("#" + id);
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  assert.ok(inHost("workspace-external") && inHost("workspace-identity") && inHost("workspace-stay") && inHost("workspace-retry"));
+  assert.equal(view.workspace.querySelector("#workspace-identity"), null, "controls are not duplicated in the workspace panel");
+  assert.match(view.text(inHost("workspace-identity")), /Agent A \(pi\)/);
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  assert.match(view.text(inHost("workspace-pending")), /\/fixture\/other/);
+  view.switchEnvironment("other-environment");
+  await view.refresh();
+  assert.equal(host.querySelectorAll("#workspace-external").length <= 1, true, "one external link at most");
+  assert.doesNotMatch(view.text(host), /Agent A \(pi\)/, "the old environment's lane is gone");
+});
