@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createConnection } from "node:net";
 import { once } from "node:events";
@@ -11,7 +11,10 @@ import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { approvalRequestIdLimit, validApprovalRequestId } from "../public/native-approval.js";
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
-import { approvalDigest } from "../lib/approval-activity.mjs";
+import { approvalActivityId, approvalDigest } from "../lib/approval-activity.mjs";
+import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
+import { encodeApprovalRequestId } from "../lib/approval-request-token.mjs";
+import { promisify } from "node:util";
 import { migrateEvidencePending } from "../lib/decision-migration.mjs";
 
 test("interrupted evidence migration rolls back schema and quarantines nonzero legacy claims on restart", (t) => {
@@ -59,6 +62,45 @@ function authorized(dispatch) {
     return refusal ? { outcome: refusal } : dispatch(command, context);
   };
 }
+
+test("the approval registry refuses a missing file, a symlink and a replacement after reading roles", t => {
+  const directory = mkdtempSync(join(process.cwd(), ".approval-role-file-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "roles ? # %.db");
+  const other = join(directory, "other.db");
+  const registry = approvalRoleRegistry(path);
+  let claims = 0;
+  const claim = () => ++claims;
+  const createRegistry = filename => {
+    const db = new DatabaseSync(filename);
+    try {
+      db.exec(`
+        CREATE TABLE bindings(environment_id TEXT, project TEXT, role TEXT, thread TEXT, approval_authority INTEGER, until TEXT);
+        INSERT INTO bindings VALUES ('fixture', 'home', 'Approvals', 'approver', 1, NULL);
+      `);
+    } finally {
+      db.close();
+    }
+  };
+
+  assert.throws(() => registry.withClaimRoles("fixture", claim), { code: "ENOENT" });
+  assert.equal(existsSync(path), false);
+  createRegistry(other);
+  symlinkSync(other, path);
+  assert.throws(() => registry.withClaimRoles("fixture", claim), /registry file changed/);
+  rmSync(path);
+  createRegistry(path);
+  assert.equal(registry.readRoles("fixture")[0].thread, "approver");
+  assert.equal(registry.withClaimRoles("fixture", claim), 1);
+  renameSync(path, join(directory, "original.db"));
+  assert.throws(() => registry.withClaimRoles("fixture", claim), { code: "ENOENT" });
+  assert.equal(existsSync(path), false);
+
+  renameSync(other, path);
+  assert.throws(() => registry.withClaimRoles("fixture", claim), /registry file changed/);
+  assert.throws(() => registry.readRoles("fixture"), /registry file changed/);
+  assert.equal(claims, 1);
+});
 
 test("conditional transport receives the exact observed decision context", async t => {
   const db = new DatabaseSync(":memory:");
@@ -142,6 +184,130 @@ function fixture(t, overrides = {}) {
 }
 
 for (const decision of ["accept", "decline"]) {
+  test(`handoff ${decision} requires the original card and unique Approvals registration through claim`, async t => {
+    const actor = "approver";
+    const worker = { project: target.projectId, thread: target.threadId, role: "Writer" };
+    const approver = { project: "home", thread: actor, role: "Approvals", approvalAuthority: 1 };
+    const coordinator = { project: worker.project, thread: actor, role: "Coordinator" };
+    const card = { ...pending, claimedActor: actor, cardContent: "original operation" };
+    const reviewedCard = approvalDigest(card);
+    const reference = approvalActivityId({ ...card, expectedEnvironmentId: card.environmentId,
+      approverThreadId: actor, reviewedCard }).slice("approval-activity-".length);
+    const input = { ...target, claimedActor: actor, reviewedCard, decision };
+
+    for (const scenario of [
+      { name: "rebound while reading a changed card", preflightRoles: [coordinator], changed: true, expected: "handoff-unavailable" },
+      { name: "rebound before claim", claimRoles: [coordinator], expected: "handoff-unavailable" },
+      { name: "another Approvals registration before claim", claimRoles: [approver, { ...approver, thread: "other" }], expected: "handoff-unavailable" },
+      { name: "second binding for claimant before claim", claimRoles: [approver, coordinator], expected: "handoff-unavailable" },
+      { name: "changed card with Approvals still registered", changed: true, expected: "handoff-changed" },
+      { name: "digest from a different handoff", invalidDigest: true, expected: "handoff-changed" },
+      { name: "matching card and Approvals registration", expected: "dispatch-recorded" },
+      { name: "direct Coordinator command", direct: true, expected: "dispatch-recorded" },
+    ]) await t.test(scenario.name, async () => {
+      const db = new DatabaseSync(":memory:");
+      try {
+        let roles = scenario.direct ? [coordinator] : [approver];
+        const sends = [];
+        const readRoles = () => [worker, ...roles];
+        const broker = createApprovalPrototype({
+          db, readRoles, withClaimRoles: (environmentId, claim) => claim(readRoles(environmentId)),
+          adapter: {
+            async readPending() {
+              await Promise.resolve();
+              roles = scenario.preflightRoles ?? roles;
+              return scenario.changed ? { ...card, cardContent: "changed operation" } : card;
+            },
+            async dispatchVerified(command, _context, beforeSend) {
+              await Promise.resolve();
+              roles = scenario.claimRoles ?? roles;
+              const refusal = beforeSend();
+              if (refusal) return { outcome: refusal };
+              sends.push(command.decision);
+              return { sequence: 12 };
+            },
+          },
+        });
+        const result = scenario.direct
+          ? await broker.respond({ ...input, reviewedCard: undefined })
+          : await broker.respond({ ...input, reviewedCard: scenario.invalidDigest ? "0".repeat(64) : reviewedCard }, reference);
+        const allowed = scenario.expected === "dispatch-recorded";
+        assert.deepEqual(sends, allowed ? [decision] : []);
+        assert.equal(db.prepare("SELECT count(*) AS count FROM prototype_approval_audit WHERE outcome='claimed'").get().count,
+          allowed ? 1 : 0);
+        assert.equal(result.outcome, scenario.expected);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
+  test(`handoff ${decision} excludes a registry writer until the durable claim commits`, async t => {
+    const directory = mkdtempSync(join(process.cwd(), ".approval-role-lock-"));
+    const rolesPath = join(directory, "roles.db");
+    const writer = new DatabaseSync(rolesPath, { timeout: 0 });
+    const auditPath = join(directory, "audit.db");
+    const db = new DatabaseSync(auditPath);
+    const auditReader = new DatabaseSync(auditPath, { readOnly: true });
+    t.after(() => {
+      auditReader.close();
+      db.close();
+      writer.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    writer.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE bindings(environment_id TEXT, project TEXT, role TEXT, thread TEXT, approval_authority INTEGER, until TEXT);
+      INSERT INTO bindings VALUES ('fixture', 'home', 'Approvals', 'approver', 1, NULL),
+                                  ('fixture', 'project', 'Writer', 'thread', 0, NULL);
+    `);
+    const registry = approvalRoleRegistry(rolesPath);
+    const card = { ...pending, claimedActor: "approver" };
+    const respond = requestId => {
+      const reviewedCard = approvalDigest({ ...card, requestId });
+      const reference = approvalActivityId({ ...card, requestId, reviewedCard,
+        expectedEnvironmentId: card.environmentId, approverThreadId: card.claimedActor }).slice("approval-activity-".length);
+      return broker.respond({ ...target, requestId, claimedActor: card.claimedActor, decision, reviewedCard }, reference);
+    };
+    const revoke = writer.prepare("UPDATE bindings SET until='revoked' WHERE role='Approvals'");
+    const countClaims = () => auditReader.prepare("SELECT count(*) AS n FROM prototype_approval_audit WHERE outcome='claimed'").get().n;
+    let attemptedRevocation = 0;
+    let writerError;
+    let sends = 0;
+    const broker = createApprovalPrototype({ db, ...registry, adapter: {
+      readPending: async request => ({ ...card, requestId: request.requestId }),
+      dispatchVerified: authorized(() => {
+        sends++;
+        assert.equal(countClaims(), 1);
+        return { sequence: 12 };
+      }),
+    } });
+    db.function("attempt_revocation", () => {
+      attemptedRevocation++;
+      try { revoke.run(); } catch (error) { writerError = error; }
+      return 0;
+    });
+    db.exec("CREATE TRIGGER probe_claim BEFORE INSERT ON prototype_approval_audit WHEN NEW.outcome='claimed' BEGIN SELECT attempt_revocation(); END");
+
+    const result = await respond(target.requestId);
+    assert.equal(attemptedRevocation, 1);
+    assert.equal(writerError?.errcode, 5, "revocation must hit SQLITE_BUSY during claim insertion");
+    assert.equal(result.outcome, "dispatch-recorded");
+    assert.equal(sends, 1);
+    writer.exec("BEGIN IMMEDIATE");
+    try {
+      const blocked = await respond("blocked-request");
+      assert.equal(sends, 1, "a pre-existing registry writer must block the claim");
+      assert.equal(attemptedRevocation, 1);
+      assert.equal(blocked.attempt, null);
+    } finally {
+      writer.exec("ROLLBACK");
+    }
+    assert.equal(revoke.run().changes, 1, "revocation succeeds after the durable claim");
+    assert.equal((await respond("blocked-request")).outcome, "handoff-unavailable");
+    assert.equal(countClaims(), 1);
+  });
+
   test(`prototype sends exact installed T3 command shape for ${decision}`, async (t) => {
     const { broker, calls, rows } = fixture(t);
     const result = await broker.respond({ ...target, decision });
@@ -977,4 +1143,32 @@ test("broker socket bounds encoded bytes independently in each direction and pre
   for await (const _chunk of socket) { /* Drain the reply. */ }
   assert.equal(calls[1].requestId, "🧪");
   assert.deepEqual(await sendApproval(socketPath, { largeReply: true }), { outcome: "broker-response-too-large" });
+});
+
+test("versioned CLI sends only the canonical request ID to the socket", async t => {
+  const directory = socketFixtureDirectory();
+  const socketDirectory = join(directory, "approval-broker");
+  mkdirSync(socketDirectory);
+  const seen = [];
+  const server = approvalSocket(async input => {
+    seen.push(input);
+    return { outcome: input.action === "review" ? "review-ready" : "dispatch-recorded" };
+  });
+  t.after(async () => {
+    if (server.listening) await new Promise(done => server.close(done));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await listenApprovalSocket(server, join(socketDirectory, "broker.sock"));
+  const invoke = (mode, request, ...extra) => promisify(execFile)(process.execPath,
+    ["scripts/approval-broker.mjs", mode, "approver", "env", "project", "thread", request, ...extra],
+    { env: { ...process.env, DESK_DATA: directory } });
+  const requestId = longApprovalId() + "%253A%25253A";
+  const token = encodeApprovalRequestId(requestId);
+  await invoke("review-v1", token);
+  await invoke("respond-v1", token, "decline", "a".repeat(64));
+  await invoke("review", token);
+  await assert.rejects(invoke("review-v1", token + "="));
+  assert.deepEqual(seen.map(input => input.requestId), [requestId, requestId, token]);
+  assert.equal(seen[1].decision, "decline");
+  assert.equal(seen[1].reviewedCard, "a".repeat(64));
 });

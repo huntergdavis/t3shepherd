@@ -1,3 +1,5 @@
+import { matchApproval } from "../public/native-approval.js";
+import { decodeApprovalRequestId, encodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -5,7 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity } from "../lib/approval-activity.mjs";
+import { approvalDigest, approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity, matchesApprovalHandoff, reconcileApprovalHandoff, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
 
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 
@@ -86,11 +88,8 @@ test("three-minute Approvals checker delivers each eligible pending card to the 
   for (const { text } of sends) {
     assert.match(text, /check every 180 seconds/);
     assert.match(text, /Exact claimedActor .* "approver"/);
-    assert.match(text, /Review argument order: claimedActor, environmentId, projectId, threadId, requestId/);
-    assert.match(text, /Respond argument order: claimedActor, environmentId, projectId, threadId, requestId, DECISION, REVIEWED_CARD/);
-    assert.match(text, /set -- 'approver' 'A'/);
-    assert.match(text, /approval-broker\.mjs' review "\$@"/);
-    assert.match(text, /respond "\$@" "\$DECISION" "\$REVIEWED_CARD"/);
+    assert.match(text, /review-handoff 'approver' '[a-f0-9]{64}'/);
+    assert.match(text, /respond-handoff 'approver' '[a-f0-9]{64}' '' ''/);
     assert.match(text, /unconfirmed or duplicate, do not replay/);
   }
   const rows = db.prepare("SELECT project,thread,request,outcome,sequence FROM approval_activity_handoffs ORDER BY rowid").all();
@@ -152,7 +151,7 @@ test("watcher delivers distinct long IDs losslessly and skips over-budget cards 
   assert.notEqual(sends[0].commandId, sends[1].commandId);
 });
 
-test("review, respond and inspect preserve exact arguments in separate shells", t => {
+test("single-line review, respond and inspect preserve percent escapes and exact argv in separate shells", t => {
   const directory = mkdtempSync(join(tmpdir(), "approval-activity-command-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const script = join(directory, "stub's broker.mjs");
@@ -161,14 +160,14 @@ test("review, respond and inspect preserve exact arguments in separate shells", 
   writeFileSync(script, `
     const argv = process.argv.slice(2);
     const reply = { args: [process.env.DESK_DATA, ...argv] };
-    if (argv[0] === "review") Object.assign(reply, { outcome: "review-ready", choices: ["decline"], reviewedCard: "${digest}" });
+    if (argv[0] === "review-v1") Object.assign(reply, { outcome: "review-ready", choices: ["decline"], reviewedCard: "${digest}" });
     console.log(JSON.stringify(reply));
   `);
   const approverThreadId = "bound'approver";
   const environmentId = "environment $literal";
   const projectId = "project;literal";
   const threadId = "thread$(false)";
-  const requestId = longApprovalId() + "'\\literal";
+  const requestId = longApprovalId() + "%253A%25253A" + "'\\literal";
   const message = formatApprovalActivity({ approverThreadId, expectedEnvironmentId: environmentId,
     projectId, threadId, requestId }, { script, deskData });
   const [review, respond, inspect] = [...message.matchAll(/```sh\n([\s\S]*?)\n```/g)].map(match => match[1]);
@@ -180,21 +179,139 @@ test("review, respond and inspect preserve exact arguments in separate shells", 
     encoding: "utf8", env: { ...process.env, DECISION: "accept", REVIEWED_CARD: "stale", ATTEMPT: "old" },
   });
   const emptyResponse = run(respond);
-  assert.equal(emptyResponse.status, 2, emptyResponse.stderr);
-  assert.equal(emptyResponse.stdout, "");
+  for (const command of [review, respond, inspect]) {
+    assert.equal(command.split("\n").length, 1);
+    assert.doesNotMatch(command, /set --|\$@/);
+  }
+  assert.deepEqual(JSON.parse(emptyResponse.stdout).args.slice(-2), ["", ""]);
   const reviewed = run(review);
   assert.equal(reviewed.status, 0, reviewed.stderr);
   const reviewReply = JSON.parse(reviewed.stdout);
-  const target = [approverThreadId, environmentId, projectId, threadId, requestId];
+  const target = [approverThreadId, environmentId, projectId, threadId, encodeApprovalRequestId(requestId)];
   assert.deepEqual(reviewReply, {
-    args: [deskData, "review", ...target], outcome: "review-ready", choices: ["decline"], reviewedCard: digest,
+    args: [deskData, "review-v1", ...target], outcome: "review-ready", choices: ["decline"], reviewedCard: digest,
   });
-  const response = run(respond.replace("DECISION=''", "DECISION='" + reviewReply.choices[0] + "'")
-    .replace("REVIEWED_CARD=''", "REVIEWED_CARD='" + reviewReply.reviewedCard + "'"));
+  assert.equal(decodeApprovalRequestId(reviewReply.args.at(-1)), requestId);
+  const response = run(respond.replace(/'' ''$/, "'" + reviewReply.choices[0] + "' '" + reviewReply.reviewedCard + "'"));
   assert.equal(response.status, 0, response.stderr);
-  assert.deepEqual(JSON.parse(response.stdout).args, [deskData, "respond", ...target, "decline", digest]);
-  assert.equal(run(inspect).status, 2);
-  const inspection = run(inspect.replace("ATTEMPT=''", "ATTEMPT='fixture-attempt'"));
+  assert.deepEqual(JSON.parse(response.stdout).args, [deskData, "respond-v1", ...target, "decline", digest]);
+  const inspection = run(inspect.replace(/''$/, "'fixture-attempt'"));
   assert.equal(inspection.status, 0, inspection.stderr);
   assert.deepEqual(JSON.parse(inspection.stdout).args, [deskData, "inspect", approverThreadId, "fixture-attempt"]);
+});
+
+test("versioned approval token rejects malformed, oversized and noncanonical UTF-8 encodings", () => {
+  assert.equal(decodeApprovalRequestId(encodeApprovalRequestId("é%253A")), "é%253A");
+  assert.equal(decodeApprovalRequestId(encodeApprovalRequestId("é".repeat(4096))).length, 4096);
+  const token = encodeApprovalRequestId("a");
+  const checksum = token.split(".")[1];
+  for (const invalid of ["", "YQ==", "YR", "a", "_w", "AA", "a".repeat(10924),
+    "Yg." + checksum, "YR." + checksum, token + "="]) {
+    assert.throws(() => decodeApprovalRequestId(invalid));
+  }
+});
+
+test("short reference resolves the canonical long target and binds the original card digest", async t => {
+  const { db, options, sends, state } = fixture(t);
+  const requestId = longApprovalId() + "%253A%25253A";
+  state.workerIds = [requestId];
+  await createApprovalActivityPoller(options).check();
+  const [message] = sends;
+  const reference = message.commandId.slice("approval-activity-".length);
+  assert.match(message.text, new RegExp("review-handoff 'approver' '" + reference + "'"));
+  const target = resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "approver" });
+  assert.deepEqual(target, { environmentId: "A", projectId: "workers", threadId: "worker", requestId, claimedActor: "approver" });
+  const digest = approvalDigest(matchApproval(projection(threads[1], [requestId]), target));
+  assert.equal(matchesApprovalHandoff(reference, target, digest), true);
+  assert.equal(matchesApprovalHandoff(reference, target, "b".repeat(64)), false);
+  assert.equal(matchesApprovalHandoff(reference, { ...target, requestId: requestId + "%25" }, digest), false);
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "vp" }), null);
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: "b".repeat(64), claimedActor: "approver" }), null);
+  db.prepare("UPDATE approval_activity_handoffs SET outcome='unconfirmed' WHERE id=?").run(message.commandId);
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "approver" }), null);
+  db.prepare("UPDATE approval_activity_handoffs SET outcome='dispatch-recorded' WHERE id=?").run(message.commandId);
+  state.roles = state.roles.filter(role => role.thread !== "approver");
+  assert.equal(resolveApprovalHandoff(db, options.readRoles, { handoffReference: reference, claimedActor: "approver" }), null);
+});
+
+const referenceFor = message => ({
+  handoffReference: message.messageId.slice("approval-activity-".length), claimedActor: "approver",
+});
+const projectedDelivery = (message) => ({
+  thread: { id: "approver", projectId: "home" },
+  messages: [{ id: message.messageId, threadId: "approver", role: "user", text: message.text }],
+});
+function readDelivery(projection) {
+  return async (env, requests) => {
+    assert.equal(env, "A");
+    assert.deepEqual(requests, [{ tag: "orchestration.getThreadProjection", payload: { threadId: "approver" } }]);
+    return [projection];
+  };
+}
+
+test("exact recipient message unlocks the reference before the sender receives its sequence", async t => {
+  const { db, options } = fixture(t);
+  const exchange = options.exchange;
+  let duringDelivery;
+  options.exchange = async (env, commands) => {
+    const result = await exchange(env, commands);
+    const message = commands.find(command => command.tag === "orchestration.dispatchCommand")?.payload;
+    if (message && !duringDelivery) {
+      const input = referenceFor(message);
+      assert.equal(resolveApprovalHandoff(db, options.readRoles, input), null);
+      duringDelivery = await reconcileApprovalHandoff(db, options.readRoles, input, readDelivery(projectedDelivery(message)));
+      assert.ok(duringDelivery, "the exact persisted message is independently readable before the sequence");
+      assert.deepEqual({ ...db.prepare("SELECT outcome,sequence FROM approval_activity_handoffs WHERE id=?").get(message.messageId) },
+        { outcome: "message-observed", sequence: null });
+    }
+    return result;
+  };
+  assert.equal((await createApprovalActivityPoller(options).check()).recorded, 3);
+  assert.equal(duringDelivery.requestId, "request");
+  assert.equal(db.prepare("SELECT count(*) AS count FROM approval_activity_handoffs WHERE outcome='dispatch-recorded'").get().count, 3);
+});
+
+test("lost receipt reconciles only from the exact message and role, without re-sending", async t => {
+  const { db, options, sends, state } = fixture(t);
+  state.loseReceipt = true;
+  await createApprovalActivityPoller(options).check();
+  const [message] = sends;
+  const input = referenceFor(message);
+  const reconcile = read => reconcileApprovalHandoff(db, options.readRoles, input, read);
+  for (const patch of [
+    delivery => { delivery.messages.length = 0; },
+    delivery => { delivery.messages[0].text += " altered"; },
+    delivery => { delivery.messages[0].threadId = "vp"; },
+    delivery => { delivery.messages[0].role = "assistant"; },
+    delivery => { delivery.messages[0].id = "other"; },
+    delivery => { delivery.messages.push(delivery.messages[0]); },
+    delivery => { delivery.thread.projectId = "workers"; },
+    delivery => { delivery.thread.archivedAt = "2026-11-22"; },
+  ]) {
+    const delivery = projectedDelivery(message);
+    patch(delivery);
+    assert.equal(await reconcile(readDelivery(delivery)), null);
+  }
+  assert.equal(await reconcile(async () => { throw Error("Fixture environment mismatch"); }), null);
+  assert.equal(await reconcile(async () => {
+    state.roles = state.roles.filter(role => role.thread !== "approver");
+    return [projectedDelivery(message)];
+  }), null);
+  state.roles.unshift(binding);
+  const target = await reconcile(readDelivery(projectedDelivery(message)));
+  assert.equal(target.requestId, "request");
+  assert.equal(db.prepare("SELECT sequence FROM approval_activity_handoffs WHERE id=?").get(message.messageId).sequence, null);
+  const count = sends.length;
+  await createApprovalActivityPoller(options).check();
+  assert.equal(sends.length, count);
+  assert.deepEqual(resolveApprovalHandoff(db, options.readRoles, input), target);
+});
+
+test("claim and message proof are atomic when proof storage fails", async t => {
+  const { db, options, sends } = fixture(t);
+  const watcher = createApprovalActivityPoller(options);
+  db.exec("CREATE TRIGGER fail_message_proof BEFORE INSERT ON approval_activity_message_proofs BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  assert.equal((await watcher.check()).recorded, 0);
+  assert.equal(sends.length, 0);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM approval_activity_handoffs").get().count, 0);
 });

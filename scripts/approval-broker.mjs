@@ -4,7 +4,9 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { approvalCheckInterval, createApprovalActivityPoller } from "../lib/approval-activity.mjs";
+import { approvalCheckInterval, createApprovalActivityPoller, reconcileApprovalHandoff } from "../lib/approval-activity.mjs";
+import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
+import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
@@ -23,23 +25,38 @@ try {
     if (!["cookie", "bearer"].includes(credentialType)) throw new Error("Invalid credential type.");
     process.umask(0o077);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    function readRoles(environmentId) {
-      const roles = new DatabaseSync(join(desk, "roles.db"), { readOnly: true });
-      try {
-        const hasAuthority = roles.prepare("PRAGMA table_info(bindings)").all()
-          .some(column => column.name === "approval_authority");
-        return roles.prepare(`SELECT project, role, thread, ${hasAuthority ? "approval_authority" : "0"} AS approvalAuthority
-          FROM bindings WHERE environment_id=? AND until IS NULL`).all(environmentId);
-      } finally {
-        roles.close();
-      }
-    }
+    const registry = approvalRoleRegistry(join(desk, "roles.db"));
+    const { readRoles } = registry;
     const db = new DatabaseSync(join(directory, "audit.db"));
     const adapter = credentialType === "bearer"
       ? localT3ApprovalAdapter({ bearerToken: credential })
       : localT3ApprovalAdapter({ cookie: credential });
-    const broker = createApprovalPrototype({ db, readRoles, adapter });
+    const broker = createApprovalPrototype({ db, ...registry, adapter });
+    const environmentId = process.env.DESK_APPROVAL_WATCH_ENVIRONMENT;
+    const approverThreadId = process.env.DESK_APPROVAL_WATCH_THREAD;
+    const watchEnabled = environmentId !== undefined || approverThreadId !== undefined;
+    if (watchEnabled && (credentialType !== "bearer" || ![environmentId, approverThreadId].every(
+      id => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
+    ))) throw new Error("The approval watcher requires a scoped bearer and exact environment and recipient.");
+    const exchange = (env, requests, timeoutMs) => t3SocketRequests(new URL("http://127.0.0.1:3773"),
+      undefined, env, requests, { bearerToken: credential, timeoutMs });
+    const readHandoff = watchEnabled ? (env, requests) => {
+      if (env !== environmentId) throw new Error("Handoff environment changed.");
+      return exchange(env, requests, 4000);
+    } : undefined;
     const server = approvalSocket(async input => {
+      if (input.action === "review-handoff" || input.action === "respond-handoff") {
+        const target = await reconcileApprovalHandoff(db, readRoles, input,
+          input.claimedActor === approverThreadId ? readHandoff : undefined);
+        if (!target) return { outcome: "handoff-unavailable" };
+        if (input.action === "respond-handoff") {
+          return broker.respond({ ...target, decision: input.decision, reviewedCard: input.reviewedCard },
+            input.handoffReference);
+        }
+        const review = await broker.review(target, input.handoffReference);
+        return Buffer.byteLength(JSON.stringify(review) + "\n") > approvalSocketLimit
+          ? { outcome: "review-too-large" } : review;
+      }
       if (input.action === "review") {
         const review = await broker.review(input);
         // Refuse the whole review rather than silently omitting context.
@@ -51,15 +68,9 @@ try {
       if (input.action === undefined) return broker.respond(input);
       return { outcome: "invalid-request" };
     });
-    const environmentId = process.env.DESK_APPROVAL_WATCH_ENVIRONMENT;
-    const approverThreadId = process.env.DESK_APPROVAL_WATCH_THREAD;
-    const watchEnabled = environmentId !== undefined || approverThreadId !== undefined;
-    if (watchEnabled && (credentialType !== "bearer" || ![environmentId, approverThreadId].every(
-      id => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
-    ))) throw new Error("The approval watcher requires a scoped bearer and exact environment and recipient.");
     const poller = watchEnabled ? createApprovalActivityPoller({
       db, environmentId, approverThreadId, readRoles,
-      exchange: (env, requests) => t3SocketRequests(new URL("http://127.0.0.1:3773"), undefined, env, requests, { bearerToken: credential }),
+      exchange,
     }) : null;
     await listenApprovalSocket(server, socketPath);
     const check = () => poller.check().then(({ recorded, unavailable }) => {
@@ -75,13 +86,21 @@ try {
     process.once("SIGTERM", shutdown);
     process.once("SIGINT", shutdown);
     console.error("Approval broker ready. Role claims are procedural and caller identity is unverified.");
-  } else if (mode === "review" && args.length === 5) {
-    const [claimedActor, environmentId, projectId, threadId, requestId] = args;
+  } else if ((mode === "review-handoff" && args.length === 2) ||
+      (mode === "respond-handoff" && args.length === 4)) {
+    const [claimedActor, handoffReference, decision, reviewedCard] = args;
+    const result = await sendApproval(socketPath, { action: mode, claimedActor, handoffReference, decision, reviewedCard });
+    console.log(JSON.stringify(result));
+    if (result.outcome !== (mode === "review-handoff" ? "review-ready" : "dispatch-recorded")) process.exitCode = 1;
+  } else if (["review", "review-v1"].includes(mode) && args.length === 5) {
+    const [claimedActor, environmentId, projectId, threadId, request] = args;
+    const requestId = mode === "review-v1" ? decodeApprovalRequestId(request) : request;
     const result = await sendApproval(socketPath, { action: "review", claimedActor, environmentId, projectId, threadId, requestId });
     console.log(JSON.stringify(result));
     if (result.outcome !== "review-ready") process.exitCode = 1;
-  } else if (mode === "respond" && [6, 7].includes(args.length)) {
-    const [claimedActor, environmentId, projectId, threadId, requestId, decision, reviewedCard] = args;
+  } else if ((mode === "respond" && [6, 7].includes(args.length)) || (mode === "respond-v1" && args.length === 7)) {
+    const [claimedActor, environmentId, projectId, threadId, request, decision, reviewedCard] = args;
+    const requestId = mode === "respond-v1" ? decodeApprovalRequestId(request) : request;
     const result = await sendApproval(socketPath, { claimedActor, environmentId, projectId, threadId, requestId, decision, reviewedCard });
     console.log(JSON.stringify(result));
     if (result.outcome !== "dispatch-recorded") process.exitCode = 1;
