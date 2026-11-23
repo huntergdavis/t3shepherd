@@ -5720,6 +5720,96 @@ for (const hadDefault of [true, false]) test(
   },
 );
 
+for (const hadModel of [true, false]) test(
+  hadModel
+    ? "newer Projects snapshot supplies the team setup model after an older Inbox read drains"
+    : "newer Projects snapshot enables team setup after an older Inbox read drains",
+  async t => {
+    const older = Promise.withResolvers();
+    let olderRead, holdNext = false, reads = 0;
+    const oldModel = hadModel ? { providerInstanceId: "fixture", model: "model-a" } : undefined;
+    const newModel = { providerInstanceId: "fixture", model: "model-b" };
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map(role => ({ project: "project", role, thread: "existing-" + role }));
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true, roles, holdCreate: () => {},
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return older.promise; } },
+    });
+    const panel = v.elements.get("#desk-projects");
+    const toggle = v.elements.get("#projects-toggle");
+    const setupControl = () => findControl(panel, "Set up missing team roles");
+    const creates = () => v.sockets.flatMap(s => s.sent)
+      .filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create")
+      .map(r => r.payload);
+    try {
+      v.updateWorker({ modelSelection: oldModel });
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const frame = v.workspace.querySelector("iframe"), original = setupControl();
+      const role = project.querySelector("input"), select = project.querySelector("select");
+      const assign = findControl(project, "Assign role");
+      select.value = "worker";
+      select.emit("change");
+      role.value = "Keep this draft";
+      document.activeElement = original || role;
+      const replaceSetup = original && t.mock.method(original.parentNode, "replaceChildren");
+      assert.equal(Boolean(original), hadModel);
+      assert.equal(assign.disabled, false);
+      const before = reads;
+      holdNext = true;
+      olderRead = findControl(v.content, "Refresh").onclick();
+      await settle();
+      assert.equal(reads, before + 1);
+      v.updateWorker({ modelSelection: newModel });
+      v.advance(2, false);
+      v.emit({ kind: "thread.updated", sequence: 2 });
+      await v.tick(500);
+      await v.tick(0);
+      assert.equal(reads, before + 2);
+      assert.equal(assign.disabled, true);
+      assert.equal(setupControl(), original);
+      await original?.onclick();
+      assert.deepEqual(creates(), []);
+      assert.deepEqual(v.roleAssignments, []);
+      // Return A from the held read after Projects has already returned B.
+      v.updateWorker({ modelSelection: oldModel });
+      v.advance(1, false);
+      older.resolve();
+      await olderRead;
+      await settle();
+      assert.equal(reads, before + 2);
+      const setup = setupControl();
+      assert.ok(setup);
+      assert.equal(assign.disabled, false);
+      assert.equal(document.activeElement, original || role);
+      if (original) {
+        assert.equal(setup, original);
+        assert.equal(replaceSetup.mock.callCount(), 0);
+      }
+      assert.equal(role.value, "Keep this draft");
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      document.activeElement = null;
+      await setup.onclick();
+      const threadId = "team-" + createHash("sha256").update("project/Researcher").digest("hex").slice(0, 32);
+      assert.deepEqual(creates(), [{
+        type: "thread.create", commandId: "create-" + threadId, createdBy: "user", creationSource: "web",
+        threadId, projectId: "project", title: "Researcher", modelSelection: newModel,
+        runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+      }]);
+    } finally {
+      older.resolve();
+      await olderRead;
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
 test("a new Host sample updates details without replacing the workspace link's parent", async t => {
   let reads = 0;
   const v = await mountShellList(t, "#workspace", null, {

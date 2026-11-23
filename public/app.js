@@ -159,8 +159,7 @@ function setPanel(key, open) {
       visible,
       read: async signal => {
         if (read) return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
-        const next = await retryBoundary(signal, true);
-        if (next && !signal.aborted && visible()) await embeddedProjects?.update(next, signal);
+        if (await retryBoundary(signal) && !signal.aborted && visible()) await embeddedProjects?.reload(signal);
       },
       publish(result) {
         if (!read) return;
@@ -433,13 +432,25 @@ function beginBoundaryRead() {
   invalidateNativeQuestions();
   return { id: ++nextBoundaryRead, generation: version };
 }
-function endBoundaryRead(ticket, next, scoped = false) {
-  if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) boundaryCandidate = { ticket, next };
+function endBoundaryRead(ticket, next) {
+  if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) {
+    boundaryCandidate?.ticket.projects?.resolve(false);
+    boundaryCandidate = { ticket, next };
+  } else ticket.projects?.resolve(false);
   if (--boundaryReads !== 0) return;
   const candidate = boundaryCandidate;
   boundaryCandidate = null;
+  let accepted = false;
+  try {
+    accepted = commitBoundaryRead(candidate);
+  } finally {
+    candidate.ticket.projects?.resolve(accepted);
+  }
+}
+function commitBoundaryRead(candidate) {
+  const projects = candidate.ticket.projects;
   // A shell/status invalidation supersedes reads before the debounce starts.
-  if (!candidate || candidate.ticket.id !== nextBoundaryRead) {
+  if (candidate.ticket.id !== nextBoundaryRead || projects?.signal.aborted) {
     invalidateNativeQuestions();
     return;
   }
@@ -475,10 +486,16 @@ function endBoundaryRead(ticket, next, scoped = false) {
   state.threads = candidate.next.threads;
   state.rawThreads = candidate.next.rawThreads;
   state.rawProjects = candidate.next.rawProjects;
+  if (projects) {
+    state.projects = candidate.next.projects;
+    state.sequence = candidate.next.sequence;
+    embeddedProjects?.reconcile();
+  }
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
-  if (!scoped) reconcileNativeCounts(candidate.next.threads);
-  for (const item of questionRevalidators) item.revalidate(candidate.next.threads, scoped, issuesChanged);
+  if (!projects) reconcileNativeCounts(candidate.next.threads);
+  for (const item of questionRevalidators) item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged);
+  return true;
 }
 function updateQuestionLinks(questions) {
   const asking = new Set(questions.map((question) => question.thread.id));
@@ -508,8 +525,10 @@ function reconcileNativeCounts(threads) {
     navBar(scope()[0]);
   });
 }
-async function retryBoundary(signal, scoped = false) {
+async function retryBoundary(signal) {
   const ticket = beginBoundaryRead();
+  const commit = signal && Promise.withResolvers();
+  if (commit) ticket.projects = { signal, resolve: commit.resolve };
   let next;
   try {
     next = await readDesk({ deferQuestions: true, signal });
@@ -519,10 +538,19 @@ async function retryBoundary(signal, scoped = false) {
       await refresh(next);
       return;
     }
-    if (scoped) { state.projects = next.projects; state.sequence = next.sequence; }
-    return next;
   } finally {
-    endBoundaryRead(ticket, next, scoped);
+    endBoundaryRead(ticket, next);
+  }
+  if (commit && !signal.aborted) {
+    // Keep the scoped poll single-flight while an older read still holds the
+    // boundary open. Closing the panel cancels the wait and any follow-up reads.
+    const cancel = () => commit.resolve(false);
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await commit.promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
   }
 }
 function refreshIssueCounts(generation) {
@@ -2567,9 +2595,11 @@ function projects(selected, target = content) {
   return {
     expanded: () => group.open,
     suspend,
-    async update(next, signal) {
+    reconcile() {
+      if (visible()) reconcileProjects(state.projects);
+    },
+    async reload(signal) {
       if (!visible() || signal.aborted) return;
-      reconcileProjects(next.projects);
       await Promise.all([...records.values()].map(item => item.reload(signal)));
     },
   };
