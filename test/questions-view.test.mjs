@@ -5646,6 +5646,65 @@ for (const editor of order.endsWith("fails") ? ["idle"] : ["idle", "focused", "u
   },
 );
 
+for (const order of ["Projects first", "Inbox first"])
+for (const editor of ["focused role input", "unfocused role draft"]) test(
+  `Inbox pauses for an embedded Projects ${editor} with ${order}`,
+  async t => {
+    const v = await mountShellList(t, "#inbox", undefined, { strip: true });
+    const streams = () => v.sockets.filter(s => !s.closed && s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      const [inboxStream] = streams(), frame = v.workspace.querySelector("iframe");
+      toggle.onclick();
+      await v.tick(0);
+      const projectsStream = streams().find(s => s !== inboxStream);
+      assert.ok(projectsStream);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const field = project.querySelector("input");
+      const draft = editor === "unfocused role draft" ? "Reviewer 2" : "";
+      field.value = draft;
+      if (!draft) document.activeElement = field;
+      const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+      const pause = findControl(v.content, "Refresh and discard unsent edits").parent;
+      assert.equal(pause.hidden, true);
+      assert.equal(inboxName(), "Fixture thread");
+      v.updateWorker({ title: "Renamed worker" });
+      v.advance(2, false);
+      const streamsInOrder = order === "Projects first" ? [projectsStream, inboxStream] : [inboxStream, projectsStream];
+      for (const stream of streamsInOrder) {
+        assert.ok(streams().includes(stream));
+        stream.onmessage({ data: JSON.stringify({
+          _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+        }) });
+        await v.tick(500);
+        await v.tick(0);
+        assert.ok(panel.contains(field));
+        assert.equal(field.value, draft);
+        if (!draft) assert.equal(document.activeElement, field);
+      }
+      assert.match(v.text(panel), /Renamed worker/);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.equal(pause.hidden, false);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      field.value = "";
+      document.activeElement = null;
+      v.events.get(draft ? "input" : "focusout")?.();
+      await v.tick(500);
+      assert.equal(inboxName(), "Renamed worker");
+      assert.equal(findControl(v.content, "Refresh and discard unsent edits").parent.hidden, true);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
 test("embedded role actions require reselection when the selected thread disappears", async t => {
   const v = await mountShellList(t, "#projects/project", null, { strip: true, trackRoles: true });
   const panel = v.elements.get("#desk-projects");

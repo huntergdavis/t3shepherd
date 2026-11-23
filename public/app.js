@@ -2884,15 +2884,16 @@ function isShellView(view) {
 
 function shellEditorBusy(ignoreButton = null) {
   const active = document.activeElement;
-  return (
-    (content.contains(active) && active?.matches("input, textarea, select")) ||
-    [...content.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton && button.dataset.actionPending === "true") ||
-    [...content.querySelectorAll("input, textarea, select")].some((field) =>
+  // A shell redraw also rebuilds embedded Projects, including collapsed editors.
+  return [content, projectPanel].some(root => root && (
+    (root.contains(active) && active?.matches("input, textarea, select")) ||
+    [...root.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton && button.dataset.actionPending === "true") ||
+    [...root.querySelectorAll("input, textarea, select")].some((field) =>
       ["checkbox", "radio"].includes(field.type)
         ? field.checked !== field.defaultChecked
         : field.value !== (field.dataset.initialValue ?? field.defaultValue),
     )
-  );
+  ));
 }
 
 function stopShellUpdates() {
