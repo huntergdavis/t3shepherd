@@ -1942,6 +1942,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
     if (!choices.length || field.allowCustomAnswer) {
       custom = input("Your answer");
       custom.value = field.initialAnswer || "";
+      custom.defaultValue = custom.value;
       box.append(custom);
     }
     fields.push({ field, choices, custom });

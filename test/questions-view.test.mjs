@@ -37,6 +37,13 @@ class Element {
         set: (next) => { value = next.replace(/\r\n?/g, "\n"); },
       });
     }
+    if (tag === "input") {
+      let value = "";
+      Object.defineProperty(this, "value", {
+        get: () => value,
+        set: (next) => { value = this.type === "text" ? next.replace(/[\r\n]/g, "") : next; },
+      });
+    }
   }
 
   append(...children) {
@@ -5796,6 +5803,94 @@ for (const scenario of [
   } finally {
     allowClaim.resolve();
     await handoff;
+    document.activeElement = null;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
+for (const scenario of [
+  "no initial answer", "collapsed native prefill", "hidden native prefill",
+  "hidden native edit", "focused native input", "pending native submission",
+]) test(`Inbox refresh ${scenario.endsWith("prefill") || scenario === "no initial answer" ? "continues with" : "pauses for"} ${scenario}`, async t => {
+  const request = { id: "native-prefill", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const initialAnswer = scenario === "no initial answer" ? undefined : "  yes\r\nsecond line  ";
+  const displayed = initialAnswer ? "  yessecond line  " : "";
+  const edited = scenario === "hidden native edit", focused = scenario === "focused native input";
+  const pending = scenario === "pending native submission";
+  const receipt = Promise.withResolvers(), sent = Promise.withResolvers();
+  const v = await mountShellList(t, "#inbox", undefined, {
+    strip: true, pendingRequest: request,
+    getProjection: projection => Response.json({ projection: {
+      ...projection, turnItems: [{ type: "user_input_request", requestId: request.id,
+        questions: [{ id: "answer", question: "Proceed?", allowCustomAnswer: true, initialAnswer, options: [] }] }],
+    } }),
+    decisionFixture: pending ? decisionIssue(7, "Fixture dispatch transport") : undefined,
+    holdDecisionWrite: pending ? ({ payload }) => { sent.resolve(payload); return receipt.promise; } : undefined,
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  let submission;
+  try {
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const frame = v.workspace.querySelector("iframe");
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    project.open = true;
+    project.emit("toggle");
+    await settle();
+    await settle();
+    const field = project.querySelectorAll("input").find(node => node.placeholder === "Your answer");
+    assert.ok(field);
+    assert.equal(field.value, displayed);
+    if (edited) field.value = "A real edit";
+    if (focused) document.activeElement = field;
+    if (pending) {
+      const submit = findControl(project, "Submit answer");
+      submission = submit.onclick();
+      const payload = await sent.promise;
+      assert.equal(submit.dataset.actionPending, "true");
+      assert.deepEqual({ ...payload, commandId: undefined }, {
+        type: "runtime-request.respond", threadId: "worker", requestId: request.id,
+        answers: { answer: "yessecond line" }, commandId: undefined,
+      });
+    }
+    if (scenario.startsWith("collapsed")) {
+      project.open = false;
+      project.emit("toggle");
+    }
+    if (scenario.startsWith("hidden")) toggle.onclick();
+    assert.ok(panel.contains(field));
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    const pause = () => findControl(v.content, "Refresh and discard unsent edits").parent;
+    v.updateWorker({ title: "Renamed worker" });
+    v.advance(2, false);
+    inboxStream.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+    }) });
+    await v.tick(500);
+    if (edited || focused || pending) {
+      assert.equal(pause().hidden, false);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.ok(panel.contains(field));
+      if (focused) assert.equal(document.activeElement, field);
+      assert.equal(field.value, edited ? "A real edit" : displayed);
+      if (pending) {
+        receipt.resolve();
+        await submission;
+      } else {
+        field.value = displayed;
+        document.activeElement = null;
+        v.events.get(edited ? "input" : "focusout")?.();
+      }
+      await v.tick(500);
+    }
+    assert.equal(pause().hidden, true);
+    assert.equal(inboxName(), "Renamed worker");
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  } finally {
+    receipt.resolve();
+    await submission;
     document.activeElement = null;
     if (!panel.hidden) toggle.onclick();
   }
