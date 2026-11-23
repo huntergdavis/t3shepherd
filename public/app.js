@@ -102,6 +102,7 @@ const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
 const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
+let legacyGoRefresh;
 let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
 let embeddedProjectsSequence;
 
@@ -182,26 +183,7 @@ function setPanel(key, open, hasFreshBootstrap = false) {
         read.config(null);
       },
     }));
-    if (read) {
-      let usageAuthority;
-      stripRefresh.set("opencode-go", createHostRefresh({
-        visible,
-        read(signal) {
-          usageAuthority = ++deskReadOrder;
-          return api("/desk/api/opencode-go-usage", undefined, signal);
-        },
-        publish(result) {
-          if (usageAuthority < verifiedDeskRead) return;
-          if (result?.environmentId !== environmentId) verifyPanelEnvironment();
-          else read.go(result.usage);
-        },
-        failed(error) {
-          if (usageAuthority < verifiedDeskRead) return;
-          if (handleDeskAccessLoss(error)) return;
-          read.go({ unavailable: "Could not refresh OpenCode Go usage." });
-        },
-      }));
-    }
+    if (read) stripRefresh.set("opencode-go", createGoRefresh(visible, environmentId, read.go));
   }
   if (key === "providers") stripRefresh.get("opencode-go")?.visibilityChanged();
   const poll = stripRefresh.get(key);
@@ -250,6 +232,7 @@ function syncEmbeddedShell() {
 }
 function syncStripVisibility() {
   compactHostRefresh?.visibilityChanged();
+  legacyGoRefresh?.visibilityChanged();
   for (const poll of stripRefresh.values()) poll.visibilityChanged();
   if (!compactHostVisible()) embeddedProjects?.suspend();
   syncEmbeddedShell();
@@ -2118,6 +2101,26 @@ function startStatusPolling(generation, view, update = () => {}) {
   }, 15000);
   hostTimer?.unref?.();
 }
+function createGoRefresh(visible, environmentId, publish) {
+  let authority;
+  return createHostRefresh({
+    visible,
+    read(signal) {
+      authority = ++deskReadOrder;
+      return api("/desk/api/opencode-go-usage", undefined, signal);
+    },
+    publish(result) {
+      if (authority < verifiedDeskRead) return;
+      if (result?.environmentId !== environmentId) verifyPanelEnvironment();
+      else publish(result.usage);
+    },
+    failed(error) {
+      if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
+      publish({ unavailable: "Could not refresh OpenCode Go usage." });
+    },
+  });
+}
+
 function legacyProjectPanels(usageNodes) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
@@ -2145,10 +2148,12 @@ function legacyProjectPanels(usageNodes) {
   rpc("server.getConfig", {}).then(config => {
     if (generation === version) render.config(config?.environment?.environmentId === environmentId ? config : null);
   }).catch(() => { if (generation === version) render.config(null); });
-  api("/desk/api/opencode-go-usage").then(result => {
-    if (generation === version && result?.environmentId === environmentId) render.go(result.usage);
-  }).catch(() => { if (generation === version) render.go({ unavailable: "Could not refresh OpenCode Go usage." }); });
   content.append(providers);
+  const poll = createGoRefresh(() => pageActive && document.visibilityState !== "hidden" &&
+    generation === version && content.contains(providers) && providers.open, environmentId, render.go);
+  legacyGoRefresh = poll;
+  providers.addEventListener("toggle", poll.visibilityChanged);
+  poll.visibilityChanged();
 }
 
 function providerRenderer(target) {
@@ -3110,6 +3115,8 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
   const generation = ++version;
+  legacyGoRefresh?.stop();
+  legacyGoRefresh = null;
   if (snapshot === undefined) pendingDirectGeneration = generation;
   let directTicket = snapshot === undefined ? beginBoundaryRead(controller?.signal) : null;
   const read = controller && { controller, ticket: directTicket };

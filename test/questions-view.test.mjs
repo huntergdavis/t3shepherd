@@ -7519,3 +7519,63 @@ test("OpenCode Go usage updates only the visible Providers card and keeps the T3
   assert.equal(reads, 2);
   assert.equal(v.workspace.querySelector("iframe"), frame);
 });
+
+test("legacy Providers reads OpenCode Go usage only while open and visible", async t => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: () => '{"providers":false}', setItem() {} },
+  });
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else delete globalThis.localStorage;
+  });
+  let reads = 0;
+  const held = Promise.withResolvers();
+  let pendingSignal;
+  const v = await mountShellList(t, "#providers", null, {
+    getGoUsage(signal) {
+      reads++;
+      const response = () => Response.json({
+        environmentId: "fixture",
+        usage: { checkedAt: "2026-11-23T12:00:00Z", windows: {
+          weekly: { usedPercent: reads, remainingPercent: 100 - reads },
+        } },
+      });
+      if (reads !== 3) return response();
+      pendingSignal = signal;
+      return held.promise.then(response);
+    },
+  });
+  const panel = v.content.querySelector("#providers-panel");
+  assert.equal(panel.open, false);
+  await v.tick(60_000);
+  assert.equal(reads, 0);
+
+  panel.open = true;
+  panel.emit("toggle");
+  await v.tick(0);
+  assert.match(v.text(panel), /Weekly: 1% used/);
+  await v.tick(59_999);
+  assert.equal(reads, 1);
+  await v.tick(1);
+  assert.match(v.text(panel), /Weekly: 2% used/);
+  await v.tick(60_000);
+  assert.equal(reads, 3);
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  assert.equal(pendingSignal.aborted, true);
+  held.resolve();
+  await v.tick(60_000);
+  assert.equal(reads, 3);
+  assert.match(v.text(panel), /Weekly: 2% used/);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(0);
+  assert.match(v.text(panel), /Weekly: 4% used/);
+
+  panel.open = false;
+  panel.emit("toggle");
+  await v.tick(60_000);
+  assert.equal(reads, 4);
+});
