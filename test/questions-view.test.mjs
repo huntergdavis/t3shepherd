@@ -1098,7 +1098,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       if (holdTicket) await holdTicket();
       return Response.json({ ticket: "fixture" });
     }
-    if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus();
+    if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); const input = JSON.parse(options.body), previousVersion = decisionVersion++, priorStarted = decisionStarted || Boolean(getDecisionReservation?.()?.deliveryStarted), priorPending = decisionPending; decisionMarkerSeen ||= input.markerObserved; decisionPending = true; return Response.json(getDecisionClaim?.(input) ?? { lease: "fixture", priorStarted, priorPending, previousVersion, claimVersion: decisionVersion, markerSeen: decisionMarkerSeen }); }
     if (path === "/desk/api/decision/observe" && decisionFixture) { onDecisionObserve?.(); decisionMarkerSeen = true; decisionPending = false; return Response.json({ observed: true }); }
@@ -6068,6 +6068,79 @@ for (const outcome of status === 403 ? ["current", "losing", "after pagehide"] :
       await manual;
       document.activeElement = null;
       if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const status of [401, 403])
+for (const outcome of status === 403 ? ["current", "stale", "stale after redraw", "canceled"] : ["current", "stale", "canceled"]) test(
+  outcome === "current"
+    ? `compact Host clears the owner desk on a current ${status}`
+    : outcome === "stale after redraw"
+      ? "compact Host ignores a stale 403 after Inbox redraw and preserves a new draft"
+      : `compact Host ignores a ${status} from a ${outcome} sample`,
+  async t => {
+    const held = Promise.withResolvers();
+    let signal, reads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus(statusSignal) { signal = statusSignal; reads++; return held.promise; },
+    });
+    try {
+      v.elements.get("#host-toggle").onclick();
+      const panel = v.elements.get("#desk-host"), frame = v.workspace.querySelector("iframe");
+      const external = panel.querySelector("#workspace-external");
+      let draft = v.content.querySelector("textarea");
+      if (outcome !== "stale after redraw") {
+        draft.value = "Keep this Inbox draft";
+        document.activeElement = draft;
+      }
+      assert.ok(frame);
+      await v.tick(60_000);
+      assert.equal(reads, 1);
+      assert.equal(signal.aborted, false);
+      if (outcome.startsWith("stale")) {
+        v.advance(2, false);
+        await findControl(v.content, "Refresh").onclick();
+        const refreshed = v.content.querySelector("textarea");
+        if (outcome === "stale after redraw") {
+          assert.notEqual(refreshed, draft);
+          draft = refreshed;
+          draft.value = "Keep this Inbox draft";
+          document.activeElement = draft;
+        } else {
+          assert.equal(refreshed, draft);
+        }
+        assert.equal(signal.aborted, false);
+      } else if (outcome === "canceled") {
+        v.events.get("pagehide")({ persisted: true });
+        assert.equal(signal.aborted, true);
+      }
+      held.resolve(Response.json({ error: "Fixture Host denial" }, { status }));
+      await v.tick(0);
+      await settle();
+      if (outcome === "current") {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(panel.contains(external), false);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
+        await v.tick(60_000);
+        assert.equal(reads, 1);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, false);
+        assert.equal(panel.hidden, false);
+        assert.equal(panel.querySelector("#workspace-external"), external);
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep this Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+      }
+    } finally {
+      held.resolve();
+      document.activeElement = null;
     }
   },
 );

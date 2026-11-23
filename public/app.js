@@ -68,9 +68,13 @@ function setCompactHost(next) {
   }
   renderCompactHost(next?.desk.host);
   if (environmentId && !compactHostRefresh) {
+    let authority;
     compactHostRefresh = createHostRefresh({
       visible: compactHostVisible,
-      read: signal => api("/desk/api/status?panel=host", undefined, signal),
+      read(signal) {
+        authority = deskAuthorityRevision;
+        return api("/desk/api/status?panel=host", undefined, signal);
+      },
       publish(nextStatus) {
         if (!nextStatus?.environmentId || nextStatus.environmentId !== compactHostEnvironment) {
           invalidateNativeQuestions();
@@ -80,7 +84,8 @@ function setCompactHost(next) {
         renderCompactHost(nextStatus.host);
       },
       failed(error) {
-        handleDeskAccessLoss(error);
+        // A newer verified snapshot supersedes this status read's authority.
+        if (authority === deskAuthorityRevision) handleDeskAccessLoss(error);
       },
     });
     compactHostRefresh.start();
@@ -413,6 +418,7 @@ const questionRevalidators = new Set();
 const roleRenderers = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
+let deskAuthorityRevision = 0;
 let pageLifecycleEpoch = 0, pageActive = true;
 function roleBindings(roles) {
   if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
@@ -496,6 +502,7 @@ function commitBoundaryRead(candidate) {
   if (projects) state.sequence = candidate.next.sequence;
   embeddedProjects?.reconcile();
   if (rolesChanged) for (const render of roleRenderers) render();
+  deskAuthorityRevision++;
   boundaryVerified = true;
   if (!projects) reconcileNativeCounts(candidate.next.threads);
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged);
@@ -3050,6 +3057,7 @@ async function refresh(snapshot, ownerAccessRequired = false) {
     workspaceEnvironment = next.env.environmentId;
     resetStripPanels(Boolean(state && state.env.environmentId !== next.env.environmentId));
     state = next;
+    deskAuthorityRevision++;
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();
