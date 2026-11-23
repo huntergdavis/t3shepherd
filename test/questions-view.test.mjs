@@ -29,6 +29,14 @@ class Element {
         set: (value) => this.srcAssignments.push(value),
       });
     }
+    if (tag === "textarea") {
+      // Browser value normalizes line endings. defaultValue keeps its assigned text.
+      let value = "";
+      Object.defineProperty(this, "value", {
+        get: () => value,
+        set: (next) => { value = next.replace(/\r\n?/g, "\n"); },
+      });
+    }
   }
 
   append(...children) {
@@ -5708,18 +5716,19 @@ for (const editor of ["focused role input", "unfocused role draft"]) test(
 for (const scenario of [
   "visible recorded answer", "collapsed recorded answer", "hidden recorded answer",
   "hidden edited answer", "focused editable answer", "pending recorded handoff",
-]) test(`Inbox refresh ${scenario.endsWith("recorded answer") ? "continues with" : "pauses for"} a ${scenario} in embedded Projects`, async t => {
+]) test(`Inbox refresh ${scenario.endsWith("recorded answer") ? "continues with a CRLF" : "pauses for a"} ${scenario} in embedded Projects`, async t => {
   const recorded = !["hidden edited answer", "focused editable answer"].includes(scenario);
   const pending = scenario === "pending recorded handoff";
   const claimStarted = Promise.withResolvers(), allowClaim = Promise.withResolvers();
+  const savedAnswer = "yes\r\nsecond line";
   const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: recorded
-    ? [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }] : [] };
+    ? [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\n" + savedAnswer }] : [] };
   issue.commentCount = issue.comments.length;
   const v = await mountShellList(t, "#inbox", undefined, {
     strip: true, roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
     decisionFixture: issue, getWork: projectWorkPage,
     getDecisionReservation: () => recorded
-      ? { answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true } : { answer: null },
+      ? { answer: savedAnswer, content: decisionFingerprint(issue), deliveryStarted: true } : { answer: null },
     holdDecisionClaim: pending ? () => { claimStarted.resolve(); return allowClaim.promise; } : undefined,
   });
   const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
@@ -5737,7 +5746,7 @@ for (const scenario of [
     const field = project.querySelector("textarea");
     assert.ok(field);
     assert.equal(Boolean(field.readOnly), recorded);
-    assert.equal(field.value, recorded ? "yes" : "");
+    assert.equal(field.value, recorded ? "yes\nsecond line" : "");
     if (scenario === "hidden edited answer") field.value = "no";
     if (scenario === "focused editable answer") document.activeElement = field;
     if (pending) {
@@ -5771,6 +5780,8 @@ for (const scenario of [
       if (pending) {
         allowClaim.resolve();
         await handoff;
+        const claim = fetch.mock.calls.find(call => call.arguments[0] === "/desk/api/decision/claim");
+        assert.equal(JSON.parse(claim.arguments[1].body).answer, savedAnswer);
       } else {
         field.value = "";
         document.activeElement = null;

@@ -1633,8 +1633,8 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   submit.disabled = !canRespond();
   function showRecorded() {
     choices.hidden = true;
-    text.defaultValue = recorded;
     text.value = recorded;
+    text.defaultValue = text.value;
     text.readOnly = true;
     submit.textContent = "Finish handoff";
   }
