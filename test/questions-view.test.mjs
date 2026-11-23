@@ -5705,6 +5705,91 @@ for (const editor of ["focused role input", "unfocused role draft"]) test(
   },
 );
 
+for (const scenario of [
+  "visible recorded answer", "collapsed recorded answer", "hidden recorded answer",
+  "hidden edited answer", "focused editable answer", "pending recorded handoff",
+]) test(`Inbox refresh ${scenario.endsWith("recorded answer") ? "continues with" : "pauses for"} a ${scenario} in embedded Projects`, async t => {
+  const recorded = !["hidden edited answer", "focused editable answer"].includes(scenario);
+  const pending = scenario === "pending recorded handoff";
+  const claimStarted = Promise.withResolvers(), allowClaim = Promise.withResolvers();
+  const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: recorded
+    ? [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\nyes" }] : [] };
+  issue.commentCount = issue.comments.length;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    strip: true, roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+    decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => recorded
+      ? { answer: "yes", content: decisionFingerprint(issue), deliveryStarted: true } : { answer: null },
+    holdDecisionClaim: pending ? () => { claimStarted.resolve(); return allowClaim.promise; } : undefined,
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  let handoff;
+  try {
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const frame = v.workspace.querySelector("iframe");
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    project.open = true;
+    project.emit("toggle");
+    await settle();
+    await findControl(project, "Review decision").onclick();
+    const field = project.querySelector("textarea");
+    assert.ok(field);
+    assert.equal(Boolean(field.readOnly), recorded);
+    assert.equal(field.value, recorded ? "yes" : "");
+    if (scenario === "hidden edited answer") field.value = "no";
+    if (scenario === "focused editable answer") document.activeElement = field;
+    if (pending) {
+      const finish = findControl(project, "Finish handoff");
+      handoff = finish.onclick();
+      await claimStarted.promise;
+      assert.equal(finish.dataset.actionPending, "true");
+    }
+    if (scenario.startsWith("collapsed")) {
+      project.open = false;
+      project.emit("toggle");
+    }
+    if (scenario.startsWith("hidden")) toggle.onclick();
+    assert.ok(panel.contains(field));
+
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    const pause = () => findControl(v.content, "Refresh and discard unsent edits").parent;
+    assert.equal(inboxName(), "Fixture thread");
+    v.updateWorker({ title: "Renamed worker" });
+    v.advance(2, false);
+    inboxStream.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+    }) });
+    await v.tick(500);
+    if (!recorded || pending) {
+      assert.equal(pause().hidden, false);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.ok(panel.contains(field));
+      if (scenario === "focused editable answer") assert.equal(document.activeElement, field);
+      if (scenario === "hidden edited answer") assert.equal(field.value, "no");
+      if (pending) {
+        allowClaim.resolve();
+        await handoff;
+      } else {
+        field.value = "";
+        document.activeElement = null;
+        v.events.get("input")?.();
+      }
+      await v.tick(500);
+    }
+    assert.equal(pause().hidden, true);
+    assert.equal(inboxName(), "Renamed worker");
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  } finally {
+    allowClaim.resolve();
+    await handoff;
+    document.activeElement = null;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
 test("embedded role actions require reselection when the selected thread disappears", async t => {
   const v = await mountShellList(t, "#projects/project", null, { strip: true, trackRoles: true });
   const panel = v.elements.get("#desk-projects");
