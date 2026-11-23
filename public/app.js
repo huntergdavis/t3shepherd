@@ -221,7 +221,7 @@ function syncEmbeddedShell() {
     if (!snapshot && sequence <= embeddedProjectsSequence) return;
     ++nextBoundaryRead;
     stripRefresh.get("projects")?.cancel();
-    embeddedProjects?.suspend();
+    embeddedProjects?.suspend({ keepMemorySearch: true });
     invalidateNativeQuestions();
     clearTimeout(embeddedShellTimer);
     embeddedShellTimer = setTimeout(() => stripRefresh.get("projects")?.request(), 500);
@@ -2239,7 +2239,11 @@ function projects(selected, target = content) {
     updateDisk();
     let loaded = false, controller, questionControls, loading;
     const projectVisible = () => visible() && project.open && target.contains(project);
-    function suspend() { controller?.abort(); controller = null; }
+    function suspend({ keepMemorySearch = false } = {}) {
+      controller?.abort();
+      controller = null;
+      if (!keepMemorySearch) projectSearch.cancel();
+    }
     function loadProject() {
       if (!projectVisible()) { suspend(); return; }
       if (controller) return loading;
@@ -2261,7 +2265,11 @@ function projects(selected, target = content) {
     const projectAliases = () => [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
       p.repositoryIdentity?.name].filter(value => typeof value === "string" && value.trim()))];
     let aliases = projectAliases();
-    const memoryResults = memorySearch(projectMemory, () => aliases);
+    const projectSearch = memorySearch(projectMemory, () => aliases,
+      () => projectVisible() && projectMemory.open && pageActive && document.visibilityState !== "hidden");
+    projectMemory.addEventListener("toggle", () => {
+      if (!projectMemory.open) projectSearch.cancel();
+    });
     const threadSummary = tag("p", "", "meta");
     agents.append(threadSummary, row(link("Inbox — all threads", h("inbox"))));
     const roleRows = tag("div");
@@ -2584,7 +2592,8 @@ function projects(selected, target = content) {
         const nextAliases = projectAliases();
         if (JSON.stringify(aliases) !== JSON.stringify(nextAliases)) {
           aliases = nextAliases;
-          memoryResults.replaceChildren();
+          projectSearch.cancel();
+          projectSearch.results.replaceChildren();
         }
         renderThreads();
         renderRoleRows();
@@ -2627,7 +2636,7 @@ function projects(selected, target = content) {
     placeOrderedItems(group, [...ids].map(id => records.get(id).project));
   }
   reconcileProjects(state.projects);
-  function suspend() { for (const item of records.values()) item.suspend(); }
+  function suspend(options) { for (const item of records.values()) item.suspend(options); }
   let projectsOpen = group.open;
   if (embedded) group.addEventListener("toggle", () => {
     if (group.open === projectsOpen) return;
@@ -2736,27 +2745,34 @@ function workspace(id, hideDesk = true) {
   content.hidden = hideDesk;
   workspacePanel.hidden = false;
 }
-const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
+const memory = (op, body = {}, signal) => api("/desk/api/memory/" + op, body, signal);
 let unattributedSessions;
 
-function memorySearch(container, projectAliases = null) {
+function memorySearch(container, projectAliases = null, visible = () => true) {
   const generation = version;
-  let searchVersion = 0;
+  let flight;
   const search = input("Search historical sessions"),
     results = tag("section");
   container.append(row(search, action("Search", run)), results);
   search.onkeydown = (e) => {
     if (e.key === "Enter") run().catch((err) => feedback(err.message));
   };
+  function cancel() {
+    flight?.abort();
+    flight = null;
+  }
   async function run() {
+    if (!visible()) return;
+    cancel();
+    const { signal } = flight = new AbortController();
     const body = { query: search.value, limit: 20 };
-    const aliases = projectAliases?.(), attempt = ++searchVersion;
-    const current = () => generation === version && attempt === searchVersion && aliases === projectAliases?.();
+    const aliases = projectAliases?.();
+    const current = () => !signal.aborted && generation === version && visible() && aliases === projectAliases?.();
     let responses;
     try {
       responses = aliases
-        ? await Promise.all(aliases.map((project) => memory("search", { ...body, project })))
-        : [await memory("search", body)];
+        ? await Promise.all(aliases.map((project) => memory("search", { ...body, project }, signal)))
+        : [await memory("search", body, signal)];
     } catch (error) {
       if (!current()) return;
       const failure = tag("p", "Memory search failed: " + error.message);
@@ -2798,11 +2814,11 @@ function memorySearch(container, projectAliases = null) {
       results.append(row(link(label, h("memory"))));
     }
   }
-  return results;
+  return { results, cancel };
 }
 
 async function memoryView(id, generation) {
-  const results = memorySearch(content);
+  const { results } = memorySearch(content);
   if (id && !id.startsWith("page-")) {
     const data = await memory("passage", { chunk_id: Number(id) });
     if (generation !== version) return;

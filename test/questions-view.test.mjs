@@ -1107,7 +1107,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
   t.mock.method(globalThis, "fetch", async (path, options) => {
     reads++;
     if (path.startsWith("/desk/api/memory/") && recall) {
-      const result = recall(path, JSON.parse(options.body));
+      const result = await recall(path, JSON.parse(options.body), options.signal);
       return result instanceof Response ? result : Response.json(result);
     }
     if (path === "/api/auth/websocket-ticket/rpc") {
@@ -6332,6 +6332,89 @@ test("collapsing the nested Projects group cancels its stream and prevents child
   assert.ok(v.sockets.flatMap(socket => socket.sent).length > before);
   v.elements.get("#projects-toggle").onclick();
 });
+
+for (const event of ["Projects toggle", "document hidden", "Memory accordion", "reopen before reply", "hide after count starts", "shell update", "none"]) test(
+  `project Memory search ${event === "none" ? "publishes visible results and caches the count"
+    : event === "shell update" ? "continues through an unrelated shell update" : "fences continuation on " + event}`,
+  async t => {
+    const searches = Promise.withResolvers(), count = Promise.withResolvers();
+    const requests = [];
+    let held = true;
+    const hit = { chunk_id: 1, citation: "Fixture Memory citation", text: "Fixture Memory result" };
+    const v = await mountShellList(t, "#projects/project", (path, body, signal) => {
+      requests.push({ path, body, signal });
+      if (path.endsWith("/projects")) return count.promise;
+      return held ? searches.promise : { hits: [hit] };
+    }, { strip: true });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    const counts = () => requests.filter(r => r.path.endsWith("/projects")).length;
+    const staysVisible = event === "none" || event === "shell update";
+    let flight;
+    try {
+      await v.tick(0);
+      const memory = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:memory");
+      const field = memory.querySelector("input");
+      const frame = v.workspace.querySelector("iframe");
+      field.value = "My search";
+      flight = findControl(memory, "Search").onclick();
+      assert.equal(requests.length, 3);
+      assert.ok(requests.every(r => r.body.query === "My search" && typeof r.body.project === "string"));
+      const setHidden = hidden => {
+        document.visibilityState = hidden ? "hidden" : "visible";
+        v.events.get("visibilitychange")();
+      };
+      if (event === "Projects toggle" || event === "reopen before reply") toggle.onclick();
+      if (event === "reopen before reply") toggle.onclick();
+      if (event === "document hidden") setHidden(true);
+      if (event === "Memory accordion") { memory.open = false; memory.emit("toggle"); }
+      if (event === "shell update") {
+        v.updateWorker({ title: "Renamed worker" });
+        v.advance(2, false);
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        await v.tick(500);
+        await v.tick(0);
+        assert.match(v.text(panel), /Renamed worker/);
+        assert.ok(requests.slice(0, 3).every(r => !r.signal.aborted));
+      }
+      searches.resolve({ hits: [hit] });
+      await settle();
+      if (event === "hide after count starts") {
+        assert.equal(counts(), 1);
+        setHidden(true);
+      }
+      count.resolve({ projects: [{ project: null, sessions: 7 }] });
+      await flight;
+      if (staysVisible) {
+        assert.equal(counts(), 1);
+        assert.match(v.text(memory), /Fixture Memory result.*7 sessions with no project/);
+      } else {
+        assert.equal(counts(), event === "hide after count starts" ? 1 : 0);
+        assert.doesNotMatch(v.text(memory), /Fixture Memory result|7 sessions with no project/);
+        if (event !== "hide after count starts")
+          assert.ok(requests.slice(0, 3).every(r => r.signal.aborted));
+      }
+      if (panel.hidden) toggle.onclick();
+      if (document.visibilityState === "hidden") {
+        setHidden(false);
+        await v.tick(0);
+      }
+      if (!memory.open) { memory.open = true; memory.emit("toggle"); }
+      assert.equal(memory.querySelector("input"), field);
+      assert.equal(field.value, "My search");
+      held = false;
+      await findControl(memory, "Search").onclick();
+      assert.match(v.text(memory), /Fixture Memory result.*7 sessions with no project/);
+      assert.equal(counts(), 1);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      searches.resolve({ hits: [] });
+      count.resolve({ projects: [] });
+      await flight;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
 
 test("same project metadata update refreshes Memory aliases, workspace disk, and repository destinations in place", async t => {
   const requests = [];
