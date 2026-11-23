@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { createConnection } from "node:net";
@@ -62,6 +62,45 @@ function authorized(dispatch) {
     return refusal ? { outcome: refusal } : dispatch(command, context);
   };
 }
+
+test("the approval registry refuses a missing file, a symlink and a replacement after reading roles", t => {
+  const directory = mkdtempSync(join(process.cwd(), ".approval-role-file-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const path = join(directory, "roles ? # %.db");
+  const other = join(directory, "other.db");
+  const registry = approvalRoleRegistry(path);
+  let claims = 0;
+  const claim = () => ++claims;
+  const createRegistry = filename => {
+    const db = new DatabaseSync(filename);
+    try {
+      db.exec(`
+        CREATE TABLE bindings(environment_id TEXT, project TEXT, role TEXT, thread TEXT, approval_authority INTEGER, until TEXT);
+        INSERT INTO bindings VALUES ('fixture', 'home', 'Approvals', 'approver', 1, NULL);
+      `);
+    } finally {
+      db.close();
+    }
+  };
+
+  assert.throws(() => registry.withClaimRoles("fixture", claim), { code: "ENOENT" });
+  assert.equal(existsSync(path), false);
+  createRegistry(other);
+  symlinkSync(other, path);
+  assert.throws(() => registry.withClaimRoles("fixture", claim), /registry file changed/);
+  rmSync(path);
+  createRegistry(path);
+  assert.equal(registry.readRoles("fixture")[0].thread, "approver");
+  assert.equal(registry.withClaimRoles("fixture", claim), 1);
+  renameSync(path, join(directory, "original.db"));
+  assert.throws(() => registry.withClaimRoles("fixture", claim), { code: "ENOENT" });
+  assert.equal(existsSync(path), false);
+
+  renameSync(other, path);
+  assert.throws(() => registry.withClaimRoles("fixture", claim), /registry file changed/);
+  assert.throws(() => registry.readRoles("fixture"), /registry file changed/);
+  assert.equal(claims, 1);
+});
 
 test("conditional transport receives the exact observed decision context", async t => {
   const db = new DatabaseSync(":memory:");
