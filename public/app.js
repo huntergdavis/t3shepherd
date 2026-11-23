@@ -1985,7 +1985,6 @@ function startStatusPolling(generation, view, update = () => {}) {
       update(next);
     } catch (error) {
       if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view) {
-        if (handleDeskAccessLoss(error)) return;
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
         ++nextBoundaryRead;
