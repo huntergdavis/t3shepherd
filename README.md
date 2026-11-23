@@ -25,6 +25,19 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 | `T3_CODEX_SESSIONS`, `T3_CLAUDE_PROJECTS`, `T3_PI_SESSIONS` | Optional native transcript roots for their respective providers |
 | `T3_OPENCODE_DB` | OpenCode source database opened read-only, defaults to `~/.local/share/opencode/opencode.db` |
 
+### OpenCode Go allowance
+
+```sh
+node scripts/opencode-go-usage.mjs
+node scripts/opencode-go-usage.mjs --json
+```
+
+The command reads the rolling 5-hour, weekly, and monthly allowance and reset times for the configured Go account. The owner desk's Providers panel uses the same read and checks it once a minute while visible. These figures apply to the shared Go allowance, without project-level attribution.
+
+Set `OPENCODE_GO_API_KEY` or point `OPENCODE_GO_API_KEY_FILE` to a private key file to select a specific account. Otherwise the reader looks for an `opencode-go` API-key entry in OpenCode's auth store, then in Pi's auth store. The desk reads credentials on the server. Supply a resolved API key when Pi uses a command, environment reference, or escape in [its credential configuration](https://github.com/badlogic/pi-mono/blob/6215bf0511f2142baa8c5b9637e07c9be953796c/packages/coding-agent/src/core/resolve-config-value.ts#L137-L145).
+
+The [Go allowance calculation](https://github.com/anomalyco/opencode/blob/9f8db119fcbd4999379129ac7734375ac23460fb/packages/console/core/src/subscription.ts#L74-L151) reports numeric percentage points. The [usage handler](https://github.com/anomalyco/opencode/blob/9f8db119fcbd4999379129ac7734375ac23460fb/packages/console/app/src/routes/zen/go/v1/usage.ts) formats the reset as an ISO 8601 UTC timestamp. A read-only HTTP 200 from `GET https://opencode.ai/inference/go/v1/usage` on 2026-11-23 at 15:58 UTC confirmed all three windows use that shape, with millisecond precision and a `Z` suffix. The [test fixture](test/fixtures/opencode-go-usage.json) uses synthetic percentages and timestamps in the observed shape.
+
 ## Use the pilot
 
 - **Inbox** sends to the selected role/thread and queues a message in a busy thread. Open recent messages for the actual exchange. Native approval requests link to the T3 workspace.

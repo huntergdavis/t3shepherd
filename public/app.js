@@ -102,6 +102,7 @@ const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
 const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
+let legacyGoRefresh;
 let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
 let embeddedProjectsSequence;
 
@@ -174,15 +175,17 @@ function setPanel(key, open, hasFreshBootstrap = false) {
         if (!read || authority < verifiedDeskRead) return;
         if (result?.environment?.environmentId !== environmentId) {
           verifyPanelEnvironment();
-        } else read(result);
+        } else read.config(result);
       },
       failed(error) {
         if (!read || authority < verifiedDeskRead) return;
         if (error.status === 401 && handleDeskAccessLoss(error)) return;
-        read(null);
+        read.config(null);
       },
     }));
+    if (read) stripRefresh.set("opencode-go", createGoRefresh(visible, environmentId, read.go));
   }
+  if (key === "providers") stripRefresh.get("opencode-go")?.visibilityChanged();
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
   else poll?.visibilityChanged();
@@ -229,6 +232,7 @@ function syncEmbeddedShell() {
 }
 function syncStripVisibility() {
   compactHostRefresh?.visibilityChanged();
+  legacyGoRefresh?.visibilityChanged();
   for (const poll of stripRefresh.values()) poll.visibilityChanged();
   if (!compactHostVisible()) embeddedProjects?.suspend();
   syncEmbeddedShell();
@@ -2097,6 +2101,26 @@ function startStatusPolling(generation, view, update = () => {}) {
   }, 15000);
   hostTimer?.unref?.();
 }
+function createGoRefresh(visible, environmentId, publish) {
+  let authority;
+  return createHostRefresh({
+    visible,
+    read(signal) {
+      authority = ++deskReadOrder;
+      return api("/desk/api/opencode-go-usage", undefined, signal);
+    },
+    publish(result) {
+      if (authority < verifiedDeskRead) return;
+      if (result?.environmentId !== environmentId) verifyPanelEnvironment();
+      else publish(result.usage);
+    },
+    failed(error) {
+      if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
+      publish({ unavailable: "Could not refresh OpenCode Go usage." });
+    },
+  });
+}
+
 function legacyProjectPanels(usageNodes) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
@@ -2122,9 +2146,14 @@ function legacyProjectPanels(usageNodes) {
   const render = providerRenderer(providers);
   const environmentId = state.env.environmentId;
   rpc("server.getConfig", {}).then(config => {
-    if (generation === version) render(config?.environment?.environmentId === environmentId ? config : null);
-  }).catch(() => { if (generation === version) render(null); });
+    if (generation === version) render.config(config?.environment?.environmentId === environmentId ? config : null);
+  }).catch(() => { if (generation === version) render.config(null); });
   content.append(providers);
+  const poll = createGoRefresh(() => pageActive && document.visibilityState !== "hidden" &&
+    generation === version && content.contains(providers) && providers.open, environmentId, render.go);
+  legacyGoRefresh = poll;
+  providers.addEventListener("toggle", poll.visibilityChanged);
+  poll.visibilityChanged();
 }
 
 function providerRenderer(target) {
@@ -2137,36 +2166,58 @@ function providerRenderer(target) {
     providerGrid.append(box);
   }
   target.append(providerGrid);
-  return config => {
-    for (const [name, box] of providerBoxes) {
-      const matches = (config?.providers || []).filter((p) => {
-        const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
-        const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
-        return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
-      });
-      const children = [tag("h3", name)];
-      for (const provider of matches) {
-        const usage = provider.usageLimits;
-        children.push(tag("strong", provider.displayName || provider.instanceId));
-        children.push(tag("p", "Usage is reported for this provider account or instance; project attribution is unavailable.", "meta"));
-        if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
-        children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
-        children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
-        if (usage.zeroSpendCap) children.push(tag("p", "Monthly spend cap: $0"));
-        const genericOpenCode = name === "OpenCode Go" && !/opencode.*go|go.*opencode/i.test([provider.instanceId, provider.driver, provider.displayName].filter(Boolean).join(" "));
-        const windows = (usage.windows || []).filter((window) => !genericOpenCode || /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
-        for (const window of windows) {
-          const scope = [window.modelIds?.length ? "models: " + window.modelIds.join(", ") : "", window.providerIds?.length ? "providers: " + window.providerIds.join(", ") : ""].filter(Boolean).join(" · ");
-          children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + window.resetsAt : "") + (scope ? " · " + scope : " · scope not specified")));
-        }
-        if (!windows.some((window) => window.windowDurationMins === 60))
-          children.push(tag("p", "Hourly usage not reported.", "meta"));
-        for (const [kind, label] of [["weekly", "Weekly"], ["monthly", "Monthly"]])
-          if (!windows.some((window) => window.kind === kind)) children.push(tag("p", label + " usage not reported.", "meta"));
+  let config, goUsage;
+  function render(name, box) {
+    const children = [tag("h3", name)];
+    if (name === "OpenCode Go" && goUsage?.windows) {
+      children.push(tag("p", "Shared allowance for the desk host’s Go account", "meta"));
+      for (const [kind, label] of [["rolling", "Rolling 5-hour"], ["weekly", "Weekly"], ["monthly", "Monthly"]]) {
+        const window = goUsage.windows[kind];
+        children.push(tag("p", window ? label + ": " + window.usedPercent + "% used · " +
+          Number(window.remainingPercent.toFixed(2)) + "% left" + (window.resetsAt
+            ? " · resets " + new Date(window.resetsAt).toLocaleString()
+            : " · reset time unavailable") : label + " usage unavailable.", window ? "" : "muted"));
       }
-      if (!matches.length) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
-      box.replaceChildren(...children);
+      children.push(tag("p", "Checked " + new Date(goUsage.checkedAt).toLocaleString(), "meta"));
     }
+    const matches = (config?.providers || []).filter((p) => {
+      const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
+      const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
+      return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
+    });
+    for (const provider of matches) {
+      const usage = provider.usageLimits;
+      children.push(tag("strong", provider.displayName || provider.instanceId));
+      children.push(tag("p", "Usage is reported for this provider account or instance; project attribution is unavailable.", "meta"));
+      if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
+      children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
+      children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
+      if (usage.zeroSpendCap) children.push(tag("p", "Monthly spend cap: $0"));
+      const genericOpenCode = name === "OpenCode Go" && !/opencode.*go|go.*opencode/i.test([provider.instanceId, provider.driver, provider.displayName].filter(Boolean).join(" "));
+      const windows = (usage.windows || []).filter((window) => !genericOpenCode || /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
+      for (const window of windows) {
+        const scope = [window.modelIds?.length ? "models: " + window.modelIds.join(", ") : "", window.providerIds?.length ? "providers: " + window.providerIds.join(", ") : ""].filter(Boolean).join(" · ");
+        children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + window.resetsAt : "") + (scope ? " · " + scope : " · scope not specified")));
+      }
+      if (!windows.some((window) => window.windowDurationMins === 60))
+        children.push(tag("p", "Hourly usage not reported.", "meta"));
+      for (const [kind, label] of [["weekly", "Weekly"], ["monthly", "Monthly"]])
+        if (!windows.some((window) => window.kind === kind)) children.push(tag("p", label + " usage not reported.", "meta"));
+    }
+    if (name === "OpenCode Go" && goUsage?.unavailable)
+      children.push(tag("p", goUsage.unavailable, "muted"));
+    else if (children.length === 1) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
+    box.replaceChildren(...children);
+  }
+  return {
+    config(next) {
+      config = next;
+      for (const [name, box] of providerBoxes) render(name, box);
+    },
+    go(next) {
+      goUsage = next;
+      render("OpenCode Go", providerBoxes.get("OpenCode Go"));
+    },
   };
 }
 
@@ -3064,6 +3115,8 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
   const generation = ++version;
+  legacyGoRefresh?.stop();
+  legacyGoRefresh = null;
   if (snapshot === undefined) pendingDirectGeneration = generation;
   let directTicket = snapshot === undefined ? beginBoundaryRead(controller?.signal) : null;
   const read = controller && { controller, ticket: directTicket };

@@ -271,6 +271,8 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       T3_URL: "http://127.0.0.1:" + upstream.address().port,
       PORT: String(port),
       DESK_DATA: dir,
+      OPENCODE_GO_API_KEY: "",
+      OPENCODE_GO_API_KEY_FILE: path.join(dir, "missing-go-key"),
     },
     stdio: "ignore",
   });
@@ -315,6 +317,16 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
         body: JSON.stringify({ role, thread, project: "p", expectedEnvironmentId, ...(ifVacant === undefined ? {} : { ifVacant }) }),
       });
     }
+    const usageUrl = origin + "/desk/api/opencode-go-usage";
+    assert.equal((await fetch(usageUrl)).status, 401);
+    assert.equal((await fetch(usageUrl, { headers: { cookie: "reader" } })).status, 403);
+    const usageResponse = await fetch(usageUrl, { headers: { cookie: "paired" } });
+    assert.equal(usageResponse.status, 200);
+    assert.equal(usageResponse.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await usageResponse.json(), {
+      environmentId: envId,
+      usage: { unavailable: "Could not read the configured OpenCode Go key." },
+    });
     assert.equal(
       (await bind("Coordinator", "original", "http://other.invalid")).status,
       403,

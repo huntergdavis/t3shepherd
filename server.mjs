@@ -9,6 +9,7 @@ import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
+import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
@@ -187,6 +188,8 @@ async function readT3Shell(cookie, environmentId, threadId) {
 }
 const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
 
+const openCodeGoUsage = cachedOpenCodeGoUsage();
+
 async function api(req, res, route) {
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const auth = await fetch(new URL("/api/auth/session", t3), {
@@ -201,6 +204,14 @@ async function api(req, res, route) {
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   if (!(session.permissions || []).includes("access:write"))
     fail(403, "An owner desk session is required.");
+  if (route === "opencode-go-usage" && req.method === "GET") {
+    const { environmentId } = await descriptor(true);
+    const usage = await openCodeGoUsage();
+    if ((await descriptor(true)).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the usage read. Retry.");
+    res.setHeader("cache-control", "no-store");
+    return json(res, { environmentId, usage });
+  }
   if (["status", "bootstrap"].includes(route) && req.method === "GET") {
     const desk = {
       roles: [],

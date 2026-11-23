@@ -1083,7 +1083,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1118,6 +1118,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return Response.json({ ticket: "fixture" });
     }
     if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
+    if (path === "/desk/api/opencode-go-usage")
+      return getGoUsage ? getGoUsage(options?.signal) : Response.json({ environmentId, usage: {} });
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); const input = JSON.parse(options.body), previousVersion = decisionVersion++, priorStarted = decisionStarted || Boolean(getDecisionReservation?.()?.deliveryStarted), priorPending = decisionPending; decisionMarkerSeen ||= input.markerObserved; decisionPending = true; return Response.json(getDecisionClaim?.(input) ?? { lease: "fixture", priorStarted, priorPending, previousVersion, claimVersion: decisionVersion, markerSeen: decisionMarkerSeen }); }
     if (path === "/desk/api/decision/observe" && decisionFixture) { onDecisionObserve?.(); decisionMarkerSeen = true; decisionPending = false; return Response.json({ observed: true }); }
@@ -7479,4 +7481,101 @@ test("embedded Projects follows a shell prepend and reorder without detaching a 
   assert.equal(frame.srcAssignments.length, 1);
   document.activeElement = null;
   v.elements.get("#projects-toggle").onclick();
+});
+
+test("OpenCode Go usage updates only the visible Providers card and keeps the T3 iframe", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#inbox", null, {
+    strip: true,
+    getGoUsage() {
+      reads++;
+      return Response.json({
+        environmentId: "fixture",
+        usage: {
+          checkedAt: "2026-11-23T12:00:00Z",
+          windows: { weekly: { usedPercent: reads, remainingPercent: 100 - reads, resetsAt: "2026-11-30T00:00:00Z" } },
+        },
+      });
+    },
+  });
+  const frame = v.workspace.querySelector("iframe");
+  const toggle = v.elements.get("#providers-toggle");
+  const panel = v.elements.get("#desk-providers");
+  assert.equal(reads, 0);
+  toggle.onclick();
+  try {
+    await v.tick(0);
+    assert.equal(reads, 1);
+    assert.match(v.text(panel), /Weekly: 1% used · 99% left/);
+    assert.match(v.text(panel), /Rolling 5-hour usage unavailable/);
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    await v.tick(60_000);
+    assert.equal(reads, 2);
+    assert.match(v.text(panel), /Weekly: 2% used · 98% left/);
+  } finally {
+    toggle.onclick();
+  }
+  await v.tick(60_000);
+  assert.equal(reads, 2);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+});
+
+test("legacy Providers reads OpenCode Go usage only while open and visible", async t => {
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: () => '{"providers":false}', setItem() {} },
+  });
+  t.after(() => {
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage);
+    else delete globalThis.localStorage;
+  });
+  let reads = 0;
+  const held = Promise.withResolvers();
+  let pendingSignal;
+  const v = await mountShellList(t, "#providers", null, {
+    getGoUsage(signal) {
+      reads++;
+      const response = () => Response.json({
+        environmentId: "fixture",
+        usage: { checkedAt: "2026-11-23T12:00:00Z", windows: {
+          weekly: { usedPercent: reads, remainingPercent: 100 - reads },
+        } },
+      });
+      if (reads !== 3) return response();
+      pendingSignal = signal;
+      return held.promise.then(response);
+    },
+  });
+  const panel = v.content.querySelector("#providers-panel");
+  assert.equal(panel.open, false);
+  await v.tick(60_000);
+  assert.equal(reads, 0);
+
+  panel.open = true;
+  panel.emit("toggle");
+  await v.tick(0);
+  assert.match(v.text(panel), /Weekly: 1% used/);
+  await v.tick(59_999);
+  assert.equal(reads, 1);
+  await v.tick(1);
+  assert.match(v.text(panel), /Weekly: 2% used/);
+  await v.tick(60_000);
+  assert.equal(reads, 3);
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  assert.equal(pendingSignal.aborted, true);
+  held.resolve();
+  await v.tick(60_000);
+  assert.equal(reads, 3);
+  assert.match(v.text(panel), /Weekly: 2% used/);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(0);
+  assert.match(v.text(panel), /Weekly: 4% used/);
+
+  panel.open = false;
+  panel.emit("toggle");
+  await v.tick(60_000);
+  assert.equal(reads, 4);
 });
