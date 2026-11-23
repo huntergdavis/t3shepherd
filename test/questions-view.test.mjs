@@ -2003,6 +2003,65 @@ for (const route of ["", "#workspace", "#projects/project", "#providers", "#ques
   },
 );
 
+for (const start of ["#projects", "#play", "#inbox"])
+for (const lateDenial of [false, true]) test(
+  `Inbox navigation resumes once after a hidden persisted restore from ${start === "#inbox" ? "Play visited from Inbox" : start} (late ${lateDenial ? "denial" : "success"})`,
+  async t => {
+    const held = Promise.withResolvers();
+    let reads = 0, hold = false, originalSignal, navigation;
+    const v = await mountShellList(t, start, undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        reads++;
+        if (hold) { hold = false; originalSignal = signal; return held.promise; }
+      },
+    });
+    try {
+      if (start === "#inbox") {
+        v.href.hash = "#play";
+        await v.refresh();
+      }
+      await v.tick(0);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      const before = reads;
+      v.href.hash = "#inbox";
+      hold = true;
+      navigation = v.refresh();
+      await settle();
+      assert.equal(reads, before + 1);
+      v.events.get("pagehide")({ persisted: true });
+      document.visibilityState = "hidden";
+      v.events.get("visibilitychange")();
+      held.resolve(lateDenial ? Response.json({ error: "Canceled navigation" }, { status: 403 }) : undefined);
+      await navigation;
+      await settle();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, before + 1);
+      assert.equal(v.content.querySelector("ol"), null);
+      assert.doesNotMatch(v.text(), /Owner desk access required/);
+      document.visibilityState = "visible";
+      v.events.get("visibilitychange")();
+      await settle();
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(reads, before + 2);
+      assert.equal(originalSignal.aborted, true);
+      assert.equal(v.content.hidden, false);
+      assert.equal(v.content.querySelector("h1").textContent, "Inbox");
+      assert.match(v.text(v.content.querySelector("ol")), /Fixture thread/);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      held.resolve();
+      await navigation;
+      const panel = v.elements.get("#desk-projects");
+      if (!panel.hidden) v.elements.get("#projects-toggle").onclick();
+    }
+  },
+);
+
 test("legacy Projects resumes status polling after a hidden persisted restore", async t => {
   let statusReads = 0;
   const v = await mountShellList(t, "#projects/project", null, {

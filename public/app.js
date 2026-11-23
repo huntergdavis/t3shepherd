@@ -2929,8 +2929,12 @@ function usesLegacyShell(view) {
   return isShellView(view) && !usesEmbeddedPanels(view);
 }
 
+function hasMountedLegacyShell() {
+  return shellPause && content.contains(shellPause) && usesLegacyShell(scope()[0]);
+}
+
 function shellViewVisible() {
-  return pageActive && document.visibilityState !== "hidden" && shellPause && usesLegacyShell(scope()[0]);
+  return pageActive && document.visibilityState !== "hidden" && hasMountedLegacyShell();
 }
 
 function suspendDirectBootstrap(defer) {
@@ -2953,7 +2957,7 @@ function syncDeskVisibility() {
     invalidateNativeQuestions();
   } else if (deferredBootstrap) {
     void refresh();
-  } else if (legacyShell && state && shellPause && !directBootstrap) {
+  } else if (state && hasMountedLegacyShell() && !directBootstrap) {
     shellBoundaryCheckNeeded = true;
     startShellUpdates(version);
   }
@@ -3037,7 +3041,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     deferredBootstrap = true;
     return;
   }
-  const recoveringInitialBootstrap = deferredBootstrap && !state;
+  const recoveringDeferredBootstrap = deferredBootstrap;
   deferredBootstrap = false;
   directBootstrap?.controller.abort();
   const controller = snapshot === undefined && visibilityManaged ? new AbortController() : null;
@@ -3164,7 +3168,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
       openPanels.add(view === "providers" ? "providers" : "projects");
       if (view === "questions") history.replaceState(history.state, "", h("projects", id));
     }
-    for (const key of openPanels) setPanel(key, true, recoveringInitialBootstrap);
+    for (const key of openPanels) setPanel(key, true, recoveringDeferredBootstrap);
     content.replaceChildren();
     if (panelRoute) {
       shellPause = shellRefreshButton = null;
@@ -3289,8 +3293,8 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
 window.addEventListener("hashchange", () => refresh());
 window.addEventListener("pagehide", () => {
   pageActive = false;
-  // pagehide can precede visibilitychange, before a shell exists to resume.
-  suspendDirectBootstrap(!state);
+  // The preceding screen can have state without a shell that can resume this route.
+  suspendDirectBootstrap(!state || !hasMountedLegacyShell());
   syncStripVisibility();
   ++pageLifecycleEpoch;
   ++nextBoundaryRead;
