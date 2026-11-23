@@ -5519,6 +5519,94 @@ test("embedded Projects keeps a role draft and iframe while reconciling a shell 
   assert.equal(projectPanel.hidden, true);
 });
 
+for (const editor of ["idle", "focused", "unsent draft"]) test(
+  `Inbox consumes a shell rename already applied by Projects with an ${editor} editor`,
+  async t => {
+    let bootstraps = 0;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true, holdBootstrap() { bootstraps++; },
+    });
+    const streams = () => v.sockets.filter(s => !s.closed && s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const emit = (socket, item) => socket.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [item],
+    }) });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      const [inboxStream] = streams(), frame = v.workspace.querySelector("iframe");
+      toggle.onclick();
+      await v.tick(0);
+      const projectsStream = streams().find(s => s !== inboxStream);
+      assert.ok(projectsStream);
+      const name = () => v.content.querySelector("ol").querySelector("strong").textContent;
+      const recipient = () => v.content.querySelector("select").querySelector("option").textContent;
+      const draft = v.content.querySelector("textarea");
+      if (editor === "focused") document.activeElement = draft;
+      if (editor === "unsent draft") draft.value = "Unsent Inbox draft";
+      assert.equal(name(), "Fixture thread");
+      v.updateWorker({ title: "Renamed worker" });
+      v.advance(2, false);
+      const update = { kind: "thread.updated", sequence: 2 };
+      emit(projectsStream, update);
+      await v.tick(500);
+      await v.tick(0);
+      assert.match(v.text(panel), /Renamed worker/);
+      assert.equal(name(), "Fixture thread");
+      const beforeInbox = bootstraps;
+      emit(inboxStream, update);
+      await v.tick(500);
+      assert.equal(bootstraps, beforeInbox + 1);
+      await v.tick(0);
+      if (editor !== "idle") {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, editor === "unsent draft" ? "Unsent Inbox draft" : "");
+        if (editor === "focused") assert.equal(document.activeElement, draft);
+        assert.equal(name(), "Fixture thread");
+        const pause = findControl(v.content, "Refresh and discard unsent edits");
+        assert.equal(pause.parent.hidden, false);
+        draft.value = "";
+        document.activeElement = null;
+        v.events.get("input")?.();
+        await v.tick(500);
+      }
+      assert.equal(name(), "Renamed worker");
+      assert.match(recipient(), /Renamed worker/);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      if (editor === "idle") {
+        const [currentInbox] = streams();
+        const sameSequence = { kind: "snapshot", snapshot: { snapshotSequence: 2 } };
+        const settledEditor = v.content.querySelector("textarea");
+        const beforeReconnect = bootstraps;
+        emit(currentInbox, sameSequence);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeReconnect + 1);
+        assert.equal(v.content.querySelector("textarea"), settledEditor);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        settledEditor.value = "Old environment draft";
+        document.activeElement = settledEditor;
+        v.switchEnvironment("other-environment");
+        v.updateWorker({ title: "Other environment worker" });
+        const priorStreams = new Set(streams());
+        currentInbox.onclose();
+        await v.tick(1000);
+        const reconnectedInbox = streams().find(s => !priorStreams.has(s));
+        assert.ok(reconnectedInbox);
+        emit(reconnectedInbox, sameSequence);
+        await v.tick(500);
+        assert.equal(name(), "Other environment worker");
+        assert.match(recipient(), /Other environment worker/);
+        assert.notEqual(v.content.querySelector("textarea"), settledEditor);
+        const replacement = v.workspace.querySelector("iframe");
+        assert.ok(replacement && replacement !== frame);
+        assert.equal(replacement.srcAssignments.length, 1);
+      }
+    } finally {
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
 test("embedded role actions require reselection when the selected thread disappears", async t => {
   const v = await mountShellList(t, "#projects/project", null, { strip: true, trackRoles: true });
   const panel = v.elements.get("#desk-projects");

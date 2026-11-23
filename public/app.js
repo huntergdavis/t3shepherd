@@ -103,6 +103,7 @@ const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
 let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
+let embeddedProjectsSequence;
 
 function closePanelPicker(returnFocus = false) {
   if (!panelsPopover || panelsPopover.hidden) return;
@@ -215,7 +216,7 @@ function syncEmbeddedShell() {
     return;
   }
   stopEmbeddedShell ??= subscribeShell((sequence, snapshot) => {
-    if (!snapshot && sequence <= state?.sequence) return;
+    if (!snapshot && sequence <= embeddedProjectsSequence) return;
     ++nextBoundaryRead;
     stripRefresh.get("projects")?.cancel();
     embeddedProjects?.suspend();
@@ -502,7 +503,8 @@ function commitBoundaryRead(candidate) {
   state.rawProjects = candidate.next.rawProjects;
   // Any accepted read can change the inputs to mounted Projects actions.
   if (strip) state.projects = candidate.next.projects;
-  if (projects) state.sequence = candidate.next.sequence;
+  // Projects can consume an update without redrawing the Inbox.
+  if (projects) embeddedProjectsSequence = candidate.next.sequence;
   embeddedProjects?.reconcile();
   if (rolesChanged) for (const render of roleRenderers) render();
   verifiedDeskRead = Math.max(verifiedDeskRead, candidate.ticket.order);
@@ -3067,6 +3069,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     workspaceEnvironment = next.env.environmentId;
     resetStripPanels(Boolean(state && state.env.environmentId !== next.env.environmentId));
     state = next;
+    embeddedProjectsSequence = next.sequence;
     verifiedDeskRead = Math.max(verifiedDeskRead, (directTicket ?? snapshotTicket).order);
     boundaryVerified = true;
     validatedRenderGeneration = generation;
