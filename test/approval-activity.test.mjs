@@ -5,9 +5,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { setImmediate as settle } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { approvalDigest, approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity, matchesApprovalHandoff, reconcileApprovalHandoff, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
+import { approvalDigest, approvalCheckInterval, createApprovalActivityPoller, formatApprovalActivity, matchesApprovalHandoff, reconcileApprovalHandoff, reportApprovalActivityCheck, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
+import { t3SocketRequests } from "../lib/t3-socket.mjs";
 
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 
@@ -37,7 +39,7 @@ function projection(thread, ids) {
 function fixture(t, path = ":memory:") {
   const db = new DatabaseSync(path);
   t.after(() => db.close());
-  const sends = [], reads = [];
+  const sends = [], reads = [], budgets = [];
   const state = { roles: [binding, ...threads.slice(1, 4).map(({ id, projectId, role }) => ({
     thread: id, project: projectId, role,
   }))] };
@@ -47,8 +49,9 @@ function fixture(t, path = ":memory:") {
       assert.equal(env, environmentId);
       return state.roles;
     },
-    async exchange(env, commands) {
+    async exchange(env, commands, timeout, afterSnapshotTimeout) {
       assert.equal(env, environmentId);
+      budgets.push([commands[0].tag, timeout, afterSnapshotTimeout]);
       const results = [];
       for (const command of commands) {
         if (state.foreignExecutor) throw new Error("Same-socket environment mismatch");
@@ -73,15 +76,20 @@ function fixture(t, path = ":memory:") {
       return results;
     },
   };
-  return { db, options, sends, reads, state };
+  return { db, options, sends, reads, budgets, state };
 }
 
 test("three-minute Approvals checker delivers each eligible pending card to the exact lane and records each handoff once", async t => {
-  const { db, options, sends, reads } = fixture(t);
+  const { db, options, sends, reads, budgets } = fixture(t);
   assert.equal(approvalCheckInterval, 180_000);
   assert.deepEqual(await createApprovalActivityPoller(options).check(), { recorded: 3, unavailable: 0 });
   assert.deepEqual(await createApprovalActivityPoller(options).check(), { recorded: 0, unavailable: 0 });
   assert.deepEqual([...new Set(reads)].sort(), ["approver", "coordinator", "worker"]);
+  assert.deepEqual(budgets.slice(0, 3), [
+    ["orchestration.subscribeShell", 30_000, undefined],
+    ["orchestration.getThreadProjection", 4000, undefined],
+    ["orchestration.subscribeShell", 30_000, 4000],
+  ]);
   assert.ok(sends.every(message => message.type === "message.dispatch" && message.threadId === "approver"
     && message.decision === undefined && message.dispatchMode.type === "queue_after_active"));
   assert.equal(new Set(sends.map(message => message.commandId)).size, 3);
@@ -99,6 +107,101 @@ test("three-minute Approvals checker delivers each eligible pending card to the 
     ["coord", "coordinator", "request", "dispatch-recorded", 4],
   ]);
 });
+
+function watcherSocketFixture(t, ticketResponse = () => Response.json({ ticket: "private-fixture-ticket" })) {
+  const { db, options } = fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", ticketResponse);
+  const sockets = [];
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  globalThis.WebSocket = class {
+    sent = [];
+    constructor() { sockets.push(this); }
+    send(raw) { this.sent.push(JSON.parse(raw)); }
+    deliver(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+    close() { this.closed = true; }
+  };
+  const exchange = (env, requests, timeoutMs, afterSnapshotTimeoutMs) =>
+    t3SocketRequests(new URL("http://fixture.invalid"), null, env, requests, {
+      bearerToken: "private-fixture-bearer", timeoutMs, afterSnapshotTimeoutMs,
+    });
+  const poller = createApprovalActivityPoller({ ...options, exchange });
+  const logs = [];
+  const openSocket = async () => {
+    await settle();
+    const socket = sockets.at(-1);
+    assert.ok(socket);
+    socket.onopen();
+    socket.deliver({ _tag: "Exit", requestId: "0", exit: { _tag: "Success", value: { environment: { environmentId } } } });
+    assert.equal(socket.sent[1].tag, "orchestration.subscribeShell");
+    return socket;
+  };
+  return { db, logs, poller, exchange, openSocket, report: () => reportApprovalActivityCheck(poller, line => logs.push(line)) };
+}
+
+const shellFrame = {
+  _tag: "Chunk", requestId: "1", values: [{ kind: "snapshot", snapshot: { projects: [], threads: [] } }],
+};
+
+test("watcher accepts an initial shell snapshot after the old eight-second deadline", async t => {
+  const { poller, openSocket } = watcherSocketFixture(t);
+  const result = poller.check();
+  const socket = await openSocket();
+  t.mock.timers.tick(9200);
+  assert.notEqual(socket.closed, true);
+  socket.deliver(shellFrame);
+  assert.deepEqual(await result, { recorded: 0, unavailable: 0 });
+  assert.equal(socket.closed, true);
+});
+
+test("watcher logs a typed timeout for a snapshot beyond 30 seconds without claiming or sending", async t => {
+  const { db, logs, openSocket, report } = watcherSocketFixture(t);
+  const result = report();
+  const socket = await openSocket();
+  t.mock.timers.tick(29_999);
+  assert.notEqual(socket.closed, true);
+  t.mock.timers.tick(2);
+  socket.deliver(shellFrame);
+  await result;
+  assert.equal(socket.closed, true);
+  assert.deepEqual(logs, ["Approval activity check unavailable (timeout)."]);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM approval_activity_handoffs").get().count, 0);
+  assert.equal(socket.sent.length, 2);
+});
+
+test("the handoff socket allows a slow shell but closes after four further seconds waiting for a card", async t => {
+  const { exchange, openSocket } = watcherSocketFixture(t);
+  const read = exchange(environmentId, [
+    { tag: "orchestration.subscribeShell", payload: {}, snapshot: true },
+    { tag: "orchestration.getThreadProjection", payload: { threadId: "worker" } },
+  ], 30_000, 4000);
+  const timedOut = assert.rejects(read, { kind: "timeout" });
+  const socket = await openSocket();
+  t.mock.timers.tick(9200);
+  socket.deliver(shellFrame);
+  assert.equal(socket.sent.at(-1).tag, "orchestration.getThreadProjection");
+  t.mock.timers.tick(3999);
+  assert.notEqual(socket.closed, true);
+  t.mock.timers.tick(2);
+  await timedOut;
+  assert.equal(socket.closed, true);
+});
+
+for (const kind of ["auth", "socket", "parse"]) {
+  test(`watcher logs only the ${kind} category for a failed initial snapshot`, async t => {
+    const { logs, openSocket, report } = watcherSocketFixture(t, kind === "auth"
+      ? () => new Response("private-fixture-bearer", { status: 403 }) : undefined);
+    const result = report();
+    if (kind !== "auth") {
+      const socket = await openSocket();
+      if (kind === "parse") socket.onmessage({ data: "invalid JSON with a private-fixture-ticket" });
+      else socket.onerror(new Error("private-fixture-ticket"));
+    }
+    await result;
+    assert.deepEqual(logs, [`Approval activity check unavailable (${kind}).`]);
+  });
+}
 
 test("checker refuses another lane and foreign environment, rechecks revocation before sending and shares overlapping checks", async t => {
   const { options, sends, state, reads } = fixture(t);
