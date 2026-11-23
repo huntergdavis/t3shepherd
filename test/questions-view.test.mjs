@@ -5519,12 +5519,22 @@ test("embedded Projects keeps a role draft and iframe while reconciling a shell 
   assert.equal(projectPanel.hidden, true);
 });
 
-for (const editor of ["idle", "focused", "unsent draft"]) test(
-  `Inbox consumes a shell rename already applied by Projects with an ${editor} editor`,
+for (const order of ["Projects first", "held Inbox read first", "held Inbox read first and Projects fails"])
+for (const editor of order.endsWith("fails") ? ["idle"] : ["idle", "focused", "unsent draft"]) test(
+  `Inbox consumes the shell rename with ${order} and editor state: ${editor}`,
   async t => {
-    let bootstraps = 0;
+    const held = Promise.withResolvers();
+    let bootstraps = 0, holdNext = false, failNext = false;
     const v = await mountShellList(t, "#inbox", undefined, {
-      strip: true, holdBootstrap() { bootstraps++; },
+      strip: true,
+      holdBootstrap() {
+        bootstraps++;
+        if (holdNext) { holdNext = false; return held.promise; }
+        if (failNext) {
+          failNext = false;
+          return Response.json({ error: "Fixture Projects bootstrap unavailable" }, { status: 503 });
+        }
+      },
     });
     const streams = () => v.sockets.filter(s => !s.closed && s.sent.some(r => r.tag === "orchestration.subscribeShell"));
     const emit = (socket, item) => socket.onmessage({ data: JSON.stringify({
@@ -5546,15 +5556,37 @@ for (const editor of ["idle", "focused", "unsent draft"]) test(
       v.updateWorker({ title: "Renamed worker" });
       v.advance(2, false);
       const update = { kind: "thread.updated", sequence: 2 };
+      const beforeOverlap = bootstraps;
+      const inboxFirst = order.startsWith("held Inbox");
+      const failedProjects = order.endsWith("fails");
+      if (inboxFirst) {
+        holdNext = true;
+        emit(inboxStream, update);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeOverlap + 1);
+      }
+      failNext = failedProjects;
       emit(projectsStream, update);
       await v.tick(500);
       await v.tick(0);
-      assert.match(v.text(panel), /Renamed worker/);
+      if (inboxFirst) {
+        assert.equal(bootstraps, beforeOverlap + 2);
+        assert.doesNotMatch(v.text(panel), /Renamed worker/);
+        held.resolve();
+        await v.tick(0);
+      }
+      if (failedProjects) assert.doesNotMatch(v.text(panel), /Renamed worker/);
+      else assert.match(v.text(panel), /Renamed worker/);
       assert.equal(name(), "Fixture thread");
       const beforeInbox = bootstraps;
-      emit(inboxStream, update);
-      await v.tick(500);
-      assert.equal(bootstraps, beforeInbox + 1);
+      if (order === "Projects first") {
+        emit(inboxStream, update);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeInbox + 1);
+      } else {
+        await v.tick(2000);
+        assert.equal(bootstraps, beforeInbox + (editor === "idle" ? 1 : 0));
+      }
       await v.tick(0);
       if (editor !== "idle") {
         assert.equal(v.content.querySelector("textarea"), draft);
@@ -5572,6 +5604,12 @@ for (const editor of ["idle", "focused", "unsent draft"]) test(
       assert.match(recipient(), /Renamed worker/);
       assert.equal(v.workspace.querySelector("iframe"), frame);
       assert.equal(frame.srcAssignments.length, 1);
+      if (inboxFirst) {
+        await v.tick(0);
+        const settledReads = bootstraps;
+        await v.tick(4000);
+        assert.equal(bootstraps, settledReads);
+      }
       if (editor === "idle") {
         const [currentInbox] = streams();
         const sameSequence = { kind: "snapshot", snapshot: { snapshotSequence: 2 } };
@@ -5601,6 +5639,7 @@ for (const editor of ["idle", "focused", "unsent draft"]) test(
         assert.equal(replacement.srcAssignments.length, 1);
       }
     } finally {
+      held.resolve();
       document.activeElement = null;
       if (!panel.hidden) toggle.onclick();
     }
@@ -6280,9 +6319,11 @@ for (const staleEnvironment of ["earlier-environment", "fixture"]) test(
 );
 
 for (const source of ["Host", "Providers"])
-for (const outcome of ["same environment", "environment switch", "unpaired desk", "owner denial", ...(source === "Providers" ? ["superseded mismatch"] : [])]) test(
+for (const outcome of ["same environment", "newer snapshot with draft", "newer snapshot while idle", "environment switch", "unpaired desk", "owner denial", ...(source === "Providers" ? ["superseded mismatch"] : [])]) test(
   `${source} mismatch: ${{
     "same environment": "same-environment bootstrap preserves the focused Inbox draft and iframe",
+    "newer snapshot with draft": "newer same-environment bootstrap pauses Inbox until the draft is cleared without a shell event",
+    "newer snapshot while idle": "newer same-environment bootstrap updates idle Inbox without a shell event",
     "environment switch": "confirmed environment switch replaces the old draft and iframe",
     "unpaired desk": "confirmed unpair clears Inbox and shows pairing",
     "owner denial": "current owner denial clears Inbox and shows the access screen",
@@ -6316,8 +6357,12 @@ for (const outcome of ["same environment", "environment switch", "unpaired desk"
       assert.equal(samples, 1);
       const before = bootstraps;
       const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
-      draft.value = "Unsent Inbox edit";
-      document.activeElement = draft;
+      const advanced = outcome.startsWith("newer snapshot");
+      const idle = outcome === "newer snapshot while idle";
+      if (!idle) {
+        draft.value = "Unsent Inbox edit";
+        document.activeElement = draft;
+      }
       const send = findControl(v.content, "Send");
       if (outcome === "superseded mismatch") {
         await findControl(v.content, "Refresh").onclick();
@@ -6339,12 +6384,37 @@ for (const outcome of ["same environment", "environment switch", "unpaired desk"
       }
       if (outcome === "environment switch") v.switchEnvironment("other-environment");
       if (outcome === "unpaired desk") v.setPaired(false);
+      if (advanced) {
+        v.advance(2, false);
+        v.updateWorker({ title: "Worker from verified bootstrap" });
+      }
       holdBootstrap = false;
       bootstrap.resolve(outcome === "owner denial"
         ? Response.json({ error: "Fixture owner denial" }, { status: 403 }) : undefined);
       await v.tick(0);
       await settle();
-      if (["same environment", "superseded mismatch"].includes(outcome)) {
+      if (advanced) {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.match(v.text(), /Fixture thread/);
+        const pause = findControl(v.content, "Refresh and discard unsent edits");
+        assert.equal(pause.parent.hidden, idle);
+        if (!idle) {
+          const readsAtPause = bootstraps;
+          await v.tick(2000);
+          assert.equal(bootstraps, readsAtPause);
+          assert.equal(v.content.querySelector("textarea"), draft);
+          assert.equal(draft.value, "Unsent Inbox edit");
+          assert.equal(document.activeElement, draft);
+          draft.value = "";
+          document.activeElement = null;
+          v.events.get("input")?.();
+        }
+        await v.tick(500);
+        assert.match(v.text(v.content.querySelector("ol")), /Worker from verified bootstrap/);
+        assert.match(v.text(v.content.querySelector("select")), /Worker from verified bootstrap/);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+      } else if (["same environment", "superseded mismatch"].includes(outcome)) {
         assert.equal(v.content.querySelector("textarea"), draft);
         assert.equal(draft.value, "Unsent Inbox edit");
         assert.equal(document.activeElement, draft);

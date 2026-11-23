@@ -511,6 +511,11 @@ function commitBoundaryRead(candidate) {
   boundaryVerified = true;
   if (!projects) reconcileNativeCounts(candidate.next.threads);
   for (const item of questionRevalidators) item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged);
+  if (shellGeneration === version && candidate.next.sequence > state.sequence) {
+    // Verification can advance the snapshot without rendering the shell view.
+    shellDirty = true;
+    scheduleShellRefresh();
+  }
   return true;
 }
 function updateQuestionLinks(questions) {
@@ -2956,6 +2961,11 @@ function scheduleShellRefresh(delay = 500) {
       shellDirty = true;
     } finally {
       endBoundaryRead(ticket, next);
+      if (pageActive && generation === version && shellGeneration === generation && ticket.id !== nextBoundaryRead) {
+        // A competing read can win verification without repainting this view.
+        shellDirty = true;
+        shellBoundaryCheckNeeded ||= !boundaryVerified;
+      }
       shellReading = false;
       scheduleShellRefresh(1500);
     }
