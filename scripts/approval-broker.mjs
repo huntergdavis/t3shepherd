@@ -4,7 +4,7 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { approvalCheckInterval, createApprovalActivityPoller, matchesApprovalHandoff, reconcileApprovalHandoff } from "../lib/approval-activity.mjs";
+import { approvalCheckInterval, createApprovalActivityPoller, reconcileApprovalHandoff } from "../lib/approval-activity.mjs";
 import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
@@ -58,14 +58,10 @@ try {
           input.claimedActor === approverThreadId ? readHandoff : undefined);
         if (!target) return { outcome: "handoff-unavailable" };
         if (input.action === "respond-handoff") {
-          if (!matchesApprovalHandoff(input.handoffReference, target, input.reviewedCard))
-            return { outcome: "handoff-changed" };
-          return broker.respond({ ...target, decision: input.decision, reviewedCard: input.reviewedCard });
+          return broker.respond({ ...target, decision: input.decision, reviewedCard: input.reviewedCard },
+            input.handoffReference);
         }
-        const review = await broker.review(target);
-        if (review.outcome === "review-ready" &&
-            !matchesApprovalHandoff(input.handoffReference, target, review.reviewedCard))
-          return { outcome: "handoff-changed" };
+        const review = await broker.review(target, input.handoffReference);
         return Buffer.byteLength(JSON.stringify(review) + "\n") > approvalSocketLimit
           ? { outcome: "review-too-large" } : review;
       }

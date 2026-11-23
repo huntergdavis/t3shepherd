@@ -11,7 +11,7 @@ import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { approvalRequestIdLimit, validApprovalRequestId } from "../public/native-approval.js";
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
-import { approvalDigest } from "../lib/approval-activity.mjs";
+import { approvalActivityId, approvalDigest } from "../lib/approval-activity.mjs";
 import { encodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { promisify } from "node:util";
 import { migrateEvidencePending } from "../lib/decision-migration.mjs";
@@ -144,6 +144,63 @@ function fixture(t, overrides = {}) {
 }
 
 for (const decision of ["accept", "decline"]) {
+  test(`handoff ${decision} requires the original card and unique Approvals registration through claim`, async t => {
+    const actor = "approver";
+    const worker = { project: target.projectId, thread: target.threadId, role: "Writer" };
+    const approver = { project: "home", thread: actor, role: "Approvals", approvalAuthority: 1 };
+    const coordinator = { project: worker.project, thread: actor, role: "Coordinator" };
+    const card = { ...pending, claimedActor: actor, cardContent: "original operation" };
+    const reviewedCard = approvalDigest(card);
+    const reference = approvalActivityId({ ...card, expectedEnvironmentId: card.environmentId,
+      approverThreadId: actor, reviewedCard }).slice("approval-activity-".length);
+    const input = { ...target, claimedActor: actor, reviewedCard, decision };
+
+    for (const scenario of [
+      { name: "rebound while reading a changed card", preflightRoles: [coordinator], changed: true, expected: "handoff-unavailable" },
+      { name: "rebound before claim", claimRoles: [coordinator], expected: "handoff-unavailable" },
+      { name: "another Approvals registration before claim", claimRoles: [approver, { ...approver, thread: "other" }], expected: "handoff-unavailable" },
+      { name: "second binding for claimant before claim", claimRoles: [approver, coordinator], expected: "handoff-unavailable" },
+      { name: "changed card with Approvals still registered", changed: true, expected: "handoff-changed" },
+      { name: "digest from a different handoff", invalidDigest: true, expected: "handoff-changed" },
+      { name: "matching card and Approvals registration", expected: "dispatch-recorded" },
+      { name: "direct Coordinator command", direct: true, expected: "dispatch-recorded" },
+    ]) await t.test(scenario.name, async () => {
+      const db = new DatabaseSync(":memory:");
+      try {
+        let roles = scenario.direct ? [coordinator] : [approver];
+        const sends = [];
+        const broker = createApprovalPrototype({
+          db, readRoles: () => [worker, ...roles],
+          adapter: {
+            async readPending() {
+              await Promise.resolve();
+              roles = scenario.preflightRoles ?? roles;
+              return scenario.changed ? { ...card, cardContent: "changed operation" } : card;
+            },
+            async dispatchVerified(command, _context, beforeSend) {
+              await Promise.resolve();
+              roles = scenario.claimRoles ?? roles;
+              const refusal = beforeSend();
+              if (refusal) return { outcome: refusal };
+              sends.push(command.decision);
+              return { sequence: 12 };
+            },
+          },
+        });
+        const result = scenario.direct
+          ? await broker.respond({ ...input, reviewedCard: undefined })
+          : await broker.respond({ ...input, reviewedCard: scenario.invalidDigest ? "0".repeat(64) : reviewedCard }, reference);
+        const allowed = scenario.expected === "dispatch-recorded";
+        assert.deepEqual(sends, allowed ? [decision] : []);
+        assert.equal(db.prepare("SELECT count(*) AS count FROM prototype_approval_audit WHERE outcome='claimed'").get().count,
+          allowed ? 1 : 0);
+        assert.equal(result.outcome, scenario.expected);
+      } finally {
+        db.close();
+      }
+    });
+  });
+
   test(`prototype sends exact installed T3 command shape for ${decision}`, async (t) => {
     const { broker, calls, rows } = fixture(t);
     const result = await broker.respond({ ...target, decision });
