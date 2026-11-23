@@ -33,6 +33,11 @@ const upstream = http.createServer((req, res) => {
     return res.end(`<!doctype html><title>worker</title><p>T3 worker</p><img src="/slow.png"><script>
       addEventListener("load", () => { if (location.hash === "#leave") setTimeout(() => location.assign("/env-A/other"), 300); });</script>`);
   }
+  // Phase 3: the request is redirected (same origin) to a sandboxed document, which Chromium commits before its
+  // held image loads and which the desk cannot read (opaque origin).
+  if (req.url === "/env-A/redirect") { res.writeHead(302, { location: "/env-A/opaque" }); return res.end(); }
+  if (req.url === "/env-A/opaque") { res.writeHead(200, { "content-type": "text/html", "content-security-policy": "sandbox" }); return res.end("<!doctype html><title>opaque</title><img src='/opaque-image'>"); }
+  if (req.url === "/opaque-image") return setTimeout(() => { if (!res.destroyed) res.end(""); }, 4000);
   if (req.url === "/env-A/other") { slow.otherRequested++; return setTimeout(() => { if (!res.destroyed) { res.writeHead(200, doc); res.end("<!doctype html><title>other</title><p>other</p>"); } }, 4000); }
   if (req.url.startsWith("/slow.png")) {
     const entry = { ended: false, closedEarly: false }; slow.subresources.push(entry);
@@ -119,6 +124,21 @@ try {
   } else check(false, "the in-frame navigation never showed as pending (fixture or tracking problem)");
   check(errors.length === 0, "page errors: " + errors.join("; "));
   report.pageErrors = errors; report.timelineHead = timeline.slice(0, 6);
+
+  // Phase 3: an unreadable committed document is terminal: no re-entry (stack overflow), no stale Retry or Stay.
+  const opaquePage = await context.newPage();
+  const opaqueErrors = []; opaquePage.on("pageerror", (e) => opaqueErrors.push(e.message));
+  await opaquePage.goto(origin + "/desk/#workspace/redirect", { waitUntil: "domcontentloaded" });
+  const opaque = []; const o0 = Date.now();
+  for (let i = 0; i < 40; i++) { opaque.push({ t: Date.now() - o0, ...(await snapshot(opaquePage)) }); await sleep(100); }
+  const settled = opaque.at(-1);
+  report.phase3 = { final: settled, errors: opaqueErrors };
+  check(opaqueErrors.length === 0, "an unreadable committed document must not raise page errors: " + opaqueErrors.join("; "));
+  const held = opaque.filter((s) => s.t > 1000 && s.t < 3500); // committed, image still held (4 s)
+  check(held.length > 5 && held.every((s) => /Destination unavailable/.test(s.pending) && s.pendingShown === "shown"), "while the unreadable document is committed but not loaded the destination is unavailable");
+  check(opaque.filter((s) => s.t > 500).every((s) => s.retry !== "shown" && s.stay !== "shown"), "no Retry or Stay may remain for an unreadable committed document");
+  check(settled.retry !== "shown" && settled.stay !== "shown" && !/Maximum call stack/.test(JSON.stringify(settled)), "after load the controls stay withdrawn");
+  await opaquePage.close();
 } finally {
   await browser.close(); child.kill("SIGTERM"); await once(child, "exit").catch(() => {});
   upstream.closeAllConnections(); upstream.close(); rmSync(dataDir, { recursive: true, force: true });

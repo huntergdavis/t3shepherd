@@ -8293,3 +8293,28 @@ test("Workspace: an explicit navigation applies the requested route after a held
   assert.equal(view.workspace.querySelector("iframe"), frame, "the same frame is reused");
   assert.equal(view.href.hash, "#workspace/worker");
 });
+
+test("Workspace: an initial request whose committed document is unreadable is terminal, withdraws Retry and never re-enters", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const frame = view.workspace.querySelector("iframe");
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, false, "Retry is offered while the request is attached");
+  const window = frame.contentWindow, denied = () => { throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError"); };
+  // Chromium commits the redirected, sandboxed (opaque-origin) document before load; the desk can read neither its document nor its location.
+  Object.defineProperty(window, "document", { get: denied, configurable: true });
+  Object.defineProperty(window, "location", { get: denied, configurable: true });
+  for (let i = 0; i < 3; i++) workspaceControl(view, "workspace-external").emit("focus"); // no RangeError, however often status refreshes
+  assert.equal(frame.dataset.pendingPath, undefined);
+  assert.equal(frame.dataset.unknownNavigation, "true");
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, true, "the stale Retry is withdrawn");
+  assert.equal(workspaceControl(view, "workspace-stay").hidden, true);
+  await workspaceControl(view, "workspace-retry").onclick();
+  assert.equal(frame.srcAssignments.length, 1, "Retry cannot navigate a destination that is unknown");
+  // A new explicit request ends the terminal state.
+  Object.defineProperty(window, "document", { value: {}, configurable: true });
+  Object.defineProperty(window, "location", { value: { pathname: "/fixture/other", search: "", hash: "", href: "http://desk.test/fixture/other" }, configurable: true });
+  view.href.hash = "#workspace/other";
+  await view.refresh();
+  assert.equal(frame.dataset.pendingPath, "/fixture/other");
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
+});

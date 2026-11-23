@@ -2859,6 +2859,8 @@ function canTrackWorkspace(frame) {
 const workspacePendingDocuments = new WeakMap();
 const workspacePendingMonitors = new WeakMap();
 const workspaceReconcilers = new WeakMap();
+// Frames whose committed document cannot be read (sandboxed/opaque or cross-origin): terminal until a new request.
+const workspaceUnreadable = new WeakSet();
 function rememberWorkspaceDocument(frame) {
   try { workspacePendingDocuments.set(frame, frame.contentWindow.document); }
   catch { workspacePendingDocuments.delete(frame); }
@@ -2921,7 +2923,7 @@ function workspace(id, hideDesk = true) {
         showWorkspaceStatus(frame, openLink);
         return;
       }
-      if (committed) { delete frame.dataset.pendingPath; delete frame.dataset.unknownNavigation; }
+      if (committed) { delete frame.dataset.pendingPath; delete frame.dataset.unknownNavigation; workspaceUnreadable.delete(frame); }
       showWorkspaceStatus(frame, openLink);
     };
     const observeNavigation = () => {
@@ -2995,20 +2997,34 @@ function workspace(id, hideDesk = true) {
     // A navigation commits its document before load. If the committed document is the requested
     // destination it is simply current; any other commit makes the destination unknown. Either way the
     // new document needs navigation tracking now, not at load.
+    let reconciling = false;
     const reconcileCommit = () => {
-      if (!ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation)) return false;
-      let unchanged = false, readable = true;
-      try { unchanged = workspacePendingDocuments.has(frame) && workspacePendingDocuments.get(frame) === frame.contentWindow.document; }
-      catch { readable = false; }
-      if (unchanged) return false;
-      const committed = readable ? liveWorkspacePath(frame) : null;
-      delete frame.dataset.unknownNavigation;
-      if (committed && committed === frame.dataset.pendingPath) delete frame.dataset.pendingPath;
-      else { delete frame.dataset.pendingPath; frame.dataset.unknownNavigation = "true"; }
-      rememberWorkspaceDocument(frame);
-      observeNavigation();
-      showWorkspaceStatus(frame, openLink);
-      return true;
+      // showWorkspaceStatus reconciles first; it must not re-enter from the status update below.
+      if (reconciling || workspaceUnreadable.has(frame) || !ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation)) return false;
+      reconciling = true;
+      try {
+        let unchanged = false, readable = true;
+        try { unchanged = workspacePendingDocuments.has(frame) && workspacePendingDocuments.get(frame) === frame.contentWindow.document; }
+        catch { readable = false; }
+        if (unchanged) return false;
+        delete frame.dataset.unknownNavigation;
+        if (!readable) {
+          // A committed document we cannot read (sandbox, opaque origin) cannot be tracked or verified.
+          // Its destination is unknown, Retry is withdrawn, and nothing reconciles again until a new request.
+          delete frame.dataset.pendingPath;
+          frame.dataset.unknownNavigation = "true";
+          workspacePendingDocuments.delete(frame);
+          workspaceUnreadable.add(frame);
+        } else {
+          const committed = liveWorkspacePath(frame);
+          if (committed && committed === frame.dataset.pendingPath) delete frame.dataset.pendingPath;
+          else { delete frame.dataset.pendingPath; frame.dataset.unknownNavigation = "true"; }
+          rememberWorkspaceDocument(frame);
+          observeNavigation();
+        }
+        showWorkspaceStatus(frame, openLink);
+        return true;
+      } finally { reconciling = false; }
     };
     workspaceReconcilers.set(frame, reconcileCommit);
     const verifyPendingDocument = () => !reconcileCommit();
@@ -3033,6 +3049,7 @@ function workspace(id, hideDesk = true) {
     } else {
       workspacePanel.append(row(openLink, current, identity, destination, stay, retry), frame);
     }
+    workspaceUnreadable.delete(frame);
     frame.dataset.pendingPath = route.path;
     rememberWorkspaceDocument(frame);
     frame.src = route.path;
@@ -3041,6 +3058,7 @@ function workspace(id, hideDesk = true) {
   } else if (route.load || (requested && (frame.dataset.unknownNavigation ||
       (frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)))) {
     delete frame.dataset.unknownNavigation;
+    workspaceUnreadable.delete(frame);
     frame.dataset.pendingPath = route.path;
     rememberWorkspaceDocument(frame);
     frame.src = route.path;

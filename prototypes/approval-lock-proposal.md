@@ -35,3 +35,8 @@ markers and bounded waits); a raw ENOENT escaping lstat in the swap window (now 
 20s test timeout under 4x concurrent suites (raised to 60s). The earlier 'swap' failure was not reproduced in isolation
 and its exact message was not captured, so the ENOENT cause is a likely, not confirmed, explanation.
 Verification run counts are in the delivery message.
+
+Post-snapshot change (PR #42 review, supported-floor fix): `lib/approval-sqlite-lock.mjs` no longer uses
+`DatabaseSync.isTransaction`, which does not exist on the supported floor (Node 22.13.0); it probes with `BEGIN`
+(fails while the lock transaction is open) instead. This is the only change to the frozen snapshot f1eaffda1cf8;
+the file's hash differs from that manifest. The SQLite lock tests pass on Node 22.13.0 and 22.22.1.
