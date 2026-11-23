@@ -165,6 +165,9 @@ async function mountQuestions(t, hash = "#questions/project", strip = false) {
   if (strip) {
     for (const id of ["desk-strip", "desk-host", "desk-providers", "desk-projects", "panels-popover"])
       elements.set("#" + id, new Element("section"));
+    const hostMetrics = new Element("div");
+    elements.set("#host-detail-metrics", hostMetrics);
+    elements.get("#desk-host").append(hostMetrics);
     for (const key of ["host", "providers", "projects", "panels"]) {
       elements.set("#" + key + "-toggle", new Element("button"));
       elements.set("#" + key + "-check", new Element("input"));
@@ -5659,6 +5662,36 @@ test("same project metadata update refreshes Memory aliases, workspace disk, and
   assert.equal(repoLink("Repository knowledge").getAttribute("href"), null);
   assert.equal(repoLink("Open GitHub Issues").getAttribute("href"), null);
   v.elements.get("#projects-toggle").onclick();
+});
+
+test("a new Host sample updates details without replacing the workspace link's parent", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#workspace", null, {
+    strip: true,
+    getStatus: () => {
+      reads++;
+      return Response.json({ environmentId: "fixture", host: {
+        name: "New Host sample", history: [{ time: Date.now(), cpu: 42, memory: 31 }],
+      } });
+    },
+  });
+  v.elements.get("#host-toggle").onclick();
+  const panel = v.elements.get("#desk-host");
+  assert.equal(panel.hidden, false);
+  assert.match(v.text(panel), /Collecting samples/);
+  const link = panel.querySelector("#workspace-external");
+  const frame = v.workspace.querySelector("iframe");
+  assert.ok(link);
+  const replacePanel = t.mock.method(panel, "replaceChildren");
+  await v.tick(60_000);
+  await settle();
+  assert.equal(reads, 1);
+  assert.match(v.text(panel), /New Host sample/);
+  assert.match(v.text(panel), /42\.0%/);
+  assert.equal(replacePanel.mock.callCount(), 0);
+  assert.equal(panel.querySelector("#workspace-external"), link);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
 });
 
 test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {

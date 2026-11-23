@@ -27,6 +27,7 @@ const content = document.querySelector("#content"),
   notice = document.querySelector("#notice"),
   strip = document.querySelector("#desk-strip"),
   hostDetails = document.querySelector("#desk-host"),
+  hostDetailMetrics = document.querySelector("#host-detail-metrics"),
   hostToggle = document.querySelector("#host-toggle");
 let compactHostRefresh, compactHostEnvironment, compactHostSample, workspaceEnvironment;
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
@@ -45,9 +46,8 @@ function renderCompactHost(host) {
     grid.append(historyCard("CPU", host?.history, "cpu"), historyCard("Memory", host?.history, "memory"));
     const disk = tag("p", host?.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Disk metrics unavailable.");
     const temp = host?.temperature ? tag("p", host.temperature.celsius + " °C · " + host.temperature.sensor) : null;
-    const open = hostDetails.querySelector("#workspace-external");
-    hostDetails.replaceChildren(tag("p", host?.name || "Host metrics unavailable."), grid, disk,
-      ...(temp ? [temp] : []), ...(open ? [open] : []));
+    hostDetailMetrics.replaceChildren(tag("p", host?.name || "Host metrics unavailable."), grid, disk,
+      ...(temp ? [temp] : []));
   }
 }
 function handleDeskAccessLoss(error) {
@@ -2936,7 +2936,8 @@ async function refresh(snapshot, ownerAccessRequired = false) {
       clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
       workspacePanel.replaceChildren();
       workspaceEnvironment = undefined;
-      hostDetails?.replaceChildren();
+      hostDetailMetrics?.replaceChildren();
+      hostDetails?.querySelector("#workspace-external")?.remove();
       state = null;
       unattributedSessions = undefined;
       issueCache = {};
