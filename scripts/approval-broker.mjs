@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { approvalCheckInterval, createApprovalActivityPoller, reconcileApprovalHandoff } from "../lib/approval-activity.mjs";
 import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
+import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
@@ -24,22 +25,13 @@ try {
     if (!["cookie", "bearer"].includes(credentialType)) throw new Error("Invalid credential type.");
     process.umask(0o077);
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    function readRoles(environmentId) {
-      const roles = new DatabaseSync(join(desk, "roles.db"), { readOnly: true });
-      try {
-        const hasAuthority = roles.prepare("PRAGMA table_info(bindings)").all()
-          .some(column => column.name === "approval_authority");
-        return roles.prepare(`SELECT project, role, thread, ${hasAuthority ? "approval_authority" : "0"} AS approvalAuthority
-          FROM bindings WHERE environment_id=? AND until IS NULL`).all(environmentId);
-      } finally {
-        roles.close();
-      }
-    }
+    const registry = approvalRoleRegistry(join(desk, "roles.db"));
+    const { readRoles } = registry;
     const db = new DatabaseSync(join(directory, "audit.db"));
     const adapter = credentialType === "bearer"
       ? localT3ApprovalAdapter({ bearerToken: credential })
       : localT3ApprovalAdapter({ cookie: credential });
-    const broker = createApprovalPrototype({ db, readRoles, adapter });
+    const broker = createApprovalPrototype({ db, ...registry, adapter });
     const environmentId = process.env.DESK_APPROVAL_WATCH_ENVIRONMENT;
     const approverThreadId = process.env.DESK_APPROVAL_WATCH_THREAD;
     const watchEnabled = environmentId !== undefined || approverThreadId !== undefined;

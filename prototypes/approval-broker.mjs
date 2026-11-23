@@ -27,7 +27,7 @@ function roleRefusal(bindings, actor, project, thread) {
   return "outside-role-scope";
 }
 
-export function createApprovalPrototype({ db, adapter, readRoles }) {
+export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS prototype_approval_audit (
       id INTEGER PRIMARY KEY,
@@ -152,15 +152,17 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
       if (handoff && !matchesApprovalHandoff(handoffReference, input, reviewedCard)) return record("handoff-changed");
 
       let reviewMatches = false;
+      const checkScope = (bindings, checkReview) => {
+        if (handoff && !registeredHandoffRecipient(bindings, claimedActor)) return "handoff-unavailable";
+        if (handoff && checkReview && !reviewMatches) return "handoff-changed";
+        return roleRefusal(bindings, claimedActor, projectId, threadId) ||
+          (checkReview && !reviewMatches &&
+            bindings.some(binding => binding.thread === claimedActor && registeredApprover(binding))
+            ? "review-required" : null);
+      };
       const scope = (checkReview = false) => {
         try {
-          const bindings = readRoles(environmentId);
-          if (handoff && !registeredHandoffRecipient(bindings, claimedActor)) return "handoff-unavailable";
-          if (handoff && checkReview && !reviewMatches) return "handoff-changed";
-          return roleRefusal(bindings, claimedActor, projectId, threadId) ||
-            (checkReview && !reviewMatches &&
-              bindings.some(binding => binding.thread === claimedActor && registeredApprover(binding))
-              ? "review-required" : null);
+          return checkScope(readRoles(environmentId), checkReview);
         } catch {
           return "roles-unavailable";
         }
@@ -207,9 +209,7 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
         providerSessionId: pending.responseCapability.providerSessionId,
       };
       let claimed = false;
-      const beforeSend = () => {
-        if (claimed) return "duplicate";
-        const refusal = scope(true);
+      const commitClaim = refusal => {
         if (refusal) return refusal;
         db.exec("BEGIN IMMEDIATE");
         try {
@@ -225,6 +225,12 @@ export function createApprovalPrototype({ db, adapter, readRoles }) {
           db.exec("ROLLBACK");
           throw error;
         }
+      };
+      const beforeSend = () => {
+        if (claimed) return "duplicate";
+        if (!handoff) return commitClaim(scope(true));
+        if (typeof withClaimRoles !== "function") return "roles-unavailable";
+        return withClaimRoles(environmentId, bindings => commitClaim(checkScope(bindings, true)));
       };
 
       try {

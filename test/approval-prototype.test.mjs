@@ -12,6 +12,7 @@ import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { approvalRequestIdLimit, validApprovalRequestId } from "../public/native-approval.js";
 import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 import { approvalActivityId, approvalDigest } from "../lib/approval-activity.mjs";
+import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { encodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { promisify } from "node:util";
 import { migrateEvidencePending } from "../lib/decision-migration.mjs";
@@ -169,8 +170,9 @@ for (const decision of ["accept", "decline"]) {
       try {
         let roles = scenario.direct ? [coordinator] : [approver];
         const sends = [];
+        const readRoles = () => [worker, ...roles];
         const broker = createApprovalPrototype({
-          db, readRoles: () => [worker, ...roles],
+          db, readRoles, withClaimRoles: (environmentId, claim) => claim(readRoles(environmentId)),
           adapter: {
             async readPending() {
               await Promise.resolve();
@@ -199,6 +201,72 @@ for (const decision of ["accept", "decline"]) {
         db.close();
       }
     });
+  });
+
+  test(`handoff ${decision} excludes a registry writer until the durable claim commits`, async t => {
+    const directory = mkdtempSync(join(process.cwd(), ".approval-role-lock-"));
+    const rolesPath = join(directory, "roles.db");
+    const writer = new DatabaseSync(rolesPath, { timeout: 0 });
+    const auditPath = join(directory, "audit.db");
+    const db = new DatabaseSync(auditPath);
+    const auditReader = new DatabaseSync(auditPath, { readOnly: true });
+    t.after(() => {
+      auditReader.close();
+      db.close();
+      writer.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    writer.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE bindings(environment_id TEXT, project TEXT, role TEXT, thread TEXT, approval_authority INTEGER, until TEXT);
+      INSERT INTO bindings VALUES ('fixture', 'home', 'Approvals', 'approver', 1, NULL),
+                                  ('fixture', 'project', 'Writer', 'thread', 0, NULL);
+    `);
+    const registry = approvalRoleRegistry(rolesPath);
+    const card = { ...pending, claimedActor: "approver" };
+    const respond = requestId => {
+      const reviewedCard = approvalDigest({ ...card, requestId });
+      const reference = approvalActivityId({ ...card, requestId, reviewedCard,
+        expectedEnvironmentId: card.environmentId, approverThreadId: card.claimedActor }).slice("approval-activity-".length);
+      return broker.respond({ ...target, requestId, claimedActor: card.claimedActor, decision, reviewedCard }, reference);
+    };
+    const revoke = writer.prepare("UPDATE bindings SET until='revoked' WHERE role='Approvals'");
+    const countClaims = () => auditReader.prepare("SELECT count(*) AS n FROM prototype_approval_audit WHERE outcome='claimed'").get().n;
+    let attemptedRevocation = 0;
+    let writerError;
+    let sends = 0;
+    const broker = createApprovalPrototype({ db, ...registry, adapter: {
+      readPending: async request => ({ ...card, requestId: request.requestId }),
+      dispatchVerified: authorized(() => {
+        sends++;
+        assert.equal(countClaims(), 1);
+        return { sequence: 12 };
+      }),
+    } });
+    db.function("attempt_revocation", () => {
+      attemptedRevocation++;
+      try { revoke.run(); } catch (error) { writerError = error; }
+      return 0;
+    });
+    db.exec("CREATE TRIGGER probe_claim BEFORE INSERT ON prototype_approval_audit WHEN NEW.outcome='claimed' BEGIN SELECT attempt_revocation(); END");
+
+    const result = await respond(target.requestId);
+    assert.equal(attemptedRevocation, 1);
+    assert.equal(writerError?.errcode, 5, "revocation must hit SQLITE_BUSY during claim insertion");
+    assert.equal(result.outcome, "dispatch-recorded");
+    assert.equal(sends, 1);
+    writer.exec("BEGIN IMMEDIATE");
+    try {
+      const blocked = await respond("blocked-request");
+      assert.equal(sends, 1, "a pre-existing registry writer must block the claim");
+      assert.equal(attemptedRevocation, 1);
+      assert.equal(blocked.attempt, null);
+    } finally {
+      writer.exec("ROLLBACK");
+    }
+    assert.equal(revoke.run().changes, 1, "revocation succeeds after the durable claim");
+    assert.equal((await respond("blocked-request")).outcome, "handoff-unavailable");
+    assert.equal(countClaims(), 1);
   });
 
   test(`prototype sends exact installed T3 command shape for ${decision}`, async (t) => {
