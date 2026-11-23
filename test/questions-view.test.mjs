@@ -6191,40 +6191,102 @@ for (const staleEnvironment of ["earlier-environment", "fixture"]) test(
   },
 );
 
-test("a current Host mismatch starts a fresh bootstrap and keeps the iframe when bootstrap verifies the same environment", async t => {
-  const status = Promise.withResolvers(), revalidate = Promise.withResolvers();
-  let holdBootstrap = false, bootstraps = 0, statusReads = 0;
-  const v = await mountShellList(t, "#inbox", null, {
-    strip: true,
-    getStatus() { statusReads++; return status.promise; },
-    holdBootstrap() { bootstraps++; if (holdBootstrap) return revalidate.promise; },
-  });
-  try {
-    v.elements.get("#host-toggle").onclick();
-    const panel = v.elements.get("#desk-host");
-    const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
-    await v.tick(60_000);
-    assert.equal(statusReads, 1);
-    const before = bootstraps;
-    holdBootstrap = true;
-    status.resolve(Response.json({ environmentId: "other-environment", host: { name: "Unverified Host sample" } }));
-    await v.tick(0);
-    assert.equal(bootstraps, before + 1);
-    assert.equal(v.content.querySelector("textarea"), draft);
-    assert.equal(v.workspace.querySelector("iframe"), frame);
-    assert.doesNotMatch(v.text(panel), /Unverified Host sample/);
-    revalidate.resolve();
-    await settle();
-    await settle();
-    assert.notEqual(v.content.querySelector("textarea"), draft);
-    assert.equal(bootstraps, before + 1);
-    assert.equal(v.workspace.querySelector("iframe"), frame);
-    assert.equal(frame.srcAssignments.length, 1);
-  } finally {
-    status.resolve();
-    revalidate.resolve();
-  }
-});
+for (const source of ["Host", "Providers"])
+for (const outcome of ["same environment", "environment switch", "unpaired desk", "owner denial", ...(source === "Providers" ? ["superseded mismatch"] : [])]) test(
+  `${source} mismatch: ${{
+    "same environment": "same-environment bootstrap preserves the focused Inbox draft and iframe",
+    "environment switch": "confirmed environment switch replaces the old draft and iframe",
+    "unpaired desk": "confirmed unpair clears Inbox and shows pairing",
+    "owner denial": "current owner denial clears Inbox and shows the access screen",
+    "superseded mismatch": "newer verified bootstrap prevents a stale mismatch from redrawing Inbox",
+  }[outcome]}`,
+  async t => {
+    const sample = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+    let holdTicket = false, holdBootstrap = false, bootstraps = 0, samples = 0, providerReads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { samples++; return sample.promise; },
+      holdTicket() {
+        if (!holdTicket) return;
+        holdTicket = false;
+        samples++;
+        return sample.promise;
+      },
+      readProviderConfig() {
+        return { environment: { environmentId: providerReads++ === 0 || outcome === "environment switch"
+          ? "other-environment" : "fixture" }, providers: [] };
+      },
+      holdBootstrap() { bootstraps++; if (holdBootstrap) return bootstrap.promise; },
+    });
+    const host = source === "Host", panelName = host ? "host" : "providers";
+    const toggle = v.elements.get("#" + panelName + "-toggle");
+    const panel = v.elements.get("#desk-" + panelName);
+    try {
+      holdTicket = !host;
+      toggle.onclick();
+      await v.tick(host ? 60_000 : 0);
+      assert.equal(samples, 1);
+      const before = bootstraps;
+      const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
+      draft.value = "Unsent Inbox edit";
+      document.activeElement = draft;
+      const send = findControl(v.content, "Send");
+      if (outcome === "superseded mismatch") {
+        await findControl(v.content, "Refresh").onclick();
+        assert.equal(bootstraps, before + 1);
+      }
+      holdBootstrap = true;
+      sample.resolve(Response.json(host
+        ? { environmentId: "other-environment", host: { name: "Unverified Host sample" } }
+        : { ticket: "fixture" }));
+      await v.tick(0);
+      await settle();
+      assert.equal(bootstraps, before + 1);
+      assert.equal(v.content.querySelector("textarea"), draft);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.doesNotMatch(v.text(panel), /Unverified Host sample/);
+      if (outcome !== "superseded mismatch") {
+        await send.onclick();
+        assert.match(v.notice.textContent, /thread view changed/);
+      }
+      if (outcome === "environment switch") v.switchEnvironment("other-environment");
+      if (outcome === "unpaired desk") v.setPaired(false);
+      holdBootstrap = false;
+      bootstrap.resolve(outcome === "owner denial"
+        ? Response.json({ error: "Fixture owner denial" }, { status: 403 }) : undefined);
+      await v.tick(0);
+      await settle();
+      if (["same environment", "superseded mismatch"].includes(outcome)) {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Unsent Inbox edit");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        if (outcome === "same environment") {
+          draft.value = "";
+          await send.onclick();
+          assert.match(v.notice.textContent, /Choose a thread and enter a message/);
+        }
+      } else if (outcome === "environment switch") {
+        assert.notEqual(v.content.querySelector("textarea"), draft);
+        const replacement = v.workspace.querySelector("iframe");
+        assert.ok(replacement);
+        assert.notEqual(replacement, frame);
+        assert.equal(replacement.srcAssignments.length, 1);
+      } else {
+        assert.equal(v.content.querySelector("textarea"), null);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), outcome === "owner denial" ? /Owner desk access required/ : /Enter a pairing code/);
+      }
+      assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+    } finally {
+      sample.resolve();
+      bootstrap.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
 
 for (const outcome of ["older bootstrap succeeds", "newer bootstrap fails", "newer bootstrap remains pending"]) test(
   `current Host 403 clears the owner desk when the ${outcome}`,

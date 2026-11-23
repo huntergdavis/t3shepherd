@@ -78,8 +78,7 @@ function setCompactHost(next) {
       publish(nextStatus) {
         if (authority < verifiedDeskRead) return;
         if (!nextStatus?.environmentId || nextStatus.environmentId !== compactHostEnvironment) {
-          invalidateNativeQuestions();
-          void refresh();
+          verifyPanelEnvironment();
           return;
         }
         renderCompactHost(nextStatus.host);
@@ -173,8 +172,7 @@ function setPanel(key, open) {
       publish(result) {
         if (!read || authority < verifiedDeskRead) return;
         if (result?.environment?.environmentId !== environmentId) {
-          invalidateNativeQuestions();
-          void refresh();
+          verifyPanelEnvironment();
         } else read(result);
       },
       failed(error) {
@@ -571,6 +569,13 @@ async function retryBoundary(signal) {
       signal.removeEventListener("abort", cancel);
     }
   }
+}
+function verifyPanelEnvironment() {
+  const verification = retryBoundary();
+  const ticket = nextBoundaryRead;
+  void verification.catch(error => {
+    if (ticket === nextBoundaryRead) feedback(error.message);
+  });
 }
 function refreshIssueCounts(generation) {
   const cache = issueCache;
