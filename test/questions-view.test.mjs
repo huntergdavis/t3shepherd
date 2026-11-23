@@ -5853,3 +5853,34 @@ test("embedded Agents keeps the focused workspace link through same-ID thread me
   document.activeElement = null;
   v.elements.get("#projects-toggle").onclick();
 });
+
+test("embedded registered role keeps its focused workspace link and updates the same thread title and model", async t => {
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, roles: [{ project: "project", role: "Coordinator", thread: "worker" }],
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const agents = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:agents");
+  const workerLinks = () => agents.querySelectorAll("a").filter(node => node.href === "#workspace/worker");
+  const [roleLink, threadLink] = workerLinks();
+  assert.deepEqual(workerLinks().map(node => node.textContent), ["Fixture thread", "Fixture thread"]);
+  const roleDraft = agents.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  roleDraft.value = "Reviewer 2";
+  document.activeElement = roleLink;
+  v.updateWorker({ title: "New worker", modelSelection: { provider: "codex", model: "new-model" } });
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const next = workerLinks();
+  assert.deepEqual(next.map(node => node.textContent), ["New worker", "New worker"]);
+  assert.equal(next[0], roleLink);
+  assert.equal(next[1], threadLink);
+  assert.match(roleLink.parentNode.querySelector("small").textContent, /codex · new-model/);
+  assert.equal(document.activeElement, roleLink);
+  assert.equal(roleDraft.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});

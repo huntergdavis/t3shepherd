@@ -2197,17 +2197,31 @@ function projects(selected, target = content) {
     agents.append(threadSummary, row(link("Inbox — all threads", h("inbox"))));
     const roleRows = tag("div");
     agents.append(roleRows);
+    const roleNodes = new Map();
     function renderRoleRows() {
       const active = document.activeElement;
-      const focusedHref = roleRows.contains(active) && active?.matches?.("a") ? active.getAttribute("href") : null;
-      roleRows.replaceChildren(...state.desk.roles.filter((r) => r.project === p.id).map((r) =>
-        row(
-          tag("strong", registeredApprover(r) ? "Approvals · all projects" : r.role),
-          link(
-            ts.find((t) => t.id === r.thread)?.title || "Previous thread",
-            h("workspace", r.thread),
-          ),
-          tag("small", modelDescription(ts.find((t) => t.id === r.thread)), "meta"),
+      const hadFocus = active && roleRows.contains(active);
+      const projectThreads = state.threads.filter(thread => thread.projectId === p.id);
+      const occurrences = new Map();
+      reconcileItems(roleRows, roleNodes, state.desk.roles.filter(r => r.project === p.id), r => {
+        const identity = JSON.stringify([r.role.toLowerCase(), r.thread, registeredApprover(r)]);
+        const occurrence = (occurrences.get(identity) ?? 0) + 1;
+        occurrences.set(identity, occurrence);
+        return JSON.stringify([identity, occurrence]);
+      }, (r, existing) => {
+        const thread = projectThreads.find(thread => thread.id === r.thread);
+        const roleName = registeredApprover(r) ? "Approvals · all projects" : r.role;
+        const title = thread?.title || "Previous thread";
+        const model = modelDescription(thread);
+        if (existing) {
+          for (const [index, text] of [roleName, title, model].entries())
+            if (existing.children[index].textContent !== text) existing.children[index].textContent = text;
+          return existing;
+        }
+        return row(
+          tag("strong", roleName),
+          link(title, h("workspace", r.thread)),
+          tag("small", model, "meta"),
           ...(selected && r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
           ...(registeredApprover(r) ? [action("Revoke Approvals", async () => {
             const environmentId = state.env.environmentId, epoch = nextBoundaryRead;
@@ -2222,9 +2236,9 @@ function projects(selected, target = content) {
               if (current()) throw error;
             }
           })] : []),
-        ),
-      ));
-      if (focusedHref) ([...roleRows.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedHref) || agents.querySelector("summary"))?.focus();
+        );
+      });
+      if (hadFocus && !roleRows.contains(active)) agents.querySelector("summary")?.focus?.();
     }
     renderRoleRows();
     roleRenderers.add(renderRoleRows);
@@ -2506,6 +2520,7 @@ function projects(selected, target = content) {
           memoryResults.replaceChildren();
         }
         renderThreads();
+        renderRoleRows();
         refreshAssignment?.();
       },
       async reload(signal) {
