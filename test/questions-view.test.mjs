@@ -5720,10 +5720,11 @@ for (const hadDefault of [true, false]) test(
   },
 );
 
+for (const winner of ["Projects shell read", "manual environment retry"])
 for (const hadModel of [true, false]) test(
   hadModel
-    ? "newer Projects snapshot supplies the team setup model after an older Inbox read drains"
-    : "newer Projects snapshot enables team setup after an older Inbox read drains",
+    ? `newer ${winner} supplies the team setup model after an older Inbox read drains`
+    : `newer ${winner} enables team setup after an older Inbox read drains`,
   async t => {
     const older = Promise.withResolvers();
     let olderRead, holdNext = false, reads = 0;
@@ -5765,18 +5766,27 @@ for (const hadModel of [true, false]) test(
       await settle();
       assert.equal(reads, before + 1);
       v.updateWorker({ modelSelection: newModel });
+      v.updateProject({ title: "Updated project" });
       v.advance(2, false);
-      v.emit({ kind: "thread.updated", sequence: 2 });
-      await v.tick(500);
-      await v.tick(0);
+      if (winner === "manual environment retry") {
+        const retry = findControl(project, "Retry environment check");
+        assert.ok(retry);
+        await retry.onclick();
+      } else {
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        await v.tick(500);
+        await v.tick(0);
+      }
       assert.equal(reads, before + 2);
       assert.equal(assign.disabled, true);
       assert.equal(setupControl(), original);
+      assert.equal(project.querySelector("summary").textContent, "Fixture project");
       await original?.onclick();
       assert.deepEqual(creates(), []);
       assert.deepEqual(v.roleAssignments, []);
-      // Return A from the held read after Projects has already returned B.
+      // Return A from the held Inbox read after the newer read has returned B.
       v.updateWorker({ modelSelection: oldModel });
+      v.updateProject({ title: "Fixture project" });
       v.advance(1, false);
       older.resolve();
       await olderRead;
@@ -5793,6 +5803,7 @@ for (const hadModel of [true, false]) test(
       assert.equal(role.value, "Keep this draft");
       assert.equal(v.workspace.querySelector("iframe"), frame);
       assert.equal(frame.srcAssignments.length, 1);
+      const acceptedTitle = project.querySelector("summary").textContent;
       document.activeElement = null;
       await setup.onclick();
       const threadId = "team-" + createHash("sha256").update("project/Researcher").digest("hex").slice(0, 32);
@@ -5801,6 +5812,7 @@ for (const hadModel of [true, false]) test(
         threadId, projectId: "project", title: "Researcher", modelSelection: newModel,
         runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
       }]);
+      assert.equal(acceptedTitle, "Updated project");
     } finally {
       older.resolve();
       await olderRead;

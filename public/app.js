@@ -486,11 +486,10 @@ function commitBoundaryRead(candidate) {
   state.threads = candidate.next.threads;
   state.rawThreads = candidate.next.rawThreads;
   state.rawProjects = candidate.next.rawProjects;
-  if (projects) {
-    state.projects = candidate.next.projects;
-    state.sequence = candidate.next.sequence;
-    embeddedProjects?.reconcile();
-  }
+  // Any accepted read can change the inputs to mounted Projects actions.
+  if (strip) state.projects = candidate.next.projects;
+  if (projects) state.sequence = candidate.next.sequence;
+  embeddedProjects?.reconcile();
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   if (!projects) reconcileNativeCounts(candidate.next.threads);
@@ -2596,7 +2595,7 @@ function projects(selected, target = content) {
     expanded: () => group.open,
     suspend,
     reconcile() {
-      if (visible()) reconcileProjects(state.projects);
+      reconcileProjects(state.projects);
     },
     async reload(signal) {
       if (!visible() || signal.aborted) return;
