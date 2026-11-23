@@ -50,6 +50,11 @@ function renderCompactHost(host) {
       ...(temp ? [temp] : []), ...(open ? [open] : []));
   }
 }
+function handleDeskAccessLoss(error) {
+  if (error.status !== 401 && error.status !== 403) return false;
+  void refresh(null, error.status === 403);
+  return true;
+}
 function setCompactHost(next) {
   if (!strip) return;
   const environmentId = next?.env.environmentId;
@@ -75,7 +80,7 @@ function setCompactHost(next) {
         renderCompactHost(nextStatus.host);
       },
       failed(error) {
-        if (error.status === 401) void refresh(null);
+        handleDeskAccessLoss(error);
       },
     });
     compactHostRefresh.start();
@@ -165,8 +170,8 @@ function setPanel(key, open) {
         } else read(result);
       },
       failed(error) {
-        if (error.status === 401) void refresh(null);
-        else if (read) read(null);
+        if ((!read || error.status === 401) && handleDeskAccessLoss(error)) return;
+        if (read) read(null);
       },
     }));
   }
@@ -1980,6 +1985,7 @@ function startStatusPolling(generation, view, update = () => {}) {
       update(next);
     } catch (error) {
       if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view) {
+        if (handleDeskAccessLoss(error)) return;
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
         ++nextBoundaryRead;
@@ -2108,13 +2114,29 @@ function projects(selected, target = content) {
     const backlog = accordion(p.id + ":backlog", "Backlog", true);
     project.append(agents, disk, questions, projectMemory, backlog);
     const usage = tag("p", workspaceUsageLabel(p.workspaceUsage), "muted");
-    if (p.workspaceRoot) {
-      if (!usageNodes.has(p.workspaceRoot)) usageNodes.set(p.workspaceRoot, []);
-      usageNodes.get(p.workspaceRoot).push(usage);
+    const diskPath = tag("p"), diskFree = tag("p", "", "meta");
+    disk.append(diskPath, diskFree, usage);
+    let usageRoot;
+    function updateDisk() {
+      const root = p.workspaceRoot;
+      if (usageRoot !== root) {
+        const prior = usageNodes.get(usageRoot);
+        prior?.delete(usage);
+        if (prior?.size === 0) usageNodes.delete(usageRoot);
+        if (root) {
+          if (!usageNodes.has(root)) usageNodes.set(root, new Set());
+          usageNodes.get(root).add(usage);
+        }
+        usageRoot = root;
+      }
+      diskPath.textContent = root || "Workspace path unavailable.";
+      diskFree.textContent = p.workspaceDisk
+        ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " +
+          new Date(p.workspaceDisk.sampledAt).toLocaleTimeString()
+        : "Filesystem space unavailable.";
+      usage.textContent = workspaceUsageLabel(p.workspaceUsage);
     }
-    disk.append(tag("p", p.workspaceRoot || "Workspace path unavailable."),
-      tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " + new Date(p.workspaceDisk.sampledAt).toLocaleTimeString() : "Filesystem space unavailable.", "meta"),
-      usage);
+    updateDisk();
     let loaded = false, controller, questionControls, loading;
     const projectVisible = () => visible() && project.open && target.contains(project);
     function suspend() { controller?.abort(); controller = null; }
@@ -2136,8 +2158,10 @@ function projects(selected, target = content) {
       });
     }
     project.addEventListener("toggle", loadProject);
-    const aliases = [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1), p.repositoryIdentity?.name].filter((value) => typeof value === "string" && value.trim()))];
-    memorySearch(projectMemory, aliases);
+    const projectAliases = () => [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
+      p.repositoryIdentity?.name].filter(value => typeof value === "string" && value.trim()))];
+    let aliases = projectAliases();
+    const memoryResults = memorySearch(projectMemory, () => aliases);
     const threadSummary = tag("p", "", "meta");
     agents.append(threadSummary, row(link("Inbox — all threads", h("inbox"))));
     const roleRows = tag("div");
@@ -2336,29 +2360,25 @@ function projects(selected, target = content) {
     lists.setAttribute("aria-live", "polite");
     backlog.append(counts, work);
     work.append(lists);
-    const identity = p.repositoryIdentity;
-    if (identity?.provider === "github" && identity.owner && identity.name)
-      backlog.append(
-        external(
-          "Repository knowledge",
-          "https://github.com/" +
-            encodeURIComponent(identity.owner) +
-            "/" +
-            encodeURIComponent(identity.name) +
-            "#readme",
-        ),
-      );
-    if (!state.env.capabilities.issues && identity?.provider === "github")
-      work.append(
-        external(
-          "Open GitHub Issues",
-          "https://github.com/" +
-            encodeURIComponent(identity.owner) +
-            "/" +
-            encodeURIComponent(identity.name) +
-            "/issues",
-        ),
-      );
+    const repositoryKnowledge = external("Repository knowledge", "https://github.com/");
+    const githubIssues = external("Open GitHub Issues", "https://github.com/");
+    backlog.append(repositoryKnowledge);
+    work.append(githubIssues);
+    function updateRepositoryLinks() {
+      const repo = p.repositoryIdentity;
+      const available = repo?.provider === "github" && Boolean(repo.owner && repo.name);
+      repositoryKnowledge.hidden = !available;
+      githubIssues.hidden = !available || Boolean(state.env.capabilities.issues);
+      if (available) {
+        const url = "https://github.com/" + encodeURIComponent(repo.owner) + "/" + encodeURIComponent(repo.name);
+        repositoryKnowledge.href = url + "#readme";
+        githubIssues.href = url + "/issues";
+      } else {
+        repositoryKnowledge.removeAttribute("href");
+        githubIssues.removeAttribute("href");
+      }
+    }
+    updateRepositoryLinks();
     const workStatus = tag("p", "", "meta"), workGroups = new Map();
     lists.append(workStatus);
     function renderWork(groups, refreshing) {
@@ -2425,7 +2445,13 @@ function projects(selected, target = content) {
         ts = state.threads.filter(t => t.projectId === p.id);
         const summary = project.querySelector("summary");
         if (summary.textContent !== p.title) summary.textContent = p.title;
-        usage.textContent = workspaceUsageLabel(p.workspaceUsage);
+        updateDisk();
+        updateRepositoryLinks();
+        const nextAliases = projectAliases();
+        if (JSON.stringify(aliases) !== JSON.stringify(nextAliases)) {
+          aliases = nextAliases;
+          memoryResults.replaceChildren();
+        }
         renderThreads();
         refreshAssignment?.();
       },
@@ -2440,6 +2466,7 @@ function projects(selected, target = content) {
       dispose() {
         suspend();
         questionControls?.dispose();
+        usageNodes.get(usageRoot)?.delete(usage);
         refreshAssignment?.dispose();
         roleRenderers.delete(renderRoleRows);
         roleRenderers.delete(renderRoleSetup);
@@ -2551,7 +2578,9 @@ function workspace(id, hideDesk = true) {
 const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
 let unattributedSessions;
 
-function memorySearch(container, aliases = null) {
+function memorySearch(container, projectAliases = null) {
+  const generation = version;
+  let searchVersion = 0;
   const search = input("Search historical sessions"),
     results = tag("section");
   container.append(row(search, action("Search", run)), results);
@@ -2560,17 +2589,21 @@ function memorySearch(container, aliases = null) {
   };
   async function run() {
     const body = { query: search.value, limit: 20 };
+    const aliases = projectAliases?.(), attempt = ++searchVersion;
+    const current = () => generation === version && attempt === searchVersion && aliases === projectAliases?.();
     let responses;
     try {
       responses = aliases
         ? await Promise.all(aliases.map((project) => memory("search", { ...body, project })))
         : [await memory("search", body)];
     } catch (error) {
+      if (!current()) return;
       const failure = tag("p", "Memory search failed: " + error.message);
       failure.setAttribute("role", "alert");
       results.replaceChildren(failure, link("Memory — all projects", h("memory")));
       return;
     }
+    if (!current()) return;
     const hits = new Map();
     for (const response of responses)
       for (const hit of response.hits || [])
@@ -2586,6 +2619,7 @@ function memorySearch(container, aliases = null) {
         });
       count = await unattributedSessions;
     }
+    if (!current()) return;
     results.replaceChildren();
     for (const hit of hits.values()) {
       const e = tag("article", "", "card");
@@ -2784,7 +2818,7 @@ function scheduleShellRefresh(delay = 500) {
   }, delay);
 }
 
-async function refresh(snapshot) {
+async function refresh(snapshot, ownerAccessRequired = false) {
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
   const generation = ++version,
@@ -2814,8 +2848,9 @@ async function refresh(snapshot) {
       clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
       workspacePanel.replaceChildren();
       workspaceEnvironment = undefined;
-      hostDetails?.querySelector("#workspace-external")?.remove();
+      hostDetails?.replaceChildren();
       state = null;
+      unattributedSessions = undefined;
       issueCache = {};
       inboxDrawers.clear();
       completedNative = new Map();
@@ -2826,7 +2861,14 @@ async function refresh(snapshot) {
       projectWorkCache.clear();
       projectQuestionCache.clear();
       questionRevalidators.clear();
+      roleRenderers.clear();
       navBar(view);
+      if (ownerAccessRequired) {
+        content.replaceChildren(tag("h1", "Owner desk access required"),
+          tag("p", "This T3 session no longer has owner desk access."),
+          row(action("Retry", refresh), external("Open T3", location.origin + "/")));
+        return;
+      }
       return pairing();
     }
     const focusedAccordion = view === "projects" && content.contains(document.activeElement)
@@ -2991,6 +3033,7 @@ async function refresh(snapshot) {
       if (isShellView(view)) startShellUpdates(generation);
       return;
     }
+    if (handleDeskAccessLoss(error)) return;
     stopShellUpdates();
     clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
     // Outstanding issue reads belong to the unavailable desk instance.

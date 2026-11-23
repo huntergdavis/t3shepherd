@@ -49,6 +49,7 @@ class Element {
 
   setAttribute(name, value) { this[name] = value; }
   getAttribute(name) { return this[name] ?? null; }
+  removeAttribute(name) { delete this[name]; }
   addEventListener(type, callback) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(callback);
@@ -1080,7 +1081,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       if (holdTicket) await holdTicket();
       return Response.json({ ticket: "fixture" });
     }
-    if (path === "/desk/api/status" && getStatus) return getStatus();
+    if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus();
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); const input = JSON.parse(options.body), previousVersion = decisionVersion++, priorStarted = decisionStarted || Boolean(getDecisionReservation?.()?.deliveryStarted), priorPending = decisionPending; decisionMarkerSeen ||= input.markerObserved; decisionPending = true; return Response.json(getDecisionClaim?.(input) ?? { lease: "fixture", priorStarted, priorPending, previousVersion, claimVersion: decisionVersion, markerSeen: decisionMarkerSeen }); }
     if (path === "/desk/api/decision/observe" && decisionFixture) { onDecisionObserve?.(); decisionMarkerSeen = true; decisionPending = false; return Response.json({ observed: true }); }
@@ -1203,6 +1204,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     clearSecond() { secondCleared = true; },
     moveProject(id) { project.id = thread.projectId = id; },
     replaceWorker(id) { thread.id = id; },
+    updateProject(fields) { Object.assign(project, fields); },
     setPending(request) { thread.pendingRuntimeRequest = request; },
     setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
@@ -5587,4 +5589,81 @@ test("collapsing the nested Projects group cancels its stream and prevents child
   await v.tick(0);
   assert.ok(v.sockets.flatMap(socket => socket.sent).length > before);
   v.elements.get("#projects-toggle").onclick();
+});
+
+test("same project metadata update refreshes Memory aliases, workspace disk, and repository destinations in place", async t => {
+  const requests = [];
+  const v = await mountShellList(t, "#projects/project", (path, body) => {
+    if (path.endsWith("/projects")) return { projects: [] };
+    requests.push(body);
+    return { hits: [] };
+  }, { strip: true });
+  const panel = v.elements.get("#desk-projects");
+  await v.tick(0);
+  const original = panel.querySelector("div"); // The current disclosure survives reconciliation.
+  const frame = v.workspace.querySelector("iframe");
+  const field = label => panel.querySelectorAll("input").find(node => node.placeholder === label);
+  const search = field("Search historical sessions"), role = field("Role, e.g. Coordinator");
+  search.value = "retain query";
+  role.value = "Reviewer 2";
+  const metadataUpdate = async (sequence, fields) => {
+    v.updateProject(fields);
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+  };
+  const repoLink = label => panel.querySelectorAll("a").find(node => node.textContent === label);
+  await metadataUpdate(2, {
+    repositoryIdentity: { provider: "github", owner: "first", name: "old-repository" },
+  });
+  assert.equal(repoLink("Repository knowledge").href, "https://github.com/first/old-repository#readme");
+  await findControl(panel, "Search").onclick();
+  assert.deepEqual(requests.map(body => body.project), ["Fixture project", "fixture-root", "old-repository"]);
+  requests.length = 0;
+  await metadataUpdate(3, {
+    title: "Renamed project", workspaceRoot: "/workspace/new-root",
+    workspaceDisk: { free: 1024, total: 2048, sampledAt: createdAt },
+    repositoryIdentity: { provider: "github", owner: "second", name: "new-repository" },
+  });
+  assert.equal(repoLink("Repository knowledge").href, "https://github.com/second/new-repository#readme");
+  assert.equal(repoLink("Open GitHub Issues").href, "https://github.com/second/new-repository/issues");
+  assert.match(v.text(panel), /\/workspace\/new-root.*1\.0 KiB free of 2\.0 KiB on workspace filesystem/);
+  assert.doesNotMatch(v.text(panel), /\/workspace\/fixture-root/);
+  await findControl(panel, "Search").onclick();
+  assert.deepEqual(requests, ["Renamed project", "new-root", "new-repository"]
+    .map(project => ({ query: "retain query", limit: 20, project })));
+  assert.equal(panel.querySelector("div"), original);
+  assert.equal(field("Search historical sessions"), search);
+  assert.equal(field("Role, e.g. Coordinator"), role);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  await metadataUpdate(4, { repositoryIdentity: null });
+  assert.equal(repoLink("Repository knowledge").hidden, true);
+  assert.equal(repoLink("Repository knowledge").getAttribute("href"), null);
+  assert.equal(repoLink("Open GitHub Issues").getAttribute("href"), null);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#projects/project", null, { strip: true,
+    getStatus: () => { reads++; return Response.json({ error: "An owner desk session is required." }, { status: 403 }); },
+  });
+  await v.tick(0);
+  assert.equal(v.elements.get("#desk-projects").hidden, false);
+  assert.ok(v.workspace.querySelector("iframe"));
+  assert.match(v.text(v.elements.get("#desk-projects")), /Fixture project/);
+  await v.tick(60_000);
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(v.elements.get("#desk-strip").hidden, true);
+  assert.equal(v.elements.get("#desk-projects").hidden, true);
+  assert.equal(v.elements.get("#desk-projects").children.length, 0);
+  assert.equal(v.workspace.querySelector("iframe"), null);
+  assert.match(v.text(), /Owner desk access required/);
+  assert.doesNotMatch(v.text(), /Enter a pairing code/);
+  await v.tick(60_000);
+  assert.equal(reads, 1);
 });
