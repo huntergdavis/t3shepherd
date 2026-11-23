@@ -1124,7 +1124,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     }
     assert.equal(path, "/desk/api/bootstrap");
     const startingEnvironment = environmentId;
-    if (holdBootstrap) await holdBootstrap(options?.signal);
+    if (holdBootstrap) {
+      const override = await holdBootstrap(options?.signal);
+      if (override instanceof Response) return override;
+    }
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired,
@@ -5919,6 +5922,77 @@ test("a new Host sample updates details without replacing the workspace link's p
   assert.equal(v.workspace.querySelector("iframe"), frame);
   assert.equal(frame.srcAssignments.length, 1);
 });
+
+for (const newerRetry of [true, false]) test(
+  newerRetry
+    ? "an older Projects 403 after a verified retry preserves the focused draft and iframe"
+    : "a current Projects 403 clears the paired owner panels and iframe",
+  async t => {
+    const denial = Promise.withResolvers();
+    let holdNext = false, reads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return denial.promise; } },
+    });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const role = project.querySelector("input"), select = project.querySelector("select");
+      const assign = findControl(project, "Assign role");
+      const frame = v.workspace.querySelector("iframe");
+      role.value = "Retain role draft";
+      select.value = "worker";
+      select.emit("change");
+      document.activeElement = role;
+      assert.equal(assign.disabled, false);
+      const before = reads;
+      holdNext = true;
+      v.updateProject({ title: "Verified project" });
+      v.advance(2, false);
+      v.emit({ kind: "thread.updated", sequence: 2 });
+      await v.tick(500);
+      await v.tick(0);
+      assert.equal(reads, before + 1);
+      assert.equal(assign.disabled, true);
+      if (newerRetry) {
+        await findControl(project, "Retry environment check").onclick();
+        assert.equal(reads, before + 2);
+        assert.equal(assign.disabled, true);
+      }
+      denial.resolve(Response.json({ error: "An owner desk session is required." }, { status: 403 }));
+      await v.tick(0);
+      await settle();
+      if (newerRetry) {
+        assert.equal(panel.hidden, false);
+        assert.equal(project.querySelector("summary").textContent, "Verified project");
+        assert.equal(project.querySelector("input"), role);
+        assert.equal(role.value, "Retain role draft");
+        assert.equal(document.activeElement, role);
+        assert.equal(assign.disabled, false);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.text(), /Owner desk access required/);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(panel.contains(role), false);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), /Owner desk access required/);
+        assert.doesNotMatch(v.text(), /Enter a pairing code/);
+      }
+      assert.deepEqual(v.roleAssignments, []);
+    } finally {
+      denial.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
 
 test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {
   let reads = 0;

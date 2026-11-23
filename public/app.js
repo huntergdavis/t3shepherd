@@ -169,8 +169,9 @@ function setPanel(key, open) {
         } else read(result);
       },
       failed(error) {
-        if ((!read || error.status === 401) && handleDeskAccessLoss(error)) return;
-        if (read) read(null);
+        if (!read) return;
+        if (error.status === 401 && handleDeskAccessLoss(error)) return;
+        read(null);
       },
     }));
   }
@@ -528,15 +529,19 @@ async function retryBoundary(signal) {
   const ticket = beginBoundaryRead();
   const commit = signal && Promise.withResolvers();
   if (commit) ticket.projects = { signal, resolve: commit.resolve };
+  const current = () => !signal?.aborted && ticket.generation === version && ticket.id === nextBoundaryRead;
   let next;
   try {
     next = await readDesk({ deferQuestions: true, signal });
-    if (signal?.aborted) { next = undefined; return; }
-    if (ticket.generation !== version || ticket.id !== nextBoundaryRead) return;
+    if (!current()) return;
     if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) {
       await refresh(next);
       return;
     }
+  } catch (error) {
+    // Access loss can tear down the desk, so only the current read may report it.
+    if (!current() || handleDeskAccessLoss(error)) return;
+    throw error;
   } finally {
     endBoundaryRead(ticket, next);
   }
