@@ -1,3 +1,4 @@
+import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
 import {
   caughtUp,
   coordinatorQuestions,
@@ -23,12 +24,224 @@ import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
   workspacePanel = document.querySelector("#workspace"),
   nav = document.querySelector("nav"),
-  notice = document.querySelector("#notice");
+  notice = document.querySelector("#notice"),
+  strip = document.querySelector("#desk-strip"),
+  hostDetails = document.querySelector("#desk-host"),
+  hostDetailMetrics = document.querySelector("#host-detail-metrics"),
+  hostToggle = document.querySelector("#host-toggle");
+let compactHostRefresh, compactHostEnvironment, compactHostSample, workspaceEnvironment;
+const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
+  .map(key => [key, document.querySelector("#metric-" + key)]));
+const compactHostVisible = () => pageActive && document.visibilityState !== "hidden" && strip && !strip.hidden;
+function renderCompactHost(host) {
+  compactHostSample = host;
+  for (const [key, value] of Object.entries(compactHostMetrics(host))) {
+    const node = metricNodes[key];
+    if (!node) continue;
+    if (key === "temperature") node.dataset.missing = String(value === null);
+    if (node.textContent !== (value ?? "")) node.textContent = value ?? "";
+  }
+  if (hostDetails && !hostDetails.hidden) {
+    const grid = tag("div", "", "host-grid");
+    grid.append(historyCard("CPU", host?.history, "cpu"), historyCard("Memory", host?.history, "memory"));
+    const disk = tag("p", host?.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Disk metrics unavailable.");
+    const temp = host?.temperature ? tag("p", host.temperature.celsius + " °C · " + host.temperature.sensor) : null;
+    hostDetailMetrics.replaceChildren(tag("p", host?.name || "Host metrics unavailable."), grid, disk,
+      ...(temp ? [temp] : []));
+  }
+}
+function handleDeskAccessLoss(error) {
+  if (error.status !== 401 && error.status !== 403) return false;
+  void refresh(null, error.status === 403);
+  return true;
+}
+function setCompactHost(next) {
+  if (!strip) return;
+  const environmentId = next?.env.environmentId;
+  strip.hidden = !environmentId;
+  if (!environmentId || environmentId !== compactHostEnvironment) {
+    compactHostRefresh?.stop();
+    compactHostRefresh = null;
+    compactHostEnvironment = environmentId;
+    hostDetails.hidden = true;
+    hostToggle.setAttribute("aria-expanded", "false");
+  }
+  renderCompactHost(next?.desk.host);
+  if (environmentId && !compactHostRefresh) {
+    let authority;
+    compactHostRefresh = createHostRefresh({
+      visible: compactHostVisible,
+      read(signal) {
+        authority = ++deskReadOrder;
+        return api("/desk/api/status?panel=host", undefined, signal);
+      },
+      publish(nextStatus) {
+        if (authority < verifiedDeskRead) return;
+        if (!nextStatus?.environmentId || nextStatus.environmentId !== compactHostEnvironment) {
+          verifyPanelEnvironment();
+          return;
+        }
+        renderCompactHost(nextStatus.host);
+      },
+      failed(error) {
+        if (authority >= verifiedDeskRead) handleDeskAccessLoss(error);
+      },
+    });
+    compactHostRefresh.start();
+  }
+}
+const stripPanels = new Map(["host", "providers", "projects"].map(key => [key, {
+  panel: document.querySelector("#desk-" + key),
+  button: document.querySelector("#" + key + "-toggle"),
+  checkbox: document.querySelector("#" + key + "-check"),
+}]));
+const projectPanel = stripPanels.get("projects").panel;
+const panelsToggle = document.querySelector("#panels-toggle");
+const panelsPopover = document.querySelector("#panels-popover");
+const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
+const openPanels = new Set();
+const stripRefresh = new Map();
+const populatedPanels = new Set();
+let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
+let embeddedProjectsSequence;
+
+function closePanelPicker(returnFocus = false) {
+  if (!panelsPopover || panelsPopover.hidden) return;
+  panelsPopover.hidden = true;
+  panelsToggle.setAttribute("aria-expanded", "false");
+  if (returnFocus) panelsToggle.focus();
+}
+if (panelsToggle) panelsToggle.onclick = () => {
+  if (!panelsPopover.hidden) return closePanelPicker();
+  panelsPopover.hidden = false;
+  panelsToggle.setAttribute("aria-expanded", "true");
+  panelsPopover.querySelector("input")?.focus();
+};
+strip?.addEventListener("keydown", event => {
+  if (event.key === "Escape" && !panelsPopover.hidden) {
+    event.preventDefault();
+    closePanelPicker(true);
+  }
+});
+document.addEventListener?.("pointerdown", event => {
+  if (panelsPopover && !panelsPopover.contains(event.target) && event.target !== panelsToggle)
+    closePanelPicker();
+});
+narrowStrip?.addEventListener("change", event => {
+  const active = document.activeElement;
+  const former = [...stripPanels.values()].find(({ button }) => button === active);
+  if (event.matches && former) panelsToggle.focus();
+  if (!event.matches && (active === panelsToggle || panelsPopover.contains(active))) {
+    closePanelPicker();
+    stripPanels.get("host").button.focus();
+  }
+});
+
+function setPanel(key, open, hasFreshBootstrap = false) {
+  const { panel, button, checkbox } = stripPanels.get(key);
+  if (!panel) return;
+  if (!open && panel.contains(document.activeElement)) {
+    (narrowStrip?.matches ? panelsToggle : button)?.focus();
+  }
+  if (open) openPanels.add(key);
+  else openPanels.delete(key);
+  panel.hidden = !open;
+  if (!open && key === "projects") embeddedProjects?.suspend();
+  button.setAttribute("aria-expanded", String(open));
+  checkbox.checked = open;
+  if (key === "host") {
+    if (open) renderCompactHost(compactHostSample);
+    return;
+  }
+  if (open && state && !populatedPanels.has(key)) {
+    populatedPanels.add(key);
+    const environmentId = state.env.environmentId, generation = version;
+    const visible = () => compactHostVisible() && !panel.hidden && generation === version &&
+      (key !== "projects" || embeddedProjects?.expanded());
+    const read = key === "providers" ? providerRenderer(panel) : null;
+    let authority;
+    if (key === "projects") embeddedProjects = projects(selectedStripProject, panel);
+    stripRefresh.set(key, createHostRefresh({
+      visible,
+      read: async signal => {
+        if (read) {
+          authority = ++deskReadOrder;
+          return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
+        }
+        if (await retryBoundary(signal) && !signal.aborted && visible()) await embeddedProjects?.reload(signal);
+      },
+      publish(result) {
+        if (!read || authority < verifiedDeskRead) return;
+        if (result?.environment?.environmentId !== environmentId) {
+          verifyPanelEnvironment();
+        } else read(result);
+      },
+      failed(error) {
+        if (!read || authority < verifiedDeskRead) return;
+        if (error.status === 401 && handleDeskAccessLoss(error)) return;
+        read(null);
+      },
+    }));
+  }
+  const poll = stripRefresh.get(key);
+  if (key === "projects" && hasFreshBootstrap) poll?.start();
+  else poll?.visibilityChanged();
+  if (key === "projects") syncEmbeddedShell();
+}
+for (const [key, { button, checkbox }] of stripPanels) {
+  if (button) button.onclick = () => setPanel(key, !openPanels.has(key));
+  if (checkbox) checkbox.onchange = () => setPanel(key, checkbox.checked);
+}
+function resetStripPanels(clear = false) {
+  embeddedProjects?.suspend();
+  embeddedProjects = null;
+  stopEmbeddedShell?.();
+  stopEmbeddedShell = null;
+  clearTimeout(embeddedShellTimer);
+  closePanelPicker();
+  if (clear) openPanels.clear();
+  for (const poll of stripRefresh.values()) poll.stop();
+  stripRefresh.clear();
+  populatedPanels.clear();
+  for (const [key, { panel }] of stripPanels) {
+    if (!panel) continue;
+    panel.hidden = true;
+    if (key !== "host") panel.replaceChildren();
+    if (clear) setPanel(key, false);
+  }
+}
+function syncEmbeddedShell() {
+  if (!compactHostVisible() || !openPanels.has("projects") || !embeddedProjects?.expanded()) {
+    stopEmbeddedShell?.();
+    stopEmbeddedShell = null;
+    clearTimeout(embeddedShellTimer);
+    return;
+  }
+  stopEmbeddedShell ??= subscribeShell((sequence, snapshot) => {
+    if (!snapshot && sequence <= embeddedProjectsSequence) return;
+    ++nextBoundaryRead;
+    stripRefresh.get("projects")?.cancel();
+    embeddedProjects?.suspend({ keepMemorySearch: true });
+    invalidateNativeQuestions();
+    clearTimeout(embeddedShellTimer);
+    embeddedShellTimer = setTimeout(() => stripRefresh.get("projects")?.request(), 500);
+  });
+}
+function syncStripVisibility() {
+  compactHostRefresh?.visibilityChanged();
+  for (const poll of stripRefresh.values()) poll.visibilityChanged();
+  if (!compactHostVisible()) embeddedProjects?.suspend();
+  syncEmbeddedShell();
+}
+document.addEventListener?.("visibilitychange", () => {
+  syncStripVisibility();
+  syncDeskVisibility();
+});
 let state,
   version = 0,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
-let issueCache = {};
+let issueCache = {}, issueCapabilityRevision = 0;
 let nativeCountVersion = 0;
 let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map(), nativeOutcomeVersion = new Map(), nativeOutcomeErrors = new Map();
 const nativeKey = (request) => JSON.stringify([request.thread.id, request.id, request.thread.projectId]);
@@ -102,31 +315,31 @@ const evidenceThreads = () => new Set([
 ]);
 const nextIssueRevision = (cache) => cache.revision = (cache.revision ?? 0) + 1;
 const nextIssueEvidence = (cache) => cache.evidence = (cache.evidence ?? 0) + 1;
+const issueSourceKey = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
+const anonymousIssueSignature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey || "#" + entry.number,
+  typeof entry.state === "string" ? entry.state : entry.state?.name || entry.state?.category,
+  entry.reviewDecision, entry.checksState,
+  (entry.assignees || []).map(a => a.login).filter(Boolean).sort(),
+  (Array.isArray(entry.labels) ? entry.labels : []).map(label => typeof label === "string" ? label : label.name)
+    .filter(label => /^p[0-9]\b/i.test(label || "")).sort()]);
 // Anonymous rows have no durable identity. Preserve the largest observed
 // multiplicity of each distinguishable row until complete coverage returns.
 function mergePartialIssues(observed, known) {
   const rows = [...observed], groups = new Map();
-  const group = (entry) => JSON.stringify([entry.projectId, entry.tracker, entry.host, entry.scope]);
-  const signature = (entry) => JSON.stringify([entry.title, entry.body, entry.displayKey || "#" + entry.number,
-    typeof entry.state === "string" ? entry.state : entry.state?.name || entry.state?.category,
-    entry.reviewDecision, entry.checksState,
-    (entry.assignees || []).map((a) => a.login).filter(Boolean).sort(),
-    (Array.isArray(entry.labels) ? entry.labels : []).map((label) => typeof label === "string" ? label : label.name)
-      .filter((label) => /^p[0-9]\b/i.test(label || "")).sort()]);
   for (const entry of known) {
     const id = issueIdentity(entry);
     if (id === entry) {
-      const key = group(entry);
+      const key = issueSourceKey(entry);
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(entry);
     } else if (!rows.some((item) => item.projectId === entry.projectId && issueIdentity(item) === id)) rows.push(entry);
   }
   for (const [key, prior] of groups) {
-    const current = observed.filter((entry) => issueIdentity(entry) === entry && group(entry) === key);
+    const current = observed.filter((entry) => issueIdentity(entry) === entry && issueSourceKey(entry) === key);
     const available = new Map();
-    for (const entry of current) available.set(signature(entry), (available.get(signature(entry)) || 0) + 1);
+    for (const entry of current) available.set(anonymousIssueSignature(entry), (available.get(anonymousIssueSignature(entry)) || 0) + 1);
     for (const entry of prior) {
-      const sig = signature(entry), matches = available.get(sig) || 0;
+      const sig = anonymousIssueSignature(entry), matches = available.get(sig) || 0;
       if (matches) { available.set(sig, matches - 1); continue; }
       rows.push(entry);
     }
@@ -213,6 +426,8 @@ const questionRevalidators = new Set();
 const roleRenderers = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
+// Only a verified bootstrap supersedes Host or Providers reads issued before it.
+let deskReadOrder = 0, verifiedDeskRead = 0;
 let pageLifecycleEpoch = 0, pageActive = true;
 function roleBindings(roles) {
   if (!Array.isArray(roles) || roles.some((r) => !r || typeof r.role !== "string" || typeof r.project !== "string")) return null;
@@ -228,18 +443,34 @@ function invalidateNativeQuestions() {
   for (const item of questionRevalidators) item.invalidate();
   if (state) navBar(scope()[0]);
 }
-function beginBoundaryRead() {
+function beginBoundaryRead(signal) {
   if (boundaryReads++ === 0) boundaryCandidate = null;
   invalidateNativeQuestions();
-  return { id: ++nextBoundaryRead, generation: version };
+  return { id: ++nextBoundaryRead, generation: version, order: ++deskReadOrder, signal };
+}
+function currentBoundaryRead(ticket) {
+  return ticket.id === nextBoundaryRead && ticket.generation === version &&
+    !ticket.signal?.aborted;
 }
 function endBoundaryRead(ticket, next) {
-  if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) boundaryCandidate = { ticket, next };
+  if (!boundaryCandidate || ticket.id > boundaryCandidate.ticket.id) {
+    boundaryCandidate?.ticket.projects?.resolve(false);
+    boundaryCandidate = { ticket, next };
+  } else ticket.projects?.resolve(false);
   if (--boundaryReads !== 0) return;
   const candidate = boundaryCandidate;
   boundaryCandidate = null;
+  let accepted = false;
+  try {
+    accepted = commitBoundaryRead(candidate);
+  } finally {
+    candidate.ticket.projects?.resolve(accepted);
+  }
+}
+function commitBoundaryRead(candidate) {
+  const projects = candidate.ticket.projects;
   // A shell/status invalidation supersedes reads before the debounce starts.
-  if (!candidate || candidate.ticket.id !== nextBoundaryRead) {
+  if (candidate.ticket.id !== nextBoundaryRead || candidate.ticket.signal?.aborted) {
     invalidateNativeQuestions();
     return;
   }
@@ -259,15 +490,39 @@ function endBoundaryRead(ticket, next) {
     return;
   }
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
+  const issuesChanged = Boolean(state.env.capabilities.issues) !== Boolean(candidate.next.env.capabilities.issues);
+  state.env = candidate.next.env;
+  if (issuesChanged) {
+    issueCapabilityRevision++;
+    nextIssueRevision(issueCache);
+    issueCache.load = null;
+    issueCache.queue = null;
+    issueCache.checkedAt = 0;
+    for (const [id, groups] of projectWorkCache)
+      projectWorkCache.set(id, groups.filter(group => group.title !== "Issues"));
+  }
   state.desk.roles = candidate.next.desk.roles;
   syncNativeDepartures(candidate.next.threads, state.threads);
   state.threads = candidate.next.threads;
   state.rawThreads = candidate.next.rawThreads;
   state.rawProjects = candidate.next.rawProjects;
+  // Any accepted read can change the inputs to mounted Projects actions.
+  if (strip) state.projects = candidate.next.projects;
+  // Projects can consume an update without redrawing the Inbox.
+  if (projects) embeddedProjectsSequence = candidate.next.sequence;
+  embeddedProjects?.reconcile();
   if (rolesChanged) for (const render of roleRenderers) render();
+  verifiedDeskRead = Math.max(verifiedDeskRead, candidate.ticket.order);
   boundaryVerified = true;
-  reconcileNativeCounts(candidate.next.threads);
-  for (const item of questionRevalidators) item.revalidate(candidate.next.threads);
+  if (!projects) reconcileNativeCounts(candidate.next.threads);
+  for (const item of questionRevalidators) item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged);
+  if (!hostTimer && shellViewVisible()) resumeStatusPolling?.();
+  if (shellGeneration === version && candidate.next.sequence > state.sequence) {
+    // Verification can advance the snapshot without rendering the shell view.
+    shellDirty = true;
+    scheduleShellRefresh();
+  }
+  return true;
 }
 function updateQuestionLinks(questions) {
   const asking = new Set(questions.map((question) => question.thread.id));
@@ -297,16 +552,43 @@ function reconcileNativeCounts(threads) {
     navBar(scope()[0]);
   });
 }
-async function retryBoundary() {
-  const ticket = beginBoundaryRead();
+async function retryBoundary(signal) {
+  const ticket = beginBoundaryRead(signal);
+  const commit = signal && Promise.withResolvers();
+  if (commit) ticket.projects = { resolve: commit.resolve };
   let next;
   try {
-    next = await readDesk({ deferQuestions: true });
-    if (ticket.generation !== version || ticket.id !== nextBoundaryRead) return;
-    if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) await refresh(next);
+    next = await readDesk({ deferQuestions: true, signal });
+    if (!currentBoundaryRead(ticket)) return;
+    if (!next || next.env.environmentId !== state?.env.environmentId || pendingDirectGeneration === version) {
+      await refresh(next, false, ticket);
+      return;
+    }
+  } catch (error) {
+    // Access loss can tear down the desk, so only the current read may report it.
+    if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
+    throw error;
   } finally {
     endBoundaryRead(ticket, next);
   }
+  if (commit && !signal.aborted) {
+    // Keep the scoped poll single-flight while an older read still holds the
+    // boundary open. Closing the panel cancels the wait and any follow-up reads.
+    const cancel = () => commit.resolve(false);
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await commit.promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+}
+function verifyPanelEnvironment() {
+  const verification = retryBoundary();
+  const ticket = nextBoundaryRead;
+  void verification.catch(error => {
+    if (ticket === nextBoundaryRead) feedback(error.message);
+  });
 }
 function refreshIssueCounts(generation) {
   const cache = issueCache;
@@ -391,10 +673,10 @@ const row = (...nodes) => {
 const h = (view, id = "") =>
   "#" + view + (id ? "/" + encodeURIComponent(id) : "");
 function scope() {
-  const [view = "inbox", id = ""] = (location.hash.slice(1) || "inbox").split(
+  const [route = "workspace", id = ""] = (location.hash.slice(1) || "workspace").split(
     "/",
   );
-  return [view, decodeURIComponent(id)];
+  return [route === "providers" && !strip ? "projects" : route, decodeURIComponent(id)];
 }
 function feedback(text) {
   notice.textContent = text;
@@ -439,7 +721,7 @@ function input(label, type = "text") {
   return x;
 }
 function navBar(view) {
-  nav.replaceChildren(
+  nav?.replaceChildren(
     ...views.map((key) => {
       const a = link(
           viewLabels[key] + (key === "questions" && state ? " (" + countLabel() + ")" : ""),
@@ -790,8 +1072,10 @@ function inbox() {
     list.append(threadRow(t));
   content.append(list);
 }
-async function questionView(project, generation, target = content) {
+async function questionView(project, generation, target = content, panel) {
+  const panelVisible = () => !panel || panel.visible();
   const { threads, projects, env } = state;
+  const issuesEnabled = () => state?.env.environmentId === env.environmentId && Boolean(state.env.capabilities.issues);
   const selected = projects.filter((p) => !project || p.id === project);
   if (project && target === content)
     target.append(row(
@@ -799,7 +1083,7 @@ async function questionView(project, generation, target = content) {
       link("All questions", h("questions")),
     ));
   if (project && !selected.length) {
-    target.append(tag("p", "This project is unavailable. Choose All questions."));
+    target.append(tag("p", "This project is unavailable. Choose another project."));
     return;
   }
 
@@ -848,8 +1132,8 @@ async function questionView(project, generation, target = content) {
     });
     status.replaceChildren(
       sourceStatus("Native T3 requests", sources.native, loadNative),
-      sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
-      sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? retryReports : refresh),
+      sourceStatus("GitHub decisions", sources.issues, issuesEnabled() ? loadIssues : refresh),
+      sourceStatus("Reported needs", sources.coordinator, issuesEnabled() ? retryReports : refresh),
       ...(!boundaryVerified ? [row(tag("small", "Environment not verified; answers are disabled.", "meta"), action("Retry environment check", retryBoundary))] : []),
     );
     empty.textContent = caughtUp(Object.values(sources))
@@ -857,8 +1141,8 @@ async function questionView(project, generation, target = content) {
       : "";
     const rows = questionRows(
       sources.native.entries,
-      sources.issues.entries,
-      sources.coordinator.entries,
+      issuesEnabled() ? sources.issues.entries : [],
+      issuesEnabled() ? sources.coordinator.entries : [],
       verifiedIssueDetails,
     );
     for (const { key, entry, source, reports } of rows) {
@@ -884,7 +1168,7 @@ async function questionView(project, generation, target = content) {
         if (source === "native") {
           panel.dataset.nativeKey = key;
           const shape = requestShape(entry);
-          const canRespond = () => cards.get(key)?.panel === panel && generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
+          const canRespond = () => panelVisible() && cards.get(key)?.panel === panel && generation === version && state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" &&
             sources.native.entries.some((current) => requestKey(current) === requestKey(entry) && !current.unverified && requestShape(current) === shape && (!current.nativeOnly && (current.approval || current.fields?.length)));
           nativeQuestionCard(entry, panel, () => answerRecorded(entry), canRespond);
           restoreDraft(panel, draft);
@@ -898,7 +1182,7 @@ async function questionView(project, generation, target = content) {
           );
           const form = tag("section");
           let boundCoordinator;
-          const canOpen = () => cards.get(key)?.panel === panel && generation === version &&
+          const canOpen = () => issuesEnabled() && panelVisible() && cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
             sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry) && current.title === entry.title && current.body === entry.body);
           const canRespond = () => canOpen() && decisionTargetValid(state, entry.projectId, boundCoordinator);
@@ -915,6 +1199,7 @@ async function questionView(project, generation, target = content) {
         if (focusLink) [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusLink.href && a.textContent === focusLink.text)?.focus();
       }
       const card = cards.get(key);
+      card.panel.hidden = false;
       if (source === "native") {
         const verified = boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" && !entry.unverified && card.shape === requestShape(entry);
         const actionable = verified && (!entry.nativeOnly && (entry.approval || entry.fields?.length));
@@ -972,6 +1257,16 @@ async function questionView(project, generation, target = content) {
     const visible = new Set(rows.map(({ key }) => key));
     for (const [key, card] of cards) {
       if (visible.has(key)) continue;
+      // Keep compatible decision drafts mounted across capability loss. A
+      // fresh list must confirm the same issue and content before showing one.
+      if (card.review && (!issuesEnabled() || (card.panel.hidden && sources.issues.status === "loading"))) {
+        card.panel.hidden = true;
+        for (const button of [card.review, ...card.panel.querySelectorAll("[data-decision-response]")]) {
+          button.disabled = true;
+          button.dataset.verificationBlocked = "true";
+        }
+        continue;
+      }
       card.panel.remove();
       cards.delete(key);
     }
@@ -1016,8 +1311,25 @@ async function questionView(project, generation, target = content) {
     sources.native = loadingQuestions(sources.native.entries);
     render();
   }
-  questionRevalidators.add({ invalidate: invalidateNative, revalidate: (latestThreads) => { latestVerifiedThreads = latestThreads; return loadNative(); } });
-  async function loadNative(latestThreads = latestVerifiedThreads) {
+  const revalidator = { invalidate: invalidateNative, revalidate(latestThreads, scoped, issuesChanged) {
+    latestVerifiedThreads = latestThreads;
+    if (issuesChanged) {
+      issueLoad++;
+      verifiedIssueDetails = new Set();
+      sources.issues = issuesEnabled() ? loadingQuestions() : questionSource([], ["This T3 environment does not expose Issues."]);
+      sources.coordinator = issuesEnabled() ? loadingQuestions() : questionSource([], sources.issues.errors);
+      render();
+      if (!scoped && panelVisible()) void loadIssues();
+    }
+    if (!scoped && panelVisible()) return loadNative();
+  } };
+  questionRevalidators.add(revalidator);
+  panel?.register({
+    reload: (latest, signal) => Promise.all([loadNative(latest, signal), loadIssues(signal)]),
+    dispose: () => questionRevalidators.delete(revalidator),
+  });
+  async function loadNative(latestThreads = latestVerifiedThreads, signal = panel?.signal()) {
+    if (!panelVisible() || signal?.aborted) return;
     const load = ++nativeLoad;
     const completionRevision = nativeCompletionRevision;
     const observation = ++nativeObservation;
@@ -1025,8 +1337,8 @@ async function questionView(project, generation, target = content) {
     const { entries } = sources.native;
     sources.native = loadingQuestions(entries);
     render();
-    const queue = await nativeQuestions(latestThreads, project, rpcInEnvironment(env.environmentId), evidenceThreads());
-    if (generation !== version || load !== nativeLoad) return;
+    const queue = await nativeQuestions(latestThreads, project, rpcInEnvironment(env.environmentId, signal), evidenceThreads());
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== nativeLoad) return;
     const priorThreadErrors = new Map(nativeOutcomeErrors);
     retireNativeCompletions(queue, completionRevision, observation);
     sources.native = questionSource(
@@ -1069,8 +1381,9 @@ async function questionView(project, generation, target = content) {
     render();
   }
 
-  async function loadIssues() {
-    const load = ++issueLoad;
+  async function loadIssues(signal = panel?.signal()) {
+    if (!panelVisible() || signal?.aborted) return;
+    const load = ++issueLoad, capabilityRevision = issueCapabilityRevision;
     if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
     const cache = issueCache, startedEvidence = nextIssueEvidence(cache);
     issueStartedEvidence = startedEvidence;
@@ -1079,17 +1392,18 @@ async function questionView(project, generation, target = content) {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
-    const queue = await decisionQuestions(selected, env.capabilities.issues, rpcInEnvironment(env.environmentId));
-    if (generation !== version || load !== issueLoad || cache !== issueCache) return;
+    const currentProjects = state.projects.filter(item => !project || item.id === project);
+    const queue = await decisionQuestions(currentProjects, issuesEnabled(), rpcInEnvironment(env.environmentId, signal));
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad || capabilityRevision !== issueCapabilityRevision || cache !== issueCache) return;
     if (!project && target === content) globalIssueResults = queue.projectResults;
-    retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
+    retireIssueCompletions(cache, queue, new Set(currentProjects.map((item) => item.id)), startedEvidence);
     if (project) publishScopedIssueEvidence(cache, queue, startedEvidence);
     for (const url of resolvedIssues) if (!cache.completed?.has(url)) resolvedIssues.delete(url);
     sources.issues = questionSource(
       queue.entries.filter((entry) => !resolvedIssues.has(entry.url) && !issueCache.completed?.has(entry.url)),
       queue.errors,
     );
-    await loadReports(load);
+    await loadReports(load, signal, capabilityRevision);
   }
 
   function retryReports() {
@@ -1098,13 +1412,14 @@ async function questionView(project, generation, target = content) {
     return sources.issues.errors.length ? loadIssues() : loadReports(++issueLoad);
   }
 
-  async function loadReports(load) {
+  async function loadReports(load, signal = panel?.signal(), capabilityRevision = issueCapabilityRevision) {
+    if (!panelVisible() || signal?.aborted) return;
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
     const cache = issueCache, detailEvidence = nextIssueEvidence(cache), listEvidence = issueStartedEvidence;
-    const reports = await coordinatorQuestions(sources.issues, rpcInEnvironment(env.environmentId));
-    if (generation !== version || load !== issueLoad) return;
+    const reports = await coordinatorQuestions(sources.issues, rpcInEnvironment(env.environmentId, signal));
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad || capabilityRevision !== issueCapabilityRevision) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
     const stale = new Set(reports.stale.map(issueIdentity));
     if (project && cache === issueCache && stale.size &&
@@ -1325,6 +1640,7 @@ async function decisionCard(issue, heading, c, generation, onResolved, canRespon
   function showRecorded() {
     choices.hidden = true;
     text.value = recorded;
+    text.defaultValue = text.value;
     text.readOnly = true;
     submit.textContent = "Finish handoff";
   }
@@ -1632,6 +1948,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
     if (!choices.length || field.allowCustomAnswer) {
       custom = input("Your answer");
       custom.value = field.initialAnswer || "";
+      custom.defaultValue = custom.value;
       box.append(custom);
     }
     fields.push({ field, choices, custom });
@@ -1738,10 +2055,12 @@ function workspaceUsageLabel(usage) {
   return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
 }
 function startStatusPolling(generation, view, update = () => {}) {
+  if (generation !== version || scope()[0] !== view) return;
   resumeStatusPolling = () => startStatusPolling(generation, view, update);
   let statusSequence = 0;
   clearInterval(hostTimer);
-  if (!pageActive) return;
+  hostTimer = null;
+  if (!pageActive || document.visibilityState === "hidden") return;
   hostTimer = setInterval(async () => {
     const request = ++statusSequence;
     const boundaryAtStart = nextBoundaryRead;
@@ -1778,11 +2097,10 @@ function startStatusPolling(generation, view, update = () => {}) {
   }, 15000);
   hostTimer?.unref?.();
 }
-function projects(selected) {
+function legacyProjectPanels(usageNodes) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
   const hostGrid = tag("div", "", "host-grid");
-  const usageNodes = new Map();
   function updateHost(host) {
     const diskCard = tag("article", "", "metric-card");
     diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
@@ -1800,6 +2118,16 @@ function projects(selected) {
       for (const node of nodes) node.textContent = workspaceUsageLabel(next.workspaceUsage?.[dir]);
   });
   const providers = accordion("providers", "Providers", true);
+  providers.id = "providers-panel";
+  const render = providerRenderer(providers);
+  const environmentId = state.env.environmentId;
+  rpc("server.getConfig", {}).then(config => {
+    if (generation === version) render(config?.environment?.environmentId === environmentId ? config : null);
+  }).catch(() => { if (generation === version) render(null); });
+  content.append(providers);
+}
+
+function providerRenderer(target) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
   for (const name of ["Claude", "Codex", "OpenCode Go"]) {
@@ -1808,18 +2136,10 @@ function projects(selected) {
     providerBoxes.set(name, box);
     providerGrid.append(box);
   }
-  const environmentId = state.env.environmentId;
-  const providerUnavailable = () => {
-    if (generation !== version) return;
-    for (const [name, box] of providerBoxes)
-      box.replaceChildren(tag("h3", name), tag("p", "Credits and usage limits unavailable.", "muted"));
-  };
-  rpc("server.getConfig", {}).then((config) => {
-    if (generation !== version) return;
-    if (!environmentId || config?.environment?.environmentId !== environmentId)
-      return providerUnavailable();
+  target.append(providerGrid);
+  return config => {
     for (const [name, box] of providerBoxes) {
-      const matches = (config.providers || []).filter((p) => {
+      const matches = (config?.providers || []).filter((p) => {
         const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
         const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
         return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
@@ -1847,30 +2167,46 @@ function projects(selected) {
       if (!matches.length) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
       box.replaceChildren(...children);
     }
-  }).catch(providerUnavailable);
-  providers.append(providerGrid);
-  content.append(providers);
+  };
+}
+
+function projects(selected, target = content) {
+  const embedded = target !== content;
+  const generation = version, environmentId = state.env.environmentId;
+  const usageNodes = new Map();
+  if (!embedded) legacyProjectPanels(usageNodes);
   const group = accordion("projects", "Projects", true);
-  if (!selected) group.append(row(...globalProjectLinks()));
+  if (embedded && selected) group.open = true;
+  if (!selected || embedded) group.append(row(...globalProjectLinks()));
   else group.append(link("All projects", h("projects")));
-  content.append(group);
-  if (!selected) {
-    const projectIds = new Set(state.projects.map((p) => p.id));
-    const unbound = state.threads.filter((t) => !projectIds.has(t.projectId));
-    if (unbound.length) {
-      const orphan = tag("article", "", "card");
-      orphan.append(tag("h2", "Project not in this desk's project list (archived or removed)"),
-        tag("p", unbound.length + " threads", "meta"),
-        ...unbound.map((t) => row(link(t.title, h("workspace", t.id)))));
-      group.append(orphan);
-    }
+  target.append(group);
+  const projectStatus = tag("div");
+  group.append(projectStatus);
+  const orphanNodes = new Map(), orphanRows = tag("div");
+  const orphan = tag("article", "", "card"), orphanCount = tag("p", "", "meta");
+  orphan.append(tag("h2", "Project not in this desk's project list (archived or removed)"), orphanCount, orphanRows);
+  const emptyProjects = tag("p", "No active T3 projects.");
+  projectStatus.append(orphan, emptyProjects);
+  function updateProjectStatus(projects) {
+    const ids = new Set(projects.map(p => p.id));
+    const unbound = !selected || embedded ? state.threads.filter(t => !ids.has(t.projectId)) : [];
+    orphan.hidden = !unbound.length;
+    orphanCount.textContent = unbound.length + " threads";
+    reconcileItems(orphanRows, orphanNodes, unbound, t => t.id, (t, existing) => {
+      if (!existing) existing = link(t.title, h("workspace", t.id));
+      if (existing.textContent !== t.title) existing.textContent = t.title;
+      return existing;
+    });
+    emptyProjects.hidden = Boolean(projects.length);
   }
-  if (!state.projects.length) group.append(tag("p", "No active T3 projects."), link("Open Workspace", h("workspace")));
-  for (const p of state.projects.filter((p) => !selected || p.id === selected)) {
-    const ts = state.threads.filter((t) => t.projectId === p.id);
-    const project = accordion("project:" + p.id, p.title, Boolean(selected));
+  const records = new Map();
+  const visible = () => !embedded || (group.open && !target.hidden && compactHostVisible() && generation === version);
+  function mountProject(p) {
+    let ts = state.threads.filter((t) => t.projectId === p.id);
+    const project = accordion("project:" + p.id, p.title, p.id === selected);
+    if (embedded && p.id === selected) project.open = true;
     group.append(project);
-    project.append(row(link("View project questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
+    if (!embedded) project.append(row(link("View project questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
     const agents = accordion(p.id + ":agents", "Agents", true);
     const disk = accordion(p.id + ":disk", "Disk", true);
     const questions = accordion(p.id + ":questions", "Questions", true);
@@ -1878,42 +2214,96 @@ function projects(selected) {
     const backlog = accordion(p.id + ":backlog", "Backlog", true);
     project.append(agents, disk, questions, projectMemory, backlog);
     const usage = tag("p", workspaceUsageLabel(p.workspaceUsage), "muted");
-    if (p.workspaceRoot) {
-      if (!usageNodes.has(p.workspaceRoot)) usageNodes.set(p.workspaceRoot, []);
-      usageNodes.get(p.workspaceRoot).push(usage);
+    const diskPath = tag("p"), diskFree = tag("p", "", "meta");
+    disk.append(diskPath, diskFree, usage);
+    let usageRoot;
+    function updateDisk() {
+      const root = p.workspaceRoot;
+      if (usageRoot !== root) {
+        const prior = usageNodes.get(usageRoot);
+        prior?.delete(usage);
+        if (prior?.size === 0) usageNodes.delete(usageRoot);
+        if (root) {
+          if (!usageNodes.has(root)) usageNodes.set(root, new Set());
+          usageNodes.get(root).add(usage);
+        }
+        usageRoot = root;
+      }
+      diskPath.textContent = root || "Workspace path unavailable.";
+      diskFree.textContent = p.workspaceDisk
+        ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " +
+          new Date(p.workspaceDisk.sampledAt).toLocaleTimeString()
+        : "Filesystem space unavailable.";
+      usage.textContent = workspaceUsageLabel(p.workspaceUsage);
     }
-    disk.append(tag("p", p.workspaceRoot || "Workspace path unavailable."),
-      tag("p", p.workspaceDisk ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " + new Date(p.workspaceDisk.sampledAt).toLocaleTimeString() : "Filesystem space unavailable.", "meta"),
-      usage);
-    let loaded = false;
+    updateDisk();
+    let loaded = false, controller, questionControls, loading;
+    const projectVisible = () => visible() && project.open && target.contains(project);
+    function suspend({ keepMemorySearch = false } = {}) {
+      controller?.abort();
+      controller = null;
+      if (!keepMemorySearch) projectSearch.cancel();
+    }
     function loadProject() {
-      if (!project.open || loaded) return;
+      if (!projectVisible()) { suspend(); return; }
+      if (controller) return loading;
+      controller = new AbortController();
+      const { signal } = controller;
+      const firstLoad = !loaded;
       loaded = true;
-      questionView(p.id, version, questions).catch((e) => questions.append(tag("p", e.message)));
-      loadWork();
+      const questionsLoad = firstLoad
+        ? questionView(p.id, generation, questions, embedded ? {
+          visible: projectVisible, signal: () => controller?.signal,
+          register: controls => { questionControls = controls; },
+        } : undefined)
+        : questionControls?.reload(state.threads, signal);
+      return loading = Promise.all([questionsLoad, loadWork(signal)]).catch(error => {
+        if (!signal.aborted && projectVisible()) feedback(error.message);
+      });
     }
     project.addEventListener("toggle", loadProject);
-    const aliases = [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1), p.repositoryIdentity?.name].filter((value) => typeof value === "string" && value.trim()))];
-    memorySearch(projectMemory, aliases);
-    agents.append(tag("p", ts.length + " threads · " + ts.filter((t) => t.activeRunId).length + " running", "meta"), row(link("Inbox — all threads", h("inbox"))));
+    const projectAliases = () => [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
+      p.repositoryIdentity?.name].filter(value => typeof value === "string" && value.trim()))];
+    let aliases = projectAliases();
+    const projectSearch = memorySearch(projectMemory, () => aliases,
+      () => projectVisible() && projectMemory.open && pageActive && document.visibilityState !== "hidden");
+    projectMemory.addEventListener("toggle", () => {
+      if (!projectMemory.open) projectSearch.cancel();
+    });
+    const threadSummary = tag("p", "", "meta");
+    agents.append(threadSummary, row(link("Inbox — all threads", h("inbox"))));
     const roleRows = tag("div");
     agents.append(roleRows);
+    const roleNodes = new Map();
     function renderRoleRows() {
       const active = document.activeElement;
-      const focusedHref = roleRows.contains(active) && active?.matches?.("a") ? active.getAttribute("href") : null;
-      roleRows.replaceChildren(...state.desk.roles.filter((r) => r.project === p.id).map((r) =>
-        row(
-          tag("strong", registeredApprover(r) ? "Approvals · all projects" : r.role),
-          link(
-            ts.find((t) => t.id === r.thread)?.title || "Previous thread",
-            h("workspace", r.thread),
-          ),
-          tag("small", modelDescription(ts.find((t) => t.id === r.thread)), "meta"),
+      const hadFocus = active && roleRows.contains(active);
+      const projectThreads = state.threads.filter(thread => thread.projectId === p.id);
+      const occurrences = new Map();
+      reconcileItems(roleRows, roleNodes, state.desk.roles.filter(r => r.project === p.id), r => {
+        const identity = JSON.stringify([r.role.toLowerCase(), r.thread, registeredApprover(r)]);
+        const occurrence = (occurrences.get(identity) ?? 0) + 1;
+        occurrences.set(identity, occurrence);
+        return JSON.stringify([identity, occurrence]);
+      }, (r, existing) => {
+        const thread = projectThreads.find(thread => thread.id === r.thread);
+        const roleName = registeredApprover(r) ? "Approvals · all projects" : r.role;
+        const title = thread?.title || "Previous thread";
+        const model = modelDescription(thread);
+        if (existing) {
+          for (const [index, text] of [roleName, title, model].entries())
+            if (existing.children[index].textContent !== text) existing.children[index].textContent = text;
+          return existing;
+        }
+        return row(
+          tag("strong", roleName),
+          link(title, h("workspace", r.thread)),
+          tag("small", model, "meta"),
           ...(selected && r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
           ...(registeredApprover(r) ? [action("Revoke Approvals", async () => {
             const environmentId = state.env.environmentId, epoch = nextBoundaryRead;
             const current = () => generation === version && state?.env.environmentId === environmentId &&
-              epoch === nextBoundaryRead && boundaryVerified && boundaryReads === 0 && content.contains(roleRows) &&
+              epoch === nextBoundaryRead && boundaryVerified && boundaryReads === 0 && target.contains(roleRows) &&
               state.desk.roles.some(binding => registeredApprover(binding) && binding.project === r.project && binding.thread === r.thread);
             if (!current()) return;
             try {
@@ -1923,26 +2313,33 @@ function projects(selected) {
               if (current()) throw error;
             }
           })] : []),
-        ),
-      ));
-      if (focusedHref) ([...roleRows.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusedHref) || agents.querySelector("summary"))?.focus();
+        );
+      });
+      if (hadFocus && !roleRows.contains(active)) agents.querySelector("summary")?.focus?.();
     }
     renderRoleRows();
     roleRenderers.add(renderRoleRows);
-    if (ts.length) {
+    let refreshAssignment;
+    if (ts.length || embedded) {
       const role = input("Role, e.g. Coordinator");
       const select = tag("select");
       const assignmentEnvironment = state.env.environmentId;
       select.setAttribute("aria-label", "Role thread");
-      for (const t of ts) {
-        const o = tag("option", t.title);
-        o.value = t.id;
-        select.append(o);
+      function updateOptions() {
+        const current = select.value;
+        const signature = JSON.stringify(ts.map(t => [t.id, t.title]));
+        if (select.dataset.options === signature) return;
+        const initial = select.dataset.options === undefined;
+        select.dataset.options = signature;
+        const placeholder = Object.assign(tag("option", "Choose a thread"), { value: "" });
+        select.replaceChildren(placeholder, ...ts.map(t => Object.assign(tag("option", t.title), { value: t.id })));
+        select.value = ts.some(t => t.id === current) ? current : initial && !embedded ? ts[0]?.id ?? "" : "";
       }
+      updateOptions();
       select.dataset.initialValue = select.value;
-      const canAssign = () => generation === version && state?.env.environmentId === assignmentEnvironment &&
+      const canAssign = () => projectVisible() && generation === version && state?.env.environmentId === assignmentEnvironment &&
         boundaryVerified && boundaryReads === 0 && agents.contains(assign) && activeProject(state, p.id) &&
-        activeProjectThread(state, p.id, select.value);
+        Boolean(select.value) && activeProjectThread(state, p.id, select.value);
       const assignRole = async (roleName, approvalAuthority) => {
         if (!canAssign()) return;
         const epoch = nextBoundaryRead;
@@ -1972,161 +2369,207 @@ function projects(selected) {
       );
       updateAssign();
       select.addEventListener("change", updateAssign);
-      questionRevalidators.add({ invalidate: updateAssign, revalidate: updateAssign });
+      const assignmentValidator = { invalidate: updateAssign, revalidate: updateAssign };
+      questionRevalidators.add(assignmentValidator);
+      refreshAssignment = () => { updateOptions(); updateAssign(); };
+      refreshAssignment.dispose = () => questionRevalidators.delete(assignmentValidator);
     }
     const setup = tag("div");
     agents.append(setup);
-    function renderRoleSetup() {
-    setup.replaceChildren();
-    const modelSelection = p.defaultModelSelection || ts[0]?.modelSelection;
-    const slots = [
-      "Coordinator",
-      "Researcher",
-      "Writer",
-      "Reviewer 1",
-      "Reviewer 2",
-    ];
-    if (!state.desk.roles.some((r) => r.role.toLowerCase() === "vp"))
-      slots.unshift("VP");
-    const missing = slots.filter(
-      (role) =>
-        !state.desk.roles.some(
-          (r) =>
-            r.project === p.id && r.role.toLowerCase() === role.toLowerCase(),
-        ),
-    );
-    if (missing.length && modelSelection) {
-      const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
-      const setupButton = action("Set up missing team roles", async () => {
-          if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !content.contains(setupButton) || !activeProject(state, p.id)) return;
-          const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
-          const requireSetup = () => {
-            if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !content.contains(setupButton) || !activeProject(state, p.id))
-              throw new Error("Environment or team setup changed. Review the project and try again.");
-          };
-          try {
-          for (const role of missing) {
-            requireSetup();
-            if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
-            const seed = await crypto.subtle.digest(
-              "SHA-256",
-              new TextEncoder().encode(p.id + "/" + role),
-            );
-            requireSetup();
-            const id =
-              "team-" +
-              Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
-                x.toString(16).padStart(2, "0"),
-              ).join("");
-            const prior = state.rawThreads.filter((t) => t.id === id);
-            if (prior.length && !activeProjectThread(state, p.id, id)) throw new Error("The existing team thread is ambiguous or inactive.");
-            if (!prior.length)
-              await dispatch({
-                type: "thread.create",
-                commandId: "create-" + id,
-                createdBy: "user",
-                creationSource: "web",
-                threadId: id,
-                projectId: p.id,
-                title: role,
-                modelSelection,
-                runtimeMode: "approval-required",
-                interactionMode: "default",
-                branch: null,
-                worktreePath: null,
-              }, requireSetup, environmentId);
-            requireSetup();
-            await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
-            requireSetup();
-          }
-          await refresh();
-          } catch (error) {
-            if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
-            if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && content.contains(setupButton))
-              feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
-          }
-        });
-      setup.append(setupButton);
-    } else if (missing.length) {
-      setup.append(
-        tag(
-          "small",
-          "Choose a default project model in T3 to set up the team.",
-        ),
+    function roleSetupInputs() {
+      const slots = [
+        "Coordinator",
+        "Researcher",
+        "Writer",
+        "Reviewer 1",
+        "Reviewer 2",
+      ];
+      if (!state.desk.roles.some((r) => r.role.toLowerCase() === "vp"))
+        slots.unshift("VP");
+      const missing = slots.filter(
+        (role) =>
+          !state.desk.roles.some(
+            (r) =>
+              r.project === p.id && r.role.toLowerCase() === role.toLowerCase(),
+          ),
       );
+      return { missing, modelSelection: p.defaultModelSelection || ts[0]?.modelSelection };
     }
+    const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
+    const setupButton = action("Set up missing team roles", async () => {
+      if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !target.contains(setupButton) || !activeProject(state, p.id)) return;
+      const { missing, modelSelection } = roleSetupInputs();
+      if (!missing.length || !modelSelection) return;
+      const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
+      const requireSetup = () => {
+        if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !target.contains(setupButton) || !activeProject(state, p.id))
+          throw new Error("Environment or team setup changed. Review the project and try again.");
+      };
+      try {
+        for (const role of missing) {
+          requireSetup();
+          if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
+          const seed = await crypto.subtle.digest(
+            "SHA-256",
+            new TextEncoder().encode(p.id + "/" + role),
+          );
+          requireSetup();
+          const id =
+            "team-" +
+            Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
+              x.toString(16).padStart(2, "0"),
+            ).join("");
+          const prior = state.rawThreads.filter((t) => t.id === id);
+          if (prior.length && !activeProjectThread(state, p.id, id)) throw new Error("The existing team thread is ambiguous or inactive.");
+          if (!prior.length)
+            await dispatch({
+              type: "thread.create",
+              commandId: "create-" + id,
+              createdBy: "user",
+              creationSource: "web",
+              threadId: id,
+              projectId: p.id,
+              title: role,
+              modelSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            }, requireSetup, environmentId);
+          requireSetup();
+          await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
+          requireSetup();
+        }
+        await refresh();
+      } catch (error) {
+        if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
+        if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && target.contains(setupButton))
+          feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
+      }
+    });
+    const setupHint = tag("small", "Choose a default project model in T3 to set up the team.");
+    function renderRoleSetup() {
+      const { missing, modelSelection } = roleSetupInputs();
+      const control = !missing.length ? null : modelSelection ? setupButton : setupHint;
+      if ((setup.children[0] ?? null) !== control)
+        setup.replaceChildren(...(control ? [control] : []));
     }
     renderRoleSetup();
     roleRenderers.add(renderRoleSetup);
-    for (const t of ts) {
-      agents.append(
-        row(
-          link(t.title, h("workspace", t.id)),
-          tag("small", t.status, "meta"),
-        ),
-      );
-      for (const item of [...(t.issues || []), ...(t.pullRequests || [])]) {
-        const url = item.url || item.pullRequest?.url;
-        if (url)
-          agents.append(row(external(item.displayKey || item.title || url, url)));
-      }
+    const threadRows = tag("div"), threadNodes = new Map();
+    agents.append(threadRows);
+    function renderThreads() {
+      threadSummary.textContent = ts.length + " threads · " + ts.filter(t => t.activeRunId).length + " running";
+      reconcileItems(threadRows, threadNodes, ts, t => t.id, (t, existing) => {
+        if (!existing) {
+          existing = tag("div");
+          existing.append(row(link(t.title, h("workspace", t.id)), tag("small", t.status, "meta")), tag("div"));
+          existing.threadWorkRows = new Map();
+        }
+        const [heading, work] = existing.children;
+        const [workspaceLink, status] = heading.children;
+        if (workspaceLink.textContent !== t.title) workspaceLink.textContent = t.title;
+        if (status.textContent !== t.status) status.textContent = t.status;
+        const linked = [...(t.issues || []), ...(t.pullRequests || [])].flatMap(item => {
+          const url = item.url || item.pullRequest?.url;
+          return url ? [{ url, label: item.displayKey || item.title || url }] : [];
+        });
+        const occurrences = new Map();
+        reconcileItems(work, existing.threadWorkRows, linked, ({ url }) => {
+          const occurrence = (occurrences.get(url) ?? 0) + 1;
+          occurrences.set(url, occurrence);
+          return JSON.stringify([url, occurrence]);
+        }, ({ url, label }, current) => {
+          if (!current) return row(external(label, url));
+          if (current.children[0].textContent !== label) current.children[0].textContent = label;
+          return current;
+        });
+        return existing;
+      });
     }
+    renderThreads();
     const counts = tag("p", state.env.capabilities.issues ? "Loading issue totals…" : "Open and closed issue totals unavailable.", "meta");
     const work = tag("section");
     const lists = tag("div");
     lists.setAttribute("aria-live", "polite");
     backlog.append(counts, work);
     work.append(lists);
-    const identity = p.repositoryIdentity;
-    if (identity?.provider === "github" && identity.owner && identity.name)
-      backlog.append(
-        external(
-          "Repository knowledge",
-          "https://github.com/" +
-            encodeURIComponent(identity.owner) +
-            "/" +
-            encodeURIComponent(identity.name) +
-            "#readme",
-        ),
-      );
-    if (!state.env.capabilities.issues && identity?.provider === "github")
-      work.append(
-        external(
-          "Open GitHub Issues",
-          "https://github.com/" +
-            encodeURIComponent(identity.owner) +
-            "/" +
-            encodeURIComponent(identity.name) +
-            "/issues",
-        ),
-      );
-    function renderWork(groups, refreshing) {
-      lists.replaceChildren();
-      if (refreshing) lists.append(tag("p", groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…", "meta"));
-      for (const group of groups) {
-        lists.append(tag("h3", group.title));
-        if (group.errors.length && group.entries.length) lists.append(tag("p", "List may be stale. Showing available results.", "meta"));
-        for (const msg of group.errors) lists.append(tag("p", msg, "muted"));
-        for (const i of group.entries) lists.append(row(
-          external((i.displayKey || "#" + i.number) + " " + i.title, i.url),
-          tag("small", (Array.isArray(i.labels) ? i.labels : []).map((label) => typeof label === "string" ? label : label.name).filter((label) => /^p[0-9]\b/i.test(label || "")).join(", "), "meta"),
-          tag("small", [(typeof i.state === "string" ? i.state : i.state?.name || i.state?.category), i.reviewDecision, i.checksState, i.assignees?.map((a) => a.login).join(", ")].filter(Boolean).join(" · "), "meta"),
-        ));
-        if (!group.entries.length && !group.errors.length) lists.append(tag("p", "None open.", "muted"));
+    const repositoryKnowledge = external("Repository knowledge", "https://github.com/");
+    const githubIssues = external("Open GitHub Issues", "https://github.com/");
+    backlog.append(repositoryKnowledge);
+    work.append(githubIssues);
+    function updateRepositoryLinks() {
+      const repo = p.repositoryIdentity;
+      const available = repo?.provider === "github" && Boolean(repo.owner && repo.name);
+      repositoryKnowledge.hidden = !available;
+      githubIssues.hidden = !available || Boolean(state.env.capabilities.issues);
+      if (available) {
+        const url = "https://github.com/" + encodeURIComponent(repo.owner) + "/" + encodeURIComponent(repo.name);
+        repositoryKnowledge.href = url + "#readme";
+        githubIssues.href = url + "/issues";
+      } else {
+        repositoryKnowledge.removeAttribute("href");
+        githubIssues.removeAttribute("href");
       }
     }
-    function loadWork() {
-      const issuesAvailable = state.env.capabilities.issues;
-      const readWork = rpcInEnvironment(environmentId);
+    updateRepositoryLinks();
+    const workStatus = tag("p", "", "meta"), workGroups = new Map();
+    lists.append(workStatus);
+    function renderWork(groups, refreshing) {
+      workStatus.textContent = refreshing ? (groups.length ? "Refreshing issues and pull requests…" : "Loading issues and pull requests…") : "";
+      reconcileItems(lists, workGroups, groups, group => group.title, (group, node) => {
+        if (!node) {
+          node = tag("section");
+          node.append(tag("h3", group.title), tag("p", "", "muted"), tag("div"));
+          node.workRows = new Map();
+        }
+        const [, summary, items] = node.children;
+        summary.textContent = group.errors.length
+          ? [group.entries.length ? "List may be stale. Showing available results." : "", ...group.errors].filter(Boolean).join(" ")
+          : group.entries.length ? "" : "None open.";
+        const occurrences = new Map();
+        const rowKey = i => {
+          const identity = issueIdentity(i);
+          const key = JSON.stringify([issueSourceKey(i), identity === i ? anonymousIssueSignature(i) : identity]);
+          const occurrence = (occurrences.get(key) ?? 0) + 1;
+          occurrences.set(key, occurrence);
+          return JSON.stringify([key, occurrence]);
+        };
+        reconcileItems(items, node.workRows, group.entries, rowKey, (i, existing) => {
+          const title = (i.displayKey || "#" + i.number) + " " + i.title;
+          const labels = (Array.isArray(i.labels) ? i.labels : []).map(label => typeof label === "string" ? label : label.name)
+            .filter(label => /^p[0-9]\b/i.test(label || "")).join(", ");
+          const status = [typeof i.state === "string" ? i.state : i.state?.name || i.state?.category,
+            i.reviewDecision, i.checksState, i.assignees?.map(a => a.login).join(", ")].filter(Boolean).join(" · ");
+          if (!existing) return row(external(title, i.url), tag("small", labels, "meta"), tag("small", status, "meta"));
+          for (const [index, value] of [title, labels, status].entries())
+            if (existing.children[index].textContent !== value) existing.children[index].textContent = value;
+          return existing;
+        });
+        return node;
+      });
+    }
+    let workLoad = 0;
+    let lastIssuesAvailable = Boolean(state.env.capabilities.issues);
+    function loadWork(signal) {
+      const load = ++workLoad, capabilityRevision = issueCapabilityRevision;
+      const current = () => !signal?.aborted && generation === version && projectVisible() &&
+        load === workLoad && capabilityRevision === issueCapabilityRevision;
+      const issuesAvailable = Boolean(state.env.capabilities.issues);
+      if (lastIssuesAvailable !== issuesAvailable) {
+        lastIssuesAvailable = issuesAvailable;
+        counts.textContent = issuesAvailable ? "Loading issue totals…" : "Open and closed issue totals unavailable.";
+      }
+      const readWork = rpcInEnvironment(environmentId, signal);
       if (issuesAvailable) {
         Promise.all([projectIssueTotal(p.id, "open", readWork), projectIssueTotal(p.id, "closed", readWork)]).then(([open, closed]) => {
-          if (generation === version) counts.textContent = open + " open · " + closed + " closed";
-        }).catch(() => { if (generation === version) counts.textContent = "Open and closed issue totals unavailable."; });
+          if (current()) counts.textContent = open + " open · " + closed + " closed";
+        }).catch(() => { if (current()) counts.textContent = "Open and closed issue totals unavailable."; });
       }
       const previous = (projectWorkCache.get(p.id) || []).filter((group) => issuesAvailable || group.title !== "Issues");
       renderWork(previous, true);
-      projectWork(p.id, issuesAvailable, readWork).then((groups) => {
-        if (generation !== version) return;
+      return projectWork(p.id, issuesAvailable, readWork).then((groups) => {
+        if (!current()) return;
         const next = groups.map((group) => {
           if (!group.errors.length) return group;
           const cached = previous.find((entry) => entry.title === group.title);
@@ -2137,6 +2580,115 @@ function projects(selected) {
       });
     }
     loadProject();
+    return {
+      project, suspend,
+      update(next) {
+        p = next;
+        ts = state.threads.filter(t => t.projectId === p.id);
+        const summary = project.querySelector("summary");
+        if (summary.textContent !== p.title) summary.textContent = p.title;
+        updateDisk();
+        updateRepositoryLinks();
+        const nextAliases = projectAliases();
+        if (JSON.stringify(aliases) !== JSON.stringify(nextAliases)) {
+          aliases = nextAliases;
+          projectSearch.cancel();
+          projectSearch.results.replaceChildren();
+        }
+        renderThreads();
+        renderRoleRows();
+        renderRoleSetup();
+        refreshAssignment?.();
+      },
+      async reload(signal) {
+        if (!projectVisible() || signal.aborted) return;
+        if (!controller) return loadProject();
+        await loading;
+        if (!projectVisible() || signal.aborted || !controller) return;
+        const combined = AbortSignal.any([signal, controller.signal]);
+        return loading = Promise.all([loadWork(combined), questionControls?.reload(state.threads, combined)]);
+      },
+      dispose() {
+        suspend();
+        questionControls?.dispose();
+        usageNodes.get(usageRoot)?.delete(usage);
+        refreshAssignment?.dispose();
+        roleRenderers.delete(renderRoleRows);
+        roleRenderers.delete(renderRoleSetup);
+        project.remove();
+      },
+    };
+  }
+  function reconcileProjects(projects) {
+    updateProjectStatus(projects);
+    const active = projects.filter(p => embedded || !selected || p.id === selected);
+    const ids = new Set(active.map(p => p.id));
+    for (const [id, item] of records) if (!ids.has(id)) {
+      item.dispose();
+      records.delete(id);
+      projectWorkCache.delete(id);
+      projectQuestionCache.delete(id);
+    }
+    for (const p of active) {
+      if (records.has(p.id)) records.get(p.id).update(p);
+      else records.set(p.id, mountProject(p));
+    }
+    placeOrderedItems(group, [...ids].map(id => records.get(id).project));
+  }
+  reconcileProjects(state.projects);
+  function suspend(options) { for (const item of records.values()) item.suspend(options); }
+  let projectsOpen = group.open;
+  if (embedded) group.addEventListener("toggle", () => {
+    if (group.open === projectsOpen) return;
+    projectsOpen = group.open;
+    if (!projectsOpen) suspend();
+    stripRefresh.get("projects")?.visibilityChanged();
+    syncEmbeddedShell();
+  });
+  return {
+    expanded: () => group.open,
+    suspend,
+    reconcile() {
+      reconcileProjects(state.projects);
+    },
+    async reload(signal) {
+      if (!visible() || signal.aborted) return;
+      await Promise.all([...records.values()].map(item => item.reload(signal)));
+    },
+  };
+}
+function reconcileItems(container, nodes, items, keyFor, update) {
+  const active = new Set(), ordered = [];
+  for (const item of items) {
+    const key = keyFor(item);
+    if (active.has(key)) continue;
+    active.add(key);
+    const current = nodes.get(key);
+    const next = update(item, current);
+    if (!current) nodes.set(key, next);
+    ordered.push(next);
+  }
+  for (const [key, node] of nodes) if (!active.has(key)) {
+    node.remove();
+    nodes.delete(key);
+  }
+  placeOrderedItems(container, ordered);
+}
+
+function placeOrderedItems(container, ordered) {
+  // Use the focused row as a pivot so neither it nor its controls detach.
+  // The other rows can move around it even without state-preserving moveBefore.
+  const focus = document.activeElement;
+  const pivot = focus ? ordered.findIndex(node => node.parentNode === container && node.contains(focus)) : -1;
+  let anchor = null;
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const node = ordered[i];
+    if (i !== pivot && (node.parentNode !== container || node.nextSibling !== anchor)) {
+      if (node.parentNode === container && typeof container.moveBefore === "function")
+        container.moveBefore(node, anchor);
+      else container.insertBefore(node, anchor);
+    }
+    anchor = node;
   }
 }
 
@@ -2150,9 +2702,9 @@ function liveWorkspacePath(frame) {
   }
 }
 
-function workspace(id) {
+function workspace(id, hideDesk = true) {
   let frame = workspacePanel.querySelector("iframe");
-  let openLink = workspacePanel.querySelector("#workspace-external");
+  let openLink = (hostDetails || workspacePanel).querySelector("#workspace-external");
   const requested = id ? workspaceThreadPath(state.env.environmentId, id) : null;
   const route = workspaceRoute(
     requested,
@@ -2169,6 +2721,7 @@ function workspace(id) {
       openLink.href = location.origin + path;
     };
     frame.addEventListener("load", () => {
+      performance.mark("workspace-loaded");
       syncLink();
       if (!liveWorkspacePath(frame)) return;
       // Same-document T3 navigation does not fire the iframe's load event.
@@ -2177,37 +2730,57 @@ function workspace(id) {
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
       openLink.addEventListener(event, syncLink);
     frame.src = route.path;
-    workspacePanel.append(row(openLink), frame);
+    if (hostDetails) {
+      hostDetails.querySelector("#workspace-external")?.remove();
+      hostDetails.append(openLink);
+      workspacePanel.append(frame);
+    } else {
+      workspacePanel.append(row(openLink), frame);
+    }
+    performance.mark("workspace-mounted");
   } else if (route.load) {
     frame.src = route.path;
   }
   openLink.href = location.origin + route.path;
-  content.hidden = true;
+  content.hidden = hideDesk;
   workspacePanel.hidden = false;
 }
-const memory = (op, body = {}) => api("/desk/api/memory/" + op, body);
+const memory = (op, body = {}, signal) => api("/desk/api/memory/" + op, body, signal);
 let unattributedSessions;
 
-function memorySearch(container, aliases = null) {
+function memorySearch(container, projectAliases = null, visible = () => true) {
+  const generation = version;
+  let flight;
   const search = input("Search historical sessions"),
     results = tag("section");
   container.append(row(search, action("Search", run)), results);
   search.onkeydown = (e) => {
     if (e.key === "Enter") run().catch((err) => feedback(err.message));
   };
+  function cancel() {
+    flight?.abort();
+    flight = null;
+  }
   async function run() {
+    if (!visible()) return;
+    cancel();
+    const { signal } = flight = new AbortController();
     const body = { query: search.value, limit: 20 };
+    const aliases = projectAliases?.();
+    const current = () => !signal.aborted && generation === version && visible() && aliases === projectAliases?.();
     let responses;
     try {
       responses = aliases
-        ? await Promise.all(aliases.map((project) => memory("search", { ...body, project })))
-        : [await memory("search", body)];
+        ? await Promise.all(aliases.map((project) => memory("search", { ...body, project }, signal)))
+        : [await memory("search", body, signal)];
     } catch (error) {
+      if (!current()) return;
       const failure = tag("p", "Memory search failed: " + error.message);
       failure.setAttribute("role", "alert");
       results.replaceChildren(failure, link("Memory — all projects", h("memory")));
       return;
     }
+    if (!current()) return;
     const hits = new Map();
     for (const response of responses)
       for (const hit of response.hits || [])
@@ -2223,6 +2796,7 @@ function memorySearch(container, aliases = null) {
         });
       count = await unattributedSessions;
     }
+    if (!current()) return;
     results.replaceChildren();
     for (const hit of hits.values()) {
       const e = tag("article", "", "card");
@@ -2240,11 +2814,11 @@ function memorySearch(container, aliases = null) {
       results.append(row(link(label, h("memory"))));
     }
   }
-  return results;
+  return { results, cancel };
 }
 
 async function memoryView(id, generation) {
-  const results = memorySearch(content);
+  const { results } = memorySearch(content);
   if (id && !id.startsWith("page-")) {
     const data = await memory("passage", { chunk_id: Number(id) });
     if (generation !== version) return;
@@ -2329,9 +2903,10 @@ function pairing() {
     ),
   );
 }
-let stopShell, shellTimer, shellPause, shellRefreshButton;
-let shellGeneration = 0, shellDirty = false, shellReading = false, shellBoundaryCheckNeeded = false;
+let stopShell, shellTimer, shellPause, shellRefreshButton, shellRead;
+let shellGeneration = 0, shellDirty = false, shellBoundaryCheckNeeded = false;
 let pendingDirectGeneration = 0;
+let directBootstrap, deferredBootstrap = false;
 
 function isShellView(view) {
   return view === "inbox" || view === "projects" || view === "questions";
@@ -2339,15 +2914,16 @@ function isShellView(view) {
 
 function shellEditorBusy(ignoreButton = null) {
   const active = document.activeElement;
-  return (
-    (content.contains(active) && active?.matches("input, textarea, select")) ||
-    [...content.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton && button.dataset.actionPending === "true") ||
-    [...content.querySelectorAll("input, textarea, select")].some((field) =>
+  // A shell redraw also rebuilds embedded Projects, including collapsed editors.
+  return [content, projectPanel].some(root => root && (
+    (root.contains(active) && active?.matches("input, textarea, select")) ||
+    [...root.querySelectorAll("button:disabled")].some((button) => button !== ignoreButton && button.dataset.actionPending === "true") ||
+    [...root.querySelectorAll("input, textarea, select")].some((field) =>
       ["checkbox", "radio"].includes(field.type)
         ? field.checked !== field.defaultChecked
         : field.value !== (field.dataset.initialValue ?? field.defaultValue),
     )
-  );
+  ));
 }
 
 function stopShellUpdates() {
@@ -2355,14 +2931,59 @@ function stopShellUpdates() {
   stopShell = null;
   clearTimeout(shellTimer);
   shellTimer = null;
+  shellRead?.abort();
+  shellRead = null;
   shellDirty = false;
   shellBoundaryCheckNeeded = false;
 }
 
-function startShellUpdates(generation) {
+function usesEmbeddedPanels(view) {
+  return Boolean(strip) && ["projects", "questions", "providers"].includes(view);
+}
+
+function usesLegacyShell(view) {
+  return isShellView(view) && !usesEmbeddedPanels(view);
+}
+
+function hasMountedLegacyShell() {
+  return shellPause && content.contains(shellPause) && usesLegacyShell(scope()[0]);
+}
+
+function shellViewVisible() {
+  return pageActive && document.visibilityState !== "hidden" && hasMountedLegacyShell();
+}
+
+function suspendDirectBootstrap(defer) {
+  if (!directBootstrap) return;
+  directBootstrap.controller.abort();
+  directBootstrap = null;
+  deferredBootstrap ||= defer;
+}
+
+function syncDeskVisibility() {
   if (!pageActive) return;
+  const legacyShell = usesLegacyShell(scope()[0]);
+  if (document.visibilityState === "hidden") {
+    suspendDirectBootstrap(true);
+    if (!legacyShell) return;
+    stopShellUpdates();
+    clearInterval(hostTimer);
+    hostTimer = null;
+    ++nextBoundaryRead;
+    invalidateNativeQuestions();
+  } else if (deferredBootstrap) {
+    void refresh();
+  } else if (state && hasMountedLegacyShell() && !directBootstrap) {
+    shellBoundaryCheckNeeded = true;
+    startShellUpdates(version);
+  }
+}
+
+function startShellUpdates(generation) {
+  if (!shellViewVisible()) return;
   shellGeneration = generation;
   stopShell ??= subscribeShell((sequence, snapshot) => {
+    if (!shellViewVisible()) return;
     // A full snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
@@ -2382,69 +3003,98 @@ function shellRefreshBlocked() {
 }
 
 function scheduleShellRefresh(delay = 500) {
-  if (!pageActive || shellGeneration !== version || !isShellView(scope()[0])) return;
+  if (!shellViewVisible() || shellGeneration !== version) return;
   const blocked = shellRefreshBlocked();
-  if ((blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || !shellDirty || shellTimer || shellReading) return;
+  if ((!shellDirty && !shellBoundaryCheckNeeded) ||
+      (blocked && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version) || shellTimer || shellRead) return;
   shellTimer = setTimeout(async () => {
     shellTimer = null;
-    if (shellGeneration !== version || !isShellView(scope()[0]) || (shellRefreshBlocked() && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version)) return;
+    if (!shellViewVisible() || shellGeneration !== version ||
+        (shellRefreshBlocked() && !shellBoundaryCheckNeeded && pendingDirectGeneration !== version)) return;
     const generation = version;
+    const repaintPending = shellDirty;
     shellBoundaryCheckNeeded = false;
     shellDirty = false;
-    shellReading = true;
-    const ticket = beginBoundaryRead();
+    const read = shellRead = new AbortController();
+    const ticket = beginBoundaryRead(read.signal);
     let next;
     try {
-      next = await readDesk({ deferQuestions: isShellView(scope()[0]) });
-      if (generation !== version || ticket.id !== nextBoundaryRead) return;
+      next = await readDesk({ deferQuestions: true, signal: read.signal });
+      if (!currentBoundaryRead(ticket)) return;
       if (pendingDirectGeneration === generation || !next || next.env.environmentId !== state?.env.environmentId) {
-        await refresh(next);
+        await refresh(next, false, ticket);
         return;
       }
-      if (shellEditorBusy()) {
+      const changed = next.sequence !== state.sequence;
+      if (shellEditorBusy() && (repaintPending || changed)) {
         shellDirty = true;
         return;
       }
-      if (next.sequence !== state?.sequence) await refresh(next);
-    } catch {
+      if (changed) await refresh(next, false, ticket);
+    } catch (error) {
+      if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
       // Keep the current list on a failed background read and retry with a delay.
-      if (generation === version) shellDirty = true;
+      shellDirty = true;
     } finally {
       endBoundaryRead(ticket, next);
-      shellReading = false;
-      scheduleShellRefresh(1500);
+      if (shellRead === read) {
+        shellRead = null;
+        if (shellViewVisible() && generation === version && shellGeneration === generation && ticket.id !== nextBoundaryRead) {
+          // A competing read can win verification without repainting this view.
+          shellDirty ||= repaintPending;
+          shellBoundaryCheckNeeded ||= !boundaryVerified;
+        }
+        scheduleShellRefresh(1500);
+      }
     }
   }, delay);
 }
 
-async function refresh(snapshot) {
+async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
+  const [view, id] = scope();
+  const visibilityManaged = Boolean(strip) || usesLegacyShell(view);
+  if (snapshot === undefined && visibilityManaged && document.visibilityState === "hidden") {
+    deferredBootstrap = true;
+    return;
+  }
+  const recoveringDeferredBootstrap = deferredBootstrap;
+  deferredBootstrap = false;
+  directBootstrap?.controller.abort();
+  const controller = snapshot === undefined && visibilityManaged ? new AbortController() : null;
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
-  const generation = ++version,
-    [view, id] = scope();
+  const generation = ++version;
   if (snapshot === undefined) pendingDirectGeneration = generation;
-  let directTicket = snapshot === undefined ? beginBoundaryRead() : null;
+  let directTicket = snapshot === undefined ? beginBoundaryRead(controller?.signal) : null;
+  const read = controller && { controller, ticket: directTicket };
+  directBootstrap = read;
   let next;
-  if (!isShellView(view)) stopShellUpdates();
+  if (!isShellView(view) || usesEmbeddedPanels(view)) stopShellUpdates();
   if (view !== "projects") { clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null; }
   navBar(view);
   try {
     next = snapshot === undefined
-      ? await readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) })
+      ? await readDesk({ deferQuestions: Boolean(strip) || ["inbox", "questions", "projects"].includes(view), signal: controller?.signal })
       : snapshot;
     if (generation !== version) return;
-    if (directTicket && directTicket.id !== nextBoundaryRead) {
+    if (directTicket && !currentBoundaryRead(directTicket)) {
       if (isShellView(view)) startShellUpdates(generation);
       return;
     }
     pendingDirectGeneration = 0;
-    workspacePanel.hidden = true;
+    if (view !== "workspace" && !strip) workspacePanel.hidden = true;
     content.hidden = false;
     if (!next) {
+      resetStripPanels(true);
+      setCompactHost(null);
       stopShellUpdates();
       clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
       workspacePanel.replaceChildren();
+      workspaceEnvironment = undefined;
+      hostDetailMetrics?.replaceChildren();
+      hostDetails?.querySelector("#workspace-external")?.remove();
       state = null;
+      unattributedSessions = undefined;
       issueCache = {};
       inboxDrawers.clear();
       completedNative = new Map();
@@ -2455,7 +3105,14 @@ async function refresh(snapshot) {
       projectWorkCache.clear();
       projectQuestionCache.clear();
       questionRevalidators.clear();
+      roleRenderers.clear();
       navBar(view);
+      if (ownerAccessRequired) {
+        content.replaceChildren(tag("h1", "Owner desk access required"),
+          tag("p", "This T3 session no longer has owner desk access."),
+          row(action("Retry", refresh), external("Open T3", location.origin + "/")));
+        return;
+      }
       return pairing();
     }
     const focusedAccordion = view === "projects" && content.contains(document.activeElement)
@@ -2504,14 +3161,36 @@ async function refresh(snapshot) {
           ...[...(issueCache.scopedIssueObservations?.values() || [])].flatMap((item) => item.errors)];
     }
     syncNativeDepartures(next.threads, state?.threads);
+    if (workspaceEnvironment && next.env.environmentId !== workspaceEnvironment) {
+      workspacePanel.replaceChildren();
+      hostDetails?.querySelector("#workspace-external")?.remove();
+    }
+    workspaceEnvironment = next.env.environmentId;
+    resetStripPanels(Boolean(state && state.env.environmentId !== next.env.environmentId));
     state = next;
+    embeddedProjectsSequence = next.sequence;
+    verifiedDeskRead = Math.max(verifiedDeskRead, (directTicket ?? snapshotTicket).order);
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();
     roleRenderers.clear();
     if (directTicket) { endBoundaryRead(directTicket, next); directTicket = null; }
     navBar(view);
+    if (view === "workspace" || strip) workspace(view === "workspace" ? id : undefined, view === "workspace");
+    setCompactHost(next);
+    const panelRoute = usesEmbeddedPanels(view);
+    selectedStripProject = panelRoute && ["projects", "questions"].includes(view) ? id : undefined;
+    if (panelRoute) {
+      openPanels.add(view === "providers" ? "providers" : "projects");
+      if (view === "questions") history.replaceState(history.state, "", h("projects", id));
+    }
+    for (const key of openPanels) setPanel(key, true, recoveringDeferredBootstrap);
     content.replaceChildren();
+    if (panelRoute) {
+      shellPause = shellRefreshButton = null;
+      content.hidden = true;
+      return;
+    }
     if (view !== "workspace")
       content.append(
         tag("h1", viewLabels[view] || viewLabels.inbox),
@@ -2553,6 +3232,7 @@ async function refresh(snapshot) {
     }
     if (view === "projects") {
       projects(id);
+      if (location.hash === "#providers") content.querySelector("#providers-panel")?.scrollIntoView?.();
       if (focusedAccordion) {
         const restored = [...content.querySelectorAll("details")].find((d) => d.dataset.dashboardKey === focusedAccordion);
         restored?.querySelector("summary")?.focus();
@@ -2563,7 +3243,7 @@ async function refresh(snapshot) {
         [...(section?.querySelectorAll("button") || [])].find((b) => b.textContent === focusedButton.text)?.focus();
       }
     }
-    else if (view === "workspace") workspace(id);
+    else if (view === "workspace") return;
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "play") {
       content.append(
@@ -2573,21 +3253,24 @@ async function refresh(snapshot) {
       );
     } else inbox();
     if (view !== "workspace" && view !== "memory") {
-      const button = action("Refresh", () => {
-        const current = version;
+      const button = action("Refresh", async () => {
         const ticket = beginBoundaryRead();
         let snapshot;
-        return readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) }).then((next) => {
-          snapshot = next;
-          if (current !== version || ticket.id !== nextBoundaryRead) return;
-          if (!next || next.env.environmentId !== state?.env.environmentId) return refresh(next);
-          if (isShellView(view) && shellEditorBusy(button)) {
+        try {
+          snapshot = await readDesk({ deferQuestions: ["inbox", "questions", "projects"].includes(view) });
+          if (!currentBoundaryRead(ticket)) return;
+          if (snapshot && snapshot.env.environmentId === state?.env.environmentId && isShellView(view) && shellEditorBusy(button)) {
             shellDirty = true;
             shellRefreshBlocked();
             return;
           }
-          return refresh(next);
-        }).finally(() => endBoundaryRead(ticket, snapshot));
+          await refresh(snapshot, false, ticket);
+        } catch (error) {
+          if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
+          throw error;
+        } finally {
+          endBoundaryRead(ticket, snapshot);
+        }
       });
       content.append(row(button));
       if (isShellView(view)) shellRefreshButton = button;
@@ -2595,15 +3278,18 @@ async function refresh(snapshot) {
     if (isShellView(view)) startShellUpdates(generation);
   } catch (error) {
     if (generation !== version) return;
-    if (directTicket && directTicket.id !== nextBoundaryRead) {
+    if (directTicket && !currentBoundaryRead(directTicket)) {
       if (isShellView(view)) startShellUpdates(generation);
       return;
     }
+    if (handleDeskAccessLoss(error)) return;
     stopShellUpdates();
     clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
     // Outstanding issue reads belong to the unavailable desk instance.
     issueCache = {};
     state = null;
+    resetStripPanels(true);
+    setCompactHost(null);
     workspacePanel.hidden = true;
     content.hidden = false;
     navBar(view);
@@ -2617,21 +3303,38 @@ async function refresh(snapshot) {
     );
   } finally {
     if (directTicket) endBoundaryRead(directTicket, next);
+    if (directBootstrap === read) directBootstrap = null;
   }
 }
 window.addEventListener("hashchange", () => refresh());
-window.addEventListener("pagehide", () => { pageActive = false; ++pageLifecycleEpoch; ++nextBoundaryRead; invalidateNativeQuestions(); clearInterval(hostTimer); stopShellUpdates(); });
+window.addEventListener("pagehide", () => {
+  pageActive = false;
+  // The preceding screen can have state without a shell that can resume this route.
+  suspendDirectBootstrap(!state || !hasMountedLegacyShell());
+  syncStripVisibility();
+  ++pageLifecycleEpoch;
+  ++nextBoundaryRead;
+  invalidateNativeQuestions();
+  clearInterval(hostTimer);
+  hostTimer = null;
+  stopShellUpdates();
+});
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
-  if (!event.persisted) return;
-  if (!state) { refresh(); return; }
+  syncStripVisibility();
+  if (!event.persisted || document.visibilityState === "hidden") return;
+  if (directBootstrap && currentBoundaryRead(directBootstrap.ticket)) return;
+  if (!state || deferredBootstrap) { refresh(); return; }
   const generation = version, lifecycle = ++pageLifecycleEpoch;
+  if (usesEmbeddedPanels(scope()[0]) && pendingDirectGeneration !== generation) return;
   retryBoundary().catch(() => {
     if (generation === version && lifecycle === pageLifecycleEpoch && pageActive && pendingDirectGeneration === generation) return refresh();
   }).finally(() => {
     if (generation !== version || lifecycle !== pageLifecycleEpoch) return;
-    if (isShellView(scope()[0])) startShellUpdates(generation);
-    resumeStatusPolling?.();
+    if (!usesEmbeddedPanels(scope()[0])) {
+      if (isShellView(scope()[0])) startShellUpdates(generation);
+      if (!hostTimer) resumeStatusPolling?.();
+    }
   });
 });
 for (const event of ["input", "change", "focusout"])

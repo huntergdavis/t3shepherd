@@ -29,6 +29,21 @@ class Element {
         set: (value) => this.srcAssignments.push(value),
       });
     }
+    if (tag === "textarea") {
+      // Browser value normalizes line endings. defaultValue keeps its assigned text.
+      let value = "";
+      Object.defineProperty(this, "value", {
+        get: () => value,
+        set: (next) => { value = next.replace(/\r\n?/g, "\n"); },
+      });
+    }
+    if (tag === "input") {
+      let value = "";
+      Object.defineProperty(this, "value", {
+        get: () => value,
+        set: (next) => { value = this.type === "text" ? next.replace(/[\r\n]/g, "") : next; },
+      });
+    }
   }
 
   append(...children) {
@@ -36,6 +51,20 @@ class Element {
       child.parent = this;
       this.children.push(child);
     }
+  }
+
+  get parentNode() { return this.parent?.children.includes(this) ? this.parent : null; }
+  get nextSibling() { return this.parentNode?.children[this.parent.children.indexOf(this) + 1] ?? null; }
+
+  insertBefore(child, anchor) {
+    if (child.parentNode) {
+      if (document.activeElement && child.contains(document.activeElement)) document.activeElement = null;
+      child.remove();
+    }
+    child.parent = this;
+    const index = anchor === null ? this.children.length : this.children.indexOf(anchor);
+    assert.ok(index >= 0, "insertion anchor must belong to the container");
+    this.children.splice(index, 0, child);
   }
 
   replaceChildren(...children) {
@@ -49,6 +78,7 @@ class Element {
 
   setAttribute(name, value) { this[name] = value; }
   getAttribute(name) { return this[name] ?? null; }
+  removeAttribute(name) { delete this[name]; }
   addEventListener(type, callback) {
     if (!this.listeners.has(type)) this.listeners.set(type, []);
     this.listeners.get(type).push(callback);
@@ -139,7 +169,7 @@ function installProjectionSocket(t) {
   t.after(() => { globalThis.WebSocket = originalSocket; });
 }
 
-async function mountQuestions(t, hash = "#questions/project") {
+async function mountQuestions(t, hash = "#questions/project", strip = false, visibilityState = "visible") {
   const content = new Element("section");
   const workspace = new Element("section");
   const notice = new Element("p");
@@ -147,6 +177,17 @@ async function mountQuestions(t, hash = "#questions/project") {
     ["#content", content], ["#workspace", workspace],
     ["nav", new Element("nav")], ["#notice", notice],
   ]);
+  if (strip) {
+    for (const id of ["desk-strip", "desk-host", "desk-providers", "desk-projects", "panels-popover"])
+      elements.set("#" + id, new Element("section"));
+    const hostMetrics = new Element("div");
+    elements.set("#host-detail-metrics", hostMetrics);
+    elements.get("#desk-host").append(hostMetrics);
+    for (const key of ["host", "providers", "projects", "panels"]) {
+      elements.set("#" + key + "-toggle", new Element("button"));
+      elements.set("#" + key + "-check", new Element("input"));
+    }
+  }
   const events = new Map();
   const href = {
     origin: "http://desk.test",
@@ -154,12 +195,16 @@ async function mountQuestions(t, hash = "#questions/project") {
     hash,
   };
   Object.assign(globalThis, {
-    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: (text) => new Element("text", text) },
+    document: { querySelector: (s) => elements.get(s), createElement: (tag) => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: (text) => new Element("text", text),
+      visibilityState, addEventListener: (event, listener) => events.set(event, listener) },
     location: href,
     window: { addEventListener: (event, listener) => events.set(event, listener) },
   });
+  const oldHistory = globalThis.history;
+  if (strip) globalThis.history = { replaceState(_state, _title, hash) { href.hash = hash; } };
   t.after(() => {
     events.get("pagehide")?.();
+    if (strip) globalThis.history = oldHistory;
     delete globalThis.document;
     delete globalThis.location;
     delete globalThis.window;
@@ -168,7 +213,7 @@ async function mountQuestions(t, hash = "#questions/project") {
   const text = (element = content) =>
     Array.from(element.descendants(), (node) => node.textContent).join(" ");
   await import("../public/app.js?fixture=" + ++viewNumber);
-  return { content, workspace, notice, nav: elements.get("nav"), refresh: events.get("hashchange"), text, href, events };
+  return { content, workspace, notice, elements, nav: elements.get("nav"), refresh: events.get("hashchange"), text, href, events };
 }
 
 test("Questions shows a non-owner approval and distinguishes disabled Issues from empty", async (t) => {
@@ -1038,7 +1083,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1062,14 +1107,17 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
   t.mock.method(globalThis, "fetch", async (path, options) => {
     reads++;
     if (path.startsWith("/desk/api/memory/") && recall) {
-      const result = recall(path, JSON.parse(options.body));
+      const result = await recall(path, JSON.parse(options.body), options.signal);
       return result instanceof Response ? result : Response.json(result);
     }
     if (path === "/api/auth/websocket-ticket/rpc") {
-      if (holdTicket) await holdTicket();
+      if (holdTicket) {
+        const override = await holdTicket(options?.signal);
+        if (override instanceof Response) return override;
+      }
       return Response.json({ ticket: "fixture" });
     }
-    if (path === "/desk/api/status" && getStatus) return getStatus();
+    if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); const input = JSON.parse(options.body), previousVersion = decisionVersion++, priorStarted = decisionStarted || Boolean(getDecisionReservation?.()?.deliveryStarted), priorPending = decisionPending; decisionMarkerSeen ||= input.markerObserved; decisionPending = true; return Response.json(getDecisionClaim?.(input) ?? { lease: "fixture", priorStarted, priorPending, previousVersion, claimVersion: decisionVersion, markerSeen: decisionMarkerSeen }); }
     if (path === "/desk/api/decision/observe" && decisionFixture) { onDecisionObserve?.(); decisionMarkerSeen = true; decisionPending = false; return Response.json({ observed: true }); }
@@ -1095,19 +1143,22 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     }
     assert.equal(path, "/desk/api/bootstrap");
     const startingEnvironment = environmentId;
-    if (holdBootstrap) await holdBootstrap();
+    if (holdBootstrap) {
+      const override = await holdBootstrap(options?.signal);
+      if (override instanceof Response) return override;
+    }
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired,
-      env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
+      env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history } },
       shell: {
         snapshotSequence: sequence,
-        projects: [
+        projects: orderProjects([
           { ...project, archivedAt },
           ...extraProjects,
           ...(getWork ? [{ id: "other", title: "Other project" }] : []),
-        ],
+        ]),
         threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : thread.projectId }, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : []),
           ...(getDecisionThreads ? getDecisionThreads() : decisionFixture ? roles.filter((r) => r.thread && r.thread !== "worker" && (!secondWorker || r.thread !== "worker2")).map((r) => ({ id: r.thread, projectId: r.project, title: "Coordinator" })) : [])],
       },
@@ -1180,8 +1231,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     close() { this.closed = true; }
   };
   t.after(() => { globalThis.WebSocket = originalWebSocket; });
-  view = await mountQuestions(t, route);
-  await view.refresh();
+  view = await mountQuestions(t, route, strip, initialVisibility);
+  if (!initialOnly) await view.refresh();
   await settle();
   return {
     ...view,
@@ -1191,6 +1242,9 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     switchEnvironment(id) { environmentId = id; },
     clearSecond() { secondCleared = true; },
     moveProject(id) { project.id = thread.projectId = id; },
+    replaceWorker(id) { thread.id = id; },
+    updateWorker(fields) { Object.assign(thread, fields); },
+    updateProject(fields) { Object.assign(project, fields); },
     setPending(request) { thread.pendingRuntimeRequest = request; },
     setPaired(value) { paired = value; },
     advance(next, isArchived) { sequence = next; archived = isArchived; },
@@ -1890,6 +1944,346 @@ test("manual Projects Refresh preserves an unsent choice and exposes explicit di
   assert.equal(choice.checked, true);
   assert.equal(findControl(view.content, "Refresh and discard unsent edits").parent.hidden, false);
 });
+
+for (const route of ["", "#workspace", "#projects/project", "#providers", "#questions/project"]) test(
+  `first ${route || "default Workspace"} bootstrap resumes once after a hidden persisted restore`,
+  async t => {
+    const first = Promise.withResolvers(), resume = Promise.withResolvers();
+    let reads = 0, originalSignal;
+    const v = await mountShellList(t, route, undefined, {
+      strip: true, initialOnly: true,
+      holdBootstrap(signal) {
+        if (++reads === 1) { originalSignal = signal; return first.promise; }
+        if (reads === 2) return resume.promise;
+      },
+    });
+    try {
+      assert.equal(reads, 1);
+      v.events.get("pagehide")({ persisted: true });
+      document.visibilityState = "hidden";
+      v.events.get("visibilitychange")();
+      first.resolve();
+      await settle();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, 1);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      document.visibilityState = "visible";
+      v.events.get("visibilitychange")();
+      v.events.get("visibilitychange")();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, 2);
+      assert.equal(originalSignal.aborted, true);
+      resume.resolve();
+      await settle();
+      await v.tick(0);
+      await v.tick(4000);
+      assert.equal(reads, 2);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      if (/^#(projects|questions)/.test(route)) {
+        assert.equal(v.elements.get("#desk-projects").hidden, false);
+        assert.match(v.text(v.elements.get("#desk-projects")), /Fixture project/);
+        // A browser can deliver the initial open toggle after mounting the group.
+        v.elements.get("#desk-projects").querySelector("details").emit("toggle");
+        await v.tick(0);
+        assert.equal(reads, 2);
+      } else if (route === "#providers") {
+        assert.equal(v.elements.get("#desk-providers").hidden, false);
+      }
+    } finally {
+      first.resolve();
+      resume.resolve();
+      for (const key of ["projects", "providers"])
+        if (!v.elements.get("#desk-" + key).hidden) v.elements.get("#" + key + "-toggle").onclick();
+      await settle();
+    }
+  },
+);
+
+for (const start of ["#projects", "#play", "#inbox"])
+for (const lateDenial of [false, true]) test(
+  `Inbox navigation resumes once after a hidden persisted restore from ${start === "#inbox" ? "Play visited from Inbox" : start} (late ${lateDenial ? "denial" : "success"})`,
+  async t => {
+    const held = Promise.withResolvers();
+    let reads = 0, hold = false, originalSignal, navigation;
+    const v = await mountShellList(t, start, undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        reads++;
+        if (hold) { hold = false; originalSignal = signal; return held.promise; }
+      },
+    });
+    try {
+      if (start === "#inbox") {
+        v.href.hash = "#play";
+        await v.refresh();
+      }
+      await v.tick(0);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      const before = reads;
+      v.href.hash = "#inbox";
+      hold = true;
+      navigation = v.refresh();
+      await settle();
+      assert.equal(reads, before + 1);
+      v.events.get("pagehide")({ persisted: true });
+      document.visibilityState = "hidden";
+      v.events.get("visibilitychange")();
+      held.resolve(lateDenial ? Response.json({ error: "Canceled navigation" }, { status: 403 }) : undefined);
+      await navigation;
+      await settle();
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, before + 1);
+      assert.equal(v.content.querySelector("ol"), null);
+      assert.doesNotMatch(v.text(), /Owner desk access required/);
+      document.visibilityState = "visible";
+      v.events.get("visibilitychange")();
+      await settle();
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(reads, before + 2);
+      assert.equal(originalSignal.aborted, true);
+      assert.equal(v.content.hidden, false);
+      assert.equal(v.content.querySelector("h1").textContent, "Inbox");
+      assert.match(v.text(v.content.querySelector("ol")), /Fixture thread/);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      held.resolve();
+      await navigation;
+      const panel = v.elements.get("#desk-projects");
+      if (!panel.hidden) v.elements.get("#projects-toggle").onclick();
+    }
+  },
+);
+
+test("legacy Projects resumes status polling after a hidden persisted restore", async t => {
+  let statusReads = 0;
+  const v = await mountShellList(t, "#projects/project", null, {
+    getStatus() {
+      statusReads++;
+      return Response.json({ environmentId: "fixture", roles: [], host: { name: "fixture", history: [] } });
+    },
+  });
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  const draft = v.content.querySelector("input");
+  draft.value = "Keep role draft";
+  document.activeElement = draft;
+  v.events.get("pagehide")({ persisted: true });
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  v.events.get("pageshow")({ persisted: true });
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(500);
+  await v.tick(15000);
+  assert.equal(statusReads, 2);
+  assert.equal(v.content.querySelector("input"), draft);
+  assert.equal(draft.value, "Keep role draft");
+  assert.equal(document.activeElement, draft);
+  document.activeElement = null;
+});
+
+test("legacy Questions does not retry status failures while hidden", async t => {
+  let statusReads = 0, bootstraps = 0;
+  const v = await mountShellList(t, "#questions/project", null, {
+    holdBootstrap() { bootstraps++; },
+    getStatus() { statusReads++; return Response.json({ error: "Fixture status failure" }, { status: 503 }); },
+  });
+  document.visibilityState = "hidden";
+  v.events.get("visibilitychange")();
+  const before = bootstraps;
+  await v.tick(15000);
+  assert.equal(statusReads, 0);
+  assert.equal(bootstraps, before);
+  document.visibilityState = "visible";
+  v.events.get("visibilitychange")();
+  await v.tick(500);
+  assert.equal(bootstraps, before + 1);
+  await v.tick(15000);
+  assert.equal(statusReads, 1);
+  assert.equal(bootstraps, before + 2);
+});
+
+for (const scenario of [
+  "initially hidden", "late success", "late denial", "late denial after return",
+  "persisted late success", "persisted late denial", "persisted late denial after return",
+]) test(
+  `first Inbox bootstrap stays suspended while hidden: ${scenario}`,
+  async t => {
+    const first = Promise.withResolvers(), resumed = Promise.withResolvers();
+    const initiallyHidden = scenario === "initially hidden";
+    const persisted = scenario.startsWith("persisted");
+    const afterReturn = scenario.endsWith("after return");
+    const denial = scenario.includes("denial");
+    let reads = 0, firstSignal;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true, initialOnly: true, initialVisibility: initiallyHidden ? "hidden" : "visible",
+      holdBootstrap(signal) {
+        reads++;
+        if (!initiallyHidden && reads === 1) { firstSignal = signal; return first.promise; }
+        if (reads === (initiallyHidden ? 1 : 2)) return resumed.promise;
+      },
+    });
+    const visibility = state => {
+      document.visibilityState = state;
+      v.events.get("visibilitychange")();
+    };
+    const late = () => denial ? Response.json({ error: "Late initial denial" }, { status: 403 }) : undefined;
+    try {
+      assert.equal(reads, initiallyHidden ? 0 : 1);
+      if (!initiallyHidden) {
+        if (persisted) v.events.get("pagehide")({ persisted: true });
+        visibility("hidden");
+        if (!afterReturn) first.resolve(late());
+      }
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(reads, initiallyHidden ? 0 : 1);
+      assert.equal(v.content.querySelector("ol"), null);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+      if (persisted) {
+        v.events.get("pageshow")({ persisted: true });
+        await v.tick(500);
+        assert.equal(reads, 1);
+        assert.equal(v.content.querySelector("ol"), null);
+      }
+      if (!initiallyHidden) assert.equal(firstSignal.aborted, true);
+      v.updateWorker({ title: "Freshly verified worker" });
+      visibility("visible");
+      visibility("visible");
+      v.events.get("pageshow")({ persisted: true });
+      await v.tick(500);
+      assert.equal(reads, initiallyHidden ? 1 : 2);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      resumed.resolve();
+      await settle();
+      await settle();
+      assert.match(v.text(v.content.querySelector("ol")), /Freshly verified worker/);
+      const frame = v.workspace.querySelector("iframe");
+      assert.ok(frame);
+      if (afterReturn) first.resolve(late());
+      await v.tick(4000);
+      assert.equal(reads, initiallyHidden ? 1 : 2);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+    } finally {
+      first.resolve();
+      resumed.resolve();
+      await settle();
+    }
+  },
+);
+
+for (const scenario of ["hidden event", "queued timer", "in-flight denial while hidden", "in-flight denial after return", "focused draft", "same-sequence draft", "equal-sequence switch", "equal-sequence unpair"]) test(
+  `Inbox suspends shell work while hidden and revalidates on return: ${scenario}`,
+  async t => {
+    const held = Promise.withResolvers();
+    let bootstraps = 0, holdNext = false, readSignal;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        bootstraps++;
+        if (holdNext) { holdNext = false; readSignal = signal; return held.promise; }
+      },
+    });
+    const show = visible => {
+      document.visibilityState = visible ? "visible" : "hidden";
+      v.events.get("visibilitychange")();
+    };
+    const draft = v.content.querySelector("textarea"), frame = v.workspace.querySelector("iframe");
+    const stream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    try {
+      assert.ok(stream && frame);
+      const hasDraft = ["focused draft", "same-sequence draft", "equal-sequence switch", "equal-sequence unpair"].includes(scenario);
+      if (hasDraft) {
+        draft.value = "Keep this Inbox draft";
+        document.activeElement = draft;
+      }
+      const beforeHide = bootstraps;
+      const inFlight = scenario.startsWith("in-flight");
+      if (scenario === "queued timer" || inFlight) {
+        holdNext = inFlight;
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        if (holdNext) {
+          await v.tick(500);
+          assert.equal(bootstraps, beforeHide + 1);
+          assert.equal(readSignal.aborted, false);
+        }
+      }
+      show(false);
+      if (inFlight) assert.equal(readSignal.aborted, true);
+      if (scenario === "in-flight denial while hidden") {
+        held.resolve(Response.json({ error: "Late hidden denial" }, { status: 403 }));
+      }
+      if (!scenario.includes("sequence")) v.advance(2, false);
+      if (scenario !== "same-sequence draft") v.updateWorker({ title: "Renamed while hidden" });
+      if (scenario === "equal-sequence switch") v.switchEnvironment("other-environment");
+      if (scenario === "equal-sequence unpair") v.setPaired(false);
+      v.emit({ kind: "thread.updated", sequence: 2 });
+      const whileHidden = bootstraps;
+      await v.tick(500);
+      await v.tick(4000);
+      assert.equal(bootstraps, whileHidden);
+      assert.equal(stream.closed, true);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      show(true);
+      await v.tick(500);
+      await settle();
+      assert.equal(bootstraps, whileHidden + 1);
+      if (scenario === "in-flight denial after return") {
+        held.resolve(Response.json({ error: "Late hidden denial" }, { status: 403 }));
+        await settle();
+        assert.doesNotMatch(v.text(), /Owner desk access required/);
+      }
+      if (scenario === "equal-sequence unpair") {
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), /Enter a pairing code/);
+      } else if (scenario === "equal-sequence switch") {
+        assert.equal(inboxName(), "Renamed while hidden");
+        assert.notEqual(v.content.querySelector("textarea"), draft);
+        assert.notEqual(v.workspace.querySelector("iframe"), frame);
+        assert.ok(v.workspace.querySelector("iframe"));
+      } else {
+        if (scenario.endsWith("draft")) {
+          assert.equal(v.content.querySelector("textarea"), draft);
+          assert.equal(draft.value, "Keep this Inbox draft");
+          assert.equal(document.activeElement, draft);
+          const pause = findControl(v.content, "Refresh and discard unsent edits").parent;
+          assert.equal(pause.hidden, scenario === "same-sequence draft");
+          if (scenario === "focused draft") {
+            assert.equal(inboxName(), "Fixture thread");
+            draft.value = "";
+            document.activeElement = null;
+            v.events.get("input")();
+            await v.tick(500);
+          }
+        }
+        assert.equal(inboxName(), scenario === "same-sequence draft" ? "Fixture thread" : "Renamed while hidden");
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+      }
+      const settledReads = bootstraps;
+      await v.tick(4000);
+      assert.equal(bootstraps, settledReads);
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
 
 test("Inbox shows that updates are paused while a draft is kept and applies them after it is cleared", async (t) => {
   const view = await mountShellList(t, "#inbox");
@@ -5446,4 +5840,1643 @@ test("Questions leaves a request beyond the desk ID budget to native T3", async 
   assert.equal(findControl(view.card, "Approve this request"), undefined);
   assert.equal(findControl(view.card, "Deny this request"), undefined);
   assert.deepEqual(approvalPosts(view), []);
+});
+
+test("embedded Projects keeps a role draft and iframe while reconciling a shell update", async t => {
+  const view = await mountShellList(t, "#workspace", null, { strip: true });
+  const projectPanel = view.elements.get("#desk-projects");
+  const button = view.elements.get("#projects-toggle");
+  const frame = view.workspace.querySelector("iframe");
+  assert.equal(projectPanel.hidden, true);
+  button.onclick();
+  await view.tick(0);
+  const project = [...projectPanel.descendants()].find(node => node.dataset.dashboardKey === "project:project");
+  assert.ok(project);
+  project.open = true;
+  project.emit("toggle");
+  await settle();
+  const field = project.querySelector("input");
+  field.value = "Reviewer 2";
+  view.advance(2, false);
+  view.emit({ kind: "event", sequence: 2 });
+  await view.tick(500);
+  await settle();
+  assert.equal(project.querySelector("input"), field);
+  assert.equal(field.value, "Reviewer 2");
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  view.advance(3, true);
+  view.emit({ kind: "event", sequence: 3 });
+  await view.tick(500);
+  await settle();
+  assert.equal(projectPanel.contains(project), false);
+  assert.equal(frame.srcAssignments.length, 1);
+  button.onclick();
+  assert.equal(projectPanel.hidden, true);
+});
+
+for (const order of ["Projects first", "held Inbox read first", "held Inbox read first and Projects fails"])
+for (const editor of order.endsWith("fails") ? ["idle"] : ["idle", "focused", "unsent draft"]) test(
+  `Inbox consumes the shell rename with ${order} and editor state: ${editor}`,
+  async t => {
+    const held = Promise.withResolvers();
+    let bootstraps = 0, holdNext = false, failNext = false;
+    const v = await mountShellList(t, "#inbox", undefined, {
+      strip: true,
+      holdBootstrap() {
+        bootstraps++;
+        if (holdNext) { holdNext = false; return held.promise; }
+        if (failNext) {
+          failNext = false;
+          return Response.json({ error: "Fixture Projects bootstrap unavailable" }, { status: 503 });
+        }
+      },
+    });
+    const streams = () => v.sockets.filter(s => !s.closed && s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const emit = (socket, item) => socket.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [item],
+    }) });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      const [inboxStream] = streams(), frame = v.workspace.querySelector("iframe");
+      toggle.onclick();
+      await v.tick(0);
+      const projectsStream = streams().find(s => s !== inboxStream);
+      assert.ok(projectsStream);
+      const name = () => v.content.querySelector("ol").querySelector("strong").textContent;
+      const recipient = () => v.content.querySelector("select").querySelector("option").textContent;
+      const draft = v.content.querySelector("textarea");
+      if (editor === "focused") document.activeElement = draft;
+      if (editor === "unsent draft") draft.value = "Unsent Inbox draft";
+      assert.equal(name(), "Fixture thread");
+      v.updateWorker({ title: "Renamed worker" });
+      v.advance(2, false);
+      const update = { kind: "thread.updated", sequence: 2 };
+      const beforeOverlap = bootstraps;
+      const inboxFirst = order.startsWith("held Inbox");
+      const failedProjects = order.endsWith("fails");
+      if (inboxFirst) {
+        holdNext = true;
+        emit(inboxStream, update);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeOverlap + 1);
+      }
+      failNext = failedProjects;
+      emit(projectsStream, update);
+      await v.tick(500);
+      await v.tick(0);
+      if (inboxFirst) {
+        assert.equal(bootstraps, beforeOverlap + 2);
+        assert.doesNotMatch(v.text(panel), /Renamed worker/);
+        held.resolve();
+        await v.tick(0);
+      }
+      if (failedProjects) assert.doesNotMatch(v.text(panel), /Renamed worker/);
+      else assert.match(v.text(panel), /Renamed worker/);
+      assert.equal(name(), "Fixture thread");
+      const beforeInbox = bootstraps;
+      if (order === "Projects first") {
+        emit(inboxStream, update);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeInbox + 1);
+      } else {
+        await v.tick(2000);
+        assert.equal(bootstraps, beforeInbox + (editor === "idle" ? 1 : 0));
+      }
+      await v.tick(0);
+      if (editor !== "idle") {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, editor === "unsent draft" ? "Unsent Inbox draft" : "");
+        if (editor === "focused") assert.equal(document.activeElement, draft);
+        assert.equal(name(), "Fixture thread");
+        const pause = findControl(v.content, "Refresh and discard unsent edits");
+        assert.equal(pause.parent.hidden, false);
+        draft.value = "";
+        document.activeElement = null;
+        v.events.get("input")?.();
+        await v.tick(500);
+      }
+      assert.equal(name(), "Renamed worker");
+      assert.match(recipient(), /Renamed worker/);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      if (inboxFirst) {
+        await v.tick(0);
+        const settledReads = bootstraps;
+        await v.tick(4000);
+        assert.equal(bootstraps, settledReads);
+      }
+      if (editor === "idle") {
+        const [currentInbox] = streams();
+        const sameSequence = { kind: "snapshot", snapshot: { snapshotSequence: 2 } };
+        const settledEditor = v.content.querySelector("textarea");
+        const beforeReconnect = bootstraps;
+        emit(currentInbox, sameSequence);
+        await v.tick(500);
+        assert.equal(bootstraps, beforeReconnect + 1);
+        assert.equal(v.content.querySelector("textarea"), settledEditor);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        settledEditor.value = "Old environment draft";
+        document.activeElement = settledEditor;
+        v.switchEnvironment("other-environment");
+        v.updateWorker({ title: "Other environment worker" });
+        const priorStreams = new Set(streams());
+        currentInbox.onclose();
+        await v.tick(1000);
+        const reconnectedInbox = streams().find(s => !priorStreams.has(s));
+        assert.ok(reconnectedInbox);
+        emit(reconnectedInbox, sameSequence);
+        await v.tick(500);
+        assert.equal(name(), "Other environment worker");
+        assert.match(recipient(), /Other environment worker/);
+        assert.notEqual(v.content.querySelector("textarea"), settledEditor);
+        const replacement = v.workspace.querySelector("iframe");
+        assert.ok(replacement && replacement !== frame);
+        assert.equal(replacement.srcAssignments.length, 1);
+      }
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const order of ["Projects first", "Inbox first"])
+for (const editor of ["focused role input", "unfocused role draft"]) test(
+  `Inbox pauses for an embedded Projects ${editor} with ${order}`,
+  async t => {
+    const v = await mountShellList(t, "#inbox", undefined, { strip: true });
+    const streams = () => v.sockets.filter(s => !s.closed && s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      const [inboxStream] = streams(), frame = v.workspace.querySelector("iframe");
+      toggle.onclick();
+      await v.tick(0);
+      const projectsStream = streams().find(s => s !== inboxStream);
+      assert.ok(projectsStream);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const field = project.querySelector("input");
+      const draft = editor === "unfocused role draft" ? "Reviewer 2" : "";
+      field.value = draft;
+      if (!draft) document.activeElement = field;
+      const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+      const pause = findControl(v.content, "Refresh and discard unsent edits").parent;
+      assert.equal(pause.hidden, true);
+      assert.equal(inboxName(), "Fixture thread");
+      v.updateWorker({ title: "Renamed worker" });
+      v.advance(2, false);
+      const streamsInOrder = order === "Projects first" ? [projectsStream, inboxStream] : [inboxStream, projectsStream];
+      for (const stream of streamsInOrder) {
+        assert.ok(streams().includes(stream));
+        stream.onmessage({ data: JSON.stringify({
+          _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+        }) });
+        await v.tick(500);
+        await v.tick(0);
+        assert.ok(panel.contains(field));
+        assert.equal(field.value, draft);
+        if (!draft) assert.equal(document.activeElement, field);
+      }
+      assert.match(v.text(panel), /Renamed worker/);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.equal(pause.hidden, false);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      field.value = "";
+      document.activeElement = null;
+      v.events.get(draft ? "input" : "focusout")?.();
+      await v.tick(500);
+      assert.equal(inboxName(), "Renamed worker");
+      assert.equal(findControl(v.content, "Refresh and discard unsent edits").parent.hidden, true);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const scenario of [
+  "visible recorded answer", "collapsed recorded answer", "hidden recorded answer",
+  "hidden edited answer", "focused editable answer", "pending recorded handoff",
+]) test(`Inbox refresh ${scenario.endsWith("recorded answer") ? "continues with a CRLF" : "pauses for a"} ${scenario} in embedded Projects`, async t => {
+  const recorded = !["hidden edited answer", "focused editable answer"].includes(scenario);
+  const pending = scenario === "pending recorded handoff";
+  const claimStarted = Promise.withResolvers(), allowClaim = Promise.withResolvers();
+  const savedAnswer = "yes\r\nsecond line";
+  const issue = { ...decisionIssue(1, "Saved answer"), viewer: "owner", comments: recorded
+    ? [{ author: { login: "owner" }, body: "<!-- t3shepard-owner-answer -->\n" + savedAnswer }] : [] };
+  issue.commentCount = issue.comments.length;
+  const v = await mountShellList(t, "#inbox", undefined, {
+    strip: true, roles: [{ project: "project", role: "Coordinator", thread: "bound" }],
+    decisionFixture: issue, getWork: projectWorkPage,
+    getDecisionReservation: () => recorded
+      ? { answer: savedAnswer, content: decisionFingerprint(issue), deliveryStarted: true } : { answer: null },
+    holdDecisionClaim: pending ? () => { claimStarted.resolve(); return allowClaim.promise; } : undefined,
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  let handoff;
+  try {
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const frame = v.workspace.querySelector("iframe");
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    project.open = true;
+    project.emit("toggle");
+    await settle();
+    await findControl(project, "Review decision").onclick();
+    const field = project.querySelector("textarea");
+    assert.ok(field);
+    assert.equal(Boolean(field.readOnly), recorded);
+    assert.equal(field.value, recorded ? "yes\nsecond line" : "");
+    if (scenario === "hidden edited answer") field.value = "no";
+    if (scenario === "focused editable answer") document.activeElement = field;
+    if (pending) {
+      const finish = findControl(project, "Finish handoff");
+      handoff = finish.onclick();
+      await claimStarted.promise;
+      assert.equal(finish.dataset.actionPending, "true");
+    }
+    if (scenario.startsWith("collapsed")) {
+      project.open = false;
+      project.emit("toggle");
+    }
+    if (scenario.startsWith("hidden")) toggle.onclick();
+    assert.ok(panel.contains(field));
+
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    const pause = () => findControl(v.content, "Refresh and discard unsent edits").parent;
+    assert.equal(inboxName(), "Fixture thread");
+    v.updateWorker({ title: "Renamed worker" });
+    v.advance(2, false);
+    inboxStream.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+    }) });
+    await v.tick(500);
+    if (!recorded || pending) {
+      assert.equal(pause().hidden, false);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.ok(panel.contains(field));
+      if (scenario === "focused editable answer") assert.equal(document.activeElement, field);
+      if (scenario === "hidden edited answer") assert.equal(field.value, "no");
+      if (pending) {
+        allowClaim.resolve();
+        await handoff;
+        const claim = fetch.mock.calls.find(call => call.arguments[0] === "/desk/api/decision/claim");
+        assert.equal(JSON.parse(claim.arguments[1].body).answer, savedAnswer);
+      } else {
+        field.value = "";
+        document.activeElement = null;
+        v.events.get("input")?.();
+      }
+      await v.tick(500);
+    }
+    assert.equal(pause().hidden, true);
+    assert.equal(inboxName(), "Renamed worker");
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  } finally {
+    allowClaim.resolve();
+    await handoff;
+    document.activeElement = null;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
+for (const scenario of [
+  "no initial answer", "collapsed native prefill", "hidden native prefill",
+  "hidden native edit", "focused native input", "pending native submission",
+]) test(`Inbox refresh ${scenario.endsWith("prefill") || scenario === "no initial answer" ? "continues with" : "pauses for"} ${scenario}`, async t => {
+  const request = { id: "native-prefill", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const initialAnswer = scenario === "no initial answer" ? undefined : "  yes\r\nsecond line  ";
+  const displayed = initialAnswer ? "  yessecond line  " : "";
+  const edited = scenario === "hidden native edit", focused = scenario === "focused native input";
+  const pending = scenario === "pending native submission";
+  const receipt = Promise.withResolvers(), sent = Promise.withResolvers();
+  const v = await mountShellList(t, "#inbox", undefined, {
+    strip: true, pendingRequest: request,
+    getProjection: projection => Response.json({ projection: {
+      ...projection, turnItems: [{ type: "user_input_request", requestId: request.id,
+        questions: [{ id: "answer", question: "Proceed?", allowCustomAnswer: true, initialAnswer, options: [] }] }],
+    } }),
+    decisionFixture: pending ? decisionIssue(7, "Fixture dispatch transport") : undefined,
+    holdDecisionWrite: pending ? ({ payload }) => { sent.resolve(payload); return receipt.promise; } : undefined,
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  let submission;
+  try {
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const frame = v.workspace.querySelector("iframe");
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    project.open = true;
+    project.emit("toggle");
+    await settle();
+    await settle();
+    const field = project.querySelectorAll("input").find(node => node.placeholder === "Your answer");
+    assert.ok(field);
+    assert.equal(field.value, displayed);
+    if (edited) field.value = "A real edit";
+    if (focused) document.activeElement = field;
+    if (pending) {
+      const submit = findControl(project, "Submit answer");
+      submission = submit.onclick();
+      const payload = await sent.promise;
+      assert.equal(submit.dataset.actionPending, "true");
+      assert.deepEqual({ ...payload, commandId: undefined }, {
+        type: "runtime-request.respond", threadId: "worker", requestId: request.id,
+        answers: { answer: "yessecond line" }, commandId: undefined,
+      });
+    }
+    if (scenario.startsWith("collapsed")) {
+      project.open = false;
+      project.emit("toggle");
+    }
+    if (scenario.startsWith("hidden")) toggle.onclick();
+    assert.ok(panel.contains(field));
+    const inboxName = () => v.content.querySelector("ol").querySelector("strong").textContent;
+    const pause = () => findControl(v.content, "Refresh and discard unsent edits").parent;
+    v.updateWorker({ title: "Renamed worker" });
+    v.advance(2, false);
+    inboxStream.onmessage({ data: JSON.stringify({
+      _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+    }) });
+    await v.tick(500);
+    if (edited || focused || pending) {
+      assert.equal(pause().hidden, false);
+      assert.equal(inboxName(), "Fixture thread");
+      assert.ok(panel.contains(field));
+      if (focused) assert.equal(document.activeElement, field);
+      assert.equal(field.value, edited ? "A real edit" : displayed);
+      if (pending) {
+        receipt.resolve();
+        await submission;
+      } else {
+        field.value = displayed;
+        document.activeElement = null;
+        v.events.get(edited ? "input" : "focusout")?.();
+      }
+      await v.tick(500);
+    }
+    assert.equal(pause().hidden, true);
+    assert.equal(inboxName(), "Renamed worker");
+    assert.equal(v.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  } finally {
+    receipt.resolve();
+    await submission;
+    document.activeElement = null;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
+test("embedded role actions require reselection when the selected thread disappears", async t => {
+  const v = await mountShellList(t, "#projects/project", null, { strip: true, trackRoles: true });
+  const panel = v.elements.get("#desk-projects");
+  await v.tick(0);
+  const select = panel.querySelector("select"), role = panel.querySelector("input");
+  const assign = findControl(panel, "Assign role"), register = findControl(panel, "Register Approvals for all projects");
+  select.value = "worker";
+  select.emit("change");
+  role.value = "Reviewer 2";
+  assert.equal(assign.disabled, false);
+  v.replaceWorker("replacement");
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await settle();
+  await v.tick(0);
+  assert.equal(select.value, "");
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(assign.disabled, true);
+  assert.equal(register.disabled, true);
+  await assign.onclick();
+  await register.onclick();
+  assert.deepEqual(v.roleAssignments, []);
+  select.value = "replacement";
+  select.emit("change");
+  assert.equal(assign.disabled, false);
+  assert.equal(register.disabled, false);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("persisted Questions restore opens one embedded shell stream and preserves the iframe", async t => {
+  const v = await mountShellList(t, "#questions/project", null, { strip: true });
+  assert.equal(v.href.hash, "#projects/project");
+  const frame = v.workspace.querySelector("iframe");
+  const activeStreams = () => v.sockets.filter(socket => !socket.closed &&
+    socket.sent.some(request => request.tag === "orchestration.subscribeShell"));
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  v.events.get("pagehide")({ persisted: true });
+  assert.equal(activeStreams().length, 0);
+  v.events.get("pageshow")({ persisted: true });
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  assert.equal(activeStreams().length, 1);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("collapsing the nested Projects group cancels its stream and prevents child reads until reopened", async t => {
+  let hold = false, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const pending = { id: "pending", kind: "user_input", status: "pending",
+    createdAt, responseCapability: { type: "message" } };
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, pendingRequest: pending,
+    async getProjection(projection) {
+      if (hold) await gate;
+      return Response.json({ projection });
+    },
+  });
+  await v.tick(0);
+  hold = true;
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const child = v.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(request => request.tag === "orchestration.getThreadProjection"));
+  assert.ok(child, "The child projection must be in flight before closing its ancestor");
+  const panel = v.elements.get("#desk-projects");
+  const group = panel.querySelector("details");
+  group.open = false;
+  group.emit("toggle");
+  assert.equal(child.closed, true);
+  hold = false;
+  release();
+  assert.ok(v.sockets.filter(socket => socket.sent.some(request => request.tag === "orchestration.subscribeShell"))
+    .every(socket => socket.closed));
+  const before = v.sockets.flatMap(socket => socket.sent).length;
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(60_000);
+  await v.tick(0);
+  assert.equal(v.sockets.flatMap(socket => socket.sent).length, before);
+  group.open = true;
+  group.emit("toggle");
+  await v.tick(0);
+  assert.ok(v.sockets.flatMap(socket => socket.sent).length > before);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+for (const event of ["Projects toggle", "document hidden", "Memory accordion", "reopen before reply", "hide after count starts", "shell update", "none"]) test(
+  `project Memory search ${event === "none" ? "publishes visible results and caches the count"
+    : event === "shell update" ? "continues through an unrelated shell update" : "fences continuation on " + event}`,
+  async t => {
+    const searches = Promise.withResolvers(), count = Promise.withResolvers();
+    const requests = [];
+    let held = true;
+    const hit = { chunk_id: 1, citation: "Fixture Memory citation", text: "Fixture Memory result" };
+    const v = await mountShellList(t, "#projects/project", (path, body, signal) => {
+      requests.push({ path, body, signal });
+      if (path.endsWith("/projects")) return count.promise;
+      return held ? searches.promise : { hits: [hit] };
+    }, { strip: true });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    const counts = () => requests.filter(r => r.path.endsWith("/projects")).length;
+    const staysVisible = event === "none" || event === "shell update";
+    let flight;
+    try {
+      await v.tick(0);
+      const memory = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:memory");
+      const field = memory.querySelector("input");
+      const frame = v.workspace.querySelector("iframe");
+      field.value = "My search";
+      flight = findControl(memory, "Search").onclick();
+      assert.equal(requests.length, 3);
+      assert.ok(requests.every(r => r.body.query === "My search" && typeof r.body.project === "string"));
+      const setHidden = hidden => {
+        document.visibilityState = hidden ? "hidden" : "visible";
+        v.events.get("visibilitychange")();
+      };
+      if (event === "Projects toggle" || event === "reopen before reply") toggle.onclick();
+      if (event === "reopen before reply") toggle.onclick();
+      if (event === "document hidden") setHidden(true);
+      if (event === "Memory accordion") { memory.open = false; memory.emit("toggle"); }
+      if (event === "shell update") {
+        v.updateWorker({ title: "Renamed worker" });
+        v.advance(2, false);
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        await v.tick(500);
+        await v.tick(0);
+        assert.match(v.text(panel), /Renamed worker/);
+        assert.ok(requests.slice(0, 3).every(r => !r.signal.aborted));
+      }
+      searches.resolve({ hits: [hit] });
+      await settle();
+      if (event === "hide after count starts") {
+        assert.equal(counts(), 1);
+        setHidden(true);
+      }
+      count.resolve({ projects: [{ project: null, sessions: 7 }] });
+      await flight;
+      if (staysVisible) {
+        assert.equal(counts(), 1);
+        assert.match(v.text(memory), /Fixture Memory result.*7 sessions with no project/);
+      } else {
+        assert.equal(counts(), event === "hide after count starts" ? 1 : 0);
+        assert.doesNotMatch(v.text(memory), /Fixture Memory result|7 sessions with no project/);
+        if (event !== "hide after count starts")
+          assert.ok(requests.slice(0, 3).every(r => r.signal.aborted));
+      }
+      if (panel.hidden) toggle.onclick();
+      if (document.visibilityState === "hidden") {
+        setHidden(false);
+        await v.tick(0);
+      }
+      if (!memory.open) { memory.open = true; memory.emit("toggle"); }
+      assert.equal(memory.querySelector("input"), field);
+      assert.equal(field.value, "My search");
+      held = false;
+      await findControl(memory, "Search").onclick();
+      assert.match(v.text(memory), /Fixture Memory result.*7 sessions with no project/);
+      assert.equal(counts(), 1);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      searches.resolve({ hits: [] });
+      count.resolve({ projects: [] });
+      await flight;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+test("same project metadata update refreshes Memory aliases, workspace disk, and repository destinations in place", async t => {
+  const requests = [];
+  const v = await mountShellList(t, "#projects/project", (path, body) => {
+    if (path.endsWith("/projects")) return { projects: [] };
+    requests.push(body);
+    return { hits: [] };
+  }, { strip: true });
+  const panel = v.elements.get("#desk-projects");
+  await v.tick(0);
+  const original = panel.querySelector("div"); // The current disclosure survives reconciliation.
+  const frame = v.workspace.querySelector("iframe");
+  const field = label => panel.querySelectorAll("input").find(node => node.placeholder === label);
+  const search = field("Search historical sessions"), role = field("Role, e.g. Coordinator");
+  search.value = "retain query";
+  role.value = "Reviewer 2";
+  const metadataUpdate = async (sequence, fields) => {
+    v.updateProject(fields);
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+  };
+  const repoLink = label => panel.querySelectorAll("a").find(node => node.textContent === label);
+  await metadataUpdate(2, {
+    repositoryIdentity: { provider: "github", owner: "first", name: "old-repository" },
+  });
+  assert.equal(repoLink("Repository knowledge").href, "https://github.com/first/old-repository#readme");
+  await findControl(panel, "Search").onclick();
+  assert.deepEqual(requests.map(body => body.project), ["Fixture project", "fixture-root", "old-repository"]);
+  requests.length = 0;
+  await metadataUpdate(3, {
+    title: "Renamed project", workspaceRoot: "/workspace/new-root",
+    workspaceDisk: { free: 1024, total: 2048, sampledAt: createdAt },
+    repositoryIdentity: { provider: "github", owner: "second", name: "new-repository" },
+  });
+  assert.equal(repoLink("Repository knowledge").href, "https://github.com/second/new-repository#readme");
+  assert.equal(repoLink("Open GitHub Issues").href, "https://github.com/second/new-repository/issues");
+  assert.match(v.text(panel), /\/workspace\/new-root.*1\.0 KiB free of 2\.0 KiB on workspace filesystem/);
+  assert.doesNotMatch(v.text(panel), /\/workspace\/fixture-root/);
+  await findControl(panel, "Search").onclick();
+  assert.deepEqual(requests, ["Renamed project", "new-root", "new-repository"]
+    .map(project => ({ query: "retain query", limit: 20, project })));
+  assert.equal(panel.querySelector("div"), original);
+  assert.equal(field("Search historical sessions"), search);
+  assert.equal(field("Role, e.g. Coordinator"), role);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  await metadataUpdate(4, { repositoryIdentity: null });
+  assert.equal(repoLink("Repository knowledge").hidden, true);
+  assert.equal(repoLink("Repository knowledge").getAttribute("href"), null);
+  assert.equal(repoLink("Open GitHub Issues").getAttribute("href"), null);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+for (const hadDefault of [true, false]) test(
+  hadDefault
+    ? "embedded team setup retains its focused button and creates with the updated project default"
+    : "embedded team setup becomes available and creates with the first thread's new model",
+  async t => {
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map(role => ({ project: "project", role, thread: "existing-" + role }));
+    const oldModel = { providerInstanceId: "fixture", model: "model-a" };
+    const newModel = { providerInstanceId: "fixture", model: "model-b" };
+    const v = await mountShellList(t, "#projects/project", null, {
+      strip: true, roles, modelSelection: hadDefault ? oldModel : undefined, holdCreate: () => {},
+    });
+    const panel = v.elements.get("#desk-projects");
+    try {
+      const setupControl = () => findControl(panel, "Set up missing team roles");
+      const original = setupControl();
+      let replaceSetup;
+      if (hadDefault) {
+        assert.ok(original);
+        document.activeElement = original;
+        replaceSetup = t.mock.method(original.parentNode, "replaceChildren");
+        v.updateProject({ defaultModelSelection: newModel });
+      } else {
+        assert.equal(original, undefined);
+        assert.match(v.text(panel), /Choose a default project model/);
+        v.updateWorker({ modelSelection: newModel });
+      }
+      v.advance(2, false);
+      v.emit({ kind: hadDefault ? "project.updated" : "thread.updated", sequence: 2 });
+      await v.tick(500);
+      await v.tick(0);
+      const setup = setupControl();
+      assert.ok(setup);
+      assert.doesNotMatch(v.text(panel), /Choose a default project model/);
+      if (hadDefault) {
+        assert.equal(setup, original);
+        assert.equal(document.activeElement, original);
+        assert.equal(replaceSetup.mock.callCount(), 0);
+        document.activeElement = null;
+      }
+      await setup.onclick();
+      const threadId = "team-" + createHash("sha256").update("project/Researcher").digest("hex").slice(0, 32);
+      assert.deepEqual(v.sockets.flatMap(s => s.sent)
+        .filter(request => request.tag === "orchestration.dispatchCommand" && request.payload.type === "thread.create")
+        .map(request => request.payload), [{
+          type: "thread.create", commandId: "create-" + threadId, createdBy: "user", creationSource: "web",
+          threadId, projectId: "project", title: "Researcher", modelSelection: newModel,
+          runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+        }]);
+    } finally {
+      document.activeElement = null;
+      if (!panel.hidden) v.elements.get("#projects-toggle").onclick();
+    }
+  },
+);
+
+for (const winner of ["Projects shell read", "manual environment retry", "manual retry over a held Projects poll"])
+for (const hadModel of [true, false]) test(
+  hadModel
+    ? `newer ${winner} supplies the team setup model after the older read drains`
+    : `newer ${winner} enables team setup after the older read drains`,
+  async t => {
+    const older = Promise.withResolvers();
+    let olderRead, holdNext = false, reads = 0;
+    const oldModel = hadModel ? { providerInstanceId: "fixture", model: "model-a" } : undefined;
+    const newModel = { providerInstanceId: "fixture", model: "model-b" };
+    const roles = ["VP", "Coordinator", "Writer", "Reviewer 1", "Reviewer 2"]
+      .map(role => ({ project: "project", role, thread: "existing-" + role }));
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true, roles, holdCreate: () => {},
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return older.promise; } },
+    });
+    const panel = v.elements.get("#desk-projects");
+    const toggle = v.elements.get("#projects-toggle");
+    const setupControl = () => findControl(panel, "Set up missing team roles");
+    const creates = () => v.sockets.flatMap(s => s.sent)
+      .filter(r => r.tag === "orchestration.dispatchCommand" && r.payload.type === "thread.create")
+      .map(r => r.payload);
+    try {
+      const reverse = winner === "manual retry over a held Projects poll";
+      v.updateWorker({ modelSelection: oldModel });
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const frame = v.workspace.querySelector("iframe"), original = setupControl();
+      const role = project.querySelector("input"), select = project.querySelector("select");
+      const assign = findControl(project, "Assign role");
+      select.value = "worker";
+      select.emit("change");
+      role.value = "Keep this draft";
+      document.activeElement = original || role;
+      const replaceSetup = original && t.mock.method(original.parentNode, "replaceChildren");
+      assert.equal(Boolean(original), hadModel);
+      assert.equal(assign.disabled, false);
+      const before = reads;
+      holdNext = true;
+      if (!reverse) {
+        olderRead = findControl(v.content, "Refresh").onclick();
+        await settle();
+        assert.equal(reads, before + 1);
+      }
+      v.updateWorker({ modelSelection: newModel });
+      v.updateProject({ title: "Updated project" });
+      v.advance(2, false);
+      if (winner !== "manual environment retry") {
+        v.emit({ kind: "thread.updated", sequence: 2 });
+        await v.tick(500);
+        await v.tick(0);
+      }
+      if (winner !== "Projects shell read") {
+        assert.equal(reads, before + 1);
+        const retry = findControl(project, "Retry environment check");
+        assert.ok(retry);
+        await retry.onclick();
+      }
+      assert.equal(reads, before + 2);
+      assert.equal(assign.disabled, true);
+      assert.equal(setupControl(), original);
+      assert.equal(project.querySelector("summary").textContent, "Fixture project");
+      await original?.onclick();
+      assert.deepEqual(creates(), []);
+      assert.deepEqual(v.roleAssignments, []);
+      // Return A from the held read after the newer read has returned B.
+      v.updateWorker({ modelSelection: oldModel });
+      v.updateProject({ title: "Fixture project" });
+      v.advance(1, false);
+      older.resolve();
+      await olderRead;
+      await v.tick(0);
+      assert.equal(reads, before + 2);
+      const setup = setupControl();
+      assert.ok(setup);
+      assert.equal(assign.disabled, false);
+      assert.equal(document.activeElement, original || role);
+      if (original) {
+        assert.equal(setup, original);
+        assert.equal(replaceSetup.mock.callCount(), 0);
+      }
+      assert.equal(role.value, "Keep this draft");
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+      const acceptedTitle = project.querySelector("summary").textContent;
+      document.activeElement = null;
+      await setup.onclick();
+      const threadId = "team-" + createHash("sha256").update("project/Researcher").digest("hex").slice(0, 32);
+      assert.deepEqual(creates(), [{
+        type: "thread.create", commandId: "create-" + threadId, createdBy: "user", creationSource: "web",
+        threadId, projectId: "project", title: "Researcher", modelSelection: newModel,
+        runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null,
+      }]);
+      assert.equal(acceptedTitle, "Updated project");
+    } finally {
+      older.resolve();
+      await olderRead;
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+test("closing Projects cancels the latest boundary and leaves Inbox send blocked until fresh verification", async t => {
+  const older = Promise.withResolvers();
+  let holdNext = false, reads = 0, olderRead, latestSignal;
+  const v = await mountShellList(t, "#inbox", null, {
+    strip: true,
+    holdBootstrap(signal) {
+      reads++;
+      latestSignal = signal;
+      if (holdNext) { holdNext = false; return older.promise; }
+    },
+  });
+  const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+  try {
+    toggle.onclick();
+    await v.tick(0);
+    const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+    const select = v.content.querySelector("select"), draft = v.content.querySelector("textarea");
+    select.value = "worker";
+    draft.value = "Keep this Inbox draft";
+    const send = findControl(v.content, "Send"), refreshInbox = findControl(v.content, "Refresh");
+    const before = reads;
+    holdNext = true;
+    olderRead = refreshInbox.onclick();
+    await settle();
+    assert.equal(reads, before + 1);
+    v.updateProject({ title: "Uncommitted project" });
+    v.advance(2, false);
+    v.emit({ kind: "thread.updated", sequence: 2 });
+    await v.tick(500);
+    await v.tick(0);
+    assert.equal(reads, before + 2);
+    assert.equal(latestSignal.aborted, false);
+    toggle.onclick();
+    assert.equal(panel.hidden, true);
+    assert.equal(latestSignal.aborted, true);
+    older.resolve();
+    await olderRead;
+    await v.tick(0);
+    assert.equal(reads, before + 2);
+    assert.equal(project.querySelector("summary").textContent, "Fixture project");
+    await send.onclick();
+    assert.match(v.notice.textContent, /thread view changed/);
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+    assert.equal(draft.value, "Keep this Inbox draft");
+    v.updateProject({ title: "Verified project" });
+    v.advance(3, false);
+    await refreshInbox.onclick();
+    await settle();
+    assert.equal(reads, before + 3);
+    assert.equal(project.querySelector("summary").textContent, "Verified project");
+    assert.equal(v.content.querySelector("textarea"), draft);
+    assert.equal(draft.value, "Keep this Inbox draft");
+    draft.value = "";
+    await send.onclick();
+    assert.match(v.notice.textContent, /Choose a thread and enter a message/);
+    assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+  } finally {
+    older.resolve();
+    await olderRead;
+    if (!panel.hidden) toggle.onclick();
+  }
+});
+
+test("a new Host sample updates details without replacing the workspace link's parent", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#workspace", null, {
+    strip: true,
+    getStatus: () => {
+      reads++;
+      return Response.json({ environmentId: "fixture", host: {
+        name: "New Host sample", history: [{ time: Date.now(), cpu: 42, memory: 31 }],
+      } });
+    },
+  });
+  v.elements.get("#host-toggle").onclick();
+  const panel = v.elements.get("#desk-host");
+  assert.equal(panel.hidden, false);
+  assert.match(v.text(panel), /Collecting samples/);
+  const link = panel.querySelector("#workspace-external");
+  const frame = v.workspace.querySelector("iframe");
+  assert.ok(link);
+  const replacePanel = t.mock.method(panel, "replaceChildren");
+  await v.tick(60_000);
+  await settle();
+  assert.equal(reads, 1);
+  assert.match(v.text(panel), /New Host sample/);
+  assert.match(v.text(panel), /42\.0%/);
+  assert.equal(replacePanel.mock.callCount(), 0);
+  assert.equal(panel.querySelector("#workspace-external"), link);
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+});
+
+for (const newerRetry of [true, false]) test(
+  newerRetry
+    ? "an older Projects 403 after a verified retry preserves the focused draft and iframe"
+    : "a current Projects 403 clears the paired owner panels and iframe",
+  async t => {
+    const denial = Promise.withResolvers();
+    let holdNext = false, reads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return denial.promise; } },
+    });
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const role = project.querySelector("input"), select = project.querySelector("select");
+      const assign = findControl(project, "Assign role");
+      const frame = v.workspace.querySelector("iframe");
+      role.value = "Retain role draft";
+      select.value = "worker";
+      select.emit("change");
+      document.activeElement = role;
+      assert.equal(assign.disabled, false);
+      const before = reads;
+      holdNext = true;
+      v.updateProject({ title: "Verified project" });
+      v.advance(2, false);
+      v.emit({ kind: "thread.updated", sequence: 2 });
+      await v.tick(500);
+      await v.tick(0);
+      assert.equal(reads, before + 1);
+      assert.equal(assign.disabled, true);
+      if (newerRetry) {
+        await findControl(project, "Retry environment check").onclick();
+        assert.equal(reads, before + 2);
+        assert.equal(assign.disabled, true);
+      }
+      denial.resolve(Response.json({ error: "An owner desk session is required." }, { status: 403 }));
+      await v.tick(0);
+      await settle();
+      if (newerRetry) {
+        assert.equal(panel.hidden, false);
+        assert.equal(project.querySelector("summary").textContent, "Verified project");
+        assert.equal(project.querySelector("input"), role);
+        assert.equal(role.value, "Retain role draft");
+        assert.equal(document.activeElement, role);
+        assert.equal(assign.disabled, false);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.text(), /Owner desk access required/);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(panel.contains(role), false);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), /Owner desk access required/);
+        assert.doesNotMatch(v.text(), /Enter a pairing code/);
+      }
+      assert.deepEqual(v.roleAssignments, []);
+    } finally {
+      denial.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const caller of ["manual Inbox Refresh", "Inbox background read"])
+for (const status of [401, 403])
+for (const outcome of status === 403 ? ["current", "losing", "after pagehide"] : ["current", "losing"]) test(
+  outcome === "current"
+    ? `${caller} clears the owner desk on a current ${status}`
+    : `${caller} ignores a ${status} ${outcome === "losing" ? "from a losing read" : outcome}`,
+  async t => {
+    const denial = Promise.withResolvers();
+    let holdNext = false, reads = 0, manual;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdBootstrap() { reads++; if (holdNext) { holdNext = false; return denial.promise; } },
+    });
+    const inboxStream = v.sockets.find(s => s.sent.some(r => r.tag === "orchestration.subscribeShell"));
+    const panel = v.elements.get("#desk-projects"), toggle = v.elements.get("#projects-toggle");
+    try {
+      toggle.onclick();
+      await v.tick(0);
+      const project = panel.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
+      project.open = true;
+      project.emit("toggle");
+      await settle();
+      const draft = v.content.querySelector("textarea"), frame = v.workspace.querySelector("iframe");
+      draft.value = "Keep my Inbox draft";
+      document.activeElement = draft;
+      assert.ok(frame);
+      const before = reads;
+      holdNext = true;
+      v.advance(2, false);
+      if (caller === "manual Inbox Refresh") {
+        const refresh = findControl(v.content, "Refresh");
+        assert.equal(refresh.hidden, false);
+        manual = refresh.onclick();
+        await settle();
+      } else {
+        inboxStream.onmessage({ data: JSON.stringify({
+          _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", sequence: 2 }],
+        }) });
+        await v.tick(500);
+      }
+      assert.equal(reads, before + 1);
+      if (outcome === "losing") {
+        v.updateProject({ title: "Verified project" });
+        await findControl(project, "Retry environment check").onclick();
+        assert.equal(reads, before + 2);
+      } else if (outcome === "after pagehide") {
+        v.events.get("pagehide")({ persisted: true });
+      }
+      denial.resolve(Response.json({ error: "Fixture access denial" }, { status }));
+      await manual;
+      await v.tick(0);
+      await v.tick(1500);
+      assert.equal(reads, before + (outcome === "losing" ? 2 : 1));
+      if (outcome !== "current") {
+        assert.equal(panel.hidden, false);
+        assert.equal(project.querySelector("summary").textContent,
+          outcome === "losing" ? "Verified project" : "Fixture project");
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep my Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.notice.textContent, /Fixture access denial/);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
+      }
+    } finally {
+      denial.resolve();
+      await manual;
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const status of [401, 403])
+for (const outcome of status === 403 ? ["current", "stale", "stale after redraw", "canceled"] : ["current", "stale", "canceled"]) test(
+  outcome === "current"
+    ? `compact Host clears the owner desk on a current ${status}`
+    : outcome === "stale after redraw"
+      ? "compact Host ignores a stale 403 after Inbox redraw and preserves a new draft"
+      : `compact Host ignores a ${status} from a ${outcome} sample`,
+  async t => {
+    const held = Promise.withResolvers();
+    let signal, reads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus(statusSignal) { signal = statusSignal; reads++; return held.promise; },
+    });
+    try {
+      v.elements.get("#host-toggle").onclick();
+      const panel = v.elements.get("#desk-host"), frame = v.workspace.querySelector("iframe");
+      const external = panel.querySelector("#workspace-external");
+      let draft = v.content.querySelector("textarea");
+      if (outcome !== "stale after redraw") {
+        draft.value = "Keep this Inbox draft";
+        document.activeElement = draft;
+      }
+      assert.ok(frame);
+      await v.tick(60_000);
+      assert.equal(reads, 1);
+      assert.equal(signal.aborted, false);
+      if (outcome.startsWith("stale")) {
+        v.advance(2, false);
+        await findControl(v.content, "Refresh").onclick();
+        const refreshed = v.content.querySelector("textarea");
+        if (outcome === "stale after redraw") {
+          assert.notEqual(refreshed, draft);
+          draft = refreshed;
+          draft.value = "Keep this Inbox draft";
+          document.activeElement = draft;
+        } else {
+          assert.equal(refreshed, draft);
+        }
+        assert.equal(signal.aborted, false);
+      } else if (outcome === "canceled") {
+        v.events.get("pagehide")({ persisted: true });
+        assert.equal(signal.aborted, true);
+      }
+      held.resolve(Response.json({ error: "Fixture Host denial" }, { status }));
+      await v.tick(0);
+      await settle();
+      if (outcome === "current") {
+        assert.equal(v.elements.get("#desk-strip").hidden, true);
+        assert.equal(panel.hidden, true);
+        assert.equal(panel.contains(external), false);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
+        await v.tick(60_000);
+        assert.equal(reads, 1);
+      } else {
+        assert.equal(v.elements.get("#desk-strip").hidden, false);
+        assert.equal(panel.hidden, false);
+        assert.equal(panel.querySelector("#workspace-external"), external);
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep this Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.doesNotMatch(v.text(), /Owner desk access required|Enter a pairing code/);
+      }
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
+
+for (const staleEnvironment of ["earlier-environment", "fixture"]) test(
+  `compact Host ignores a superseded success from ${staleEnvironment} and preserves the new Inbox draft`,
+  async t => {
+    const held = Promise.withResolvers();
+    let statusReads = 0, bootstraps = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { statusReads++; return held.promise; },
+      holdBootstrap() { bootstraps++; },
+    });
+    try {
+      v.elements.get("#host-toggle").onclick();
+      const panel = v.elements.get("#desk-host");
+      const link = panel.querySelector("#workspace-external"), frame = v.workspace.querySelector("iframe");
+      const originalDraft = v.content.querySelector("textarea");
+      await v.tick(60_000);
+      assert.equal(statusReads, 1);
+      v.advance(2, false);
+      const beforeRefresh = bootstraps;
+      await findControl(v.content, "Refresh").onclick();
+      assert.equal(bootstraps, beforeRefresh + 1);
+      const draft = v.content.querySelector("textarea");
+      assert.notEqual(draft, originalDraft);
+      draft.value = "Draft entered after verification";
+      document.activeElement = draft;
+      held.resolve(Response.json({ environmentId: staleEnvironment, host: { name: "Superseded Host sample" } }));
+      await v.tick(0);
+      await settle();
+      assert.equal(v.content.querySelector("textarea"), draft);
+      assert.equal(draft.value, "Draft entered after verification");
+      assert.equal(document.activeElement, draft);
+      assert.equal(bootstraps, beforeRefresh + 1);
+      assert.doesNotMatch(v.text(panel), /Superseded Host sample/);
+      assert.equal(panel.querySelector("#workspace-external"), link);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.equal(frame.srcAssignments.length, 1);
+    } finally {
+      held.resolve();
+      document.activeElement = null;
+    }
+  },
+);
+
+for (const source of ["Host", "Providers"])
+for (const outcome of ["same environment", "newer snapshot with draft", "newer snapshot while idle", "environment switch", "unpaired desk", "owner denial", ...(source === "Providers" ? ["superseded mismatch"] : [])]) test(
+  `${source} mismatch: ${{
+    "same environment": "same-environment bootstrap preserves the focused Inbox draft and iframe",
+    "newer snapshot with draft": "newer same-environment bootstrap pauses Inbox until the draft is cleared without a shell event",
+    "newer snapshot while idle": "newer same-environment bootstrap updates idle Inbox without a shell event",
+    "environment switch": "confirmed environment switch replaces the old draft and iframe",
+    "unpaired desk": "confirmed unpair clears Inbox and shows pairing",
+    "owner denial": "current owner denial clears Inbox and shows the access screen",
+    "superseded mismatch": "newer verified bootstrap prevents a stale mismatch from redrawing Inbox",
+  }[outcome]}`,
+  async t => {
+    const sample = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+    let holdTicket = false, holdBootstrap = false, bootstraps = 0, samples = 0, providerReads = 0;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { samples++; return sample.promise; },
+      holdTicket() {
+        if (!holdTicket) return;
+        holdTicket = false;
+        samples++;
+        return sample.promise;
+      },
+      readProviderConfig() {
+        return { environment: { environmentId: providerReads++ === 0 || outcome === "environment switch"
+          ? "other-environment" : "fixture" }, providers: [] };
+      },
+      holdBootstrap() { bootstraps++; if (holdBootstrap) return bootstrap.promise; },
+    });
+    const host = source === "Host", panelName = host ? "host" : "providers";
+    const toggle = v.elements.get("#" + panelName + "-toggle");
+    const panel = v.elements.get("#desk-" + panelName);
+    try {
+      holdTicket = !host;
+      toggle.onclick();
+      await v.tick(host ? 60_000 : 0);
+      assert.equal(samples, 1);
+      const before = bootstraps;
+      const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
+      const advanced = outcome.startsWith("newer snapshot");
+      const idle = outcome === "newer snapshot while idle";
+      if (!idle) {
+        draft.value = "Unsent Inbox edit";
+        document.activeElement = draft;
+      }
+      const send = findControl(v.content, "Send");
+      if (outcome === "superseded mismatch") {
+        await findControl(v.content, "Refresh").onclick();
+        assert.equal(bootstraps, before + 1);
+      }
+      holdBootstrap = true;
+      sample.resolve(Response.json(host
+        ? { environmentId: "other-environment", host: { name: "Unverified Host sample" } }
+        : { ticket: "fixture" }));
+      await v.tick(0);
+      await settle();
+      assert.equal(bootstraps, before + 1);
+      assert.equal(v.content.querySelector("textarea"), draft);
+      assert.equal(v.workspace.querySelector("iframe"), frame);
+      assert.doesNotMatch(v.text(panel), /Unverified Host sample/);
+      if (outcome !== "superseded mismatch") {
+        await send.onclick();
+        assert.match(v.notice.textContent, /thread view changed/);
+      }
+      if (outcome === "environment switch") v.switchEnvironment("other-environment");
+      if (outcome === "unpaired desk") v.setPaired(false);
+      if (advanced) {
+        v.advance(2, false);
+        v.updateWorker({ title: "Worker from verified bootstrap" });
+      }
+      holdBootstrap = false;
+      bootstrap.resolve(outcome === "owner denial"
+        ? Response.json({ error: "Fixture owner denial" }, { status: 403 }) : undefined);
+      await v.tick(0);
+      await settle();
+      if (advanced) {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.match(v.text(), /Fixture thread/);
+        const pause = findControl(v.content, "Refresh and discard unsent edits");
+        assert.equal(pause.parent.hidden, idle);
+        if (!idle) {
+          const readsAtPause = bootstraps;
+          await v.tick(2000);
+          assert.equal(bootstraps, readsAtPause);
+          assert.equal(v.content.querySelector("textarea"), draft);
+          assert.equal(draft.value, "Unsent Inbox edit");
+          assert.equal(document.activeElement, draft);
+          draft.value = "";
+          document.activeElement = null;
+          v.events.get("input")?.();
+        }
+        await v.tick(500);
+        assert.match(v.text(v.content.querySelector("ol")), /Worker from verified bootstrap/);
+        assert.match(v.text(v.content.querySelector("select")), /Worker from verified bootstrap/);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+      } else if (["same environment", "superseded mismatch"].includes(outcome)) {
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Unsent Inbox edit");
+        assert.equal(document.activeElement, draft);
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        if (outcome === "same environment") {
+          draft.value = "";
+          await send.onclick();
+          assert.match(v.notice.textContent, /Choose a thread and enter a message/);
+        }
+      } else if (outcome === "environment switch") {
+        assert.notEqual(v.content.querySelector("textarea"), draft);
+        const replacement = v.workspace.querySelector("iframe");
+        assert.ok(replacement);
+        assert.notEqual(replacement, frame);
+        assert.equal(replacement.srcAssignments.length, 1);
+      } else {
+        assert.equal(v.content.querySelector("textarea"), null);
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.match(v.text(), outcome === "owner denial" ? /Owner desk access required/ : /Enter a pairing code/);
+      }
+      assert.equal(v.sockets.flatMap(s => s.sent).some(r => r.payload?.type === "message.dispatch"), false);
+    } finally {
+      sample.resolve();
+      bootstrap.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+for (const outcome of ["older bootstrap succeeds", "newer bootstrap fails", "newer bootstrap remains pending"]) test(
+  `current Host 403 clears the owner desk when the ${outcome}`,
+  async t => {
+    const status = Promise.withResolvers(), bootstrap = Promise.withResolvers();
+    let hold = false, statusReads = 0, bootstrapReads = 0, refresh;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      getStatus() { statusReads++; return status.promise; },
+      holdBootstrap() { bootstrapReads++; if (hold) return bootstrap.promise; },
+    });
+    try {
+      const before = bootstrapReads;
+      const startBootstrap = async () => {
+        hold = true;
+        refresh = findControl(v.content, "Refresh").onclick();
+        await settle();
+        assert.equal(bootstrapReads, before + 1);
+      };
+      if (outcome === "older bootstrap succeeds") await startBootstrap();
+      await v.tick(60_000);
+      assert.equal(statusReads, 1);
+      if (outcome !== "older bootstrap succeeds") await startBootstrap();
+      if (outcome !== "newer bootstrap remains pending") {
+        hold = false;
+        bootstrap.resolve(outcome === "newer bootstrap fails"
+          ? Response.json({ error: "Fixture unavailable" }, { status: 503 }) : undefined);
+        await refresh;
+      }
+      assert.ok(v.workspace.querySelector("iframe"));
+      status.resolve(Response.json({ error: "Fixture Host denial" }, { status: 403 }));
+      await v.tick(0);
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Owner desk access required/);
+      hold = false;
+      bootstrap.resolve();
+      await refresh;
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Owner desk access required/);
+    } finally {
+      status.resolve();
+      bootstrap.resolve();
+      await refresh;
+    }
+  },
+);
+
+for (const [status, outcome] of [[401, "current"], [401, "stale"], [401, "canceled"], [403, "panel only"]]) test(
+  `Providers ticket ${status} handles the ${outcome} result without stale teardown`,
+  async t => {
+    const ticket = Promise.withResolvers();
+    let held = false, signal;
+    const v = await mountShellList(t, "#inbox", null, {
+      strip: true,
+      holdTicket(ticketSignal) {
+        if (!held) return;
+        held = false;
+        signal = ticketSignal;
+        return ticket.promise;
+      },
+    });
+    const toggle = v.elements.get("#providers-toggle"), panel = v.elements.get("#desk-providers");
+    try {
+      const frame = v.workspace.querySelector("iframe"), draft = v.content.querySelector("textarea");
+      draft.value = "Keep this Inbox draft";
+      document.activeElement = draft;
+      held = true;
+      toggle.onclick();
+      await v.tick(0);
+      assert.equal(signal?.aborted, false);
+      if (outcome === "stale") {
+        await findControl(v.content, "Refresh").onclick();
+        assert.equal(signal.aborted, false);
+      } else if (outcome === "canceled") {
+        toggle.onclick();
+        assert.equal(signal.aborted, true);
+      }
+      ticket.resolve(Response.json({ error: "Fixture ticket denial" }, { status }));
+      await v.tick(0);
+      await settle();
+      if (outcome === "current") {
+        assert.equal(v.workspace.querySelector("iframe"), null);
+        assert.equal(panel.hidden, true);
+        assert.match(v.text(), /Enter a pairing code/);
+      } else {
+        assert.equal(v.workspace.querySelector("iframe"), frame);
+        assert.equal(frame.srcAssignments.length, 1);
+        assert.equal(v.content.querySelector("textarea"), draft);
+        assert.equal(draft.value, "Keep this Inbox draft");
+        assert.equal(document.activeElement, draft);
+        assert.doesNotMatch(v.text(), /Enter a pairing code|Owner desk access required/);
+        if (outcome === "panel only") assert.match(v.text(panel), /Credits and usage limits unavailable/);
+      }
+    } finally {
+      ticket.resolve();
+      document.activeElement = null;
+      if (!panel.hidden) toggle.onclick();
+    }
+  },
+);
+
+test("a compact Host 403 clears the paired owner panels and stops their polling", async t => {
+  let reads = 0;
+  const v = await mountShellList(t, "#projects/project", null, { strip: true,
+    getStatus: () => { reads++; return Response.json({ error: "An owner desk session is required." }, { status: 403 }); },
+  });
+  await v.tick(0);
+  assert.equal(v.elements.get("#desk-projects").hidden, false);
+  assert.ok(v.workspace.querySelector("iframe"));
+  assert.match(v.text(v.elements.get("#desk-projects")), /Fixture project/);
+  await v.tick(60_000);
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(v.elements.get("#desk-strip").hidden, true);
+  assert.equal(v.elements.get("#desk-projects").hidden, true);
+  assert.equal(v.elements.get("#desk-projects").children.length, 0);
+  assert.equal(v.workspace.querySelector("iframe"), null);
+  assert.match(v.text(), /Owner desk access required/);
+  assert.doesNotMatch(v.text(), /Enter a pairing code/);
+  await v.tick(60_000);
+  assert.equal(reads, 1);
+});
+
+test("same-environment Issues capability changes update fallback, totals, backlog and Questions without stale replies", async t => {
+  let enabled = false, hold = false;
+  const delayed = Promise.withResolvers();
+  t.after(delayed.resolve);
+  const issue = decisionIssue(71, "Capability probe");
+  const blocker = decisionIssue(81, "Stale capability response");
+  const page = entries => ({ entries, errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  const responses = (fresh, stale) => hold ? delayed.promise.then(() => page(stale)) : page(fresh);
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, issuesEnabled: () => enabled, decisionFixture: issue,
+    roles: [{ project: "project", role: "Coordinator", thread: "worker" }],
+    getWork(tag) {
+      return tag === "issues.list" ? responses([issue], [blocker]) : { entries: [], errors: [], providers: [{ configured: true }] };
+    },
+    getScopedPage({ projectId, state }) {
+      return responses(projectId === "project" ? state === "closed" ? [decisionIssue(72, "Closed")] : [issue] : [], [blocker]);
+    },
+  });
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const tags = () => v.sockets.flatMap(socket => socket.sent).filter(request => request.tag === "issues.list");
+  const update = async sequence => {
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+    await settle();
+  };
+  v.updateProject({ repositoryIdentity: { provider: "github", owner: "fixture", name: "repo" } });
+  await v.tick(0);
+  await update(2);
+  const fallback = panel.querySelectorAll("a").find(node => node.textContent === "Open GitHub Issues");
+  const role = panel.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  assert.equal(fallback.hidden, false);
+  assert.match(v.text(panel), /Open and closed issue totals unavailable/);
+  assert.equal(tags().length, 0);
+  enabled = true;
+  await update(3);
+  assert.equal(fallback.hidden, true);
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
+  const questions = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:questions");
+  assert.match(v.text(backlog), /Capability probe/);
+  const card = questions.querySelectorAll("article").find(node => node.querySelector("h2")?.textContent === "Capability probe");
+  assert.ok(card);
+  assert.equal(card.hidden, false);
+  const review = findControl(card, "Review decision");
+  assert.equal(review.disabled, false);
+  await review.onclick();
+  const answer = card.querySelector("textarea"), submit = findControl(card, "Submit answer");
+  assert.ok(answer);
+  answer.value = "Unsaved decision draft";
+
+  hold = true;
+  await update(4);
+  const old = v.sockets.filter(socket => !socket.closed && socket.sent.some(request => request.tag === "issues.list"));
+  assert.ok(old.length >= 3, "hold the old Questions, totals or backlog requests before disabling");
+  const readsBeforeDisable = tags().length;
+  enabled = false;
+  await update(5);
+  assert.ok(old.every(socket => socket.closed));
+  assert.equal(fallback.hidden, false);
+  assert.match(v.text(panel), /Open and closed issue totals unavailable/);
+  assert.doesNotMatch(v.text(backlog), /Capability probe/);
+  assert.match(v.text(questions), /This T3 environment does not expose Issues/);
+  assert.equal(card.hidden, true);
+  assert.equal(submit.disabled, true);
+  const writes = () => v.sockets.flatMap(socket => socket.sent)
+    .filter(request => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)).length;
+  await submit.onclick();
+  assert.equal(writes(), 0);
+  hold = false;
+  delayed.resolve();
+  await settle();
+  assert.equal(tags().length, readsBeforeDisable);
+  assert.doesNotMatch(v.text(panel), /Stale capability response/);
+  assert.doesNotMatch(v.text(panel), /1 open · 1 closed/);
+
+  enabled = true;
+  await update(6);
+  assert.equal(fallback.hidden, true);
+  assert.equal(card.hidden, false);
+  assert.equal(card.querySelector("textarea"), answer);
+  assert.equal(answer.value, "Unsaved decision draft");
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded backlog follows a prepend and reorder while retaining row identity, focus, and iframe", async t => {
+  const issue = (number, title) => ({ projectId: "project", number, title, url: "https://example.test/work/" + number });
+  const a = issue(1, "Backlog A"), b = issue(2, "Backlog B"), c = issue(3, "Backlog C");
+  let entries = [a, b];
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true,
+    getWork(tag, id) {
+      return tag === "issues.list" && id === "project"
+        ? { ...projectWorkPage(id), entries } : projectWorkPage(id);
+    },
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
+  const links = () => backlog.querySelectorAll("a").filter(node => node.textContent.includes("Backlog "));
+  const [linkA, linkB] = links();
+  assert.deepEqual(links().map(node => node.textContent), ["#1 Backlog A", "#2 Backlog B"]);
+  const role = panel.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  document.activeElement = linkB;
+  entries = [c, b, a];
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const [linkC, retainedB, retainedA] = links();
+  assert.deepEqual(links().map(node => node.textContent), ["#3 Backlog C", "#2 Backlog B", "#1 Backlog A"]);
+  assert.equal(linkC.href, c.url);
+  assert.equal(retainedB, linkB);
+  assert.equal(retainedA, linkA);
+  assert.equal(document.activeElement, linkB);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded Agents keeps the focused workspace link through same-ID thread metadata changes", async t => {
+  const v = await mountShellList(t, "#projects/project", null, { strip: true, secondWorker: true });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const agents = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:agents");
+  const workspaceLinks = () => agents.querySelectorAll("a").filter(node => node.href?.startsWith("#workspace/"));
+  assert.deepEqual(workspaceLinks().map(node => node.href), ["#workspace/worker", "#workspace/worker2"]);
+  const role = agents.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  const update = async (sequence, fields) => {
+    v.updateWorker(fields);
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+  };
+  const a = { url: "https://example.test/issues/1", displayKey: "#1" };
+  const b = { pullRequest: { url: "https://example.test/pulls/2" }, displayKey: "#2" };
+  await update(2, { issues: [a], pullRequests: [b] });
+  const attached = url => agents.querySelectorAll("a").find(node => node.href === url);
+  const originalPr = attached(b.pullRequest.url);
+  assert.ok(originalPr);
+
+  const [workerLink, secondLink] = workspaceLinks();
+  document.activeElement = workerLink;
+  await update(3, { title: "Renamed worker", status: "running", issues: [], pullRequests: [{ ...b, displayKey: "PR #2" }] });
+  const after = workspaceLinks();
+  assert.deepEqual(after.map(node => node.href), ["#workspace/worker", "#workspace/worker2"]);
+  assert.ok(after[0] === workerLink && after[1] === secondLink, "retained workspace link nodes must stay mounted");
+  assert.equal(workerLink.textContent, "Renamed worker");
+  assert.equal(workerLink.parentNode.querySelector("small").textContent, "running");
+  assert.equal(document.activeElement, workerLink);
+  assert.equal(attached(a.url), undefined);
+  assert.equal(attached(b.pullRequest.url), originalPr);
+  assert.equal(originalPr.textContent, "PR #2");
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded registered role keeps its focused workspace link and updates the same thread title and model", async t => {
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, roles: [{ project: "project", role: "Coordinator", thread: "worker" }],
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const agents = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:agents");
+  const workerLinks = () => agents.querySelectorAll("a").filter(node => node.href === "#workspace/worker");
+  const [roleLink, threadLink] = workerLinks();
+  assert.deepEqual(workerLinks().map(node => node.textContent), ["Fixture thread", "Fixture thread"]);
+  const roleDraft = agents.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  roleDraft.value = "Reviewer 2";
+  document.activeElement = roleLink;
+  v.updateWorker({ title: "New worker", modelSelection: { provider: "codex", model: "new-model" } });
+  v.advance(2, false);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const next = workerLinks();
+  assert.deepEqual(next.map(node => node.textContent), ["New worker", "New worker"]);
+  assert.equal(next[0], roleLink);
+  assert.equal(next[1], threadLink);
+  assert.match(roleLink.parentNode.querySelector("small").textContent, /codex · new-model/);
+  assert.equal(document.activeElement, roleLink);
+  assert.equal(roleDraft.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded Projects follows a shell prepend and reorder without detaching a focused project", async t => {
+  const extraProjects = [{ id: "b", title: "Project B" }];
+  let order = ["project", "b"];
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, extraProjects,
+    orderProjects: projects => order.map(id => projects.find(project => project.id === id)),
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const projects = () => panel.querySelectorAll("details").filter(node => /^project:(project|b|c)$/.test(node.dataset.dashboardKey || ""));
+  const keys = () => projects().map(node => node.dataset.dashboardKey);
+  const [a, b] = projects();
+  assert.deepEqual(keys(), ["project:project", "project:b"]);
+  assert.equal(a.open, true);
+  assert.equal(b.open, false);
+  const role = a.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  document.activeElement = role;
+  extraProjects.push({ id: "c", title: "Project C" });
+  order = ["c", "b", "project"];
+  v.advance(2, false);
+  v.emit({ kind: "project.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  assert.deepEqual(keys(), ["project:c", "project:b", "project:project"]);
+  assert.equal(projects()[1], b);
+  assert.equal(projects()[2], a);
+  assert.equal(b.open, false);
+  assert.equal(a.open, true);
+  assert.equal(document.activeElement, role);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
 });

@@ -16,11 +16,34 @@
     <link rel="stylesheet" href="/desk/style.css" />
   </head>
   <body>
-    <header>
-      <a class="brand" href="#inbox">t3shepherd</a>
-      <nav aria-label="Workspace"></nav>
+    <header id="desk-strip" hidden>
+      <div class="compact-metrics" aria-label="Host metrics">
+        <span>CPU <span id="metric-cpu">—</span></span>
+        <span><abbr title="Memory">RAM</abbr> <span id="metric-ram">—</span></span>
+        <span>Disk <span id="metric-disk">—</span></span>
+        <span id="metric-temperature" aria-label="Temperature" data-missing="true"></span>
+      </div>
+      <div class="strip-controls" aria-label="Desk panels">
+        <button type="button" id="host-toggle" aria-expanded="false" aria-controls="desk-host">Host details</button>
+        <button type="button" id="providers-toggle" aria-expanded="false" aria-controls="desk-providers">Providers</button>
+        <button type="button" id="projects-toggle" aria-expanded="false" aria-controls="desk-projects">Projects</button>
+      </div>
+      <button type="button" id="panels-toggle" aria-expanded="false" aria-controls="panels-popover">Panels</button>
+      <fieldset id="panels-popover" hidden>
+        <legend>Visible panels</legend>
+        <label><input id="host-check" type="checkbox" aria-controls="desk-host"> Host details</label>
+        <label><input id="providers-check" type="checkbox" aria-controls="desk-providers"> Providers</label>
+        <label><input id="projects-check" type="checkbox" aria-controls="desk-projects"> Projects</label>
+      </fieldset>
     </header>
     <main>
+      <div id="desk-disclosures">
+        <section id="desk-host" class="desk-panel" aria-label="Host details" hidden>
+          <div id="host-detail-metrics"></div>
+        </section>
+        <section id="desk-providers" class="desk-panel" aria-label="Providers" hidden></section>
+        <section id="desk-projects" class="desk-panel" aria-label="Projects" hidden></section>
+      </div>
       <section id="content" aria-live="polite">
         Connecting to your desk…
       </section>

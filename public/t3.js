@@ -5,7 +5,8 @@ export const DESK_FETCH_ABORT_MS = 15000;
 // and retain unverified rows before the desk uses its source backstop.
 export const NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS + 5000;
 
-export async function api(path, body) {
+export async function api(path, body, signal) {
+  const timeout = AbortSignal.timeout(DESK_FETCH_ABORT_MS);
   const res = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
     headers: {
@@ -13,7 +14,7 @@ export async function api(path, body) {
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(DESK_FETCH_ABORT_MS),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
@@ -27,8 +28,8 @@ export async function api(path, body) {
   }
   return res.json();
 }
-async function rpcSocketUrl() {
-  const { ticket } = await api("/api/auth/websocket-ticket/rpc", {});
+async function rpcSocketUrl(signal) {
+  const { ticket } = await api("/api/auth/websocket-ticket/rpc", {}, signal);
   const url = new URL("/ws", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("wsTicket", ticket);
@@ -57,11 +58,12 @@ function issueListError(cause) {
   }
 }
 
-export const rpcInEnvironment = (environmentId) => (tag, payload, beforeSend, onSendAttempt) =>
-  rpc(tag, payload, beforeSend, onSendAttempt, environmentId);
+export const rpcInEnvironment = (environmentId, signal) => (tag, payload, beforeSend, onSendAttempt) =>
+  rpc(tag, payload, beforeSend, onSendAttempt, environmentId, signal);
 
-export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}, environmentId) {
-  const url = await rpcSocketUrl();
+export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = () => {}, environmentId, signal) {
+  const url = await rpcSocketUrl(signal);
+  signal?.throwIfAborted();
   beforeSend();
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url);
@@ -69,7 +71,10 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
       () => finish(new Error("T3 did not confirm the request.")),
       tag === "orchestration.getThreadProjection" ? NATIVE_QUESTIONS_DEADLINE_MS : DESK_FETCH_ABORT_MS,
     );
+    const abort = () => finish(signal.reason);
+    signal?.addEventListener("abort", abort, { once: true });
     function finish(error, value) {
+      signal?.removeEventListener("abort", abort);
       clearTimeout(timer);
       ws.onopen = ws.onerror = ws.onclose = ws.onmessage = null;
       ws.close();
@@ -311,8 +316,8 @@ export async function nativeQuestions(threads, project, get, includeThreads = ne
   ), verifiedThreads: results.flatMap(({ verifiedThread }) => verifiedThread ? [verifiedThread] : []), threadResults: results };
 }
 
-export async function readDesk({ deferQuestions = false } = {}) {
-  const { paired, shell, desk, env } = await api("/desk/api/bootstrap");
+export async function readDesk({ deferQuestions = false, signal } = {}) {
+  const { paired, shell, desk, env } = await api("/desk/api/bootstrap", undefined, signal);
   if (!paired) return null;
   if (typeof env?.environmentId !== "string" || !env.environmentId.trim())
     throw new Error("T3 environment identity is unavailable.");
