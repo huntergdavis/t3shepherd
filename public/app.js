@@ -2556,6 +2556,7 @@ function projects(selected, target = content) {
       if (records.has(p.id)) records.get(p.id).update(p);
       else records.set(p.id, mountProject(p));
     }
+    placeOrderedItems(group, [...ids].map(id => records.get(id).project));
   }
   reconcileProjects(state.projects);
   function suspend() { for (const item of records.values()) item.suspend(); }
@@ -2589,6 +2590,10 @@ function reconcileItems(container, nodes, items, keyFor, update) {
     node.remove();
     nodes.delete(key);
   }
+  placeOrderedItems(container, ordered);
+}
+
+function placeOrderedItems(container, ordered) {
   // Use the focused row as a pivot so neither it nor its controls detach.
   // The other rows can move around it even without state-preserving moveBefore.
   const focus = document.activeElement;

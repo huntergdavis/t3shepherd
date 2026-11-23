@@ -1064,7 +1064,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1129,11 +1129,11 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history } },
       shell: {
         snapshotSequence: sequence,
-        projects: [
+        projects: orderProjects([
           { ...project, archivedAt },
           ...extraProjects,
           ...(getWork ? [{ id: "other", title: "Other project" }] : []),
-        ],
+        ]),
         threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : thread.projectId }, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : []),
           ...(getDecisionThreads ? getDecisionThreads() : decisionFixture ? roles.filter((r) => r.thread && r.thread !== "worker" && (!secondWorker || r.thread !== "worker2")).map((r) => ({ id: r.thread, projectId: r.project, title: "Coordinator" })) : [])],
       },
@@ -5879,6 +5879,43 @@ test("embedded registered role keeps its focused workspace link and updates the 
   assert.match(roleLink.parentNode.querySelector("small").textContent, /codex · new-model/);
   assert.equal(document.activeElement, roleLink);
   assert.equal(roleDraft.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  document.activeElement = null;
+  v.elements.get("#projects-toggle").onclick();
+});
+
+test("embedded Projects follows a shell prepend and reorder without detaching a focused project", async t => {
+  const extraProjects = [{ id: "b", title: "Project B" }];
+  let order = ["project", "b"];
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, extraProjects,
+    orderProjects: projects => order.map(id => projects.find(project => project.id === id)),
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const projects = () => panel.querySelectorAll("details").filter(node => /^project:(project|b|c)$/.test(node.dataset.dashboardKey || ""));
+  const keys = () => projects().map(node => node.dataset.dashboardKey);
+  const [a, b] = projects();
+  assert.deepEqual(keys(), ["project:project", "project:b"]);
+  assert.equal(a.open, true);
+  assert.equal(b.open, false);
+  const role = a.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  document.activeElement = role;
+  extraProjects.push({ id: "c", title: "Project C" });
+  order = ["c", "b", "project"];
+  v.advance(2, false);
+  v.emit({ kind: "project.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  assert.deepEqual(keys(), ["project:c", "project:b", "project:project"]);
+  assert.equal(projects()[1], b);
+  assert.equal(projects()[2], a);
+  assert.equal(b.open, false);
+  assert.equal(a.open, true);
+  assert.equal(document.activeElement, role);
+  assert.equal(role.value, "Reviewer 2");
   assert.equal(v.workspace.querySelector("iframe"), frame);
   assert.equal(frame.srcAssignments.length, 1);
   document.activeElement = null;
