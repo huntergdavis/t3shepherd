@@ -1050,7 +1050,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1111,7 +1111,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     const archivedAt = archived ? createdAt : null;
     return Response.json({
       paired,
-      env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: Boolean(getWork) } },
+      env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
       desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history } },
       shell: {
         snapshotSequence: sequence,
@@ -5666,4 +5666,95 @@ test("a compact Host 403 clears the paired owner panels and stops their polling"
   assert.doesNotMatch(v.text(), /Enter a pairing code/);
   await v.tick(60_000);
   assert.equal(reads, 1);
+});
+
+test("same-environment Issues capability changes update fallback, totals, backlog and Questions without stale replies", async t => {
+  let enabled = false, hold = false;
+  const delayed = Promise.withResolvers();
+  t.after(delayed.resolve);
+  const issue = decisionIssue(71, "Capability probe");
+  const blocker = decisionIssue(81, "Stale capability response");
+  const page = entries => ({ entries, errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
+  const responses = (fresh, stale) => hold ? delayed.promise.then(() => page(stale)) : page(fresh);
+  const v = await mountShellList(t, "#projects/project", null, {
+    strip: true, issuesEnabled: () => enabled, decisionFixture: issue,
+    roles: [{ project: "project", role: "Coordinator", thread: "worker" }],
+    getWork(tag) {
+      return tag === "issues.list" ? responses([issue], [blocker]) : { entries: [], errors: [], providers: [{ configured: true }] };
+    },
+    getScopedPage({ projectId, state }) {
+      return responses(projectId === "project" ? state === "closed" ? [decisionIssue(72, "Closed")] : [issue] : [], [blocker]);
+    },
+  });
+  const panel = v.elements.get("#desk-projects"), frame = v.workspace.querySelector("iframe");
+  const tags = () => v.sockets.flatMap(socket => socket.sent).filter(request => request.tag === "issues.list");
+  const update = async sequence => {
+    v.advance(sequence, false);
+    v.emit({ kind: "thread.updated", sequence });
+    await v.tick(500);
+    await v.tick(0);
+    await settle();
+  };
+  v.updateProject({ repositoryIdentity: { provider: "github", owner: "fixture", name: "repo" } });
+  await v.tick(0);
+  await update(2);
+  const fallback = panel.querySelectorAll("a").find(node => node.textContent === "Open GitHub Issues");
+  const role = panel.querySelectorAll("input").find(node => node.placeholder === "Role, e.g. Coordinator");
+  role.value = "Reviewer 2";
+  assert.equal(fallback.hidden, false);
+  assert.match(v.text(panel), /Open and closed issue totals unavailable/);
+  assert.equal(tags().length, 0);
+  enabled = true;
+  await update(3);
+  assert.equal(fallback.hidden, true);
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
+  const questions = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:questions");
+  assert.match(v.text(backlog), /Capability probe/);
+  const card = questions.querySelectorAll("article").find(node => node.querySelector("h2")?.textContent === "Capability probe");
+  assert.ok(card);
+  assert.equal(card.hidden, false);
+  const review = findControl(card, "Review decision");
+  assert.equal(review.disabled, false);
+  await review.onclick();
+  const answer = card.querySelector("textarea"), submit = findControl(card, "Submit answer");
+  assert.ok(answer);
+  answer.value = "Unsaved decision draft";
+
+  hold = true;
+  await update(4);
+  const old = v.sockets.filter(socket => !socket.closed && socket.sent.some(request => request.tag === "issues.list"));
+  assert.ok(old.length >= 3, "hold the old Questions, totals or backlog requests before disabling");
+  const readsBeforeDisable = tags().length;
+  enabled = false;
+  await update(5);
+  assert.ok(old.every(socket => socket.closed));
+  assert.equal(fallback.hidden, false);
+  assert.match(v.text(panel), /Open and closed issue totals unavailable/);
+  assert.doesNotMatch(v.text(backlog), /Capability probe/);
+  assert.match(v.text(questions), /This T3 environment does not expose Issues/);
+  assert.equal(card.hidden, true);
+  assert.equal(submit.disabled, true);
+  const writes = () => v.sockets.flatMap(socket => socket.sent)
+    .filter(request => ["issues.comment", "issues.setState", "orchestration.dispatchCommand"].includes(request.tag)).length;
+  await submit.onclick();
+  assert.equal(writes(), 0);
+  hold = false;
+  delayed.resolve();
+  await settle();
+  assert.equal(tags().length, readsBeforeDisable);
+  assert.doesNotMatch(v.text(panel), /Stale capability response/);
+  assert.doesNotMatch(v.text(panel), /1 open · 1 closed/);
+
+  enabled = true;
+  await update(6);
+  assert.equal(fallback.hidden, true);
+  assert.equal(card.hidden, false);
+  assert.equal(card.querySelector("textarea"), answer);
+  assert.equal(answer.value, "Unsaved decision draft");
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  assert.equal(role.value, "Reviewer 2");
+  assert.equal(v.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
+  v.elements.get("#projects-toggle").onclick();
 });

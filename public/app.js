@@ -228,7 +228,7 @@ let state,
   version = 0,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
-let issueCache = {};
+let issueCache = {}, issueCapabilityRevision = 0;
 let nativeCountVersion = 0;
 let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map(), nativeOutcomeVersion = new Map(), nativeOutcomeErrors = new Map();
 const nativeKey = (request) => JSON.stringify([request.thread.id, request.id, request.thread.projectId]);
@@ -459,6 +459,17 @@ function endBoundaryRead(ticket, next, scoped = false) {
     return;
   }
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
+  const issuesChanged = Boolean(state.env.capabilities.issues) !== Boolean(candidate.next.env.capabilities.issues);
+  state.env = candidate.next.env;
+  if (issuesChanged) {
+    issueCapabilityRevision++;
+    nextIssueRevision(issueCache);
+    issueCache.load = null;
+    issueCache.queue = null;
+    issueCache.checkedAt = 0;
+    for (const [id, groups] of projectWorkCache)
+      projectWorkCache.set(id, groups.filter(group => group.title !== "Issues"));
+  }
   state.desk.roles = candidate.next.desk.roles;
   syncNativeDepartures(candidate.next.threads, state.threads);
   state.threads = candidate.next.threads;
@@ -467,7 +478,7 @@ function endBoundaryRead(ticket, next, scoped = false) {
   if (rolesChanged) for (const render of roleRenderers) render();
   boundaryVerified = true;
   if (!scoped) reconcileNativeCounts(candidate.next.threads);
-  for (const item of questionRevalidators) item.revalidate(candidate.next.threads, scoped);
+  for (const item of questionRevalidators) item.revalidate(candidate.next.threads, scoped, issuesChanged);
 }
 function updateQuestionLinks(questions) {
   const asking = new Set(questions.map((question) => question.thread.id));
@@ -999,6 +1010,7 @@ function inbox() {
 async function questionView(project, generation, target = content, panel) {
   const panelVisible = () => !panel || panel.visible();
   const { threads, projects, env } = state;
+  const issuesEnabled = () => state?.env.environmentId === env.environmentId && Boolean(state.env.capabilities.issues);
   const selected = projects.filter((p) => !project || p.id === project);
   if (project && target === content)
     target.append(row(
@@ -1055,8 +1067,8 @@ async function questionView(project, generation, target = content, panel) {
     });
     status.replaceChildren(
       sourceStatus("Native T3 requests", sources.native, loadNative),
-      sourceStatus("GitHub decisions", sources.issues, env.capabilities.issues ? loadIssues : refresh),
-      sourceStatus("Reported needs", sources.coordinator, env.capabilities.issues ? retryReports : refresh),
+      sourceStatus("GitHub decisions", sources.issues, issuesEnabled() ? loadIssues : refresh),
+      sourceStatus("Reported needs", sources.coordinator, issuesEnabled() ? retryReports : refresh),
       ...(!boundaryVerified ? [row(tag("small", "Environment not verified; answers are disabled.", "meta"), action("Retry environment check", retryBoundary))] : []),
     );
     empty.textContent = caughtUp(Object.values(sources))
@@ -1064,8 +1076,8 @@ async function questionView(project, generation, target = content, panel) {
       : "";
     const rows = questionRows(
       sources.native.entries,
-      sources.issues.entries,
-      sources.coordinator.entries,
+      issuesEnabled() ? sources.issues.entries : [],
+      issuesEnabled() ? sources.coordinator.entries : [],
       verifiedIssueDetails,
     );
     for (const { key, entry, source, reports } of rows) {
@@ -1105,7 +1117,7 @@ async function questionView(project, generation, target = content, panel) {
           );
           const form = tag("section");
           let boundCoordinator;
-          const canOpen = () => panelVisible() && cards.get(key)?.panel === panel && generation === version &&
+          const canOpen = () => issuesEnabled() && panelVisible() && cards.get(key)?.panel === panel && generation === version &&
             state?.env.environmentId === env.environmentId && boundaryVerified && boundaryReads === 0 &&
             sources.issues.status !== "loading" && sources.issues.entries.some((current) => issueIdentity(current) === issueIdentity(entry) && current.title === entry.title && current.body === entry.body);
           const canRespond = () => canOpen() && decisionTargetValid(state, entry.projectId, boundCoordinator);
@@ -1122,6 +1134,7 @@ async function questionView(project, generation, target = content, panel) {
         if (focusLink) [...panel.querySelectorAll("a")].find((a) => a.getAttribute("href") === focusLink.href && a.textContent === focusLink.text)?.focus();
       }
       const card = cards.get(key);
+      card.panel.hidden = false;
       if (source === "native") {
         const verified = boundaryVerified && boundaryReads === 0 && sources.native.status !== "loading" && !entry.unverified && card.shape === requestShape(entry);
         const actionable = verified && (!entry.nativeOnly && (entry.approval || entry.fields?.length));
@@ -1179,6 +1192,16 @@ async function questionView(project, generation, target = content, panel) {
     const visible = new Set(rows.map(({ key }) => key));
     for (const [key, card] of cards) {
       if (visible.has(key)) continue;
+      // Keep compatible decision drafts mounted across capability loss. A
+      // fresh list must confirm the same issue and content before showing one.
+      if (card.review && (!issuesEnabled() || (card.panel.hidden && sources.issues.status === "loading"))) {
+        card.panel.hidden = true;
+        for (const button of [card.review, ...card.panel.querySelectorAll("[data-decision-response]")]) {
+          button.disabled = true;
+          button.dataset.verificationBlocked = "true";
+        }
+        continue;
+      }
       card.panel.remove();
       cards.delete(key);
     }
@@ -1223,8 +1246,16 @@ async function questionView(project, generation, target = content, panel) {
     sources.native = loadingQuestions(sources.native.entries);
     render();
   }
-  const revalidator = { invalidate: invalidateNative, revalidate(latestThreads, scoped) {
+  const revalidator = { invalidate: invalidateNative, revalidate(latestThreads, scoped, issuesChanged) {
     latestVerifiedThreads = latestThreads;
+    if (issuesChanged) {
+      issueLoad++;
+      verifiedIssueDetails = new Set();
+      sources.issues = issuesEnabled() ? loadingQuestions() : questionSource([], ["This T3 environment does not expose Issues."]);
+      sources.coordinator = issuesEnabled() ? loadingQuestions() : questionSource([], sources.issues.errors);
+      render();
+      if (!scoped && panelVisible()) void loadIssues();
+    }
     if (!scoped && panelVisible()) return loadNative();
   } };
   questionRevalidators.add(revalidator);
@@ -1287,7 +1318,7 @@ async function questionView(project, generation, target = content, panel) {
 
   async function loadIssues(signal = panel?.signal()) {
     if (!panelVisible() || signal?.aborted) return;
-    const load = ++issueLoad;
+    const load = ++issueLoad, capabilityRevision = issueCapabilityRevision;
     if (!project && target === content) globalIssueRevision = nextIssueRevision(issueCache);
     const cache = issueCache, startedEvidence = nextIssueEvidence(cache);
     issueStartedEvidence = startedEvidence;
@@ -1296,17 +1327,18 @@ async function questionView(project, generation, target = content, panel) {
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
-    const queue = await decisionQuestions(selected, env.capabilities.issues, rpcInEnvironment(env.environmentId, signal));
-    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad || cache !== issueCache) return;
+    const currentProjects = state.projects.filter(item => !project || item.id === project);
+    const queue = await decisionQuestions(currentProjects, issuesEnabled(), rpcInEnvironment(env.environmentId, signal));
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad || capabilityRevision !== issueCapabilityRevision || cache !== issueCache) return;
     if (!project && target === content) globalIssueResults = queue.projectResults;
-    retireIssueCompletions(cache, queue, new Set(selected.map((item) => item.id)), startedEvidence);
+    retireIssueCompletions(cache, queue, new Set(currentProjects.map((item) => item.id)), startedEvidence);
     if (project) publishScopedIssueEvidence(cache, queue, startedEvidence);
     for (const url of resolvedIssues) if (!cache.completed?.has(url)) resolvedIssues.delete(url);
     sources.issues = questionSource(
       queue.entries.filter((entry) => !resolvedIssues.has(entry.url) && !issueCache.completed?.has(entry.url)),
       queue.errors,
     );
-    await loadReports(load, signal);
+    await loadReports(load, signal, capabilityRevision);
   }
 
   function retryReports() {
@@ -1315,14 +1347,14 @@ async function questionView(project, generation, target = content, panel) {
     return sources.issues.errors.length ? loadIssues() : loadReports(++issueLoad);
   }
 
-  async function loadReports(load, signal = panel?.signal()) {
+  async function loadReports(load, signal = panel?.signal(), capabilityRevision = issueCapabilityRevision) {
     if (!panelVisible() || signal?.aborted) return;
     sources.coordinator = loadingQuestions(sources.coordinator.entries);
     verifiedIssueDetails = new Set();
     render();
     const cache = issueCache, detailEvidence = nextIssueEvidence(cache), listEvidence = issueStartedEvidence;
     const reports = await coordinatorQuestions(sources.issues, rpcInEnvironment(env.environmentId, signal));
-    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad) return;
+    if (!panelVisible() || signal?.aborted || generation !== version || load !== issueLoad || capabilityRevision !== issueCapabilityRevision) return;
     verifiedIssueDetails = reports.verifiedIssueDetails;
     const stale = new Set(reports.stale.map(issueIdentity));
     if (project && cache === issueCache && stale.size &&
@@ -2414,9 +2446,17 @@ function projects(selected, target = content) {
         return node;
       });
     }
+    let workLoad = 0;
+    let lastIssuesAvailable = Boolean(state.env.capabilities.issues);
     function loadWork(signal) {
-      const current = () => !signal?.aborted && generation === version && projectVisible();
-      const issuesAvailable = state.env.capabilities.issues;
+      const load = ++workLoad, capabilityRevision = issueCapabilityRevision;
+      const current = () => !signal?.aborted && generation === version && projectVisible() &&
+        load === workLoad && capabilityRevision === issueCapabilityRevision;
+      const issuesAvailable = Boolean(state.env.capabilities.issues);
+      if (lastIssuesAvailable !== issuesAvailable) {
+        lastIssuesAvailable = issuesAvailable;
+        counts.textContent = issuesAvailable ? "Loading issue totals…" : "Open and closed issue totals unavailable.";
+      }
       const readWork = rpcInEnvironment(environmentId, signal);
       if (issuesAvailable) {
         Promise.all([projectIssueTotal(p.id, "open", readWork), projectIssueTotal(p.id, "closed", readWork)]).then(([open, closed]) => {
