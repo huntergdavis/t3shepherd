@@ -1,0 +1,450 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setImmediate as settle } from "node:timers/promises";
+import test from "node:test";
+import { t3SocketRequests } from "../lib/t3-socket.mjs";
+import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
+
+const environment = "fixture";
+const project = "project-a";
+const run = "run:worker:1";
+const time = "2026-11-23T12:00:00.000Z";
+const worker = (status, overrides) => ({ id: "worker", projectId: project, latestRunId: run, status, ...overrides });
+const coordinator = { id: "coordinator", projectId: project };
+const snapshot = (threads, snapshotSequence = 1) => [{
+  kind: "snapshot", snapshot: { snapshotSequence, projects: [{ id: project }], threads },
+}];
+const update = (thread, sequence = 2) => [{ kind: "thread.updated", location: "active", sequence, thread }];
+const result = {
+  id: "assistant-result", threadId: "worker", runId: run, role: "assistant",
+  streaming: false, createdAt: time, text: "Untrusted worker content must stay in the source lane.",
+};
+
+function fixture(t, db = new DatabaseSync(":memory:")) {
+  const views = new Map([
+    ["worker", {
+      thread: worker("completed"), runs: [{ id: run, threadId: "worker", status: "completed", completedAt: time }],
+      messages: [{ ...result, id: "different-run", runId: "other", createdAt: "2026-11-24" }, result,
+        { ...result, id: "partial", streaming: true, createdAt: "2026-11-25" }],
+    }],
+    ["coordinator", { thread: coordinator, messages: [] }],
+  ]);
+  const roles = [
+    { thread: "worker", project, role: "Reviewer 2" },
+    { thread: "coordinator", project, role: "Coordinator" },
+    { thread: "someone-else", project: "project-b", role: "Coordinator" },
+  ];
+  const sent = [], reads = [], logs = [];
+  const control = {};
+  const wake = (connection = db) => createCompletionWake({
+    db: connection, environment, allowedProjects: new Set([project]),
+    readRoles: () => control.readRoles ? control.readRoles() : roles,
+    withRoles: (_env, commit) => commit(roles), log: message => logs.push(message),
+    async exchange(env, requests, signal) {
+      assert.equal(env, environment);
+      const values = [];
+      for (const request of requests) {
+        await control.beforeRequest?.(request);
+        signal.throwIfAborted();
+        let reply;
+        if (request.tag === "orchestration.getThreadProjection") {
+          reads.push(request.payload.threadId);
+          reply = views.get(request.payload.threadId);
+        } else {
+          assert.equal(request.tag, "orchestration.dispatchCommand");
+          request.onSendAttempt();
+          sent.push(request.payload);
+          reply = control.onSend?.(request.payload) ?? { sequence: 19 };
+        }
+        request.validate?.(reply);
+        values.push(reply);
+      }
+      return values;
+    },
+  });
+  const rows = () => db.prepare("SELECT * FROM completion_candidates").all();
+  return { db, views, roles, sent, reads, logs, control, wake, rows };
+}
+const start = wake => wake.ingest(snapshot([worker("running"), coordinator]));
+
+test("same-run completion wakes only the registered project Coordinator and sends only result identity once", async t => {
+  const f = fixture(t);
+  t.after(() => f.db.close());
+  const w = f.wake();
+  await start(w);
+  assert.deepEqual(f.reads, []);
+  await w.ingest(update(worker("completed")));
+  await w.ingest(update(worker("completed")));
+  assert.equal(f.sent.length, 1);
+  const [sent] = f.sent;
+  assert.equal(sent.threadId, "coordinator");
+  assert.equal(sent.commandId, sent.messageId);
+  assert.deepEqual(sent.dispatchMode, { type: "queue_after_active" });
+  assert.match(sent.text, /project-a.*\nLane t3-thread:\/\/v2\/fixture\/worker\nRun ID "run:worker:1"\nResult message ID "assistant-result"/);
+  assert.doesNotMatch(sent.text, /Untrusted worker content|different-run|partial/);
+  assert.deepEqual(f.rows().map(row => row.status), ["accepted"]);
+});
+
+for (const transition of ["initial completed", "gap", "different run", "background wake", "delegated child", "failed"]) {
+  test(`completion watcher sends nothing for ${transition}`, async t => {
+    const f = fixture(t);
+    t.after(() => f.db.close());
+    const w = f.wake();
+    if (transition === "initial completed") await w.ingest(snapshot([worker("completed"), coordinator]));
+    else {
+      await start(w);
+      if (transition === "gap") { w.reset(); await w.ingest(snapshot([worker("completed"), coordinator], 3)); }
+      else {
+        const overrides = transition === "different run" ? { latestRunId: "run:worker:2" } :
+          transition === "background wake" ? { latestRunBackgroundWake: true } :
+          transition === "delegated child" ? { lineage: { relationshipToParent: "subagent" } } : {};
+        await w.ingest(update(worker(transition === "failed" ? "failed" : "completed", overrides)));
+      }
+    }
+    assert.deepEqual(f.sent, []);
+    assert.deepEqual(f.rows(), []);
+    assert.deepEqual(f.reads, []);
+  });
+}
+
+for (const change of ["wrong project projection", "ambiguous registration", "role changes before claim", "source removed before claim"]) {
+  test(`completion watcher fails closed after ${change}`, async t => {
+    const f = fixture(t);
+    t.after(() => f.db.close());
+    const w = f.wake();
+    await start(w);
+    if (change === "wrong project projection") f.views.get("coordinator").thread = { ...coordinator, projectId: "other" };
+    if (change === "ambiguous registration") f.roles.push({ thread: "other", project, role: "Coordinator" });
+    f.control.beforeRequest = ({ tag }) => {
+      if (tag !== "orchestration.dispatchCommand") return;
+      if (change === "role changes before claim") f.roles[1] = { ...f.roles[1], role: "VP" };
+      if (change === "source removed before claim") void w.ingest([{
+        kind: "thread.removed", location: "archive", sequence: 3, threadId: "worker",
+      }]);
+    };
+    await w.ingest(update(worker("completed")));
+    assert.deepEqual(f.sent, []);
+    assert.ok(f.rows().every(row => row.status === "pending"));
+  });
+}
+
+test("pending result and destination are rechecked after a new snapshot and competing database consumers send once", async t => {
+  // Keep scratch outside /tmp and open the same file on separate connections.
+  const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+  const db1 = new DatabaseSync(join(directory, "outbox.db"));
+  const db2 = new DatabaseSync(join(directory, "outbox.db"));
+  t.after(() => {
+    db1.close();
+    db2.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const f = fixture(t, db1);
+  const first = f.wake();
+  await start(first);
+  f.views.get("worker").messages = [];
+  f.views.delete("coordinator");
+  await first.ingest(update(worker("completed")));
+  assert.equal(f.rows()[0].status, "pending");
+  assert.deepEqual(f.sent, []);
+
+  // New watcher instances both resume a previously observed candidate.
+  f.views.set("coordinator", { thread: coordinator, messages: [] });
+  await first.ingest(update(worker("completed"), 3));
+  assert.equal(f.rows()[0].status, "pending");
+  assert.deepEqual(f.sent, []);
+  f.views.get("worker").messages = [result];
+  const a = f.wake(), b = f.wake(db2);
+  await Promise.all([a.ingest(snapshot([worker("completed"), coordinator], 3)),
+    b.ingest(snapshot([worker("completed"), coordinator], 3))]);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.rows()[0].status, "accepted");
+});
+
+test("lost dispatch receipt survives restart and reconciles only exact recipient read-back", async t => {
+  const f = fixture(t);
+  t.after(() => f.db.close());
+  const w = f.wake();
+  await start(w);
+  f.control.onSend = () => { throw new Error("receipt lost"); };
+  await w.ingest(update(worker("completed")));
+  assert.equal(f.rows()[0].status, "uncertain");
+  const [sent] = f.sent;
+  const replay = f.wake();
+  const message = { id: sent.messageId, threadId: "coordinator", role: "user", text: sent.text };
+  f.views.get("coordinator").messages = [{ ...message, text: "competing body" }];
+  await replay.ingest(snapshot([worker("completed"), coordinator], 3));
+  assert.equal(f.rows()[0].status, "uncertain");
+  f.views.get("coordinator").messages = [message];
+  await replay.ingest(snapshot([worker("completed"), coordinator], 4));
+  assert.equal(f.rows()[0].status, "accepted");
+  assert.equal(f.sent.length, 1);
+});
+
+test("shell subscriber re-baselines after snapshot-required and only dispatches an observed transition", async t => {
+  const f = fixture(t);
+  t.after(() => f.db.close());
+  const stop = new AbortController();
+  let receive;
+  const ready = [Promise.withResolvers(), Promise.withResolvers()];
+  let reads = 0;
+  const task = followCompletionShell({ wake: f.wake(), signal: stop.signal, log() {},
+    subscribe(onItems, signal) {
+      receive = onItems;
+      ready[reads++].resolve();
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  try {
+    await ready[0].promise;
+    receive(snapshot([worker("running"), coordinator]));
+    receive([{ kind: "snapshot-required" }]);
+    await ready[1].promise;
+    receive(snapshot([worker("completed"), coordinator], 2));
+    await settle();
+    assert.deepEqual(f.sent, []);
+    receive(update(worker("running"), 3));
+    receive(update(worker("completed"), 4));
+    await settle();
+    assert.equal(f.sent.length, 1);
+  } finally {
+    stop.abort();
+    await task;
+  }
+});
+
+
+test("one long-lived scoped shell socket triggers one native queue message on a verified send socket", async t => {
+  const f = fixture(t);
+  const sockets = [];
+  const stop = new AbortController();
+  t.after(() => f.db.close());
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    assert.equal(url.href, "http://127.0.0.1:3773/api/auth/websocket-ticket/rpc");
+    assert.equal(options.headers.authorization, "Bearer synthetic-scope");
+    return Response.json({ ticket: "synthetic-ticket" });
+  });
+  const originalSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", originalSocket));
+  function FixtureSocket() {
+    const socket = {
+      frames: [], close() {},
+      send(raw) {
+        const frame = JSON.parse(raw);
+        if (frame._tag === "Ack") return;
+        socket.frames.push(frame);
+        let value;
+        if (frame.tag === "server.getConfig") value = { environment: { environmentId: environment } };
+        else if (frame.tag === "orchestration.subscribeShell") {
+          queueMicrotask(() => socket.items(snapshot([worker("running"), coordinator])));
+          return;
+        } else if (frame.tag === "orchestration.getThreadProjection") value = f.views.get(frame.payload.threadId);
+        else if (frame.tag === "orchestration.dispatchCommand") value = { sequence: 23 };
+        else assert.fail(frame.tag);
+        queueMicrotask(() => socket.onmessage?.({ data: JSON.stringify({
+          _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value },
+        }) }));
+      },
+      items(values) {
+        socket.onmessage?.({ data: JSON.stringify({ _tag: "Chunk", requestId: "1", values }) });
+      },
+    };
+    sockets.push(socket);
+    queueMicrotask(() => socket.onopen?.());
+    return socket;
+  }
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, writable: true, value: FixtureSocket });
+  const rpc = (env, requests, signal) => t3SocketRequests(new URL("http://127.0.0.1:3773"), undefined, env,
+    requests, { signal, bearerToken: "synthetic-scope" });
+  const w = createCompletionWake({ db: f.db, environment, allowedProjects: new Set([project]), exchange: rpc,
+    readRoles: () => f.roles, withRoles: (_, use) => use(f.roles),
+  });
+  const task = followCompletionShell({ wake: w, signal: stop.signal, subscribe: (onShellItems, signal) =>
+    rpc(environment, [{ tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems }], signal),
+  });
+  try {
+    await settle();
+    assert.equal(sockets.length, 1);
+    sockets[0].items(update(worker("completed")));
+    await w.idle();
+    assert.equal(sockets.length, 2);
+    assert.deepEqual(sockets[0].frames.map(frame => frame.tag), ["server.getConfig", "orchestration.subscribeShell"]);
+    assert.deepEqual(sockets[1].frames.map(frame => frame.tag), ["server.getConfig",
+      "orchestration.getThreadProjection", "orchestration.getThreadProjection", "orchestration.dispatchCommand"]);
+    const { payload } = sockets[1].frames.at(-1);
+    assert.equal(payload.threadId, "coordinator");
+    assert.equal(payload.type, "message.dispatch");
+    assert.equal(f.rows()[0].status, "accepted");
+  } finally {
+    stop.abort();
+    await task;
+  }
+});
+
+
+for (const fault of ["outbox locked", "roles unavailable", "roles revoked before retry", "roles remain unavailable"]) {
+  test(`an observed completion is retained fail-closed while ${fault}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+    const path = join(directory, "outbox.db");
+    const db = new DatabaseSync(path), other = new DatabaseSync(path);
+    const f = fixture(t, db);
+    const w = f.wake();
+    t.after(() => {
+      w.stop?.();
+      other.close();
+      db.close();
+      rmSync(directory, { recursive: true, force: true });
+    });
+    await start(w);
+    if (fault === "outbox locked") other.exec("BEGIN IMMEDIATE");
+    else f.control.readRoles = () => { throw new Error("fixture private role error"); };
+    try {
+      await w.ingest(update(worker("completed")));
+      await w.ingest(update(worker("completed")));
+      assert.deepEqual(f.rows(), []);
+      assert.deepEqual(f.sent, []);
+      assert.ok(f.logs.some(message => message.includes("retrying")));
+      assert.ok(f.logs.every(message => !message.includes("fixture private")));
+    } finally {
+      if (fault === "outbox locked") other.exec("ROLLBACK");
+    }
+    if (fault !== "roles remain unavailable") delete f.control.readRoles;
+    if (fault === "roles revoked before retry") f.roles.splice(1, 1);
+    for (const step of [100, 500, 2000]) {
+      t.mock.timers.tick(step);
+      await w.idle();
+    }
+    const expected = ["outbox locked", "roles unavailable"].includes(fault) ? 1 : 0;
+    assert.equal(f.sent.length, expected);
+    assert.deepEqual(f.rows().map(row => row.status), expected ? ["accepted"] : []);
+    if (fault === "roles remain unavailable") {
+      assert.ok(f.logs.some(message => message.includes("retry budget exhausted")));
+      delete f.control.readRoles;
+    }
+    await w.ingest(update(worker("completed"), 3));
+    await w.ingest(snapshot([worker("completed"), coordinator], 4));
+    assert.equal(f.sent.length, expected);
+  });
+}
+
+test("a fresh snapshot preserves observed completion order during outbox contention", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+  const path = join(directory, "outbox.db");
+  const db = new DatabaseSync(path), other = new DatabaseSync(path);
+  const f = fixture(t, db);
+  const w = f.wake();
+  t.after(() => {
+    w.stop();
+    other.close();
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const later = "a-later-run";
+  const laterRun = worker("completed", { latestRunId: later });
+  f.views.get("worker").runs.push({ ...f.views.get("worker").runs[0], id: later });
+  f.views.get("worker").messages.push({ ...result, id: "later-result", runId: later });
+
+  await start(w);
+  other.exec("BEGIN IMMEDIATE");
+  try {
+    await w.ingest(update(worker("completed"), 2));
+    await w.ingest(update({ ...laterRun, status: "running" }, 3));
+    await w.ingest(update(laterRun, 4));
+    for (let seq = 5; seq < 9; seq++) await w.ingest(snapshot([laterRun, coordinator], seq));
+    assert.deepEqual(f.rows(), []);
+    assert.deepEqual(f.sent, []);
+  } finally {
+    other.exec("ROLLBACK");
+  }
+  w.reset();
+  await w.ingest(snapshot([laterRun, coordinator], 9));
+  assert.deepEqual(f.sent, []);
+  t.mock.timers.tick(100);
+  await w.idle();
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[0].text, /Run ID "run:worker:1"/);
+  assert.match(f.sent[1].text, /Run ID "a-later-run"/);
+  await w.ingest(update(laterRun, 10));
+  assert.equal(f.sent.length, 2);
+});
+
+
+test("a held exchange on one lane cannot expire another lane's observed completion", async t => {
+  const f = fixture(t);
+  const w = f.wake();
+  const held = Promise.withResolvers(), entered = Promise.withResolvers();
+  let first;
+  t.after(async () => {
+    held.resolve();
+    w.stop();
+    await first;
+    f.db.close();
+  });
+  const second = worker("running", { id: "second", latestRunId: "run:second:1" });
+  const completed = { ...second, status: "completed" };
+  f.roles.push({ thread: second.id, project, role: "Worker" });
+  f.views.set(second.id, {
+    thread: completed, runs: [{ id: second.latestRunId, threadId: second.id, status: "completed", completedAt: time }],
+    messages: [{ ...result, id: "second-result", threadId: second.id, runId: second.latestRunId }],
+  });
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  await w.ingest(snapshot([worker("running"), second, coordinator]));
+  f.control.beforeRequest = async request => {
+    if (request.payload.threadId === coordinator.id) {
+      entered.resolve();
+      await held.promise;
+    }
+  };
+  first = w.ingest(update(worker("completed"), 2));
+  await entered.promise;
+  void w.ingest(update(completed, 3));
+  const writtenWhileHeld = f.rows().map(row => [row.source, row.status]);
+  assert.deepEqual(f.sent, []);
+  elapsed += 12_000;
+  held.resolve();
+  await first;
+  assert.deepEqual(writtenWhileHeld, [["worker", "pending"], ["second", "pending"]]);
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[0].text, /Run ID "run:worker:1"/);
+  assert.match(f.sent[1].text, /Run ID "run:second:1"/);
+  await w.ingest(snapshot([worker("completed"), completed, coordinator], 4));
+  assert.equal(f.sent.length, 2);
+});
+
+test("a failed outbox read preserves dispatch work for the next wake", async t => {
+  const db = new DatabaseSync(":memory:");
+  let fail = false, reads = 0;
+  const wrapped = {
+    exec: sql => db.exec(sql),
+    prepare(sql) {
+      const statement = db.prepare(sql);
+      if (!sql.includes("c.rowid AS observation_order")) return statement;
+      return { all(...parameters) {
+        reads++;
+        if (fail) throw new Error("fixture private outbox error");
+        return statement.all(...parameters);
+      } };
+    },
+  };
+  const f = fixture(t, wrapped);
+  const w = f.wake();
+  t.after(() => { w.stop(); db.close(); });
+  await start(w);
+  fail = true;
+  await w.ingest(update(worker("completed")));
+  const blockedReads = reads;
+  await settle();
+  assert.equal(reads, blockedReads, "the outbox must not spin on errors");
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.rows().map(row => row.status), ["pending"]);
+  assert.ok(f.logs.some(message => message.includes("outbox")));
+  assert.ok(f.logs.every(message => !message.includes("fixture private")));
+  fail = false;
+  await w.ingest([]);
+  assert.equal(f.sent.length, 1, "retained work can drain without a new thread event");
+  assert.deepEqual(f.rows().map(row => row.status), ["accepted"]);
+});
