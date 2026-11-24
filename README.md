@@ -107,4 +107,4 @@ The MCP registration and server names and the stored owner-answer marker keep
 their original spelling so existing registrations and recorded answers remain
 valid. Historical links retain their original URLs.
 
-Projects supports [explicit environment-wide Approvals registration and per-request handoffs](prototypes/approval-broker.md#registered-approvals). The existing VP role remains separate.
+Projects supports [explicit environment-wide Approvals registration and per-request handoffs](prototypes/approval-broker.md#registered-approvals). The VP role is otherwise separate. Under the owner decision on registered VP per-request approvals, the VP binding can instead hold the single approval authority (see [registered approvals](prototypes/approval-broker.md#registered-approvals)).

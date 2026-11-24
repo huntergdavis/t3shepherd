@@ -486,7 +486,11 @@ async function api(req, res, route) {
     const revoked = db.prepare(`UPDATE bindings SET until=CURRENT_TIMESTAMP
       WHERE environment_id=? AND project=? AND thread=? AND lower(role)='approvals'
         AND approval_authority=1 AND until IS NULL`).run(expectedEnvironmentId, project, thread);
-    if (revoked.changes !== 1) fail(409, "The Approvals binding changed. Refresh Projects.");
+    // A VP that holds approval authority keeps its VP binding; revocation only clears the authority.
+    const cleared = revoked.changes === 0 ? db.prepare(`UPDATE bindings SET approval_authority=0
+      WHERE environment_id=? AND project=? AND thread=? AND lower(role)='vp'
+        AND approval_authority=1 AND until IS NULL`).run(expectedEnvironmentId, project, thread).changes : 0;
+    if (revoked.changes + cleared !== 1) fail(409, "The Approvals binding changed. Refresh Projects.");
     return json(res, { revoked: true });
   }
   if (route === "role") {
