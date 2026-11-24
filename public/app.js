@@ -502,10 +502,7 @@ function endBoundaryRead(ticket, next) {
 function commitBoundaryRead(candidate) {
   const projects = candidate.ticket.projects;
   // A shell/status invalidation supersedes reads before the debounce starts.
-  if (candidate.ticket.id !== nextBoundaryRead || candidate.ticket.signal?.aborted) {
-    invalidateNativeQuestions();
-    return;
-  }
+  if (candidate.ticket.id !== nextBoundaryRead || candidate.ticket.signal?.aborted) return;
   if (candidate.ticket.generation !== version) {
     // Only a successfully validated newer render can restore its own authority.
     boundaryVerified = Boolean(state && validatedRenderGeneration === version);
@@ -518,7 +515,7 @@ function commitBoundaryRead(candidate) {
     return;
   }
   if (!candidate?.next || candidate.next.env.environmentId !== state?.env.environmentId) {
-    invalidateNativeQuestions();
+    invalidateNativeQuestions(Boolean(projects));
     return;
   }
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
@@ -588,7 +585,9 @@ function reconcileNativeCounts(threads) {
   });
 }
 async function retryBoundary(signal, probeOnly = false) {
-  const ticket = beginBoundaryRead(signal, probeOnly);
+  // Scoped Projects reads verify the boundary before starting any data reload.
+  // Keep settled question rows visible, with actions blocked during verification.
+  const ticket = beginBoundaryRead(signal, Boolean(signal));
   const commit = signal && Promise.withResolvers();
   if (commit) ticket.projects = { resolve: commit.resolve, probeOnly };
   let next;

@@ -4134,6 +4134,7 @@ test("embedded Projects revalidates a same-environment equal-sequence reconnect 
   let bootstraps = 0, holding = false;
   const pending = Promise.withResolvers();
   const scoped = [], totals = [];
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
   let v;
   t.after(() => {
     pending.resolve();
@@ -4141,7 +4142,7 @@ test("embedded Projects revalidates a same-environment equal-sequence reconnect 
     if (v && !v.elements.get("#desk-projects").hidden) v.elements.get("#projects-toggle").onclick();
   });
   v = await mountShellList(t, "#projects/project", undefined, {
-    strip: true, holdBootstrap() { bootstraps++; },
+    strip: true, roles, holdBootstrap() { bootstraps++; },
     getWork(tag, id) {
       scoped.push(tag);
       const title = tag === "issues.list" ? "issue" : "PR";
@@ -4190,7 +4191,138 @@ test("embedded Projects revalidates a same-environment equal-sequence reconnect 
   assert.match(v.text(panel), /Updated issue.*Updated PR/);
   assert.match(v.text(panel), /1 open · 0 closed/);
   assert.equal(document.activeElement, field);
+
+  const roleLink = href => panel.querySelectorAll("a").find(link => link.href === href);
+  assert.ok(roleLink("#workspace/original"));
+  roles[0] = { ...roles[0], thread: "replacement" };
+  await reconnectProjectsShell(v, 2);
+  assert.equal(roleLink("#workspace/original"), undefined);
+  assert.ok(roleLink("#workspace/replacement"));
+  assert.ok(scoped.length > inFlight[0], "an equal snapshot with changed roles must reload work");
+  assert.equal(document.activeElement, field);
 });
+
+for (const release of ["during the reconnect debounce", "after reconnect verification"]) {
+  test(`embedded Projects keeps the unresolved native question when a superseded poll completes ${release}`, async t => {
+    const held = Promise.withResolvers();
+    let view, holdNext = false, pollSignal, bootstraps = 0;
+    const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+    t.after(() => {
+      held.resolve();
+      document.activeElement = null;
+      if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick();
+    });
+    view = await mountShellList(t, "#projects/project", undefined, {
+      strip: true, pendingRequest: request,
+      holdBootstrap(signal) {
+        bootstraps++;
+        if (holdNext) {
+          holdNext = false;
+          pollSignal = signal;
+          return held.promise;
+        }
+      },
+      getProjection: projection => Response.json({ projection: { ...projection, turnItems: [
+        { type: "user_input_request", requestId: request.id, questions: [{ id: "answer", question: "Proceed?" }] },
+      ] } }),
+    });
+    await view.tick(0);
+    await settle();
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    await view.tick(0);
+    await settle();
+    const panel = view.elements.get("#desk-projects");
+    const frame = view.workspace.querySelector("iframe");
+    assert.match(view.text(panel), /Native T3 requests 1 unresolved/);
+    const field = panel.querySelectorAll("input").find(node => node.placeholder === "Your answer");
+    assert.ok(field);
+    const submit = findControl(panel, "Submit answer");
+    assert.equal(submit.disabled, false);
+    const projectionReads = () => view.sockets.flatMap(socket => socket.sent)
+      .filter(frame => frame.tag === "orchestration.getThreadProjection").length;
+    const beforeProjections = projectionReads();
+    field.value = "Unsent answer";
+    document.activeElement = field;
+    holdNext = true;
+    await view.tick(59_500);
+    assert.ok(pollSignal, "the periodic Projects bootstrap must be held");
+    assert.equal(pollSignal.aborted, false);
+    assert.equal(submit.disabled, true);
+    const before = bootstraps;
+    const stream = view.sockets.findLast(socket => !socket.closed &&
+      socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+    assert.ok(stream);
+    stream.onclose();
+    await view.tick(1000);
+    const replacement = view.sockets.findLast(socket => !socket.closed &&
+      socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+    assert.ok(replacement);
+    assert.notEqual(replacement, stream);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(0);
+    if (release === "during the reconnect debounce") {
+      held.resolve();
+      await settle();
+    }
+    assert.equal(bootstraps, before);
+    await view.tick(500);
+    await view.tick(0);
+    assert.equal(bootstraps, before + 1);
+    held.resolve();
+    await settle();
+    assert.match(view.text(panel), /Native T3 requests 1 unresolved/);
+    assert.doesNotMatch(view.text(panel), /Native T3 requests Loading/);
+    assert.equal(projectionReads(), beforeProjections);
+    assert.equal(submit.disabled, false);
+    assert.equal(panel.contains(field), true);
+    assert.equal(field.value, "Unsent answer");
+    assert.equal(document.activeElement, field);
+    assert.equal(view.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  });
+}
+
+for (const suspend of ["closing Projects", "hiding the document"]) {
+  test(`${suspend} aborts equal-sequence reconnect verification without publishing its late unpair`, async t => {
+    const held = Promise.withResolvers();
+    let view, holdNext = false, probeSignal, bootstraps = 0;
+    t.after(() => {
+      held.resolve();
+      if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick();
+    });
+    view = await mountShellList(t, "#projects/project", undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        bootstraps++;
+        if (holdNext) {
+          holdNext = false;
+          probeSignal = signal;
+          return held.promise;
+        }
+      },
+    });
+    await view.tick(0);
+    const frame = view.workspace.querySelector("iframe");
+    holdNext = true;
+    await reconnectProjectsShell(view, 1);
+    assert.equal(probeSignal?.aborted, false);
+    if (suspend === "closing Projects") view.elements.get("#projects-toggle").onclick();
+    else {
+      document.visibilityState = "hidden";
+      view.events.get("visibilitychange")();
+    }
+    assert.equal(probeSignal.aborted, true);
+    const before = bootstraps;
+    view.setPaired(false);
+    held.resolve();
+    await view.tick(60_000);
+    await view.tick(0);
+    assert.equal(bootstraps, before);
+    assert.equal(view.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  });
+}
 
 for (const transition of ["reconnect", "bootstrap", "unpair"]) {
   test(`embedded Projects fences cached and held work/counts across an equal-sequence ${transition}`, async t => {
@@ -7472,7 +7604,7 @@ test("same-environment Issues capability changes update fallback, totals, backlo
   assert.match(v.text(panel), /Open and closed issue totals unavailable/);
   assert.equal(tags().length, 0);
   enabled = true;
-  await update(3);
+  await reconnectProjectsShell(v, 2);
   assert.equal(fallback.hidden, true);
   assert.match(v.text(panel), /1 open · 1 closed/);
   const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
