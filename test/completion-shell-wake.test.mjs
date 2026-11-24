@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settle } from "node:timers/promises";
 import test from "node:test";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
-import { eventText, finishedBuilds, journalBuilds, validateEventSources } from "../completion-events.mjs";
+import { eventText, finishedBuilds, journalBuilds, localEventReaders, validateEventSources } from "../completion-events.mjs";
 import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 
 const environment = "fixture";
@@ -1049,4 +1049,35 @@ test("stuck Coordinator cards do not notify themselves and reserved-role notices
   assert.deepEqual(f.sent.map(message => /Request ID "([^"]+)"/.exec(message.text)[1]).sort(),
     ["approver-request", "vp-request"]);
   assert.equal(f.rows().length, 2);
+});
+
+test("GitHub CLI projects oversized pull and check-suite pages before the child output cap", async () => {
+  const pullEndpoint = "repos/example/widget/pulls?state=open&sort=updated&direction=desc&per_page=20";
+  const suiteEndpoint = `repos/example/widget/commits/${headA}/check-suites?per_page=20`;
+  const pulls = Array.from({ length: 20 }, (_, number) => ({
+    number: number + 1, state: "open", head: { sha: headA },
+  }));
+  const suites = { total_count: 1, check_suites: [{ head_sha: headA, status: "completed", conclusion: "success" }] };
+  const rawPulls = pulls.map(pull => ({ ...pull, body: "long PR description ".repeat(2000) }));
+  const rawSuites = { ...suites, check_suites: suites.check_suites.map(suite => ({
+    ...suite, app: { description: "metadata".repeat(30_000) },
+  })) };
+  const readers = localEventReaders({
+    async runGitHub(binary, args, { maxBuffer, timeout }) {
+      assert.equal(binary, "/usr/bin/gh");
+      assert.deepEqual(args.slice(0, 5), ["api", "--hostname", "github.com", "--method", "GET"]);
+      assert.equal(timeout, 5000);
+      const pullRead = args.at(-1) === pullEndpoint;
+      assert.ok(pullRead || args.at(-1) === suiteEndpoint);
+      assert.ok(Buffer.byteLength(JSON.stringify(pullRead ? rawPulls : rawSuites)) > maxBuffer);
+      assert.deepEqual(args.slice(5, -1), ["--jq", pullRead
+        ? "map({number, state, head: {sha: .head.sha}})"
+        : "{total_count, check_suites: [.check_suites[] | {head_sha, status, conclusion}]}"]);
+      const stdout = JSON.stringify(pullRead ? pulls : suites);
+      assert.ok(Buffer.byteLength(stdout) < maxBuffer);
+      return { stdout };
+    },
+  });
+  assert.deepEqual(await readers.github(pullEndpoint), pulls);
+  assert.deepEqual(await readers.github(suiteEndpoint), suites);
 });

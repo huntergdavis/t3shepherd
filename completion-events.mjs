@@ -174,10 +174,20 @@ export function journalBuilds(output, { project, prefix }, after, through) {
 const options = signal => ({ encoding: "utf8", timeout: 5000, killSignal: "SIGKILL", maxBuffer: 192 * 1024,
   signal, env: { ...process.env, GH_PROMPT_DISABLED: "1", GH_PAGER: "cat", SYSTEMD_PAGER: "cat", LC_ALL: "C" } });
 
-export function localEventReaders() {
+// Filter inside gh so execFile never buffers PR bodies or check-suite app metadata.
+const githubFields = {
+  pulls: "map({number, state, head: {sha: .head.sha}})",
+  "check-suites": "{total_count, check_suites: [.check_suites[] | {head_sha, status, conclusion}]}",
+};
+
+export function localEventReaders({ runGitHub = exec } = {}) {
   return {
     async github(endpoint, signal) {
-      const { stdout } = await exec("/usr/bin/gh", ["api", "--hostname", "github.com", "--method", "GET", endpoint], options(signal));
+      const resource = /\/(pulls|check-suites)\?/.exec(endpoint)?.[1];
+      if (!resource) throw new Error("Unsupported GitHub event read");
+      const { stdout } = await runGitHub("/usr/bin/gh", [
+        "api", "--hostname", "github.com", "--method", "GET", "--jq", githubFields[resource], endpoint,
+      ], options(signal));
       return JSON.parse(stdout);
     },
     async unitNames(prefix, signal) {
