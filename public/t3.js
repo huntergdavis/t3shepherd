@@ -145,7 +145,7 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
 }
 // Read-only shell stream. Reconnect with a full snapshot so changes made
 // during a disconnect do not depend on replay retention.
-export function subscribeShell(onChange) {
+export function subscribeShell(onChange, onAuthFailure = () => {}) {
   let stopped = false;
   let socket, retryTimer, handshakeTimer;
   let backoff = 1000;
@@ -203,7 +203,9 @@ export function subscribeShell(onChange) {
           reconnect();
         }
       };
-    } catch {
+    } catch (error) {
+      // A rejected ticket may mean the pairing ended; let the desk revalidate it. Other failures just reconnect.
+      if (!stopped && error.status === 401) onAuthFailure();
       reconnect();
     }
   }
@@ -316,7 +318,17 @@ export async function nativeQuestions(threads, project, get, includeThreads = ne
   ), verifiedThreads: results.flatMap(({ verifiedThread }) => verifiedThread ? [verifiedThread] : []), threadResults: results };
 }
 
-export async function readDesk({ deferQuestions = false, signal } = {}) {
+export async function readDesk({ deferQuestions = false, refreshProviders = false, signal } = {}) {
+  // The explicit re-projection is a same-origin POST, like every other desk write;
+  // the bootstrap that follows sends the projection filtered to the shell's instances.
+  if (refreshProviders) {
+    const result = await api("/desk/api/bootstrap", { refresh: true }, signal);
+    if (result.paired === false) return null;
+    if (result.refreshed === true) {
+      if (typeof result.env?.environmentId !== "string" || !result.env.environmentId.trim())
+        throw new Error("The refreshed desk environment could not be verified.");
+    }
+  }
   const { paired, shell, desk, env } = await api("/desk/api/bootstrap", undefined, signal);
   if (!paired) return null;
   if (typeof env?.environmentId !== "string" || !env.environmentId.trim())

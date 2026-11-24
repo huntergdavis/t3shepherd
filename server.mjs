@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
+import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 
@@ -29,6 +30,7 @@ const playStatus = createPlayStatus(process.env.DESK_PLAY_URL, origins);
 const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
 const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
+// Lane identity is projected server-side; the browser never sees T3 settings.
 const dir =
   process.env.DESK_DATA ||
   path.join(os.homedir(), ".local/share/t3shepard/desk");
@@ -137,23 +139,30 @@ function filesystemStats(dir) {
     return { total: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize, sampledAt: Date.now() };
   } catch { return null; }
 }
-let environmentId,
-  environment,
-  environmentChecked = 0;
-async function descriptor(force = false) {
-  if (!force && environment && Date.now() - environmentChecked < 30000)
-    return environment;
+let observationSerial = 0, latestObservation = 0, observedEnvironment = null, environmentRevision = 0;
+function observeEnvironment(serial, id) {
+  // A late conflicting observation cannot select the current environment, but
+  // it must still invalidate in-flight framing decisions whose provenance is now uncertain.
+  if (serial < latestObservation && observedEnvironment !== id) {
+    environmentRevision++;
+    return null;
+  }
+  if (serial >= latestObservation) {
+    latestObservation = serial;
+    if (observedEnvironment !== id) { observedEnvironment = id; environmentRevision++; }
+  }
+  return observedEnvironment === id ? environmentRevision : null;
+}
+async function descriptor() {
   const response = await fetch(new URL("/.well-known/t3/environment", t3), {
     signal: AbortSignal.timeout(4000),
   });
   if (!response.ok) fail(503, "T3 environment is unavailable.");
-  const next = await response.json();
-  if (typeof next?.environmentId !== "string" || !next.environmentId.trim())
-    fail(503, "T3 environment identity is unavailable.");
-  environment = next;
-  environmentId = environment.environmentId;
-  environmentChecked = Date.now();
-  return environment;
+  const environment = await response.json();
+  const environmentId = typeof environment?.environmentId === "string" ? environment.environmentId.trim() : "";
+  if (!environmentId)
+    fail(503, "T3 environment is unavailable.");
+  return { ...environment, environmentId };
 }
 function fail(status, message) {
   throw Object.assign(new Error(message), { status });
@@ -193,6 +202,9 @@ const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
 
 async function api(req, res, route) {
+  // Reserve ordering before authentication or request-body reads can suspend.
+  // Reserving does not publish an environment; only authenticated results do.
+  const observation = route === "bootstrap" ? ++observationSerial : null;
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const auth = await fetch(new URL("/api/auth/session", t3), {
     headers: sessionHeaders,
@@ -228,13 +240,34 @@ async function api(req, res, route) {
         temperature: temperature(),
       },
     };
-    const environment = await descriptor(true);
-    if (route === "status" && new URL(req.url, "http://desk").searchParams.get("panel") === "host")
-      return json(res, { environmentId: environment.environmentId, host: desk.host });
-    Object.assign(desk, route === "status" ? await playStatus.read() : playStatus.current());
-    const { shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId);
-    if ((await descriptor(true)).environmentId !== environment.environmentId)
-      fail(503, "T3 environment changed during the project read. Retry.");
+    let environment, shell, entries;
+    if (route === "status") {
+      // Status carries no lane identity, so it keeps the plain environment-scoped read.
+      environment = await descriptor();
+      if (new URL(req.url, "http://desk").searchParams.get("panel") === "host")
+        return json(res, { environmentId: environment.environmentId, host: desk.host });
+      Object.assign(desk, await playStatus.read());
+      ({ shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId));
+      if ((await descriptor()).environmentId !== environment.environmentId)
+        fail(503, "T3 environment changed during the project read. Retry.");
+    } else {
+      Object.assign(desk, playStatus.current());
+      // The descriptor is read first and last, and the identity socket must report the same
+      // environment before any shell is read from it.
+      let bound;
+      try {
+        const before = await descriptor();
+        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, 6000, before.environmentId);
+        const after = await descriptor();
+        if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
+          throw Object.assign(new Error("T3 environment changed during the project read."), { environmentChanged: true });
+      } catch (error) {
+        fail(503, error?.environmentChanged ? "T3 environment changed during the project read. Retry." : "T3 environment and project identity cannot be verified.");
+      }
+      ({ environment, shell, entries } = bound);
+      if (observeEnvironment(observation, environment.environmentId) === null)
+        fail(503, "T3 environment changed during bootstrap.");
+    }
     desk.roles = activeBindings.all(environment.environmentId).map(({ approvalAuthority, ...binding }) =>
       approvalAuthority === 1 ? { ...binding, approvalAuthority } : binding);
     if (workspaceUsageEnvironment !== environment.environmentId) {
@@ -262,7 +295,12 @@ async function api(req, res, route) {
     if (route === "status") return json(res, desk);
     return json(res, {
       paired: true,
-      desk,
+      desk: {
+        ...desk,
+        identities: entries,
+        identitiesCheckedAt: new Date().toISOString(),
+        identitiesError: null,
+      },
       env: environment,
       shell,
     });
@@ -324,6 +362,21 @@ async function api(req, res, route) {
       sequence: result.sequence ?? null,
       detail: result.detail ?? null,
       ...(result.outcome === "accepted" ? {} : { error: result.detail }),
+    });
+  }
+  if (route === "bootstrap" && input?.refresh === true) {
+    // Same gate as every other desk write (owner session, same origin, JSON).
+    // No entries in the response: the next bootstrap sends the shell's instances.
+    let bound;
+    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
+    catch { fail(503, "T3 environment and project identity cannot be verified."); }
+    if (observeEnvironment(observation, bound.environment.environmentId) === null)
+      fail(503, "T3 environment changed during refresh.");
+    return json(res, {
+      refreshed: true,
+      env: { environmentId: bound.environment.environmentId },
+      identitiesCheckedAt: new Date().toISOString(),
+      identitiesError: null,
     });
   }
   if (route === "play/refresh") return json(res, await playStatus.refresh());
@@ -558,12 +611,23 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     if (!pathname.startsWith("/desk/")) {
-      if (
-        !environmentId &&
-        (pathname === "/" || req.headers.accept?.includes("text/html"))
-      )
-        await descriptor();
-      return proxyWorkspace(req, res, t3, environmentId);
+      const documentRequest = pathname === "/" || /^\/[\w-]+\/[\w-]+\/?$/.test(pathname) || req.headers.accept?.includes("text/html");
+      if (!documentRequest) return proxyWorkspace(req, res, t3, null);
+      const observation = ++observationSerial;
+      let before;
+      try { before = await descriptor(); }
+      catch { return proxyWorkspace(req, res, t3, null); }
+      if (res.destroyed || res.writableEnded || req.aborted) return;
+      const revision = observeEnvironment(observation, before.environmentId);
+      return proxyWorkspace(req, res, t3, before.environmentId, async () => {
+        try {
+          const after = await descriptor();
+          if (res.destroyed || res.writableEnded || req.aborted) return false;
+          const currentRevision = observeEnvironment(observation, after.environmentId);
+          return revision !== null && before.environmentId === after.environmentId &&
+            currentRevision === revision;
+        } catch { return false; }
+      });
     }
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");

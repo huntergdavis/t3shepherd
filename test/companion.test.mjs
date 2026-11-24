@@ -170,9 +170,9 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
             ...(activityFixture ? [{ id: "home", title: "Home" }] : []),
             ...(duplicateProject ? [{ id: "p", title: "Archived duplicate", archivedAt: "2026-01-01T00:00:00Z" }] : []),
           ],
-          threads: [...["original", "replacement", "rival", "late"].map((id) => ({ id, projectId: "p" })),
-            ...(activityFixture ? ["approver", "vp"].map(id => ({ id, projectId: "home" })) : []),
-            ...(duplicateThread ? [{ id: "late", projectId: "other", archivedAt: "2026-01-01T00:00:00Z" }] : [])],
+          threads: [...["original", "replacement", "rival", "late"].map((id) => ({ id, projectId: "p", providerInstanceId: "shared" })),
+            ...(activityFixture ? ["approver", "vp"].map(id => ({ id, projectId: "home", providerInstanceId: "shared" })) : []),
+            ...(duplicateThread ? [{ id: "late", projectId: "other", providerInstanceId: "shared", archivedAt: "2026-01-01T00:00:00Z" }] : [])],
         });
       if (switchDuringShell) {
         switchDuringShell = false;
@@ -246,11 +246,12 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       }
       async send(raw) {
         const frame = JSON.parse(raw);
+        if (frame._tag !== "Request") return; // Ack and Pong frames carry no reply.
         const { tag, id, payload } = frame;
         let reply;
         if (tag === "server.getConfig") {
           reply = { _tag: "Exit", requestId: id, exit: {
-            _tag: "Success", value: { environment: { environmentId: this.environmentId } },
+            _tag: "Success", value: { environment: { environmentId: this.environmentId }, settings: {} },
           } };
         } else if (tag === "orchestration.getThreadProjection") {
           const { projection } = await fetch(this.base + "/api/orchestration/threads/" + encodeURIComponent(payload.threadId)).then(res => res.json());

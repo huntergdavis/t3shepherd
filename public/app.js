@@ -428,7 +428,7 @@ const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
 const roleRenderers = new Set();
-let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
+let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null, agentNamesRead = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
 // Only a verified bootstrap supersedes Host or Providers reads issued before it.
 let deskReadOrder = 0, verifiedDeskRead = 0;
@@ -717,6 +717,56 @@ const address = (t) =>
     .filter((r) => r.thread === t.id)
     .map((r) => r.role)
     .join(", ") || t.title;
+
+// Lane identity: the role is the desk binding; the agent comes from the server's
+// provider-settings projection (driver + human name only); the model, options and
+// runtime mode come from the thread shell. The model shown is the *configured*
+// selection - the shell carries no per-run model for the latest message.
+const seenLanes = new Map();
+const laneProvider = (t) => state.desk.identities?.[t.providerInstanceId] || null;
+function laneAgent(t) {
+  const info = laneProvider(t);
+  if (info?.displayName)
+    return info.driver ? info.displayName + " (" + info.driver + ")" : info.displayName;
+  if (info?.driver) return info.driver;
+  return t.providerInstanceId || "";
+}
+const laneOptions = (t) =>
+  (t.modelSelection?.options || []).filter((o) => o && o.id !== undefined && o.value !== undefined);
+// In-session changes only: no reads, no store. "was X -> now Y" for a selection
+// that changed while this desk was open.
+function laneChangeNote(t) {
+  const current = { instanceId: t.providerInstanceId || "", model: t.modelSelection?.model || "" };
+  const seen = seenLanes.get(t.id);
+  if (!seen) {
+    seenLanes.set(t.id, { current, note: "" });
+    return "";
+  }
+  const previous = seen.current;
+  if (previous.instanceId === current.instanceId && previous.model === current.model) return seen.note;
+  const describe = (lane) => [lane.model, lane.instanceId].filter(Boolean).join(" on ") || "unknown";
+  const note = "changed while this desk was open: was " + describe(previous) + " → now " + describe(current);
+  seenLanes.set(t.id, { current, note });
+  return note;
+}
+function laneLine(t, { role = true } = {}) {
+  const line = tag("p", "", "lane");
+  const options = laneOptions(t);
+  const first = options.length ? options[0].id + "=" + options[0].value : "";
+  if (role && address(t)) line.append(tag("strong", address(t)));
+  const rest = [laneAgent(t), t.modelSelection?.model, first, t.runtimeMode].filter(Boolean);
+  if (rest.length) line.append(tag("span", (role && address(t) ? " · " : "") + rest.join(" · "), "meta"));
+  if (options.length) line.setAttribute("title", "Options: " + options.map((o) => o.id + "=" + o.value).join(" "));
+  const changed = laneChangeNote(t);
+  if (changed) line.append(tag("small", changed, "meta"));
+  return line;
+}
+// Same-origin, via the desk's own workspace path; a thread the desk does not
+// list is absence, not a dead link.
+const laneLink = (t) =>
+  t.id && state.env.environmentId
+    ? external("Open in T3", location.origin + workspaceThreadPath(state.env.environmentId, t.id))
+    : tag("span", "Not in this desk's thread list");
 function input(label, type = "text") {
   const x = tag("input");
   x.type = type;
@@ -1006,6 +1056,8 @@ function threadRow(t) {
     tag("span", message ? message.role + " message" : "no messages", "meta"),
   );
   li.append(head);
+  // Lane identity (#42) lives in the row renderer, not the card it replaced.
+  li.append(laneLine(t, { role: false }));
   if (message) {
     const excerpt = tag("span", snippet(message.text), "snippet");
     excerpt.setAttribute("title", message.text.slice(0, 400));
@@ -2231,6 +2283,39 @@ function projects(selected, target = content) {
   if (!selected || embedded) group.append(row(...globalProjectLinks()));
   else group.append(link("All projects", h("projects")));
   target.append(group);
+  // Agent names: the explicit re-projection lives with Projects, where the lane identity is shown.
+  const identityStatus = tag("p", "", "meta");
+  const showIdentityStatus = () => {
+    identityStatus.textContent = state.desk.identitiesCheckedAt
+      ? "Agent names checked " + state.desk.identitiesCheckedAt.replace("T", " ").slice(0, 19) + " UTC" +
+        (state.desk.identitiesError ? " · " + state.desk.identitiesError : "")
+      : state.desk.identitiesError || "Agent names have not been checked yet.";
+  };
+  showIdentityStatus();
+  const namesButton = action("Refresh agent names", async () => {
+    // One read at a time; it uses the same boundary ticket and generation fences as a shell refresh.
+    if (generation !== version || state?.env.environmentId !== environmentId || !target.contains(namesButton)) return;
+    agentNamesRead?.abort();
+    const read = agentNamesRead = new AbortController();
+    const ticket = beginBoundaryRead(read.signal);
+    let next;
+    try {
+      next = await readDesk({ refreshProviders: true, deferQuestions: true, signal: read.signal });
+      if (!currentBoundaryRead(ticket)) return;
+      if (next && next.env.environmentId === environmentId && shellEditorBusy(namesButton)) {
+        feedback("Agent names refresh paused while you have unsent edits.");
+        return;
+      }
+      await refresh(next, false, ticket);
+    } catch (error) {
+      if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
+      throw error;
+    } finally {
+      endBoundaryRead(ticket, next);
+      if (agentNamesRead === read) agentNamesRead = null;
+    }
+  });
+  group.append(row(identityStatus, namesButton));
   const projectStatus = tag("div");
   group.append(projectStatus);
   const orphanNodes = new Map(), orphanRows = tag("div");
@@ -2514,13 +2599,16 @@ function projects(selected, target = content) {
       reconcileItems(threadRows, threadNodes, ts, t => t.id, (t, existing) => {
         if (!existing) {
           existing = tag("div");
-          existing.append(row(link(t.title, h("workspace", t.id)), tag("small", t.status, "meta")), tag("div"));
+          existing.append(row(link(t.title, h("workspace", t.id)), tag("small", t.status, "meta"), laneLink(t)), laneLine(t), tag("div"));
           existing.threadWorkRows = new Map();
         }
-        const [heading, work] = existing.children;
+        const [heading, lane, work] = existing.children;
         const [workspaceLink, status] = heading.children;
         if (workspaceLink.textContent !== t.title) workspaceLink.textContent = t.title;
         if (status.textContent !== t.status) status.textContent = t.status;
+        // Rebuild only when the identity text changed, so focus and selection survive snapshots.
+        const nextLane = laneLine(t);
+        if (lane.outerHTML !== nextLane.outerHTML) lane.replaceWith(nextLane);
         const linked = [...(t.issues || []), ...(t.pullRequests || [])].flatMap(item => {
           const url = item.url || item.pullRequest?.url;
           return url ? [{ url, label: item.displayKey || item.title || url }] : [];
@@ -2753,9 +2841,67 @@ function liveWorkspacePath(frame) {
   }
 }
 
+const workspaceControls = () => hostDetails || workspacePanel;
+const workspaceControlIds = ["workspace-external", "workspace-current", "workspace-identity", "workspace-pending", "workspace-stay", "workspace-retry"];
+const clearHostWorkspaceControls = () => { for (const id of workspaceControlIds) hostDetails?.querySelector("#" + id)?.remove(); };
+function liveWorkspaceUrl(frame) {
+  try {
+    const url = new URL(frame.contentWindow.location.href);
+    return url.origin === location.origin && !url.username && !url.password ? url : null;
+  } catch { return null; }
+}
+
+function canTrackWorkspace(frame) {
+  try { return typeof frame.contentWindow.navigation?.addEventListener === "function"; }
+  catch { return false; }
+}
+
+const workspacePendingDocuments = new WeakMap();
+const workspacePendingMonitors = new WeakMap();
+const workspaceReconcilers = new WeakMap();
+// Frames whose committed document cannot be read (sandboxed/opaque or cross-origin): terminal until a new request.
+const workspaceUnreadable = new WeakSet();
+function rememberWorkspaceDocument(frame) {
+  try { workspacePendingDocuments.set(frame, frame.contentWindow.document); }
+  catch { workspacePendingDocuments.delete(frame); }
+}
+
+function showWorkspaceIdentity(path) {
+  const identity = workspaceControls().querySelector("#workspace-identity");
+  if (!identity) return;
+  const normalized = path && workspaceRoute(null, path, null).path;
+  const thread = normalized && state?.threads.find((t) =>
+    workspaceThreadPath(state.env.environmentId, t.id) === normalized);
+  if (thread) identity.replaceChildren(laneLine(thread), row(laneLink(thread)));
+  else identity.replaceChildren(tag("p", "Current workspace thread is unavailable in this desk."));
+}
+
+function showWorkspaceStatus(frame, openLink) {
+  workspaceReconcilers.get(frame)?.(); // a document that committed before load is current now
+  const live = liveWorkspacePath(frame);
+  const liveUrl = liveWorkspaceUrl(frame);
+  const pending = frame.dataset.pendingPath || (frame.dataset.unknownNavigation && "Destination unavailable");
+  const current = workspaceControls().querySelector("#workspace-current");
+  const destination = workspaceControls().querySelector("#workspace-pending");
+  const stay = workspaceControls().querySelector("#workspace-stay");
+  const retry = workspaceControls().querySelector("#workspace-retry");
+  if (current) current.textContent = liveUrl
+    ? (pending ? "Current document (last observed; may change): " : "Current document: ") + liveUrl.pathname + liveUrl.search + liveUrl.hash
+    : "Current document unavailable";
+  if (destination) {
+    destination.hidden = !pending;
+    destination.textContent = pending ? "Navigation pending or not completed: " + pending : "";
+  }
+  if (stay) stay.hidden = !pending || !live;
+  if (retry) retry.hidden = !frame.dataset.pendingPath;
+  openLink.hidden = !liveUrl || Boolean(pending) || !canTrackWorkspace(frame);
+  if (liveUrl) openLink.href = liveUrl.href;
+  showWorkspaceIdentity(!pending && canTrackWorkspace(frame) ? live : null);
+}
+
 function workspace(id, hideDesk = true) {
   let frame = workspacePanel.querySelector("iframe");
-  let openLink = (hostDetails || workspacePanel).querySelector("#workspace-external");
+  let openLink = workspaceControls().querySelector("#workspace-external");
   const requested = id ? workspaceThreadPath(state.env.environmentId, id) : null;
   const route = workspaceRoute(
     requested,
@@ -2767,32 +2913,158 @@ function workspace(id, hideDesk = true) {
     frame.title = "T3 Code workspace";
     openLink = external("Open T3 in a tab", location.origin + route.path);
     openLink.id = "workspace-external";
-    const syncLink = () => {
-      const { path } = workspaceRoute(null, liveWorkspacePath(frame), frame.getAttribute("src"));
-      openLink.href = location.origin + path;
+    const ownsWorkspace = () => workspacePanel.querySelector("iframe") === frame &&
+      workspaceControls().querySelector("#workspace-external") === openLink;
+    const observedNavigations = new WeakSet();
+    const syncLink = (committed = false) => {
+      if (!ownsWorkspace()) return;
+      const live = liveWorkspacePath(frame);
+      if ((frame.dataset.pendingPath || frame.dataset.unknownNavigation) && !committed) {
+        showWorkspaceStatus(frame, openLink);
+        return;
+      }
+      if (committed) { delete frame.dataset.pendingPath; delete frame.dataset.unknownNavigation; workspaceUnreadable.delete(frame); }
+      showWorkspaceStatus(frame, openLink);
+    };
+    const observeNavigation = () => {
+      if (!ownsWorkspace()) return;
+      try {
+        const navigation = frame.contentWindow.navigation;
+        if (!navigation?.addEventListener || observedNavigations.has(navigation)) return;
+        observedNavigations.add(navigation);
+        navigation.addEventListener("navigate", (event) => {
+          if (!ownsWorkspace() || event.destination?.sameDocument) return;
+          try { if (frame.contentWindow.navigation !== navigation) return; }
+          catch { return; }
+          delete frame.dataset.pendingPath;
+          delete frame.dataset.unknownNavigation;
+          rememberWorkspaceDocument(frame);
+          try {
+            const destination = new URL(event.destination.url, location.href);
+            const path = workspaceRoute(null, destination.pathname, null).path;
+            if (event.formData == null && destination.origin === location.origin && destination.href === destination.origin + path)
+              frame.dataset.pendingPath = path;
+            else frame.dataset.unknownNavigation = "true";
+          } catch { frame.dataset.unknownNavigation = "true"; }
+          showWorkspaceStatus(frame, openLink);
+          monitorPending();
+        });
+        navigation.addEventListener("currententrychange", () => syncLink(false));
+      } catch {
+        // A cross-origin or unavailable document cannot supply navigation events.
+      }
     };
     frame.addEventListener("load", () => {
       performance.mark("workspace-loaded");
-      syncLink();
+      if (!ownsWorkspace()) return;
+      syncLink(true);
       if (!liveWorkspacePath(frame)) return;
       // Same-document T3 navigation does not fire the iframe's load event.
-      frame.contentWindow.navigation?.addEventListener("currententrychange", syncLink);
+      observeNavigation();
     });
     for (const event of ["focus", "click", "pointerdown", "contextmenu"])
-      openLink.addEventListener(event, syncLink);
-    frame.src = route.path;
+      openLink.addEventListener(event, () => syncLink(false));
+    // Folded into the existing link row: no new block above the iframe, so the
+    // geometry #15/#33/#39 verified against does not move.
+    const identity = tag("span", "", "lane-inline");
+    identity.id = "workspace-identity";
+    const current = tag("span");
+    current.id = "workspace-current";
+    const destination = tag("span");
+    destination.id = "workspace-pending";
+    const stay = action("Stay here", async () => {
+      if (!ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation)) return;
+      // A destination that already committed has nothing left to stop; stopping would only cut its load.
+      if (reconcileCommit() || !liveWorkspacePath(frame)) return;
+      frame.contentWindow.stop();
+      delete frame.dataset.pendingPath;
+      delete frame.dataset.unknownNavigation;
+      observeNavigation();
+      // Keep the route naming the document that stays; a reload then reopens it, not the T3 root.
+      const live = workspaceRoute(null, liveWorkspacePath(frame), null).path;
+      const thread = state?.threads.find((t) => workspaceThreadPath(state.env.environmentId, t.id) === live);
+      location.hash = thread ? h("workspace", thread.id) : "#workspace";
+      showWorkspaceStatus(frame, openLink);
+    });
+    stay.id = "workspace-stay";
+    const retry = action("Retry destination", async () => {
+      if (!ownsWorkspace() || !frame.dataset.pendingPath) return;
+      if (!verifyPendingDocument()) return;
+      frame.src = frame.dataset.pendingPath;
+      showWorkspaceStatus(frame, openLink);
+    });
+    retry.id = "workspace-retry";
+    // A navigation commits its document before load. If the committed document is the requested
+    // destination it is simply current; any other commit makes the destination unknown. Either way the
+    // new document needs navigation tracking now, not at load.
+    let reconciling = false;
+    const reconcileCommit = () => {
+      // showWorkspaceStatus reconciles first; it must not re-enter from the status update below.
+      if (reconciling || workspaceUnreadable.has(frame) || !ownsWorkspace() || !(frame.dataset.pendingPath || frame.dataset.unknownNavigation)) return false;
+      reconciling = true;
+      try {
+        let unchanged = false, readable = true;
+        try { unchanged = workspacePendingDocuments.has(frame) && workspacePendingDocuments.get(frame) === frame.contentWindow.document; }
+        catch { readable = false; }
+        if (unchanged) return false;
+        delete frame.dataset.unknownNavigation;
+        if (!readable) {
+          // A committed document we cannot read (sandbox, opaque origin) cannot be tracked or verified.
+          // Its destination is unknown, Retry is withdrawn, and nothing reconciles again until a new request.
+          delete frame.dataset.pendingPath;
+          frame.dataset.unknownNavigation = "true";
+          workspacePendingDocuments.delete(frame);
+          workspaceUnreadable.add(frame);
+        } else {
+          const committed = liveWorkspacePath(frame);
+          if (committed && committed === frame.dataset.pendingPath) delete frame.dataset.pendingPath;
+          else { delete frame.dataset.pendingPath; frame.dataset.unknownNavigation = "true"; }
+          rememberWorkspaceDocument(frame);
+          observeNavigation();
+        }
+        showWorkspaceStatus(frame, openLink);
+        return true;
+      } finally { reconciling = false; }
+    };
+    workspaceReconcilers.set(frame, reconcileCommit);
+    const verifyPendingDocument = () => !reconcileCommit();
+    let monitoring = false;
+    const monitorPending = () => {
+      if (monitoring || !window.setTimeout) return;
+      monitoring = true;
+      const check = () => {
+        if (!ownsWorkspace() || !frame.dataset.pendingPath) { monitoring = false; return; }
+        if (!verifyPendingDocument()) { monitoring = false; return; }
+        window.setTimeout(check, 200);
+      };
+      window.setTimeout(check, 200);
+    };
+    workspacePendingMonitors.set(frame, monitorPending);
+    for (const event of ["focus", "pointerdown", "click"])
+      retry.addEventListener(event, verifyPendingDocument);
     if (hostDetails) {
-      hostDetails.querySelector("#workspace-external")?.remove();
-      hostDetails.append(openLink);
+      clearHostWorkspaceControls();
+      hostDetails.append(openLink, current, identity, destination, stay, retry);
       workspacePanel.append(frame);
     } else {
-      workspacePanel.append(row(openLink), frame);
+      workspacePanel.append(row(openLink, current, identity, destination, stay, retry), frame);
     }
-    performance.mark("workspace-mounted");
-  } else if (route.load) {
+    workspaceUnreadable.delete(frame);
+    frame.dataset.pendingPath = route.path;
+    rememberWorkspaceDocument(frame);
     frame.src = route.path;
+    performance.mark("workspace-mounted");
+    monitorPending();
+  } else if (route.load || (requested && (frame.dataset.unknownNavigation ||
+      (frame.dataset.pendingPath && frame.dataset.pendingPath !== route.path)))) {
+    delete frame.dataset.unknownNavigation;
+    workspaceUnreadable.delete(frame);
+    frame.dataset.pendingPath = route.path;
+    rememberWorkspaceDocument(frame);
+    frame.src = route.path;
+    workspacePendingMonitors.get(frame)?.();
   }
-  openLink.href = location.origin + route.path;
+  showWorkspaceStatus(frame, openLink);
   content.hidden = hideDesk;
   workspacePanel.hidden = false;
 }
@@ -3077,6 +3349,12 @@ function startShellUpdates(generation) {
     ++nextBoundaryRead;
     invalidateNativeQuestions();
     scheduleShellRefresh();
+  }, () => {
+    // The stream's ticket was refused (401): read the desk to find out whether pairing ended.
+    if (!shellViewVisible()) return;
+    shellDirty = true;
+    shellBoundaryCheckNeeded = true;
+    scheduleShellRefresh();
   });
   scheduleShellRefresh();
 }
@@ -3180,11 +3458,12 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
       workspacePanel.replaceChildren();
       workspaceEnvironment = undefined;
       hostDetailMetrics?.replaceChildren();
-      hostDetails?.querySelector("#workspace-external")?.remove();
+      clearHostWorkspaceControls();
       state = null;
       unattributedSessions = undefined;
       issueCache = {};
       inboxDrawers.clear();
+      seenLanes.clear();
       completedNative = new Map();
       nativeAccepted = new Map();
       nativeEvidenceRows = new Map();
@@ -3219,6 +3498,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
       inboxDrawers.clear();
+      seenLanes.clear();
       completedNative = new Map();
       nativeAccepted = new Map();
       nativeEvidenceRows = new Map();
@@ -3251,7 +3531,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     syncNativeDepartures(next.threads, state?.threads);
     if (workspaceEnvironment && next.env.environmentId !== workspaceEnvironment) {
       workspacePanel.replaceChildren();
-      hostDetails?.querySelector("#workspace-external")?.remove();
+      clearHostWorkspaceControls();
     }
     workspaceEnvironment = next.env.environmentId;
     resetStripPanels(Boolean(state && state.env.environmentId !== next.env.environmentId));
@@ -3370,6 +3650,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     clearInterval(hostTimer); hostTimer = null; resumeStatusPolling = null;
     // Outstanding issue reads belong to the unavailable desk instance.
     issueCache = {};
+    seenLanes.clear();
     state = null;
     resetStripPanels(true);
     setCompactHost(null);

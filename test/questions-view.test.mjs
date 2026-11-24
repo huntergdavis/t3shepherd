@@ -7,6 +7,7 @@ import { setImmediate as settle } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import { createPlayStatus } from "../play-status.mjs";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
+import { workspaceThreadPath } from "../public/workspace.js";
 const decisionFingerprint = (issue) => "sha256:" + createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
 
 class Element {
@@ -23,7 +24,9 @@ class Element {
     this.textContent = text;
     if (tag === "iframe") {
       // The fixture sets the live pathname independently of the src attribute.
-      this.contentWindow = { location: { pathname: "blank" } };
+      const frameLocation = { pathname: "blank", search: "", hash: "", get href() { return this.pathname.startsWith("/") ? "http://desk.test" + this.pathname + this.search + this.hash : "about:blank"; } };
+      const frameWindow = { document: {}, location: frameLocation, navigation: { addEventListener() {} }, stop() { this.stopped = true; } };
+      Object.defineProperty(this, "contentWindow", { get: () => this.parent ? frameWindow : null });
       this.srcAssignments = [];
       Object.defineProperty(this, "src", {
         get: () => this.srcAssignments.at(-1),
@@ -1084,7 +1087,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [] } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1097,7 +1100,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
   };
   const thread = {
     id: "worker", projectId: project.id, title: "Fixture thread",
-    updatedAt: createdAt, status: "idle", ...(pendingRequest ? { pendingRuntimeRequest: pendingRequest } : {}),
+    updatedAt: createdAt, status: "idle", ...(pendingRequest ? { pendingRuntimeRequest: pendingRequest } : {}), ...threadFields,
   };
   let sequence = 1;
   let environmentId = "fixture";
@@ -1145,6 +1148,12 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
     assert.equal(path, "/desk/api/bootstrap");
+    if (options?.method === "POST" && JSON.parse(options.body ?? "{}").refresh === true) {
+      onRefresh?.();
+      const override = holdRefresh ? await holdRefresh(options?.signal) : undefined;
+      if (override instanceof Response) return override;
+      return Response.json({ refreshed: true, env: { environmentId } });
+    }
     const startingEnvironment = environmentId;
     if (holdBootstrap) {
       const override = await holdBootstrap(options?.signal);
@@ -1154,7 +1163,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     return Response.json({
       paired,
       env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
-      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history } },
+      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history },
+        ...(identities ? { identities: typeof identities === "function" ? identities() : identities, identitiesCheckedAt: "2026-11-21T12:00:00.000Z", identitiesError: null } : {}) },
       shell: {
         snapshotSequence: sequence,
         projects: orderProjects([
@@ -1162,7 +1172,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
           ...extraProjects,
           ...(getWork ? [{ id: "other", title: "Other project" }] : []),
         ]),
-        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : thread.projectId }, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : []),
+        threads: [{ ...thread, archivedAt, projectId: unbound ? "removed" : thread.projectId }, ...extraThreads, ...(secondWorker ? [{ ...thread, id: "worker2", projectId: secondProject, pendingRuntimeRequest: secondCleared ? null : thread.pendingRuntimeRequest }] : []),
           ...(getDecisionThreads ? getDecisionThreads() : decisionFixture ? roles.filter((r) => r.thread && r.thread !== "worker" && (!secondWorker || r.thread !== "worker2")).map((r) => ({ id: r.thread, projectId: r.project, title: "Coordinator" })) : [])],
       },
     });
@@ -1269,7 +1279,7 @@ for (const { name, pathname, thread, assignments } of [
     pathname: "/fixture/current", thread: "current", assignments: [],
   },
   {
-    name: "workspace navigation assigns iframe src once and links to the requested thread",
+    name: "workspace navigation assigns iframe src once and the external link follows the live committed document",
     pathname: "/fixture/current", thread: "old", assignments: ["/fixture/old"],
   },
   {
@@ -1282,6 +1292,8 @@ for (const { name, pathname, thread, assignments } of [
     const frame = view.workspace.querySelector("iframe");
     assert.deepEqual(frame.srcAssignments, ["/fixture/old"]);
     frame.contentWindow.location.pathname = pathname;
+    // The document committed; a real frame fires load, which settles the initial pending destination.
+    frame.emit("load");
 
     view.href.hash = "#workspace/" + thread;
     await view.refresh();
@@ -1290,7 +1302,7 @@ for (const { name, pathname, thread, assignments } of [
     assert.deepEqual(frame.srcAssignments.slice(1), assignments);
     assert.equal(
       view.workspace.querySelector("#workspace-external")?.href,
-      view.href.origin + "/fixture/" + thread,
+      view.href.origin + pathname,
       "The external workspace link is stale.",
     );
   });
@@ -3473,6 +3485,7 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
   const bounded = [];
   let reads = 0;
   let sequence = 1;
+  let environmentId = "fixture";
   let view;
   const projects = [{ id: "project", title: "Fixture project" }];
   const activity = () => [reads, bounded.length, sockets.length, ...sockets.map((socket) => socket.sent.length)];
@@ -3484,7 +3497,7 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     if (route === "/desk/api/bootstrap")
       return Response.json({
         paired: true,
-        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+        env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
         desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1 } },
         shell: { snapshotSequence: sequence, projects, threads },
       });
@@ -3523,6 +3536,7 @@ async function mountInbox(t, threads, { projection = () => ({ messages: [] }), r
     ...view,
     bounded,
     sockets,
+    switchEnvironment(id) { environmentId = id; },
     advance(next) { sequence = next; },
     emit(item) {
       sockets.findLast(socket => socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"))?.onmessage?.({
@@ -7579,6 +7593,731 @@ test("legacy Providers reads OpenCode Go usage only while open and visible", asy
   panel.emit("toggle");
   await v.tick(60_000);
   assert.equal(reads, 4);
+});
+
+
+// Lane identity (#42) re-hosted in the dashboard: role, agent, model, effort key and runtime
+// mode beside each thread entry; agent-name refresh and its status in the Projects panel.
+const laneFields = { providerInstanceId: "shared", runtimeMode: "approval-required",
+  modelSelection: { model: "gpt-5", options: [{ id: "effort", value: "high" }] } };
+const laneIdentities = (name = "Agent A") => ({ shared: { id: "shared", driver: "pi", displayName: name } });
+const coordinator = [{ project: "project", role: "Coordinator", thread: "worker" }];
+const laneMount = async (t, route, options = {}) => {
+  return mountShellList(t, route, undefined, { roles: coordinator, threadFields: laneFields, ...options });
+};
+
+test("Lane identity: Projects shows role, agent, model, effort key and runtime mode with a same-origin link", async (t) => {
+  const view = await laneMount(t, "#projects", { identities: laneIdentities() });
+  const text = view.text();
+  assert.match(text, /Coordinator\s+· Agent A \(pi\) · gpt-5 · effort=high · approval-required/);
+  const open = [...view.content.descendants()].find((node) => node.textContent === "Open in T3");
+  assert.equal(open.href, view.href.origin + workspaceThreadPath("fixture", "worker"));
+  assert.equal(open.target, "_blank");
+});
+
+test("Lane identity: Inbox shows the same identity from the bootstrap payload", async (t) => {
+  const view = await laneMount(t, "#inbox", { identities: laneIdentities() });
+  assert.match(view.text(), /Agent A \(pi\) · gpt-5 · effort=high · approval-required/);
+});
+
+test("Lane identity: an unlisted provider instance falls back to its id, never a guessed name", async (t) => {
+  const view = await laneMount(t, "#projects", { identities: {} });
+  assert.match(view.text(), /shared · gpt-5/);
+  assert.doesNotMatch(view.text(), /Agent A/);
+});
+
+test("Lane identity: an in-session model change is noted and does not cross environments", async (t) => {
+  const view = await laneMount(t, "#projects", { identities: laneIdentities() });
+  assert.doesNotMatch(view.text(), /changed while this desk was open/);
+  view.updateWorker({ modelSelection: { model: "gpt-6", options: [] } });
+  view.advance(2, false);
+  await view.refresh();
+  assert.match(view.text(), /changed while this desk was open: was gpt-5 on shared → now gpt-6 on shared/);
+  view.switchEnvironment("other-environment");
+  view.updateWorker({ modelSelection: { model: "gpt-7", options: [] } });
+  await view.refresh();
+  assert.doesNotMatch(view.text(), /changed while this desk was open/);
+});
+
+test("Lane identity: Refresh agent names is a same-origin POST, then the normal bootstrap, and updates the status and names", async (t) => {
+  let refreshes = 0, name = "Agent A";
+  const view = await laneMount(t, "#projects", { identities: () => laneIdentities(name), onRefresh: () => { refreshes++; } });
+  assert.match(view.text(), /Agent names checked 2026-11-21 12:00:00 UTC/);
+  name = "Agent B";
+  const button = [...view.content.descendants()].find((node) => node.textContent === "Refresh agent names");
+  await button.onclick();
+  await settle();
+  assert.equal(refreshes, 1);
+  assert.match(view.text(), /Agent B \(pi\)/);
+  assert.doesNotMatch(view.text(), /Agent A/);
+});
+
+test("Lane identity: Refresh agent names pauses while the owner has unsent edits and keeps the draft", async (t) => {
+  let refreshes = 0;
+  const view = await laneMount(t, "#projects", { identities: laneIdentities(), onRefresh: () => { refreshes++; } });
+  const draft = [...view.content.descendants()].find((node) => node.tag === "input");
+  draft.value = "Coordinator draft";
+  const button = [...view.content.descendants()].find((node) => node.textContent === "Refresh agent names");
+  await button.onclick();
+  await settle();
+  assert.equal(refreshes, 1);
+  assert.match(view.notice.textContent, /paused while you have unsent edits/);
+  assert.equal(draft.value, "Coordinator draft");
+  assert.ok(view.content.contains(draft), "the draft field is not replaced");
+});
+
+test("Lane identity: a stale names read cannot render after a newer foreground read for another environment", async (t) => {
+  let release, label = "Old name";
+  const view = await laneMount(t, "#projects", { identities: () => laneIdentities(label), holdRefresh: () => new Promise((resolve) => { release = resolve; }) });
+  const button = [...view.content.descendants()].find((node) => node.textContent === "Refresh agent names");
+  const pending = button.onclick();
+  await settle();
+  view.switchEnvironment("new-environment");
+  label = "Fresh name";
+  await view.refresh();
+  assert.match(view.text(), /Fresh name/);
+  label = "Stale name"; // what the held read's bootstrap would return once released
+  release();
+  await pending;
+  await settle();
+  assert.match(view.text(), /Fresh name/);
+  assert.doesNotMatch(view.text(), /Stale name|Old name/);
+});
+
+const trackedFrame = (view, pathname = "/fixture/worker") => {
+  const frame = view.workspace.querySelector("iframe");
+  const contentWindow = frame.contentWindow;
+  contentWindow.location.pathname = pathname;
+  contentWindow.navigation = { handlers: new Map(), addEventListener(type, fn) { this.handlers.set(type, fn); } };
+  return { frame, navigation: contentWindow.navigation, contentWindow };
+};
+const workspaceControl = (view, id) => view.workspace.querySelector("#" + id);
+
+test("Lane identity: the workspace row shows the committed thread's lane and leaves the iframe alone", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame } = trackedFrame(view);
+  const assigned = frame.srcAssignments.length;
+  frame.emit("load");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Coordinator\s+· Agent A \(pi\) · gpt-5 · effort=high · approval-required/);
+  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/worker");
+  assert.equal(frame.srcAssignments.length, assigned, "showing identity does not navigate the frame");
+  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
+});
+
+test("Lane identity: a thread the desk does not list shows absence, not a lane", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame } = trackedFrame(view, "/fixture/unlisted");
+  frame.emit("load");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable in this desk/);
+  assert.doesNotMatch(view.text(workspaceControl(view, "workspace-identity")), /Agent A/);
+});
+
+test("Workspace keeps a pending destination until an explicit Stay", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation, contentWindow } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Navigation pending or not completed: \/fixture\/other/);
+  assert.equal(workspaceControl(view, "workspace-stay").hidden, false);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, false);
+  assert.match(view.text(workspaceControl(view, "workspace-current")), /last observed; may change/);
+  await workspaceControl(view, "workspace-stay").onclick();
+  assert.equal(contentWindow.stopped, true);
+  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
+  assert.equal(view.href.hash, "#workspace/worker", "the route keeps naming the document that stays");
+});
+
+test("Workspace Retry navigates the frame to the pending destination once", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  const assigned = frame.srcAssignments.length;
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  await workspaceControl(view, "workspace-retry").onclick();
+  assert.deepEqual(frame.srcAssignments.slice(assigned), ["/fixture/other"]);
+});
+
+for (const [name, event] of [
+  ["a form submission", { destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: {} }],
+  ["a cross-origin destination", { destination: { url: "http://elsewhere.test/fixture/other", sameDocument: false }, formData: null }],
+]) test(`Workspace does not offer Retry for ${name}`, async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")(event);
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
+  assert.equal(workspaceControl(view, "workspace-stay").hidden, false);
+});
+
+test("Workspace hides its lane and external link when same-document navigation cannot be tracked", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, contentWindow } = trackedFrame(view);
+  delete contentWindow.navigation;
+  frame.emit("load");
+  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
+  assert.doesNotMatch(view.text(workspaceControl(view, "workspace-identity")), /Agent A/);
+});
+
+test("Workspace lane identity and pending status live in the host strip when the strip is mounted, and are replaced on environment change", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities(), strip: true });
+  const host = view.elements.get("#desk-host");
+  const inHost = (id) => host.querySelector("#" + id);
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  assert.ok(inHost("workspace-external") && inHost("workspace-identity") && inHost("workspace-stay") && inHost("workspace-retry"));
+  assert.equal(view.workspace.querySelector("#workspace-identity"), null, "controls are not duplicated in the workspace panel");
+  assert.match(view.text(inHost("workspace-identity")), /Agent A \(pi\)/);
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  assert.match(view.text(inHost("workspace-pending")), /\/fixture\/other/);
+  view.switchEnvironment("other-environment");
+  await view.refresh();
+  assert.equal(host.querySelectorAll("#workspace-external").length <= 1, true, "one external link at most");
+  assert.doesNotMatch(view.text(host), /Agent A \(pi\)/, "the old environment's lane is gone");
+});
+
+// --- Review HOLD (Reviewer 2, 7b4622b): commit-before-load, Stay continuity, ported race coverage ---
+const commitDocument = (frame, pathname) => {
+  const window = frame.contentWindow;
+  const navigation = { handlers: new Map(), addEventListener(type, fn) { this.handlers.set(type, fn); } };
+  window.document = {}; // a navigation commits a new document object before the iframe load event
+  window.navigation = navigation;
+  window.location.pathname = pathname;
+  return navigation;
+};
+
+test("Workspace: a requested document that commits before load is current, tracked at once, and offers neither Stay nor Retry", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const frame = view.workspace.querySelector("iframe");
+  assert.equal(frame.dataset.pendingPath, "/fixture/worker");
+  const navigation = commitDocument(frame, "/fixture/worker"); // commit; no load event yet
+  workspaceControl(view, "workspace-external").emit("focus"); // any status refresh observes the commit
+  assert.equal(frame.dataset.pendingPath, undefined);
+  assert.equal(frame.dataset.unknownNavigation, undefined);
+  assert.equal(workspaceControl(view, "workspace-stay").hidden, true);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
+  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
+  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/worker");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Agent A \(pi\)/);
+  assert.ok(navigation.handlers.has("navigate") && navigation.handlers.has("currententrychange"), "tracking is installed before load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /\/fixture\/other/);
+});
+
+test("Workspace: a document that commits at a different path than requested leaves the destination unknown with no Retry", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const frame = view.workspace.querySelector("iframe");
+  const navigation = commitDocument(frame, "/fixture/redirected");
+  workspaceControl(view, "workspace-external").emit("focus");
+  assert.equal(frame.dataset.pendingPath, undefined);
+  assert.equal(frame.dataset.unknownNavigation, "true");
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
+  assert.ok(navigation.handlers.has("navigate"), "the committed document is tracked");
+});
+
+test("Workspace: Stay here does not stop a document that has already committed", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  const stay = workspaceControl(view, "workspace-stay");
+  assert.equal(stay.hidden, false);
+  commitDocument(frame, "/fixture/other"); // the destination commits before the user clicks
+  await stay.onclick();
+  assert.notEqual(frame.contentWindow.stopped, true, "stop() would cut the committed document's load");
+  assert.equal(frame.dataset.pendingPath, undefined);
+  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/other");
+});
+
+for (const [name, live, expected] of [
+  ["keeps the route naming the thread that stays", "/fixture/worker", "#workspace/worker"],
+  ["falls back to the generic route only when no listed thread names the staying document", "/fixture/unlisted", "#workspace"],
+]) test(`Workspace: Stay here ${name}`, async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view, live);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  await workspaceControl(view, "workspace-stay").onclick();
+  assert.equal(view.href.hash, expected);
+});
+
+// Names refresh (POST then bootstrap) under the current boundary-ticket and generation guards.
+const namesButtonOf = (view) => [...view.content.descendants()].find((node) => node.textContent === "Refresh agent names");
+
+test("Names refresh: a failing bootstrap after the POST reports the error, keeps the previous names and can be retried", async (t) => {
+  let failGet = false, name = "Agent A";
+  const view = await laneMount(t, "#projects", { identities: () => laneIdentities(name),
+    holdBootstrap: () => failGet ? Response.json({ error: "bootstrap unavailable" }, { status: 503 }) : undefined });
+  failGet = true; name = "Agent B";
+  await namesButtonOf(view).onclick();
+  await settle();
+  assert.match(view.notice.textContent, /bootstrap unavailable/);
+  assert.match(view.text(), /Agent A \(pi\)/, "the previous names stay on screen");
+  failGet = false;
+  await namesButtonOf(view).onclick();
+  await settle();
+  assert.match(view.text(), /Agent B \(pi\)/);
+});
+
+test("Names refresh: an unpaired POST clears the hidden workspace and shows pairing without a follow-up read", async (t) => {
+  let gets = 0, unpaired = false;
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities(), holdBootstrap: () => { gets++; },
+    holdRefresh: () => unpaired ? Response.json({ paired: false }) : undefined });
+  trackedFrame(view).frame.emit("load");
+  view.href.hash = "#projects";
+  await view.refresh();
+  assert.ok(view.workspace.querySelector("iframe"), "the workspace frame is retained, hidden");
+  unpaired = true;
+  const before = gets;
+  await namesButtonOf(view).onclick();
+  await settle();
+  assert.match(view.text(), /Connect to your desk/);
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(gets, before, "the unpaired POST is final; no bootstrap GET follows");
+});
+
+test("Names refresh: discovering a new environment retires the old controls and the retained workspace", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  trackedFrame(view).frame.emit("load");
+  view.href.hash = "#projects";
+  await view.refresh();
+  const oldRole = [...view.content.descendants()].find((node) => node.tag === "input");
+  view.switchEnvironment("new-env");
+  await namesButtonOf(view).onclick();
+  await settle();
+  assert.equal(view.content.contains(oldRole), false, "controls from the old environment are gone");
+  assert.equal(view.workspace.querySelector("iframe"), null, "the old environment's workspace is discarded");
+  assert.ok([...view.content.descendants()].some((node) => node.tag === "a" && node.href?.includes("/new-env/worker")));
+});
+
+test("Names refresh: an obsolete POST failure cannot overwrite what a newer foreground read shows", async (t) => {
+  let release;
+  const view = await laneMount(t, "#projects", { identities: laneIdentities(),
+    holdRefresh: () => new Promise((resolve) => { release = () => resolve(Response.json({ error: "old POST failure" }, { status: 500 })); }) });
+  const pending = namesButtonOf(view).onclick();
+  await settle();
+  await view.refresh(); // a newer foreground read supersedes the names read
+  release();
+  await pending;
+  await settle();
+  assert.doesNotMatch(view.notice.textContent, /old POST failure/);
+  assert.match(view.text(), /Agent A \(pi\)/);
+});
+
+test("Names refresh: a current failure stays visible when an older shell read finishes later", async (t) => {
+  let gate;
+  const view = await laneMount(t, "#projects", { identities: laneIdentities(),
+    holdBootstrap: () => gate?.promise, holdRefresh: () => Response.json({ error: "names failed" }, { status: 500 }) });
+  gate = Promise.withResolvers();
+  const held = gate;
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500); // the shell read starts and waits at the bootstrap
+  gate = undefined;
+  await namesButtonOf(view).onclick(); // a newer read fails at once
+  assert.match(view.notice.textContent, /names failed/);
+  held.resolve();
+  await settle();
+  await view.tick(1500);
+  assert.match(view.notice.textContent, /names failed/, "the older read's result does not clear the newer failure");
+});
+
+test("Names refresh during a held team setup stops the setup safely: no role is assigned after the boundary changed", async (t) => {
+  const roles = ["VP", "Coordinator", "Reviewer 1", "Reviewer 2"].map((role) => ({ project: "project", role, thread: "existing-" + role }));
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" }, identities: laneIdentities(), trackRoles: true,
+    holdCreate: () => { if (hold) { started.resolve(); return held.promise; } },
+  });
+  hold = true;
+  const setup = findControl(view.content, "Set up missing team roles").onclick();
+  await started.promise;
+  hold = false;
+  await namesButtonOf(view).onclick(); // same environment, but a newer boundary read
+  held.resolve();
+  await setup;
+  await settle();
+  assert.deepEqual(view.roleAssignments, [], "the stale setup assigned nothing");
+  assert.match(view.notice.textContent, /Environment or team setup changed|paused for verification/);
+});
+
+for (const [name, status, retainsFrame] of [["401 revalidates pairing and clears the workspace", 401, false], ["a transient 503 retains the workspace without revalidating pairing", 503, true]]) {
+  test(`Shell stream ticket: ${name}`, async (t) => {
+    let ticketStatus = 200, gets = 0;
+    const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities(), holdBootstrap: () => { gets++; },
+      holdTicket: () => ticketStatus === 200 ? undefined : Response.json({ error: "ticket" }, { status: ticketStatus }) });
+    const { frame } = trackedFrame(view);
+    frame.emit("load");
+    view.href.hash = "#projects"; // legacy shell view keeps its stream; the workspace frame is retained hidden
+    await view.refresh();
+    await settle();
+    const reads = gets;
+    if (status === 401) view.setPaired(false);
+    ticketStatus = status;
+    const stream = view.sockets.findLast((socket) => !socket.closed && socket.sent.some((item) => item.tag === "orchestration.subscribeShell"));
+    stream.closed = true;
+    stream.onclose();
+    await view.tick(1000);
+    await view.tick(500);
+    if (retainsFrame) {
+      assert.equal(gets, reads, "a transient failure does not read the desk");
+      assert.equal(view.workspace.querySelector("iframe"), frame);
+    } else {
+      assert.ok(gets > reads, "a refused ticket triggers a desk read");
+      assert.match(view.text(), /Connect to your desk/);
+      assert.equal(view.workspace.querySelector("iframe"), null);
+    }
+  });
+}
+
+test("Environment change discards the hidden generic workspace frame", async (t) => {
+  const view = await laneMount(t, "#workspace", { identities: laneIdentities() });
+  const frame = view.workspace.querySelector("iframe");
+  assert.ok(frame);
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.switchEnvironment("new-env");
+  await view.refresh();
+  assert.equal(view.workspace.querySelector("iframe"), null);
+  assert.equal(workspaceControl(view, "workspace-external"), null);
+});
+
+// --- Ported lane race and workspace coverage (see docs/pr42-test-mapping.md) ---
+const allowedReads = new Set(["/desk/api/bootstrap", "/api/auth/websocket-ticket/rpc"]);
+const fetchedPaths = () => globalThis.fetch.mock.calls.map((call) => call.arguments[0]);
+
+test("Lane identity: Inbox and an in-session model change use only the bootstrap read, never a per-row read", async (t) => {
+  const view = await laneMount(t, "#inbox", { identities: laneIdentities() });
+  view.updateWorker({ modelSelection: { model: "gpt-6", options: [] } });
+  view.advance(2, false);
+  await view.refresh();
+  assert.match(view.text(), /changed while this desk was open: was gpt-5 on shared → now gpt-6 on shared/);
+  assert.ok(fetchedPaths().every((path) => allowedReads.has(path)), "unexpected reads: " + fetchedPaths().filter((path) => !allowedReads.has(path)));
+});
+
+test("Inbox drawer from the previous environment is discarded on an environment switch", async (t) => {
+  const view = await mountInbox(t, [inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 })],
+    { projection: () => ({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "hello there" }] }) });
+  const toggle = findControl(inboxRows(view)[0], "Messages (4)");
+  await toggle.onclick();
+  await settle();
+  assert.match(view.text(), /hello there/);
+  view.switchEnvironment("other-environment");
+  await view.refresh();
+  assert.doesNotMatch(view.text(), /hello there/, "the old environment's drawer text is gone");
+  assert.equal(findControl(inboxRows(view)[0], "Messages (4)").getAttribute("aria-expanded"), "false");
+});
+
+test("Inbox: a late drawer projection cannot appear after an environment switch", async (t) => {
+  let release;
+  const view = await mountInbox(t, [inboxThread("alpha", "Alpha thread", { minutes: 5, updatedMinutes: 5, text: "alpha body", itemCount: 4 })],
+    { projection: () => new Promise((resolve) => { release = () => resolve({ messages: [{ id: "m1", role: "user", createdAt: new Date().toISOString(), text: "late text" }] }); }) });
+  const pending = findControl(inboxRows(view)[0], "Messages (4)").onclick();
+  await settle();
+  view.switchEnvironment("other-environment");
+  await view.refresh();
+  release();
+  await pending;
+  await settle();
+  assert.doesNotMatch(view.text(), /late text/);
+});
+
+test("Workspace: Stay here installs tracking on the committed document, which then updates the link and lane", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  const next = { handlers: new Map(), addEventListener(type, fn) { this.handlers.set(type, fn); } };
+  frame.contentWindow.navigation = next; // the committed document's own Navigation object
+  await workspaceControl(view, "workspace-stay").onclick();
+  frame.contentWindow.location.pathname = "/fixture/unlisted";
+  next.handlers.get("currententrychange")();
+  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/unlisted");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable in this desk/);
+});
+
+test("Workspace: the current document link retains query and fragment", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame } = trackedFrame(view, "/fixture/worker");
+  Object.assign(frame.contentWindow.location, { search: "?view=changes", hash: "#details" });
+  frame.emit("load");
+  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/worker?view=changes#details");
+  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/worker?view=changes#details");
+});
+
+test("Workspace: an explicit return supersedes a different pending navigation", async (t) => {
+  const other = { id: "other", projectId: "project", title: "Other thread", status: "idle", updatedAt: "2026-11-18T00:00:00Z", ...laneFields };
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities(), extraThreads: [other] });
+  const { frame, navigation } = trackedFrame(view, "/fixture/worker");
+  frame.emit("load");
+  view.href.hash = "#workspace/other";
+  await view.refresh();
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
+  navigation.handlers.get("currententrychange")(); // the old document replaces its state while navigation is pending
+  assert.equal(frame.dataset.pendingPath, "/fixture/other");
+  view.href.hash = "#workspace/worker";
+  await view.refresh();
+  assert.deepEqual(frame.srcAssignments.slice(-2), ["/fixture/other", "/fixture/worker"]);
+  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable/);
+  frame.emit("load");
+  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/worker");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Agent A \(pi\)/);
+});
+
+test("Workspace: the initial request keeps Retry while its attached document is unchanged", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const frame = view.workspace.querySelector("iframe");
+  const retry = workspaceControl(view, "workspace-retry");
+  assert.equal(frame.dataset.pendingPath, "/fixture/worker");
+  retry.emit("focus");
+  assert.equal(frame.dataset.pendingPath, "/fixture/worker");
+  assert.equal(retry.hidden, false);
+  const count = frame.srcAssignments.length;
+  await retry.onclick();
+  assert.equal(frame.srcAssignments.length, count + 1);
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
+});
+
+test("Workspace: an internal navigation withholds the old link and lane before the iframe load event", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  frame.contentWindow.location.pathname = "/fixture/other"; // the new document committed; load is pending
+  workspaceControl(view, "workspace-external").emit("focus");
+  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
+  assert.equal(workspaceControl(view, "workspace-identity").querySelectorAll("a").length, 0);
+});
+
+test("Workspace: a newer internal navigation replaces the pending Retry destination and an old document cannot", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  const navigate = navigation.handlers.get("navigate");
+  navigate({ destination: { url: "http://desk.test/fixture/first", sameDocument: false }, formData: null });
+  navigate({ destination: { url: "http://desk.test/fixture/latest", sameDocument: false }, formData: null });
+  assert.equal(frame.dataset.pendingPath, "/fixture/latest");
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /\/fixture\/latest/);
+  await workspaceControl(view, "workspace-retry").onclick();
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/latest");
+  frame.contentWindow.navigation = { addEventListener() {} }; // a newer document owns the frame now
+  navigate({ destination: { url: "http://desk.test/fixture/stale", sameDocument: false }, formData: null });
+  assert.equal(frame.dataset.pendingPath, "/fixture/latest", "the old document's events cannot replace the destination");
+});
+
+for (const url of ["http://desk.test/pull-requests?repository=fixture&number=42", "http://desk.test/fixture/worker?view=changes", "http://desk.test/fixture/worker#details", "http://desk.test/fixture/worker/"]) {
+  test(`Workspace: an unrepresentable navigation to ${url} withholds Retry`, async (t) => {
+    const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+    const { frame, navigation } = trackedFrame(view);
+    frame.emit("load");
+    navigation.handlers.get("navigate")({ destination: { url, sameDocument: false }, formData: null });
+    assert.equal(frame.dataset.pendingPath, undefined);
+    assert.equal(frame.dataset.unknownNavigation, "true");
+    assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
+    assert.equal(workspaceControl(view, "workspace-external").hidden, true);
+  });
+}
+
+test("Workspace: while a navigation is pending the lane and link are withheld, then follow the committed document", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable/);
+  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
+  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/worker", "the link is not retargeted to the pending destination");
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  frame.emit("load");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Agent A \(pi\)/);
+});
+
+test("Workspace: identity follows same-document navigation, hides unknown threads and updates in place on a shell refresh", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  frame.contentWindow.location.pathname = "/fixture/unlisted";
+  navigation.handlers.get("currententrychange")();
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable in this desk/);
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  navigation.handlers.get("currententrychange")();
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /gpt-5/);
+  view.updateWorker({ modelSelection: { model: "gpt-7", options: [] } });
+  view.advance(2, false);
+  await view.refresh();
+  assert.equal(view.workspace.querySelector("iframe"), frame, "the frame is untouched");
+  assert.match(view.text(workspaceControl(view, "workspace-identity")), /gpt-7/);
+});
+
+test("Workspace: a detached frame's callbacks cannot change the new environment's identity", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  view.switchEnvironment("new-env");
+  await view.refresh();
+  const replacement = view.workspace.querySelector("iframe");
+  assert.notEqual(replacement, frame, "the old environment's frame was replaced");
+  const identity = workspaceControl(view, "workspace-identity");
+  const before = view.text(identity), href = workspaceControl(view, "workspace-external").href;
+  frame.contentWindow.location.pathname = "/fixture/worker";
+  navigation.handlers.get("currententrychange")(); // callbacks of the detached frame
+  frame.emit("load");
+  assert.equal(workspaceControl(view, "workspace-identity"), identity);
+  assert.equal(view.text(identity), before);
+  assert.equal(workspaceControl(view, "workspace-external").href, href);
+});
+
+test("Environment change discards the open generic workspace frame", async (t) => {
+  const view = await laneMount(t, "#workspace", { identities: laneIdentities() });
+  const old = view.workspace.querySelector("iframe");
+  assert.ok(old);
+  view.switchEnvironment("new-env");
+  await view.refresh();
+  const replacement = view.workspace.querySelector("iframe");
+  assert.notEqual(replacement, old, "the old environment's frame is not reused");
+  assert.equal(view.workspace.querySelectorAll("iframe").length, 1);
+});
+
+test("Names refresh with the same environment does not cancel a pending Workspace navigation", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const { frame, navigation } = trackedFrame(view);
+  frame.emit("load");
+  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
+  view.href.hash = "#projects";
+  await view.refresh();
+  await namesButtonOf(view).onclick();
+  await settle();
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.dataset.pendingPath, "/fixture/other");
+  assert.equal(frame.srcAssignments.filter((src) => src === "/fixture/other").length, 0, "the names refresh navigated nothing");
+});
+
+test("Names refresh: role edits made during the read are preserved and the render is paused", async (t) => {
+  let gate;
+  const view = await laneMount(t, "#projects", { identities: laneIdentities(), holdRefresh: () => gate?.promise });
+  const draft = [...view.content.descendants()].find((node) => node.tag === "input");
+  gate = Promise.withResolvers();
+  const pending = namesButtonOf(view).onclick();
+  await settle();
+  draft.value = "typed during the read";
+  gate.resolve();
+  await pending;
+  await settle();
+  assert.equal(draft.value, "typed during the read");
+  assert.ok(view.content.contains(draft));
+  assert.match(view.notice.textContent, /paused while you have unsent edits/);
+});
+
+test("Names refresh: a newer names read fences an older held shell read", async (t) => {
+  let shellGate, label = "Old name";
+  const view = await laneMount(t, "#projects", { identities: () => laneIdentities(label), holdBootstrap: () => shellGate?.promise });
+  shellGate = Promise.withResolvers();
+  const held = shellGate;
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500); // the shell read starts and waits at the bootstrap
+  shellGate = undefined;
+  label = "Names win";
+  await namesButtonOf(view).onclick();
+  await settle();
+  label = "Stale shell name"; // what the held shell read would return once released
+  held.resolve();
+  await settle();
+  await view.tick(1500);
+  assert.match(view.text(), /Names win/);
+  assert.doesNotMatch(view.text(), /Stale shell name/);
+});
+
+test("Names refresh: a shell update that arrives during a pending names read waits for it and never overwrites it", async (t) => {
+  let namesGate, label = "Old name";
+  const view = await laneMount(t, "#projects", { identities: () => laneIdentities(label), holdRefresh: () => namesGate?.promise });
+  namesGate = Promise.withResolvers();
+  const names = namesButtonOf(view).onclick();
+  await settle();
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  label = "Newest name";
+  await view.tick(500);
+  assert.doesNotMatch(view.text(), /Newest name/, "the pending names action pauses the shell refresh");
+  namesGate.resolve();
+  await names;
+  await settle();
+  await view.tick(2000);
+  assert.match(view.text(), /Newest name/, "the deferred shell update applies afterwards");
+});
+
+test("Team setup stops after a held role reply and an environment recovery", async (t) => {
+  const roles = ["VP", "Coordinator", "Reviewer 1", "Reviewer 2"].map((role) => ({ project: "project", role, thread: "existing-" + role }));
+  const held = Promise.withResolvers(), started = Promise.withResolvers();
+  let hold = false;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles, modelSelection: { model: "fixture", providerInstanceId: "fixture" }, trackRoles: true, holdCreate: () => undefined,
+    holdRole: () => { if (hold) { started.resolve(); return held.promise; } },
+  });
+  hold = true;
+  const setup = findControl(view.content, "Set up missing team roles").onclick();
+  await started.promise;
+  hold = false;
+  view.switchEnvironment("recovered-env");
+  await view.refresh();
+  held.resolve();
+  await setup;
+  await settle();
+  const creates = view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "thread.create");
+  assert.equal(creates.length, 1, "only the first missing role's thread was created; the second never starts after recovery");
+  assert.equal(view.roleAssignments.length, 1, "no role is assigned after the held reply once the environment changed");
+});
+
+test("Workspace: an explicit navigation applies the requested route after a held read, and a shell update during the read changes nothing meanwhile", async (t) => {
+  let gate;
+  const view = await laneMount(t, "#workspace", { identities: laneIdentities(), holdBootstrap: () => gate?.promise });
+  const frame = view.workspace.querySelector("iframe");
+  frame.emit("load");
+  assert.deepEqual(frame.srcAssignments, ["/"], "the generic workspace opens the T3 root");
+  gate = Promise.withResolvers();
+  const held = gate;
+  view.href.hash = "#workspace/worker";
+  const navigation = view.refresh(); // the explicit destination's bootstrap read is held
+  await settle();
+  view.advance(2, false);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  assert.deepEqual(frame.srcAssignments, ["/"], "nothing navigates the frame while the read is held");
+  gate = undefined;
+  held.resolve();
+  await navigation;
+  await settle();
+  await view.tick(1000);
+  assert.deepEqual(frame.srcAssignments, ["/", "/fixture/worker"], "the requested route is applied once, after the read");
+  assert.equal(view.workspace.querySelector("iframe"), frame, "the same frame is reused");
+  assert.equal(view.href.hash, "#workspace/worker");
+});
+
+test("Workspace: an initial request whose committed document is unreadable is terminal, withdraws Retry and never re-enters", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
+  const frame = view.workspace.querySelector("iframe");
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, false, "Retry is offered while the request is attached");
+  const window = frame.contentWindow, denied = () => { throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError"); };
+  // Chromium commits the redirected, sandboxed (opaque-origin) document before load; the desk can read neither its document nor its location.
+  Object.defineProperty(window, "document", { get: denied, configurable: true });
+  Object.defineProperty(window, "location", { get: denied, configurable: true });
+  for (let i = 0; i < 3; i++) workspaceControl(view, "workspace-external").emit("focus"); // no RangeError, however often status refreshes
+  assert.equal(frame.dataset.pendingPath, undefined);
+  assert.equal(frame.dataset.unknownNavigation, "true");
+  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
+  assert.equal(workspaceControl(view, "workspace-retry").hidden, true, "the stale Retry is withdrawn");
+  assert.equal(workspaceControl(view, "workspace-stay").hidden, true);
+  await workspaceControl(view, "workspace-retry").onclick();
+  assert.equal(frame.srcAssignments.length, 1, "Retry cannot navigate a destination that is unknown");
+  // A new explicit request ends the terminal state.
+  Object.defineProperty(window, "document", { value: {}, configurable: true });
+  Object.defineProperty(window, "location", { value: { pathname: "/fixture/other", search: "", hash: "", href: "http://desk.test/fixture/other" }, configurable: true });
+  view.href.hash = "#workspace/other";
+  await view.refresh();
+  assert.equal(frame.dataset.pendingPath, "/fixture/other");
+  assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
 });
 
 const playDeskOrigin = "https://owner.desk.test:8443";
