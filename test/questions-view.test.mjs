@@ -9320,3 +9320,58 @@ test("Questions audit reads at most the newest 300 ordinary threads, counts the 
   assert.equal(readIds.size, 300, "exactly the 300 newest ordinary threads were read");
   assert.ok(readIds.has("busy-329") && !readIds.has("busy-029"), "newest first: the 30 oldest are the ones left out");
 });
+
+test("Questions audit: overlapping reloads never leave more than six raw projection calls open, because a new run aborts the old one", async (t) => {
+  const many = Array.from({ length: 40 }, (_, i) => ({ id: "busy-" + String(i).padStart(3, "0"), projectId: "project", title: "busy " + i, updatedAt: "2026-11-" + String(1 + (i % 28)).padStart(2, "0") + "T00:00:00.000Z" }));
+  const held = [];
+  let view, peakRaw = 0;
+  // Raw calls: every audit socket that is open and has sent a projection request, duplicates and aborted runs included.
+  const rawOpen = () => view ? view.sockets.filter((s) => !s.closed && s.sent.some((r) => r.tag === "orchestration.getThreadProjection" && r.payload.threadId.startsWith("busy-"))).length : 0;
+  let mounted = false;
+  const mounting = mountAudit(t, "#questions-audit", { extraThreads: many, projectionFor: (id) => {
+    const response = ordinaryProjection(id);
+    if (!response) return null;
+    peakRaw = Math.max(peakRaw, rawOpen());
+    return new Promise((resolve) => held.push(() => resolve(response)));
+  } }).then((v) => { view = v; mounted = true; return v; });
+  for (let i = 0; i < 20000 && !mounted; i++) { await settle(); for (const release of held.splice(0, 1)) release(); }
+  await mounting;
+  peakRaw = 0;
+  // Three overlapping runs in a row, each started while the previous one still has reads in flight.
+  const runs = [];
+  for (let n = 0; n < 3; n++) {
+    runs.push(view.refresh());
+    for (let i = 0; i < 40 && rawOpen() < 6; i++) await settle(); // wait until this run has its six in flight
+    peakRaw = Math.max(peakRaw, rawOpen());
+  }
+  for (let i = 0; i < 20000; i++) { // let the last run finish
+    await settle();
+    peakRaw = Math.max(peakRaw, rawOpen());
+    for (const release of held.splice(0, 1)) release();
+    if (!view.content.querySelectorAll("button").length) continue;
+    if (/\d+ questions? from/.test(view.text(view.content))) break;
+  }
+  await Promise.allSettled(runs);
+  assert.ok(peakRaw >= 1, "reads were in flight");
+  assert.ok(peakRaw <= 6, "raw open projection sockets stayed within the pool size across superseded runs (peak " + peakRaw + ")");
+  assert.equal(view.sockets.filter((s) => !s.closed && s.sent.some((r) => r.tag === "orchestration.getThreadProjection")).length <= 6, true);
+});
+
+test("Questions audit reads an old archived thread that still holds a pending request, even past the ordinary-thread cap", async (t) => {
+  const many = Array.from({ length: 310 }, (_, i) => ({ id: "busy-" + String(i).padStart(3, "0"), projectId: "project", title: "busy " + i, updatedAt: "2026-11-20T00:00:00." + String(i).padStart(3, "0") + "Z" }));
+  const projectionFor = (id) => {
+    if (id === "old-pending") return Response.json({ projection: { thread: { id, projectId: "project", title: "Old archived", archivedAt: "2026-01-02T00:00:00.000Z" },
+      runtimeRequests: [{ id: "op", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00.000Z", responseCapability: { type: "message" } }],
+      turnItems: [{ type: "user_input_request", requestId: "op", questions: [{ id: "a", question: "Still waiting?" }] }] } });
+    return ordinaryProjection(id);
+  };
+  const view = await mountAudit(t, "#questions-audit", {
+    extraThreads: many,
+    archivedThreads: [{ id: "old-pending", projectId: "project", title: "Old archived", archivedAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z", pendingRuntimeRequest: { id: "op", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00.000Z" } }],
+    projectionFor,
+  });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /Still waiting\?/, "the old archived thread with a pending request was read as a priority thread");
+  assert.match(text, /Old archived \(archived thread\)/);
+});

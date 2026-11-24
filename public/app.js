@@ -61,6 +61,7 @@ const monotonicNow = () => performance.now();
 const HOST_AGE_RECHECK_MS = 15_000;
 const hostMonitorBlocks = new Map();
 let hostMonitorAgeTimer = null;
+let auditRun = null; // the Questions audit's current read (see questionsAuditView)
 function fillHostMonitorBlock(block, monitor, receivedAt, receivedWall) {
   const cards = [];
   for (const item of describeHostMonitor(monitor, { receivedAt, now: monotonicNow(), receivedWall, nowWall: Date.now() })) {
@@ -3263,12 +3264,17 @@ function memorySearch(container, projectAliases = null, visible = () => true) {
 // pending request are always read; the other threads follow newest-activity first up to a cap, and the page counts what
 // it did not read. A question answered in an ordinary Worker/Reviewer/Writer thread therefore stays in the audit. No
 // response controls.
+// One audit read at a time: starting one (a reload, a refresh, a route change) aborts the previous run's RPC sockets, so
+// the number of simultaneous projection calls stays at the pool size however often the view is re-rendered.
 async function questionsAuditView(generation) {
+  auditRun?.abort();
+  const run = auditRun = new AbortController();
   const targetState = state, env = targetState.env;
   const isRole = (r) => ["vp", "coordinator"].includes(String(r.role).toLowerCase());
   const activeIds = targetState.desk.roles.filter(isRole).map((r) => r.thread);
   const pastRows = (targetState.desk.roleHistory || []).filter(isRole);
-  const pendingIds = targetState.threads.filter((t) => t.pendingRuntimeRequest).map((t) => t.id);
+  // Archived threads that still hold a pending request are priority too (the desk's own thread list hides them).
+  const pendingIds = (targetState.rawThreads || targetState.threads).filter((t) => t.pendingRuntimeRequest).map((t) => t.id);
   const selection = selectAuditThreads(targetState.rawThreads || targetState.threads, [...activeIds, ...pendingIds, ...pastRows.map((r) => r.thread)]);
   const { threads } = selection;
   const archived = threads.filter((t) => t.archivedAt).length;
@@ -3282,8 +3288,8 @@ async function questionsAuditView(generation) {
   const list = tag("div");
   const reload = action("Reload audit", () => { refresh(); });
   content.append(note, status, list, row(reload));
-  const isCurrent = () => generation === version && state === targetState;
-  const audit = await readQuestionAudit(threads, rpcInEnvironment(env.environmentId), {
+  const isCurrent = () => generation === version && state === targetState && !run.signal.aborted;
+  const audit = await readQuestionAudit(threads, rpcInEnvironment(env.environmentId, run.signal), {
     isCurrent, onProgress: (done, total) => { if (isCurrent()) status.textContent = "Reading threads… " + done + " of " + total; },
   });
   if (!isCurrent()) return;
@@ -3600,6 +3606,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   boundaryVerified = false;
   cancelNativeCount();
   const generation = ++version;
+  auditRun?.abort(); // a new render ends the audit read that belonged to the old one, sockets included
   legacyGoRefresh?.stop();
   legacyGoRefresh = null;
   if (snapshot === undefined) pendingDirectGeneration = generation;
