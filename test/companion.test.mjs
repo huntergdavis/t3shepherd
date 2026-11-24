@@ -791,6 +791,17 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(await teamLookup(approvalsLookup), [[]]);
     const revoked = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
     assert.deepEqual(revoked.roles.filter(row => row.project === "home"), [{ project: "home", role: "VP", thread: "vp" }]);
+    // A VP holding approval authority keeps its VP binding when the authority is revoked.
+    const grant = new DatabaseSync(path.join(dir, "roles.db"));
+    grant.prepare("UPDATE bindings SET approval_authority=1 WHERE project='home' AND thread='vp' AND until IS NULL").run();
+    grant.close();
+    assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "vp" })).status, 200);
+    const vpKept = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.deepEqual(vpKept.roles.filter(row => row.project === "home"), [{ project: "home", role: "VP", thread: "vp" }]);
+    const vpDisk = new DatabaseSync(path.join(dir, "roles.db"), { readOnly: true });
+    assert.equal(vpDisk.prepare("SELECT approval_authority FROM bindings WHERE project='home' AND thread='vp' AND until IS NULL").get().approval_authority, 0);
+    vpDisk.close();
+    assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "vp" })).status, 409);
 
 
   } finally {
