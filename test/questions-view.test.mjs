@@ -4114,6 +4114,309 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
   assert.deepEqual(scopedReads, ["fixture", "fixture", "new-env", "new-env"]);
 });
 
+async function reconnectProjectsShell(view, sequence) {
+  const stream = view.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+  assert.ok(stream);
+  stream.onclose();
+  await view.tick(1000);
+  const reconnected = view.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+  assert.ok(reconnected);
+  assert.notEqual(reconnected, stream);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: sequence } });
+  await view.tick(500);
+  await view.tick(0);
+  await settle();
+}
+
+test("embedded Projects revalidates a same-environment equal-sequence reconnect without reloading work", async t => {
+  let bootstraps = 0, holding = false;
+  const pending = Promise.withResolvers();
+  const scoped = [], totals = [];
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+  let v;
+  t.after(() => {
+    pending.resolve();
+    document.activeElement = null;
+    if (v && !v.elements.get("#desk-projects").hidden) v.elements.get("#projects-toggle").onclick();
+  });
+  v = await mountShellList(t, "#projects/project", undefined, {
+    strip: true, roles, holdBootstrap() { bootstraps++; },
+    getWork(tag, id) {
+      scoped.push(tag);
+      const title = tag === "issues.list" ? "issue" : "PR";
+      return holding ? pending.promise.then(() => projectWorkPage(id, "Updated " + title))
+        : projectWorkPage(id, "Cached " + title);
+    },
+    getScopedPage({ projectId, state }) {
+      totals.push(state);
+      const page = projectWorkPage(projectId, "Counted issue");
+      return holding && state === "closed" ? pending.promise.then(() => ({ ...page, entries: [] })) : page;
+    },
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), iframe = v.workspace.querySelector("iframe");
+  const issueLink = () => panel.querySelectorAll("a").find(link => link.textContent.includes("Cached issue"));
+  const field = panel.querySelector("input");
+  field.value = "Unsent role";
+  document.activeElement = field;
+  const before = { bootstraps, scoped: scoped.length, totals: totals.length, issueLink: issueLink() };
+  assert.ok(before.issueLink);
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  await reconnectProjectsShell(v, 1);
+  assert.equal(bootstraps, before.bootstraps + 1);
+  assert.equal(scoped.length, before.scoped, "an equal snapshot must not reload the cached rows");
+  assert.equal(totals.length, before.totals, "an equal snapshot must not reload the counts");
+  assert.equal(issueLink(), before.issueLink);
+  assert.equal(document.activeElement, field);
+  assert.equal(field.value, "Unsent role");
+  assert.equal(v.workspace.querySelector("iframe"), iframe);
+  assert.equal(iframe.srcAssignments.length, 1);
+
+  holding = true;
+  v.advance(2);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const workSockets = v.sockets.filter(socket => !socket.closed && socket.sent.some(frame =>
+    frame.tag === "issues.list" || frame.tag === "pullRequests.list"));
+  assert.ok(workSockets.length >= 3);
+  const inFlight = [scoped.length, totals.length];
+  await reconnectProjectsShell(v, 2);
+  assert.deepEqual([scoped.length, totals.length], inFlight);
+  assert.ok(workSockets.every(socket => !socket.closed), "same-environment verification keeps current work in flight");
+  pending.resolve();
+  await settle();
+  assert.match(v.text(panel), /Updated issue.*Updated PR/);
+  assert.match(v.text(panel), /1 open · 0 closed/);
+  assert.equal(document.activeElement, field);
+
+  const roleLink = href => panel.querySelectorAll("a").find(link => link.href === href);
+  assert.ok(roleLink("#workspace/original"));
+  roles[0] = { ...roles[0], thread: "replacement" };
+  await reconnectProjectsShell(v, 2);
+  assert.equal(roleLink("#workspace/original"), undefined);
+  assert.ok(roleLink("#workspace/replacement"));
+  assert.ok(scoped.length > inFlight[0], "an equal snapshot with changed roles must reload work");
+  assert.equal(document.activeElement, field);
+});
+
+for (const release of ["during the reconnect debounce", "after reconnect verification"]) {
+  test(`embedded Projects keeps the unresolved native question when a superseded poll completes ${release}`, async t => {
+    const held = Promise.withResolvers();
+    let view, holdNext = false, pollSignal, bootstraps = 0;
+    const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+    t.after(() => {
+      held.resolve();
+      document.activeElement = null;
+      if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick();
+    });
+    view = await mountShellList(t, "#projects/project", undefined, {
+      strip: true, pendingRequest: request,
+      holdBootstrap(signal) {
+        bootstraps++;
+        if (holdNext) {
+          holdNext = false;
+          pollSignal = signal;
+          return held.promise;
+        }
+      },
+      getProjection: projection => Response.json({ projection: { ...projection, turnItems: [
+        { type: "user_input_request", requestId: request.id, questions: [{ id: "answer", question: "Proceed?" }] },
+      ] } }),
+    });
+    await view.tick(0);
+    await settle();
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(500);
+    await view.tick(0);
+    await settle();
+    const panel = view.elements.get("#desk-projects");
+    const frame = view.workspace.querySelector("iframe");
+    assert.match(view.text(panel), /Native T3 requests 1 unresolved/);
+    const field = panel.querySelectorAll("input").find(node => node.placeholder === "Your answer");
+    assert.ok(field);
+    const submit = findControl(panel, "Submit answer");
+    assert.equal(submit.disabled, false);
+    const projectionReads = () => view.sockets.flatMap(socket => socket.sent)
+      .filter(frame => frame.tag === "orchestration.getThreadProjection").length;
+    const beforeProjections = projectionReads();
+    field.value = "Unsent answer";
+    document.activeElement = field;
+    holdNext = true;
+    await view.tick(59_500);
+    assert.ok(pollSignal, "the periodic Projects bootstrap must be held");
+    assert.equal(pollSignal.aborted, false);
+    assert.equal(submit.disabled, true);
+    const before = bootstraps;
+    const stream = view.sockets.findLast(socket => !socket.closed &&
+      socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+    assert.ok(stream);
+    stream.onclose();
+    await view.tick(1000);
+    const replacement = view.sockets.findLast(socket => !socket.closed &&
+      socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+    assert.ok(replacement);
+    assert.notEqual(replacement, stream);
+    view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+    await view.tick(0);
+    if (release === "during the reconnect debounce") {
+      held.resolve();
+      await settle();
+    }
+    assert.equal(bootstraps, before);
+    await view.tick(500);
+    await view.tick(0);
+    assert.equal(bootstraps, before + 1);
+    held.resolve();
+    await settle();
+    assert.match(view.text(panel), /Native T3 requests 1 unresolved/);
+    assert.doesNotMatch(view.text(panel), /Native T3 requests Loading/);
+    assert.equal(projectionReads(), beforeProjections);
+    assert.equal(submit.disabled, false);
+    assert.equal(panel.contains(field), true);
+    assert.equal(field.value, "Unsent answer");
+    assert.equal(document.activeElement, field);
+    assert.equal(view.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  });
+}
+
+for (const suspend of ["closing Projects", "hiding the document"]) {
+  test(`${suspend} aborts equal-sequence reconnect verification without publishing its late unpair`, async t => {
+    const held = Promise.withResolvers();
+    let view, holdNext = false, probeSignal, bootstraps = 0;
+    t.after(() => {
+      held.resolve();
+      if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick();
+    });
+    view = await mountShellList(t, "#projects/project", undefined, {
+      strip: true,
+      holdBootstrap(signal) {
+        bootstraps++;
+        if (holdNext) {
+          holdNext = false;
+          probeSignal = signal;
+          return held.promise;
+        }
+      },
+    });
+    await view.tick(0);
+    const frame = view.workspace.querySelector("iframe");
+    holdNext = true;
+    await reconnectProjectsShell(view, 1);
+    assert.equal(probeSignal?.aborted, false);
+    if (suspend === "closing Projects") view.elements.get("#projects-toggle").onclick();
+    else {
+      document.visibilityState = "hidden";
+      view.events.get("visibilitychange")();
+    }
+    assert.equal(probeSignal.aborted, true);
+    const before = bootstraps;
+    view.setPaired(false);
+    held.resolve();
+    await view.tick(60_000);
+    await view.tick(0);
+    assert.equal(bootstraps, before);
+    assert.equal(view.workspace.querySelector("iframe"), frame);
+    assert.equal(frame.srcAssignments.length, 1);
+  });
+}
+
+for (const transition of ["reconnect", "bootstrap", "unpair"]) {
+  test(`embedded Projects fences cached and held work/counts across an equal-sequence ${transition}`, async t => {
+    let stage = "old";
+    const old = Promise.withResolvers(), replacement = Promise.withResolvers();
+    let v;
+    t.after(() => {
+      old.resolve();
+      replacement.resolve();
+      if (v && !v.elements.get("#desk-projects").hidden) v.elements.get("#projects-toggle").onclick();
+    });
+    v = await mountShellList(t, "#projects/project", undefined, {
+      strip: true,
+      getWork(tag, id) {
+        const title = (stage === "held" ? "Late A" : stage === "new" ? "Environment B" : "Environment A") +
+          (tag === "issues.list" ? " issue" : " PR");
+        const page = projectWorkPage(id, title);
+        if (stage === "held") return old.promise.then(() => page);
+        if (stage === "new") return replacement.promise.then(() => page);
+        return page;
+      },
+      getScopedPage({ projectId, state }) {
+        const page = projectWorkPage(projectId, "Counted");
+        if (stage === "held") return old.promise.then(() => ({ ...page, entries: [] }));
+        if (stage === "new") return replacement.promise.then(() => state === "closed" ? { ...page, entries: [] } : page);
+        return page;
+      },
+    });
+    await v.tick(0);
+    const panel = v.elements.get("#desk-projects");
+    assert.match(v.text(panel), /Environment A issue.*Environment A PR/);
+    assert.match(v.text(panel), /1 open · 1 closed/);
+    stage = "held";
+    v.advance(2);
+    v.emit({ kind: "thread.updated", sequence: 2 });
+    await v.tick(500);
+    await v.tick(0);
+    const before = v.workspace.querySelector("iframe");
+    assert.match(v.text(panel), /Refreshing issues and pull requests.*Environment A issue/);
+
+    stage = "new";
+    if (transition === "unpair") v.setPaired(false);
+    else {
+      v.switchEnvironment("env-b");
+      v.updateProject({ title: "Replacement project" });
+      v.updateWorker({ title: "Replacement thread" });
+    }
+    if (transition === "bootstrap") await v.refresh();
+    else await reconnectProjectsShell(v, 2);
+    assert.doesNotMatch(v.text(panel), /Environment A|Late A|1 open · 1 closed|Fixture thread/);
+    if (transition === "unpair") {
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Connect to your desk/);
+    } else {
+      assert.notEqual(v.workspace.querySelector("iframe"), before);
+      assert.match(v.text(panel), /Replacement project.*Replacement thread/);
+    }
+    old.resolve();
+    await settle();
+    assert.doesNotMatch(v.text(panel), /Environment A|Late A|1 open · 1 closed/);
+    replacement.resolve();
+    await settle();
+    if (transition !== "unpair") {
+      assert.match(v.text(panel), /Environment B issue.*Environment B PR/);
+      assert.match(v.text(panel), /1 open · 0 closed/);
+    }
+  });
+}
+
+test("an embedded Projects reconnect with a rejected ticket promptly revalidates unpair", async t => {
+  let denied = false;
+  let v;
+  t.after(() => {
+    if (v && !v.elements.get("#desk-projects").hidden) v.elements.get("#projects-toggle").onclick();
+  });
+  v = await mountShellList(t, "#projects/project", undefined, {
+    strip: true, holdTicket() { if (denied) return Response.json({ error: "Unpaired" }, { status: 401 }); },
+  });
+  await v.tick(0);
+  const stream = v.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+  assert.ok(stream);
+  assert.ok(v.workspace.querySelector("iframe"));
+  denied = true;
+  v.setPaired(false);
+  stream.onclose();
+  await v.tick(1000);
+  await v.tick(500);
+  await settle();
+  assert.match(v.text(), /Connect to your desk/);
+  assert.equal(v.workspace.querySelector("iframe"), null);
+  assert.equal(v.elements.get("#desk-projects").children.length, 0);
+});
+
 test("independent review: complete A absence with B offline allows A reopen",async t=>{
  const v=await mountDecisionAnswer(t,{route:"#questions",otherOffline:true});
  await findControl(v.content,"Submit answer").onclick();
@@ -5888,6 +6191,11 @@ test("embedded Projects keeps a role draft and iframe while reconciling a shell 
   await settle();
   assert.equal(projectPanel.contains(project), false);
   assert.equal(frame.srcAssignments.length, 1);
+  view.advance(4, false);
+  await reconnectProjectsShell(view, 4);
+  assert.match(view.text(projectPanel), /Fixture project.*Fixture thread/);
+  assert.equal(view.workspace.querySelector("iframe"), frame);
+  assert.equal(frame.srcAssignments.length, 1);
   button.onclick();
   assert.equal(projectPanel.hidden, true);
 });
@@ -7296,7 +7604,7 @@ test("same-environment Issues capability changes update fallback, totals, backlo
   assert.match(v.text(panel), /Open and closed issue totals unavailable/);
   assert.equal(tags().length, 0);
   enabled = true;
-  await update(3);
+  await reconnectProjectsShell(v, 2);
   assert.equal(fallback.hidden, true);
   assert.match(v.text(panel), /1 open · 1 closed/);
   const backlog = [...panel.descendants()].find(node => node.dataset.dashboardKey === "project:backlog");
