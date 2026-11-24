@@ -52,15 +52,37 @@ function renderCompactHost(host) {
       ...(temp ? [temp] : []), hostMonitorBlock(host?.monitor, compactHostReceivedAt));
   }
 }
-// One block per reading: title, lines, then source, sample time and ok/stale/unavailable state.
-function hostMonitorBlock(monitor, receivedAt) {
-  const block = tag("section", "", "host-monitor");
+// One block per reading: title, lines, then source, sample time and ok/stale/unavailable state. A block's age
+// keeps being re-evaluated while it is on screen, so a desk that stops refreshing (status fetch failing) turns
+// its readings stale instead of showing "ok" until the next render.
+const HOST_AGE_RECHECK_MS = 15_000;
+const hostMonitorBlocks = new Map();
+let hostMonitorAgeTimer = null;
+function fillHostMonitorBlock(block, monitor, receivedAt) {
+  const cards = [];
   for (const item of describeHostMonitor(monitor, { receivedAt, now: Date.now() })) {
     const card = tag("article", "", "metric-card");
     card.dataset.state = item.status;
     card.append(tag("h3", item.title), ...item.lines.map((line) => tag("p", line, item.status === "ok" ? "" : "muted")), tag("p", item.caption, "meta"));
-    block.append(card);
+    cards.push(card);
   }
+  block.replaceChildren(...cards);
+}
+function recheckHostMonitorAge() {
+  if (document.visibilityState !== "hidden") {
+    for (const [block, input] of hostMonitorBlocks) {
+      // Browsers report isConnected; a block replaced by a newer one is dropped here.
+      if (block.isConnected === false || (block.isConnected === undefined && !block.parentNode)) { hostMonitorBlocks.delete(block); continue; }
+      fillHostMonitorBlock(block, input.monitor, input.receivedAt);
+    }
+  }
+  if (!hostMonitorBlocks.size) { clearInterval(hostMonitorAgeTimer); hostMonitorAgeTimer = null; }
+}
+function hostMonitorBlock(monitor, receivedAt) {
+  const block = tag("section", "", "host-monitor");
+  fillHostMonitorBlock(block, monitor, receivedAt);
+  hostMonitorBlocks.set(block, { monitor, receivedAt });
+  hostMonitorAgeTimer ??= setInterval(recheckHostMonitorAge, HOST_AGE_RECHECK_MS);
   return block;
 }
 function handleDeskAccessLoss(error) {

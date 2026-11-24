@@ -8561,3 +8561,20 @@ test("Host: the compact strip's details show the same readings when opened", asy
   assert.deepEqual(cards.map((card) => card.dataset.state), ["ok", "ok", "ok", "ok"]);
   assert.match(view.text(view.elements.get("#host-detail-metrics")), /Source: statfs · sampled 12:00:20 UTC/);
 });
+
+test("Host: an open panel turns its readings stale when the desk stops refreshing, without any new render", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const realNow = Date.now();
+  let clock = realNow;
+  t.mock.method(Date, "now", () => clock);
+  view.elements.get("#host-toggle").onclick();
+  await settle(); // opening the panel starts one status read, which the fixture fails
+  const metrics = view.elements.get("#host-detail-metrics");
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok", "ok"]);
+  clock = realNow + 100_000; // beyond the 90 s bound for pressure, load and space; /tmp's bound is 15 minutes
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale", "ok"]);
+  assert.match(view.text(metrics), /· stale/);
+  await settle();
+});

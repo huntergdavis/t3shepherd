@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   createHostMonitor, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanInWorker, scanTopLevel, STALE_AFTER_MS,
-  TMP_SCAN_INTERVAL_MS, TMP_STALE_AFTER_MS,
+  TMP_FIRST_SCAN_DELAY_MS, TMP_SCAN_INTERVAL_MS, TMP_STALE_AFTER_MS,
 } from "../lib/host-monitor.mjs";
 
 const TMPFS = 0x01021994, EXT4 = 0xef53;
@@ -124,8 +124,8 @@ test("readings become stale after three intervals and /tmp scans after three sca
   assert.equal(TMP_STALE_AFTER_MS, 3 * TMP_SCAN_INTERVAL_MS);
 });
 
-test("timers sample at the stated cadence, snapshots read nothing, and the scan runs at start and then every ten minutes", async t => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+test("timers sample at the stated cadence, snapshots read nothing, and the first scan waits two minutes then repeats every ten", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const reads = [], scans = [];
   const monitor = createHostMonitor({ readText: (path) => { reads.push(path); return path.endsWith("loadavg") ? "1 1 1 1/1 1" : psi(["0", "0"]); },
     statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 }, "/tmp": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 } }),
@@ -133,16 +133,21 @@ test("timers sample at the stated cadence, snapshots read nothing, and the scan 
   monitor.start();
   t.after(() => monitor.stop());
   assert.equal(reads.length, 4, "pressure x3 and loadavg at start");
-  await new Promise((resolve) => setImmediate(resolve)); // the first scan finishes
+  assert.equal(scans.length, 0, "startup does not also pay for a /tmp walk");
+  assert.equal(monitor.snapshot().tmpTop.reason, "Not sampled yet.");
   for (let i = 0; i < 100; i++) monitor.snapshot();
   assert.equal(reads.length, 4, "a request never reads /proc");
   t.mock.timers.tick(MONITOR_INTERVAL_MS - 1);
   assert.equal(reads.length, 4);
   t.mock.timers.tick(1);
   assert.equal(reads.length, 8);
+  t.mock.timers.tick(TMP_FIRST_SCAN_DELAY_MS - MONITOR_INTERVAL_MS);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(scans.length, 1, "first scan after the start-up delay");
   t.mock.timers.tick(TMP_SCAN_INTERVAL_MS);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(scans.length, 2, "once at start, once after ten minutes");
+  assert.equal(scans.length, 2, "then every ten minutes");
+  assert.equal(TMP_FIRST_SCAN_DELAY_MS, 120_000);
 });
 
 test("the monitor never shells out", () => {
@@ -385,4 +390,47 @@ test("the reviewer's starvation fixture (10 dirs, budget 6) shows the huge direc
   assert.equal(final.entries[0].name, "d9");
   assert.equal(final.partial, true);
   assert.equal(final.entries[0].lowerBound, true, "a budget smaller than the directory is reported as at least");
+});
+
+test("hard-link tracking past its limit is flagged approximate instead of silently overstating", async () => {
+  const layout = { a: { f1: 8 }, b: { f2: 8 }, c: { f3: 8 } };
+  const ops = fake(layout, { inos: { "/r/a/f1": 1, "/r/b/f2": 2, "/r/c/f3": 3 }, nlinks: { "/r/a/f1": 2, "/r/b/f2": 2, "/r/c/f3": 2 } });
+  assert.equal((await scanTopLevel("/r", { ops, hardlinkLimit: 100 })).approximate, false);
+  assert.equal((await scanTopLevel("/r", { ops, hardlinkLimit: 1 })).approximate, true);
+});
+
+test("the budget applies inside a directory with an endless listing", async () => {
+  let clock = 0;
+  const ops = {
+    lstat: () => ({ dev: 1, ino: 1, nlink: 1, blocks: 8, directory: true, link: false }),
+    *readdir(path) { if (path === "/r") { yield "wide"; return; } for (let i = 0; ; i++) { clock += 1; yield "n" + i; } },
+  };
+  const result = await scanTopLevel("/r", { ops, now: () => clock, maxMs: 3000, maxEntries: 1_000_000 });
+  assert.equal(result.partial, true);
+  assert.ok(clock < 10_000, "the endless listing was cut off, not read to the end");
+});
+
+test("a wide real directory is scanned on the worker while the main thread keeps running", async t => {
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "host-wide-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "wide"));
+  for (let i = 0; i < 20_000; i++) writeFileSync(join(root, "wide", "f" + i), "x");
+  mkdirSync(join(root, "other"));
+  writeFileSync(join(root, "other/big"), Buffer.alloc(2 * 1024 * 1024, 1));
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: root });
+  let ticks = 0, maxGap = 0, last = Date.now();
+  const timer = setInterval(() => { ticks++; const now = Date.now(); maxGap = Math.max(maxGap, now - last); last = now; }, 10);
+  try {
+    // An earlier test's worker may still be exiting; the monitor correctly refuses to overlap it, so retry.
+    for (let attempt = 0; attempt < 50; attempt++) {
+      await monitor.scanTmp();
+      if (monitor.snapshot().tmpTop.state === "ok") break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  } finally { clearInterval(timer); }
+  assert.equal(monitor.snapshot().tmpTop.state, "ok", JSON.stringify(monitor.snapshot().tmpTop));
+  assert.deepEqual(monitor.snapshot().tmpTop.entries.map((e) => e.name).slice(0, 2).sort(), ["other", "wide"]);
+  assert.ok(monitor.snapshot().tmpTop.scanned >= 20_000);
+  assert.ok(ticks >= 5, `the main thread kept ticking during the scan (ticks: ${ticks})`);
+  assert.ok(maxGap < 1500, `no long main-thread stall (max gap ${maxGap} ms)`);
 });
