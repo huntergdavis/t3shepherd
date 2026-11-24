@@ -801,17 +801,18 @@ test("a slow root listing stops at its time share and is reported as truncated",
   assert.ok(result.durationMs <= 8 + 10, `duration ${result.durationMs} ms stays near the budget`);
 });
 
-test("a listing cut by time forgets nothing it did not reach, until those values are RETAIN_SCANS old", async () => {
+test("a listing cut by time forgets nothing it did not reach until a whole listing cycle has passed without seeing it", async () => {
   const box = { t: 0, listed: 0 };
   const names = Array.from({ length: 6 }, (_, i) => "n" + i);
-  const previous = new Map(names.map((n, i) => [n, { bytes: 1000 * (i + 1), scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null }]));
+  const previous = new Map(names.map((n, i) => [n, { bytes: 1000 * (i + 1), scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }]));
   const options = { ops: slowRoot(box, 10_000), now: () => box.t, maxMs: 8, sliceMs: 1e12, previous };
-  const near = await scanTopLevel("/r", { ...options, generation: 2 });
-  assert.equal(near.memory.has("n5"), true, "n5 was not listed this time but is remembered");
-  assert.equal(near.entries.find((e) => e.name === "n5").scansAgo, 1);
-  const old = await scanTopLevel("/r", { ...options, generation: 1 + RETAIN_SCANS });
-  assert.equal(old.memory.has("n5"), false, "forgotten once as old as the retention limit");
-  assert.ok(near.neverMeasured >= 0 && old.neverMeasured >= 0);
+  const same = await scanTopLevel("/r", { ...options, generation: 50, cycleId: 1 });
+  assert.equal(same.memory.has("n5"), true, "kept however many scans ago it was measured, in the cycle that saw it");
+  const next = await scanTopLevel("/r", { ...options, generation: 90, cycleId: 2 });
+  assert.equal(next.memory.has("n5"), true, "still kept through the next cycle (it may be stepped over once)");
+  assert.equal(next.entries.find((e) => e.name === "n5").scansAgo, 89, "with its true age");
+  const old = await scanTopLevel("/r", { ...options, generation: 91, cycleId: 3 });
+  assert.equal(old.memory.has("n5"), false, "forgotten once two whole cycles passed without seeing it");
 });
 
 test("an untruncated listing still drops names that are gone", async () => {
@@ -875,13 +876,14 @@ test("windowed discovery covers a listing in order, wraps, and counts skipping a
   assert.equal(stuck.listingCursor, 0, "a window it cannot reach restarts from the front instead of repeating");
 });
 
-test("names deleted while windowed are forgotten once they are older than the cycle plus retention", async () => {
+test("names deleted while windowed are forgotten after two listing cycles, not by scan count", async () => {
   const box = { t: 0 };
-  const previous = new Map([["gone", { bytes: 9, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null }]]);
+  const previous = new Map([["gone", { bytes: 9, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }]]);
   const opts = { ops: stableTail(box, 100, 1), now: () => box.t, maxMs: 40, sliceMs: 1e12, previous };
-  assert.equal((await scanTopLevel("/r", { ...opts, generation: 2, cycleScans: 3 })).memory.has("gone"), true);
-  assert.equal((await scanTopLevel("/r", { ...opts, generation: 1 + RETAIN_SCANS + 3, cycleScans: 3 })).memory.has("gone"), false);
+  assert.equal((await scanTopLevel("/r", { ...opts, generation: 500, cycleId: 2 })).memory.has("gone"), true);
+  assert.equal((await scanTopLevel("/r", { ...opts, generation: 501, cycleId: 3 })).memory.has("gone"), false);
 });
+
 
 // Resumable discovery: a session keeps the directory handle, so progress never depends on re-skipping.
 test("with a session, 100 names at 1 ms each under an 8 ms budget are all measured: the listing resumes, it does not repeat", async t => {
@@ -1124,4 +1126,32 @@ test("a root listing that only repeats the carried names cannot consume the whol
   assert.ok(result.durationMs < 20, `the repeating listing stopped at its time share (${result.durationMs} ms, not 100)`);
   assert.equal(result.listingCut, "time");
   assert.ok(session.pos >= 1 && session.pos < 100, "the cursor stays where it stopped, so the next scan resumes");
+});
+
+// Churn and latency must not expire a leader before its window returns (the reviewer's shift/latency scenarios).
+async function leaderRun({ insert = 0, cost = 2.5, atCost = 2.5 }) {
+  const clock = { t: 0 };
+  let order = Array.from({ length: 100 }, (_, i) => "n" + String(i).padStart(3, "0")), perName = 2.5;
+  const leader = "n020", session = {};
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: p.endsWith(leader) ? 1e6 : 8, size: 0, directory: p === "/r", link: false }),
+    *readdir(p) { if (p !== "/r") return; const snap = order.slice(); for (const n of snap) { clock.t += perName; yield n; } } };
+  let previous = new Map(), state = { cycleScans: 1, lastCycleScans: 0, cycleId: 1, listingCursor: 0 };
+  const log = [];
+  for (let g = 1; g <= 60; g++) {
+    if (g === 15) { order = [...Array.from({ length: insert }, (_, i) => "a" + String(i).padStart(3, "0")), ...order]; perName = cost; }
+    const r = await scanTopLevel("/r", { ops, now: () => clock.t, previous, generation: g, maxMs: 100, maxEntries: 1000, session, ...state });
+    previous = r.memory;
+    state = { cycleScans: r.cycleScans, lastCycleScans: r.lastCycleScans, cycleId: r.cycleId, listingCursor: r.listingCursor };
+    if (g > 14 && !(r.entries[0]?.name === leader && previous.has(leader))) log.push(g);
+  }
+  return log;
+}
+
+for (const insert of [30, 60]) {
+  test(`a measured leader is never absent when ${insert} names are inserted ahead of it mid-run`, async () => {
+    assert.deepEqual(await leaderRun({ insert }), [], "absent scans after the insert");
+  });
+}
+test("a measured leader is never absent when the listing becomes 3.2 times slower", async () => {
+  assert.deepEqual(await leaderRun({ cost: 8 }), [], "absent scans after the slowdown");
 });
