@@ -25,6 +25,7 @@ function projection(thread, options = [{ decision: "accept" }, { decision: "decl
   const { id } = thread.pendingRuntimeRequest;
   return {
     thread,
+    providerSessions: [{ id: "fixture-provider", status: "waiting" }],
     runtimeRequests: [{ id, nodeId: "node", kind: "command", createdAt: timestamp, status: "pending",
       responseCapability: { type: "live", providerSessionId: "fixture-provider" } }],
     turnItems: [{ id: "item", type: "approval_request", threadId: thread.id, requestId: id, nodeId: "node",
@@ -37,6 +38,15 @@ function fixture(t) {
   t.after(() => db.close());
   const responses = new Map(), frames = [], reads = [], roles = structuredClone(lanes);
   const state = { finalProjection: id => responses.get(id), finalEnvironment: environmentId, loseReceipt: false };
+  const checks = [];
+  const waitForRecovery = (delayMs, _, { signal }) => new Promise((resolve, reject) => {
+    checks.push({ delayMs, release() {
+      signal.removeEventListener("abort", abort);
+      resolve();
+    } });
+    function abort() { reject(signal.reason); }
+    signal.addEventListener("abort", abort, { once: true });
+  });
   const original = globalThis.WebSocket;
   t.after(() => { globalThis.WebSocket = original; });
   globalThis.WebSocket = class {
@@ -49,6 +59,7 @@ function fixture(t) {
         value = state.finalProjection(frame.payload.threadId);
       } else if (frame.tag === "orchestration.dispatchCommand") {
         frames.push(frame.payload);
+        if (state.onDispatch) return state.onDispatch(this, frame);
         if (state.loseReceipt) { queueMicrotask(() => this.onclose?.()); return; }
         value = { sequence: 23 };
       } else assert.fail(frame.tag);
@@ -60,7 +71,8 @@ function fixture(t) {
   };
   const adapter = localT3ApprovalAdapter({ bearerToken: "synthetic", request: async () => Response.json({ ticket: "synthetic" }) });
   const readRoles = id => id === environmentId ? roles : [];
-  const broker = createApprovalPrototype({ db, adapter, readRoles, withClaimRoles: (id, claim) => claim(readRoles(id)) });
+  const broker = createApprovalPrototype({ db, adapter, readRoles, withClaimRoles: (id, claim) => claim(readRoles(id)), waitForRecovery });
+  t.after(broker.stopAutomaticRecovery);
   const createPoller = () => createApprovalActivityPoller({
     db, environmentId, approverThreadId, readRoles, automatic: broker,
     async exchange(id, commands, timeout) {
@@ -74,7 +86,7 @@ function fixture(t) {
     },
   });
   const audit = () => db.prepare("SELECT target,attempt,claimed_actor,decision,outcome,sequence FROM prototype_approval_audit ORDER BY id").all();
-  return { db, responses, frames, reads, roles, audit, state, broker, createPoller };
+  return { db, responses, frames, reads, roles, audit, state, broker, createPoller, checks };
 }
 
 test("new worker and Coordinator hints send one scoped accept per card and audit the exact digest", async t => {
@@ -174,6 +186,139 @@ test("a lost automatic receipt keeps the claim and prevents a resend on a later 
   f.state.loseReceipt = true;
   await f.createPoller().check([thread]);
   await f.createPoller().check([thread]);
+  assert.equal(f.frames.length, 1);
+  assert.deepEqual(f.audit().map(row => row.outcome), ["claimed", "dispatching", "dispatch-unknown"]);
+});
+
+
+test("automatic decision confirmation after the old 6-second deadline is accepted", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(t);
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  f.state.onDispatch = (socket, frame) => {
+    setTimeout(() => socket.onmessage?.({ data: JSON.stringify({
+      _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value: { sequence: 39 } },
+    }) }), 12_000);
+  };
+  const flight = f.createPoller().check([worker]);
+  await settle();
+  assert.equal(f.frames.length, 1);
+  t.mock.timers.tick(12_000);
+  assert.deepEqual(await flight, { recorded: 1, unavailable: 0 });
+  assert.deepEqual(f.audit().map(row => row.outcome), ["claimed", "dispatching", "dispatch-recorded"]);
+  assert.equal(f.audit().at(-1).sequence, 39);
+  assert.equal(f.checks.length, 0);
+});
+
+test("an unchanged pending card gets one linked resend using the original native command ID", async t => {
+  const f = fixture(t);
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  f.state.loseReceipt = true;
+  const poller = f.createPoller();
+  await poller.check([worker]);
+  assert.deepEqual(f.checks.map(check => check.delayMs), [30_000]);
+  f.checks[0].release();
+  await settle();
+  assert.equal(f.frames.length, 1, "the first check only observes");
+  assert.deepEqual(f.checks.map(check => check.delayMs), [30_000, 90_000]);
+  f.checks[1].release();
+  await settle();
+  assert.equal(f.frames.length, 2);
+  assert.deepEqual(f.frames[1], f.frames[0], "a late first frame must retain the same T3 idempotency key");
+  const original = f.frames[0].commandId;
+  const rows = f.audit();
+  const retry = rows.at(-1).attempt;
+  assert.notEqual(retry, original);
+  assert.deepEqual(rows.map(row => [row.attempt, row.outcome]), [
+    [original, "claimed"], [original, "dispatching"], [original, "dispatch-unknown"],
+    [original, "dispatch-not-delivered"], [retry, "retry-claimed"], [retry, "dispatching"], [retry, "dispatch-unknown"],
+  ]);
+  assert.deepEqual((await f.broker.inspect({ attempt: original, claimedActor: approverThreadId })).retry,
+    { attempt: retry, outcome: "dispatch-unknown", sequence: null });
+  await f.createPoller().check([worker]);
+  assert.equal(f.frames.length, 2);
+  assert.equal(f.checks.length, 2, "a retry with no receipt must not schedule a second retry");
+});
+
+for (const [change, expected] of [
+  ["accepted", "dispatch-confirmed-late"],
+  ["denied", "dispatch-closed-late"],
+  ["closed", "dispatch-closed-late"],
+  ["new digest", "dispatch-recovery-card-changed"],
+  ["new provider session", "dispatch-recovery-card-changed"],
+  ["stopped provider session", "dispatch-recovery-card-changed"],
+  ["stopped after re-verification", "dispatch-recovery-not-sent"],
+  ["changed after re-verification", "dispatch-recovery-not-sent"],
+  ["revoked inside final claim", "dispatch-recovery-not-sent"],
+  ["unreadable environment", "dispatch-recovery-unverified"],
+]) test(`automatic recovery does not resend when the card is ${change}`, async t => {
+  const f = fixture(t);
+  const worker = hint(lanes[1]);
+  const card = projection(worker);
+  f.responses.set(worker.id, card);
+  f.state.loseReceipt = true;
+  await f.createPoller().check([worker]);
+  if (change === "accepted") card.runtimeRequests[0].decision = "accept";
+  if (change === "denied") card.runtimeRequests[0].decision = "decline";
+  if (change === "closed") card.runtimeRequests[0].status = "resolved";
+  if (change === "new digest") card.turnItems[0].title = "Review different work";
+  if (change === "new provider session") card.runtimeRequests[0].responseCapability.providerSessionId = "replacement";
+  if (change === "stopped provider session") card.providerSessions[0].status = "stopped";
+  if (change === "unreadable environment") f.state.finalEnvironment = "changed";
+  let checks = 0;
+  if (change.endsWith("after re-verification") || change === "revoked inside final claim")
+    f.state.finalProjection = () => {
+      if (++checks !== 3) return card;
+      if (change === "changed after re-verification") card.turnItems[0].title = "Changed at final check";
+      else if (change === "stopped after re-verification") card.providerSessions[0].status = "stopped";
+      else f.roles[0].approvalAuthority = 0;
+      return card;
+    };
+  f.checks[0].release();
+  await settle();
+  f.checks[1]?.release();
+  await settle();
+  assert.equal(f.frames.length, 1);
+  assert.equal(f.audit().at(-1).outcome, expected);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM prototype_approval_retries").get().n, 0);
+});
+
+test("a linked automatic resend records its own receipt and keeps the original claim", async t => {
+  const f = fixture(t);
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  f.state.loseReceipt = true;
+  await f.createPoller().check([worker]);
+  const original = f.frames[0].commandId;
+  f.checks[0].release();
+  await settle();
+  f.state.loseReceipt = false;
+  f.checks[1].release();
+  await settle();
+  const info = await f.broker.inspect({ attempt: original, claimedActor: approverThreadId });
+  assert.deepEqual(f.frames, [f.frames[0], f.frames[0]]);
+  assert.equal(info.retry.outcome, "dispatch-recorded");
+  assert.equal(info.retry.sequence, 23);
+  assert.equal(f.audit().filter(row => row.outcome === "claimed").length, 1);
+});
+
+test("stopping the broker cancels a scheduled automatic recheck and retains uncertainty", async t => {
+  const f = fixture(t);
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  f.state.loseReceipt = true;
+  await f.createPoller().check([worker]);
+  let readsAfterStop = 0;
+  f.state.finalProjection = id => {
+    readsAfterStop++;
+    return f.responses.get(id);
+  };
+  f.broker.stopAutomaticRecovery();
+  f.checks[0].release();
+  await settle();
+  assert.equal(readsAfterStop, 0);
   assert.equal(f.frames.length, 1);
   assert.deepEqual(f.audit().map(row => row.outcome), ["claimed", "dispatching", "dispatch-unknown"]);
 });
