@@ -946,12 +946,21 @@ test("scanning 205,000 names with remembered values does no locale-aware compari
   const original = String.prototype.localeCompare;
   let compares = 0;
   String.prototype.localeCompare = function (...args) { compares++; return original.apply(this, args); };
-  let result, wall;
-  try { const t0 = Date.now(); result = await scanTopLevel("/r", { ops, previous, generation: 5, maxEntries: 1000 }); wall = Date.now() - t0; }
+  let result, wall, cpu;
+  try {
+    const t0 = Date.now(), c0 = process.cpuUsage();
+    result = await scanTopLevel("/r", { ops, previous, generation: 5, maxEntries: 1000 });
+    wall = Date.now() - t0;
+    const c1 = process.cpuUsage(c0);
+    cpu = (c1.user + c1.system) / 1000;
+  }
   finally { String.prototype.localeCompare = original; }
   assert.equal(compares, 0, "the rest ordering uses attempt buckets, not a locale comparator over the whole listing");
   assert.ok(result.scanned > 0, "setup left time to measure");
-  assert.ok(wall < 8000, `205,000 names settled inside the default budget (${wall} ms)`);
+  // The 8 s budget is a soft target (README): wall time on a loaded host is not the measure of the scan's own work.
+  // CPU time is, and wall time must stay inside the 13 s watchdog (8 s budget + 5 s grace) that abandons a scan.
+  assert.ok(cpu < 8000, `205,000 names cost ${cpu} ms of CPU, inside the 8 s target`);
+  assert.ok(wall < 13_000, `and finish inside the 13 s watchdog even on a loaded host (${wall} ms wall)`);
   assert.equal(result.entries.length, 5);
 });
 
