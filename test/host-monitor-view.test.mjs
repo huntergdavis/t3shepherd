@@ -105,3 +105,11 @@ test("an entry with unreadable contents renders as a lower bound with the unread
   assert.equal(lines[0], "locked: at least 4.0 KiB (1 unreadable)");
   assert.ok(lines.some((line) => line.includes("could not be read")));
 });
+
+test("a windowed listing says it is read in parts, not that the rest is never examined", () => {
+  const monitor = base();
+  monitor.tmpTop = { ...monitor.tmpTop, partial: true, listingTruncated: true, listingCut: "time", unscannedTopLevel: 0, neverMeasured: 0 };
+  const lines = find(describeHostMonitor(monitor, { receivedAt: 0, now: 0 }), "Largest /tmp directories").lines;
+  assert.ok(lines.some((line) => line.includes("read in parts across scans")));
+  assert.ok(!lines.some((line) => line.includes("never") && line.includes("examined")));
+});

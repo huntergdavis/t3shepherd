@@ -70,7 +70,9 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
           : "Partial scan: directories marked \"at least\" are larger than one scan reads, so those sizes are lower bounds.");
       }
       if (t.entries.some((e) => e.unreadable > 0)) lines.push("Some contents could not be read, so a directory with unreadable parts is a lower bound, not an exact size.");
-      if (t.listingTruncated) lines.push("This directory has more entries than the scan lists; the rest are not examined.");
+      if (t.listingTruncated) lines.push(t.listingCut === "time" || t.listingCut === "window"
+        ? "This directory is too slow or too large to list in one scan, so it is read in parts across scans; names not reached this time keep their last measured value."
+        : "This directory has more entries than the scan lists; the rest are not examined.");
       if (t.approximate) lines.push("Very many hard links: some files may be counted more than once.");
       return lines;
     }),

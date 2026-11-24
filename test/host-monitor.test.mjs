@@ -831,3 +831,54 @@ test("the worker answers a scan of a slow-listing root within its watchdog", asy
   assert.equal(top.state, "ok");
   assert.equal(top.listingTruncated, true);
 });
+
+// Windowed root discovery: a listing too slow for one scan is covered across scans.
+const stableTail = (box, count, perName) => ({
+  lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: p === "/r/n" + (count - 1) ? 16 * 2 ** 20 : 8, directory: p === "/r", link: false }),
+  *readdir(p) { if (p === "/r") for (let i = 0; i < count; i++) { box.t += perName; yield "n" + i; } },
+});
+
+test("a stable-order tail the first listing never reaches is discovered, measured and ranked first within a few scans", async t => {
+  const box = { t: 0 };
+  const ops = stableTail(box, 12_000, 0.2); // 12,000 names at 0.2 ms each: more than one listing share (2 s of 8 s) can read
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r", now: () => box.t,
+    scan: (root, options) => scanTopLevel(root, { ...options, ops, now: () => box.t, sliceMs: 1e12 }) });
+  const seen = [];
+  for (let scan = 1; scan <= 8; scan++) {
+    await monitor.scanTmp();
+    const top = monitor.snapshot().tmpTop;
+    seen.push({ cut: top.listingCut, first: top.entries[0].name });
+    assert.equal(top.state, "ok");
+    assert.equal(top.partial, true, `scan ${scan}: reported partial while discovery is windowed`);
+  }
+  assert.equal(seen[0].cut, "time");
+  assert.ok(seen.slice(1, 3).some((s) => s.first === "n11999"), `the 8 GiB tail entry shows by scan 3: ${JSON.stringify(seen)}`);
+  assert.equal(seen[7].first, "n11999", "and stays on top across later windows (carried, not forgotten)");
+});
+
+test("windowed discovery covers a listing in order, wraps, and counts skipping as bounded work", async () => {
+  const box = { t: 0 };
+  const ops = stableTail(box, 100, 1);
+  const opts = { ops, now: () => box.t, maxMs: 240, sliceMs: 1e12 }; // 60 ms of discovery, up to 120 ms of skipping
+  let state = { listingCursor: 0, cycleScans: 1 }, previous = new Map(), covered = new Set(), wrapped = 0, last = 0;
+  for (let scan = 1; scan <= 30 && !wrapped; scan++) {
+    const r = await scanTopLevel("/r", { ...opts, ...state, previous, generation: scan, top: 200 });
+    assert.ok(r.listingCursor === 0 || r.listingCursor > last, `scan ${scan}: the cursor advances (${last} -> ${r.listingCursor})`);
+    last = r.listingCursor;
+    for (const [name, value] of r.memory) if (value.scan === scan) covered.add(name);
+    previous = r.memory; state = { listingCursor: r.listingCursor, cycleScans: r.cycleScans };
+    if (r.listingCursor === 0) wrapped = scan;
+  }
+  assert.ok(wrapped > 1, "it wraps to the front after covering the end");
+  assert.equal(covered.size, 100, "every name was measured at least once within one cycle");
+  const stuck = await scanTopLevel("/r", { ...opts, maxMs: 40, listingCursor: 90 });
+  assert.equal(stuck.listingCursor, 0, "a window it cannot reach restarts from the front instead of repeating");
+});
+
+test("names deleted while windowed are forgotten once they are older than the cycle plus retention", async () => {
+  const box = { t: 0 };
+  const previous = new Map([["gone", { bytes: 9, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null }]]);
+  const opts = { ops: stableTail(box, 100, 1), now: () => box.t, maxMs: 40, sliceMs: 1e12, previous };
+  assert.equal((await scanTopLevel("/r", { ...opts, generation: 2, cycleScans: 3 })).memory.has("gone"), true);
+  assert.equal((await scanTopLevel("/r", { ...opts, generation: 1 + RETAIN_SCANS + 3, cycleScans: 3 })).memory.has("gone"), false);
+});
