@@ -18,6 +18,20 @@ const repeatReadbackMs = 90_000;
 const readbackBatchLimit = 4;
 const laneDiagnosticLimit = 64;
 const readbacks = Symbol("receipt read-back");
+const sweepIntervalMs = 120_000;
+const sweepWindowMs = 6 * 60 * 60_000;
+
+const eligibleLane = thread => active(thread) && !thread.delegatedFrom &&
+  thread.lineage?.relationshipToParent !== "subagent" && !thread.lineage?.sideChat;
+
+function backgroundProgress(view, run, shell) {
+  if (shell?.latestRunId === run.id && shell.latestRunBackgroundWake) return true;
+  const messages = view.messages ?? [];
+  const start = messages.find(message => message.id === run.userMessageId && message.threadId === run.threadId);
+  return start?.delegatedCompletion == null && start?.notification?.outcome === "updated" &&
+    ["background_task", "command", "monitor"].includes(start.notification.source?.kind) &&
+    !messages.some(message => message.threadId === run.threadId && message.runId === run.id && message.createdBy === "user");
+}
 
 function destination(roles, project, source, refuse = () => null) {
   const workers = roles.filter(role => role.thread === source);
@@ -51,14 +65,16 @@ function resultPointer(projection, { project, source, run }) {
 
 const projection = threadId => ({ tag: "orchestration.getThreadProjection", payload: { threadId } });
 const messageText = (item, result) => [
-  "A registered lane run completed. Inspect its result before deciding whether the assignment is complete.",
+  item.sweep_status
+    ? "A registered lane run " + item.sweep_status + ". Inspect the run before deciding whether the assignment is complete."
+    : "A registered lane run completed. Inspect its result before deciding whether the assignment is complete.",
   "Project ID " + JSON.stringify(item.project),
   "Lane " + `t3-thread://v2/${item.environment}/${item.source}`,
   "Run ID " + JSON.stringify(item.run),
-  "Result message ID " + JSON.stringify(result),
+  ...(item.sweep_status ? [] : ["Result message ID " + JSON.stringify(result)]),
 ].join("\n");
 
-export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles, log = console.error }) {
+export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles, log = console.error, now = Date.now }) {
   if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
     throw new Error("Completion wake requires an exact environment and project scope.");
   const store = candidateStore(db);
@@ -66,6 +82,14 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   db.exec(`CREATE TABLE IF NOT EXISTS completion_shell_observations (
     command_id TEXT PRIMARY KEY,
     result_message TEXT
+  );
+  CREATE TABLE IF NOT EXISTS completion_shell_sweep_start (
+    environment TEXT PRIMARY KEY,
+    started_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS completion_shell_swept (
+    command_id TEXT PRIMARY KEY,
+    sweep_status TEXT NOT NULL CHECK(sweep_status IN ('completed', 'failed'))
   );
   CREATE TABLE IF NOT EXISTS completion_shell_readbacks (
     command_id TEXT PRIMARY KEY,
@@ -88,15 +112,21 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     BEGIN
       DELETE FROM completion_shell_readbacks WHERE command_id = NEW.command_id;
     END`);
+  db.prepare("INSERT OR IGNORE INTO completion_shell_sweep_start VALUES (?, ?)").run(environment, now());
+  const firstStart = db.prepare("SELECT started_at FROM completion_shell_sweep_start WHERE environment=?").get(environment).started_at;
+  const existing = db.prepare("SELECT 1 FROM completion_candidates WHERE environment=? AND project=? AND source=? AND run=?");
+  const swept = db.prepare("INSERT INTO completion_shell_swept VALUES (?, ?)");
   const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
-  const list = db.prepare(`SELECT c.*, c.rowid AS observation_order
+  const list = db.prepare(`SELECT c.*, s.sweep_status, c.rowid AS observation_order
     FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
+    LEFT JOIN completion_shell_swept s USING (command_id)
     WHERE c.environment = ? AND c.validated = 1 AND c.status = 'pending'
       AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
-  const due = db.prepare(`SELECT c.*, c.rowid AS observation_order
+  const due = db.prepare(`SELECT c.*, s.sweep_status, c.rowid AS observation_order
     FROM completion_shell_readbacks r JOIN completion_candidates c USING (command_id)
+    LEFT JOIN completion_shell_swept s USING (command_id)
     WHERE c.environment = ? AND c.validated = 1 AND c.status = 'uncertain'
       AND r.attempts < 2 AND r.due_at <= ?
     ORDER BY r.due_at, c.rowid LIMIT ${readbackBatchLimit}`);
@@ -117,7 +147,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     else count("drop.lane-diagnostic-overflow");
     return null;
   }
-  let lastSequence = null, controller = new AbortController(), flight, retryTimer;
+  let lastSequence = null, controller = new AbortController(), flight, retryTimer, sweepFlight;
 
   function reset() {
     controller.abort();
@@ -214,6 +244,76 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     }
   }
 
+  function recentTerminal(view, run, item) {
+    const finished = Date.parse(run.completedAt), current = now();
+    return eligibleLane(view?.thread) && view.thread.id === item.source && view.thread.projectId === item.project &&
+      id(run.id) && run.threadId === item.source && ["completed", "failed"].includes(run.status) &&
+      run.delegatedTaskId == null && finished > firstStart && finished >= current - sweepWindowMs &&
+      finished <= current && !backgroundProgress(view, run, threads.get(item.source));
+  }
+
+  function saveSwept(item, view, signal) {
+    if (!bound(item, signal) || !eligibleLane(threads.get(item.source))) return 0;
+    const runs = view?.runs ?? [];
+    const unique = new Map();
+    for (const run of runs) unique.set(run.id, unique.has(run.id) ? null : run);
+    const candidates = [...unique.values()].filter(run => run && recentTerminal(view, run, item) &&
+      !existing.get(environment, item.project, item.source, run.id));
+    if (!candidates.length) return 0;
+    return withRoles(environment, roles => {
+      if (destination(roles, item.project, item.source) !== item.coordinator) return 0;
+      let saved = 0;
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const run of candidates) {
+          if (existing.get(environment, item.project, item.source, run.id)) continue;
+          const candidate = store.observe({ ...item, run: run.id, status: run.status }, { ...item, run: run.id });
+          if (!candidate) continue;
+          observe.run(candidate.command_id);
+          swept.run(candidate.command_id, run.status);
+          saved++;
+        }
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* preserve the original error */ }
+        throw error;
+      }
+      return saved;
+    });
+  }
+
+  async function sweepRuns(signal) {
+    const total = { lanes: 0, candidates: 0, unavailable: 0 };
+    try {
+      const roles = readRoles(environment);
+      const lanes = new Set(roles.filter(binding => isWorkerRole(binding.role)).map(binding => binding.thread));
+      for (const source of lanes) {
+        if (signal.aborted) break;
+        const thread = threads.get(source);
+        if (!linkPart(source) || !eligibleLane(thread) || !allowedProjects.has(thread.projectId)) continue;
+        const project = thread.projectId;
+        const item = { environment, project, source, coordinator: destination(roles, project, source) };
+        if (!item.coordinator || !bound(item, signal)) continue;
+        total.lanes++;
+        try {
+          const [view] = await exchange(environment, [projection(source)], signal);
+          const saved = saveSwept(item, view, signal);
+          total.candidates += saved;
+          if (saved) {
+            queue.add(source);
+            void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+          }
+        } catch {
+          if (!signal.aborted) total.unavailable++;
+        }
+      }
+    } catch {
+      if (!signal.aborted) total.unavailable++;
+    } finally {
+      log("Completion wake sweep " + JSON.stringify({ ...total, interrupted: signal.aborted }));
+    }
+  }
+
   async function examine(item, signal) {
     if (!bound(item, signal) || destination(readRoles(environment), item.project, item.source) !== item.coordinator)
       return count("defer.delivery-scope");
@@ -229,6 +329,12 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     const source = {
       ...projection(item.source),
       validate(view) {
+        if (item.sweep_status) {
+          const [run, extra] = byId(view?.runs, item.run);
+          if (!run || extra || run.status !== item.sweep_status || !recentTerminal(view, run, item))
+            throw new Error("Completion sweep run no longer eligible.");
+          return;
+        }
         const verified = resultPointer(view, item);
         if (!verified) {
           count("defer.result-unavailable");
@@ -250,7 +356,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         };
       },
       onSendAttempt() {
-        if (!result || !bound(item, signal) || !withRoles(environment, roles =>
+        if ((!result && !item.sweep_status) || !bound(item, signal) ||
+            (item.sweep_status && !eligibleLane(threads.get(item.source))) || !withRoles(environment, roles =>
           destination(roles, item.project, item.source) === item.coordinator && store.claim(item, item))) {
           count("defer.final-scope-or-claim");
           throw new Error("Completion is no longer eligible for a send.");
@@ -265,7 +372,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     const now = Date.now();
     if (!reserveReadback.run(now + repeatReadbackMs, item.command_id, now).changes) return;
     const result = getResult.get(item.command_id)?.result_message;
-    if (!result || !bound(item, signal) ||
+    if ((!result && !item.sweep_status) || !bound(item, signal) ||
         destination(readRoles(environment), item.project, item.source) !== item.coordinator)
       return count("defer.read-back-scope");
     const [view] = await exchange(environment, [projection(item.coordinator)], signal);
@@ -331,7 +438,11 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       if (staged.size) log("Completion wake stopped with uncommitted observations.");
       staged.clear();
     },
-    idle: () => flight,
+    async idle() { await sweepFlight; await flight; },
+    sweep() {
+      if (lastSequence === null) return Promise.resolve();
+      return sweepFlight ??= sweepRuns(controller.signal).finally(() => { sweepFlight = null; });
+    },
     report() {
       if (laneDiagnostics.size) {
         log("Completion wake lane drops " + JSON.stringify([...laneDiagnostics.values()]));
@@ -409,7 +520,7 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
   while (!signal.aborted) {
     const stream = new AbortController();
     const abort = AbortSignal.any([signal, stream.signal]);
-    let safety;
+    let safety, sweepTimer;
     const checkOutbox = promise => {
       void promise.catch(() => log("Completion wake could not read its outbox."));
     };
@@ -427,6 +538,8 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
         if (baseline) {
           backoff = 1000;
           clearInterval(safety);
+          clearInterval(sweepTimer);
+          sweepTimer = setInterval(() => checkOutbox(wake.sweep()), sweepIntervalMs);
           safety = setInterval(() => {
             wake.report();
             checkOutbox(wake.recheck());
@@ -435,12 +548,16 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
         // Updates are consumed synchronously before network work begins.
         // A later removal or reset can still fence a held send.
         checkOutbox(wake.ingest(items));
-        if (baseline) wake.report();
+        if (baseline) {
+          checkOutbox(wake.sweep());
+          wake.report();
+        }
       }, abort);
     } catch (error) {
       if (!abort.aborted) log(`Completion wake shell unavailable (${t3SocketFailureKind(error)}).`);
     } finally {
       clearInterval(safety);
+      clearInterval(sweepTimer);
       clearInterval(receiptCheck);
       wake.reset();
     }

@@ -40,6 +40,7 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
   const control = {};
   const wake = (connection = db) => createCompletionWake({
     db: connection, environment, allowedProjects: new Set([project]),
+    now: () => control.now ?? Date.now(),
     readRoles: () => control.readRoles ? control.readRoles() : roles,
     withRoles: (_env, commit) => commit(roles), log: message => logs.push(message),
     async exchange(env, requests, signal) {
@@ -321,14 +322,16 @@ test("one long-lived scoped shell socket triggers one native queue message on a 
   });
   try {
     await settle();
-    assert.equal(sockets.length, 1);
-    sockets[0].items(update(worker("completed")));
     await w.idle();
     assert.equal(sockets.length, 2);
+    assert.deepEqual(sockets[1].frames.map(frame => frame.tag), ["server.getConfig", "orchestration.getThreadProjection"]);
+    sockets[0].items(update(worker("completed")));
+    await w.idle();
+    assert.equal(sockets.length, 3);
     assert.deepEqual(sockets[0].frames.map(frame => frame.tag), ["server.getConfig", "orchestration.subscribeShell"]);
-    assert.deepEqual(sockets[1].frames.map(frame => frame.tag), ["server.getConfig",
+    assert.deepEqual(sockets[2].frames.map(frame => frame.tag), ["server.getConfig",
       "orchestration.getThreadProjection", "orchestration.getThreadProjection", "orchestration.dispatchCommand"]);
-    const { payload } = sockets[1].frames.at(-1);
+    const { payload } = sockets[2].frames.at(-1);
     assert.equal(payload.threadId, "coordinator");
     assert.equal(payload.type, "message.dispatch");
     assert.equal(f.rows()[0].status, "accepted");
@@ -610,4 +613,134 @@ test("legacy uncertain rows receive no new dispatch or automatic read-back", asy
   assert.deepEqual(f.reads, before);
   assert.equal(f.sent.length, 1);
   assert.equal(f.rows()[0].status, "uncertain");
+});
+
+const sweepStart = Date.parse("2026-11-24T00:00:00Z");
+const terminalRun = (id, status = "completed", finished = sweepStart + 60_000) => ({
+  id, threadId: "worker", status, completedAt: new Date(finished).toISOString(),
+});
+
+test("startup sweep recovers an offline completion and a failed run after the persisted start", async t => {
+  const directory = mkdtempSync(join(process.cwd(), ".completion-sweep-fixture-"));
+  const path = join(directory, "outbox.db");
+  const first = new DatabaseSync(path);
+  const reopened = new DatabaseSync(path);
+  const f = fixture(t, reopened);
+  t.after(() => {
+    first.close();
+    reopened.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  f.control.now = sweepStart - 7 * 60 * 60_000;
+  f.wake(first).stop();
+  f.control.now = sweepStart + 120_000;
+  f.views.get("worker").runs = [
+    terminalRun("outside-window", "completed", sweepStart - 6.5 * 60 * 60_000),
+    terminalRun("before-first-start", "completed", sweepStart - 7.5 * 60 * 60_000),
+    terminalRun(run), terminalRun("failed-offline", "failed"),
+  ];
+  f.views.get("worker").messages = [];
+  const wake = f.wake();
+  const stop = new AbortController();
+  const task = followCompletionShell({ wake, signal: stop.signal,
+    subscribe(receive, signal) {
+      receive(snapshot([worker("completed"), coordinator], 8));
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  try {
+    await wake.idle();
+    assert.deepEqual(f.rows().map(row => [row.run, row.status]), [[run, "accepted"], ["failed-offline", "accepted"]]);
+    assert.match(f.sent[1].text, /run failed/);
+    assert.match(f.sent[1].text, /Run ID "failed-offline"/);
+    assert.equal(f.sent[0].commandId, f.sent[0].messageId);
+    assert.ok(f.logs.some(line => /Completion wake sweep .*"candidates":2/.test(line)));
+  } finally {
+    stop.abort();
+    await task;
+  }
+});
+
+test("two-minute sweep wakes a retained completed run obscured by a newer shell run", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const f = fixture(t);
+  t.after(() => f.db.close());
+  f.control.now = sweepStart;
+  const wake = f.wake(), stop = new AbortController();
+  let receive;
+  const task = followCompletionShell({ wake, signal: stop.signal,
+    subscribe(update, signal) {
+      receive = update;
+      receive(snapshot([worker("running"), coordinator]));
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  try {
+    await wake.idle();
+    f.control.now += 120_000;
+    f.views.get("worker").runs = [terminalRun(run), terminalRun("follow-up", "running")];
+    receive(update(worker("running", { latestRunId: "follow-up" }), 4));
+    await wake.idle();
+    t.mock.timers.tick(119_999);
+    assert.deepEqual(f.sent, []);
+    t.mock.timers.tick(1);
+    await wake.idle();
+    assert.deepEqual(f.rows().map(row => row.run), [run]);
+    assert.match(f.sent[0].text, /Run ID "run:worker:1"/);
+  } finally {
+    stop.abort();
+    await task;
+  }
+});
+
+for (const lostReceipt of [false, true]) {
+  test(`sweep does not dispatch a second wake after a live ${lostReceipt ? "uncertain claim" : "wake"}`, async t => {
+    const f = fixture(t);
+    t.after(() => f.db.close());
+    f.control.now = sweepStart;
+    const wake = f.wake();
+    await start(wake);
+    f.control.now += 120_000;
+    f.views.get("worker").runs = [terminalRun(run)];
+    if (lostReceipt) f.control.onSend = () => { throw new Error("fixture lost receipt"); };
+    await wake.ingest(update(worker("completed")));
+    assert.equal(f.sent.length, 1);
+    await wake.sweep();
+    await wake.idle();
+    assert.equal(f.sent.length, 1);
+    assert.deepEqual(f.rows().map(row => row.status), [lostReceipt ? "uncertain" : "accepted"]);
+  });
+}
+
+test("sweep skips unbound lanes and the coordinator", async t => {
+  const f = fixture(t);
+  t.after(() => f.db.close());
+  f.control.now = sweepStart;
+  const wake = f.wake();
+  f.roles.shift();
+  await start(wake);
+  f.control.now += 120_000;
+  f.views.get("worker").runs = [terminalRun(run)];
+  await wake.sweep();
+  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.rows(), []);
+  assert.deepEqual(f.sent, []);
+});
+
+test("sweep never admits a run completed within six hours but at or before first startup", async t => {
+  const f = fixture(t);
+  t.after(() => f.db.close());
+  f.control.now = sweepStart;
+  const wake = f.wake();
+  await start(wake);
+  f.control.now += 120_000;
+  f.views.get("worker").runs = [
+    terminalRun("before", "completed", sweepStart - 1),
+    terminalRun("equal", "failed", sweepStart),
+    terminalRun("after", "completed", sweepStart + 1),
+  ];
+  await wake.sweep();
+  await wake.idle();
+  assert.deepEqual(f.rows().map(row => row.run), ["after"]);
+  assert.equal(f.sent.length, 1);
 });
