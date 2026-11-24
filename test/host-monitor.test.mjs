@@ -944,3 +944,35 @@ test("scanning 205,000 names with remembered values does no locale-aware compari
   assert.ok(wall < 8000, `205,000 names settled inside the default budget (${wall} ms)`);
   assert.equal(result.entries.length, 5);
 });
+
+// Regression for the cross-wrap starvation: maxEntries=1 measures one name per scan out of a larger window.
+test("through the actual monitor, 100 stable files at 1 ms/name with maxEntries=1 are all measured within bounded generations, wrap after wrap", async t => {
+  const box = { t: 0 };
+  const session = {};
+  const measuredAt = new Map();
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r", now: () => box.t,
+    scan: async (root, options) => {
+      const result = await scanTopLevel(root, { ...options, session, ops: stableTail(box, 100, 1), now: () => box.t, sliceMs: 1e12, maxMs: 8, maxEntries: 1 });
+      for (const [name, value] of result.memory) if (value.scan === options.generation) measuredAt.set(name, [...(measuredAt.get(name) ?? []), options.generation]);
+      return result;
+    } });
+  for (let generation = 1; generation <= 340; generation++) await monitor.scanTmp();
+  assert.equal(measuredAt.size, 100, `distinct measured names after 340 generations: ${measuredAt.size}`);
+  const gaps = [...measuredAt.values()].flatMap((gens) => gens.slice(1).map((g, i) => g - gens[i]));
+  assert.ok(Math.max(...gaps) <= 250, `every name is re-measured within bounded generations (max gap ${Math.max(...gaps)})`);
+  assert.ok([...measuredAt.values()].every((gens) => gens.length >= 2), "every name measured on more than one wrap");
+});
+
+test("many consecutive scanInWorker calls add no per-scan listeners to the reused worker", async t => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hm-listen-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "a"), "x");
+  const warnings = [];
+  const onWarning = (w) => warnings.push(w.name);
+  process.on("warning", onWarning);
+  t.after(() => process.off("warning", onWarning));
+  let previous = new Map();
+  for (let generation = 1; generation <= 25; generation++) previous = (await scanInWorker(root, { generation, previous })).memory;
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(warnings.filter((name) => name === "MaxListenersExceededWarning"), []);
+});
