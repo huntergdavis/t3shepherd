@@ -425,4 +425,19 @@ describe("hook command line", () => {
     const calls = JSON.parse(readFileSync(stateFile, "utf8")).calls;
     assert.ok(calls.every(c => c.some(a => a.startsWith(`repos/${POOL}/`))));
   });
+
+  test("scripts/status-label.mjs merged-from-broker reads the broker result on stdin, as the broker and deploy wiring will pipe it", async () => {
+    const state = freshState();
+    Object.assign(state.repos[POOL].pulls[0], { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1" });
+    const stateFile = join(dir, "e2e-broker.json");
+    writeFileSync(stateFile, JSON.stringify(state));
+    const env = { ...process.env, GH_BIN: join(root, "test/fixtures/fake-gh-cli.mjs"), FAKE_GH_STATE: stateFile, DESK_DATA: join(dir, "desk") };
+    const child = execFile("node", ["--no-warnings", join(root, "scripts/status-label.mjs"), "merged-from-broker", "--no-board"], { env });
+    child.stdin.end(`${JSON.stringify({ ok: true, outcome: "merged", repo: POOL, pr: 20, head: sha("d"), mergeSha: sha("1") })}\n`);
+    const out = await new Promise((resolve, reject) => { let text = ""; child.stdout.on("data", d => { text += d; }); child.on("error", reject); child.on("close", code => resolve({ code, text })); });
+    assert.equal(out.code, 0);
+    assert.deepEqual(JSON.parse(out.text).results.map(r => r.number), [1, 20]);
+    const after = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.deepEqual(after.repos[POOL].issues.find(i => i.number === 1).labels.map(l => l.name), ["ready-to-deploy"]);
+  });
 });
