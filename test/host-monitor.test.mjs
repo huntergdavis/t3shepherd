@@ -4,7 +4,7 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, wr
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  createHostMonitor, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanInWorker, scanTopLevel, STALE_AFTER_MS,
+  createHostMonitor, MAX_TOP_LEVEL, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanInWorker, scanTopLevel, STALE_AFTER_MS,
   TMP_FIRST_SCAN_DELAY_MS, TMP_SCAN_INTERVAL_MS, TMP_STALE_AFTER_MS,
 } from "../lib/host-monitor.mjs";
 
@@ -505,4 +505,34 @@ test("uniformly sized directories have no refresh-first set, so none can crowd o
   const measuredNow = [...second.memory].filter(([, v]) => v.scan === 2).map(([n]) => n);
   assert.equal(measuredNow.length, 4, "the whole budget went to the least recently measured, not to a fixed favourite set");
   assert.ok(!measuredNow.every((name) => ["d0", "d1"].includes(name)));
+});
+
+// --- Very many first-level names: memory is bounded by the listing cap and the tail is not starved ---
+const manyNames = (count) => ({
+  lstat(p) { return { dev: 1, ino: p, nlink: 1, blocks: p === "/r" ? 0 : 8, directory: p === "/r", link: false }; },
+  *readdir(p) { if (p === "/r") for (let i = 0; i < count; i++) yield "n" + String(i).padStart(7, "0"); },
+});
+
+test("150,000 first-level names: every one is reached by rotation, none evicted, and nothing overflows the stack", async () => {
+  const ops = manyNames(150_000);
+  let memory = new Map();
+  const reached = new Set();
+  for (let generation = 1; generation <= 6; generation++) {
+    const result = await scanTopLevel("/r", { ops, previous: memory, generation, maxEntries: 30_000, now: () => 0 });
+    memory = result.memory;
+    for (const [name, value] of memory) if (value.scan === generation) reached.add(name);
+    assert.equal(memory.size, Math.min(150_000, generation * 30_000), `scan ${generation}: every measured name is still remembered (none evicted to re-enter as never-measured)`);
+    assert.equal(result.neverMeasured, 150_000 - memory.size);
+    assert.equal(result.topLevelTotal, 150_000);
+    assert.equal(result.listingTruncated, false);
+  }
+  assert.equal(reached.size, 150_000, "after ceil(150k / 30k) + 1 scans the alphabetical tail has been measured as well");
+});
+
+test("a directory listing past the cap is cut, said so, and the cap bounds what is remembered", async () => {
+  const result = await scanTopLevel("/r", { ops: manyNames(MAX_TOP_LEVEL + 5), maxEntries: 10, now: () => 0 });
+  assert.equal(result.listingTruncated, true);
+  assert.equal(result.partial, true);
+  assert.equal(result.topLevelTotal, MAX_TOP_LEVEL);
+  assert.ok(result.memory.size <= MAX_TOP_LEVEL);
 });

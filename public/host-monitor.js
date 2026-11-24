@@ -69,6 +69,7 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
           ? `Partial scan: sizes are lower bounds; ${t.unscannedTopLevel ?? 0}${total} top-level entries were not reached this time${never}.`
           : "Partial scan: directories marked \"at least\" are larger than one scan reads, so those sizes are lower bounds.");
       }
+      if (t.listingTruncated) lines.push("This directory has more entries than the scan lists; the rest are not examined.");
       if (t.approximate) lines.push("Very many hard links: some files may be counted more than once.");
       return lines;
     }),

@@ -83,6 +83,11 @@ test("when every entry was reached but some were cut short, the note says which 
   assert.doesNotMatch(note, /not reached/);
 });
 
+test("a listing past the scan's cap is reported", () => {
+  const items = describeHostMonitor(base({ tmpTop: { ...base().tmpTop, partial: true, listingTruncated: true, unscannedTopLevel: 1, topLevelTotal: 200000 } }), { receivedAt: 1, now: 1 });
+  assert.ok(find(items, "Largest /tmp directories").lines.includes("This directory has more entries than the scan lists; the rest are not examined."));
+});
+
 test("a desk that reports no monitor is shown as unavailable, never as healthy", () => {
   for (const missing of [undefined, null, "x"]) {
     const [only, ...rest] = describeHostMonitor(missing);
