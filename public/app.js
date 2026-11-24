@@ -743,7 +743,9 @@ const viewLabels = {
   inbox: "Inbox", questions: "Questions", projects: "Projects",
   workspace: "Workspace", memory: "Memory", play: "Play",
 };
-const views = ["questions", "projects", "workspace", "play"];
+// Questions is retired as an owner surface (docs/decisions/2026-11-23-retire-questions-view.md): no tab and no
+// badge. The #questions route stays for audit, reached from the "Questions audit" link beside Memory.
+const views = ["projects", "workspace", "play"];
 const tag = (name, text = "", cls = "") =>
   Object.assign(document.createElement(name), {
     textContent: text,
@@ -874,14 +876,15 @@ function input(label, type = "text") {
 function navBar(view) {
   nav?.replaceChildren(
     ...views.map((key) => {
-      const a = link(
-          viewLabels[key] + (key === "questions" && state ? " (" + countLabel() + ")" : ""),
-          h(key),
-        );
-      if ((view === "inbox" || view === "memory" ? "projects" : view) === key) a.setAttribute("aria-current", "page");
+      const a = link(viewLabels[key], h(key));
+      // Inbox, Memory and the Questions audit are sub-views of Projects, so Projects stays marked.
+      if ((view === "inbox" || view === "memory" || view === "questions" ? "projects" : view) === key) a.setAttribute("aria-current", "page");
       return a;
     }),
   );
+  // Not shown to anyone: the settled count is kept as a diagnostic attribute so the count reconciliation, which still
+  // decides each thread's "Answer questions" link, stays observable by tests. No badge is rendered.
+  if (nav) { if (state) nav.dataset.questionsCount = countLabel(); else delete nav.dataset.questionsCount; }
 }
 function compose(thread) {
   const generation = version, environmentId = state.env.environmentId;
@@ -2147,7 +2150,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(threadLink);
 }
 function globalProjectLinks() {
-  return [link("Memory — all projects", h("memory")), link("All threads", h("inbox"))];
+  return [link("Memory — all projects", h("memory")), link("Questions audit", h("questions")), link("All threads", h("inbox"))];
 }
 
 // Preserve accordion choices while live shell snapshots redraw the page.
