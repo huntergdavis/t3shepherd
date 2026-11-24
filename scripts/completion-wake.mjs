@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+import { mkdirSync, readFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
+import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
+import { t3SocketRequests } from "../lib/t3-socket.mjs";
+
+// A separately scoped operator session is supplied by private FD, never by argv.
+const [environment, ...projectIds] = process.argv.slice(2);
+const desk = process.env.DESK_DATA;
+if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
+  console.error("Usage: DESK_DATA=/approved/desk node scripts/completion-wake.mjs ENVIRONMENT PROJECT [...] (scoped bearer on FD 3)");
+  process.exitCode = 1;
+} else {
+  try {
+    const bearerToken = readFileSync(3, "utf8").trim();
+    if (!bearerToken || /[\s\u0000]/.test(bearerToken)) throw new Error("Invalid session.");
+    const registry = approvalRoleRegistry(join(desk, "roles.db"));
+    registry.readRoles(environment);
+    process.umask(0o077);
+    const directory = join(desk, "completion-wake");
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(directory, "outbox.db"));
+    const stop = new AbortController();
+    const shutdown = () => stop.abort();
+    const local = new URL("http://127.0.0.1:3773");
+    const send = (env, requests, signal, timeoutMs) => t3SocketRequests(local, undefined, env,
+      requests, { bearerToken, signal, timeoutMs });
+    try {
+      const wake = createCompletionWake({ db, environment, allowedProjects: new Set(projectIds),
+        readRoles: registry.readRoles, withRoles: registry.withClaimRoles,
+        exchange: (env, requests, signal) => send(env, requests, signal, 15_000),
+      });
+      process.once("SIGTERM", shutdown);
+      process.once("SIGINT", shutdown);
+      await followCompletionShell({ wake, signal: stop.signal, subscribe: (onShellItems, signal) =>
+        send(environment, [{ tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems }],
+          signal, 30_000),
+      });
+    } finally {
+      process.off("SIGTERM", shutdown);
+      process.off("SIGINT", shutdown);
+      db.close();
+    }
+  } catch {
+    console.error("Completion wake could not start or stopped unexpectedly.");
+    process.exitCode = 1;
+  }
+}
