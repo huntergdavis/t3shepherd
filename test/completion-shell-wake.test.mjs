@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settle } from "node:timers/promises";
 import test from "node:test";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
+import { finishedBuilds, validateEventSources } from "../completion-events.mjs";
 import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 
 const environment = "fixture";
@@ -39,7 +41,8 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
   const sent = [], reads = [], logs = [];
   const control = {};
   const wake = (connection = db) => createCompletionWake({
-    db: connection, environment, allowedProjects: new Set([project]),
+    db: connection, environment, allowedProjects: control.projects ?? new Set([project]),
+    eventSources: control.eventSources,
     now: () => control.now ?? Date.now(),
     readRoles: () => control.readRoles ? control.readRoles() : roles,
     withRoles: (_env, commit) => commit(roles), log: message => logs.push(message),
@@ -133,7 +136,7 @@ for (const change of ["wrong project projection", "ambiguous registration", "rol
 
 test("pending result and destination are rechecked after a new snapshot and competing database consumers send once", async t => {
   // Keep scratch outside /tmp and open the same file on separate connections.
-  const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-fixture-"));
   const db1 = new DatabaseSync(join(directory, "outbox.db"));
   const db2 = new DatabaseSync(join(directory, "outbox.db"));
   t.after(() => {
@@ -164,7 +167,7 @@ test("pending result and destination are rechecked after a new snapshot and comp
 });
 
 test("delayed receipt checks survive reopening the outbox and require an exact recipient message", async t => {
-  const directory = mkdtempSync(join(process.cwd(), ".completion-readback-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-readback-fixture-"));
   const path = join(directory, "outbox.db");
   const firstDb = new DatabaseSync(path), reopenedDb = new DatabaseSync(path);
   const f = fixture(t, firstDb);
@@ -345,7 +348,7 @@ test("one long-lived scoped shell socket triggers one native queue message on a 
 for (const fault of ["outbox locked", "roles unavailable", "roles revoked before retry", "roles remain unavailable"]) {
   test(`an observed completion is retained fail-closed while ${fault}`, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+    const directory = mkdtempSync(join(tmpdir(), "completion-fixture-"));
     const path = join(directory, "outbox.db");
     const db = new DatabaseSync(path), other = new DatabaseSync(path);
     const f = fixture(t, db);
@@ -390,7 +393,7 @@ for (const fault of ["outbox locked", "roles unavailable", "roles revoked before
 
 test("a fresh snapshot preserves observed completion order during outbox contention", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-fixture-"));
   const path = join(directory, "outbox.db");
   const db = new DatabaseSync(path), other = new DatabaseSync(path);
   const f = fixture(t, db);
@@ -621,7 +624,7 @@ const terminalRun = (id, status = "completed", finished = sweepStart + 60_000) =
 });
 
 test("startup sweep recovers an offline completion and a failed run after the persisted start", async t => {
-  const directory = mkdtempSync(join(process.cwd(), ".completion-sweep-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-sweep-fixture-"));
   const path = join(directory, "outbox.db");
   const first = new DatabaseSync(path);
   const reopened = new DatabaseSync(path);
@@ -743,4 +746,201 @@ test("sweep never admits a run completed within six hours but at or before first
   await wake.idle();
   assert.deepEqual(f.rows().map(row => row.run), ["after"]);
   assert.equal(f.sent.length, 1);
+});
+
+const repo = "example/widget";
+const prefix = "issue118-build-";
+const headA = "a".repeat(40);
+const headB = "b".repeat(40);
+const invocation = "c".repeat(32);
+const completedBuild = `Id=${prefix}check.service
+ActiveState=active
+SubState=exited
+InvocationID=${invocation}
+Result=exit-code
+ExecMainStartTimestampMonotonic=100
+ExecMainExitTimestampMonotonic=200
+ExecMainCode=1
+ExecMainStatus=2`;
+
+function events(t, db) {
+  const f = fixture(t, db);
+  f.control.now = Date.parse(time);
+  let view = [worker("waiting", { pendingRuntimeRequest: { id: "fixture%253A/a" } }), coordinator];
+  let head = headA, ci = "in_progress", build = "";
+  const projection = f.views.get("worker");
+  Object.assign(projection, {
+    runtimeRequests: [{
+      id: view[0].pendingRuntimeRequest.id, kind: "command", status: "pending",
+      createdAt: new Date(f.control.now - 180_000).toISOString(), prompt: "Never put this in a notice.",
+    }],
+  });
+  const reads = [], decisions = new Set();
+  f.control.eventSources = {
+    repos: [{ project, repo }], units: [{ project, prefix }],
+    wasDecided: (_env, _project, _thread, request) => decisions.has(request),
+    readers: {
+      async github(endpoint) {
+        reads.push(endpoint);
+        if (endpoint.includes("/pulls?")) return [{ number: 6, state: "open", head: { sha: head } }];
+        assert.match(endpoint, new RegExp(head));
+        return { total_count: 1, check_suites: [{ head_sha: head, status: ci, conclusion: "failure" }] };
+      },
+      async units(configuredPrefix) { reads.push(configuredPrefix); return build; },
+    },
+  };
+  async function sweep(wake) { await wake.sweep(); await wake.idle(); }
+  return { ...f, reads, decisions, projection,
+    start: async wake => wake.ingest(snapshot(view)),
+    sweep, change: options => {
+      if (options.head) head = options.head;
+      if (options.ci) ci = options.ci;
+      if (options.build != null) build = options.build;
+      if (options.view) view = options.view;
+    },
+  };
+}
+
+test("a bound undecided approval wakes only after three minutes with its exact request identity", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.projection.runtimeRequests.push(
+    { ...f.projection.runtimeRequests[0], id: "previous-decision", createdAt: "2026-11-23T11:55:00Z" },
+    { ...f.projection.runtimeRequests[0], id: "owner-denied", decision: "decline", createdAt: "2026-11-23T11:55:00Z" },
+    { ...f.projection.runtimeRequests[0], id: "user-input", kind: "user_input", createdAt: "2026-11-23T11:55:00Z" },
+  );
+  f.decisions.add("previous-decision");
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, [], "the threshold is strictly more than three minutes");
+  f.control.now++;
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].threadId, "coordinator");
+  assert.match(f.sent[0].text, /Lane t3-thread:\/\/v2\/fixture\/worker\nRequest ID "fixture%253A\/a"/);
+  assert.doesNotMatch(f.sent[0].text, /Never put this|owner-denied|previous-decision|user-input/);
+});
+
+test("a configured PR head change and completed same-head CI produce separate deterministic notices", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, []);
+  f.change({ head: headB });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /changed head/);
+  assert.match(f.sent[0].text, new RegExp(headB));
+  f.change({ ci: "completed" });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[1].text, /Check suite conclusions failure/);
+  assert.equal(new Set(f.sent.map(m => m.commandId)).size, 2);
+  assert.ok(f.sent.every(m => m.commandId === m.messageId && m.threadId === "coordinator"));
+});
+
+test("a finished configured unit sends one notice carrying the exact invocation, exit and journal selector", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const wake = f.wake();
+  await f.start(wake);
+  f.change({ build: completedBuild.replace("SubState=exited", "SubState=running") });
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, []);
+  f.change({ build: completedBuild + "\n\n" + completedBuild.replace(prefix, "unconfigured-") });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /Exit code\/status 1\/2 \(exit-code\)/);
+  assert.ok(f.sent[0].text.includes("_SYSTEMD_INVOCATION_ID=" + invocation));
+  assert.doesNotMatch(f.sent[0].text, /unconfigured-/);
+});
+
+test("approval, PR head, CI and build IDs dedupe across a closed and reopened outbox", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "completion-event-restart-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "outbox.db");
+  const first = events(t, new DatabaseSync(path));
+  const initial = first.wake();
+  await first.start(initial);
+  await first.sweep(initial);
+  first.control.now++;
+  first.change({ build: completedBuild, head: headB, ci: "completed" });
+  await first.sweep(initial);
+  assert.equal(first.sent.length, 4);
+  initial.stop();
+  first.db.close();
+  const next = events(t, new DatabaseSync(path));
+  t.after(() => next.db.close());
+  const restarted = next.wake();
+  next.control.now++;
+  next.change({ build: completedBuild, head: headB, ci: "completed" });
+  await next.start(restarted);
+  await next.sweep(restarted);
+  assert.deepEqual(next.sent, []);
+  assert.deepEqual(next.rows().map(row => row.status), Array(4).fill("accepted"));
+  assert.ok(!next.reads.some(path => path.includes("/check-suites")));
+});
+
+test("external sources with the wrong project binding and registrations revoked before send are refused", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.control.projects = new Set([project, "unbound"]);
+  f.control.eventSources.repos.push({ project: "unbound", repo: "example/unbound" });
+  f.control.eventSources.units.push({ project: "unbound", prefix: "unbound-" });
+  f.control.now++;
+  const wake = f.wake();
+  await f.start(wake);
+  f.change({ build: completedBuild });
+  f.control.beforeRequest = request => {
+    if (request.tag === "orchestration.dispatchCommand") f.roles.splice(1, 1);
+  };
+  await f.sweep(wake);
+  assert.ok(f.reads.length, "registered source readers ran");
+  assert.ok(!f.reads.some(request => request.includes("unbound")));
+  assert.equal(f.sent.length, 0);
+  assert.ok(f.rows().every(row => row.status === "pending"));
+});
+
+test("an approval resolved between the sweep and final projection produces no notice", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.control.now++;
+  const wake = f.wake();
+  await f.start(wake);
+  f.control.beforeRequest = request => {
+    if (request.payload?.threadId === "coordinator") f.projection.runtimeRequests[0].status = "resolved";
+  };
+  await f.sweep(wake);
+  assert.equal(f.rows().length, 1, "the sweep observed and persisted the card");
+  assert.equal(f.rows()[0].status, "pending");
+  assert.deepEqual(f.sent, []);
+});
+
+test("unscoped and overlapping operator source configuration fails closed", () => {
+  const allowed = new Set([project]);
+  assert.throws(() => validateEventSources({ repositories: [{ project: "foreign", repo }] }, allowed), /repository scope/);
+  assert.throws(() => validateEventSources({ unitPrefixes: [
+    { project, prefix: "build-" }, { project, prefix: "build-extra-" },
+  ] }, allowed), /overlapping/);
+  assert.deepEqual(validateEventSources({ repositories: [{ project, repo: "GitHub/Widget" }] }, allowed).repos,
+    [{ project, repo: "github/widget" }]);
+  assert.deepEqual(finishedBuilds(completedBuild.replace(invocation, "0".repeat(32)), { project, prefix }), []);
+});
+
+test("truncated CI check suites are not treated as a completed head", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const wake = f.wake();
+  await f.start(wake);
+  const original = f.control.eventSources.readers.github;
+  f.control.eventSources.readers.github = async endpoint => {
+    const payload = await original(endpoint);
+    return endpoint.includes("check-suites") ? { ...payload, total_count: 2 } : payload;
+  };
+  f.change({ ci: "completed" });
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, []);
 });
