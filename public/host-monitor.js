@@ -69,5 +69,10 @@ export function describeHostMonitor(monitor, { receivedAt = performance.now(), n
       }),
       ...(s.problems ?? []),
     ]),
+    ...(monitor.tmpConsumers ? [section("Sampled /tmp directories", monitor.tmpConsumers, monitor, clocks, (s) => [
+      s.partial ? "Partial scan. Sizes may be incomplete. Ranking covers sampled directories only." : "Allocated size by directory.",
+      ...s.rows.map(({ name, bytes }) => name + ": " + size(bytes)),
+      ...(!s.rows.length ? ["No directories measured in this sample."] : []),
+    ])] : []),
   ];
 }
