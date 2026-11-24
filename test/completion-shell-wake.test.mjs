@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settle } from "node:timers/promises";
 import test from "node:test";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
+import { eventText, finishedBuilds, journalBuilds, localEventReaders, validateEventSources } from "../completion-events.mjs";
 import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 
 const environment = "fixture";
@@ -39,7 +41,8 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
   const sent = [], reads = [], logs = [];
   const control = {};
   const wake = (connection = db) => createCompletionWake({
-    db: connection, environment, allowedProjects: new Set([project]),
+    db: connection, environment, allowedProjects: control.projects ?? new Set([project]),
+    eventSources: control.eventSources,
     now: () => control.now ?? Date.now(),
     readRoles: () => control.readRoles ? control.readRoles() : roles,
     withRoles: (_env, commit) => commit(roles), log: message => logs.push(message),
@@ -133,7 +136,7 @@ for (const change of ["wrong project projection", "ambiguous registration", "rol
 
 test("pending result and destination are rechecked after a new snapshot and competing database consumers send once", async t => {
   // Keep scratch outside /tmp and open the same file on separate connections.
-  const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-fixture-"));
   const db1 = new DatabaseSync(join(directory, "outbox.db"));
   const db2 = new DatabaseSync(join(directory, "outbox.db"));
   t.after(() => {
@@ -164,7 +167,7 @@ test("pending result and destination are rechecked after a new snapshot and comp
 });
 
 test("delayed receipt checks survive reopening the outbox and require an exact recipient message", async t => {
-  const directory = mkdtempSync(join(process.cwd(), ".completion-readback-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-readback-fixture-"));
   const path = join(directory, "outbox.db");
   const firstDb = new DatabaseSync(path), reopenedDb = new DatabaseSync(path);
   const f = fixture(t, firstDb);
@@ -345,7 +348,7 @@ test("one long-lived scoped shell socket triggers one native queue message on a 
 for (const fault of ["outbox locked", "roles unavailable", "roles revoked before retry", "roles remain unavailable"]) {
   test(`an observed completion is retained fail-closed while ${fault}`, async t => {
     t.mock.timers.enable({ apis: ["setTimeout"] });
-    const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+    const directory = mkdtempSync(join(tmpdir(), "completion-fixture-"));
     const path = join(directory, "outbox.db");
     const db = new DatabaseSync(path), other = new DatabaseSync(path);
     const f = fixture(t, db);
@@ -390,7 +393,7 @@ for (const fault of ["outbox locked", "roles unavailable", "roles revoked before
 
 test("a fresh snapshot preserves observed completion order during outbox contention", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const directory = mkdtempSync(join(process.cwd(), ".completion-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-fixture-"));
   const path = join(directory, "outbox.db");
   const db = new DatabaseSync(path), other = new DatabaseSync(path);
   const f = fixture(t, db);
@@ -621,7 +624,7 @@ const terminalRun = (id, status = "completed", finished = sweepStart + 60_000) =
 });
 
 test("startup sweep recovers an offline completion and a failed run after the persisted start", async t => {
-  const directory = mkdtempSync(join(process.cwd(), ".completion-sweep-fixture-"));
+  const directory = mkdtempSync(join(tmpdir(), "completion-sweep-fixture-"));
   const path = join(directory, "outbox.db");
   const first = new DatabaseSync(path);
   const reopened = new DatabaseSync(path);
@@ -743,4 +746,338 @@ test("sweep never admits a run completed within six hours but at or before first
   await wake.idle();
   assert.deepEqual(f.rows().map(row => row.run), ["after"]);
   assert.equal(f.sent.length, 1);
+});
+
+const repo = "example/widget";
+const prefix = "issue118-build-";
+const headA = "a".repeat(40);
+const headB = "b".repeat(40);
+const invocation = "c".repeat(32);
+const epoch = Date.parse(time);
+const completedBuild = `Id=${prefix}check.service
+ActiveState=active
+SubState=exited
+InvocationID=${invocation}
+Result=exit-code
+ExecMainExitTimestamp=@${epoch / 1000 + 1}
+ExecMainStartTimestampMonotonic=100
+ExecMainExitTimestampMonotonic=200
+ExecMainCode=1
+ExecMainStatus=2`;
+
+function events(t, db) {
+  const f = fixture(t, db);
+  f.control.now = Date.parse(time);
+  let view = [worker("waiting", { pendingRuntimeRequest: { id: "fixture%253A/a" } }), coordinator];
+  let head = headA, ci = "in_progress", build = "", journal = "";
+  const projection = f.views.get("worker");
+  Object.assign(projection, {
+    runtimeRequests: [{
+      id: view[0].pendingRuntimeRequest.id, kind: "command", status: "pending",
+      createdAt: new Date(f.control.now - 180_000).toISOString(), prompt: "Never put this in a notice.",
+    }],
+  });
+  const reads = [], decisions = new Set(), pages = [];
+  const blocks = () => build.split("\n\n").map(text => {
+    const unit = /^Id=(.*)$/m.exec(text)?.[1];
+    const active = /^ActiveState=(.*)$/m.exec(text)?.[1];
+    const sub = /^SubState=(.*)$/m.exec(text)?.[1];
+    return { text, unit, active, sub };
+  });
+  f.control.eventSources = {
+    repos: [{ project, repo }], units: [{ project, prefix }],
+    wasDecided: (_env, _project, _thread, request) => decisions.has(request),
+    readers: {
+      async github(endpoint) {
+        reads.push(endpoint);
+        if (endpoint.includes("/pulls?")) return [{ number: 6, state: "open", head: { sha: head } }];
+        assert.match(endpoint, new RegExp(head));
+        return { total_count: 1, check_suites: [{ head_sha: head, status: ci, conclusion: "failure" }] };
+      },
+      async buildJournal() { return journal; },
+      async unitNames(configuredPrefix) {
+        reads.push(configuredPrefix);
+        return blocks().map(({ unit, active, sub }) => ({ unit, active, sub }));
+      },
+      async units(names) {
+        pages.push(names);
+        return blocks().filter(block => names.includes(block.unit)).map(block => block.text).join("\n\n");
+      },
+    },
+  };
+  async function sweep(wake) { await wake.sweep(); await wake.idle(); }
+  return { ...f, reads, decisions, projection, pages,
+    start: async wake => wake.ingest(snapshot(view)),
+    sweep, change: options => {
+      if (options.head) head = options.head;
+      if (options.ci) ci = options.ci;
+      if (options.build != null) build = options.build;
+      if (options.journal != null) journal = options.journal;
+      if (options.view) view = options.view;
+    },
+  };
+}
+
+test("a bound undecided approval wakes only after three minutes with its exact request identity", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.projection.runtimeRequests.push(
+    { ...f.projection.runtimeRequests[0], id: "previous-decision", createdAt: "2026-11-23T11:55:00Z" },
+    { ...f.projection.runtimeRequests[0], id: "owner-denied", decision: "decline", createdAt: "2026-11-23T11:55:00Z" },
+    { ...f.projection.runtimeRequests[0], id: "user-input", kind: "user_input", createdAt: "2026-11-23T11:55:00Z" },
+    { ...f.projection.runtimeRequests[0], id: "malformed-time", createdAt: "2026-11-23T11:55:00Z (untrusted text)" },
+  );
+  f.decisions.add("previous-decision");
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, [], "the threshold is strictly more than three minutes");
+  f.control.now++;
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].threadId, "coordinator");
+  assert.match(f.sent[0].text, /Lane t3-thread:\/\/v2\/fixture\/worker\nRequest ID "fixture%253A\/a"/);
+  assert.doesNotMatch(f.sent[0].text, /Never put this|owner-denied|previous-decision|user-input/);
+});
+
+test("a configured PR head change and completed same-head CI produce separate deterministic notices", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, []);
+  f.change({ head: headB });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /changed head/);
+  assert.match(f.sent[0].text, new RegExp(headB));
+  f.change({ ci: "completed" });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[1].text, /Check suite conclusions failure/);
+  assert.equal(new Set(f.sent.map(m => m.commandId)).size, 2);
+  assert.ok(f.sent.every(m => m.commandId === m.messageId && m.threadId === "coordinator"));
+});
+
+test("a finished configured unit sends one notice carrying the exact invocation, exit and journal selector", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const wake = f.wake();
+  await f.start(wake);
+  f.change({ build: completedBuild.replace("SubState=exited", "SubState=running") });
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, []);
+  f.control.now = epoch + 2000;
+  f.decisions.add("fixture%253A/a");
+  f.change({ build: completedBuild + "\n\n" + completedBuild.replace(prefix, "unconfigured-") });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /Exit status 2 \(exit-code\)/);
+  assert.ok(f.sent[0].text.includes("_SYSTEMD_INVOCATION_ID=" + invocation));
+  assert.doesNotMatch(f.sent[0].text, /unconfigured-/);
+});
+
+test("approval, PR head, CI and build IDs dedupe across a closed and reopened outbox", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "completion-event-restart-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "outbox.db");
+  const first = events(t, new DatabaseSync(path));
+  const initial = first.wake();
+  await first.start(initial);
+  await first.sweep(initial);
+  first.control.now = epoch + 2000;
+  first.change({ build: completedBuild, head: headB, ci: "completed" });
+  await first.sweep(initial);
+  assert.equal(first.sent.length, 4);
+  initial.stop();
+  first.db.close();
+  const next = events(t, new DatabaseSync(path));
+  t.after(() => next.db.close());
+  const restarted = next.wake();
+  next.control.now = epoch + 3000;
+  next.change({ build: completedBuild, head: headB, ci: "completed" });
+  await next.start(restarted);
+  await next.sweep(restarted);
+  assert.deepEqual(next.sent, []);
+  assert.deepEqual(next.rows().map(row => row.status), Array(4).fill("accepted"));
+  assert.ok(!next.reads.some(path => path.includes("/check-suites")));
+});
+
+test("external sources with the wrong project binding and registrations revoked before send are refused", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.control.projects = new Set([project, "unbound"]);
+  f.control.eventSources.repos.push({ project: "unbound", repo: "example/unbound" });
+  f.control.eventSources.units.push({ project: "unbound", prefix: "unbound-" });
+  f.control.now++;
+  const wake = f.wake();
+  await f.start(wake);
+  f.change({ build: completedBuild });
+  f.control.beforeRequest = request => {
+    if (request.tag === "orchestration.dispatchCommand") f.roles.splice(1, 1);
+  };
+  await f.sweep(wake);
+  assert.ok(f.reads.length, "registered source readers ran");
+  assert.ok(!f.reads.some(request => request.includes("unbound")));
+  assert.equal(f.sent.length, 0);
+  assert.ok(f.rows().every(row => row.status === "pending"));
+});
+
+test("an approval resolved between the sweep and final projection produces no notice", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.control.now++;
+  const wake = f.wake();
+  await f.start(wake);
+  f.control.beforeRequest = request => {
+    if (request.payload?.threadId === "coordinator") f.projection.runtimeRequests[0].status = "resolved";
+  };
+  await f.sweep(wake);
+  assert.equal(f.rows().length, 1, "the sweep observed and persisted the card");
+  assert.equal(f.rows()[0].status, "pending");
+  assert.deepEqual(f.sent, []);
+});
+
+test("unscoped and overlapping operator source configuration fails closed", () => {
+  const allowed = new Set([project]);
+  assert.throws(() => validateEventSources({ repositories: [{ project: "foreign", repo }] }, allowed), /repository scope/);
+  assert.throws(() => validateEventSources({ unitPrefixes: [
+    { project, prefix: "build-" }, { project, prefix: "build-extra-" },
+  ] }, allowed), /overlapping/);
+  assert.deepEqual(validateEventSources({ repositories: [{ project, repo: "GitHub/Widget" }] }, allowed).repos,
+    [{ project, repo: "github/widget" }]);
+  assert.deepEqual(finishedBuilds(completedBuild.replace(invocation, "0".repeat(32)), { project, prefix }, epoch, epoch + 2000), []);
+});
+
+test("truncated CI check suites are not treated as a completed head", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const wake = f.wake();
+  await f.start(wake);
+  const original = f.control.eventSources.readers.github;
+  f.control.eventSources.readers.github = async endpoint => {
+    const payload = await original(endpoint);
+    return endpoint.includes("check-suites") ? { ...payload, total_count: 2 } : payload;
+  };
+  f.change({ ci: "completed" });
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, []);
+});
+
+test("rotates bounded retained-unit detail reads beyond 20 without announcing historical invocations", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.decisions.add("fixture%253A/a");
+  const wake = f.wake();
+  await f.start(wake);
+  const build = Array.from({ length: 25 }, (_, i) => completedBuild
+    .replace("check.service", String(i).padStart(2, "0") + ".service")
+    .replace(invocation, String(i + 1).padStart(32, "0"))).join("\n\n");
+  const old = completedBuild.replace("check.service", "old.service")
+    .replace("@" + (epoch / 1000 + 1), "@" + (epoch / 1000 - 1000));
+  f.change({ build: old });
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, [], "first sweep baselines the retained history");
+  f.change({ build: build + "\n\n" + old });
+  f.control.now = epoch + 2000;
+  for (let n = 0; n < 4; n++) await f.sweep(wake);
+  assert.equal(f.sent.length, 25);
+  assert.equal(new Set(f.sent.map(message => message.commandId)).size, 25);
+  assert.ok(f.sent.every(message => !message.text.includes("old.service")));
+  assert.ok(f.pages.every(page => page.length > 0 && page.length <= 20));
+  assert.ok(f.pages.some(page => page.includes(prefix + "24.service")));
+});
+
+function journalRecord(unit, run, at, message = { type: "completion-build-exit-v1", result: "success", code: "exited", status: "0" }) {
+  return JSON.stringify({ _SYSTEMD_USER_UNIT: unit, _SYSTEMD_INVOCATION_ID: run,
+    __REALTIME_TIMESTAMP: String(at * 1000), MESSAGE: JSON.stringify(message) });
+}
+
+test("a collected success from the invocation journal wakes once even when no retained unit exists", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.decisions.add("fixture%253A/a");
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  f.control.now = epoch + 2000;
+  const unit = prefix + "check.service";
+  f.change({ journal: [
+    journalRecord(unit, invocation, epoch + 1000),
+    journalRecord("unconfigured.service", "d".repeat(32), epoch + 1000),
+    journalRecord(unit, "e".repeat(32), epoch - 1000),
+    journalRecord(unit, "0".repeat(32), epoch + 1000),
+  ].join("\n") });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /Exit status 0 \(success\)/);
+  assert.equal(f.pages.length, 0);
+  f.change({ build: completedBuild });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1, "the journal and manager share one invocation identity");
+});
+
+test("signal and core-dump terminations are distinguished from exit status", () => {
+  const retained = completedBuild.replace("ExecMainCode=1", "ExecMainCode=2")
+    .replace("ExecMainStatus=2", "ExecMainStatus=15");
+  const [killed] = finishedBuilds(retained, { project, prefix }, epoch, epoch + 2000);
+  assert.match(eventText(killed, environment), /Terminated by signal 15/);
+  const [dumped] = journalBuilds(journalRecord(prefix + "check.service", invocation, epoch + 1000,
+    { type: "completion-build-exit-v1", result: "core-dump", code: "dumped", status: "SEGV" }),
+  { project, prefix }, epoch, epoch + 2000);
+  assert.match(eventText(dumped, environment), /Terminated by signal SEGV \(core dumped\)/);
+});
+
+test("stuck Coordinator cards do not notify themselves and reserved-role notices stay in project", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const lanes = [[coordinator.id, "Coordinator"], ["vp", "VP"], ["approver", "Approvals"]];
+  const hints = lanes.map(([id, role]) => {
+    const thread = { id, projectId: project, status: "waiting", pendingRuntimeRequest: { id: id + "-request" } };
+    if (id !== coordinator.id) f.roles.push({ thread: id, project, role });
+    f.views.set(id, { thread, runtimeRequests: [{ id: id + "-request", kind: "command", status: "pending",
+      createdAt: new Date(epoch - 360_000).toISOString() }] });
+    return thread;
+  });
+  f.change({ view: hints });
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 2);
+  assert.ok(f.sent.every(message => message.threadId === coordinator.id));
+  assert.deepEqual(f.sent.map(message => /Request ID "([^"]+)"/.exec(message.text)[1]).sort(),
+    ["approver-request", "vp-request"]);
+  assert.equal(f.rows().length, 2);
+});
+
+test("GitHub CLI projects oversized pull and check-suite pages before the child output cap", async () => {
+  const pullEndpoint = "repos/example/widget/pulls?state=open&sort=updated&direction=desc&per_page=20";
+  const suiteEndpoint = `repos/example/widget/commits/${headA}/check-suites?per_page=20`;
+  const pulls = Array.from({ length: 20 }, (_, number) => ({
+    number: number + 1, state: "open", head: { sha: headA },
+  }));
+  const suites = { total_count: 1, check_suites: [{ head_sha: headA, status: "completed", conclusion: "success" }] };
+  const rawPulls = pulls.map(pull => ({ ...pull, body: "long PR description ".repeat(2000) }));
+  const rawSuites = { ...suites, check_suites: suites.check_suites.map(suite => ({
+    ...suite, app: { description: "metadata".repeat(30_000) },
+  })) };
+  const readers = localEventReaders({
+    async runGitHub(binary, args, { maxBuffer, timeout }) {
+      assert.equal(binary, "/usr/bin/gh");
+      assert.deepEqual(args.slice(0, 5), ["api", "--hostname", "github.com", "--method", "GET"]);
+      assert.equal(timeout, 5000);
+      const pullRead = args.at(-1) === pullEndpoint;
+      assert.ok(pullRead || args.at(-1) === suiteEndpoint);
+      assert.ok(Buffer.byteLength(JSON.stringify(pullRead ? rawPulls : rawSuites)) > maxBuffer);
+      assert.deepEqual(args.slice(5, -1), ["--jq", pullRead
+        ? "map({number, state, head: {sha: .head.sha}})"
+        : "{total_count, check_suites: [.check_suites[] | {head_sha, status, conclusion}]}"]);
+      const stdout = JSON.stringify(pullRead ? pulls : suites);
+      assert.ok(Buffer.byteLength(stdout) < maxBuffer);
+      return { stdout };
+    },
+  });
+  assert.deepEqual(await readers.github(pullEndpoint), pulls);
+  assert.deepEqual(await readers.github(suiteEndpoint), suites);
 });

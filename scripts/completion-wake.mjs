@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
+import { localEventReaders, validateEventSources } from "../completion-events.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 
 // A separately scoped operator session is supplied by private FD, never by argv.
@@ -16,6 +17,20 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
   try {
     const bearerToken = readFileSync(3, "utf8").trim();
     if (!bearerToken || /[\s\u0000]/.test(bearerToken)) throw new Error("Invalid session.");
+    const allowedProjects = new Set(projectIds);
+    // The config is optional. Without it, only native stuck approval notices are enabled.
+    const configPath = process.env.T3_COMPLETION_EVENT_CONFIG;
+    if (configPath && !isAbsolute(configPath)) throw new Error("Event config path must be absolute.");
+    const sources = validateEventSources(configPath ? JSON.parse(readFileSync(configPath, "utf8")) : {}, allowedProjects);
+    const auditPath = join(desk, "approval-broker", "audit.db");
+    function wasDecided(env, project, thread, request) {
+      const audit = new DatabaseSync(auditPath, { readOnly: true });
+      try {
+        return Boolean(audit.prepare(`SELECT 1 FROM prototype_approval_audit
+          WHERE target=? AND outcome='dispatch-recorded' AND decision IN ('accept','decline') LIMIT 1`)
+          .get(JSON.stringify([env, project, thread, request])));
+      } finally { audit.close(); }
+    }
     const registry = approvalRoleRegistry(join(desk, "roles.db"));
     registry.readRoles(environment);
     process.umask(0o077);
@@ -28,7 +43,7 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
     const send = (env, requests, signal, timeoutMs) => t3SocketRequests(local, undefined, env,
       requests, { bearerToken, signal, timeoutMs });
     try {
-      const wake = createCompletionWake({ db, environment, allowedProjects: new Set(projectIds),
+      const wake = createCompletionWake({ db, environment, allowedProjects, eventSources: { ...sources, readers: localEventReaders(), wasDecided },
         readRoles: registry.readRoles, withRoles: registry.withClaimRoles,
         exchange: (env, requests, signal) => send(env, requests, signal, 15_000),
       });
