@@ -801,18 +801,25 @@ test("a slow root listing stops at its time share and is reported as truncated",
   assert.ok(result.durationMs <= 8 + 10, `duration ${result.durationMs} ms stays near the budget`);
 });
 
-test("a listing cut by time forgets nothing it did not reach until a whole listing cycle has passed without seeing it", async () => {
+// A scan that FINISHES a windowed listing (resumed from position 5, iterator exhausted after one more name).
+const completingScan = (previous, cycleId, generation) => {
+  const session = { root: "/r", iter: ["tail"][Symbol.iterator](), pos: 5, pending: [] };
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r", link: false }), readdir: () => [] };
+  return scanTopLevel("/r", { ops, session, previous, generation, cycleId });
+};
+
+test("a listing cut by time keeps what it did not reach through intermediate windows and drops it only when the second absent cycle completes", async () => {
   const box = { t: 0, listed: 0 };
   const names = Array.from({ length: 6 }, (_, i) => "n" + i);
   const previous = new Map(names.map((n, i) => [n, { bytes: 1000 * (i + 1), scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }]));
-  const options = { ops: slowRoot(box, 10_000), now: () => box.t, maxMs: 8, sliceMs: 1e12, previous };
-  const same = await scanTopLevel("/r", { ...options, generation: 50, cycleId: 1 });
-  assert.equal(same.memory.has("n5"), true, "kept however many scans ago it was measured, in the cycle that saw it");
-  const next = await scanTopLevel("/r", { ...options, generation: 90, cycleId: 2 });
-  assert.equal(next.memory.has("n5"), true, "still kept through the next cycle (it may be stepped over once)");
-  assert.equal(next.entries.find((e) => e.name === "n5").scansAgo, 89, "with its true age");
-  const old = await scanTopLevel("/r", { ...options, generation: 91, cycleId: 3 });
-  assert.equal(old.memory.has("n5"), false, "forgotten once two whole cycles passed without seeing it");
+  const window = (cycleId, generation) => scanTopLevel("/r", { ops: slowRoot(box, 10_000), now: () => box.t, maxMs: 8, sliceMs: 1e12, previous, generation, cycleId });
+  assert.equal((await window(1, 50)).memory.has("n5"), true, "kept in the cycle that saw it, however many scans ago");
+  assert.equal((await window(2, 60)).memory.has("n5"), true, "kept through the first absent cycle");
+  const during = await window(3, 90);
+  assert.equal(during.memory.has("n5"), true, "kept through the intermediate windows of the second absent cycle");
+  assert.equal(during.entries.find((e) => e.name === "n5").scansAgo, 89, "with its true age");
+  assert.equal((await completingScan(previous, 2, 91)).memory.has("n5"), true, "kept when the scan completes the FIRST absent cycle");
+  assert.equal((await completingScan(previous, 3, 92)).memory.has("n5"), false, "forgotten when the scan completes the second absent cycle");
 });
 
 test("an untruncated listing still drops names that are gone", async () => {
@@ -876,13 +883,14 @@ test("windowed discovery covers a listing in order, wraps, and counts skipping a
   assert.equal(stuck.listingCursor, 0, "a window it cannot reach restarts from the front instead of repeating");
 });
 
-test("names deleted while windowed are forgotten after two listing cycles, not by scan count", async () => {
+test("names deleted while windowed are forgotten when the second absent cycle completes, not by scan count", async () => {
   const box = { t: 0 };
   const previous = new Map([["gone", { bytes: 9, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }]]);
   const opts = { ops: stableTail(box, 100, 1), now: () => box.t, maxMs: 40, sliceMs: 1e12, previous };
-  assert.equal((await scanTopLevel("/r", { ...opts, generation: 500, cycleId: 2 })).memory.has("gone"), true);
-  assert.equal((await scanTopLevel("/r", { ...opts, generation: 501, cycleId: 3 })).memory.has("gone"), false);
+  assert.equal((await scanTopLevel("/r", { ...opts, generation: 500, cycleId: 3 })).memory.has("gone"), true, "still there during the second absent cycle, however many scans");
+  assert.equal((await completingScan(previous, 3, 501)).memory.has("gone"), false, "gone once that cycle completes");
 });
+
 
 
 // Resumable discovery: a session keeps the directory handle, so progress never depends on re-skipping.
@@ -1154,4 +1162,39 @@ for (const insert of [30, 60]) {
 }
 test("a measured leader is never absent when the listing becomes 3.2 times slower", async () => {
   assert.deepEqual(await leaderRun({ cost: 8 }), [], "absent scans after the slowdown");
+});
+
+// Cycle retention: an absent name survives the first absent pass and the second pass until it COMPLETES.
+async function passRun(passes, scans) {
+  const session = {}; let pass = 0;
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: p.endsWith("leader") ? 800 : 8, size: 0, directory: p === "/r", link: false }),
+    readdir: (p) => (p === "/r" ? passes[Math.min(pass++, passes.length - 1)][Symbol.iterator]() : []) };
+  let previous = new Map(), state = { cycleId: 1, listingCursor: 0, cycleScans: 1, lastCycleScans: 0 };
+  const log = [];
+  for (let g = 1; g <= scans; g++) {
+    const r = await scanTopLevel("/r", { ops, previous, generation: g, maxEntries: 1, session, ...state });
+    previous = r.memory;
+    log.push({ g, has: previous.has("leader"), top: r.entries[0]?.name, cycleBefore: state.cycleId, cycleAfter: r.cycleId });
+    state = { cycleId: r.cycleId, listingCursor: r.listingCursor, cycleScans: r.cycleScans, lastCycleScans: r.lastCycleScans };
+  }
+  return log;
+}
+
+test("a leader missing from one whole pass is never lost (reviewer: [a,b,leader],[a,b],[a,b,leader])", async () => {
+  const log = await passRun([["a", "b", "leader"], ["a", "b"], ["a", "b", "leader"], ["a", "b", "leader"]], 24);
+  const first = log.findIndex((e) => e.has);
+  assert.ok(first >= 0);
+  assert.deepEqual(log.slice(first).filter((e) => !e.has).map((e) => e.g), [], "present at every scan after it was first measured");
+});
+
+test("rediscovery late in the second absent pass keeps the entry; true deletion drops it exactly when that pass completes", async () => {
+  const absent = ["a", "b"];
+  const late = await passRun([["a", "b", "leader"], absent, ["a", "b", "leader"], ["a", "b", "leader"]], 24);
+  assert.deepEqual(late.slice(late.findIndex((e) => e.has)).filter((e) => !e.has), [], "kept when it reappears as the last name of a later pass");
+  const gone = await passRun([["a", "b", "leader"], absent, absent, absent, absent], 40);
+  const lostAt = gone.find((e, i) => i > 0 && gone[i - 1].has && !e.has);
+  assert.ok(lostAt, "a deleted name is eventually forgotten");
+  const secondAbsentPassEnd = gone.filter((e) => e.cycleAfter > e.cycleBefore)[2]; // the third completed pass: first listing, then two absent
+  assert.equal(lostAt.g, secondAbsentPassEnd.g, "dropped on the scan that completes the second absent pass, not earlier");
+  assert.ok(gone.slice(0, lostAt.g - 1).filter((e) => e.g >= gone.findIndex((x) => x.has) + 1).every((e) => e.has), "present through every earlier scan, intermediate windows included");
 });
