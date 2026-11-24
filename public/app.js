@@ -2527,7 +2527,7 @@ function projects(selected, target = content) {
         return JSON.stringify([identity, occurrence]);
       }, (r, existing) => {
         const thread = projectThreads.find(thread => thread.id === r.thread);
-        const roleName = registeredApprover(r) ? "Approvals · all projects" : r.role;
+        const roleName = registeredApprover(r) ? (r.role.toLowerCase() === "vp" ? "VP · Approvals · all projects" : "Approvals · all projects") : r.role;
         const title = thread?.title || "Previous thread";
         const model = modelDescription(thread);
         if (existing) {
