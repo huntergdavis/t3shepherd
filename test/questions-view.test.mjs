@@ -1087,7 +1087,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [] } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1163,7 +1163,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     return Response.json({
       paired,
       env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
-      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history },
+      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history, ...(hostMonitor ? { monitor: hostMonitor } : {}) },
         ...(identities ? { identities: typeof identities === "function" ? identities() : identities, identitiesCheckedAt: "2026-11-21T12:00:00.000Z", identitiesError: null } : {}) },
       shell: {
         snapshotSequence: sequence,
@@ -8936,4 +8936,125 @@ test("a non-2xx Play probe disables Play and records the check", async (t) => {
   assertPlayDisabled(view, /did not return a successful response/);
   assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
   assertHeadProbes(view.probes, target);
+});
+
+
+// --- Host pressure and free space (issue #11) ---
+const monitorFixture = (over = {}) => ({
+  now: Date.parse("2026-11-24T12:00:30.000Z"), intervalMs: 30000,
+  pressure: { state: "ok", source: "/proc/pressure", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000,
+    cpu: { some: { avg10: 1.5, avg60: 0.8 } }, memory: { some: { avg10: 0.2, avg60: 0.1 } }, io: { some: { avg10: 12, avg60: 7.25 } } },
+  load: { state: "ok", source: "/proc/loadavg", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8 },
+  space: { state: "ok", source: "statfs", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, problems: [],
+    roots: [{ path: "/", total: 4 * 1024 ** 3, free: 1024 ** 3, available: 1024 ** 3, ramBacked: false, fsType: null }, { path: "/tmp", total: 8 * 1024 ** 3, free: 4 * 1024 ** 3, available: 4 * 1024 ** 3, ramBacked: true, fsType: "tmpfs" }] },
+  ...over,
+});
+const monitorCards = (view, root = view.content) => [...root.descendants()].filter((node) => node.tag === "article" && node.dataset.state);
+
+test("Host: the Projects panel shows each reading with its source, sample time and state", async (t) => {
+  const view = await mountShellList(t, "#projects", undefined, { hostMonitor: monitorFixture() });
+  const cards = monitorCards(view);
+  assert.deepEqual(cards.map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  const text = view.text();
+  assert.match(text, /Source: \/proc\/pressure · sampled 12:00:20 UTC/);
+  assert.match(text, /CPU: some avg10 1\.5% · avg60 0\.8%/);
+  assert.match(text, /0\.52 · 0\.58 · 0\.59 \(1 \/ 5 \/ 15 min\) on 8 CPUs/);
+  assert.match(text, /\/tmp \(RAM-backed tmpfs\): 4\.0 GiB available of 8\.0 GiB · 50% occupied/);
+  assert.doesNotMatch(text, /Largest \/tmp|big-dir/, "no /tmp consumers section");
+});
+
+test("Host: stale and unavailable readings are marked and carry no numbers", async (t) => {
+  const view = await mountShellList(t, "#projects", undefined, { hostMonitor: monitorFixture({
+    pressure: { state: "unavailable", source: "/proc/pressure", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), reason: "Pressure stall information is not available on this host." },
+    load: { ...monitorFixture().load, stale: true, ageMs: 200000 },
+  }) });
+  assert.deepEqual(monitorCards(view).map((card) => card.dataset.state), ["unavailable", "stale", "ok"]);
+  assert.match(view.text(monitorCards(view)[0]), /Pressure stall information is not available on this host\./);
+  assert.doesNotMatch(view.text(monitorCards(view)[0]), /avg10/);
+  assert.match(view.text(monitorCards(view)[1]), /· stale/);
+});
+
+test("Host: a desk that sends no monitor is shown as unavailable", async (t) => {
+  const view = await mountShellList(t, "#projects");
+  assert.deepEqual(monitorCards(view).map((card) => card.dataset.state), ["unavailable"]);
+  assert.match(view.text(monitorCards(view)[0]), /This desk did not report host pressure\./);
+});
+
+test("Host: the compact strip's details show the same readings when opened", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture() });
+  view.elements.get("#host-toggle").onclick();
+  assert.equal(view.elements.get("#desk-host").hidden, false);
+  const cards = monitorCards(view, view.elements.get("#host-detail-metrics"));
+  assert.deepEqual(cards.map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  assert.match(view.text(view.elements.get("#host-detail-metrics")), /Source: statfs · sampled 12:00:20 UTC/);
+});
+
+test("Host: an open panel turns its readings stale when the desk stops refreshing, without any new render", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const realNow = performance.now();
+  let clock = realNow;
+  t.mock.method(performance, "now", () => clock);
+  view.elements.get("#host-toggle").onclick();
+  await settle(); // opening the panel starts one status read, which the fixture fails
+  const metrics = view.elements.get("#host-detail-metrics");
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  clock = realNow + 100_000; // beyond the 90 s bound for pressure, load and space
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"]);
+  assert.match(view.text(metrics), /· stale/);
+  await settle();
+});
+
+test("Host: aging stops when the page goes away (no timer left behind) and resumes when it returns", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const realNow = performance.now();
+  let clock = realNow;
+  t.mock.method(performance, "now", () => clock);
+  view.elements.get("#host-toggle").onclick();
+  await settle();
+  const metrics = view.elements.get("#host-detail-metrics");
+  view.events.get("pagehide")();
+  clock = realNow + 100_000;
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"], "no recheck while the page is away");
+  view.events.get("pageshow")({ persisted: false });
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"], "aging resumes on return");
+  await settle();
+});
+
+test("Host: a wall-clock rollback in the page cannot freeze aging; the age comes from the monotonic clock, including across pagehide and pageshow", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const wall0 = Date.now(), mono0 = performance.now();
+  let wall = wall0, mono = mono0;
+  t.mock.method(Date, "now", () => wall);
+  t.mock.method(performance, "now", () => mono);
+  view.elements.get("#host-toggle").onclick();
+  await settle();
+  const metrics = view.elements.get("#host-detail-metrics");
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  wall = wall0 - 300_000; mono = mono0 + 91_000; // the wall clock steps back five minutes; 91 s really pass
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"], "stale at 91 s although Date.now went backwards");
+  await settle();
+});
+
+test("Host: a sleep (wall clock advances, monotonic clock pauses) turns the readings stale on wake", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const wall0 = Date.now(), mono0 = performance.now();
+  let wall = wall0, mono = mono0;
+  t.mock.method(Date, "now", () => wall);
+  t.mock.method(performance, "now", () => mono);
+  view.elements.get("#host-toggle").onclick();
+  await settle();
+  const metrics = view.elements.get("#host-detail-metrics");
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  wall = wall0 + 6 * 3_600_000; mono = mono0 + 20_000; // six hours asleep, twenty monotonic seconds
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"]);
+  await settle();
 });
