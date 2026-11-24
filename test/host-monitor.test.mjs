@@ -1198,3 +1198,37 @@ test("rediscovery late in the second absent pass keeps the entry; true deletion 
   assert.equal(lostAt.g, secondAbsentPassEnd.g, "dropped on the scan that completes the second absent pass, not earlier");
   assert.ok(gone.slice(0, lostAt.g - 1).filter((e) => e.g >= gone.findIndex((x) => x.has) + 1).every((e) => e.has), "present through every earlier scan, intermediate windows included");
 });
+
+// Capacity: at the memory limit the largest remembered entries stay, and the loss is reported.
+const saturated = (limit, extra = {}) => {
+  const previous = new Map();
+  for (let i = 0; i < limit; i++) previous.set("m" + String(i).padStart(6, "0"), { bytes: 100 + (i % 50), scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 });
+  previous.set("zleader", { bytes: 1e9, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }); // last in Map order
+  return previous;
+};
+const lateLeaderOps = (names) => ({ lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r", link: false }), readdir: (p) => (p === "/r" ? names[Symbol.iterator]() : []) });
+
+test("at the memory limit the late leader survives a window that reads only a new name, and the loss is reported", async () => {
+  const LIMIT = 1000, previous = saturated(LIMIT);
+  const session = { root: "/r", iter: ["new", "zleader"][Symbol.iterator](), pos: 0, pending: [] };
+  const result = await scanTopLevel("/r", { ops: lateLeaderOps([]), session, previous, generation: 2, cycleId: 2, maxEntries: 1, memoryLimit: LIMIT });
+  assert.equal(result.memory.has("zleader"), true, "the leader stays although it is last in map order");
+  assert.ok(result.memory.size <= LIMIT, `memory stays within its limit (${result.memory.size})`);
+  assert.equal(result.entries[0].name, "zleader");
+  assert.ok(result.droppedForCapacity >= 1, `the smallest were dropped and counted (${result.droppedForCapacity})`);
+});
+
+test("at the production limit (200,000) the same leader survives", async () => {
+  const previous = saturated(200_000);
+  const session = { root: "/r", iter: ["new", "zleader"][Symbol.iterator](), pos: 0, pending: [] };
+  const result = await scanTopLevel("/r", { ops: lateLeaderOps([]), session, previous, generation: 2, cycleId: 2, maxEntries: 1 });
+  assert.equal(result.memory.has("zleader"), true);
+  assert.ok(result.memory.size <= MAX_TOP_LEVEL);
+});
+
+test("a leader seen late and then genuinely deleted is still dropped at the second absent cycle's completion, at capacity too", async () => {
+  const LIMIT = 1000, previous = saturated(LIMIT);
+  const done = (cycleId) => scanTopLevel("/r", { ops: lateLeaderOps([]), session: { root: "/r", iter: ["only"][Symbol.iterator](), pos: 5, pending: [] }, previous, generation: 9, cycleId, memoryLimit: LIMIT });
+  assert.equal((await done(2)).memory.has("zleader"), true, "kept when the first absent cycle completes");
+  assert.equal((await done(3)).memory.has("zleader"), false, "dropped when the second completes");
+});
