@@ -9042,7 +9042,7 @@ test("Host: a wall-clock rollback in the page cannot freeze aging; the age comes
   await settle();
 });
 
-test("Host: a wall-clock step forward in the page does not make readings stale", async (t) => {
+test("Host: a sleep (wall clock advances, monotonic clock pauses) turns the readings stale on wake", async (t) => {
   const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
     getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
   const wall0 = Date.now(), mono0 = performance.now();
@@ -9052,8 +9052,9 @@ test("Host: a wall-clock step forward in the page does not make readings stale",
   view.elements.get("#host-toggle").onclick();
   await settle();
   const metrics = view.elements.get("#host-detail-metrics");
-  wall = wall0 + 3_600_000; mono = mono0 + 20_000;
-  await view.tick(15_000);
   assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  wall = wall0 + 6 * 3_600_000; mono = mono0 + 20_000; // six hours asleep, twenty monotonic seconds
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"]);
   await settle();
 });

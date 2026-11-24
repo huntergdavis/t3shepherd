@@ -82,3 +82,19 @@ test("an unbounded RAM-backed root says it has no size limit and never claims 0 
   assert.equal(lines[1], "/tmp (RAM-backed ramfs): no size limit, bounded only by RAM (no figure reported)");
   assert.ok(!lines.some((line) => /0 B|NaN/.test(line)));
 });
+
+test("without a known free figure the line shows what is available and no occupancy percentage", () => {
+  const monitor = base();
+  monitor.space = { ...monitor.space, roots: [{ path: "/", total: 100 * 4096, free: null, available: 15 * 4096, ramBacked: false, fsType: null }] };
+  assert.deepEqual(find(describeHostMonitor(monitor, { receivedAt: 1000, now: 1000 }), "Free space").lines, ["/: 60.0 KiB available of 400.0 KiB"]);
+});
+
+test("the wall clock is used as well as the monotonic one: a sleep, which only the wall clock sees, makes a reading stale", () => {
+  const monitor = base();
+  const fresh = { receivedAt: 1000, now: 1000, receivedWall: 5_000_000, nowWall: 5_000_000 };
+  assert.equal(find(describeHostMonitor(monitor, fresh), "Pressure (PSI)").status, "ok");
+  assert.equal(find(describeHostMonitor(monitor, { ...fresh, nowWall: 5_000_000 + 6 * 3_600_000 }), "Pressure (PSI)").status, "stale", "six hours asleep: monotonic 0, wall six hours");
+  assert.equal(find(describeHostMonitor(monitor, { ...fresh, now: 1000 + 91_000, nowWall: 5_000_000 - 300_000 }), "Pressure (PSI)").status, "stale", "a backward wall step does not freeze the monotonic age");
+  assert.equal(find(describeHostMonitor(monitor, { ...fresh, nowWall: 5_000_000 + 80_000 }), "Pressure (PSI)").status, "ok", "boundary: 80 s of the 90 s bound after a 10 s old sample");
+  assert.equal(find(describeHostMonitor(monitor, { ...fresh, nowWall: 5_000_000 + 80_001 }), "Pressure (PSI)").status, "stale");
+});

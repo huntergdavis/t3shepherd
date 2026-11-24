@@ -49,7 +49,7 @@ test("a fixture /proc and statfs yield source, timestamp and values; RAM-backed 
   const proc = procFixture(t);
   let clock = 1_700_000_000_000;
   const monitor = createHostMonitor({ proc, now: () => clock, monotonic: () => clock, cpuCount: () => 8,
-    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1000, bsize: 4096, bavail: 250 }, "/tmp": { type: TMPFS, blocks: 2048, bsize: 4096, bavail: 1024 } }) });
+    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1000, bsize: 4096, bfree: 250, bavail: 250 }, "/tmp": { type: TMPFS, blocks: 2048, bsize: 4096, bfree: 1024, bavail: 1024 } }) });
   monitor.sample();
   clock += 5000;
   const snap = monitor.snapshot();
@@ -150,25 +150,29 @@ test("reserved blocks: 100 blocks, 20 free, 15 available is 80% occupied with 15
   assert.equal(Math.round(100 * (root.total - root.free) / root.total), 80, "occupied comes from every free block");
 });
 
-test("aging uses a monotonic clock: a wall-clock step backwards or forwards neither makes ageMs negative nor changes staleness", t => {
+test("aging: a backward wall step cannot freeze or negate an age; a suspend (wall advances, monotonic pauses) makes the reading stale", t => {
   let wall = 1_700_000_000_000, mono = 5_000;
   const monitor = createHostMonitor({ proc: procFixture(t), now: () => wall, monotonic: () => mono,
-    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 }, "/tmp": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 } }) });
+    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bfree: 1, bavail: 1 }, "/tmp": { type: EXT4, blocks: 1, bsize: 1, bfree: 1, bavail: 1 } }) });
   monitor.sample();
   wall -= 300_000; mono += 10_000; // the wall clock jumps back five minutes; ten real seconds pass
   let snap = monitor.snapshot();
-  assert.equal(snap.pressure.ageMs, 10_000, "age is the monotonic elapsed time");
+  assert.equal(snap.pressure.ageMs, 10_000, "age is the monotonic elapsed time; the backward step is ignored");
   assert.equal(snap.pressure.stale, false);
   assert.equal(snap.pressure.sampledAt, 1_700_000_000_000, "the wall time of the sample is kept for display");
-  wall += 3_600_000; // and then an hour forwards with no real time passing
-  snap = monitor.snapshot();
-  assert.equal(snap.pressure.ageMs, 10_000);
-  assert.equal(snap.pressure.stale, false, "a forward wall step does not make it stale");
-  mono += STALE_AFTER_MS - 10_000; // exactly three intervals of real time
-  assert.equal(monitor.snapshot().pressure.stale, false);
+  mono += STALE_AFTER_MS - 10_000; // exactly three intervals of monotonic time
+  assert.equal(monitor.snapshot().pressure.stale, false, "exactly three intervals is not yet stale");
   mono += 1;
   assert.equal(monitor.snapshot().pressure.stale, true, "stale one millisecond past the bound, whatever the wall clock says");
   assert.equal(monitor.snapshot().pressure.sampledMono, undefined, "the monotonic stamp is not sent to the page");
+  // Suspend: performance.now pauses, the wall clock keeps going.
+  const resumed = createHostMonitor({ proc: procFixture(t), now: () => wall, monotonic: () => mono,
+    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bfree: 1, bavail: 1 }, "/tmp": { type: EXT4, blocks: 1, bsize: 1, bfree: 1, bavail: 1 } }) });
+  resumed.sample();
+  wall += 6 * 3_600_000; // six hours asleep, zero monotonic time
+  snap = resumed.snapshot();
+  assert.equal(snap.pressure.ageMs, 6 * 3_600_000, "the wall clock sees the sleep");
+  assert.equal(snap.pressure.stale, true, "a reading that slept for hours is stale on wake, not fresh");
 });
 
 test("an unavailable reading also ages monotonically and never reports a negative age", t => {
@@ -204,4 +208,17 @@ test("zero-sized RAM-backed filesystems are shown as unbounded, never as 0 B; ze
     assert.match(space.problems.join(" "), /unexpected form/, JSON.stringify(bad));
   }
   assert.equal(sample({ "/": { type: EXT4, blocks: NaN, bsize: 1, bfree: 0, bavail: 0 }, "/tmp": { type: EXT4, blocks: 0, bsize: 1, bfree: 0, bavail: 0 } }).state, "unavailable", "no usable root: unavailable");
+});
+
+test("a missing bfree is reported as unknown occupancy, never guessed from bavail", t => {
+  const m = createHostMonitor({ proc: procFixture(t), now: () => 1, monotonic: () => 1,
+    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 100, bsize: 4096, bavail: 15 }, "/tmp": { type: EXT4, blocks: 100, bsize: 4096, bfree: 20, bavail: 15 } }) });
+  m.sample();
+  const [root, tmp] = m.snapshot().space.roots;
+  assert.equal(root.free, null, "free is unknown");
+  assert.equal(root.available, 61440, "available is still reported");
+  assert.equal(tmp.free, 81920);
+  const bad = createHostMonitor({ proc: procFixture(t), now: () => 1, monotonic: () => 1, statfs: fakeStatfs({ "/": { type: EXT4, blocks: 100, bsize: 4096, bavail: 150 }, "/tmp": { type: EXT4, blocks: 100, bsize: 4096, bfree: "x", bavail: 1 } }) });
+  bad.sample();
+  assert.equal(bad.snapshot().space.state, "unavailable", "bavail above the block count, or a non-number bfree, is not a reading");
 });

@@ -7,6 +7,22 @@ import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 
+// A root is either bounded (a positive total, a free figure that is a number or null, an available figure) or the supported
+// unbounded form for a ramfs / size=0 tmpfs (zero blocks): ramBacked, no figures. Never a bounded 0 B.
+function validRoot(root) {
+  if (typeof root.ramBacked !== "boolean" || typeof root.path !== "string") return false;
+  if (root.unbounded === true) return root.ramBacked === true && root.total === null && root.free === null && root.available === null && typeof root.fsType === "string";
+  return root.total > 0 && (root.free === null || (root.free >= 0 && root.free <= root.total)) && root.available >= 0 && root.available <= root.total;
+}
+test("the root validator accepts bounded and unbounded readings and rejects a bounded 0 B", () => {
+  assert.ok(validRoot({ path: "/", total: 100, free: 20, available: 15, ramBacked: false, fsType: null }));
+  assert.ok(validRoot({ path: "/", total: 100, free: null, available: 15, ramBacked: false, fsType: null }));
+  assert.ok(validRoot({ path: "/tmp", unbounded: true, total: null, free: null, available: null, ramBacked: true, fsType: "ramfs" }));
+  assert.ok(!validRoot({ path: "/tmp", total: 0, free: 0, available: 0, ramBacked: true, fsType: "tmpfs" }));
+  assert.ok(!validRoot({ path: "/", unbounded: true, total: null, free: null, available: null, ramBacked: false, fsType: null }), "unbounded is only for RAM-backed");
+  assert.ok(validRoot(JSON.parse(JSON.stringify({ path: "/tmp", unbounded: true, total: null, free: null, available: null, ramBacked: true, fsType: "tmpfs" }))), "survives the JSON the server sends");
+});
+
 // The desk process, a fixture T3, and this host's real /proc and statfs: the response must carry the monitor
 // with sources and sample times, available or not, and only for an owner session.
 test("the owner Host panel read carries the monitor with source and sample time, and no per-request sampling", async () => {
@@ -50,7 +66,7 @@ test("the owner Host panel read carries the monitor with source and sample time,
     assert.equal(monitor.tmpTop, undefined, "no /tmp consumers scan");
     assert.equal(monitor.space.state, "ok");
     assert.deepEqual(monitor.space.roots.map((root) => root.path), ["/", "/tmp"]);
-    assert.ok(monitor.space.roots.every((root) => root.total > 0 && root.free >= 0 && typeof root.ramBacked === "boolean"));
+    assert.ok(monitor.space.roots.every(validRoot), "every root is a bounded reading or a supported unbounded RAM-backed one");
     const sampled = monitor.space.sampledAt;
     await new Promise((resolve) => setTimeout(resolve, 50));
     const second = (await (await read("paired")).json()).host.monitor;
