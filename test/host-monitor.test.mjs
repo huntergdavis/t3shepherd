@@ -1112,3 +1112,16 @@ test("scanTopLevel with a session used for another root drops the carry", async 
   assert.deepEqual(result.entries.map((e) => e.name), ["only"]);
   assert.equal(result.topLevelTotal, 1);
 });
+
+test("a root listing that only repeats the carried names cannot consume the whole scan", async () => {
+  const box = { t: 0 };
+  const names = Array.from({ length: 100 }, (_, i) => "d" + String(i).padStart(3, "0"));
+  const session = { root: "/r", iter: null, pos: 0, pending: [...names] };
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r", link: false }),
+    *readdir(p) { if (p === "/r") for (const n of names) { box.t += 1; yield n; } } };
+  const result = await scanTopLevel("/r", { ops, session, previous: new Map(), now: () => box.t, maxMs: 8, maxEntries: 150, sliceMs: 1e12 });
+  assert.ok(result.scanned > 0, `the carried names were measured (scanned ${result.scanned})`);
+  assert.ok(result.durationMs < 20, `the repeating listing stopped at its time share (${result.durationMs} ms, not 100)`);
+  assert.equal(result.listingCut, "time");
+  assert.ok(session.pos >= 1 && session.pos < 100, "the cursor stays where it stopped, so the next scan resumes");
+});
