@@ -72,6 +72,12 @@ is authenticated as; each caller sets its own role's `GH_TOKEN`.
 | `merged` | merge broker (#120), after a verified merge | refuses unless the PR is merged with a merge commit. Issues linked by GitHub's closing keywords only (`close/closes/closed`, `fix/fixes/fixed`, `resolve/resolves/resolved`; not "fixing" or "closing") plus any `--issue` become `ready-to-deploy` and lose `in-*`. An issue GitHub closed at **this** merge (its `closed` event names the merge commit) is reopened until deployed; an issue closed any other way is left untouched and reported. The PR is labelled last. `deployed` items are terminal and skipped, so a replayed receipt changes nothing |
 | `deployed` | deploy tool (#123), after a verified deploy | with `--sha`, every merged `ready-to-deploy` PR whose merge commit is contained in that commit (GitHub compare `identical|ahead`) and the **`ready-to-deploy`** issues it links get `deployed` and lose `ready-to-deploy`/`in-*`; issues are closed. `--issue N` deploys that issue directly. Each PR is labelled last, after its issues, so a failure part-way leaves the PR `ready-to-deploy` and the same call finishes the work. Refuses when 100 or more `ready-to-deploy` items exist (possibly partial list) |
 
+The closing-issue set of a merged PR is fixed on the first run for each (repo, PR, merge SHA) and recorded in
+`$DESK_DATA/status-labels/ledger.jsonl` (append-only, 0600, first row wins). Retries and replays of `merged` and
+`deployed` act only on that recorded set, so editing the PR body later neither strands nor adds an issue. The PR must
+be merged, and its merge commit must equal the receipt's `mergeSha` when one is given, before the set is recorded or
+any issue is written; an unreadable or unwritable ledger refuses before any write.
+
 Every item a hook acts on is read first and must positively identify itself (`number` and `html_url` naming this
 project's repo); a foreign, missing or mismatched response is refused (`CrossProjectError`) before any write.
 

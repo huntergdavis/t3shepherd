@@ -17,8 +17,10 @@ let dir, auditPath;
 before(() => { dir = mkdtempSync(join(tmpdir(), "status-labels-")); auditPath = join(dir, "audit", "audit.jsonl"); });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
+// Each hook instance gets its own ledger file unless a test shares one on purpose.
+let ledgerCount = 0;
 const make = (key, state = freshState(), extra = {}) =>
-  ({ state, labels: createStatusLabels({ gh: createFakeGh(state), project: PROJECTS[key], auditPath, now: () => new Date("2026-11-24T12:00:00Z"), ...extra }) });
+  ({ state, labels: createStatusLabels({ gh: createFakeGh(state), project: PROJECTS[key], auditPath, ledgerPath: join(dir, `ledger-${ledgerCount++}.jsonl`), now: () => new Date("2026-11-24T12:00:00Z"), ...extra }) });
 const names = item => item.labels.map(l => l.name).sort();
 const writes = state => state.calls.filter(a => ["POST", "PATCH", "DELETE"].includes(a[a.indexOf("--method") + 1]) || a.some(x => x.startsWith("query=mutation")));
 const repos = state => [...new Set(state.calls.filter(a => a[1] !== "graphql").map(a => /^repos\/([^/]+\/[^/]+)\//.exec(a.find(x => x.startsWith("repos/")))[1]))];
@@ -252,6 +254,84 @@ describe("deployed (deploy tool)", () => {
     const { labels } = make("t3shepherd", state, { syncBoard: false });
     await assert.rejects(labels.deployed({ sha: sha("9") }), { code: "too-many-ready-to-deploy" });
     assert.equal(writes(state).length, 0);
+  });
+
+  test("the closing set is fixed on the first run: removing a reference after a partial failure does not strand the issue", async () => {
+    const state = readyState();
+    const { labels } = make("t3shepherd", state, { syncBoard: false });
+    state.failPatchOnce = true;
+    await assert.rejects(labels.deployed({ sha: sha("9") }), /503/);
+    assert.equal(issueOf(state, T3S, 1).state, "open");
+    state.repos[T3S].pulls.find(p => p.number === 10).body = "No issue reference any more."; // edited between attempts
+    const retry = await labels.deployed({ sha: sha("9") });
+    assert.equal(retry.ledger[0].recorded, false, "the retry replays the recorded set");
+    assert.equal(issueOf(state, T3S, 1).state, "closed");
+    assert.deepEqual(names(issueOf(state, T3S, 1)), ["deployed"]);
+    assert.deepEqual(names(state.repos[T3S].pulls.find(p => p.number === 10)), ["deployed"]);
+  });
+
+  test("the closing set is fixed on the first run: a reference added after deploy never touches another issue", async () => {
+    const state = readyState();
+    const { labels } = make("t3shepherd", state, { syncBoard: false });
+    await labels.deployed({ sha: sha("9") });
+    // PR 11 is not contained in this deploy, so issue 2 stays ready-to-deploy. Edit PR 10 to claim it, then replay.
+    const pr10 = state.repos[T3S].pulls.find(p => p.number === 10);
+    pr10.body = "Closes #1\nCloses #2";
+    pr10.labels = [{ name: "ready-to-deploy" }]; // a stale state in which the PR is found again
+    state.calls.length = 0;
+    const replay = await labels.deployed({ sha: sha("9") });
+    assert.deepEqual(replay.results.filter(r => [1, 2].includes(r.number)).map(r => r.number), [1], "only the recorded issue is considered");
+    assert.deepEqual(names(issueOf(state, T3S, 2)), ["ready-to-deploy"]);
+    assert.equal(issueOf(state, T3S, 2).state, "open");
+    assert.ok(!writes(state).some(a => a.some(x => String(x).includes("issues/2"))));
+  });
+
+  test("a merge replay after the PR body gains a reference ignores it and uses the recorded set", async () => {
+    const state = freshState();
+    Object.assign(state.repos[T3S].pulls[0], { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1" });
+    const { labels } = make("t3shepherd", state, { syncBoard: false });
+    const first = await labels.merged({ pr: 10 });
+    assert.equal(first.ledger[0].recorded, true);
+    state.repos[T3S].pulls[0].body = "Closes #1\nCloses #2\nCloses #5";
+    const replay = await labels.merged({ pr: 10, issues: [3], mergeSha: sha("1") });
+    assert.equal(replay.ledger[0].recorded, false);
+    assert.deepEqual(replay.results.map(r => r.number), [1, 10]);
+    assert.deepEqual(names(issueOf(state, T3S, 2)), ["in-review"]);
+    assert.deepEqual(names(issueOf(state, T3S, 5)), ["blocked-owner"]);
+  });
+
+  test("the ledger is keyed by repo, PR and merge SHA, is private, and a failure to record it refuses before any write", async () => {
+    const state = freshState();
+    Object.assign(state.repos[T3S].pulls[0], { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1" });
+    const path = join(dir, "ledger-keyed.jsonl");
+    const { labels } = make("t3shepherd", state, { syncBoard: false, ledgerPath: path });
+    await labels.merged({ pr: 10 });
+    const rows = readFileSync(path, "utf8").trim().split("\n").map(l => JSON.parse(l));
+    assert.deepEqual(rows.map(r => [r.key, r.issues]), [[`${T3S}#10@${sha("1")}`, [1]]]);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    // A different merge SHA for the same PR number is a different key.
+    state.repos[T3S].pulls[0].merge_commit_sha = sha("3");
+    await labels.merged({ pr: 10 });
+    assert.equal(readFileSync(path, "utf8").trim().split("\n").length, 2);
+    // Unwritable ledger: refuse before any write.
+    const blocker = join(dir, "ledger-blocker");
+    writeFileSync(blocker, "");
+    const fresh = freshState();
+    Object.assign(fresh.repos[T3S].pulls[0], { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1" });
+    const { labels: broken } = make("t3shepherd", fresh, { syncBoard: false, ledgerPath: join(blocker, "ledger.jsonl") });
+    await assert.rejects(broken.merged({ pr: 10 }), { code: "ledger-unwritable" });
+    assert.equal(writes(fresh).length, 0);
+  });
+
+  test("an unmerged PR or a receipt for another merge commit is refused before the ledger or any issue write", async () => {
+    const state = freshState();
+    const path = join(dir, "ledger-refused.jsonl");
+    const { labels } = make("t3shepherd", state, { syncBoard: false, ledgerPath: path });
+    await assert.rejects(labels.merged({ pr: 10 }), { code: "pr-not-merged" });
+    Object.assign(state.repos[T3S].pulls[0], { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1" });
+    await assert.rejects(labels.merged({ pr: 10, mergeSha: sha("2") }), { code: "merge-sha-mismatch" });
+    assert.equal(writes(state).length, 0);
+    assert.throws(() => readFileSync(path), { code: "ENOENT" });
   });
 
   test("by issue: marks one issue deployed and closes it; reruns are no-ops", async () => {
