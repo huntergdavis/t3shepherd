@@ -81,6 +81,7 @@ try {
       ], initialSnapshotTimeoutMs, undefined, signal),
     });
     function shutdown() {
+      broker.stopAutomaticRecovery();
       stopWatcher?.();
       server.close();
     }

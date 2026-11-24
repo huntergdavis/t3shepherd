@@ -1,5 +1,7 @@
 import { canChooseApproval, matchApproval, offersApprovalDecision, validApprovalRequestId } from "../public/native-approval.js";
 
+export const approvalDispatchTimeoutMs = 30_000;
+
 // The owner credential is sent only to the fixed local T3 service.
 const t3 = new URL("http://127.0.0.1:3773");
 
@@ -41,7 +43,12 @@ function approvalSocketExchange(url, target, timeoutMs, onApproval) {
       try {
         const decoded = JSON.parse(data);
         for (const frame of Array.isArray(decoded) ? decoded : [decoded]) {
-          if (settled || frame?._tag !== "Exit") continue;
+          if (settled) return;
+          if (frame?._tag === "Ping") {
+            socket.send(JSON.stringify({ _tag: "Pong" }));
+            continue;
+          }
+          if (frame?._tag !== "Exit") continue;
           const id = String(frame.requestId);
           if (phase === "identity" && id === "1") {
             if (frame.exit?._tag !== "Success") return fail();
@@ -53,7 +60,14 @@ function approvalSocketExchange(url, target, timeoutMs, onApproval) {
             send("2", "orchestration.getThreadProjection", { threadId: target.threadId });
           } else if (phase === "projection" && id === "2") {
             if (frame.exit?._tag !== "Success") return fail();
-            const approval = matchApproval(frame.exit.value, target);
+            const projection = frame.exit.value;
+            const approval = matchApproval(projection, target);
+            if (approval && target.requireLiveSession) {
+              const sessions = Array.isArray(projection.providerSessions) ? projection.providerSessions : [];
+              const matching = sessions.filter(session => session?.id === approval.responseCapability?.providerSessionId);
+              approval.providerSessionActive = matching.length === 1 &&
+                ["ready", "running", "waiting"].includes(matching[0].status);
+            }
             if (!onApproval) return finish(null, approval);
             const next = onApproval(approval);
             if (!next.command) return finish(null, next);
@@ -77,9 +91,9 @@ function sameApproval(approval, expected) {
     approval.kind === expected.kind && approval.createdAt === expected.createdAt;
 }
 
-export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, timeoutMs = 6000 }) {
+export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, timeoutMs = 6000, dispatchTimeoutMs = approvalDispatchTimeoutMs }) {
   if (Boolean(cookie) === Boolean(bearerToken)) throw new Error("Provide exactly one T3 session credential.");
-  async function openApproval(target, onApproval) {
+  async function openApproval(target, onApproval, socketTimeoutMs = timeoutMs) {
     if (!validApprovalRequestId(target.requestId)) return null;
     const response = await request(new URL("/api/auth/websocket-ticket/rpc", t3), {
       method: "POST",
@@ -95,7 +109,7 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
     url.protocol = "ws:";
     url.searchParams.set("wsTicket", ticket);
     url.searchParams.set("orchestrationProtocol", "2");
-    return approvalSocketExchange(url, target, timeoutMs, onApproval);
+    return approvalSocketExchange(url, target, socketTimeoutMs, onApproval);
   }
 
   return {
@@ -113,6 +127,7 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
         if (!sameApproval(current, expected) || current.status !== "pending" ||
             current.cardStatus !== "waiting" || current.responseCapability?.type !== "live" ||
             current.responseCapability.providerSessionId !== expected.providerSessionId ||
+            (expected.requireLiveSession && !current.providerSessionActive) ||
             (expected.source === "automatic-watcher" && current.decision != null))
           return { outcome: "approval-changed" };
         if (!offersApprovalDecision(current.options, command.decision))
@@ -124,7 +139,7 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
         // socket turn as the send. Native T3 checks pending state at dispatch.
         const refusal = beforeSend();
         return refusal ? { outcome: refusal } : { command };
-      });
+      }, dispatchTimeoutMs);
       return response ?? { outcome: "approval-changed" };
     },
     async readDecision(expected) {
