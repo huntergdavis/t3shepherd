@@ -82,7 +82,7 @@ function fixture(t) {
       assert.equal(commands[0].tag, "orchestration.getThreadProjection");
       const { threadId } = commands[0].payload;
       reads.push(threadId);
-      return [responses.get(threadId)];
+      return [await (state.discoveryProjection ?? (id => responses.get(id)))(threadId)];
     },
   });
   const audit = () => db.prepare("SELECT target,attempt,claimed_actor,decision,outcome,sequence FROM prototype_approval_audit ORDER BY id").all();
@@ -126,6 +126,114 @@ test("new worker and Coordinator hints send one scoped accept per card and audit
     assert.equal(f.frames.length, 2);
     assert.equal(f.audit().length, 6);
   } finally { await stop(); }
+});
+
+function streamFixture(t, f) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const poller = f.createPoller();
+  let update;
+  const stop = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
+    update = onItems;
+    return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  }, log() {} });
+  t.after(stop);
+  update([{ kind: "snapshot", snapshot: { snapshotSequence: 1, threads: [] } }]);
+  return {
+    stop,
+    update(thread, sequence) { update([{ kind: "thread.updated", location: "active", sequence, thread }]); },
+    async tick(ms) { t.mock.timers.tick(ms); await settle(); },
+  };
+}
+
+test("an unavailable hint projection retries after two seconds and records one exact accept", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const worker = hint(lanes[1]), card = projection(worker);
+  const another = projection(hint(lanes[1], "another-request"));
+  f.responses.set(worker.id, {
+    ...card, runtimeRequests: [...card.runtimeRequests, ...another.runtimeRequests],
+    turnItems: [...card.turnItems, ...another.turnItems],
+  });
+  f.state.discoveryProjection = id => {
+    if (f.reads.length === 1) throw new Error("fixture projection unavailable");
+    return f.responses.get(id);
+  };
+  stream.update(worker, 2);
+  await settle();
+  assert.deepEqual(f.reads, [worker.id]);
+  assert.deepEqual(f.audit(), []);
+  await stream.tick(1999);
+  stream.update(worker, 3);
+  await settle();
+  assert.deepEqual(f.reads, [worker.id], "a repeated hint cannot bypass the two-second delay");
+  await stream.tick(1);
+  assert.deepEqual(f.reads, [worker.id, worker.id]);
+  assert.deepEqual(f.frames.map(({ threadId, requestId, decision }) => [threadId, requestId, decision]),
+    [[worker.id, "request", "accept"]]);
+  assert.deepEqual(f.audit().map(({ outcome }) => outcome), ["claimed", "dispatching", "dispatch-recorded"]);
+  await stream.tick(25_000);
+  assert.equal(f.reads.length, 2);
+  assert.equal(f.frames.length, 1);
+});
+
+test("unavailable reads exhaust the short retry budget while another thread can be accepted", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const worker = hint(lanes[1]), coordinator = hint(lanes[2]);
+  f.responses.set(coordinator.id, projection(coordinator));
+  f.state.discoveryProjection = id => {
+    if (id === worker.id) throw new Error("fixture projection unavailable");
+    return f.responses.get(id);
+  };
+  stream.update(worker, 2);
+  await settle();
+  stream.update(coordinator, 3);
+  await settle();
+  assert.deepEqual(f.frames.map(frame => frame.threadId), [coordinator.id]);
+  for (const [i, delay] of [2000, 5000, 15000].entries()) {
+    await stream.tick(delay - 1);
+    assert.equal(f.reads.filter(id => id === worker.id).length, i + 1);
+    await stream.tick(1);
+    assert.equal(f.reads.filter(id => id === worker.id).length, i + 2);
+  }
+  await stream.tick(30_000);
+  assert.equal(f.reads.filter(id => id === worker.id).length, 4);
+  assert.deepEqual(f.frames.map(frame => frame.threadId), [coordinator.id]);
+});
+
+for (const change of ["clear", "replace", "stop"]) {
+  test(`a ${change} cancels the previous hint's scheduled projection retry`, async t => {
+    const f = fixture(t);
+    const stream = streamFixture(t, f);
+    const worker = hint(lanes[1]), replacement = hint(lanes[1], "replacement");
+    f.responses.set(worker.id, projection(replacement));
+    f.state.discoveryProjection = id => {
+      if (f.reads.length === 1) throw new Error("fixture projection unavailable");
+      return f.responses.get(id);
+    };
+    stream.update(worker, 2);
+    await settle();
+    if (change === "stop") await stream.stop();
+    else stream.update(change === "replace" ? replacement : { ...worker, pendingRuntimeRequest: null }, 3);
+    await settle();
+    await stream.tick(25_000);
+    assert.deepEqual(f.reads, change === "replace" ? [worker.id, worker.id] : [worker.id]);
+    assert.deepEqual(f.frames.map(frame => frame.requestId), change === "replace" ? ["replacement"] : []);
+  });
+}
+
+test("an uncertain decision does not schedule another discovery read", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  f.state.loseReceipt = true;
+  stream.update(worker, 2);
+  await settle();
+  assert.deepEqual(f.audit().map(({ outcome }) => outcome), ["claimed", "dispatching", "dispatch-unknown"]);
+  await stream.tick(25_000);
+  assert.deepEqual(f.reads, [worker.id]);
+  assert.equal(f.frames.length, 1);
 });
 
 test("reserved roles, self-approval, a decline-only card and over-budget IDs are audited once without a decision", async t => {
