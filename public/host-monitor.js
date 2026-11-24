@@ -59,7 +59,7 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
     ]),
     section("Largest /tmp directories", monitor.tmpTop, monitor, receivedAt, now, (t) => {
       const lines = t.entries.length
-        ? t.entries.map((e) => `${e.name}: ${e.lowerBound ? "at least " : ""}${size(e.bytes)}` + (e.scansAgo > 0 ? ` (last measured ${e.scansAgo} scan${e.scansAgo === 1 ? "" : "s"} ago)` : ""))
+        ? t.entries.map((e) => `${e.name}: ${e.lowerBound ? "at least " : ""}${size(e.bytes)}` + (e.unreadable > 0 ? ` (${e.unreadable} unreadable)` : "") + (e.scansAgo > 0 ? ` (last measured ${e.scansAgo} scan${e.scansAgo === 1 ? "" : "s"} ago)` : ""))
         : ["No entries."];
       lines.push(`Scanned ${t.scanned} entries in ${t.durationMs} ms` + (t.unreadable ? ` · ${t.unreadable} unreadable` : ""));
       if (t.partial) {
@@ -69,6 +69,7 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
           ? `Partial scan: sizes are lower bounds; ${t.unscannedTopLevel ?? 0}${total} top-level entries were not reached this time${never}.`
           : "Partial scan: directories marked \"at least\" are larger than one scan reads, so those sizes are lower bounds.");
       }
+      if (t.entries.some((e) => e.unreadable > 0)) lines.push("Some contents could not be read, so a directory with unreadable parts is a lower bound, not an exact size.");
       if (t.listingTruncated) lines.push("This directory has more entries than the scan lists; the rest are not examined.");
       if (t.approximate) lines.push("Very many hard links: some files may be counted more than once.");
       return lines;

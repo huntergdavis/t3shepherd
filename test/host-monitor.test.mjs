@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -659,4 +659,86 @@ test("time-bound scans rotate through every entry, retained big values included,
     assert.ok([...memory.values()].filter((value) => value.cut === "time").length >= 1, "the time share is what binds");
   }
   assert.equal(memory.size, 46, "every entry has been measured");
+});
+
+// An unreadable part makes the entry a lower bound; it is a failure, not a comparable cap.
+const lockedOps = (box) => ({
+  lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r" || p.split("/").length === 3, link: false }),
+  *readdir(p) {
+    if (p === "/r") { yield "locked"; return; }
+    if (box.denied) throw errno("EACCES");
+    for (let i = 0; i < 12_800; i++) yield "f" + i; // 12,800 children x 4 KiB, about 50 MiB, plus the directory
+  },
+});
+
+test("an EACCES directory is an incomplete lower bound, flagged unreadable, not an exact 4 KiB", async () => {
+  const result = await scanTopLevel("/r", { ops: lockedOps({ denied: true }) });
+  assert.deepEqual(result.entries[0], { name: "locked", bytes: 4096, scansAgo: 0, lowerBound: true, unreadable: 1 });
+  assert.equal(result.partial, true);
+  assert.equal(result.unreadable, 1);
+  assert.equal(result.memory.get("locked").lowerBound, true);
+  assert.equal(result.memory.get("locked").cut, "unreadable");
+});
+
+test("a vanished entry is not an unreadable failure", async () => {
+  const ops = lockedOps({ denied: false });
+  ops.readdir = function* (p) { if (p === "/r") { yield "locked"; return; } throw errno("ENOENT"); };
+  const result = await scanTopLevel("/r", { ops });
+  assert.equal(result.unreadable, 0);
+  assert.equal(result.entries[0].lowerBound, false);
+});
+
+test("a newly unreadable directory does not replace a larger earlier measurement until it is too old", async t => {
+  const box = { denied: false };
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r",
+    scan: (root, options) => scanTopLevel(root, { ...options, ops: lockedOps(box) }) });
+  await monitor.scanTmp();
+  const big = monitor.snapshot().tmpTop.entries[0];
+  assert.equal(big.lowerBound, false);
+  assert.ok(big.bytes > 40 * 2 ** 20);
+  box.denied = true;
+  for (const ago of [1, 2]) {
+    await monitor.scanTmp();
+    const kept = monitor.snapshot().tmpTop.entries[0];
+    assert.equal(kept.bytes, big.bytes, `kept at age ${ago}`);
+    assert.equal(kept.scansAgo, ago);
+    assert.equal(monitor.snapshot().tmpTop.partial, true);
+  }
+  await monitor.scanTmp();
+  const replaced = monitor.snapshot().tmpTop.entries[0];
+  assert.equal(replaced.bytes, 4096);
+  assert.equal(replaced.lowerBound, true);
+  assert.equal(replaced.unreadable, 1);
+  assert.equal(replaced.scansAgo, 0);
+});
+
+test("a real chmod 000 directory is reported as an unreadable lower bound", async t => {
+  if (process.getuid?.() === 0) return t.skip("root ignores permissions");
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hm-eacces-"));
+  mkdirSync(join(root, "locked"));
+  writeFileSync(join(root, "locked", "f"), "x".repeat(10_000));
+  chmodSync(join(root, "locked"), 0o000);
+  t.after(() => { chmodSync(join(root, "locked"), 0o755); rmSync(root, { recursive: true, force: true }); });
+  const result = await scanTopLevel(root);
+  const entry = result.entries.find((e) => e.name === "locked");
+  assert.equal(entry.lowerBound, true);
+  assert.equal(entry.unreadable, 1);
+  assert.equal(result.unreadable, 1);
+  assert.equal(result.partial, true);
+});
+
+test("a capped walk that also hit an unreadable part is not comparable with an earlier complete sample", async () => {
+  const ops = {
+    lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r" || p.split("/").length <= 4, link: false }),
+    *readdir(p) {
+      if (p === "/r") { yield "d"; return; }
+      if (p === "/r/d") { yield "locked"; for (let i = 0; i < 100; i++) yield "f" + i; return; }
+      throw errno("EACCES");
+    },
+  };
+  const previous = new Map([["d", { bytes: 50 * 2 ** 20, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null }]]);
+  const result = await scanTopLevel("/r", { ops, previous, generation: 2, maxEntries: 40 });
+  assert.equal(result.memory.get("d").cut === "cap" && result.memory.get("d").scan === 2, false, "the older, larger sample is kept");
+  assert.equal(result.entries[0].bytes, 50 * 2 ** 20);
+  assert.equal(result.entries[0].scansAgo, 1);
 });

@@ -96,3 +96,12 @@ test("a desk that reports no monitor is shown as unavailable, never as healthy",
     assert.deepEqual(only.lines, ["This desk did not report host pressure."]);
   }
 });
+
+test("an entry with unreadable contents renders as a lower bound with the unreadable count and a note", () => {
+  const monitor = base();
+  monitor.tmpTop = { ...monitor.tmpTop, unreadable: 1, partial: true, unscannedTopLevel: 0, neverMeasured: 0,
+    entries: [{ name: "locked", bytes: 4096, scansAgo: 0, lowerBound: true, unreadable: 1 }] };
+  const lines = find(describeHostMonitor(monitor, { receivedAt: 0, now: 0 }), "Largest /tmp directories").lines;
+  assert.equal(lines[0], "locked: at least 4.0 KiB (1 unreadable)");
+  assert.ok(lines.some((line) => line.includes("could not be read")));
+});
