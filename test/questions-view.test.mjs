@@ -4392,6 +4392,89 @@ for (const transition of ["reconnect", "bootstrap", "unpair"]) {
   });
 }
 
+for (const transition of ["reconnect", "bootstrap", "unpair"]) {
+  test(`Questions badge fences delayed old counts during an equal-sequence Projects ${transition}`, async t => {
+    const old = Promise.withResolvers(), replacement = Promise.withResolvers();
+    const request = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+    let stage = "initial", view;
+    const globalReads = { initial: 0, old: 0, new: 0 };
+    t.after(() => {
+      old.resolve();
+      replacement.resolve();
+      if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick();
+    });
+    view = await mountShellList(t, "#projects/project", undefined, {
+      strip: true, pendingRequest: request, secondWorker: true, secondProject: "other",
+      extraProjects: [{ id: "other", title: "Other project" }],
+      getProjection(projection) {
+        const reading = stage;
+        const globalOnly = projection.thread.id === "worker2";
+        if (globalOnly) globalReads[reading]++;
+        const requests = globalOnly && reading === "new"
+          ? [request, { ...request, id: "q2" }]
+          : [request];
+        const make = () => Response.json({ projection: { ...projection, runtimeRequests: requests,
+          turnItems: requests.map(({ id }) => ({ type: "user_input_request", requestId: id,
+            questions: [{ id: "answer", question: "Proceed?" }] })),
+        } });
+        return globalOnly && reading !== "initial" ? (reading === "old" ? old : replacement).promise.then(make) : make();
+      },
+    });
+    const badge = () => view.text(view.nav);
+    await view.tick(0);
+    await settle();
+    assert.match(badge(), /Questions \(2\+\)/);
+    stage = "old";
+    await view.refresh();
+    await view.tick(0);
+    assert.ok(globalReads.old > 0, "a previous-environment global projection must still be in flight");
+    assert.match(badge(), /Questions \(…\)/);
+
+    stage = "new";
+    if (transition === "unpair") view.setPaired(false);
+    else {
+      view.switchEnvironment("env-b");
+      view.updateProject({ title: "Environment B project" });
+      view.updateWorker({ title: "Environment B worker" });
+    }
+    if (transition === "bootstrap") { await view.refresh(); await view.tick(0); }
+    else await reconnectProjectsShell(view, 1);
+
+    if (transition === "unpair") {
+      assert.match(view.text(), /Connect to your desk/);
+      assert.equal(view.workspace.querySelector("iframe"), null);
+    } else {
+      assert.match(view.text(view.elements.get("#desk-projects")), /Environment B project/);
+      assert.match(badge(), /Questions \(…\)/, "replacement count is still held");
+      assert.equal(globalReads.new, 1, "start one global projection for the replacement environment");
+      if (transition === "reconnect") {
+        const iframe = view.workspace.querySelector("iframe");
+        await reconnectProjectsShell(view, 1);
+        assert.equal(view.workspace.querySelector("iframe"), iframe);
+        assert.equal(globalReads.new, 1, "same-environment verification must reuse the current global read");
+        assert.match(badge(), /Questions \(…\)/);
+      }
+    }
+
+    old.resolve();
+    await settle();
+    if (transition === "unpair") {
+      assert.doesNotMatch(badge(), /Questions \(/);
+      assert.equal(globalReads.new, 0);
+    } else {
+      assert.match(badge(), /Questions \(…\)/, "the old response cannot settle the new badge");
+      replacement.resolve();
+      await settle();
+      assert.match(badge(), /Questions \(3\+\)/);
+      if (transition === "reconnect") {
+        await reconnectProjectsShell(view, 1);
+        assert.equal(globalReads.new, 1, "an unchanged reconnect must keep settled coverage");
+        assert.match(badge(), /Questions \(3\+\)/);
+      }
+    }
+  });
+}
+
 test("an embedded Projects reconnect with a rejected ticket promptly revalidates unpair", async t => {
   let denied = false;
   let v;
