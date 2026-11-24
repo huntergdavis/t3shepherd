@@ -1,0 +1,261 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import {
+  createHostMonitor, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanTopLevel, STALE_AFTER_MS,
+  TMP_SCAN_INTERVAL_MS, TMP_STALE_AFTER_MS,
+} from "../lib/host-monitor.mjs";
+
+const TMPFS = 0x01021994, EXT4 = 0xef53;
+const psi = (some, full) => `some avg10=${some[0]} avg60=${some[1]} avg300=0.00 total=12345\n` +
+  (full ? `full avg10=${full[0]} avg60=${full[1]} avg300=0.00 total=99\n` : "");
+
+function procFixture(t, { pressure = true, load = "0.52 0.58 0.59 1/1234 5678\n" } = {}) {
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "host-proc-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  if (pressure) {
+    mkdirSync(join(root, "pressure"));
+    writeFileSync(join(root, "pressure/cpu"), psi(["1.50", "0.80"]));
+    writeFileSync(join(root, "pressure/memory"), psi(["0.20", "0.10"], ["0.05", "0.02"]));
+    writeFileSync(join(root, "pressure/io"), psi(["12.00", "7.25"], ["10.00", "6.00"]));
+  }
+  if (load !== null) writeFileSync(join(root, "loadavg"), load);
+  return root;
+}
+const fakeStatfs = (table) => (path) => {
+  const entry = table[path];
+  if (entry instanceof Error) throw entry;
+  return entry;
+};
+const errno = (code) => Object.assign(new Error(code), { code });
+
+test("PSI parser reads some and optional full avg10/avg60 and rejects malformed input", () => {
+  assert.deepEqual(parsePressure(psi(["1.50", "0.80"], ["0.05", "0.02"])), {
+    some: { avg10: 1.5, avg60: 0.8 }, full: { avg10: 0.05, avg60: 0.02 },
+  });
+  assert.deepEqual(parsePressure(psi(["0.00", "0.00"])), { some: { avg10: 0, avg60: 0 } });
+  for (const bad of ["", "full avg10=0.00 avg60=0.00 avg300=0 total=0\n", "some avg10=abc avg60=1 avg300=1 total=1\n",
+    "some avg10=101.00 avg60=1 avg300=1 total=1\n", "some avg10=1 avg300=1 total=1\n",
+    "some avg10=1 avg60=1 total=1\nsome avg10=2 avg60=2 total=2\n", "bogus avg10=1 avg60=1\n", "some avg10=-1 avg60=1\n"])
+    assert.throws(() => parsePressure(bad), /format/, JSON.stringify(bad));
+});
+
+test("loadavg parser reads the three averages and rejects malformed input", () => {
+  assert.deepEqual(parseLoadavg("0.52 0.58 0.59 1/1234 5678\n"), { load1: 0.52, load5: 0.58, load15: 0.59 });
+  for (const bad of ["", "0.5 0.5 0.5", "a b c d", "0.5 -1 0.5 1/1 1\n", "NaN 0 0 1/1 1"])
+    assert.throws(() => parseLoadavg(bad), /format/, JSON.stringify(bad));
+});
+
+test("a fixture /proc and statfs yield source, timestamp and values; RAM-backed /tmp is identified", t => {
+  const proc = procFixture(t);
+  let clock = 1_700_000_000_000;
+  const monitor = createHostMonitor({ proc, now: () => clock, cpuCount: () => 8,
+    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1000, bsize: 4096, bavail: 250 }, "/tmp": { type: TMPFS, blocks: 2048, bsize: 4096, bavail: 1024 } }) });
+  monitor.sample();
+  clock += 5000;
+  const snap = monitor.snapshot();
+  assert.equal(snap.now, clock);
+  assert.equal(snap.pressure.state, "ok");
+  assert.equal(snap.pressure.source, proc + "/pressure");
+  assert.equal(snap.pressure.sampledAt, 1_700_000_000_000);
+  assert.equal(snap.pressure.ageMs, 5000);
+  assert.deepEqual(snap.pressure.io, { some: { avg10: 12, avg60: 7.25 }, full: { avg10: 10, avg60: 6 } });
+  assert.deepEqual(snap.pressure.cpu, { some: { avg10: 1.5, avg60: 0.8 } });
+  assert.deepEqual(snap.load, { state: "ok", source: proc + "/loadavg", sampledAt: 1_700_000_000_000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8,
+    ageMs: 5000, stale: false, staleAfterMs: STALE_AFTER_MS });
+  assert.equal(snap.space.source, "statfs");
+  assert.deepEqual(snap.space.roots, [
+    { path: "/", total: 4096000, free: 1024000, ramBacked: false, fsType: null },
+    { path: "/tmp", total: 8388608, free: 4194304, ramBacked: true, fsType: "tmpfs" },
+  ]);
+  assert.equal(snap.tmpTop.state, "unavailable");
+  assert.equal(snap.tmpTop.reason, "Not sampled yet.");
+});
+
+test("missing, unreadable and malformed sources are unavailable with a fixed reason and never leak file content or paths", t => {
+  const noPsi = createHostMonitor({ proc: procFixture(t, { pressure: false, load: null }), statfs: fakeStatfs({ "/": errno("EACCES"), "/tmp": errno("ENOENT") }) });
+  noPsi.sample();
+  const snap = noPsi.snapshot();
+  assert.equal(snap.pressure.state, "unavailable");
+  assert.equal(snap.pressure.reason, "Pressure stall information is not available on this host.");
+  assert.equal(snap.load.reason, "Load average is not available on this host.");
+  assert.equal(snap.space.state, "unavailable");
+  assert.match(snap.space.reason, /Free space for \/ is not readable by the desk\./);
+  assert.match(snap.space.reason, /Free space for \/tmp is not available on this host\./);
+  const secret = "SECRET-FILE-CONTENT";
+  const bad = createHostMonitor({ readText: () => secret, statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 }, "/tmp": errno("EIO") }) });
+  bad.sample();
+  const badSnap = bad.snapshot();
+  assert.equal(badSnap.pressure.reason, "Pressure stall information has an unexpected format.");
+  assert.equal(badSnap.load.reason, "Load average has an unexpected format.");
+  assert.equal(badSnap.space.state, "ok");
+  assert.deepEqual(badSnap.space.problems, ["Free space for /tmp could not be read."]);
+  assert.ok(!JSON.stringify(badSnap).includes(secret));
+});
+
+test("a failed read replaces the previous reading rather than leaving old numbers on screen", t => {
+  const proc = procFixture(t);
+  const monitor = createHostMonitor({ proc, statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 }, "/tmp": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 } }) });
+  monitor.sample();
+  assert.equal(monitor.snapshot().pressure.state, "ok");
+  writeFileSync(join(proc, "pressure/cpu"), "garbage\n");
+  monitor.sample();
+  const snap = monitor.snapshot();
+  assert.equal(snap.pressure.state, "unavailable");
+  assert.equal(snap.pressure.cpu, undefined);
+  assert.equal(snap.load.state, "ok");
+});
+
+test("readings become stale after three intervals and /tmp scans after three scan intervals, exactly", t => {
+  let clock = 0;
+  const monitor = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 }, "/tmp": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 } }),
+    scan: async () => ({ entries: [], scanned: 0, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 0 }) });
+  monitor.sample();
+  clock = STALE_AFTER_MS;
+  assert.equal(monitor.snapshot().pressure.stale, false, "exactly three intervals is not yet stale");
+  clock = STALE_AFTER_MS + 1;
+  const snap = monitor.snapshot();
+  assert.equal(snap.pressure.stale, true);
+  assert.equal(snap.load.stale, true);
+  assert.equal(snap.space.stale, true);
+  assert.equal(STALE_AFTER_MS, 3 * MONITOR_INTERVAL_MS);
+  assert.equal(TMP_STALE_AFTER_MS, 3 * TMP_SCAN_INTERVAL_MS);
+});
+
+test("timers sample at the stated cadence, snapshots read nothing, and the scan runs at start and then every ten minutes", async t => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const reads = [], scans = [];
+  const monitor = createHostMonitor({ readText: (path) => { reads.push(path); return path.endsWith("loadavg") ? "1 1 1 1/1 1" : psi(["0", "0"]); },
+    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 }, "/tmp": { type: EXT4, blocks: 1, bsize: 1, bavail: 1 } }),
+    scan: async () => { scans.push(1); return { entries: [], scanned: 0, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 0 }; } });
+  monitor.start();
+  t.after(() => monitor.stop());
+  assert.equal(reads.length, 4, "pressure x3 and loadavg at start");
+  await new Promise((resolve) => setImmediate(resolve)); // the first scan finishes
+  for (let i = 0; i < 100; i++) monitor.snapshot();
+  assert.equal(reads.length, 4, "a request never reads /proc");
+  t.mock.timers.tick(MONITOR_INTERVAL_MS - 1);
+  assert.equal(reads.length, 4);
+  t.mock.timers.tick(1);
+  assert.equal(reads.length, 8);
+  t.mock.timers.tick(TMP_SCAN_INTERVAL_MS);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(scans.length, 2, "once at start, once after ten minutes");
+});
+
+test("the monitor never shells out", () => {
+  const source = readFileSync(new URL("../lib/host-monitor.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /child_process|execFile|spawn|exec\(/);
+});
+
+// --- /tmp first-level scan ---
+function tree(t) {
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "host-tmp-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = (path, bytes) => { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), Buffer.alloc(bytes, 1)); };
+  file("big/a.bin", 3 * 1024 * 1024); file("big/deep/b.bin", 1024 * 1024);
+  file("medium/c.bin", 2 * 1024 * 1024);
+  file("small/d.bin", 64 * 1024);
+  file("top-level-file.bin", 512 * 1024);
+  mkdirSync(join(root, "empty"));
+  return root;
+}
+
+test("scanTopLevel totals allocated bytes per first-level entry and ranks them", async t => {
+  const result = await scanTopLevel(tree(t), { top: 3 });
+  assert.deepEqual(result.entries.map((e) => e.name), ["big", "medium", "top-level-file.bin"]);
+  assert.ok(result.entries[0].bytes >= 4 * 1024 * 1024 && result.entries[0].bytes < 5 * 1024 * 1024, "big ~ 4 MiB allocated");
+  assert.ok(result.entries[1].bytes >= 2 * 1024 * 1024);
+  assert.equal(result.partial, false);
+  assert.equal(result.unreadable, 0);
+  assert.equal(result.unscannedTopLevel, 0);
+  assert.ok(result.scanned >= 9);
+});
+
+test("scanTopLevel does not follow symlinks", async t => {
+  const root = tree(t);
+  symlinkSync(join(root, "big"), join(root, "link-to-big"));
+  const sizes = Object.fromEntries((await scanTopLevel(root, { top: 10 })).entries.map((e) => [e.name, e.bytes]));
+  assert.ok(sizes["link-to-big"] < 8192, "the link itself, not its 4 MiB target");
+});
+
+const fake = (layout, devs = {}) => ({
+  readdir(path) {
+    const dir = layout[path];
+    if (dir instanceof Error) throw dir;
+    return Object.entries(dir ?? {}).map(([name, value]) => ({ name, directory: typeof value === "object", link: false }));
+  },
+  lstat(path) {
+    const parts = path.split("/").filter(Boolean);
+    let value = layout["/r"];
+    for (const part of parts.slice(1)) value = value?.[part];
+    if (value instanceof Error) throw value;
+    return { dev: devs[path] ?? 1, blocks: typeof value === "number" ? value : 0, size: 0 };
+  },
+});
+
+test("scanTopLevel skips other filesystems, counts unreadable entries and keeps going", async () => {
+  const layout = { "/r": { a: { x: 8 }, mnt: { y: 800 }, denied: { z: 1 } }, "/r/a": { x: 8 }, "/r/mnt": { y: 800 }, "/r/denied": new Error("EACCES") };
+  const ops = fake(layout, { "/r/mnt": 2, "/r/mnt/y": 2 });
+  const result = await scanTopLevel("/r", { ops });
+  const sizes = Object.fromEntries(result.entries.map((e) => [e.name, e.bytes]));
+  assert.equal(sizes.a, 4096, "8 blocks of 512 bytes");
+  assert.equal(sizes.mnt, 0, "another device is not counted");
+  assert.equal(result.unreadable, 1);
+});
+
+test("scanTopLevel stops at its entry budget and says so", async () => {
+  const layout = { "/r": { a: { x: 1, y: 1 }, b: { x: 9 }, c: { x: 9 } }, "/r/a": { x: 1, y: 1 }, "/r/b": { x: 9 }, "/r/c": { x: 9 } };
+  const result = await scanTopLevel("/r", { ops: fake(layout), maxEntries: 3 });
+  assert.equal(result.partial, true);
+  assert.ok(result.unscannedTopLevel >= 1);
+  assert.ok(result.scanned <= 3);
+});
+
+test("scanTopLevel stops at its time budget", async () => {
+  let clock = 0;
+  const layout = { "/r": { a: { x: 1 }, b: { x: 1 } }, "/r/a": { x: 1 }, "/r/b": { x: 1 } };
+  const ops = fake(layout);
+  const lstat = ops.lstat;
+  ops.lstat = (path) => { clock += 2000; return lstat(path); };
+  const result = await scanTopLevel("/r", { ops, now: () => clock, maxMs: 3000 });
+  assert.equal(result.partial, true);
+});
+
+test("a /tmp scan result and failure appear in the snapshot with source and time", async t => {
+  let clock = 1000;
+  const good = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({}),
+    scan: async () => ({ entries: [{ name: "big", bytes: 5 }], scanned: 3, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 4 }) });
+  await good.scanTmp();
+  assert.deepEqual(good.snapshot().tmpTop.entries, [{ name: "big", bytes: 5 }]);
+  assert.equal(good.snapshot().tmpTop.source, "scan of /tmp (first-level directories, no shell)");
+  const failing = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({}), scan: async () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); } });
+  await failing.scanTmp();
+  assert.equal(failing.snapshot().tmpTop.state, "unavailable");
+  assert.equal(failing.snapshot().tmpTop.reason, "/tmp is not available on this host.");
+});
+
+test("a tight budget is spent on the previously largest entries first, and the rest rotate across scans", async () => {
+  const layout = { "/r": { a: { x: 1 }, b: { x: 900 }, c: { x: 5 }, d: { x: 5 } }, "/r/a": { x: 1 }, "/r/b": { x: 900 }, "/r/c": { x: 5 }, "/r/d": { x: 5 } };
+  const previous = new Map([["b", 1_000_000], ["a", 10]]);
+  const first = await scanTopLevel("/r", { ops: fake(layout), previous, maxEntries: 4 });
+  assert.equal(first.entries[0].name, "b", "the known big consumer is measured first");
+  assert.equal(first.partial, true);
+  const visited = (rotation) => scanTopLevel("/r", { ops: fake(layout), previous: new Map(), maxEntries: 2, rotation }).then((r) => r.entries.map((e) => e.name));
+  const seen = new Set([...(await visited(0)), ...(await visited(1)), ...(await visited(2)), ...(await visited(3))]);
+  assert.deepEqual([...seen].sort(), ["a", "b", "c", "d"], "rotation reaches every entry over successive scans");
+});
+
+test("the monitor feeds each scan's measurements into the next scan's ordering", async t => {
+  const calls = [];
+  let clock = 0;
+  const monitor = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({}),
+    scan: async (root, options) => { calls.push({ previous: [...options.previous], rotation: options.rotation });
+      return { entries: [], scanned: 1, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 0, sizes: new Map([["big", 9], ["small", 1]]) }; } });
+  await monitor.scanTmp();
+  await monitor.scanTmp();
+  assert.deepEqual(calls, [{ previous: [], rotation: 0 }, { previous: [["big", 9], ["small", 1]], rotation: 1 }]);
+  assert.equal(monitor.snapshot().tmpTop.sizes, undefined, "the full size table is not published");
+});

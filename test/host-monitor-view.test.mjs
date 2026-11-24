@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { describeHostMonitor } from "../public/host-monitor.js";
+
+const base = (over = {}) => ({
+  now: 1_700_000_100_000, intervalMs: 30_000, tmpScanIntervalMs: 300_000,
+  pressure: { state: "ok", source: "/proc/pressure", sampledAt: 1_700_000_090_000, ageMs: 10_000, stale: false, staleAfterMs: 90_000,
+    cpu: { some: { avg10: 1.5, avg60: 0.8 } }, memory: { some: { avg10: 0.2, avg60: 0.1 }, full: { avg10: 0.05, avg60: 0.02 } }, io: { some: { avg10: 12, avg60: 7.25 }, full: { avg10: 10, avg60: 6 } } },
+  load: { state: "ok", source: "/proc/loadavg", sampledAt: 1_700_000_090_000, ageMs: 10_000, stale: false, staleAfterMs: 90_000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8 },
+  space: { state: "ok", source: "statfs", sampledAt: 1_700_000_090_000, ageMs: 10_000, stale: false, staleAfterMs: 90_000, problems: [],
+    roots: [{ path: "/", total: 4096000, free: 1024000, ramBacked: false, fsType: null }, { path: "/tmp", total: 8388608, free: 4194304, ramBacked: true, fsType: "tmpfs" }] },
+  tmpTop: { state: "ok", source: "scan of /tmp (first-level directories, no shell)", sampledAt: 1_700_000_040_000, ageMs: 60_000, stale: false, staleAfterMs: 900_000,
+    entries: [{ name: "claude-1000", bytes: 3 * 1024 ** 3 }, { name: "x", bytes: 2048 }], scanned: 1500, unreadable: 2, partial: false, unscannedTopLevel: 0, durationMs: 40 },
+  ...over,
+});
+const find = (items, title) => items.find((item) => item.title === title);
+
+test("an ok monitor shows pressure, load, free space (RAM-backed /tmp named) and top /tmp directories with source and time", () => {
+  const items = describeHostMonitor(base(), { receivedAt: 1000, now: 1000 });
+  assert.deepEqual(items.map((i) => i.status), ["ok", "ok", "ok", "ok"]);
+  const pressure = find(items, "Pressure (PSI)");
+  assert.deepEqual(pressure.lines, [
+    "CPU: some avg10 1.5% · avg60 0.8%",
+    "Memory: some avg10 0.2% · avg60 0.1% · full avg10 0.1% · avg60 0.0%",
+    "I/O: some avg10 12.0% · avg60 7.3% · full avg10 10.0% · avg60 6.0%",
+  ]);
+  assert.equal(pressure.caption, "Source: /proc/pressure · sampled 22:14:50 UTC");
+  assert.deepEqual(find(items, "Load average").lines, ["0.52 · 0.58 · 0.59 (1 / 5 / 15 min) on 8 CPUs"]);
+  assert.deepEqual(find(items, "Free space").lines, [
+    "/: 1000.0 KiB free of 3.9 MiB · 75% used", "/tmp (RAM-backed tmpfs): 4.0 MiB free of 8.0 MiB · 50% used"]);
+  const top = find(items, "Largest /tmp directories");
+  assert.deepEqual(top.lines, ["claude-1000: 3.0 GiB", "x: 2.0 KiB", "Scanned 1500 entries in 40 ms · 2 unreadable"]);
+  assert.match(top.caption, /Source: scan of \/tmp .*no shell\) · sampled/);
+});
+
+test("unavailable readings show their reason, source and no values", () => {
+  const items = describeHostMonitor(base({
+    pressure: { state: "unavailable", source: "/proc/pressure", sampledAt: 1_700_000_090_000, reason: "Pressure stall information is not available on this host." },
+    tmpTop: { state: "unavailable", reason: "Not sampled yet.", name: "tmpTop" },
+  }), { receivedAt: 1, now: 1 });
+  const pressure = find(items, "Pressure (PSI)");
+  assert.equal(pressure.status, "unavailable");
+  assert.deepEqual(pressure.lines, ["Pressure stall information is not available on this host."]);
+  assert.match(pressure.caption, /Source: \/proc\/pressure .* · unavailable$/);
+  const top = find(items, "Largest /tmp directories");
+  assert.equal(top.status, "unavailable");
+  assert.equal(top.caption, "Source unknown · unavailable");
+  assert.deepEqual(top.lines, ["Not sampled yet."]);
+});
+
+test("a reading is stale when the server says so, and when this page received it too long ago", () => {
+  const stale = describeHostMonitor(base({ load: { ...base().load, stale: true, ageMs: 120_000 } }), { receivedAt: 0, now: 0 });
+  assert.equal(find(stale, "Load average").status, "stale");
+  assert.match(find(stale, "Load average").caption, /· stale$/);
+  assert.equal(find(stale, "Free space").status, "ok");
+  // Fresh when served (10 s old, stale after 90 s) but the desk has not refreshed for 80 s: 90 s exactly is not stale, 91 s is.
+  assert.equal(find(describeHostMonitor(base(), { receivedAt: 0, now: 80_000 }), "Pressure (PSI)").status, "ok");
+  assert.equal(find(describeHostMonitor(base(), { receivedAt: 0, now: 80_001 }), "Pressure (PSI)").status, "stale");
+  // The /tmp scan has its own, longer bound.
+  assert.equal(find(describeHostMonitor(base(), { receivedAt: 0, now: 800_000 }), "Largest /tmp directories").status, "ok");
+  assert.equal(find(describeHostMonitor(base(), { receivedAt: 0, now: 840_001 }), "Largest /tmp directories").status, "stale");
+});
+
+test("a partial scan says its totals are lower bounds; an empty scan says so", () => {
+  const partial = describeHostMonitor(base({ tmpTop: { ...base().tmpTop, partial: true, unscannedTopLevel: 7, unreadable: 0 } }), { receivedAt: 1, now: 1 });
+  assert.match(find(partial, "Largest /tmp directories").lines.at(-1), /partial scan: totals are lower bounds, 7 top-level entries not scanned/);
+  const empty = describeHostMonitor(base({ tmpTop: { ...base().tmpTop, entries: [] } }), { receivedAt: 1, now: 1 });
+  assert.equal(find(empty, "Largest /tmp directories").lines[0], "No entries.");
+});
+
+test("a desk that reports no monitor is shown as unavailable, never as healthy", () => {
+  for (const missing of [undefined, null, "x"]) {
+    const [only, ...rest] = describeHostMonitor(missing);
+    assert.equal(rest.length, 0);
+    assert.equal(only.status, "unavailable");
+    assert.deepEqual(only.lines, ["This desk did not report host pressure."]);
+  }
+});

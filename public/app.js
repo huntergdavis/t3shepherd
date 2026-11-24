@@ -1,4 +1,5 @@
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
+import { describeHostMonitor } from "./host-monitor.js";
 import {
   caughtUp,
   coordinatorQuestions,
@@ -29,11 +30,12 @@ const content = document.querySelector("#content"),
   hostDetails = document.querySelector("#desk-host"),
   hostDetailMetrics = document.querySelector("#host-detail-metrics"),
   hostToggle = document.querySelector("#host-toggle");
-let compactHostRefresh, compactHostEnvironment, compactHostSample, workspaceEnvironment;
+let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, workspaceEnvironment;
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
   .map(key => [key, document.querySelector("#metric-" + key)]));
 const compactHostVisible = () => pageActive && document.visibilityState !== "hidden" && strip && !strip.hidden;
 function renderCompactHost(host) {
+  if (compactHostSample !== host) compactHostReceivedAt = Date.now();
   compactHostSample = host;
   for (const [key, value] of Object.entries(compactHostMetrics(host))) {
     const node = metricNodes[key];
@@ -47,8 +49,19 @@ function renderCompactHost(host) {
     const disk = tag("p", host?.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Disk metrics unavailable.");
     const temp = host?.temperature ? tag("p", host.temperature.celsius + " °C · " + host.temperature.sensor) : null;
     hostDetailMetrics.replaceChildren(tag("p", host?.name || "Host metrics unavailable."), grid, disk,
-      ...(temp ? [temp] : []));
+      ...(temp ? [temp] : []), hostMonitorBlock(host?.monitor, compactHostReceivedAt));
   }
+}
+// One block per reading: title, lines, then source, sample time and ok/stale/unavailable state.
+function hostMonitorBlock(monitor, receivedAt) {
+  const block = tag("section", "", "host-monitor");
+  for (const item of describeHostMonitor(monitor, { receivedAt, now: Date.now() })) {
+    const card = tag("article", "", "metric-card");
+    card.dataset.state = item.status;
+    card.append(tag("h3", item.title), ...item.lines.map((line) => tag("p", line, item.status === "ok" ? "" : "muted")), tag("p", item.caption, "meta"));
+    block.append(card);
+  }
+  return block;
 }
 function handleDeskAccessLoss(error) {
   if (error.status !== 401 && error.status !== 403) return false;
@@ -2176,16 +2189,17 @@ function createGoRefresh(visible, environmentId, publish) {
 function legacyProjectPanels(usageNodes) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
-  const hostGrid = tag("div", "", "host-grid");
+  const hostGrid = tag("div", "", "host-grid"), monitorSlot = tag("div");
   function updateHost(host) {
     const diskCard = tag("article", "", "metric-card");
     diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
     const tempCard = tag("article", "", "metric-card");
     tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + new Date(host.temperature.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
     hostGrid.replaceChildren(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"), diskCard, tempCard);
+    monitorSlot.replaceChildren(hostMonitorBlock(host.monitor, Date.now()));
   }
   updateHost(host);
-  hostPanel.append(tag("p", host.name), hostGrid);
+  hostPanel.append(tag("p", host.name), hostGrid, monitorSlot);
   content.append(hostPanel);
   const generation = version;
   startStatusPolling(generation, "projects", (next) => {

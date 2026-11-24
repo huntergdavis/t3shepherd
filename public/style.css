@@ -266,7 +266,7 @@ summary {
 }
 
 /* The dashboard remains usable when cards wrap on a narrow screen. */
-.host-grid, .provider-grid {
+.host-grid, .provider-grid, .host-monitor {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
   gap: 0.8rem;
@@ -277,6 +277,10 @@ summary {
   padding: 1rem;
 }
 .metric-card svg { width: 100%; height: 6rem; color: #b6e3be; }
+/* A stale or unavailable host reading is marked by an outline as well as by its caption text. */
+.metric-card[data-state="stale"] { outline: 2px solid #ffc883; }
+.metric-card[data-state="unavailable"] { outline: 2px dashed #9aa6a3; }
+.host-monitor { margin-top: 0.8rem; }
 .provider-grid .card { margin: 0; }
 .dashboard-section > summary { cursor: pointer; font-size: 1.12rem; font-weight: 700; }
 .dashboard-section summary:focus-visible { outline: 3px solid #ffc883; }

@@ -1,0 +1,64 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import path from "node:path";
+import { once } from "node:events";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+
+// The desk process, a fixture T3, and this host's real /proc and statfs: the response must carry the monitor
+// with sources and sample times, available or not, and only for an owner session.
+test("the owner Host panel read carries the monitor with source and sample time, and no per-request sampling", async () => {
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/auth/session") {
+      const paired = req.headers.cookie === "paired";
+      return res.end(JSON.stringify({ authenticated: paired || req.headers.cookie === "reader", permissions: paired ? ["access:write"] : [] }));
+    }
+    if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: "env-A" }));
+    res.end("{}");
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const reserve = http.createServer();
+  reserve.listen(0, "127.0.0.1");
+  await once(reserve, "listening");
+  const port = reserve.address().port;
+  await new Promise((resolve) => reserve.close(resolve));
+  const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(process.env.TMPDIR || os.tmpdir(), "host-monitor-"));
+  const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir, T3_URL: "http://127.0.0.1:" + upstream.address().port }, stdio: "ignore" });
+  try {
+    for (let n = 0, ready = false; n < 100 && !ready; n++) {
+      try { ready = (await fetch(origin + "/desk/")).ok; } catch { await new Promise((resolve) => setTimeout(resolve, 40)); }
+    }
+    const read = (cookie) => fetch(origin + "/desk/api/status?panel=host", { headers: cookie ? { cookie } : {} });
+    assert.equal((await read()).status, 401);
+    assert.equal((await read("reader")).status, 403);
+    const first = await (await read("paired")).json();
+    const monitor = first.host.monitor;
+    assert.ok(Number.isFinite(monitor.now));
+    for (const name of ["pressure", "load", "space", "tmpTop"]) {
+      const section = monitor[name];
+      assert.ok(["ok", "unavailable"].includes(section.state), name);
+      if (section.state === "ok") {
+        assert.equal(typeof section.source, "string", name);
+        assert.ok(Number.isFinite(section.sampledAt) && section.sampledAt <= monitor.now, name);
+        assert.equal(section.stale, false, name);
+      } else assert.equal(typeof section.reason, "string", name);
+    }
+    assert.equal(monitor.space.state, "ok");
+    assert.deepEqual(monitor.space.roots.map((root) => root.path), ["/", "/tmp"]);
+    assert.ok(monitor.space.roots.every((root) => root.total > 0 && root.free >= 0 && typeof root.ramBacked === "boolean"));
+    const sampled = monitor.space.sampledAt;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const second = (await (await read("paired")).json()).host.monitor;
+    assert.equal(second.space.sampledAt, sampled, "a request reuses the timer's reading instead of sampling again");
+    assert.ok(second.now > monitor.now);
+  } finally {
+    child.kill("SIGTERM");
+    await once(child, "exit");
+    await new Promise((resolve) => upstream.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
