@@ -1087,3 +1087,28 @@ test("a carried name deleted before it is measured is forgotten, not remembered 
   assert.deepEqual(result.entries.map((e) => e.name), ["alive"]);
   assert.equal(result.memory.has("gone1"), false);
 });
+
+test("switching the real worker to another root discards the first root's whole session, carry included", async t => {
+  const tmp = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hm-switch-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const a = join(tmp, "A"), b = join(tmp, "B");
+  mkdirSync(a); mkdirSync(b);
+  for (let d = 0; d < 6; d++) { mkdirSync(join(a, "d" + d)); for (let f = 0; f < 2; f++) writeFileSync(join(a, "d" + d, "f" + f), "x"); }
+  const first = await scanInWorker(a, { generation: 1, maxEntries: 6 });
+  assert.ok(first.carriedUnmeasured > 0, `the first root leaves a carry (${first.carriedUnmeasured})`);
+  const empty = await scanInWorker(b, { generation: 2, maxEntries: 6 });
+  assert.equal(empty.topLevelTotal, 0, "the empty root sees none of A's names");
+  assert.equal(empty.scanned, 0);
+  assert.equal(empty.neverMeasured, 0);
+  assert.equal(empty.carriedUnmeasured, 0);
+  const again = await scanInWorker(a, { generation: 3, maxEntries: 6 });
+  assert.ok(again.topLevelTotal === 6 && again.scanned > 0, "going back to A starts it afresh");
+});
+
+test("scanTopLevel with a session used for another root drops the carry", async () => {
+  const session = { root: "/other", iter: null, pos: 3, pending: ["x", "y"] };
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r", link: false }), *readdir(p) { if (p === "/r") yield "only"; } };
+  const result = await scanTopLevel("/r", { ops, session, previous: new Map() });
+  assert.deepEqual(result.entries.map((e) => e.name), ["only"]);
+  assert.equal(result.topLevelTotal, 1);
+});
