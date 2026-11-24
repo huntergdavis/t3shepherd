@@ -7,6 +7,8 @@ import { approvalRequestBodyLimit } from "../public/native-approval.js";
 
 export const approvalSocketLimit = 4096;
 export const approvalSocketRequestLimit = approvalRequestBodyLimit;
+// A broker call can include short ticket/projection reads plus a 30 s send RPC.
+const brokerTimeoutMs = 75_000;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 // Linux sun_path holds 108 bytes including the terminating zero.
@@ -20,7 +22,7 @@ function checkSocketPath(path) {
 
 export function approvalSocket(respond) {
   return createServer((socket) => {
-    socket.setTimeout(30000, () => socket.destroy());
+    socket.setTimeout(30_000, () => socket.destroy());
     socket.on("error", () => socket.destroy());
     const body = [];
     let size = 0;
@@ -32,6 +34,7 @@ export function approvalSocket(respond) {
       if (end === -1) return;
       if (end !== chunk.length - 1) return socket.destroy();
       socket.off("data", receive);
+      socket.setTimeout(brokerTimeoutMs);
       let result;
       try {
         const input = JSON.parse(utf8.decode(Buffer.concat(body, size)));
@@ -52,7 +55,7 @@ export async function sendApproval(socketPath, input) {
   const request = JSON.stringify(input) + "\n";
   if (Buffer.byteLength(request) > approvalSocketRequestLimit) throw new Error("Approval broker request is too large.");
   const socket = createConnection(socketPath);
-  socket.setTimeout(30000, () => socket.destroy(new Error("Approval broker timed out.")));
+  socket.setTimeout(brokerTimeoutMs, () => socket.destroy(new Error("Approval broker timed out.")));
   socket.once("connect", () => socket.write(request));
   const body = [];
   let size = 0;

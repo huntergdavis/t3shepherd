@@ -1,5 +1,6 @@
 // Local broker core. Role registration is procedural, and the caller is unverified.
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { confirmationSequence } from "../public/confirmation.js";
 import { approvalKinds, canChooseApproval, offersApprovalDecision, validApprovalRequestId } from "../public/native-approval.js";
 
@@ -27,7 +28,9 @@ function roleRefusal(bindings, actor, project, thread) {
   return "outside-role-scope";
 }
 
-export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles }) {
+export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles, waitForRecovery = delay }) {
+  const recovery = new AbortController();
+  const recoverySignal = recovery.signal;
   db.exec(`
     CREATE TABLE IF NOT EXISTS prototype_approval_audit (
       id INTEGER PRIMARY KEY,
@@ -48,6 +51,10 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       attempt TEXT PRIMARY KEY,
       approval TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS prototype_approval_retries (
+      original_attempt TEXT PRIMARY KEY,
+      attempt TEXT NOT NULL UNIQUE
+    );
   `);
   const insert = db.prepare(`
     INSERT INTO prototype_approval_audit(target, attempt, claimed_actor, decision, outcome, sequence)
@@ -57,6 +64,9 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
     INSERT OR IGNORE INTO prototype_approval_audit(target, attempt, claimed_actor, decision, outcome)
     VALUES (?, ?, ?, ?, 'claimed')
   `);
+  const linkRetry = db.prepare("INSERT OR IGNORE INTO prototype_approval_retries VALUES (?, ?)");
+  const findRetry = db.prepare("SELECT attempt FROM prototype_approval_retries WHERE original_attempt = ?");
+  const findOriginal = db.prepare("SELECT original_attempt FROM prototype_approval_retries WHERE attempt = ?");
   const insertException = db.prepare(`
     INSERT OR IGNORE INTO prototype_approval_audit(target, claimed_actor, outcome) VALUES (?, ?, ?)
   `);
@@ -71,7 +81,7 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
     SELECT claim.target, claim.decision, observed.approval
     FROM prototype_approval_audit AS claim
     LEFT JOIN prototype_approval_observations AS observed ON claim.attempt = observed.attempt
-    WHERE claim.attempt = ? AND claim.claimed_actor = ? AND claim.outcome = 'claimed'
+    WHERE claim.attempt = ? AND claim.claimed_actor = ? AND claim.outcome IN ('claimed', 'retry-claimed')
   `);
   const latestAttempt = db.prepare(`
     SELECT outcome, sequence FROM prototype_approval_audit
@@ -82,6 +92,8 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       validApprovalRequestId(requestId) ? requestId : null]);
 
   return {
+    stopAutomaticRecovery() { recovery.abort(); },
+
     recordAutomaticException({ environmentId, projectId, threadId, requestId, claimedActor }, reason) {
       if (![environmentId, projectId, threadId, claimedActor].every(identifier) ||
           typeof requestId !== "string" || !requestId) return;
@@ -141,7 +153,10 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
         }
         if (!canView()) return { outcome: "attempt-unavailable" };
         const { outcome, sequence } = latestAttempt.get(attempt);
-        return { outcome, sequence, attempt, requestState };
+        const retry = findRetry.get(attempt);
+        const retryResult = retry && latestAttempt.get(retry.attempt);
+        return { outcome, sequence, attempt, requestState,
+          ...(retryResult && { retry: { attempt: retry.attempt, ...retryResult } }) };
       } catch {
         return { outcome: "attempt-unavailable" };
       }
@@ -257,10 +272,82 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
         return withClaimRoles(environmentId, bindings => commitClaim(checkScope(bindings, true)));
       };
 
+      const command = { type: "runtime-request.respond", commandId: attempt, threadId, requestId, decision };
+      const dispatch = (card, authorize, requireLiveSession = false) => adapter.dispatchVerified(command,
+        { ...approval, options: card.options, cardContent: card.cardContent, decision,
+          ...(requireLiveSession && { requireLiveSession }) }, authorize);
+
+      async function recoverUnknown() {
+        let observed, verifiedPending = 0;
+        // These delays are sequential. The final check leaves time for an
+        // accepted command to become visible before considering a resend.
+        for (const delayMs of [30_000, 90_000]) {
+          await waitForRecovery(delayMs, undefined, { signal: recoverySignal, ref: false });
+          if (recoverySignal.aborted) return;
+          const refused = scope(true);
+          if (refused) return record("dispatch-recovery-" + refused, attempt);
+          observed = await adapter.readDecision({ ...approval, requireLiveSession: true }).catch(() => null);
+          if (recoverySignal.aborted) return;
+          if (!observed || targetKey(observed) !== target) {
+            observed = null;
+            continue;
+          }
+          if (observed.decision != null || ["resolved", "cancelled", "expired"].includes(observed.status) ||
+              ["completed", "failed", "cancelled", "interrupted"].includes(observed.cardStatus)) {
+            // Observed T3 state supplies no attribution or provider receipt.
+            return record(observed.decision === decision ? "dispatch-confirmed-late" : "dispatch-closed-late", attempt);
+          }
+          if (!canChooseApproval(observed, decision) || !observed.providerSessionActive ||
+              approvalDigest(observed) !== reviewedCard ||
+              observed.responseCapability.providerSessionId !== approval.providerSessionId)
+            return record("dispatch-recovery-card-changed", attempt);
+          verifiedPending++;
+        }
+        if (verifiedPending !== 2) return record("dispatch-recovery-unverified", attempt);
+
+        const retry = randomUUID();
+        let retryClaimed = false;
+        const claimRetry = () => {
+          if (retryClaimed) return "duplicate";
+          if (recoverySignal.aborted || !automatic.isRecoveryCurrent()) return "approval-changed";
+          return withClaimRoles(environmentId, bindings => {
+            const refused = checkScope(bindings, true);
+            if (refused) return refused;
+            db.exec("BEGIN IMMEDIATE");
+            try {
+              if (latestAttempt.get(attempt)?.outcome !== "dispatch-unknown" ||
+                  linkRetry.run(attempt, retry).changes !== 1) {
+                db.exec("ROLLBACK");
+                return "duplicate";
+              }
+              // The observation found no decision in T3. Reuse the original
+              // native id in case the first frame reaches the executor late.
+              record("dispatch-not-delivered", attempt);
+              record("retry-claimed", retry);
+              saveObservation.run(retry, JSON.stringify(approval));
+              record("dispatching", retry);
+              db.exec("COMMIT");
+              retryClaimed = true;
+              return null;
+            } catch (error) {
+              db.exec("ROLLBACK");
+              throw error;
+            }
+          });
+        };
+        let result;
+        try { result = await dispatch(observed, claimRetry, true); } catch {}
+        if (!retryClaimed) {
+          if (result?.outcome !== "duplicate" && !recoverySignal.aborted)
+            record("dispatch-recovery-not-sent", attempt);
+          return;
+        }
+        const sequence = confirmationSequence(result);
+        record(sequence === null ? "dispatch-unknown" : "dispatch-recorded", retry, sequence);
+      }
+
       try {
-        const result = await adapter.dispatchVerified({
-          type: "runtime-request.respond", commandId: attempt, threadId, requestId, decision,
-        }, { ...approval, options: pending.options, cardContent: pending.cardContent, decision }, beforeSend);
+        const result = await dispatch(pending, beforeSend);
         if (!claimed) {
           if (result?.outcome === "duplicate") return duplicate();
           if (["choice-withdrawn", "approval-changed", "handoff-unavailable", "handoff-changed", "self-approval", "role-unresolved",
@@ -273,15 +360,22 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       } catch {
         if (!claimed) return record("preflight-unavailable");
       }
-      return record("dispatch-unknown", attempt);
+      const unknown = record("dispatch-unknown", attempt);
+      if (automatic && !recoverySignal.aborted && typeof adapter.readDecision === "function") {
+        void recoverUnknown().catch(() => {
+          if (!recoverySignal.aborted) console.error("Automatic approval re-verification failed; claim retained.");
+        });
+      }
+      return unknown;
     },
 
     // A sequence cannot establish delivery. Only separate, correlated evidence can.
     async observeDelivery(attempt) {
       const dispatch = recorded.get(attempt);
       if (!dispatch) return "unverified";
-      const result = await adapter.readDelivery(attempt);
-      if (result?.attempt !== attempt || result.sequence !== dispatch.sequence ||
+      const commandId = findOriginal.get(attempt)?.original_attempt ?? attempt;
+      const result = await adapter.readDelivery(commandId);
+      if (result?.attempt !== commandId || result.sequence !== dispatch.sequence ||
           !["provider-delivered", "provider-delivery-failed"].includes(result.outcome))
         return "unverified";
       db.prepare(`

@@ -1,6 +1,8 @@
 import { approvalKinds, approvalSnapshot, canChooseApproval, matchApproval } from "./native-approval.js";
 
-export const DESK_FETCH_ABORT_MS = 15000;
+// Must exceed the server's 30 s shell-snapshot budget (server.mjs SHELL_READ_TIMEOUT_MS):
+// the ~1.9 MB snapshot took 9-13 s under load on 2026-11-23.
+export const DESK_FETCH_ABORT_MS = 45000;
 // Give nativeQuestions time after the fetch abort to report per-thread errors
 // and retain unverified rows before the desk uses its source backstop.
 export const NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS + 5000;
@@ -171,7 +173,7 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
       const url = await rpcSocketUrl();
       if (stopped) return;
       socket = new WebSocket(url);
-      handshakeTimer = setTimeout(reconnect, 15000);
+      handshakeTimer = setTimeout(reconnect, DESK_FETCH_ABORT_MS);
       socket.onerror = socket.onclose = reconnect;
       socket.onopen = () => socket.send(JSON.stringify({
         _tag: "Request", id: "1", tag: "orchestration.subscribeShell", payload: {}, headers: [],

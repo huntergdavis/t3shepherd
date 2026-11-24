@@ -189,13 +189,16 @@ async function payload(req, limit) {
     fail(400, "Invalid JSON.");
   }
 }
+const SHELL_READ_TIMEOUT_MS = 30000;
 async function readT3Shell(cookie, environmentId, threadId) {
   const requests = [
     ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
     { tag: "orchestration.subscribeShell", payload: {}, snapshot: true },
   ];
   try {
-    const results = await t3SocketRequests(t3, cookie, environmentId, requests);
+    // The full shell snapshot is ~1.9 MB and took 9–13 s under host load on
+    // 2026-11-23, past the 8 s default; match the watcher's 30 s shell budget (#79).
+    const results = await t3SocketRequests(t3, cookie, environmentId, requests, { timeoutMs: SHELL_READ_TIMEOUT_MS });
     return { projection: threadId ? results[0] : null, shell: results.at(-1) };
   } catch (error) {
     fail(503, error.message);
@@ -262,7 +265,7 @@ async function api(req, res, route) {
       let bound;
       try {
         const before = await descriptor();
-        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, 6000, before.environmentId);
+        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, before.environmentId);
         const after = await descriptor();
         if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
           throw Object.assign(new Error("T3 environment changed during the project read."), { environmentChanged: true });
@@ -373,7 +376,7 @@ async function api(req, res, route) {
     // Same gate as every other desk write (owner session, same origin, JSON).
     // No entries in the response: the next bootstrap sends the shell's instances.
     let bound;
-    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie); }
+    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS); }
     catch { fail(503, "T3 environment and project identity cannot be verified."); }
     if (observeEnvironment(observation, bound.environment.environmentId) === null)
       fail(503, "T3 environment changed during refresh.");
@@ -470,7 +473,7 @@ async function api(req, res, route) {
     ) || !validApprovalRequestId(requestId) || typeof reviewedCard !== "string" || !/^[a-f0-9]{64}$/.test(reviewedCard))
       fail(400, "Review the exact approval and select its registered recipient.");
     return json(res, await deliverApprovalActivity(input, {
-      exchange: (environmentId, requests) => t3SocketRequests(t3, sessionHeaders.cookie, environmentId, requests),
+      exchange: (environmentId, requests) => t3SocketRequests(t3, sessionHeaders.cookie, environmentId, requests, { timeoutMs: SHELL_READ_TIMEOUT_MS }),
       readRoles: (environmentId) => activeBindings.all(environmentId),
     }));
   }
