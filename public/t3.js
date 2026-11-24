@@ -260,35 +260,54 @@ export function requestsFor(thread, projection) {
     }));
 }
 // --- Questions audit (issue #107): read-only, every status, no response controls ---
-// An answer's exact shape is not documented here, so it is shown as text when it is a string, as "id: value" lines
-// when it is an object or an array of such, and otherwise reported as answered with the text unavailable.
-export function answerText(answer) {
-  if (answer == null) return null;
-  if (typeof answer === "string") return answer;
-  if (typeof answer === "number" || typeof answer === "boolean") return String(answer);
-  const parts = Array.isArray(answer) ? answer : Object.entries(answer).map(([key, value]) => ({ id: key, value }));
+// The recorded answer is T3's own shape (checked in the installed client schema, t3-0.1.11-nightly.20261117.4851):
+//   questionAnswer = { requestId, questionTextById: {id: text}, answers: {id: string | array}, attachmentsByQuestionId: {id: [...]} }
+// and a runtime request may itself carry `answers` and `resolvedAt` once resolved. A bare answers map, a string or an
+// array of such is accepted too. Anything unreadable is reported as answered with the text unavailable, never guessed.
+const valueText = (value) => {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    const items = value.map(valueText);
+    return items.length && items.every((item) => item !== null) ? items.join(", ") : null;
+  }
+  if (value && typeof value === "object") return valueText(value.answer ?? value.label ?? value.value ?? value.text ?? null);
+  return null;
+};
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+export function answerText(recorded) {
+  if (recorded == null) return null;
+  if (typeof recorded === "string" || typeof recorded === "number" || typeof recorded === "boolean") return String(recorded);
+  const envelope = isRecord(recorded) && isRecord(recorded.answers);
+  const answers = envelope ? recorded.answers : recorded;
+  const parts = Array.isArray(answers) ? answers : Object.entries(answers).map(([key, value]) => ({ id: key, value }));
   const lines = parts.map((part) => {
     if (part == null) return null;
     if (typeof part === "string") return part;
-    const value = part.value ?? part.answer ?? part.text;
-    const text = typeof value === "string" || typeof value === "number" ? String(value) : Array.isArray(value) && value.every((v) => typeof v === "string") ? value.join(", ") : null;
+    const text = valueText(part.value ?? part.answer ?? part.text);
     return text === null ? null : (part.id ? part.id + ": " : "") + text;
   });
-  return lines.every((line) => line !== null) && lines.length ? lines.join("\n") : null;
+  if (!lines.length || !lines.every((line) => line !== null)) return null;
+  const attachments = envelope && isRecord(recorded.attachmentsByQuestionId) ? Object.values(recorded.attachmentsByQuestionId).reduce((n, list) => n + (Array.isArray(list) ? list.length : 0), 0) : 0;
+  return lines.join("\n") + (attachments ? "\n[" + attachments + " attachment" + (attachments === 1 ? "" : "s") + " not shown]" : "");
 }
 export function auditEntries(thread, projection) {
   const items = new Map((projection.turnItems || []).filter((item) => item.type === "user_input_request").map((item) => [item.requestId, item]));
   const requests = (projection.runtimeRequests || []).filter((r) => r.kind === "user_input");
   const seen = new Set();
   const entry = (id, request, item) => {
-    const answer = item?.questionAnswer;
-    const pending = (request ? request.status === "pending" : false) && answer == null;
+    // Recorded on the turn item, or on the resolved runtime request itself (T3's request schema has `answers`).
+    const recorded = item?.questionAnswer ?? request?.answers;
+    const pending = (request ? request.status === "pending" : false) && recorded == null;
+    const texts = isRecord(item?.questionAnswer?.questionTextById) ? item.questionAnswer.questionTextById : {};
+    const asked = (item?.questions || []).map((q) => ({ id: q.id, question: q.question ?? q.header ?? texts[q.id] ?? "" }));
     return {
       thread, id, projectId: thread.projectId, createdAt: request?.createdAt ?? item?.createdAt ?? null,
-      // "closed" is a request that is no longer pending but has no recorded answer (for example cancelled or expired).
-      status: pending ? "pending" : answer != null ? "answered" : "closed",
-      questions: (item?.questions || []).map((q) => ({ id: q.id, question: q.question ?? q.header ?? "" })),
-      answer: answerText(answer), answerRecorded: answer != null,
+      answeredAt: request?.resolvedAt ?? null,
+      // "closed" is a request that is no longer pending and has no recorded answer anywhere (for example cancelled or expired).
+      status: pending ? "pending" : recorded != null ? "answered" : "closed",
+      // When the item carries no question list, the question text recorded with the answer is used.
+      questions: asked.length ? asked : Object.entries(texts).map(([qid, question]) => ({ id: qid, question: String(question) })),
+      answer: answerText(recorded), answerRecorded: recorded != null,
     };
   };
   const rows = requests.map((request) => { seen.add(request.id); return entry(request.id, request, items.get(request.id)); });

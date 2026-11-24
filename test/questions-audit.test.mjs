@@ -68,3 +68,41 @@ test("readQuestionAudit sorts newest first across threads, reads each thread onc
   assert.match(result.errors.join(" "), /Broken: offline/);
   assert.match(result.errors.join(" "), /Moved: scope changed/);
 });
+
+// The shape T3 itself records (client schema t3-0.1.11-nightly.20261117.4851): questionAnswer is an envelope.
+const nativeAnswer = { requestId: "r2", answers: { choice: "Proceed" }, attachmentsByQuestionId: {}, questionTextById: { choice: "Proceed?" } };
+
+test("T3's native questionAnswer envelope yields the recorded answer text, not null", () => {
+  assert.equal(answerText(nativeAnswer), "choice: Proceed");
+  assert.equal(answerText({ ...nativeAnswer, answers: { a: ["x", "y"], b: "z" } }), "a: x, y\nb: z");
+  assert.equal(answerText({ ...nativeAnswer, answers: { a: [{ label: "Option one" }] } }), "a: Option one");
+  assert.equal(answerText({ ...nativeAnswer, attachmentsByQuestionId: { choice: [{ name: "f.png" }, { name: "g.png" }] } }), "choice: Proceed\n[2 attachments not shown]");
+  assert.equal(answerText({ ...nativeAnswer, answers: {} }), null, "an empty envelope has no text to show");
+  assert.equal(answerText({ ...nativeAnswer, answers: { a: { odd: { shape: 1 } } } }), null, "an unreadable value is not guessed");
+});
+
+test("a native-shaped answered item is answered with its text, and the question text comes from the envelope when the item lists none", () => {
+  const rows = auditEntries(thread, {
+    runtimeRequests: [{ id: "r2", kind: "user_input", status: "resolved", createdAt: "2026-11-21T10:00:00Z", resolvedAt: "2026-11-21T11:30:00Z" }],
+    turnItems: [{ type: "user_input_request", requestId: "r2", questions: [], questionAnswer: nativeAnswer }],
+  });
+  assert.equal(rows[0].status, "answered");
+  assert.equal(rows[0].answer, "choice: Proceed");
+  assert.deepEqual(rows[0].questions, [{ id: "choice", question: "Proceed?" }]);
+  assert.equal(rows[0].answeredAt, "2026-11-21T11:30:00Z");
+});
+
+test("a resolved runtime request that carries answers is answered even when its turn item has no questionAnswer", () => {
+  const rows = auditEntries(thread, {
+    runtimeRequests: [{ id: "r5", kind: "user_input", status: "resolved", createdAt: "2026-11-21T10:00:00Z", resolvedAt: "2026-11-21T10:05:00Z", answers: { format: "Markdown" } }],
+    turnItems: [{ type: "user_input_request", requestId: "r5", questions: [{ id: "format", question: "Which format?" }] }],
+  });
+  assert.equal(rows[0].status, "answered", "not closed: the request itself recorded the answer");
+  assert.equal(rows[0].answer, "format: Markdown");
+  assert.equal(rows[0].answeredAt, "2026-11-21T10:05:00Z");
+  const closed = auditEntries(thread, {
+    runtimeRequests: [{ id: "r6", kind: "user_input", status: "cancelled", createdAt: "2026-11-21T10:00:00Z", resolvedAt: "2026-11-21T10:01:00Z" }],
+    turnItems: [{ type: "user_input_request", requestId: "r6", questions: [{ id: "a", question: "Never answered?" }] }],
+  });
+  assert.equal(closed[0].status, "closed", "resolved or cancelled with no answer anywhere stays closed");
+});

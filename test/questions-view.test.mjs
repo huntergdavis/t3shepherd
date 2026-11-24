@@ -9126,8 +9126,9 @@ const auditProjection = (projection) => {
     items.push({ type: "user_input_request", requestId: "done", questions: [{ id: "a", question: "Ship on Friday?" }], questionAnswer: { a: "Yes, ship it" } },
       { type: "user_input_request", requestId: "gone", questions: [{ id: "a", question: "Rename the repo?" }] });
   } else {
-    requests.push({ id: "other-done", kind: "user_input", status: "resolved", createdAt: "2026-11-21T10:00:00.000Z", responseCapability: { type: "message" } });
-    items.push({ type: "user_input_request", requestId: "other-done", questions: [{ id: "a", question: "Use SQLite?" }], questionAnswer: "No, stay on files" });
+    requests.push({ id: "other-done", kind: "user_input", status: "resolved", createdAt: "2026-11-21T10:00:00.000Z", resolvedAt: "2026-11-21T11:00:00.000Z", responseCapability: { type: "message" } });
+    // T3's own recorded shape: an envelope with the answers, the question text and (empty) attachments.
+    items.push({ type: "user_input_request", requestId: "other-done", questions: [], questionAnswer: { requestId: "other-done", answers: { choice: "Proceed" }, attachmentsByQuestionId: {}, questionTextById: { choice: "Use SQLite?" } } });
   }
   return Response.json({ projection: { ...projection, runtimeRequests: requests, turnItems: items } });
 };
@@ -9162,9 +9163,10 @@ test("Questions audit: one click from the production strip layout opens a standa
   const cards = auditCards(view);
   assert.equal(cards.length, 5, "pending, answered and closed questions across both projects, without selecting a project");
   const text = view.text(view.content);
-  for (const expected of ["Fixture project", "Other project", "Which format?", "Ship on Friday?", "Rename the repo?", "Use SQLite?", "a: Yes, ship it", "No, stay on files"]) assert.ok(text.includes(expected), expected + " in " + text);
+  for (const expected of ["Fixture project", "Other project", "Which format?", "Ship on Friday?", "Rename the repo?", "Use SQLite?", "a: Yes, ship it", "choice: Proceed"]) assert.ok(text.includes(expected), expected + " in " + text);
   assert.deepEqual(cards.map((card) => card.dataset.auditStatus).sort(), ["answered", "answered", "closed", "pending", "pending"]);
   assert.equal((text.match(/Asked /g) || []).length, 5, "each row says when it was asked");
+  assert.match(text, /Answered \S/, "and an answered row says when T3 recorded the answer");
 });
 
 test("Questions audit is read-only: no inputs, no submit, no response or dispatch is sent", async (t) => {

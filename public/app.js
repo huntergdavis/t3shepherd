@@ -3264,7 +3264,7 @@ async function questionsAuditView(generation) {
   const targetState = state, env = targetState.env;
   const roleThreads = new Set(targetState.desk.roles.filter((r) => ["vp", "coordinator"].includes(String(r.role).toLowerCase())).map((r) => r.thread));
   const threads = targetState.threads.filter((t) => roleThreads.has(t.id) || t.pendingRuntimeRequest);
-  const note = tag("p", "Read-only. User-input questions asked in threads bound to VP or Coordinator, newest first, with project, time and recorded answer. Issue decisions and coordinator reports are not listed here.", "meta");
+  const note = tag("p", "Read-only. User-input questions asked in threads bound to VP or Coordinator, newest first, with project, time and recorded answer (and when it was answered, if T3 recorded that). Issue decisions and coordinator reports are not listed here.", "meta");
   const status = tag("p", "Reading " + threads.length + " thread" + (threads.length === 1 ? "" : "s") + "…", "meta");
   const list = tag("div");
   const reload = action("Reload audit", () => { refresh(); });
@@ -3281,7 +3281,7 @@ async function questionsAuditView(generation) {
       item.dataset.auditStatus = entry.status;
       item.append(
         tag("h3", projectName(entry.projectId) + " · " + (entry.thread.title || entry.thread.id)),
-        tag("p", "Asked " + when(entry.createdAt) + " · " + (entry.status === "pending" ? "Pending, not answered" : entry.status === "answered" ? "Answered" : "Closed without a recorded answer"), "meta"),
+        tag("p", "Asked " + when(entry.createdAt) + " · " + (entry.status === "pending" ? "Pending, not answered" : entry.status === "answered" ? "Answered" + (entry.answeredAt ? " " + when(entry.answeredAt) : "") : "Closed without a recorded answer"), "meta"),
         ...(entry.questions.length ? entry.questions.map((q) => tag("p", q.question || q.id)) : [tag("p", "Question text unavailable.", "muted")]),
         ...(entry.status === "answered" ? [tag("pre", entry.answer ?? "Answered; the answer text is not in this projection.")] : []),
         laneLink(entry.thread),
