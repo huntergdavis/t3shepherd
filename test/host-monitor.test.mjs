@@ -283,7 +283,7 @@ test("a /tmp scan result and failure appear in the snapshot with source and time
   await good.scanTmp();
   assert.deepEqual(good.snapshot().tmpTop.entries, [{ name: "big", bytes: 5, scansAgo: 0 }]);
   assert.equal(good.snapshot().tmpTop.memory, undefined, "the remembered table is not published");
-  assert.equal(good.snapshot().tmpTop.source, "scan of /tmp (first-level directories, no shell)");
+  assert.equal(good.snapshot().tmpTop.source, "scan of /tmp (first-level entries, no shell)");
   const failing = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({}), scan: async () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); } });
   await failing.scanTmp();
   assert.equal(failing.snapshot().tmpTop.state, "unavailable");
@@ -1253,4 +1253,41 @@ test("at capacity the current window takes priority and the largest eligible out
   const tight = await scanTopLevel("/r", { ops, session: { root: "/r", iter: ["fresh"][Symbol.iterator](), pos: 0, pending: [] }, previous, generation: 2, cycleId: 2, maxEntries: 1, memoryLimit: 2 });
   assert.deepEqual([...tight.memory.keys()].sort(), ["fresh", "out-big"], "an eligible 8192 B entry can be displaced only by the window entry, and only the largest others stay");
   assert.equal(tight.droppedForCapacity, 2);
+});
+
+test("saturating the memory limit selects the largest by threshold: no comparator sort over a large array, correct survivors, ties and counts", async () => {
+  const entry = (bytes) => ({ bytes, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 });
+  const previous = new Map();
+  for (let i = 0; i < 200_000; i++) previous.set("p" + String(i).padStart(6, "0"), entry(1 + ((i * 2654435761) % 100_000)));
+  previous.set("p123456", entry(9e12)); // the leader, at a random position in map order
+  const window = Array.from({ length: 100 }, (_, i) => "q" + i);
+  const session = { root: "/r", iter: window[Symbol.iterator](), pos: 1, pending: [] };
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r", link: false }), readdir: () => [] };
+  const original = Array.prototype.sort;
+  let bigComparatorSorts = 0;
+  Array.prototype.sort = function (compare) { if (typeof compare === "function" && this.length > 50_000) bigComparatorSorts++; return original.apply(this, arguments); };
+  let result;
+  try { result = await scanTopLevel("/r", { ops, session, previous, generation: 2, cycleId: 2, maxEntries: 100, memoryLimit: 50_000 }); }
+  finally { Array.prototype.sort = original; }
+  assert.equal(bigComparatorSorts, 0, "no comparator sort runs over the eligible entries after the scan budget");
+  assert.equal(result.memory.size, 50_000, "memory is exactly at its limit");
+  assert.equal(result.entries[0].name, "p123456", "the leader stays");
+  const inWindow = [...result.memory.keys()].filter((name) => name.startsWith("q")).length;
+  assert.ok(inWindow > 0 && inWindow <= 100, `the current window is kept (${inWindow} names)`);
+  assert.equal(result.droppedForCapacity, previous.size - (50_000 - inWindow), "the drop count is exact");
+  const kept = [...result.memory.values()].filter((value) => value.scan === 1).map((value) => value.bytes);
+  const dropped = [...previous].filter(([name]) => !result.memory.has(name)).map(([, value]) => value.bytes);
+  const lowest = kept.reduce((m, v) => Math.min(m, v), Infinity), highest = dropped.reduce((m, v) => Math.max(m, v), 0); // not Math.min(...): 50,000 arguments overflow the stack
+  assert.ok(lowest >= highest, "everything kept out-of-window is at least as large as everything dropped");
+});
+
+test("on a big memory measuring stops early enough that the post-measure work fits inside the budget", async () => {
+  const box = { t: 0 };
+  const names = Array.from({ length: 6000 }, (_, i) => "n" + String(i).padStart(5, "0"));
+  const previous = new Map(names.map((n) => [n, { bytes: 10, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }]));
+  const ops = { lstat: () => { box.t += 1; return { dev: 1, ino: 1, nlink: 1, blocks: 1, directory: false, link: false }; }, readdir: (p) => (p === "/r" ? names[Symbol.iterator]() : []) };
+  const result = await scanTopLevel("/r", { ops, previous, generation: 2, now: () => box.t, maxMs: 100, maxEntries: 1_000_000, sliceMs: 1e12 });
+  // 6000 remembered entries reserve min(25% of the budget, 60 ms) = 25 ms for the work after measuring.
+  assert.ok(result.durationMs <= 76, `measuring stopped by 75 ms of the 100 ms budget (${result.durationMs} ms)`);
+  assert.ok(result.scanned > 40, `and still measured (${result.scanned})`);
 });

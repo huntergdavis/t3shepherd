@@ -8947,7 +8947,7 @@ const monitorFixture = (over = {}) => ({
   load: { state: "ok", source: "/proc/loadavg", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8 },
   space: { state: "ok", source: "statfs", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, problems: [],
     roots: [{ path: "/", total: 4 * 1024 ** 3, free: 1024 ** 3, ramBacked: false, fsType: null }, { path: "/tmp", total: 8 * 1024 ** 3, free: 4 * 1024 ** 3, ramBacked: true, fsType: "tmpfs" }] },
-  tmpTop: { state: "ok", source: "scan of /tmp (first-level directories, no shell)", sampledAt: Date.parse("2026-11-24T12:00:00.000Z"), ageMs: 30000, stale: false, staleAfterMs: 900000,
+  tmpTop: { state: "ok", source: "scan of /tmp (first-level entries, no shell)", sampledAt: Date.parse("2026-11-24T12:00:00.000Z"), ageMs: 30000, stale: false, staleAfterMs: 900000,
     entries: [{ name: "big-dir", bytes: 3 * 1024 ** 3 }], scanned: 10, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 5 },
   ...over,
 });
@@ -8963,7 +8963,7 @@ test("Host: the Projects panel shows each reading with its source, sample time a
   assert.match(text, /0\.52 · 0\.58 · 0\.59 \(1 \/ 5 \/ 15 min\) on 8 CPUs/);
   assert.match(text, /\/tmp \(RAM-backed tmpfs\): 4\.0 GiB free of 8\.0 GiB · 50% used/);
   assert.match(text, /big-dir: 3\.0 GiB/);
-  assert.match(text, /Source: scan of \/tmp \(first-level directories, no shell\) · sampled 12:00:00 UTC/);
+  assert.match(text, /Source: scan of \/tmp \(first-level entries, no shell\) · sampled 12:00:00 UTC/);
 });
 
 test("Host: stale and unavailable readings are marked and carry no numbers", async (t) => {

@@ -9,7 +9,7 @@ const base = (over = {}) => ({
   load: { state: "ok", source: "/proc/loadavg", sampledAt: 1_700_000_090_000, ageMs: 10_000, stale: false, staleAfterMs: 90_000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8 },
   space: { state: "ok", source: "statfs", sampledAt: 1_700_000_090_000, ageMs: 10_000, stale: false, staleAfterMs: 90_000, problems: [],
     roots: [{ path: "/", total: 4096000, free: 1024000, ramBacked: false, fsType: null }, { path: "/tmp", total: 8388608, free: 4194304, ramBacked: true, fsType: "tmpfs" }] },
-  tmpTop: { state: "ok", source: "scan of /tmp (first-level directories, no shell)", sampledAt: 1_700_000_040_000, ageMs: 60_000, stale: false, staleAfterMs: 900_000,
+  tmpTop: { state: "ok", source: "scan of /tmp (first-level entries, no shell)", sampledAt: 1_700_000_040_000, ageMs: 60_000, stale: false, staleAfterMs: 900_000,
     entries: [{ name: "claude-1000", bytes: 3 * 1024 ** 3 }, { name: "x", bytes: 2048 }], scanned: 1500, unreadable: 2, partial: false, unscannedTopLevel: 0, durationMs: 40 },
   ...over,
 });
