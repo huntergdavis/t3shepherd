@@ -8946,7 +8946,7 @@ const monitorFixture = (over = {}) => ({
     cpu: { some: { avg10: 1.5, avg60: 0.8 } }, memory: { some: { avg10: 0.2, avg60: 0.1 } }, io: { some: { avg10: 12, avg60: 7.25 } } },
   load: { state: "ok", source: "/proc/loadavg", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8 },
   space: { state: "ok", source: "statfs", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, problems: [],
-    roots: [{ path: "/", total: 4 * 1024 ** 3, free: 1024 ** 3, ramBacked: false, fsType: null }, { path: "/tmp", total: 8 * 1024 ** 3, free: 4 * 1024 ** 3, ramBacked: true, fsType: "tmpfs" }] },
+    roots: [{ path: "/", total: 4 * 1024 ** 3, free: 1024 ** 3, available: 1024 ** 3, ramBacked: false, fsType: null }, { path: "/tmp", total: 8 * 1024 ** 3, free: 4 * 1024 ** 3, available: 4 * 1024 ** 3, ramBacked: true, fsType: "tmpfs" }] },
   ...over,
 });
 const monitorCards = (view, root = view.content) => [...root.descendants()].filter((node) => node.tag === "article" && node.dataset.state);
@@ -8959,7 +8959,7 @@ test("Host: the Projects panel shows each reading with its source, sample time a
   assert.match(text, /Source: \/proc\/pressure · sampled 12:00:20 UTC/);
   assert.match(text, /CPU: some avg10 1\.5% · avg60 0\.8%/);
   assert.match(text, /0\.52 · 0\.58 · 0\.59 \(1 \/ 5 \/ 15 min\) on 8 CPUs/);
-  assert.match(text, /\/tmp \(RAM-backed tmpfs\): 4\.0 GiB free of 8\.0 GiB · 50% used/);
+  assert.match(text, /\/tmp \(RAM-backed tmpfs\): 4\.0 GiB available of 8\.0 GiB · 50% occupied/);
   assert.doesNotMatch(text, /Largest \/tmp|big-dir/, "no /tmp consumers section");
 });
 

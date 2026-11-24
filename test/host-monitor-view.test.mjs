@@ -8,7 +8,7 @@ const base = (over = {}) => ({
     cpu: { some: { avg10: 1.5, avg60: 0.8 } }, memory: { some: { avg10: 0.2, avg60: 0.1 }, full: { avg10: 0.05, avg60: 0.02 } }, io: { some: { avg10: 12, avg60: 7.25 }, full: { avg10: 10, avg60: 6 } } },
   load: { state: "ok", source: "/proc/loadavg", sampledAt: 1_700_000_090_000, ageMs: 10_000, stale: false, staleAfterMs: 90_000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8 },
   space: { state: "ok", source: "statfs", sampledAt: 1_700_000_090_000, ageMs: 10_000, stale: false, staleAfterMs: 90_000, problems: [],
-    roots: [{ path: "/", total: 4096000, free: 1024000, ramBacked: false, fsType: null }, { path: "/tmp", total: 8388608, free: 4194304, ramBacked: true, fsType: "tmpfs" }] },
+    roots: [{ path: "/", total: 4096000, free: 1024000, available: 1024000, ramBacked: false, fsType: null }, { path: "/tmp", total: 8388608, free: 4194304, available: 4194304, ramBacked: true, fsType: "tmpfs" }] },
   ...over,
 });
 const find = (items, title) => items.find((item) => item.title === title);
@@ -25,7 +25,7 @@ test("an ok monitor shows pressure, load, free space (RAM-backed /tmp named) wit
   assert.equal(pressure.caption, "Source: /proc/pressure · sampled 22:14:50 UTC");
   assert.deepEqual(find(items, "Load average").lines, ["0.52 · 0.58 · 0.59 (1 / 5 / 15 min) on 8 CPUs"]);
   assert.deepEqual(find(items, "Free space").lines, [
-    "/: 1000.0 KiB free of 3.9 MiB · 75% used", "/tmp (RAM-backed tmpfs): 4.0 MiB free of 8.0 MiB · 50% used"]);
+    "/: 1000.0 KiB available of 3.9 MiB · 75% occupied", "/tmp (RAM-backed tmpfs): 4.0 MiB available of 8.0 MiB · 50% occupied"]);
   assert.equal(items.length, 3, "pressure, load and free space only; no /tmp consumers section");
   assert.ok(!items.some((item) => /Largest/.test(item.title)));
 });
@@ -57,4 +57,12 @@ test("a desk that reports no monitor is shown as unavailable, never as healthy",
     assert.equal(only.status, "unavailable");
     assert.deepEqual(only.lines, ["This desk did not report host pressure."]);
   }
+});
+
+test("free space labels available apart from occupied: reserved blocks are not counted as used", () => {
+  const monitor = base();
+  monitor.space = { ...monitor.space, roots: [{ path: "/", total: 100 * 4096, free: 20 * 4096, available: 15 * 4096, ramBacked: false, fsType: null }] };
+  const lines = find(describeHostMonitor(monitor, { receivedAt: 1000, now: 1000 }), "Free space").lines;
+  assert.deepEqual(lines, ["/: 60.0 KiB available of 400.0 KiB · 80% occupied"]);
+  assert.ok(!lines.some((line) => /85%|free of/.test(line)));
 });

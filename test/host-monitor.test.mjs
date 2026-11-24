@@ -64,8 +64,8 @@ test("a fixture /proc and statfs yield source, timestamp and values; RAM-backed 
     ageMs: 5000, stale: false, staleAfterMs: STALE_AFTER_MS });
   assert.equal(snap.space.source, "statfs");
   assert.deepEqual(snap.space.roots, [
-    { path: "/", total: 4096000, free: 1024000, ramBacked: false, fsType: null },
-    { path: "/tmp", total: 8388608, free: 4194304, ramBacked: true, fsType: "tmpfs" },
+    { path: "/", total: 4096000, free: 1024000, available: 1024000, ramBacked: false, fsType: null },
+    { path: "/tmp", total: 8388608, free: 4194304, available: 4194304, ramBacked: true, fsType: "tmpfs" },
   ]);
   assert.equal(snap.tmpTop, undefined, "no /tmp consumers scan is part of this monitor");
 });
@@ -139,4 +139,13 @@ test("a timer samples at the stated cadence and snapshots read nothing", async t
 test("the monitor never shells out", () => {
   const source = readFileSync(new URL("../lib/host-monitor.mjs", import.meta.url), "utf8");
   assert.doesNotMatch(source, /child_process|execFile|spawn|exec\(/);
+});
+
+test("reserved blocks: 100 blocks, 20 free, 15 available is 80% occupied with 15 available, never 85%", t => {
+  const monitor = createHostMonitor({ proc: procFixture(t), now: () => 1,
+    statfs: fakeStatfs({ "/": { type: EXT4, blocks: 100, bsize: 4096, bfree: 20, bavail: 15 }, "/tmp": { type: EXT4, blocks: 100, bsize: 4096, bfree: 20, bavail: 15 } }) });
+  monitor.sample();
+  const root = monitor.snapshot().space.roots[0];
+  assert.deepEqual(root, { path: "/", total: 409600, free: 81920, available: 61440, ramBacked: false, fsType: null });
+  assert.equal(Math.round(100 * (root.total - root.free) / root.total), 80, "occupied comes from every free block");
 });

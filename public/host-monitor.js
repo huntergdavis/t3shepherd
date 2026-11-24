@@ -51,9 +51,12 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
       [`${l.load1} · ${l.load5} · ${l.load15} (1 / 5 / 15 min) on ${l.cpus} CPUs`]),
     section("Free space", monitor.space, monitor, receivedAt, now, (s) => [
       ...s.roots.map((r) => {
-        const used = r.total > 0 ? Math.round(100 * (r.total - r.free) / r.total) : null;
-        return `${r.path}${r.ramBacked ? ` (RAM-backed ${r.fsType})` : ""}: ${size(r.free)} free of ${size(r.total)}` +
-          (used === null ? "" : ` · ${used}% used`);
+        // Occupied is total minus every free block; "available" is what a non-root user can still use (reserved
+        // blocks are free but not available), so the two figures can differ and are labelled apart.
+        const occupied = r.total > 0 && Number.isFinite(r.free) ? Math.round(100 * (r.total - r.free) / r.total) : null;
+        const available = Number.isFinite(r.available) ? r.available : r.free;
+        return `${r.path}${r.ramBacked ? ` (RAM-backed ${r.fsType})` : ""}: ${size(available)} available of ${size(r.total)}` +
+          (occupied === null ? "" : ` · ${occupied}% occupied`);
       }),
       ...(s.problems ?? []),
     ]),
