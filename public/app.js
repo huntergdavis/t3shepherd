@@ -1,4 +1,5 @@
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
+import { describeHostMonitor } from "./host-monitor.js";
 import {
   caughtUp,
   coordinatorQuestions,
@@ -29,11 +30,12 @@ const content = document.querySelector("#content"),
   hostDetails = document.querySelector("#desk-host"),
   hostDetailMetrics = document.querySelector("#host-detail-metrics"),
   hostToggle = document.querySelector("#host-toggle");
-let compactHostRefresh, compactHostEnvironment, compactHostSample, workspaceEnvironment;
+let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
   .map(key => [key, document.querySelector("#metric-" + key)]));
 const compactHostVisible = () => pageActive && document.visibilityState !== "hidden" && strip && !strip.hidden;
 function renderCompactHost(host) {
+  if (compactHostSample !== host) { compactHostReceivedAt = monotonicNow(); compactHostReceivedWall = Date.now(); }
   compactHostSample = host;
   for (const [key, value] of Object.entries(compactHostMetrics(host))) {
     const node = metricNodes[key];
@@ -47,8 +49,52 @@ function renderCompactHost(host) {
     const disk = tag("p", host?.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Disk metrics unavailable.");
     const temp = host?.temperature ? tag("p", host.temperature.celsius + " °C · " + host.temperature.sensor) : null;
     hostDetailMetrics.replaceChildren(tag("p", host?.name || "Host metrics unavailable."), grid, disk,
-      ...(temp ? [temp] : []));
+      ...(temp ? [temp] : []), hostMonitorBlock(host?.monitor, compactHostReceivedAt, compactHostReceivedWall));
   }
+}
+// One block per reading: title, lines, then source, sample time and ok/stale/unavailable state. A block's age
+// keeps being re-evaluated while it is on screen, so a desk that stops refreshing (status fetch failing) turns
+// its readings stale instead of showing "ok" until the next render.
+// Host readings age by a MONOTONIC clock (receipt and the age recheck both use it), so a wall-clock step in either
+// direction cannot freeze or fast-forward staleness. Wall timestamps are only ever displayed.
+const monotonicNow = () => performance.now();
+const HOST_AGE_RECHECK_MS = 15_000;
+const hostMonitorBlocks = new Map();
+let hostMonitorAgeTimer = null;
+function fillHostMonitorBlock(block, monitor, receivedAt, receivedWall) {
+  const cards = [];
+  for (const item of describeHostMonitor(monitor, { receivedAt, now: monotonicNow(), receivedWall, nowWall: Date.now() })) {
+    const card = tag("article", "", "metric-card");
+    card.dataset.state = item.status;
+    card.append(tag("h3", item.title), ...item.lines.map((line) => tag("p", line, item.status === "ok" ? "" : "muted")), tag("p", item.caption, "meta"));
+    cards.push(card);
+  }
+  block.replaceChildren(...cards);
+}
+function recheckHostMonitorAge() {
+  if (document.visibilityState !== "hidden") {
+    for (const [block, input] of hostMonitorBlocks) {
+      // Browsers report isConnected; a block replaced by a newer one is dropped here.
+      if (block.isConnected === false || (block.isConnected === undefined && !block.parentNode)) { hostMonitorBlocks.delete(block); continue; }
+      fillHostMonitorBlock(block, input.monitor, input.receivedAt, input.receivedWall);
+    }
+  }
+  if (!hostMonitorBlocks.size) { clearInterval(hostMonitorAgeTimer); hostMonitorAgeTimer = null; }
+}
+// A page that is going away stops its aging timer; pageshow re-arms it for the readings still on screen.
+function stopHostMonitorAging() {
+  clearInterval(hostMonitorAgeTimer);
+  hostMonitorAgeTimer = null;
+}
+function resumeHostMonitorAging() {
+  if (hostMonitorBlocks.size) hostMonitorAgeTimer ??= setInterval(recheckHostMonitorAge, HOST_AGE_RECHECK_MS);
+}
+function hostMonitorBlock(monitor, receivedAt, receivedWall) {
+  const block = tag("section", "", "host-monitor");
+  fillHostMonitorBlock(block, monitor, receivedAt, receivedWall);
+  hostMonitorBlocks.set(block, { monitor, receivedAt, receivedWall });
+  hostMonitorAgeTimer ??= setInterval(recheckHostMonitorAge, HOST_AGE_RECHECK_MS);
+  return block;
 }
 function handleDeskAccessLoss(error) {
   if (error.status !== 401 && error.status !== 403) return false;
@@ -2230,16 +2276,17 @@ function createGoRefresh(visible, environmentId, publish) {
 function legacyProjectPanels(usageNodes) {
   const host = state.desk.host;
   const hostPanel = accordion("host", "Host", true);
-  const hostGrid = tag("div", "", "host-grid");
+  const hostGrid = tag("div", "", "host-grid"), monitorSlot = tag("div");
   function updateHost(host) {
     const diskCard = tag("article", "", "metric-card");
     diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
     const tempCard = tag("article", "", "metric-card");
     tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + new Date(host.temperature.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
     hostGrid.replaceChildren(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"), diskCard, tempCard);
+    monitorSlot.replaceChildren(hostMonitorBlock(host.monitor, monotonicNow(), Date.now()));
   }
   updateHost(host);
-  hostPanel.append(tag("p", host.name), hostGrid);
+  hostPanel.append(tag("p", host.name), hostGrid, monitorSlot);
   content.append(hostPanel);
   const generation = version;
   startStatusPolling(generation, "projects", (next) => {
@@ -3750,10 +3797,12 @@ window.addEventListener("pagehide", () => {
   invalidateNativeQuestions();
   clearInterval(hostTimer);
   hostTimer = null;
+  stopHostMonitorAging();
   stopShellUpdates();
 });
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
+  resumeHostMonitorAging();
   syncStripVisibility();
   if (!event.persisted || document.visibilityState === "hidden") return;
   if (directBootstrap && currentBoundaryRead(directBootstrap.ticket)) return;

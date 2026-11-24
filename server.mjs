@@ -16,6 +16,7 @@ import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/nativ
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 import { createPlayStatus } from "./play-status.mjs";
+import { createHostMonitor } from "./lib/host-monitor.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -84,11 +85,14 @@ const rememberProject = db.prepare(
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "host-strip.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "host-strip.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
 );
+// Pressure, load and free-space readings (issue #11): timer-sampled, never per request.
+const hostMonitor = createHostMonitor();
+hostMonitor.start();
 // Sample locally; history begins when this desk process starts, never backfills.
 const hostHistory = [];
 let previousCpu;
@@ -241,6 +245,7 @@ async function api(req, res, route) {
         history: hostHistory,
         disk: filesystemStats("/"),
         temperature: temperature(),
+        monitor: hostMonitor.snapshot(),
       },
     };
     let environment, shell, entries;
