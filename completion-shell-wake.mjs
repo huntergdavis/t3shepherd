@@ -65,7 +65,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     WHERE c.environment = ? AND c.validated = 1 AND c.status IN ('pending', 'uncertain')
       AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
 
-  const projects = new Map(), threads = new Map(), queue = new Set(), staged = new Map();
+  const projects = new Map(), threads = new Map(), running = new Set(), queue = new Set(), staged = new Map();
+  const counts = Object.create(null);
+  const count = (reason, amount = 1) => { counts[reason] = (counts[reason] ?? 0) + amount; };
   let lastSequence = null, controller = new AbortController(), flight, retryTimer;
 
   function reset() {
@@ -74,6 +76,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     lastSequence = null;
     projects.clear();
     threads.clear();
+    running.clear();
     queue.clear();
   }
   function bound(item, signal) {
@@ -85,12 +88,15 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   }
 
   function stageCompletion(thread) {
-    if (!allowedProjects.has(thread.projectId) || !active(projects.get(thread.projectId)) ||
-        thread.delegatedFrom || thread.lineage?.relationshipToParent === "subagent" || thread.lineage?.sideChat || thread.latestRunBackgroundWake ||
-        !linkPart(thread.id) || !id(thread.latestRunId)) return;
+    if (!allowedProjects.has(thread.projectId)) return count("drop.project-not-allowed");
+    if (!active(projects.get(thread.projectId))) return count("drop.project-inactive");
+    if (thread.delegatedFrom || thread.lineage?.relationshipToParent === "subagent" ||
+        thread.lineage?.sideChat || thread.latestRunBackgroundWake) return count("drop.excluded-lane");
+    if (!linkPart(thread.id) || !id(thread.latestRunId)) return count("drop.invalid-identifiers");
     const key = JSON.stringify([thread.projectId, thread.id, thread.latestRunId]);
-    if (staged.has(key)) return;
+    if (staged.has(key)) return count("drop.already-staged");
     if (staged.size >= observationLimit) {
+      count("drop.buffer-full");
       log("Completion wake observation buffer full; observation not retained.");
       return;
     }
@@ -101,17 +107,23 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   function saveCompletion(observed) {
     const { item } = observed;
     const source = threads.get(item.source);
-    if (!active(projects.get(item.project)) || !active(source) || source.projectId !== item.project) return;
+    if (!active(projects.get(item.project)) || !active(source) || source.projectId !== item.project)
+      return count("drop.source-scope-changed");
     const recipient = destination(readRoles(environment), item.project, item.source);
-    if (!recipient || (observed.coordinator && observed.coordinator !== recipient) ||
-        !active(threads.get(recipient)) || threads.get(recipient).projectId !== item.project) return;
+    if (!recipient) return count("drop.role-binding-unavailable");
+    if (observed.coordinator && observed.coordinator !== recipient) return count("drop.coordinator-changed");
+    if (!active(threads.get(recipient)) || threads.get(recipient).projectId !== item.project)
+      return count("drop.coordinator-out-of-scope");
     observed.coordinator = recipient;
     db.exec("BEGIN IMMEDIATE");
     try {
       const candidate = store.observe(item, { ...item, coordinator: recipient });
       if (candidate) observe.run(candidate.command_id);
       db.exec("COMMIT");
-      if (candidate) queue.add(item.source);
+      if (candidate) {
+        count("persisted");
+        queue.add(item.source);
+      } else count("drop.candidate-conflict");
     } catch (error) {
       try { db.exec("ROLLBACK"); } catch { /* preserve the original database error */ }
       throw error;
@@ -129,6 +141,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           staged.delete(key);
           continue;
         } catch {
+          count("intake-retry");
           const wait = observationRetryMs[observed.retries++];
           if (wait !== undefined) {
             if (observed.retries === 1) log("Completion wake observation unavailable; retrying.");
@@ -142,12 +155,14 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         }
       }
       staged.delete(key);
+      count("drop.intake-budget");
       log("Completion wake observation retry budget exhausted; no dispatch.");
     }
   }
 
   async function examine(item, signal) {
-    if (!bound(item, signal) || destination(readRoles(environment), item.project, item.source) !== item.coordinator) return;
+    if (!bound(item, signal) || destination(readRoles(environment), item.project, item.source) !== item.coordinator)
+      return count("defer.delivery-scope");
     let result = getResult.get(item.command_id)?.result_message;
     const recipient = {
       ...projection(item.coordinator),
@@ -162,7 +177,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       const [message, extra] = byId(view.messages, item.command_id);
       if (bound(item, signal) && destination(readRoles(environment), item.project, item.source) === item.coordinator &&
           message && !extra && message.threadId === item.coordinator && message.role === "user" &&
-          message.text === messageText(item, result)) store.resolve(item, "accepted");
+          message.text === messageText(item, result) && store.resolve(item, "accepted")) count("read-back");
+      else count("defer.read-back");
       return;
     }
 
@@ -170,7 +186,10 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       ...projection(item.source),
       validate(view) {
         const verified = resultPointer(view, item);
-        if (!verified) throw new Error("Completion result unavailable.");
+        if (!verified) {
+          count("defer.result-unavailable");
+          throw new Error("Completion result unavailable.");
+        }
         setResult.run(verified, item.command_id);
         result = getResult.get(item.command_id)?.result_message;
         if (result !== verified) throw new Error("Completion result changed.");
@@ -188,11 +207,14 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       },
       onSendAttempt() {
         if (!result || !bound(item, signal) || !withRoles(environment, roles =>
-          destination(roles, item.project, item.source) === item.coordinator && store.claim(item, item)))
+          destination(roles, item.project, item.source) === item.coordinator && store.claim(item, item))) {
+          count("defer.final-scope-or-claim");
           throw new Error("Completion is no longer eligible for a send.");
+        }
       },
     }], signal);
-    if (confirmationSequence(receipt) !== null) store.resolve(item, "accepted");
+    if (confirmationSequence(receipt) !== null && store.resolve(item, "accepted")) count("dispatch-recorded");
+    else count("defer.dispatch-receipt");
   }
 
   async function drain() {
@@ -204,6 +226,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           : keys.flatMap(key => list.all(environment, key, key, key));
       } catch {
         // Keep the keys for the next shell event or safety scan.
+        count("defer.outbox-read");
         log("Completion wake could not read its outbox.");
         return false;
       }
@@ -212,7 +235,12 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       for (const item of [...unique.values()].sort((a, b) => a.observation_order - b.observation_order)) {
         if (signal.aborted) break;
         try { await examine(item, signal); }
-        catch { if (!signal.aborted) log("Completion wake result unavailable or dispatch unconfirmed."); }
+        catch {
+          if (!signal.aborted) {
+            count("defer.exchange");
+            log("Completion wake result unavailable or dispatch unconfirmed.");
+          }
+        }
       }
     }
     return true;
@@ -238,6 +266,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       staged.clear();
     },
     idle: () => flight,
+    report() { log("Completion wake counters " + JSON.stringify(counts)); },
     recheck() {
       if (lastSequence !== null) queue.add(null);
       persistStaged();
@@ -250,22 +279,44 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           lastSequence = item.snapshot.snapshotSequence;
           if (!sequence(lastSequence)) { reset(); continue; }
           for (const project of item.snapshot.projects) if (active(project)) projects.set(project.id, project);
-          for (const thread of item.snapshot.threads) if (active(thread)) threads.set(thread.id, thread);
+          count("shell-snapshots");
+          for (const thread of item.snapshot.threads) {
+            if (!active(thread)) continue;
+            threads.set(thread.id, thread);
+            if (thread.status === "running") running.add(thread.id);
+          }
           queue.add(null);
         } else if (lastSequence !== null && sequence(item.sequence) && item.sequence >= lastSequence) {
           lastSequence = item.sequence;
           if (item.kind === "project.updated" && active(item.project)) projects.set(item.project.id, item.project);
           if (item.kind === "project.updated" && !active(item.project)) projects.delete(item.project.id);
           if (item.kind === "project.removed") projects.delete(item.projectId);
-          if (item.kind === "thread.removed") threads.delete(item.threadId);
+          if (item.kind === "thread.removed") {
+            threads.delete(item.threadId);
+            running.delete(item.threadId);
+          }
           if (item.kind !== "thread.updated") continue;
+          count("thread-updates");
           const { thread } = item;
           const previous = threads.get(thread.id);
-          if (item.location !== "active" || !active(thread)) { threads.delete(thread.id); continue; }
+          if (item.location !== "active" || !active(thread)) {
+            threads.delete(thread.id);
+            running.delete(thread.id);
+            continue;
+          }
+          const sameRun = previous?.latestRunId === thread.latestRunId && previous?.projectId === thread.projectId;
+          const observedRunning = sameRun && running.has(thread.id);
           threads.set(thread.id, thread);
-          if (previous?.status === "running" && thread.status === "completed" &&
-              previous.latestRunId === thread.latestRunId && previous.projectId === thread.projectId)
-            stageCompletion(thread);
+          // T3 can mark a run waiting while it releases background work just
+          // before completion. Keep only this run's observed running state.
+          if (thread.status === "running" || (thread.status === "waiting" && observedRunning))
+            running.add(thread.id);
+          else running.delete(thread.id);
+          if (thread.status === "completed" && !(sameRun && previous.status === "completed")) {
+            count("completed-updates");
+            if (observedRunning) stageCompletion(thread);
+            else count("drop.no-running-observation");
+          }
           if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
         }
       }
@@ -295,14 +346,19 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
           log("Completion wake shell coverage interrupted.");
           return;
         }
-        if (items.some(item => item.kind === "snapshot" && !("resolvedRepositoryIdentityRoots" in item))) {
+        const baseline = items.some(item => item.kind === "snapshot" && !("resolvedRepositoryIdentityRoots" in item));
+        if (baseline) {
           backoff = 1000;
           clearInterval(safety);
-          safety = setInterval(() => checkOutbox(wake.recheck()), 10 * 60_000);
+          safety = setInterval(() => {
+            wake.report();
+            checkOutbox(wake.recheck());
+          }, 10 * 60_000);
         }
         // Updates are consumed synchronously before network work begins.
         // A later removal or reset can still fence a held send.
         checkOutbox(wake.ingest(items));
+        if (baseline) wake.report();
       }, abort);
     } catch (error) {
       if (!abort.aborted) log(`Completion wake shell unavailable (${t3SocketFailureKind(error)}).`);

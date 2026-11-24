@@ -448,3 +448,63 @@ test("a failed outbox read preserves dispatch work for the next wake", async t =
   assert.equal(f.sent.length, 1, "retained work can drain without a new thread event");
   assert.deepEqual(f.rows().map(row => row.status), ["accepted"]);
 });
+
+for (const [lane, running, waiting, completed] of [
+  ["Writer", 703921, 705118, 705340],
+  ["Reviewer 2", 704731, 706388, 706420],
+]) {
+  test(`the observed ${lane} run still wakes after T3 moves it through waiting`, async t => {
+    const f = fixture(t);
+    const w = f.wake();
+    t.after(() => { w.stop(); f.db.close(); });
+    f.roles[0].role = lane;
+    await w.ingest(snapshot([worker("starting"), coordinator], running - 1));
+    await w.ingest(update(worker("running"), running));
+    await w.ingest(update(worker("waiting"), waiting));
+    assert.deepEqual(f.sent, []);
+    await w.ingest(update(worker("completed"), completed));
+    await w.ingest(update(worker("completed"), completed + 1));
+    assert.equal(f.sent.length, 1);
+    assert.match(f.sent[0].text, /Run ID "run:worker:1"/);
+    assert.equal(f.rows()[0].status, "accepted");
+  });
+}
+
+for (const boundary of ["waiting-only baseline", "replacement run", "reconnect during waiting", "archive during waiting"]) {
+  test(`waiting cannot authorize a wake across ${boundary}`, async t => {
+    const f = fixture(t);
+    const w = f.wake();
+    t.after(() => { w.stop(); f.db.close(); });
+    const replacement = boundary === "replacement run" ? { latestRunId: "replacement" } : {};
+    await w.ingest(snapshot([worker(boundary === "waiting-only baseline" ? "waiting" : "running"), coordinator]));
+    await w.ingest(update(worker("waiting", replacement), 2));
+    if (boundary === "reconnect during waiting")
+      await w.ingest(snapshot([worker("waiting"), coordinator], 3));
+    if (boundary === "archive during waiting")
+      await w.ingest([{ kind: "thread.removed", sequence: 3, location: "archive", threadId: "worker" }]);
+    await w.ingest(update(worker("completed", replacement), 4));
+    assert.deepEqual(f.sent, []);
+    assert.deepEqual(f.rows(), []);
+    w.report();
+    const counters = JSON.parse(f.logs.at(-1).slice("Completion wake counters ".length));
+    assert.equal(counters["drop.no-running-observation"], 1);
+  });
+}
+
+test("completion counters distinguish missing scope and report only fixed labels and numbers", async t => {
+  const f = fixture(t);
+  const w = f.wake();
+  t.after(() => { w.stop(); f.db.close(); });
+  const foreign = worker("running", { id: "private-foreign-lane", projectId: "private-foreign-project" });
+  await w.ingest(snapshot([worker("running"), foreign, coordinator]));
+  f.roles.length = 0;
+  await w.ingest(update({ ...foreign, status: "completed" }, 2));
+  await w.ingest(update(worker("completed"), 3));
+  w.report();
+  assert.deepEqual(JSON.parse(f.logs.at(-1).slice("Completion wake counters ".length)), {
+    "shell-snapshots": 1, "thread-updates": 2, "completed-updates": 2,
+    "drop.project-not-allowed": 1, "drop.role-binding-unavailable": 1,
+  });
+  assert.doesNotMatch(f.logs.at(-1), /private-foreign|fixture|worker/);
+  assert.deepEqual(f.sent, []);
+});
