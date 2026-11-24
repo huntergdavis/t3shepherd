@@ -271,13 +271,21 @@ test("a Coordinator's unbound child receives one automatic accept with the child
 for (const [condition, label] of [
   ["unbound", "an unbound parent"], ["different registry project", "a cross-project registry binding"],
   ["different native project", "a cross-project native parent"], ["VP", "a VP parent"],
-  ["reparented", "a different parent on the final socket"],
+  ["reparented", "a different parent on the final socket"], ["nested", "a local subagent parent"],
+  ["external", "only linked-environment parent metadata"],
 ]) {
   test(`accept is refused for a delegated target with ${label}`, async t => {
     const f = fixture(t);
     const parent = condition === "unbound" ? "unbound" : condition === "VP" ? lanes[3].thread : lanes[2].thread;
     const child = childHint(condition === "VP" ? lanes[3].project : lanes[2].project, parent);
+    if (condition === "external") {
+      child.lineage = { relationshipToParent: null, parentThreadId: null };
+      child.delegatedFrom = { environmentId: "remote", threadId: parent, title: "Remote parent" };
+    }
     f.responses.set(child.id, projection(child));
+    if (condition === "nested") {
+      f.nativeThreads.get(parent).lineage = { relationshipToParent: "subagent", parentThreadId: "other-parent" };
+    }
     if (condition === "unbound") f.nativeThreads.set(parent, {
       id: parent, projectId: child.projectId, lineage: { relationshipToParent: null },
     });
@@ -304,6 +312,20 @@ test("a native subagent is refused as caller even with a privileged registry bin
   f.responses.set(worker.id, projection(worker));
   const actor = lanes[3].thread;
   f.nativeThreads.get(actor).lineage = { relationshipToParent: "subagent", parentThreadId: lanes[2].thread };
+  const input = { environmentId, projectId: worker.projectId, threadId: worker.id, requestId: worker.pendingRuntimeRequest.id,
+    claimedActor: actor, decision: "accept" };
+  assert.equal((await f.broker.review(input)).outcome, "role-unresolved");
+  assert.equal((await f.broker.respond(input)).outcome, "role-unresolved");
+  assert.deepEqual(f.frames, []);
+  assert.deepEqual(f.audit().map(row => row.outcome), ["role-unresolved"]);
+});
+
+test("a linked delegate is refused as caller even with a privileged registry binding", async t => {
+  const f = fixture(t);
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  const actor = lanes[3].thread;
+  f.nativeThreads.get(actor).delegatedFrom = { environmentId: "remote", threadId: "remote-parent", title: "Remote parent" };
   const input = { environmentId, projectId: worker.projectId, threadId: worker.id, requestId: worker.pendingRuntimeRequest.id,
     claimedActor: actor, decision: "accept" };
   assert.equal((await f.broker.review(input)).outcome, "role-unresolved");
@@ -342,7 +364,9 @@ test("a VP's child stays owner-reserved in the automatic watcher", async t => {
   const f = fixture(t);
   const child = childHint(lanes[3].project, lanes[3].thread);
   f.responses.set(child.id, projection(child));
+  f.nativeThreads.get(lanes[3].thread).archivedAt = timestamp;
   await f.createPoller().check([child]);
+  assert.deepEqual(f.nativeReads, [], "the exception audit does not verify the parent on a decision socket");
   assert.deepEqual(f.frames, []);
   assert.deepEqual(f.audit().map(row => row.outcome), ["auto-owner-reserved"]);
 });

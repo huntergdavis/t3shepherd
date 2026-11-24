@@ -97,7 +97,11 @@ function approvalSocketExchange(url, target, timeoutMs, onApproval) {
             } else readDecisionInputs();
           } else if (phase === "actor" && id === "actor") {
             if (frame.exit?._tag !== "Success") return fail();
-            if (!activeThread(frame.exit.value, target.claimedActor)) return finish(null, { refusal: "role-unresolved" });
+            const actor = frame.exit.value;
+            // Linked delegates have root lineage in this executor despite
+            // being subagents of a thread in another environment.
+            if (!activeThread(actor, target.claimedActor) || actor.thread.delegatedFrom != null)
+              return finish(null, { refusal: "role-unresolved" });
             readDecisionInputs();
           } else if (phase === "projection" && id === "2") {
             if (frame.exit?._tag !== "Success") return fail();
