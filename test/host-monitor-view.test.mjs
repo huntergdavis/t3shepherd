@@ -122,6 +122,10 @@ test("the /tmp section is named for entries, a cap-cut listing says it is read i
   assert.ok(parts, "says the directory is read in parts");
   assert.match(parts, /for up to two whole passes, if memory allows/, "retention is qualified, not unconditional");
   assert.match(parts, /entries in the current window take priority and the largest remaining ones fill what is left/);
-  assert.ok(lines.some((line) => line.includes("7 smaller remembered entries were dropped")));
+  const dropped = lines.find((line) => line.includes("7 remembered entries were dropped"));
+  assert.ok(dropped, "reports the count");
+  assert.match(dropped, /entries in the current window are kept first, then the largest of the rest/);
+  assert.match(dropped, /an older, larger entry can be dropped for a fresh smaller one/);
+  assert.doesNotMatch(dropped, /smaller remembered|the largest are kept\)/, "does not claim only smaller entries are dropped");
   assert.equal(find(describeHostMonitor(monitor, { receivedAt: 0, now: 0 }), "Largest /tmp directories"), undefined);
 });

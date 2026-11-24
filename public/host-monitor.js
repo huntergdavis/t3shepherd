@@ -73,7 +73,7 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
       if (t.listingTruncated) lines.push(t.listingCut
         ? "This directory is too slow or too large to list in one scan, so it is read in parts across scans; names not reached this time keep their last measured value for up to two whole passes, if memory allows: when it is full, entries in the current window take priority and the largest remaining ones fill what is left."
         : "This directory has more entries than the scan lists; the rest are not examined.");
-      if (t.droppedForCapacity > 0) lines.push(`Memory of earlier measurements is at its limit: ${t.droppedForCapacity} smaller remembered entries were dropped (the largest are kept).`);
+      if (t.droppedForCapacity > 0) lines.push(`Memory of earlier measurements is at its limit: ${t.droppedForCapacity} remembered entries were dropped to stay within memory: entries in the current window are kept first, then the largest of the rest (so an older, larger entry can be dropped for a fresh smaller one, and ties are arbitrary).`);
       if (t.approximate) lines.push("Very many hard links: some files may be counted more than once.");
       return lines;
     }),

@@ -946,21 +946,19 @@ test("scanning 205,000 names with remembered values does no locale-aware compari
   const original = String.prototype.localeCompare;
   let compares = 0;
   String.prototype.localeCompare = function (...args) { compares++; return original.apply(this, args); };
-  let result, wall, cpu;
+  let result, cpu;
   try {
-    const t0 = Date.now(), c0 = process.cpuUsage();
+    const c0 = process.cpuUsage();
     result = await scanTopLevel("/r", { ops, previous, generation: 5, maxEntries: 1000 });
-    wall = Date.now() - t0;
     const c1 = process.cpuUsage(c0);
     cpu = (c1.user + c1.system) / 1000;
   }
   finally { String.prototype.localeCompare = original; }
   assert.equal(compares, 0, "the rest ordering uses attempt buckets, not a locale comparator over the whole listing");
   assert.ok(result.scanned > 0, "setup left time to measure");
-  // The 8 s budget is a soft target (README): wall time on a loaded host is not the measure of the scan's own work.
-  // CPU time is, and wall time must stay inside the 13 s watchdog (8 s budget + 5 s grace) that abandons a scan.
+  // The 8 s budget is a soft target (README) and wall time on a loaded host is not a property of the code, so it is
+  // not asserted here: the scan's own CPU cost is. The watchdog (abandon after 8 s + 5 s) is tested separately.
   assert.ok(cpu < 8000, `205,000 names cost ${cpu} ms of CPU, inside the 8 s target`);
-  assert.ok(wall < 13_000, `and finish inside the 13 s watchdog even on a loaded host (${wall} ms wall)`);
   assert.equal(result.entries.length, 5);
 });
 
@@ -1281,7 +1279,7 @@ test("saturating the memory limit selects the largest by threshold: no comparato
   assert.ok(lowest >= highest, "everything kept out-of-window is at least as large as everything dropped");
 });
 
-test("on a big memory measuring stops early enough that the post-measure work fits inside the budget", async () => {
+test("on a big memory measuring stops at the reserve line (the arithmetic only: a fake clock does not charge the post-measure work)", async () => {
   const box = { t: 0 };
   const names = Array.from({ length: 6000 }, (_, i) => "n" + String(i).padStart(5, "0"));
   const previous = new Map(names.map((n) => [n, { bytes: 10, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }]));
@@ -1290,4 +1288,32 @@ test("on a big memory measuring stops early enough that the post-measure work fi
   // 6000 remembered entries reserve min(25% of the budget, 60 ms) = 25 ms for the work after measuring.
   assert.ok(result.durationMs <= 76, `measuring stopped by 75 ms of the 100 ms budget (${result.durationMs} ms)`);
   assert.ok(result.scanned > 40, `and still measured (${result.scanned})`);
+});
+
+test("priority walks and the reserve are active together and the rotation still gets measuring time after them", async t => {
+  const box = { t: 0 };
+  const session = {};
+  const smalls = Array.from({ length: 3000 }, (_, i) => "s" + String(i).padStart(4, "0"));
+  const names = ["x0", "x1", ...smalls];
+  const ops = { lstat: (p) => { box.t += 2; return { dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r" || /^\/r\/x[01]$/.test(p), link: false }; },
+    *readdir(p) { if (p === "/r") for (const n of names) { box.t += 0.0079; yield n; } else if (/^\/r\/x[01]$/.test(p)) for (let i = 0; i < 100; i++) yield "c" + i; } };
+  // x0 and x1 were big last time (priority); there is a memory of every name, so the reserve is active too.
+  let previous = new Map(names.map((n) => [n, { bytes: n.startsWith("x") ? 1e6 : 4096, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 }]));
+  let state = { cycleId: 2, cycleScans: 1, lastCycleScans: 0, listingCursor: 0 };
+  const smallMeasured = new Set(), perScan = [], priorityAttempts = { x0: [], x1: [] };
+  for (let generation = 2; generation <= 40; generation++) {
+    const r = await scanTopLevel("/r", { ops, session, previous, generation, now: () => box.t, maxMs: 100, maxEntries: 100_000, sliceMs: 1e12, ...state });
+    previous = r.memory;
+    state = { cycleId: r.cycleId, cycleScans: r.cycleScans, lastCycleScans: r.lastCycleScans, listingCursor: r.listingCursor };
+    let n = 0;
+    for (const [name, value] of previous) {
+      if (name.startsWith("s")) { if (value.scan === generation) { smallMeasured.add(name); n++; } }
+      else if (value.attempted === generation) priorityAttempts[name].push(generation); // a cut-short walk keeps the older value, so count the attempt
+    }
+    perScan.push(n);
+  }
+  assert.ok(perScan.every((n) => n >= 5), `every scan rotates through small entries after the priority walks (per scan: ${perScan.join(",")})`);
+  assert.ok(smallMeasured.size >= 5 * 39, `distinct small entries keep being reached (${smallMeasured.size})`);
+  assert.ok(priorityAttempts.x0.length >= 10 && priorityAttempts.x1.length >= 10, `the priority directories are still refreshed too (x0 ${priorityAttempts.x0.length}, x1 ${priorityAttempts.x1.length}, att ${previous.get("x0").attempted}/${previous.get("x1").attempted})`);
+  assert.ok(previous.get("x0").attempted > 30 && previous.get("x1").attempted > 20, "their attempted generation keeps advancing, not stuck at 1");
 });
