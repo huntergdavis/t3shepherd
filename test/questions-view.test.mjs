@@ -420,7 +420,7 @@ test("global Questions badge includes native requests and loaded GitHub decision
     route: "#questions", threads: [thread],
     getProjection: () => ({ thread, runtimeRequests: [request], turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] }),
   });
-  assert.match(view.text(view.nav), /Questions \(2\)/, view.text());
+  assert.match(badgeText(view), /Questions \(2\)/, view.text());
 });
 
 test("global Questions badge includes known GitHub decisions during partial native failure", async (t) => {
@@ -431,10 +431,10 @@ test("global Questions badge includes known GitHub decisions during partial nati
     route: "#questions", threads: [thread],
     getProjection: () => { if (fail) throw new Error("projection offline"); return { thread, runtimeRequests: [request], turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }] }; },
   });
-  assert.match(view.text(view.nav), /Questions \(2\)/);
+  assert.match(badgeText(view), /Questions \(2\)/);
   fail = true;
   await findControl(view.content, "Refresh Questions").onclick();
-  assert.match(view.text(view.nav), /Questions \(2\+\)/);
+  assert.match(badgeText(view), /Questions \(2\+\)/);
 });
 
 test("the sole marked filing is actionable with zero native requests and zero other decision issues", async (t) => {
@@ -843,9 +843,9 @@ test("a confirmed GitHub decision disappears even if releasing its lease rejects
 
 test("global Questions badge updates when a decision is completed", async (t) => {
   const view = await mountDecisionAnswer(t, { route: "#questions" });
-  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.match(badgeText(view), /Questions \(1\)/);
   await findControl(view.content, "Submit answer").onclick();
-  assert.match(view.text(view.nav), /Questions \(0\)/);
+  assert.match(badgeText(view), /Questions \(0\)/);
 });
 
 test("a verified GitHub absence retires the completion filter so a later reopen appears", async (t) => {
@@ -857,13 +857,13 @@ test("a verified GitHub absence retires the completion filter so a later reopen 
   view.issues.push(view.issue);
   view.listErrors.splice(0);
   await findControl(view.content, "Refresh Questions").onclick();
-  assert.doesNotMatch(view.text(view.nav), /Questions \(1\)/);
+  assert.doesNotMatch(badgeText(view), /Questions \(1\)/);
   view.issues.splice(0);
   await findControl(view.content, "Refresh Questions").onclick();
-  assert.match(view.text(view.nav), /Questions \(0\)/);
+  assert.match(badgeText(view), /Questions \(0\)/);
   view.issues.push(view.issue);
   await findControl(view.content, "Refresh Questions").onclick();
-  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.match(badgeText(view), /Questions \(1\)/);
   assert.ok(view.card("Decision answer"));
 });
 
@@ -1066,6 +1066,9 @@ function pullRequestsExit(request) {
   };
 }
 
+// The Questions tab and badge are retired. The settled global count is still published as a non-visible attribute on
+// the nav element (it decides each thread's "Answer questions" link), and these tests observe it in the old text form.
+const badgeText = (view) => view.nav.dataset.questionsCount === undefined ? "" : "Questions (" + view.nav.dataset.questionsCount + ")";
 // One teardown guard for every shell-bearing mount (mountShellList, mountInbox):
 // navigate away, then prove that no socket outlives the test and that no RPC starts
 // after a fake timer tick. #45 fixed one mount and the class came back through
@@ -1367,7 +1370,7 @@ test("nested decision completion invalidates older issue counts and preserves ot
   await settle(); await settle();
   view.href.hash = "#play";
   await view.refresh(); await settle();
-  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.match(badgeText(view), /Questions \(1\)/);
 });
 
 test("a new shell summary cannot resurrect a completed request still present in a stale projection", async (t) => {
@@ -1387,7 +1390,7 @@ test("a new shell summary cannot resurrect a completed request still present in 
   await view.tick(500); await settle(); await settle();
   assert.match(view.text(), /Question two\?/);
   assert.doesNotMatch(view.text(), /Question one\?/);
-  assert.doesNotMatch(view.text(view.nav), /Questions \(2/);
+  assert.doesNotMatch(badgeText(view), /Questions \(2/);
   fail = true;
   await findControl(view.content, "Refresh Questions").onclick();
   fail = false;
@@ -1408,11 +1411,11 @@ test("nested native answer removes its request from the global badge", async (t)
   });
   const draft = view.content.querySelectorAll("input").find((field) => field.placeholder === "Your answer");
   draft.value = "yes";
-  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+  assert.match(badgeText(view), /Questions \(1\+\)/);
   await findControl(view.content, "Submit answer").onclick();
   await settle(); await settle();
-  assert.doesNotMatch(view.text(view.nav), /Questions \(1/);
-  assert.match(view.text(view.nav), /Questions \(…\)/);
+  assert.doesNotMatch(badgeText(view), /Questions \(1/);
+  assert.match(badgeText(view), /Questions \(…\)/);
 });
 
 test("an initial stale count cannot become exact during an unverified boundary", async (t) => {
@@ -1429,10 +1432,10 @@ test("an initial stale count cannot become exact during an unverified boundary",
   await settle();
   projection.resolve();
   await settle(); await settle();
-  assert.match(view.text(view.nav), /Questions \(…\)/);
+  assert.match(badgeText(view), /Questions \(…\)/);
   hold = false; bootstrap.resolve();
   await refresh; await settle();
-  assert.doesNotMatch(view.text(view.nav), /Questions \(1/);
+  assert.doesNotMatch(badgeText(view), /Questions \(1/);
 });
 
 test("older Projects issue results cannot replace newer global Questions counts", async (t) => {
@@ -1445,13 +1448,13 @@ test("older Projects issue results cannot replace newer global Questions counts"
   });
   view.href.hash = "#questions";
   await view.refresh();
-  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.match(badgeText(view), /Questions \(1\)/);
   held.resolve({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
   await settle(); await settle();
   view.href.hash = "#play";
   await view.refresh();
   await settle();
-  assert.match(view.text(view.nav), /Questions \(1\)/);
+  assert.match(badgeText(view), /Questions \(1\)/);
 });
 
 test("a lazily opened project uses the latest verified pending request", async (t) => {
@@ -1477,7 +1480,7 @@ test("a lazily opened project uses the latest verified pending request", async (
   assert.match(view.text(project), /New question\?/);
   await findControl(project, "Refresh Questions").onclick();
   assert.match(view.text(project), /New question\?/);
-  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+  assert.match(badgeText(view), /Questions \(1\+\)/);
 });
 
 test("question retry keeps new pending requests from the latest verified shell", async (t) => {
@@ -2477,14 +2480,14 @@ test("Projects resolves deferred coordinator input in the navigation without blo
   const view = await mountShellList(t, "#projects", undefined, { roles, pendingRequest });
   await settle();
   assert.match(view.text(), /Fixture project/);
-  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+  assert.match(badgeText(view), /Questions \(1\+\)/);
 });
 
 test("Questions route resolves a deferred native request count", async (t) => {
   const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const view = await mountShellList(t, "#questions/project", undefined, { pendingRequest });
   await settle();
-  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+  assert.match(badgeText(view), /Questions \(1\+\)/);
 });
 
 test("Projects badge includes unbound worker requests and marks failed verification as partial", async (t) => {
@@ -2493,7 +2496,7 @@ test("Projects badge includes unbound worker requests and marks failed verificat
     pendingRequest, getProjection: async () => { throw new Error("offline"); },
   });
   await settle();
-  assert.match(view.text(view.nav), /Questions \(1\+\)/);
+  assert.match(badgeText(view), /Questions \(1\+\)/);
 });
 
 test("provider cards identify reported window scope and absent credits and windows", async (t) => {
@@ -2553,7 +2556,7 @@ for (const route of ["#questions/project", "#projects/project"]) {
     assert.equal(projections(), before);
     assert.doesNotMatch(view.text(), /Foreign environment prompt/);
     assert.match(view.text(), /Native T3 requests Unavailable/);
-    assert.match(view.text(view.nav), /Questions \(1\+\)/);
+    assert.match(badgeText(view), /Questions \(1\+\)/);
     const stale = findControl(view.content, "Submit answer");
     assert.ok(!stale || stale.disabled);
 
@@ -3246,7 +3249,7 @@ test("Project Memory makes no recall reads on a shell render and searches each a
   assert.equal(reads.filter(({ path }) => path.endsWith("/projects")).length, 1);
 });
 
-test("retained Memory and Inbox routes keep the four tabs and mark Projects current", async (t) => {
+test("retained Memory and Inbox routes keep the three tabs and mark Projects current", async (t) => {
   const view = await mountShellList(t, "#memory", (path) =>
     path.endsWith("/sessions") ? { sessions: [] } : {});
   assert.equal(view.content.querySelector("h1")?.textContent, "Memory");
@@ -3254,7 +3257,7 @@ test("retained Memory and Inbox routes keep the four tabs and mark Projects curr
     view.href.hash = route;
     await view.refresh();
     const tabs = view.nav.querySelectorAll("a");
-    assert.deepEqual(tabs.map((tab) => tab.href), ["#questions", "#projects", "#workspace", "#play"]);
+    assert.deepEqual(tabs.map((tab) => tab.href), ["#projects", "#workspace", "#play"]);
     assert.deepEqual(tabs.filter((tab) => tab["aria-current"] === "page").map((tab) => tab.href), ["#projects"]);
   }
 });
@@ -3264,11 +3267,11 @@ for (const role of [null, "Coordinator", "vp"]) {
     const roles = role ? [{ project: "project", thread: "worker", role }] : [];
     const view = await mountShellList(t, "#projects", undefined, { roles });
     const globalLinks = () => view.content.querySelectorAll("a").filter((anchor) =>
-      ["All threads", "Memory — all projects"].includes(anchor.textContent));
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#inbox"]);
+      ["All threads", "Memory — all projects", "Questions audit"].includes(anchor.textContent));
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#questions", "#inbox"]);
     view.href.hash = "#projects/project";
     await view.refresh();
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#inbox"] : []);
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#questions", "#inbox"] : []);
     if (role === "vp") assert.equal(globalLinks()[0].parent.querySelector("strong")?.textContent, "vp");
   });
 }
@@ -4010,7 +4013,7 @@ test("Projects keeps cached rows visible while a snapshot waits on the global qu
     await settle();
     // A newer scoped issue listing is partial, so the older global result
     // cannot establish an exact count.
-    assert.match(view.text(view.nav), /Questions \(1\+\)/);
+    assert.match(badgeText(view), /Questions \(1\+\)/);
     assert.match(view.text(), /Known issue.*Known PR/);
   } finally {
     globalRead.resolve(empty);
@@ -4041,18 +4044,18 @@ for (const oldCountCached of [false, true]) {
     });
     try {
       assert.match(view.text(), /fixture issue.*fixture PR/);
-      if (oldCountCached) assert.match(view.text(view.nav), /Questions \(1\+?\)/);
+      if (oldCountCached) assert.match(badgeText(view), /Questions \(1\+?\)/);
       view.switchEnvironment("new-env");
       await view.refresh();
       await settle();
       assert.match(view.text(), /new-env issue.*new-env PR/);
       assert.doesNotMatch(view.text(), /fixture issue|fixture PR/);
-      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
+      assert.doesNotMatch(badgeText(view), /Questions \(1\+?\)/);
       assert.deepEqual(reads, ["fixture", "new-env"]);
 
       oldRead.resolve(oldQueue);
       await settle();
-      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
+      assert.doesNotMatch(badgeText(view), /Questions \(1\+?\)/);
       await view.refresh();
       await settle();
       assert.deepEqual(reads, ["fixture", "new-env"], "old completion cannot clear the new pending read");
@@ -4060,7 +4063,7 @@ for (const oldCountCached of [false, true]) {
 
       newRead.resolve(queue(issue("New one"), issue("New two")));
       await settle();
-      assert.match(view.text(view.nav), /Questions \(2\+?\)/);
+      assert.match(badgeText(view), /Questions \(2\+?\)/);
     } finally {
       oldRead.resolve(oldQueue);
       newRead.resolve(queue());
@@ -4096,7 +4099,7 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
     view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
     await view.tick(500);
   };
-  assert.match(view.text(view.nav), /Questions \(1\+?\)/);
+  assert.match(badgeText(view), /Questions \(1\+?\)/);
   assert.match(view.text(), /fixture issue.*fixture PR/);
   const originalCard = view.content.querySelector("article");
   await reconnect();
@@ -4106,10 +4109,10 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
 
   view.switchEnvironment("new-env");
   await reconnect();
-  assert.match(view.text(view.nav), /Questions \(2\+?\)/);
+  assert.match(badgeText(view), /Questions \(2\+?\)/);
   assert.match(view.text(), /new-env issue.*new-env PR/);
   assert.doesNotMatch(view.text(), /fixture issue|fixture PR/);
-      assert.doesNotMatch(view.text(view.nav), /Questions \(1\+?\)/);
+      assert.doesNotMatch(badgeText(view), /Questions \(1\+?\)/);
   assert.deepEqual(globalReads, ["fixture", "new-env"]);
   assert.deepEqual(scopedReads, ["fixture", "fixture", "new-env", "new-env"]);
 });
@@ -4420,7 +4423,7 @@ for (const transition of ["reconnect", "bootstrap", "unpair"]) {
         return globalOnly && reading !== "initial" ? (reading === "old" ? old : replacement).promise.then(make) : make();
       },
     });
-    const badge = () => view.text(view.nav);
+    const badge = () => badgeText(view);
     await view.tick(0);
     await settle();
     assert.match(badge(), /Questions \(2\+\)/);
@@ -4524,7 +4527,7 @@ test("independent review: old count carrying q after newer nested absence",async
  await settle(); await settle();
  assert.equal(reads,2); assert.doesNotMatch(v.text(),/Question one\?/);
  gate.resolve(); await submit; await settle(); await settle();
- assert.doesNotMatch(v.text(v.nav),/Questions \(1/);
+ assert.doesNotMatch(badgeText(v),/Questions \(1/);
 });
 test("independent review: older global page cannot republish a decision after scoped confirmed absence",async t=>{
  const old=Promise.withResolvers(), held=Promise.withResolvers(); let reads=0;
@@ -4538,7 +4541,7 @@ test("independent review: older global page cannot republish a decision after sc
  await findControl(v.content,"Refresh Questions").onclick();
  assert.doesNotMatch(v.text(),/Closed decision/);
  held.resolve(page);old.resolve(page);await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(0\)/);
+ assert.match(badgeText(v),/Questions \(0\)/);
 });
 
 test("independent cross-writer older count after newer scoped absence",async t=>{
@@ -4555,7 +4558,7 @@ test("independent cross-writer older count after newer scoped absence",async t=>
  await findControl(v.content,"Submit answer").onclick(); await settle();
  assert.equal(n,2);assert.match(v.text(),/Prompt q2/);assert.doesNotMatch(v.text(),/Prompt q\?/);
  old.resolve();await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 
 test("scoped mixed native failures keep unique counts and recover", async (t) => {
@@ -4568,16 +4571,16 @@ test("scoped mixed native failures keep unique counts and recover", async (t) =>
       return Response.json({ projection: p });
     },
   });
-  assert.match(v.text(v.nav), /Questions \(2\)/);
+  assert.match(badgeText(v), /Questions \(2\)/);
   offline = true;
   for (let i = 0; i < 3; i++) {
     await findControl(v.content, "Refresh Questions").onclick();
     assert.match(v.text(), /offline/);
-    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+    assert.match(badgeText(v), /Questions \(2\+\)/);
   }
   offline = false;
   await findControl(v.content, "Refresh Questions").onclick();
-  assert.match(v.text(v.nav), /Questions \(2\)/);
+  assert.match(badgeText(v), /Questions \(2\)/);
 });
 
 test("audit newer scoped timeout survives delayed older count", async (t) => {
@@ -4609,7 +4612,7 @@ test("audit newer scoped timeout survives delayed older count", async (t) => {
     await retry;
     assert.match(v.text(), /timed out/);
     old.resolve(); await settle(); await settle();
-    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+    assert.match(badgeText(v), /Questions \(2\+\)/);
   } finally {
     old.resolve(); hung.resolve();
   }
@@ -4622,13 +4625,13 @@ test("audit cleared shell request leaves no phantom coverage error", async t=>{
    return Response.json({projection:p});
  }});
  fail=true; await findControl(v.content,"Refresh Questions").onclick();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
  v.clearSecond(); v.advance(2,false);
  await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
- console.log("after clearing second pending flag",v.text(v.nav));
+ console.log("after clearing second pending flag",badgeText(v));
  await findControl(v.content,"Refresh Questions").onclick(); await settle();
- console.log("after verifying remaining pending thread",v.text(v.nav));
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ console.log("after verifying remaining pending thread",badgeText(v));
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 test("audit timeout in project B persists after unrelated project A success", async t=>{
  const q={id:"q",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
@@ -4640,15 +4643,15 @@ test("audit timeout in project B persists after unrelated project A success", as
  const panels=["project","other"].map(id=>v.content.querySelectorAll("details").find(x=>x.dataset.dashboardKey==="project:"+id));
  for(const p of panels){p.open=true;p.emit("toggle");}
  await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(badgeText(v),/Questions \(2\)/);
  hang=true;
  const pending=findControl(panels[1],"Refresh Questions").onclick();
  await v.tick(NATIVE_QUESTIONS_DEADLINE_MS+1); await pending;
- assert.match(v.text(panels[1]),/timed out/); assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(v.text(panels[1]),/timed out/); assert.match(badgeText(v),/Questions \(2\+\)/);
  await findControl(panels[0],"Refresh Questions").onclick();
  assert.match(v.text(panels[1]),/timed out/);
- console.log("B still timed out after A retry",v.text(v.nav));
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ console.log("B still timed out after A retry",badgeText(v));
+ assert.match(badgeText(v),/Questions \(2\+\)/);
  hang=false; held.resolve(Response.json({projection:{thread:{id:"worker2",projectId:"other"},runtimeRequests:[],turnItems:[]}}));
 });
 
@@ -4672,10 +4675,10 @@ test("audit overlapping timed scoped retry with late stale completion",async t=>
  return Response.json({projection:p});}});
  phase="held";const prior=findControl(v.content,"Refresh Questions").onclick(); await settle();
  await v.tick(NATIVE_QUESTIONS_DEADLINE_MS); await prior;
- assert.match(v.text(),/timed out/);assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(v.text(),/timed out/);assert.match(badgeText(v),/Questions \(2\+\)/);
  phase="healthy";await findControl(v.content,"Refresh Questions").onclick();
  gate.resolve();await settle();await settle();
- assert.doesNotMatch(v.text(),/late stale failure|timed out/); assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.doesNotMatch(v.text(),/late stale failure|timed out/); assert.match(badgeText(v),/Questions \(2\)/);
 });
 
 test("review: departed successful request cannot inflate later failed read", async t => {
@@ -4685,26 +4688,26 @@ test("review: departed successful request cannot inflate later failed read", asy
    if(offline) throw Error("unavailable");
    return Response.json({projection:p});
  }});
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  v.setPending(null); v.advance(2,false); await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
  assert.match(v.text(),/Native T3 requests Confirmed empty/);
  offline=true; v.setPending({...q,id:"second"}); v.advance(3,false); await findControl(v.content,"Refresh").onclick(); await settle(); await settle();
  await findControl(v.content,"Refresh Questions").onclick();
 
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
 });
 
 test("independent: last pending thread leaves a verified zero badge",async t=>{
  const q={id:"old",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
  const v=await mountShellList(t,"#projects/project",undefined,{pendingRequest:q,getWork:projectWorkPage});
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  v.setPending(null); v.advance(2,false); v.emit({kind:"thread.updated",sequence:2});
  await v.tick(500); await settle(); await settle();
  assert.match(v.text(),/Native T3 requests Confirmed empty/);
  await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.match(v.text(),/You're caught up for Fixture project/);
- console.log("settled, after explicit scoped refresh",v.text(v.nav));
- assert.match(v.text(v.nav),/Questions \(0\)/);
+ console.log("settled, after explicit scoped refresh",badgeText(v));
+ assert.match(badgeText(v),/Questions \(0\)/);
 });
 
 test("boundary proof discovers replacement after empty snapshot",async t=>{
@@ -4719,7 +4722,7 @@ test("boundary proof discovers replacement after empty snapshot",async t=>{
  await findControl(v.content,"Submit answer").onclick(); await settle();
  assert.doesNotMatch(v.text(),/Request A\?/);
  changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
- assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(badgeText(v),/Questions \(1\)/);
 });
 
 test("review independent older successful count and newer scoped failure", async t => {
@@ -4736,7 +4739,7 @@ test("review independent older successful count and newer scoped failure", async
  phase="fail";await findControl(v.content,"Refresh Questions").onclick();
  assert.match(v.text(),/newer read offline/);
  old.resolve();await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
  }finally{old.resolve();}
 });
 
@@ -4753,13 +4756,13 @@ test("independent: scoped retry retains replacement discovered on empty shell",a
  await findControl(v.content,"Submit answer").onclick(); await settle();
  assert.doesNotMatch(v.text(),/Request A\?/);
  changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
- assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(badgeText(v),/Questions \(1\)/);
  await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.match(v.text(),/Request B\?/);
  offline=true; await findControl(v.content,"Refresh Questions").onclick();
- assert.match(v.text(v.nav),/Questions \(1\+\)/); assert.match(v.text(),/offline retry/);
+ assert.match(badgeText(v),/Questions \(1\+\)/); assert.match(v.text(),/offline retry/);
  offline=false; empty=true; await findControl(v.content,"Refresh Questions").onclick();
- assert.doesNotMatch(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(0\)/);
+ assert.doesNotMatch(v.text(),/Request B\?/); assert.match(badgeText(v),/Questions \(0\)/);
 });
 
 test("repeated empty shell still revalidates projected request",async t=>{
@@ -4775,7 +4778,7 @@ test("repeated empty shell still revalidates projected request",async t=>{
  await findControl(v.content,"Submit answer").onclick(); await settle();
  assert.doesNotMatch(v.text(),/Request A\?/);
  changed=true;v.setPending(null);v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500); await settle(); await settle();
- assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.ok(afterReads); assert.match(v.text(),/Request B\?/); assert.match(badgeText(v),/Questions \(1\)/);
  await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.match(v.text(),/Request B\?/);
  const before=afterReads;
@@ -4795,18 +4798,18 @@ for (const route of ["project","inbox","projects"]) test("external repeated-empt
  v.content.querySelectorAll("input").find(f=>f.placeholder==="Your answer").value="done";
  await findControl(v.content,"Submit answer").onclick(); await settle();
  ids=["B"]; v.setPending(null); await signal(2);
- assert.match(v.text(),/External B\?/);assert.match(v.text(v.nav),/Questions \(1\)/);
- if(route!=="project"){v.href.hash="#"+route;await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);}
+ assert.match(v.text(),/External B\?/);assert.match(badgeText(v),/Questions \(1\)/);
+ if(route!=="project"){v.href.hash="#"+route;await v.refresh();await settle();assert.match(badgeText(v),/Questions \(1\)/);}
  const before=reads;await signal(3); await v.tick(10000); for(let i=0;i<12;i++)await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/,"repeated empty summary must retain projected B"); assert.ok(reads>before,"must revalidate");
+ assert.match(badgeText(v),/Questions \(1\)/,"repeated empty summary must retain projected B"); assert.ok(reads>before,"must revalidate");
  if(route==="inbox") assert.equal(v.content.querySelectorAll("a").find(a=>a.dataset.questionThread==="worker")?.hidden,false,"Inbox Answer questions link for verified B should be visible");
  if(route==="project"){
- fail=true;await findControl(v.content,"Refresh Questions").onclick();assert.match(v.text(),/projection offline/); assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ fail=true;await findControl(v.content,"Refresh Questions").onclick();assert.match(v.text(),/projection offline/); assert.match(badgeText(v),/Questions \(1\+\)/);
  assert.ok(findControl(v.content,"Submit answer")?.disabled ?? true);
- fail=false;ids=[];await findControl(v.content,"Refresh Questions").onclick();assert.doesNotMatch(v.text(),/External B\?/);assert.match(v.text(v.nav),/Questions \(0\)/);
+ fail=false;ids=[];await findControl(v.content,"Refresh Questions").onclick();assert.doesNotMatch(v.text(),/External B\?/);assert.match(badgeText(v),/Questions \(0\)/);
  } else {
- fail=true;await signal(4);assert.match(v.text(v.nav),/Questions \(1\+\)/);
- fail=false;await signal(5);assert.match(v.text(v.nav),/Questions \(1\)/);
+ fail=true;await signal(4);assert.match(badgeText(v),/Questions \(1\+\)/);
+ fail=false;await signal(5);assert.match(badgeText(v),/Questions \(1\)/);
  }
 });
 
@@ -4816,11 +4819,11 @@ for (const route of ["#projects","#projects/other","#projects/project"]) test("e
  const v=await mountShellList(t,route,undefined,{pendingRequest:q,getWork:projectWorkPage,getProjection(p){
  reads++; const ids=phase===0?["A","B"]:["B"];
  return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id}))}});}});
- await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
+ await settle();assert.match(badgeText(v),/Questions \(2\)/);
  phase++;v.setPending(null);const before=reads;
  v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);await settle();await settle();
  for(let i=0;i<10;i++){await settle();await v.tick(1000)}
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 test("extra targeted mixed overview",async t=>{
  const q={id:"A",kind:"permission",status:"pending",createdAt,responseCapability:{type:"live", providerSessionId: "fixture-provider" }};
@@ -4828,24 +4831,24 @@ test("extra targeted mixed overview",async t=>{
  const v=await mountShellList(t,"#projects",undefined,{pendingRequest:q,secondWorker:true,secondProject:"other",getWork:projectWorkPage,getProjection(p){
  reads.push(p.thread.id);const ids=p.thread.id==="worker2"?["C"]:phase?["B"]:["A","B"];
  return Response.json({projection:{...p,runtimeRequests:ids.map(id=>({...q,id}))}});}});
- await settle();assert.match(v.text(v.nav),/Questions \(3\)/);
+ await settle();assert.match(badgeText(v),/Questions \(3\)/);
  phase=1;reads.length=0;const original=globalThis.fetch;
  globalThis.fetch=async(...args)=>{const res=await original(...args);if(args[0]!=="/desk/api/bootstrap")return res;
  const data=await res.json();data.shell.threads[0].pendingRuntimeRequest=null;data.shell.threads[1].pendingRuntimeRequest={...q,id:"C"};return Response.json(data)};
  try{
  v.advance(2,false);v.emit({kind:"thread.updated",sequence:2});await v.tick(500);
  for(let i=0;i<8;i++)await settle();
- assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(badgeText(v),/Questions \(2\)/);
  }finally{globalThis.fetch=original}
 });
 
 for(const route of ["#inbox","#projects"]) test("clean shell "+route,async t=>{
  const v=await mountShellList(t,route,undefined,{getWork:projectWorkPage});
- await settle(); assert.match(v.text(v.nav),/Questions \(0\)/);
+ await settle(); assert.match(badgeText(v),/Questions \(0\)/);
  for(const seq of [2,3]){
  v.advance(seq,false);v.emit({kind:"thread.updated",sequence:seq});await v.tick(500);
  for(let i=0;i<10;i++)await settle();
- assert.match(v.text(v.nav),/Questions \(0\)/,"verified empty count after ordinary shell update");}
+ assert.match(badgeText(v),/Questions \(0\)/,"verified empty count after ordinary shell update");}
 });
 
 for (const variant of ["cached", "in-flight", "unpair"]) test("review drawer boundary " + variant, async t => {
@@ -4971,7 +4974,7 @@ for (const partial of [false, true]) test(`Projects deduplicates paginated decis
     },
   });
   await settle(); await settle();
-  assert.match(v.text(v.nav), partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
+  assert.match(badgeText(v), partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
 });
 
 test("Inbox reply cannot dispatch if its socket opens after an environment switch", async (t) => {
@@ -5072,7 +5075,7 @@ for (const fault of ["later failure", "repeat cursor", "first failure"]) test(`P
     }),
   });
   for (let i = 0; i < 6; i++) await settle();
-  assert.match(v.text(v.nav), fault === "first failure" ? /Questions \(…\)/ : /Questions \(1\+\)/);
+  assert.match(badgeText(v), fault === "first failure" ? /Questions \(…\)/ : /Questions \(1\+\)/);
 });
 
 test("review an outstanding count after a failed bootstrap settles safely", async t=>{
@@ -5082,7 +5085,7 @@ test("review an outstanding count after a failed bootstrap settles safely", asyn
  await v.refresh(); assert.match(v.text(),/Desk unavailable/);
  held.resolve({entries:[decisionIssue(1,"Known")],trackers:[{tracker:"github",configured:true}],errors:[],nextCursors:{}});
  await settle(); await settle();
- failed=false; await v.refresh(); await settle(); assert.match(v.text(v.nav),/Questions \(1\)/);
+ failed=false; await v.refresh(); await settle(); assert.match(badgeText(v),/Questions \(1\)/);
 });
 
 test("a failed bootstrap fences an older issue count across desk recovery", async (t) => {
@@ -5099,10 +5102,10 @@ test("a failed bootstrap fences an older issue count across desk recovery", asyn
     assert.equal(calls, 2, "recovery must start its own issue read");
     old.resolve({ entries: [decisionIssue(1, "Old")], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
     await settle(); await settle();
-    assert.doesNotMatch(v.text(v.nav), /Questions \(1/);
+    assert.doesNotMatch(badgeText(v), /Questions \(1/);
     fresh.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
     await settle(); await settle();
-    assert.match(v.text(v.nav), /Questions \(0\)/);
+    assert.match(badgeText(v), /Questions \(0\)/);
   } finally {
     old.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
     fresh.resolve({ entries: [], trackers: [{ tracker: "github", configured: true }], errors: [], nextCursors: {} });
@@ -5118,8 +5121,8 @@ test("independent delayed empty global after scoped confirmation", async t=>{
  assert.match(v.text(),/Confirmed by scoped read/);
  held.resolve({entries:[],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}});
  for(let n=0;n<5;n++) await settle();
- console.log("visible decision:",v.text().includes("Confirmed by scoped read"),"nav:",v.text(v.nav));
- assert.doesNotMatch(v.text(v.nav),/Questions \(0\)/);
+ console.log("visible decision:",v.text().includes("Confirmed by scoped read"),"nav:",badgeText(v));
+ assert.doesNotMatch(badgeText(v),/Questions \(0\)/);
 });
 
 test("newer empty scoped issue list supersedes older global rows but keeps other projects", async (t) => {
@@ -5133,7 +5136,7 @@ test("newer empty scoped issue list supersedes older global rows but keeps other
     await findControl(v.content, "Refresh Questions").onclick();
     held.resolve({ entries: [issue, other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
     for (let i = 0; i < 5; i++) await settle();
-    assert.match(v.text(v.nav), /Questions \(1\)/);
+    assert.match(badgeText(v), /Questions \(1\)/);
   } finally {
     held.resolve({ entries: [], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
   }
@@ -5143,22 +5146,22 @@ for(const partial of [false,true]) test('review settled global then scoped addit
  issue.omitFromList=true;
  const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue, scopedDecisionPartial:partial,getWork:projectWorkPage,getGlobalWork:()=>({entries:[],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}})});
  for(let n=0;n<5;n++) await settle();
- assert.match(v.text(v.nav),partial ? /Questions \((0|…)\)/ : /Questions \(0\)/);
+ assert.match(badgeText(v),partial ? /Questions \((0|…)\)/ : /Questions \(0\)/);
  issue.omitFromList=false;
  await findControl(v.content,"Refresh Questions").onclick();
  for(let n=0;n<5;n++) await settle();
  assert.match(v.text(),/Recently filed/);
- assert.match(v.text(v.nav),partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
+ assert.match(badgeText(v),partial ? /Questions \(1\+\)/ : /Questions \(1\)/);
 });
 test("review settled global then scoped removal retains unrelated project",async t=>{
  const issue=decisionIssue(1,"Now removed");
  const other={...decisionIssue(2,"Other project issue"),projectId:"other"};
  const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:issue,getWork:projectWorkPage,getGlobalWork:()=>({entries:[issue,other],errors:[],trackers:[{tracker:"github",configured:true}],nextCursors:{}})});
- await settle(); assert.match(v.text(v.nav),/Questions \(2\)/);
+ await settle(); assert.match(badgeText(v),/Questions \(2\)/);
  issue.omitFromList=true;
  await findControl(v.content,"Refresh Questions").onclick(); await settle();
  assert.doesNotMatch(v.text(),/Now removed/);
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 
 test("newer partial scope survives a pending global count", async (t) => {
@@ -5174,7 +5177,7 @@ test("newer partial scope survives a pending global count", async (t) => {
     assert.match(v.text(), /New known local/);
     held.resolve({ entries: [other], errors: [], trackers: [{ tracker: "github", configured: true }], nextCursors: {} });
     await settle(); await settle();
-    assert.match(v.text(v.nav), /Questions \(2\+\)/);
+    assert.match(badgeText(v), /Questions \(2\+\)/);
   } finally { held.resolve({ entries: [], errors: [], trackers: [], nextCursors: {} }); }
 });
 const pg=(entries,errors=[],nextCursors={})=>({entries,errors,trackers:[{tracker:"github",configured:true}],nextCursors});
@@ -5185,7 +5188,7 @@ for(const scopePartial of [false,true]) for(const overlap of [false,true]) for(c
  await findControl(v.content,"Refresh Questions").onclick();
  gate.resolve(pg(overlap?[a,b]:[b],oldPartial?[{message:"old tracker error"}]:[])); await settle(); await settle();
  assert.match(v.text(),/Scoped A/);
- assert.ok(v.text(v.nav).includes("Questions (2"+(scopePartial||oldPartial?"+":"")+")"),v.text(v.nav));
+ assert.ok(badgeText(v).includes("Questions (2"+(scopePartial||oldPartial?"+":"")+")"),badgeText(v));
  } finally {gate.resolve(pg([]));}
 });
 for(const fault of ["first page","second page","tracker error","complete"])test("probe reverse "+fault,async t=>{
@@ -5194,9 +5197,9 @@ for(const fault of ["first page","second page","tracker error","complete"])test(
  const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,scopedDecisionPartial:true,
  failGlobalPage:p=>phase===1 && (fault==="first page"||fault==="second page"&&!!p.cursors),
  getGlobalWork:()=>phase===0?pg([b]):phase===2?pg([a,b]):pg([b],fault==="tracker error"?[{message:"offline"}]:[],fault==="second page"?{github:"p2"}:{})});
- await findControl(v.content,"Refresh Questions").onclick(); await settle(); assert.match(v.text(v.nav),/Questions \(2\+\)/);
- v.href.hash="#projects"; now+=16001; phase=1; await v.refresh(); await settle(); await settle(); const observed=v.text(v.nav);
- phase=2; now+=16001; await v.refresh(); await settle(); await settle(); const recovery=v.text(v.nav);
+ await findControl(v.content,"Refresh Questions").onclick(); await settle(); assert.match(badgeText(v),/Questions \(2\+\)/);
+ v.href.hash="#projects"; now+=16001; phase=1; await v.refresh(); await settle(); await settle(); const observed=badgeText(v);
+ phase=2; now+=16001; await v.refresh(); await settle(); await settle(); const recovery=badgeText(v);
  assert.match(recovery,/Questions \(2\)/);
  assert.ok(observed.includes(fault==="complete"?"Questions (1)":"Questions (2+)"),observed);
 });
@@ -5211,12 +5214,12 @@ test("reviewer two scoped partials recover then unrelated refresh",async t=>{
  const v=await mountShellList(t,"#projects",undefined,{extraProjects:[{id:"third",title:"Third"}],decisionFixture:a,getWork:projectWorkPage,getScopedPage,getScopedDetail,getGlobalWork:()=>g.promise});
  for(const id of ["project","other"]){const d=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);d.open=true;d.emit("toggle");}
  await settle(); await settle(); g.resolve(pgEntries(c));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(3\+\)/);
+ assert.match(badgeText(v),/Questions \(3\+\)/);
  partial=false;v.href.hash="#questions";await v.refresh();await settle();
- assert.match(v.text(v.nav),/Questions \(3\)/);
+ assert.match(badgeText(v),/Questions \(3\)/);
  v.href.hash="#projects/third";await v.refresh();await settle();await settle();
 
- assert.match(v.text(v.nav),/Questions \(3\)/);
+ assert.match(badgeText(v),/Questions \(3\)/);
 });
 
 test("reviewer two scoped partials confirmed absent then unrelated refresh",async t=>{
@@ -5228,22 +5231,22 @@ test("reviewer two scoped partials confirmed absent then unrelated refresh",asyn
  const v=await mountShellList(t,"#projects",undefined,{extraProjects:[{id:"third",title:"Third"}],decisionFixture:a,getWork:projectWorkPage,getScopedPage,getScopedDetail,getGlobalWork:()=>g.promise});
  for(const id of ["project","other"]){const d=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);d.open=true;d.emit("toggle");}
  await settle(); await settle(); g.resolve(pgEntries(c));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(3\+\)/);
+ assert.match(badgeText(v),/Questions \(3\+\)/);
  partial=false;v.href.hash="#questions";await v.refresh();await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  v.href.hash="#projects/third";await v.refresh();await settle();await settle();
 
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 for (const includeKnown of [false, true]) test("independent mixed coverage removes confirmed absent A and retains B " + includeKnown, async t => {
  const a=decisionIssue(81,"Absent Alpha"), b={...decisionIssue(82,"Offline Bravo"),projectId:"other"};
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),
  getScopedPage:({projectId})=>pg(projectId==="other" && includeKnown ? [b] : [],projectId==="other"?[{message:"B tracker offline"}]:[])});
  await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(badgeText(v),/Questions \(2\)/);
  v.href.hash="#questions";await v.refresh();await settle();await settle();
  assert.match(v.text(),/B tracker offline/);
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
 });
 test("independent older complete count concurrent with two newer partial siblings",async t=>{
  const a=decisionIssue(81,"Alpha"),b={...decisionIssue(82,"Bravo"),projectId:"other"},g=Promise.withResolvers();
@@ -5251,16 +5254,16 @@ test("independent older complete count concurrent with two newer partial sibling
  getScopedDetail:({key})=>key===a.key?a:b,getScopedPage:({projectId})=>pg([projectId==="project"?a:b],[{message:"fixture partial"}])});
  try{
  for(const id of ["project","other"]){const panel=v.content.querySelectorAll("details").find(p=>p.dataset.dashboardKey==="project:"+id);panel.open=true;panel.emit("toggle");}
- await settle();await settle();g.resolve(pg([a]));await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ await settle();await settle();g.resolve(pg([a]));await settle();await settle();assert.match(badgeText(v),/Questions \(2\+\)/);
  }finally{g.resolve(pg([]));}
 });
 test("independent newer repeating cursor retains disjoint cached decisions",async t=>{
  let now=Date.now(),phase=0;t.mock.method(Date,"now",()=>now);
  const a=decisionIssue(81,"Alpha"), b={...decisionIssue(82,"Bravo"),projectId:"other"};
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>phase===0?pg([a,b]):phase===1?pg([b],[],{github:"same"}):pg([b])});
- await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
- ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
- ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);
+ await settle();await settle();assert.match(badgeText(v),/Questions \(2\)/);
+ ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(badgeText(v),/Questions \(2\+\)/);
+ ++phase;now+=16001;await v.refresh();await settle();await settle();assert.match(badgeText(v),/Questions \(1\)/);
 });
 for (const recoveredRows of [true,false]) test("new independent scoped repair after mixed global "+recoveredRows, async t=>{
  let fail=true, globalReads=0, bReads=0;
@@ -5269,11 +5272,11 @@ for (const recoveredRows of [true,false]) test("new independent scoped repair af
  getScopedDetail:({key})=>key===a.key?a:b,
  getGlobalWork:()=>{globalReads++;return pg([a,b]);},
  getScopedPage:({projectId})=>{if(projectId!=="other")return pg([]);bReads++;return pg(fail||recoveredRows?[b]:[],fail?[{message:"B unavailable"}]:[]);}});
- await settle();assert.match(v.text(v.nav),/Questions \(2\)/);
- v.href.hash="#questions"; await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ await settle();assert.match(badgeText(v),/Questions \(2\)/);
+ v.href.hash="#questions"; await v.refresh();await settle();assert.match(badgeText(v),/Questions \(1\+\)/);
  const before=bReads;fail=false; v.href.hash="#questions/other";await v.refresh();await settle();await settle();
  assert.ok(bReads>before);assert.equal(globalReads,1);
- assert.match(v.text(v.nav),recoveredRows?/Questions \(1\)/:/Questions \(0\)/);
+ assert.match(badgeText(v),recoveredRows?/Questions \(1\)/:/Questions \(0\)/);
 });
 test("scoped recovery retains another project's unresolved error", async t => {
  let recovered = false;
@@ -5284,9 +5287,9 @@ test("scoped recovery retains another project's unresolved error", async t => {
   getScopedPage:({projectId})=>pg(projectId==="other"?[b]:projectId==="third"?[c]:[],
     projectId==="third" || (projectId==="other" && !recovered) ? [{message:"offline " + projectId}] : [])});
  await settle(); v.href.hash="#questions"; await v.refresh(); await settle();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
  recovered=true; v.href.hash="#questions/other"; await v.refresh(); await settle();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
 });
 test("review detail confirms closed B after partial global and scoped recovery", async t=>{
  let fail=true, closed=false;
@@ -5296,12 +5299,12 @@ test("review detail confirms closed B after partial global and scoped recovery",
  getGlobalWork:()=>pg([a,b]),
  getScopedPage:({projectId})=>projectId==="other"?pg([b],fail?[{message:"B unavailable"}]:[]):pg([])});
  await settle(); v.href.hash="#questions"; await v.refresh(); await settle();
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
  fail=false; closed=true; v.href.hash="#questions/other"; await v.refresh(); await settle(); await settle();
  assert.doesNotMatch(v.text(v.content),/Bravo/);
- assert.match(v.text(v.nav),/Questions \(0\)/);
+ assert.match(badgeText(v),/Questions \(0\)/);
  closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 for(const finalRows of [0,1]) test("review65 repaired B "+finalRows,async t=>{
  let offline=true,global=0,bCalls=0;
@@ -5309,8 +5312,8 @@ for(const finalRows of [0,1]) test("review65 repaired B "+finalRows,async t=>{
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:b,getWork:projectWorkPage,getGlobalWork:()=>{global++;return pg([b])},getScopedPage:({projectId})=>{
  if(projectId!=="other")return pg([]);bCalls++;return pg(offline?[]:finalRows?[b]:[],offline?[{message:"offline B"}]:[]);
  }});
- await settle();v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
- let before=bCalls;offline=false;v.href.hash="#questions/other";await v.refresh();await settle();assert.ok(bCalls>before);assert.equal(global,1);assert.ok(v.text(v.nav).includes("Questions ("+finalRows+")"),v.text(v.nav));
+ await settle();v.href.hash="#questions";await v.refresh();await settle();assert.match(badgeText(v),/Questions \(1\+\)/);
+ let before=bCalls;offline=false;v.href.hash="#questions/other";await v.refresh();await settle();assert.ok(bCalls>before);assert.equal(global,1);assert.ok(badgeText(v).includes("Questions ("+finalRows+")"),badgeText(v));
 });
 test("review65 archived errored project after complete remaining coverage",async t=>{
  const active={id:"third",title:"Departing"},extra=[active];
@@ -5320,10 +5323,10 @@ test("review65 archived errored project after complete remaining coverage",async
  if(projectId==="project"){checked++;return pg([a])}
  return pg([],projectId==="third"?[{message:"offline C"}]:[]);
  }});
- await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ await settle();assert.match(badgeText(v),/Questions \(1\+\)/);
  const before=checked;active.archivedAt=createdAt;v.advance(2,false);
  await v.refresh();await settle();assert.ok(checked>before);assert.doesNotMatch(v.text(),/offline C/);
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 test("independent archive while earlier count pending",async t=>{
  const gate=Promise.withResolvers(), departing={id:"third",title:"Third"};
@@ -5333,7 +5336,7 @@ test("independent archive while earlier count pending",async t=>{
  try {
  assert.equal(calls,1);departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
  gate.resolve(pg([gone,kept]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  } finally {gate.resolve(pg([]));}
 });
 test("independent partial scope verified closure overlapping old global",async t=>{
@@ -5343,7 +5346,7 @@ test("independent partial scope verified closure overlapping old global",async t
  try {
  await findControl(v.content,"Refresh Questions").onclick();await settle();
  gate.resolve(pg([a,b]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
  } finally {gate.resolve(pg([]));}
 });
 test("review same-ID return before release",async t=>{
@@ -5355,7 +5358,7 @@ test("review same-ID return before release",async t=>{
  assert.equal(calls,1);departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
  delete departing.archivedAt; v.advance(3,false); await v.refresh(); await settle(); assert.equal(calls,1);
  gate.resolve(pg([gone,kept]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  } finally {gate.resolve(pg([]));}
 });
 test("review reopen after partial closure",async t=>{
@@ -5365,8 +5368,8 @@ test("review reopen after partial closure",async t=>{
  try {
  await findControl(v.content,"Refresh Questions").onclick();await settle();
  gate.resolve(pg([a,b]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
- closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
+ closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();assert.match(badgeText(v),/Questions \(2\+\)/);
  } finally {gate.resolve(pg([]));}
 });
 test("review reopen before old global finishes",async t=>{
@@ -5376,7 +5379,7 @@ test("review reopen before old global finishes",async t=>{
  try {
  await findControl(v.content,"Refresh Questions").onclick();await settle();
  closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle(); assert.match(v.text(v.content),/Closed on verified detail/); gate.resolve(pg([a,b]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
  } finally {gate.resolve(pg([]));}
 });
 for (const globalHasA of [true, false]) test("complete positive then partial closure, global contains A=" + globalHasA,async t=>{
@@ -5386,7 +5389,7 @@ for (const globalHasA of [true, false]) test("complete positive then partial clo
  try {
  await findControl(v.content,"Refresh Questions").onclick();await settle();
  closed=true;await findControl(v.content,"Refresh Questions").onclick();await settle(); assert.doesNotMatch(v.text(v.content),/Closed on verified detail/); gate.resolve(pg(globalHasA ? [a,b] : [b]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
  } finally {gate.resolve(pg([]));}
 });
 test("review matrix global partial with verified closed detail",async t=>{
@@ -5394,52 +5397,52 @@ test("review matrix global partial with verified closed detail",async t=>{
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),
  getScopedPage:({projectId})=>projectId==="project"?pg([a],[{message:"partial A"}]):pg([b]),
  getScopedDetail:({key})=>key===a.key?(closed?{...a,state:{category:"closed",label:"Closed"}}:a):b});
- assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(badgeText(v),/Questions \(2\)/);
  v.href.hash="#questions"; await v.refresh();await settle();await settle();
  assert.doesNotMatch(v.text(v.content),/Closed item/);assert.match(v.text(v.content),/Unrelated item/);assert.match(v.text(v.content),/partial A/);
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
  closed=false; await findControl(v.content,"Refresh Questions").onclick(); await settle();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
 });
 test("global answer keeps a known sibling omitted by partial list", async t=>{
  const a={...decisionIssue(901,"Answer this"),viewer:"owner"}, b={...decisionIssue(902,"Unresolved sibling"),projectId:"other"};
  const v=await mountShellList(t,"#projects",undefined,{roles:[{project:"project",role:"Coordinator",thread:"original"}],decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>projectId==="project"?pg([a]):pg([],[{message:"other tracker offline"}]),getScopedDetail:()=>a});
- assert.match(v.text(v.nav),/Questions \(2\)/);
- v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(2\+\)/);assert.match(v.text(v.content),/other tracker offline/);
+ assert.match(badgeText(v),/Questions \(2\)/);
+ v.href.hash="#questions";await v.refresh();await settle();assert.match(badgeText(v),/Questions \(2\+\)/);assert.match(v.text(v.content),/other tracker offline/);
  await findControl(v.content,"Review decision").onclick();v.content.querySelector("textarea").value="yes";
  await findControl(v.content,"Submit answer").onclick();await settle();
  assert.ok(v.sockets.flatMap(s=>s.sent).some(r=>r.tag==="issues.setState"));
  assert.doesNotMatch(v.text(v.content),/Answer this/);
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
 });
 test("independent same GitHub issue in two project checkouts",async t=>{
  const a=decisionIssue(713,"Shared repository decision"),b={...a,projectId:"other"};
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
- assert.match(v.text(v.nav),/Questions \(1\)/);
- v.href.hash="#questions";await v.refresh();await settle();assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
+ v.href.hash="#questions";await v.refresh();await settle();assert.match(badgeText(v),/Questions \(1\)/);
 });
 test("shared repository expand second project changes badge",async t=>{
  const a=decisionIssue(713,"Shared repository decision"),b={...a,projectId:"other"};
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  const panel=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:other");panel.open=true;panel.emit("toggle");await settle();await settle();
- assert.match(v.text(v.content),/Shared repository decision/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(v.text(v.content),/Shared repository decision/);assert.match(badgeText(v),/Questions \(1\)/);
 });
 test("cross checkout scoped close and reopen count",async t=>{
  const a=decisionIssue(712,"One shared"), b={...a,projectId:"other"}; let closed=true;
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>({...projectId==="project"?a:b,state:{category:closed?"closed":"open"}})});
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  const panel=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:other");panel.open=true;panel.emit("toggle");await settle();await settle();
  assert.doesNotMatch(v.text(v.content),/One shared/);
- const afterClose=v.text(v.nav);
+ const afterClose=badgeText(v);
  closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();
- assert.match(v.text(v.content),/One shared/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(v.text(v.content),/One shared/);assert.match(badgeText(v),/Questions \(1\)/);
  assert.match(afterClose,/Questions \(0\)/);
 });
 test("distinct missing URL keys in one project render and count",async t=>{
  const a={...decisionIssue(88,"First missing URL"),url:undefined},b={...decisionIssue(89,"Second missing URL"),url:undefined};
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?a:b});
- assert.match(v.text(v.nav),/Questions \(2\)/);assert.match(v.text(v.content),/First missing URL/);assert.match(v.text(v.content),/Second missing URL/);
+ assert.match(badgeText(v),/Questions \(2\)/);assert.match(v.text(v.content),/First missing URL/);assert.match(v.text(v.content),/Second missing URL/);
 });
 for (const reversed of [false,true]) test("countercheck shared URL archive order "+reversed,async t=>{
  const departing={id:"third",title:"Archived checkout"},active={...decisionIssue(387,"Shared active issue"),projectId:"other"},old={...active,projectId:"third"};
@@ -5448,15 +5451,15 @@ for (const reversed of [false,true]) test("countercheck shared URL archive order
  try{
  departing.archivedAt=createdAt;v.advance(2,false);await v.refresh();await settle();
  gate.resolve(pg(reversed?[active,old]:[old,active]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  }finally{gate.resolve(pg([]));}
 });
 test("countercheck two unrelated missing URL rows",async t=>{
  const a={...decisionIssue(930,"Distinct first"),url:undefined},b={...decisionIssue(931,"Distinct second"),url:undefined};
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?a:b});
- assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(badgeText(v),/Questions \(2\)/);
  v.href.hash="#questions/project";await v.refresh();await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(2\)/);
+ assert.match(badgeText(v),/Questions \(2\)/);
  assert.match(v.text(v.content),/Distinct first/);assert.match(v.text(v.content),/Distinct second/);
 });
 test("countercheck scoped shared decision sends to chosen checkout",async t=>{
@@ -5468,15 +5471,15 @@ test("countercheck scoped shared decision sends to chosen checkout",async t=>{
 test("independent740 closed URL-less sibling leaves verified open row and count",async t=>{
  const a={...decisionIssue(88,"Closed first"),url:undefined},b={...decisionIssue(89,"Open second"),url:undefined};
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[]),getScopedDetail:({key})=>key===a.key?{...a,state:{category:"closed"}}:b});
- assert.match(v.text(v.content),/Open second/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(v.text(v.content),/Open second/);assert.match(badgeText(v),/Questions \(1\)/);
 });
 test("independent740 B detail closes while older A listing is held",async t=>{
  const a=decisionIssue(331,"Shared row"),b={...a,projectId:"other"},gate=Promise.withResolvers();
  let aReads=0,bDetails=0;
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>projectId==="project"?(aReads++,gate.promise):pg([b]),getScopedDetail:({projectId})=>projectId==="other"?(bDetails++,{...b,state:{category:"closed"}}):a});
  for(const id of ["project","other"]){const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
- assert.ok(aReads && bDetails);assert.match(v.text(v.nav),/Questions \(0\)/);
- gate.resolve(pg([a]));await settle();await settle(); console.log("late A",v.text(v.nav),v.text(v.content));assert.match(v.text(v.nav),/Questions \(0\)/);
+ assert.ok(aReads && bDetails);assert.match(badgeText(v),/Questions \(0\)/);
+ gate.resolve(pg([a]));await settle();await settle(); console.log("late A",badgeText(v),v.text(v.content));assert.match(badgeText(v),/Questions \(0\)/);
 });
 test("independent740 newer A positive survives held B detail closure",async t=>{
  const a=decisionIssue(331,"Shared row"),b={...a,projectId:"other"},gate=Promise.withResolvers();
@@ -5484,7 +5487,7 @@ test("independent740 newer A positive survives held B detail closure",async t=>{
  const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([a,b]),getScopedPage:({projectId})=>pg([projectId==="project"?a:b]),getScopedDetail:({projectId})=>projectId==="other"?(bDetails++,gate.promise):(aDetails++,a)});
  for(const id of ["other","project"]){const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
  assert.ok(aDetails && bDetails);gate.resolve({...b,state:{category:"closed"}});await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
 });
 
 for (const route of ["#questions/project","#questions"]) test("reviewer URL-less detail close "+route,async t=>{
@@ -5496,7 +5499,7 @@ test("reviewer older partial overlay missing URLs",async t=>{
  const a={...decisionIssue(81,"First"),url:undefined}, b={...decisionIssue(82,"Second"),url:undefined};
  const gate=Promise.withResolvers();const v=await mountShellList(t,"#projects/project",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:()=>pg([a,b],[{message:"partial"}]),getScopedDetail:({key})=>key===a.key?a:b});
  await findControl(v.content,"Refresh Questions").onclick();await settle();gate.resolve(pg([]));await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
 });
 test("reviewer missing both keys and URLs",async t=>{
  const a={...decisionIssue(81,"First unknown"),url:undefined,key:undefined},b={...decisionIssue(82,"Second unknown"),url:undefined,key:undefined};
@@ -5507,37 +5510,37 @@ for(const partial of [false,true])test("alias checkout departure after global Qu
  const a=decisionIssue(782,"Survives archive"),b={...a,projectId:"other"};
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>pg([b]),getScopedPage:({projectId})=>pg(projectId==="project"?[a]:[b],partial?[{message:"partial"}]:[]),getScopedDetail:({projectId})=>projectId==="project"?a:b});
  v.advance(2,true);v.href.hash="#projects";await v.refresh();await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\+?\)/);
+ assert.match(badgeText(v),/Questions \(1\+?\)/);
 });
 
 test("late global before partial shared reopen",async t=>{
  const a=decisionIssue(713,"Reopened shared issue"),b={...a,projectId:"other"};let closed=true;
  const gate=Promise.withResolvers();const v=await mountShellList(t,"#projects",undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:()=>gate.promise,getScopedPage:({projectId})=>pg([projectId==="project"?a:b],[{message:"incomplete"}]),getScopedDetail:({projectId})=>({...projectId==="project"?a:b,state:{category:closed?"closed":"open"}})});
  for(const id of ["project","other"]){closed=id==="project";const p=v.content.querySelectorAll("details").find(d=>d.dataset.dashboardKey==="project:"+id);p.open=true;p.emit("toggle");await settle();await settle();}
- gate.resolve(pg([]));await settle();await settle();assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ gate.resolve(pg([]));await settle();await settle();assert.match(badgeText(v),/Questions \(1\+\)/);
 });
 
 test("additional repeated partial global URL-less known key",async t=>{
  const a={...decisionIssue(88,"Only pending decision"),url:undefined};
  let reads=0;
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>projectId==="project"?(reads++,pg([{...a}],[{message:"partial tracker"}])):pg([]),getScopedDetail:()=>a});
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
  await findControl(v.content,"Refresh Questions").onclick();await settle();await settle();
  assert.ok(reads>=2);
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
 });
 test("additional two projects same missing URL key",async t=>{
  const a={...decisionIssue(88,"A closed"),url:undefined},b={...a,projectId:"other",title:"[Owner decision] B open"};
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a]:[b]),getScopedDetail:({projectId})=>projectId==="project"?{...a,state:{category:"closed"}}:b});
- assert.match(v.text(v.content),/B open/);assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(v.text(v.content),/B open/);assert.match(badgeText(v),/Questions \(1\)/);
 });
 test("independent partial repeat of identified URL-less issue",async t=>{
  let now=Date.now(), phase=0; t.mock.method(Date,"now",()=>now);
  const a={...decisionIssue(93,"URL-less stable tracker key"),url:undefined};
  const v=await mountShellList(t,"#projects",undefined,{getWork:projectWorkPage,getGlobalWork:()=>pg([{...a}],phase?[{message:"partial"}]:[])});
- assert.match(v.text(v.nav),/Questions \(1\)/);
+ assert.match(badgeText(v),/Questions \(1\)/);
  now+=16001;phase=1;await v.refresh();await settle();await settle();
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
 });
 for (const route of ["#questions", "#projects"]) for (const partial of [true,false]) test("independent paginated "+route+" partial "+partial, async t=>{
  const a={...decisionIssue(823,"One paginated issue"),url:undefined};
@@ -5549,18 +5552,18 @@ for (const route of ["#questions", "#projects"]) for (const partial of [true,fal
  };
  const v=await mountShellList(t,route,undefined,{decisionFixture:a,getWork:projectWorkPage,getGlobalWork:(_,r)=>listing(r.payload),getScopedPage:listing,getScopedDetail:()=>a});
  assert.ok(pages>=2);
- assert.match(v.text(v.nav),partial?/Questions \(1\+\)/:/Questions \(1\)/);
+ assert.match(badgeText(v),partial?/Questions \(1\+\)/:/Questions \(1\)/);
 });
 for (const field of ["host","scope"]) test("independent distinct "+field, async t=>{
  const a={...decisionIssue(823,"First tracker"),url:undefined};
  const b={...a,[field]:field==="host"?"other.host":"other/repo",title:"[Owner decision] Second tracker"};
  let closed=false;
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:a,getWork:projectWorkPage,getScopedPage:({projectId})=>pg(projectId==="project"?[a,b]:[],[{message:"incomplete"}]),getScopedDetail:p=>p[field]===a[field]&&closed?{...a,state:{category:"closed"}}:p[field]===a[field]?a:b});
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
  closed=true;await findControl(v.content,"Refresh Questions").onclick();await settle();
- assert.match(v.text(v.nav),/Questions \(1\+\)/);assert.match(v.text(v.content),/Second tracker/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);assert.match(v.text(v.content),/Second tracker/);
  closed=false;await findControl(v.content,"Refresh Questions").onclick();await settle();
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
 });
 
 test("review regression two URL-less cached backlog rows through failure", async t => {
@@ -5649,9 +5652,9 @@ for (const key of ["", undefined]) test("anonymous partial question refresh does
  const make=()=>({...decisionIssue(81,"Anonymous"),url:undefined,key});
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:make(),getWork:projectWorkPage,
   getScopedPage:({projectId})=>pg(projectId==="project"?[make()]:[],phase<3?[{message:"partial"}]:[]),getScopedDetail:()=>make()});
- assert.match(v.text(v.nav),/Questions \(1\+\)/);
+ assert.match(badgeText(v),/Questions \(1\+\)/);
  for(phase=1;phase<=3;phase++) { await findControl(v.content,"Refresh Questions").onclick(); await settle();
-  assert.match(v.text(v.nav),phase<3?/Questions \(1\+\)/:/Questions \(1\)/); }
+  assert.match(badgeText(v),phase<3?/Questions \(1\+\)/:/Questions \(1\)/); }
 });
 for (const key of ["", undefined]) test("anonymous partial Backlog refresh does not multiply rows " + String(key), async t => {
  let phase=0;
@@ -5665,9 +5668,9 @@ test("partial anonymous siblings retain observed multiplicity without accumulati
  let phase=0; const make=name=>({...decisionIssue(81,name),url:undefined,key:""});
  const v=await mountShellList(t,"#questions",undefined,{decisionFixture:make("One"),getWork:projectWorkPage,
   getScopedPage:({projectId})=>pg(projectId==="project"?(phase===3?[make("One")]:[make("One"),make("Two")]):[],phase<3?[{message:"partial"}]:[]),getScopedDetail:()=>make("One")});
- assert.match(v.text(v.nav),/Questions \(2\+\)/);
+ assert.match(badgeText(v),/Questions \(2\+\)/);
  for(phase=1;phase<=3;phase++){await findControl(v.content,"Refresh Questions").onclick();await settle();
-  assert.match(v.text(v.nav),phase<3?/Questions \(2\+\)/:/Questions \(1\)/);}
+  assert.match(badgeText(v),phase<3?/Questions \(2\+\)/:/Questions \(1\)/);}
 });
 
 test("a changed decision can replace an undelivered claim only after fresh review", async t => {
@@ -9057,4 +9060,53 @@ test("Host: a sleep (wall clock advances, monotonic clock pauses) turns the read
   await view.tick(15_000);
   assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"]);
   await settle();
+});
+
+// --- Questions retired from top navigation (issue #104, docs/decisions/2026-11-23-retire-questions-view.md) ---
+const retiredNavRoutes = ["#projects", "#workspace", "#questions", "#memory", "#inbox"];
+for (const route of retiredNavRoutes) {
+  test("top navigation has no Questions tab or badge on " + route, async (t) => {
+    const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+    const view = await mountShellList(t, route, (path) => (path.endsWith("/sessions") ? { sessions: [] } : {}), { pendingRequest });
+    await settle();
+    const tabs = view.nav.querySelectorAll("a");
+    assert.deepEqual(tabs.map((tab) => tab.href), ["#projects", "#workspace", "#play"], "exactly Projects, Workspace and Play");
+    // The fake DOM's textContent does not aggregate children, so the anchors are read one by one: a badge or any other
+    // suffix on any tab would change its exact label.
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ["Projects", "Workspace", "Play"], "exact tab labels, no badge on any tab");
+  });
+}
+
+test("the Questions audit link sits beside Memory, goes to #questions, and carries no badge", async (t) => {
+  const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
+  const view = await mountShellList(t, "#projects", undefined, { pendingRequest });
+  await settle();
+  const links = view.content.querySelectorAll("a");
+  const memory = links.findIndex((anchor) => anchor.textContent === "Memory — all projects");
+  assert.ok(memory >= 0, "the Memory link is there");
+  assert.equal(links[memory + 1].textContent, "Questions audit", "the audit link is the next link after Memory");
+  assert.equal(links[memory + 1].href, "#questions");
+  assert.ok(!view.nav.querySelectorAll("a").some((anchor) => anchor.href === "#questions"), "and it is not in the navigation");
+  assert.doesNotMatch(links[memory + 1].textContent, /\d|\(|…/, "the audit link carries no count");
+});
+
+test("the #questions route stays reachable from the audit link and still shows the preserved question data", async (t) => {
+  const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
+  const view = await mountShellList(t, "#projects", undefined, {
+    pendingRequest,
+    getProjection: (projection) => Response.json({ projection: {
+      ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+    } }),
+  });
+  await settle();
+  const audit = view.content.querySelectorAll("a").find((anchor) => anchor.textContent === "Questions audit");
+  assert.ok(audit);
+  view.href.hash = audit.href; // following the link
+  await view.refresh();
+  await settle();
+  assert.equal(view.content.querySelector("h1")?.textContent, "Questions", "the Questions view renders");
+  assert.match(view.text(), /Proceed\?/, "the pending native question is still listed");
+  assert.ok(view.content.querySelectorAll("input").some((input) => input.placeholder === "Your answer"), "and can still be answered");
+  assert.deepEqual(view.nav.querySelectorAll("a").map((tab) => tab.href), ["#projects", "#workspace", "#play"], "the route does not bring the tab back");
+  assert.deepEqual(view.nav.querySelectorAll("a").filter((tab) => tab["aria-current"] === "page").map((tab) => tab.href), ["#projects"], "Projects stays current");
 });
