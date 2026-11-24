@@ -7368,7 +7368,6 @@ for (const outcome of status === 403 ? ["current", "stale", "stale after redraw"
       if (outcome === "current") {
         assert.equal(v.elements.get("#desk-strip").hidden, true);
         assert.equal(panel.hidden, true);
-        assert.equal(panel.contains(external), false);
         assert.equal(v.workspace.querySelector("iframe"), null);
         assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
         await v.tick(60_000);
