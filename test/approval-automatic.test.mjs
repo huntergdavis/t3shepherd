@@ -322,3 +322,65 @@ test("stopping the broker cancels a scheduled automatic recheck and retains unce
   assert.equal(f.frames.length, 1);
   assert.deepEqual(f.audit().map(row => row.outcome), ["claimed", "dispatching", "dispatch-unknown"]);
 });
+
+for (const change of ["same card", "different request", "different project", "removed card", "no replacement snapshot"]) {
+  test(`automatic recovery across a shell reconnect with ${change}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const f = fixture(t);
+    const worker = hint(lanes[1]);
+    f.responses.set(worker.id, projection(worker));
+    f.state.loseReceipt = true;
+    let update, connections = 0;
+    const poller = f.createPoller();
+    const stop = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
+      connections++;
+      update = onItems;
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    }, log() {} });
+    const snapshot = (snapshotSequence, threads) =>
+      update([{ kind: "snapshot", snapshot: { snapshotSequence, threads } }]);
+
+    try {
+      snapshot(1, [worker]);
+      await settle();
+      await poller.check([]);
+      assert.equal(f.frames.length, 1);
+      f.checks[0].release();
+      await settle();
+      assert.equal(f.checks.length, 2);
+
+      update([{ kind: "snapshot-required" }]);
+      await settle();
+      t.mock.timers.tick(0);
+      assert.equal(connections, 2);
+      if (change !== "no replacement snapshot") {
+        const replacement = hint(lanes[1], change === "different request" ? "replacement" : "request");
+        if (change === "different project") replacement.projectId = "replacement-project";
+        snapshot(2, change === "removed card" ? [] : [replacement]);
+        await settle();
+        await poller.check([]);
+        assert.equal(f.frames.length, 1, "the new snapshot must not send the previous claim on its own");
+      }
+
+      // T3's final socket still sees the exact original pending card in
+      // every case. Only the current subscription hint differs.
+      f.checks[1].release();
+      await settle();
+      const original = f.frames[0];
+      if (change === "same card") {
+        assert.deepEqual(f.frames, [original, original]);
+        const { retry } = await f.broker.inspect({ attempt: original.commandId, claimedActor: approverThreadId });
+        assert.ok(retry);
+        assert.notEqual(retry.attempt, original.commandId);
+        assert.equal(retry.outcome, "dispatch-unknown");
+      } else {
+        assert.deepEqual(f.frames, [original]);
+        assert.equal(f.audit().at(-1).outcome, "dispatch-recovery-not-sent");
+        assert.equal(f.db.prepare("SELECT count(*) AS n FROM prototype_approval_retries").get().n, 0);
+      }
+      assert.equal(f.checks.length, 2);
+    } finally {
+      await stop();
+    }
+  });
+}

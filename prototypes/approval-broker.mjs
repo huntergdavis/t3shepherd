@@ -309,7 +309,7 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
         let retryClaimed = false;
         const claimRetry = () => {
           if (retryClaimed) return "duplicate";
-          if (recoverySignal.aborted || !automatic.isCurrent()) return "approval-changed";
+          if (recoverySignal.aborted || !automatic.isRecoveryCurrent()) return "approval-changed";
           return withClaimRoles(environmentId, bindings => {
             const refused = checkScope(bindings, true);
             if (refused) return refused;
