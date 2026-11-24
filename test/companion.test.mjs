@@ -399,6 +399,8 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     projectArchived = true;
     const archivedSnapshot = await (await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).json();
     assert.ok(archivedSnapshot.shell.projects[0].archivedAt);
+    assert.ok(Array.isArray(archivedSnapshot.desk.roleHistory), "the owner bootstrap carries the replaced-binding history the Questions audit reads");
+    assert.ok(archivedSnapshot.desk.roleHistory.every((entry) => Object.keys(entry).sort().join() === "project,role,since,thread,until"));
     delayedRoleLookup.release.resolve();
     assert.equal((await archivedRace).status, 400);
     projectArchived = false; delayedRoleLookup = null;
@@ -791,6 +793,17 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(await teamLookup(approvalsLookup), [[]]);
     const revoked = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
     assert.deepEqual(revoked.roles.filter(row => row.project === "home"), [{ project: "home", role: "VP", thread: "vp" }]);
+    // A VP holding approval authority keeps its VP binding when the authority is revoked.
+    const grant = new DatabaseSync(path.join(dir, "roles.db"));
+    grant.prepare("UPDATE bindings SET approval_authority=1 WHERE project='home' AND thread='vp' AND until IS NULL").run();
+    grant.close();
+    assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "vp" })).status, 200);
+    const vpKept = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
+    assert.deepEqual(vpKept.roles.filter(row => row.project === "home"), [{ project: "home", role: "VP", thread: "vp" }]);
+    const vpDisk = new DatabaseSync(path.join(dir, "roles.db"), { readOnly: true });
+    assert.equal(vpDisk.prepare("SELECT approval_authority FROM bindings WHERE project='home' AND thread='vp' AND until IS NULL").get().approval_authority, 0);
+    vpDisk.close();
+    assert.equal((await post("role/revoke-approvals", { expectedEnvironmentId: envId, project: "home", thread: "vp" })).status, 409);
 
 
   } finally {

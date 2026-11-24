@@ -76,7 +76,9 @@ function fixture(t) {
   };
   const adapter = localT3ApprovalAdapter({ bearerToken: "synthetic", request: async () => Response.json({ ticket: "synthetic" }) });
   const readRoles = id => id === environmentId ? roles : [];
-  const broker = createApprovalPrototype({ db, adapter, readRoles, withClaimRoles: (id, claim) => claim(readRoles(id)), waitForRecovery });
+  const broker = createApprovalPrototype({ db, adapter, readRoles, withClaimRoles: (id, claim) => claim(readRoles(id)), waitForRecovery,
+    onDecisionRecorded: target => state.onDecisionRecorded?.(target),
+  });
   t.after(broker.stopAutomaticRecovery);
   const createPoller = () => createApprovalActivityPoller({
     db, environmentId, approverThreadId, readRoles, automatic: broker,
@@ -100,7 +102,7 @@ test("new worker and Coordinator hints send one scoped accept per card and audit
   for (const thread of [worker, coordinator]) f.responses.set(thread.id, projection(thread));
   let update;
   const poller = f.createPoller();
-  const stop = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
+  const { stop } = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
     update = onItems;
     return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
   }, log() {} });
@@ -134,13 +136,15 @@ test("new worker and Coordinator hints send one scoped accept per card and audit
 });
 
 function streamFixture(t, f) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const poller = f.createPoller();
   let update;
-  const stop = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
+  const watcher = startApprovalShellWatcher({ poller, environmentId, subscribe: (onItems, signal) => {
     update = onItems;
     return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
   }, log() {} });
+  const { stop } = watcher;
+  f.state.onDecisionRecorded = watcher.afterDecision;
   t.after(stop);
   update([{ kind: "snapshot", snapshot: { snapshotSequence: 1, threads: [] } }]);
   return {
@@ -149,6 +153,86 @@ function streamFixture(t, f) {
     async tick(ms) { t.mock.timers.tick(ms); await settle(); },
   };
 }
+
+test("waiting scan recovers a coalesced second card created eleven seconds after the first", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const first = { ...hint(lanes[1], "first"), status: "waiting", runtimeMode: "approval-required" };
+  f.responses.set(first.id, projection(first));
+  stream.update(first, 2);
+  await settle();
+  assert.deepEqual(f.frames.map(frame => frame.requestId), ["first"]);
+  // The shell clears the first card and keeps reporting a waiting thread.
+  stream.update({ ...first, pendingRuntimeRequest: null }, 3);
+  f.responses.set(first.id, { thread: first, runtimeRequests: [], turnItems: [] });
+  await stream.tick(1999);
+  assert.deepEqual(f.reads, [first.id]);
+  await stream.tick(1);
+  assert.deepEqual(f.reads, [first.id, first.id]);
+  await stream.tick(8000);
+  assert.deepEqual(f.reads, [first.id, first.id, first.id]);
+  await stream.tick(1000);
+  f.responses.set(first.id, projection(hint(lanes[1], "coalesced")));
+  await stream.tick(18_999);
+  assert.equal(f.frames.length, 1);
+  await stream.tick(1);
+  assert.deepEqual(f.frames.map(frame => [frame.requestId, frame.decision]), [["first", "accept"], ["coalesced", "accept"]]);
+  assert.equal(f.audit().filter(row => row.outcome === "claimed").length, 2);
+  assert.equal(f.audit().filter(row => row.outcome === "dispatch-recorded").length, 2);
+  assert.notEqual(f.frames[0].commandId, f.frames[1].commandId);
+});
+
+test("a confirmed manual decline schedules a fresh read and never replays that decline", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const first = hint(lanes[1], "declined");
+  f.responses.set(first.id, projection(first));
+  stream.update({ ...first, pendingRuntimeRequest: null }, 2);
+  assert.equal((await f.broker.respond({ environmentId, projectId: first.projectId, threadId: first.id,
+    requestId: first.pendingRuntimeRequest.id, decision: "decline", claimedActor: lanes[3].thread })).outcome, "dispatch-recorded");
+  const second = projection(hint(lanes[1], "later"));
+  const prior = f.responses.get(first.id);
+  f.responses.set(first.id, { ...second, runtimeRequests: [...prior.runtimeRequests, ...second.runtimeRequests],
+    turnItems: [...prior.turnItems, ...second.turnItems] });
+  await stream.tick(2000);
+  assert.deepEqual(f.frames.map(frame => [frame.requestId, frame.decision]), [["declined", "decline"], ["later", "accept"]]);
+});
+
+test("waiting scan reads only waiting approval-required active lanes", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  stream.update({ ...hint(lanes[1]), pendingRuntimeRequest: null, status: "running", runtimeMode: "approval-required" }, 2);
+  stream.update({ ...hint(lanes[2]), pendingRuntimeRequest: null, status: "waiting", runtimeMode: "full-access" }, 3);
+  await stream.tick(30_000);
+  assert.deepEqual(f.reads, []);
+  stream.update({ ...hint(lanes[1]), pendingRuntimeRequest: null, status: "waiting", runtimeMode: "approval-required" }, 4);
+  f.responses.set(lanes[1].thread, projection(hint(lanes[1], "new")));
+  await stream.tick(30_000);
+  assert.deepEqual(f.reads, [lanes[1].thread]);
+  assert.deepEqual(f.frames.map(frame => frame.requestId), ["new"]);
+});
+
+test("archive fences post-decision probes and a held waiting projection", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const worker = { ...hint(lanes[1]), status: "waiting", runtimeMode: "approval-required" };
+  f.responses.set(worker.id, projection(worker));
+  stream.update(worker, 2);
+  await settle();
+  assert.equal(f.frames.length, 1);
+  stream.update({ ...worker, archivedAt: timestamp }, 3);
+  await stream.tick(10_000);
+  assert.deepEqual(f.reads, [worker.id]);
+  stream.update({ ...worker, pendingRuntimeRequest: null }, 4);
+  const gate = Promise.withResolvers();
+  f.state.discoveryProjection = () => gate.promise;
+  await stream.tick(20_000);
+  assert.deepEqual(f.reads, [worker.id, worker.id]);
+  stream.update({ ...worker, archivedAt: timestamp }, 5);
+  gate.resolve(projection(hint(lanes[1], "coalesced")));
+  await settle();
+  assert.equal(f.frames.length, 1);
+});
 
 test("an unavailable hint projection retries after two seconds and records one exact accept", async t => {
   const f = fixture(t);
@@ -176,8 +260,9 @@ test("an unavailable hint projection retries after two seconds and records one e
   assert.deepEqual(f.frames.map(({ threadId, requestId, decision }) => [threadId, requestId, decision]),
     [[worker.id, "request", "accept"]]);
   assert.deepEqual(f.audit().map(({ outcome }) => outcome), ["claimed", "dispatching", "dispatch-recorded"]);
+  f.responses.set(worker.id, { thread: worker, runtimeRequests: [], turnItems: [] });
   await stream.tick(25_000);
-  assert.equal(f.reads.length, 2);
+  assert.equal(f.reads.length, 4, "only the two post-decision reads follow the successful retry");
   assert.equal(f.frames.length, 1);
 });
 
@@ -222,7 +307,8 @@ for (const change of ["clear", "replace", "stop"]) {
     else stream.update(change === "replace" ? replacement : { ...worker, pendingRuntimeRequest: null }, 3);
     await settle();
     await stream.tick(25_000);
-    assert.deepEqual(f.reads, change === "replace" ? [worker.id, worker.id] : [worker.id]);
+    assert.deepEqual(f.reads, change === "replace" ? Array(4).fill(worker.id) : [worker.id],
+      "replacement discovery and its two post-decision reads must not revive the old retry");
     assert.deepEqual(f.frames.map(frame => frame.requestId), change === "replace" ? ["replacement"] : []);
   });
 }
@@ -575,7 +661,7 @@ for (const change of ["same card", "different request", "different project", "re
     f.state.loseReceipt = true;
     let update, connections = 0;
     const poller = f.createPoller();
-    const stop = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
+    const { stop } = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
       connections++;
       update = onItems;
       return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
@@ -659,7 +745,7 @@ test("a reconnect gap during the final recovery projection blocks the resend", a
   const finalRead = Promise.withResolvers();
   let update, connections = 0;
   const poller = f.createPoller();
-  const stop = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
+  const { stop } = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
     connections++;
     update = onItems;
     return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
@@ -699,4 +785,31 @@ test("a reconnect gap during the final recovery projection blocks the resend", a
     finalRead.resolve(card);
     await stop();
   }
+});
+
+test("a registered VP binding with approval authority is the single automatic approver", async t => {
+  const f = fixture(t);
+  f.roles.find(r => r.thread === approverThreadId).approvalAuthority = 0;
+  f.roles.find(r => r.thread === "vp").approvalAuthority = 1;
+  const worker = hint(lanes[1]), coordinator = hint(lanes[2]), own = hint(lanes[3]);
+  for (const thread of [worker, coordinator, own]) f.responses.set(thread.id, projection(thread));
+  const poller = createApprovalActivityPoller({
+    db: f.db, environmentId, approverThreadId: "vp", readRoles: id => id === environmentId ? f.roles : [],
+    automatic: f.broker,
+    async exchange(_, commands) { return [f.responses.get(commands[0].payload.threadId)]; },
+  });
+  await poller.check([worker, coordinator, own]);
+  const accepted = f.audit().filter(row => row.outcome === "dispatch-recorded");
+  assert.deepEqual(accepted.map(row => JSON.parse(row.target)[2]).sort(), ["coordinator", "worker"]);
+  assert.ok(accepted.every(row => row.claimed_actor === "vp"));
+  assert.equal(f.frames.filter(frame => frame.threadId === "vp").length, 0);
+});
+
+test("two bindings holding approval authority leave automatic approval unresolved", async t => {
+  const f = fixture(t);
+  f.roles.find(r => r.thread === "vp").approvalAuthority = 1;
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  await f.createPoller().check([worker]);
+  assert.equal(f.frames.length, 0);
 });

@@ -17,6 +17,7 @@ import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 import { createPlayStatus } from "./play-status.mjs";
 import { createHostMonitor } from "./lib/host-monitor.mjs";
+import { prepareRoleHistory } from "./lib/role-history.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -79,6 +80,7 @@ const approvals = createApprovals({
 });
 const activeBindings = db.prepare(`SELECT project,role,thread,approval_authority AS approvalAuthority
   FROM bindings WHERE environment_id=? AND until IS NULL ORDER BY project,role`);
+const pastBindings = prepareRoleHistory(db);
 const rememberProject = db.prepare(
   `INSERT INTO scoped_project_names(environment_id,id,title,repository,canonical) VALUES(?,?,?,?,?)
    ON CONFLICT(environment_id,id) DO UPDATE SET title=excluded.title, repository=excluded.repository, canonical=excluded.canonical
@@ -278,6 +280,7 @@ async function api(req, res, route) {
     }
     desk.roles = activeBindings.all(environment.environmentId).map(({ approvalAuthority, ...binding }) =>
       approvalAuthority === 1 ? { ...binding, approvalAuthority } : binding);
+    desk.roleHistory = pastBindings.all(environment.environmentId);
     if (workspaceUsageEnvironment !== environment.environmentId) {
       workspaceUsage = new Map();
       workspaceUsageEnvironment = environment.environmentId;
@@ -486,7 +489,11 @@ async function api(req, res, route) {
     const revoked = db.prepare(`UPDATE bindings SET until=CURRENT_TIMESTAMP
       WHERE environment_id=? AND project=? AND thread=? AND lower(role)='approvals'
         AND approval_authority=1 AND until IS NULL`).run(expectedEnvironmentId, project, thread);
-    if (revoked.changes !== 1) fail(409, "The Approvals binding changed. Refresh Projects.");
+    // A VP that holds approval authority keeps its VP binding; revocation only clears the authority.
+    const cleared = revoked.changes === 0 ? db.prepare(`UPDATE bindings SET approval_authority=0
+      WHERE environment_id=? AND project=? AND thread=? AND lower(role)='vp'
+        AND approval_authority=1 AND until IS NULL`).run(expectedEnvironmentId, project, thread).changes : 0;
+    if (revoked.changes + cleared !== 1) fail(409, "The Approvals binding changed. Refresh Projects.");
     return json(res, { revoked: true });
   }
   if (route === "role") {
