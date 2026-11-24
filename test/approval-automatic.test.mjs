@@ -63,8 +63,8 @@ function fixture(t) {
         if (state.loseReceipt) { queueMicrotask(() => this.onclose?.()); return; }
         value = { sequence: 23 };
       } else assert.fail(frame.tag);
-      queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({
-        _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value },
+      Promise.resolve(value).then(projectionOrReceipt => this.onmessage?.({ data: JSON.stringify({
+        _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value: projectionOrReceipt },
       }) }));
     }
     close() {}
@@ -384,3 +384,76 @@ for (const change of ["same card", "different request", "different project", "re
     }
   });
 }
+
+
+for (const unreadable of [0, 1]) test(
+  `automatic recovery refuses a resend when only recheck ${2 - unreadable} is readable`,
+  async t => {
+    const f = fixture(t);
+    const worker = hint(lanes[1]);
+    f.responses.set(worker.id, projection(worker));
+    f.state.loseReceipt = true;
+    await f.createPoller().check([worker]);
+    for (const index of [0, 1]) {
+      f.state.finalEnvironment = index === unreadable ? "wrong-environment" : environmentId;
+      f.checks[index].release();
+      await settle();
+    }
+    assert.equal(f.frames.length, 1);
+    assert.deepEqual(f.audit().map(row => row.outcome),
+      ["claimed", "dispatching", "dispatch-unknown", "dispatch-recovery-unverified"]);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM prototype_approval_retries").get().n, 0);
+  },
+);
+
+test("a reconnect gap during the final recovery projection blocks the resend", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(t);
+  const worker = hint(lanes[1]);
+  const card = projection(worker);
+  f.responses.set(worker.id, card);
+  f.state.loseReceipt = true;
+  const finalRead = Promise.withResolvers();
+  let update, connections = 0;
+  const poller = f.createPoller();
+  const stop = startApprovalShellWatcher({ poller, subscribe: (onItems, signal) => {
+    connections++;
+    update = onItems;
+    return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+  }, log() {} });
+  const snapshot = sequence =>
+    update([{ kind: "snapshot", snapshot: { snapshotSequence: sequence, threads: [hint(lanes[1])] } }]);
+  try {
+    snapshot(1);
+    await settle();
+    await poller.check([]);
+    assert.equal(f.frames.length, 1);
+
+    let recoveryReads = 0;
+    f.state.finalProjection = () => ++recoveryReads === 3 ? finalRead.promise : card;
+    f.checks[0].release();
+    await settle();
+    f.checks[1].release();
+    await settle();
+    assert.equal(recoveryReads, 3, "both rechecks finished and the final projection is held");
+    assert.equal(f.audit().at(-1).outcome, "dispatch-unknown");
+
+    update([{ kind: "snapshot-required" }]);
+    await settle();
+    t.mock.timers.tick(0);
+    assert.equal(connections, 2);
+    finalRead.resolve(card);
+    await settle();
+    assert.deepEqual(f.audit().map(row => row.outcome),
+      ["claimed", "dispatching", "dispatch-unknown", "dispatch-recovery-not-sent"]);
+    snapshot(2);
+    await settle();
+    await poller.check([]);
+    assert.equal(f.frames.length, 1);
+    assert.equal(f.checks.length, 2);
+    assert.equal(f.db.prepare("SELECT count(*) AS n FROM prototype_approval_retries").get().n, 0);
+  } finally {
+    finalRead.resolve(card);
+    await stop();
+  }
+});
