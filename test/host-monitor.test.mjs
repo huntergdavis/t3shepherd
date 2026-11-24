@@ -326,7 +326,7 @@ test("churn: the monitor's memory follows the current listing and does not grow 
   const sizes = [];
   const churn = { readdir: (p) => p === "/C" ? Array.from({ length: 100 }, () => "t" + names++) : [], lstat: () => ({ dev: 1, ino: 1, nlink: 1, blocks: 8, directory: false, link: false }) };
   const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/C",
-    scan: (root, options) => { sizes.push(options.previous.size); return scanTopLevel(root, { ...options, ops: churn }); } });
+    scan: (root, options) => { sizes.push(options.previous?.size ?? 0); return scanTopLevel(root, { ...options, ops: churn }); } });
   for (let i = 0; i < 20; i++) await monitor.scanTmp();
   assert.deepEqual(sizes, [0, ...Array(19).fill(100)], "only the previous listing's names are remembered");
   assert.ok(monitor.snapshot().tmpTop.entries.every((e) => Number(e.name.slice(1)) >= 1900), "deleted names are not ranked");
@@ -915,7 +915,7 @@ test("the persistent worker resumes the root listing across scans on the real fi
   let previous = new Map(), state = {}, threads = new Set(), cursors = [];
   const covered = new Set();
   for (let generation = 1; generation <= 40; generation++) {
-    const result = await scanInWorker(root, { generation, previous, listingShare: -1, maxMs: 8000, ...state }); // a window of exactly one name
+    const result = await scanInWorker(root, { generation, includeMemory: true, listingShare: -1, maxMs: 8000, ...state }); // a window of exactly one name
     threads.add(result.workerThreadId);
     cursors.push(result.listingCursor);
     for (const [name, value] of result.memory) if (value.scan === generation) covered.add(name);
@@ -972,7 +972,70 @@ test("many consecutive scanInWorker calls add no per-scan listeners to the reuse
   process.on("warning", onWarning);
   t.after(() => process.off("warning", onWarning));
   let previous = new Map();
-  for (let generation = 1; generation <= 25; generation++) previous = (await scanInWorker(root, { generation, previous })).memory;
+  for (let generation = 1; generation <= 25; generation++) await scanInWorker(root, { generation });
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(warnings.filter((name) => name === "MaxListenersExceededWarning"), []);
+});
+
+// Cross-wrap retention and ranking: a measured leader that is still present survives the wrap.
+test("through the monitor, a big measured leader stays ranked first and in memory across many wraps", async t => {
+  const box = { t: 0 };
+  const session = {};
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: p === "/r/n50" ? 10_000 : 1, directory: p === "/r", link: false }),
+    *readdir(p) { if (p === "/r") for (let i = 0; i < 100; i++) { box.t += 1; yield "n" + i; } } };
+  let size = 0;
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r", now: () => box.t,
+    scan: async (root, options) => {
+      const result = await scanTopLevel(root, { ...options, session, ops, now: () => box.t, sliceMs: 1e12, maxMs: 8, maxEntries: 1 });
+      size = result.memory.size;
+      return result;
+    } });
+  let found = 0, lastLeaderLoss = 0;
+  for (let generation = 1; generation <= 520; generation++) {
+    await monitor.scanTmp();
+    const leader = monitor.snapshot().tmpTop.entries[0];
+    if (leader.name === "n50") found ||= generation;
+    else if (found) lastLeaderLoss = generation;
+  }
+  assert.ok(found > 0 && found <= 120, `the leader is found within about a cycle (generation ${found})`);
+  assert.equal(lastLeaderLoss, 0, `once measured, n50 never stops leading (lost at generation ${lastLeaderLoss})`);
+  assert.ok(size >= 90, `memory keeps nearly every present measured name after wraps (${size})`);
+});
+
+test("through the monitor with the real worker, memory stays in the worker: no previous Map is cloned per scan", async t => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hm-own-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let i = 0; i < 6; i++) writeFileSync(join(root, "f" + i), "x".repeat(1000 * (i + 1)));
+  const { Worker } = await import("node:worker_threads");
+  const posted = [], original = Worker.prototype.postMessage;
+  Worker.prototype.postMessage = function (message, ...rest) { posted.push(message); return original.call(this, message, ...rest); };
+  t.after(() => { Worker.prototype.postMessage = original; });
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: root,
+    scan: (dir, options) => scanInWorker(dir, { ...options, maxEntries: 2, listingShare: -1 }) });
+  for (let i = 0; i < 8; i++) await monitor.scanTmp();
+  assert.equal(posted.length, 8);
+  assert.ok(posted.every((message) => message.options.previous === undefined), "no remembered entries are posted");
+  const top = monitor.snapshot().tmpTop;
+  assert.equal(top.state, "ok");
+  assert.ok(top.entries.length >= 4, `the worker remembered measurements across scans (${top.entries.length} entries)`);
+});
+
+test("80,000 names at 0.2 ms with default budgets: a big entry in the middle window is shown in every scan after it is found, across wraps", async t => {
+  const box = { t: 0 };
+  const session = {};
+  const N = 80_000, BIG = "n" + String(35_000).padStart(6, "0"); // the fourth of eight windows
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: p === "/r/" + BIG ? 20_000 : 1, directory: p === "/r", link: false }),
+    *readdir(p) { if (p === "/r") for (let i = 0; i < N; i++) { box.t += 0.2; yield "n" + String(i).padStart(6, "0"); } } };
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r", now: () => box.t,
+    scan: (root, options) => scanTopLevel(root, { ...options, session, ops, now: () => box.t, sliceMs: 1e12 }) });
+  let found = 0, lost = [], cuts = new Set();
+  for (let generation = 1; generation <= 40; generation++) {
+    await monitor.scanTmp();
+    const top = monitor.snapshot().tmpTop;
+    cuts.add(top.listingCut);
+    if (top.entries[0].name === BIG) found ||= generation; else if (found) lost.push(generation);
+  }
+  assert.ok(found > 0 && found <= 8, `found within one cycle of eight windows (generation ${found})`);
+  assert.deepEqual(lost, [], "never absent after being found, through at least four wraps");
+  assert.ok(cuts.has("time"), "windowed scans are reported as truncated listings");
 });
