@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Real-Chromium check of the Workspace pending/Stay behaviour against a disposable fixture T3.
+// Real-Chromium Workspace navigation and continuity checks against a disposable fixture T3.
 // Not part of `npm test`: it needs Playwright. Usage:
 //   PLAYWRIGHT=/path/to/node_modules/playwright/index.mjs node scripts/verify-workspace-browser.mjs [REPO_DIR]
 // REPO_DIR defaults to the current directory; its server.mjs and public/ are exercised unmodified.
@@ -21,11 +21,44 @@ const SLOW_MS = Number(process.env.SLOW_MS || 3000);
 const env = { environmentId: "env-A", orchestrationProtocolVersion: 2, capabilities: { issues: false } };
 const json = (res, body) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
 const slow = { subresources: [], otherRequested: 0 };
+const terminal = { documents: 0, connections: 0, sessions: new Map() };
 const upstream = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://fixture");
   if (req.url === "/api/auth/session") return json(res, { authenticated: (req.headers.cookie || "").includes("paired"), permissions: ["access:write"] });
   if (req.url === "/.well-known/t3/environment") return json(res, env);
   if (req.url === "/api/auth/websocket-ticket/rpc") return json(res, { ticket: "fixture" });
   const doc = { "content-type": "text/html", "content-security-policy": "frame-ancestors 'none'" };
+  if (url.pathname === "/v1/sessions") return json(res, { sessions: [] });
+  if (url.pathname === "/v1/status") return json(res, { sessions: 0, chunks: 0, queue_depth: 0 });
+  if (url.pathname === "/env-A/continuity" || url.pathname === "/env-A/terminal-state") {
+    terminal.documents++;
+    res.writeHead(200, { ...doc, "cache-control": "no-store" });
+    return res.end(`<!doctype html><title>Workspace continuity fixture</title>
+      <textarea aria-label="Terminal draft"></textarea><button>Echo fixture input</button>
+      <pre id="terminal-output"></pre><div style="height: 1500px"></div>
+      <script>
+        let session;
+        const stream = new EventSource("/fixture-terminal-stream");
+        stream.addEventListener("session", e => { session = e.data; document.body.dataset.session = session; });
+        stream.onmessage = e => { document.querySelector("pre").textContent += e.data + String.fromCharCode(10); };
+        document.querySelector("button").onclick = () => fetch("/fixture-terminal-echo?session=" +
+          encodeURIComponent(session) + "&text=" + encodeURIComponent(document.querySelector("textarea").value));
+      </script>`);
+  }
+  if (url.pathname === "/fixture-terminal-stream") {
+    const session = String(++terminal.connections);
+    terminal.sessions.set(session, res);
+    res.on("close", () => terminal.sessions.delete(session));
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+    return res.write("event: session\ndata: " + session + "\n\n");
+  }
+  if (url.pathname === "/fixture-terminal-echo") {
+    const session = terminal.sessions.get(url.searchParams.get("session"));
+    if (!session) { res.writeHead(409); return res.end(); }
+    session.write("data: " + JSON.stringify(url.searchParams.get("text")) + "\n\n");
+    res.writeHead(204);
+    return res.end();
+  }
   if (req.url === "/env-A/worker") {
     // Commits at once; the image keeps the load event waiting. After load the document navigates away to a
     // destination whose response is delayed, so that navigation stays pending for a while.
@@ -53,7 +86,9 @@ await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
 const deskPort = await new Promise((r) => { const s = http.createServer(); s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
 const dataDir = mkdtempSync(join(tmpdir(), "verify-workspace-"));
 const child = spawn(process.execPath, ["server.mjs"], { cwd: repo, stdio: "ignore",
-  env: { ...process.env, PORT: String(deskPort), DESK_DATA: dataDir, T3_URL: "http://127.0.0.1:" + upstream.address().port } });
+  env: { ...process.env, PORT: String(deskPort), DESK_DATA: dataDir, DESK_PLAY_URL: "",
+    T3_URL: "http://127.0.0.1:" + upstream.address().port,
+    RECALL_URL: "http://127.0.0.1:" + upstream.address().port, SHEEP_RECALL_TOKEN: "fixture" } });
 const origin = "http://127.0.0.1:" + deskPort;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const failures = [], report = { slowMs: SLOW_MS };
@@ -144,6 +179,75 @@ try {
   check(!opaque.some((s) => s.stay === "shown"), "Stay here is never offered for an unreadable committed document");
   check(settled.retry !== "shown" && settled.stay !== "shown" && !/Maximum call stack/.test(JSON.stringify(settled)), "after load the controls stay withdrawn");
   await opaquePage.close();
+
+  // Phase 4: switch to Projects and Memory with an active, stateful fixture connection.
+  const continuity = await context.newPage();
+  await continuity.goto(origin + "/desk/#workspace/continuity", { waitUntil: "domcontentloaded" });
+  const terminalFrame = continuity.frameLocator("#workspace iframe");
+  const draft = terminalFrame.getByRole("textbox", { name: "Terminal draft" });
+  const echo = terminalFrame.getByRole("button", { name: "Echo fixture input" });
+  const output = terminalFrame.locator("#terminal-output");
+  await terminalFrame.locator("body[data-session]").waitFor();
+  await draft.fill("first fixture echo");
+  await echo.click();
+  await terminalFrame.getByText('"first fixture echo"', { exact: true }).waitFor();
+  await draft.fill("retained terminal draft");
+  const initial = await continuity.evaluate(() => {
+    const frame = document.querySelector("#workspace iframe");
+    const doc = frame.contentDocument;
+    frame.contentWindow.history.pushState(null, "", "/env-A/terminal-state");
+    frame.contentWindow.scrollTo(0, 120);
+    const state = window.fixtureWorkspace = { frame, doc, writes: 0 };
+    new MutationObserver(records => { state.writes += records.length; })
+      .observe(frame, { attributes: true, attributeFilter: ["src"] });
+    return { session: doc.body.dataset.session, scroll: frame.contentWindow.scrollY, src: frame.getAttribute("src") };
+  });
+
+  await continuity.locator("#projects-toggle").click();
+  const projects = continuity.getByRole("region", { name: "Projects", exact: true });
+  await projects.waitFor({ state: "visible" });
+  await projects.getByRole("link", { name: "Memory — all projects", exact: true }).click();
+  await continuity.getByRole("heading", { name: "Memory", exact: true }).waitFor();
+  await continuity.getByText("0 sessions · 0 chunks · 0 queued", { exact: true }).waitFor();
+  // Exercise the Projects deep link too, then resume Workspace without an explicit destination.
+  await continuity.evaluate(() => { location.hash = "#projects/p"; });
+  await continuity.waitForFunction(() => document.querySelector("#content").hidden);
+  await projects.waitFor({ state: "visible" });
+  await continuity.evaluate(() => {
+    const content = document.querySelector("#content");
+    new MutationObserver((_, observer) => {
+      if (!content.hidden) return;
+      window.fixtureWorkspace.resumed = true;
+      observer.disconnect();
+    }).observe(content, { attributes: true, attributeFilter: ["hidden"] });
+    location.hash = "#workspace";
+  });
+  await continuity.waitForFunction(() => window.fixtureWorkspace.resumed);
+
+  const after = await continuity.evaluate(() => {
+    const frame = document.querySelector("#workspace iframe");
+    const state = window.fixtureWorkspace, doc = frame.contentDocument;
+    return { sameFrame: frame === state.frame, sameDocument: doc === state.doc,
+      session: doc.body.dataset.session, path: frame.contentWindow.location.pathname,
+      src: frame.getAttribute("src"), writes: state.writes, scroll: frame.contentWindow.scrollY,
+      draft: doc.querySelector("textarea")?.value, output: doc.querySelector("pre")?.textContent };
+  });
+  report.phase4 = { initial, after, documentRequests: terminal.documents,
+    connectionAttempts: terminal.connections, activeSessions: terminal.sessions.size };
+  check(after.sameFrame && after.sameDocument, "desk navigation must retain the iframe and its document");
+  check(after.path === "/env-A/terminal-state" && after.src === initial.src && after.writes === 0,
+    "desk navigation must retain the live thread path with zero src assignments");
+  check(initial.scroll > 0 && after.scroll === initial.scroll, "desk navigation must retain the fixture scroll position");
+  check(after.draft === "retained terminal draft" && after.output?.includes('"first fixture echo"'),
+    "desk navigation must retain the fixture draft and output");
+  check(initial.session === after.session && terminal.connections === 1 && terminal.sessions.size === 1 &&
+    terminal.documents === 1, "desk navigation must keep exactly one fixture document and terminal connection");
+  if (after.sameDocument && initial.session === after.session) {
+    await echo.click();
+    await terminalFrame.getByText(/"retained terminal draft"/).waitFor();
+    report.phase4.outputAfterResume = await output.textContent();
+  }
+  await continuity.close();
 } finally {
   await browser.close(); child.kill("SIGTERM"); await once(child, "exit").catch(() => {});
   upstream.closeAllConnections(); upstream.close(); rmSync(dataDir, { recursive: true, force: true });
