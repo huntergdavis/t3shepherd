@@ -107,3 +107,38 @@ test("a resolved runtime request that carries answers is answered even when its 
   });
   assert.equal(closed[0].status, "closed", "resolved or cancelled with no answer anywhere stays closed");
 });
+
+import { selectAuditThreads, AUDIT_OTHER_THREAD_CAP } from "../public/t3.js";
+
+test("selectAuditThreads always reads the priority threads, then the newest others up to the cap, and counts the rest", () => {
+  const all = [
+    { id: "p1", updatedAt: "2026-01-01" }, { id: "p2", updatedAt: "2026-01-02", archivedAt: "2026-02-01" },
+    ...Array.from({ length: 10 }, (_, i) => ({ id: "o" + i, updatedAt: "2026-03-" + String(10 + i) })),
+  ];
+  const picked = selectAuditThreads(all, ["p1", "p2", "gone", "p1"], 4);
+  assert.deepEqual(picked.threads.map((t) => t.id), ["p1", "p2", "o9", "o8", "o7", "o6"], "priority first (deduplicated), then newest-active others");
+  assert.deepEqual([picked.priority, picked.others, picked.notRead, picked.missing], [2, 4, 6, 1]);
+  assert.equal(AUDIT_OTHER_THREAD_CAP, 300);
+  const noCap = selectAuditThreads(all, [], 50);
+  assert.equal(noCap.notRead, 0);
+  assert.equal(noCap.threads.length, 12, "archived threads are read too");
+});
+
+test("readQuestionAudit bounds concurrency, and stops reading when the render is gone without counting unread threads as failures", async () => {
+  const threads = Array.from({ length: 40 }, (_, i) => ({ id: "t" + i, projectId: "p" }));
+  let inFlight = 0, peak = 0;
+  const get = async (tag, { threadId }) => {
+    inFlight++; peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 2));
+    inFlight--;
+    return { thread: { id: threadId, projectId: "p" }, runtimeRequests: [], turnItems: [] };
+  };
+  const all = await readQuestionAudit(threads, get, { concurrency: 4 });
+  assert.equal(all.threadsRead, 40);
+  assert.ok(peak <= 4, "peak " + peak);
+  let reads = 0;
+  const stopped = await readQuestionAudit(threads, get, { concurrency: 4, isCurrent: () => reads++ < 10 });
+  assert.equal(stopped.stopped, true);
+  assert.ok(stopped.threadsAttempted < 40);
+  assert.equal(stopped.errors.length, 0, "threads that were never read are not failures");
+});

@@ -9249,8 +9249,8 @@ test("Questions audit includes archived threads and replaced bindings, and says 
   assert.match(text, /Hold the release\?/);
   assert.match(text, /a: Hold/, "answers recorded on the request itself are shown");
   // The coverage note names what is and is not included.
-  assert.match(text, /Included: threads bound to VP or Coordinator now, threads from the 4 replaced bindings the desk remembers \(newest 500\), threads with a pending request, and archived threads among them\./);
-  assert.match(text, /Not included: owner-decision GitHub issues and coordinator reports; any other thread; and threads T3 no longer lists \(1 bound or past-bound thread not found in T3\)\./);
+  assert.match(text, /Read: threads bound to VP or Coordinator now, threads from the 4 replaced bindings the desk remembers \(newest 500\), threads with a pending request, and then the 300 most recently active other threads, archived ones included\./);
+  assert.match(text, /Not read: older threads beyond that limit, bound or past-bound threads T3 no longer lists \(1 thread not found\), owner-decision GitHub issues and coordinator reports\./);
   assert.match(text, /not a complete record of every question ever asked/);
   assert.ok(!/writer-thread/.test(text), "a Writer binding is not an owner-facing role and is not read");
 });
@@ -9261,8 +9261,62 @@ test("Questions audit counts only threads that were actually read and says how m
   const text = view.text(view.content);
   // worker + worker2 (pending), archived-vp, replaced-coord and unreadable are read attempts (3 of them from replaced
   // bindings, 2 archived); deleted-thread is not found; the unreadable one fails.
-  assert.match(text, /from 4 of 5 threads read \(2 archived, 3 from replaced bindings or no longer bound\)/, text);
+  assert.match(text, /from 4 of 5 threads read \(2 archived, 0 ordinary threads beyond the bound and pending ones\)/, text);
   assert.match(text, /1 thread could not be read/);
   assert.match(text, /1 not found in T3/);
   assert.match(text, /Broken archived/, "the unreadable thread is named");
+});
+
+// Ordinary threads: a question answered in a Worker/Reviewer/Writer thread stays in the audit.
+const workerAnswered = { requestId: "wq", answers: { choice: "Option B" }, attachmentsByQuestionId: {}, questionTextById: { choice: "Which option?" } };
+const ordinaryProjection = (id) => {
+  if (id !== "ordinary-worker" && !id.startsWith("busy-")) return null;
+  const common = { id, projectId: "project", title: id };
+  if (id === "ordinary-worker") {
+    return Response.json({ projection: { thread: common, runtimeRequests: [{ id: "wq", kind: "user_input", status: "resolved", createdAt: "2026-11-18T09:00:00.000Z", resolvedAt: "2026-11-18T09:20:00.000Z" }],
+      turnItems: [{ type: "user_input_request", requestId: "wq", questions: [], questionAnswer: workerAnswered }] } });
+  }
+  return Response.json({ projection: { thread: common, runtimeRequests: [], turnItems: [] } });
+};
+
+test("Questions audit keeps a question answered in an ordinary Worker thread that is neither bound nor pending", async (t) => {
+  const view = await mountAudit(t, "#questions-audit", {
+    extraThreads: [{ id: "ordinary-worker", projectId: "project", title: "Ordinary worker", updatedAt: "2026-11-18T10:00:00.000Z" }],
+    projectionFor: ordinaryProjection,
+  });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /Ordinary worker/, "the ordinary thread is read although it is not VP or Coordinator and has nothing pending");
+  assert.match(text, /Which option\?/);
+  assert.match(text, /choice: Option B/, "its recorded answer stays visible after the owner answered it");
+  assert.match(text, /1 ordinary threads? beyond the bound and pending ones/);
+});
+
+test("Questions audit reads at most the newest 300 ordinary threads, counts the rest as not read, and never reads more than six at once", async (t) => {
+  const many = Array.from({ length: 330 }, (_, i) => ({ id: "busy-" + String(i).padStart(3, "0"), projectId: "project", title: "busy " + i, updatedAt: "2026-11-" + String(1 + Math.floor(i / 20)).padStart(2, "0") + "T00:00:" + String(i % 60).padStart(2, "0") + ".000Z" }));
+  // Distinct threads in flight: the fixture's RPC layer can deliver a request twice, which is not the audit's concurrency.
+  const inFlightIds = new Map();
+  let peak = 0;
+  const readIds = new Set();
+  const held = [];
+  // The mount waits for the first render, which waits for the reads, so the reads are released while it is pending.
+  let mounted = false;
+  const mounting = mountAudit(t, "#questions-audit", { extraThreads: many, projectionFor: (id) => {
+    const response = ordinaryProjection(id);
+    if (!response) return null;
+    readIds.add(id);
+    inFlightIds.set(id, (inFlightIds.get(id) ?? 0) + 1); peak = Math.max(peak, inFlightIds.size);
+    return new Promise((resolve) => held.push(() => { const n = inFlightIds.get(id) - 1; if (n) inFlightIds.set(id, n); else inFlightIds.delete(id); resolve(response); }));
+  } }).then((view) => { mounted = true; return view; });
+  for (let i = 0; i < 20000 && !mounted; i++) {
+    await settle();
+    for (const release of held.splice(0, 1)) release(); // one read finishes at a time, so the pool refills continuously
+  }
+  const view = await mounting;
+  await settle();
+  const text = view.text(view.content);
+  assert.match(text, /30 older threads not read \(limit\)/, "330 ordinary threads: 300 read, 30 counted as not read");
+  assert.ok(peak <= 6, "at most six distinct threads were being read at once (peak " + peak + ")");
+  assert.equal(readIds.size, 300, "exactly the 300 newest ordinary threads were read");
+  assert.ok(readIds.has("busy-329") && !readIds.has("busy-029"), "newest first: the 30 oldest are the ones left out");
 });

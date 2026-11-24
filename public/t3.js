@@ -314,21 +314,47 @@ export function auditEntries(thread, projection) {
   for (const [id, item] of items) if (!seen.has(id)) rows.push(entry(id, null, item));
   return rows;
 }
-// `threads` are the ones that can ask the owner (bound to VP or Coordinator, or holding a pending request); each is
-// read once through the same scoped projection call the Questions view uses, so access is the owner session's.
-export async function readQuestionAudit(threads, get) {
-  const results = await Promise.all(threads.map(async (thread) => {
-    try {
-      const projection = await get("orchestration.getThreadProjection", { threadId: thread.id });
-      if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId) throw new Error("scope changed");
-      return { rows: auditEntries(thread, projection), error: null };
-    } catch (error) {
-      return { rows: [], error: (thread.title || thread.id) + ": " + error.message };
+// Which threads the audit reads. `priorityIds` (bound to VP or Coordinator now or in the past, or holding a pending
+// request) are always read. Every other thread T3 lists, archived ones included, follows newest-activity first up to
+// `cap` of them; the rest are counted as not read, never silently dropped. The projection call is read-only and the
+// number of simultaneous calls is bounded by readQuestionAudit.
+export const AUDIT_OTHER_THREAD_CAP = 300;
+export function selectAuditThreads(allThreads, priorityIds, cap = AUDIT_OTHER_THREAD_CAP) {
+  const byId = new Map(allThreads.map((t) => [t.id, t]));
+  const chosen = [...new Set(priorityIds)].filter((id) => byId.has(id));
+  const missing = new Set(priorityIds).size - chosen.length;
+  const taken = new Set(chosen);
+  const recency = (t) => String(t.updatedAt ?? t.latestTurn?.completedAt ?? t.createdAt ?? "");
+  const rest = allThreads.filter((t) => !taken.has(t.id)).sort((a, b) => recency(b).localeCompare(recency(a)));
+  const others = rest.slice(0, cap);
+  return { threads: [...chosen.map((id) => byId.get(id)), ...others], priority: chosen.length, others: others.length, notRead: rest.length - others.length, missing };
+}
+// Each thread is read once through the same scoped projection call the Questions view uses, so access is the owner
+// session's. At most `concurrency` reads are in flight; `isCurrent` lets the caller stop the pool when the render or
+// environment it belongs to is gone (unread threads are then not counted as failures).
+export async function readQuestionAudit(threads, get, { concurrency = 6, isCurrent = () => true, onProgress = () => {} } = {}) {
+  const results = new Array(threads.length);
+  let next = 0, done = 0;
+  const worker = async () => {
+    while (isCurrent()) {
+      const index = next++;
+      if (index >= threads.length) return;
+      const thread = threads[index];
+      try {
+        const projection = await get("orchestration.getThreadProjection", { threadId: thread.id });
+        if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId) throw new Error("scope changed");
+        results[index] = { rows: auditEntries(thread, projection), error: null };
+      } catch (error) {
+        results[index] = { rows: [], error: (thread.title || thread.id) + ": " + error.message };
+      }
+      onProgress(++done, threads.length);
     }
-  }));
-  const rows = results.flatMap((r) => r.rows).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
-  const errors = results.flatMap((r) => (r.error ? [r.error] : []));
-  return { rows, errors, threadsAttempted: threads.length, threadsRead: threads.length - errors.length };
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, threads.length)) }, worker));
+  const finished = results.filter(Boolean);
+  const rows = finished.flatMap((r) => r.rows).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+  const errors = finished.flatMap((r) => (r.error ? [r.error] : []));
+  return { rows, errors, threadsAttempted: finished.length, threadsRead: finished.length - errors.length, stopped: finished.length < threads.length };
 }
 export function questionSource(entries = [], errors = []) {
   return {

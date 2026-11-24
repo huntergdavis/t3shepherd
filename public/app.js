@@ -16,7 +16,7 @@ import {
   uniqueIssueEntries,
 } from "./project.js";
 import {
-  api, dispatch, nativeQuestions, questionSource, readQuestionAudit,
+  api, dispatch, nativeQuestions, questionSource, readQuestionAudit, selectAuditThreads, AUDIT_OTHER_THREAD_CAP,
   readDesk, respondToQuestion, rpc, rpcInEnvironment, subscribeShell,
 } from "./t3.js";
 import { approvalsRole, isApprovalTarget, registeredApprover } from "./team-roles.js";
@@ -3258,35 +3258,39 @@ function memorySearch(container, projectAliases = null, visible = () => true) {
   return { results, cancel };
 }
 
-// Read-only, standalone and cross-project, like Memory: every user-input question asked in a thread that is or was
-// bound to VP or Coordinator, or that holds a pending request, with its project, time and recorded answer. Archived
-// threads and threads from replaced role bindings are included when T3 still lists them. No response controls.
+// Read-only, standalone and cross-project, like Memory: user-input questions with project, time and recorded answer from
+// every thread T3 lists, archived ones included. Threads bound to VP or Coordinator (now or in the past) or holding a
+// pending request are always read; the other threads follow newest-activity first up to a cap, and the page counts what
+// it did not read. A question answered in an ordinary Worker/Reviewer/Writer thread therefore stays in the audit. No
+// response controls.
 async function questionsAuditView(generation) {
   const targetState = state, env = targetState.env;
-  const byId = new Map((targetState.rawThreads || targetState.threads).map((t) => [t.id, t]));
   const isRole = (r) => ["vp", "coordinator"].includes(String(r.role).toLowerCase());
   const activeIds = targetState.desk.roles.filter(isRole).map((r) => r.thread);
-  const pastIds = (targetState.desk.roleHistory || []).filter(isRole).map((r) => r.thread);
+  const pastRows = (targetState.desk.roleHistory || []).filter(isRole);
   const pendingIds = targetState.threads.filter((t) => t.pendingRuntimeRequest).map((t) => t.id);
-  const wanted = [...new Set([...activeIds, ...pendingIds, ...pastIds])];
-  const threads = wanted.map((id) => byId.get(id)).filter(Boolean);
-  const gone = wanted.length - threads.length; // bound or past-bound threads T3 no longer lists (deleted)
+  const selection = selectAuditThreads(targetState.rawThreads || targetState.threads, [...activeIds, ...pendingIds, ...pastRows.map((r) => r.thread)]);
+  const { threads } = selection;
   const archived = threads.filter((t) => t.archivedAt).length;
-  const fromPast = threads.filter((t) => !activeIds.includes(t.id) && !pendingIds.includes(t.id)).length;
   const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
   const note = tag("p", "Read-only. Native user-input questions (asked in a thread, with the answer T3 recorded), newest first, with project and time. "
-    + "Included: threads bound to VP or Coordinator now, threads from the " + plural((targetState.desk.roleHistory || []).filter(isRole).length, "replaced binding") + " the desk remembers (newest 500), threads with a pending request, and archived threads among them. "
-    + "Not included: owner-decision GitHub issues and coordinator reports; any other thread; and threads T3 no longer lists"
-    + (gone ? " (" + plural(gone, "bound or past-bound thread") + " not found in T3)" : "") + ". This is not a complete record of every question ever asked.", "meta");
+    + "Read: threads bound to VP or Coordinator now, threads from the " + plural(pastRows.length, "replaced binding") + " the desk remembers (newest 500), threads with a pending request, and then the " + AUDIT_OTHER_THREAD_CAP
+    + " most recently active other threads, archived ones included. "
+    + "Not read: older threads beyond that limit" + (selection.notRead ? " (" + plural(selection.notRead, "thread") + " this time)" : "") + ", bound or past-bound threads T3 no longer lists"
+    + (selection.missing ? " (" + plural(selection.missing, "thread") + " not found)" : "") + ", owner-decision GitHub issues and coordinator reports. This is not a complete record of every question ever asked.", "meta");
   const status = tag("p", "Reading " + plural(threads.length, "thread") + "…", "meta");
   const list = tag("div");
   const reload = action("Reload audit", () => { refresh(); });
   content.append(note, status, list, row(reload));
-  const audit = await readQuestionAudit(threads, rpcInEnvironment(env.environmentId));
-  if (generation !== version || state !== targetState) return;
-  status.textContent = plural(audit.rows.length, "question") + " from " + audit.threadsRead + " of " + plural(audit.threadsAttempted, "thread") + " read"
-    + " (" + archived + " archived, " + fromPast + " from replaced bindings or no longer bound)"
-    + (audit.errors.length ? " · " + plural(audit.errors.length, "thread") + " could not be read" : "") + (gone ? " · " + gone + " not found in T3" : "");
+  const isCurrent = () => generation === version && state === targetState;
+  const audit = await readQuestionAudit(threads, rpcInEnvironment(env.environmentId), {
+    isCurrent, onProgress: (done, total) => { if (isCurrent()) status.textContent = "Reading threads… " + done + " of " + total; },
+  });
+  if (!isCurrent()) return;
+  status.textContent = plural(audit.rows.length, "question") + " from " + audit.threadsRead + " of " + plural(threads.length, "thread") + " read"
+    + " (" + archived + " archived, " + selection.others + " ordinary threads beyond the bound and pending ones)"
+    + (audit.errors.length ? " · " + plural(audit.errors.length, "thread") + " could not be read" : "")
+    + (selection.notRead ? " · " + plural(selection.notRead, "older thread") + " not read (limit)" : "") + (selection.missing ? " · " + selection.missing + " not found in T3" : "");
   const shown = audit.rows.slice(0, 200);
   const when = (iso) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleString() : "time unknown");
   list.replaceChildren(
