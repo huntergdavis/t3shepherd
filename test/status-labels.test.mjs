@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { PROJECTS } from "../lib/project-registry.mjs";
 import { boardColumnFor, createStatusLabels, linkedIssueNumbers, runLabelCli } from "../lib/status-labels.mjs";
-import { createFakeGh, FIXTURE, freshState } from "./fixtures/fake-gh.mjs";
+import { boardView, columnOf, createFakeGh, FIXTURE, freshState } from "./fixtures/fake-gh.mjs";
 
 const exec = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -51,12 +51,18 @@ describe("assign (coordinators)", () => {
     assert.deepEqual(first.results[0].removed, ["in-progress"]);
     assert.deepEqual(names(issueOf(state, T3S, 1)), ["follow-up", "in-review"]);
     assert.equal(first.results[0].board.column, "In review");
-    assert.equal(Object.values(state.boards[1].items)[0].column, "In review");
+    assert.deepEqual(Object.values(boardView(state, 1).items), ["In review"]);
     state.calls.length = 0;
     const again = await labels.assign({ issue: 1, state: "in-review" });
     assert.deepEqual(again.results[0].added, []);
     assert.deepEqual(again.results[0].removed, []);
     assert.ok(!state.calls.some(a => a.includes("POST") || a.includes("DELETE")), "no label writes on rerun");
+  });
+
+  test("a stale assignment to a deployed issue is refused", async () => {
+    const { state, labels } = make("t3shepherd", freshState(), { syncBoard: false });
+    await assert.rejects(labels.assign({ issue: 4, state: "in-progress" }), { code: "already-deployed" });
+    assert.equal(writes(state).length, 0);
   });
 
   test("refuses a bad state, a pull request and a missing issue", async () => {
@@ -74,7 +80,8 @@ describe("merged (merge broker)", () => {
     const state = freshState();
     const pr = state.repos[T3S].pulls[0];
     Object.assign(pr, { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1.\nFixes #2 and refs #5. Closes other/repo#3", labels: [{ name: "in-review" }] });
-    issueOf(state, T3S, 1).state = "closed"; // GitHub closed it at merge
+    issueOf(state, T3S, 1).state = "closed"; // GitHub closed it at this merge: its closed event names the merge commit
+    state.repos[T3S].events = { 1: [{ event: "closed", commit_id: sha("1") }] };
     return state;
   };
 
@@ -83,15 +90,15 @@ describe("merged (merge broker)", () => {
     const { labels } = make("t3shepherd", state);
     await setBoard(labels);
     const result = await labels.merged({ pr: 10 });
-    assert.deepEqual(result.results.map(r => [r.number, r.kind]), [[10, "pull-request"], [1, "issue"], [2, "issue"]]);
+    assert.deepEqual(result.results.map(r => [r.number, r.kind]), [[1, "issue"], [2, "issue"], [10, "pull-request"]]);
     assert.deepEqual(names(state.repos[T3S].pulls[0]), ["ready-to-deploy"]);
     assert.deepEqual(names(issueOf(state, T3S, 1)), ["ready-to-deploy"]);
     assert.equal(issueOf(state, T3S, 1).state, "open");
     assert.deepEqual(names(issueOf(state, T3S, 2)), ["ready-to-deploy"]);
     assert.deepEqual(names(issueOf(state, T3S, 5)), ["blocked-owner"], "a refs-only issue is untouched");
-    assert.equal(result.results[1].reopened, true);
-    assert.equal(result.results[2].reopened, false);
-    assert.deepEqual(Object.values(state.boards[1].items).map(i => i.column), ["Ready to deploy", "Ready to deploy"]);
+    assert.equal(result.results[0].reopened, true);
+    assert.equal(result.results[1].reopened, false);
+    assert.deepEqual(Object.values(boardView(state, 1).items), ["Ready to deploy", "Ready to deploy"]);
   });
 
   test("an unmerged PR is refused and nothing is written", async () => {
@@ -110,14 +117,58 @@ describe("merged (merge broker)", () => {
     assert.equal(writes(state).length, 0);
   });
 
-  test("a deployed issue closed by merge is not reopened", async () => {
+  test("a deployed issue is terminal: a replayed merge receipt skips it and its PR, writes nothing and does not reopen", async () => {
     const state = mergedState();
-    issueOf(state, T3S, 2).state = "closed";
-    issueOf(state, T3S, 2).labels = [{ name: "deployed" }];
+    const { labels } = make("t3shepherd", state, { syncBoard: false });
+    await labels.merged({ pr: 10 });
+    await labels.deployed({ issues: [1, 2] });
+    Object.assign(state.repos[T3S].pulls[0], { labels: [{ name: "deployed" }] });
+    state.calls.length = 0;
+    const replay = await labels.merged({ pr: 10 });
+    assert.deepEqual(replay.results.map(r => r.skipped), ["already-deployed", "already-deployed", "already-deployed"]);
+    assert.deepEqual(names(issueOf(state, T3S, 1)), ["deployed"]);
+    assert.equal(issueOf(state, T3S, 1).state, "closed");
+    assert.equal(writes(state).length, 0);
+  });
+
+  test("an issue closed other than by this merge is neither labelled nor reopened", async () => {
+    for (const events of [[], [{ event: "closed", commit_id: null }], [{ event: "closed", commit_id: sha("7") }],
+      [{ event: "closed", commit_id: sha("1") }, { event: "reopened" }, { event: "closed", commit_id: null }]]) {
+      const state = mergedState();
+      state.repos[T3S].events = { 1: events };
+      Object.assign(issueOf(state, T3S, 1), { state: "closed", state_reason: "not_planned", labels: [] });
+      const { labels } = make("t3shepherd", state, { syncBoard: false });
+      const result = await labels.merged({ pr: 10 });
+      assert.equal(result.results.find(r => r.number === 1).skipped, "closed-other-than-by-this-merge");
+      assert.equal(issueOf(state, T3S, 1).state, "closed");
+      assert.deepEqual(names(issueOf(state, T3S, 1)), []);
+      assert.ok(!writes(state).some(a => a.includes("issues/1") && a.includes("PATCH")));
+    }
+  });
+
+  test("only GitHub's closing keywords link an issue: fixing, closing and refs do not", async () => {
+    const state = mergedState();
+    state.repos[T3S].pulls[0].body = "Partly fixing #2. Closing #3. Resolving #4. refs #5. See #6.";
     const { labels } = make("t3shepherd", state, { syncBoard: false });
     const result = await labels.merged({ pr: 10 });
-    assert.equal(issueOf(state, T3S, 2).state, "closed");
-    assert.equal(result.results.find(r => r.number === 2).reopened, false);
+    assert.deepEqual(result.results.map(r => r.number), [10]);
+    assert.deepEqual(names(issueOf(state, T3S, 2)), ["in-review"]);
+  });
+
+  test("a foreign or mismatched PR or issue response is refused before any write", async () => {
+    for (const mutate of [
+      state => { state.repos[T3S].pulls[0].html_url = `https://github.com/${POOL}/pull/10`; },
+      state => { state.repos[T3S].pulls[0].html_url = `https://github.com/${T3S}/pull/99`; },
+      state => { delete state.repos[T3S].pulls[0].html_url; },
+      state => { issueOf(state, T3S, 2).html_url = `https://github.com/${LG}/issues/2`; },
+      state => { issueOf(state, T3S, 2).html_url = `https://github.com/${T3S}/issues/9`; },
+    ]) {
+      const state = mergedState();
+      mutate(state);
+      const { labels } = make("t3shepherd", state, { syncBoard: false });
+      await assert.rejects(labels.merged({ pr: 10 }), /Refusing cross-project data/);
+      assert.equal(writes(state).length, 0);
+    }
   });
 });
 
@@ -150,7 +201,57 @@ describe("deployed (deploy tool)", () => {
     assert.deepEqual(names(issueOf(state, T3S, 2)), ["ready-to-deploy"]);
     assert.equal(issueOf(state, T3S, 2).state, "open");
     assert.equal(result.results.find(r => r.number === 1).closed, true);
-    assert.equal(Object.values(state.boards[1].items)[0].column, "Done");
+    assert.deepEqual(Object.values(boardView(state, 1).items), ["Done"]);
+  });
+
+  test("a transient failure closing an issue leaves the PR ready-to-deploy, and the same SHA completes the work", async () => {
+    const state = readyState();
+    const { labels } = make("t3shepherd", state, { syncBoard: false });
+    state.failPatchOnce = true;
+    await assert.rejects(labels.deployed({ sha: sha("9") }), /503/);
+    assert.deepEqual(names(issueOf(state, T3S, 1)), ["deployed"]);
+    assert.equal(issueOf(state, T3S, 1).state, "open", "the close failed");
+    assert.deepEqual(names(state.repos[T3S].pulls.find(p => p.number === 10)), ["ready-to-deploy"], "the PR is labelled last");
+    const retry = await labels.deployed({ sha: sha("9") });
+    assert.equal(retry.results.find(r => r.number === 1).closed, true);
+    assert.equal(issueOf(state, T3S, 1).state, "closed");
+    assert.deepEqual(names(state.repos[T3S].pulls.find(p => p.number === 10)), ["deployed"]);
+    state.calls.length = 0;
+    await labels.deployed({ sha: sha("9") });
+    assert.equal(writes(state).length, 0, "a further retry changes nothing");
+  });
+
+  test("by sha, only linked issues that are ready-to-deploy are deployed; others are reported, not closed", async () => {
+    const state = readyState();
+    state.repos[T3S].pulls.find(p => p.number === 10).body = "Closes #1, closes #5";
+    const { labels } = make("t3shepherd", state, { syncBoard: false });
+    const result = await labels.deployed({ sha: sha("9") });
+    assert.equal(result.results.find(r => r.number === 5).skipped, "not-ready-to-deploy");
+    assert.deepEqual(names(issueOf(state, T3S, 5)), ["blocked-owner"]);
+    assert.equal(issueOf(state, T3S, 5).state, "open");
+  });
+
+  test("a foreign PR detail response cannot drive writes in this project", async () => {
+    for (const mutate of [
+      pr => { pr.html_url = `https://github.com/${POOL}/pull/10`; },
+      pr => { pr.base = { repo: { full_name: POOL } }; },
+      pr => { pr.number = 11; },
+    ]) {
+      const state = readyState();
+      mutate(state.repos[T3S].pulls.find(p => p.number === 10));
+      const { labels } = make("t3shepherd", state, { syncBoard: false });
+      await assert.rejects(labels.deployed({ sha: sha("9") }), /Refusing cross-project data|404/);
+      assert.equal(writes(state).length, 0);
+      assert.deepEqual(names(issueOf(state, T3S, 5)), ["blocked-owner"]);
+    }
+  });
+
+  test("100 or more ready-to-deploy items are refused rather than acted on partially", async () => {
+    const state = readyState();
+    for (let n = 200; n < 300; n++) state.repos[T3S].issues.push({ number: n, title: "x", state: "open", labels: [{ name: "ready-to-deploy" }], html_url: `https://github.com/${T3S}/issues/${n}`, assignees: [] });
+    const { labels } = make("t3shepherd", state, { syncBoard: false });
+    await assert.rejects(labels.deployed({ sha: sha("9") }), { code: "too-many-ready-to-deploy" });
+    assert.equal(writes(state).length, 0);
   });
 
   test("by issue: marks one issue deployed and closes it; reruns are no-ops", async () => {
@@ -215,9 +316,25 @@ describe("board", () => {
     const { labels } = make("t3shepherd", state);
     const first = await labels.setupBoard();
     assert.equal(first.results[0].changed, true);
-    assert.deepEqual(state.boards[1].options, ["Next", "In progress", "In review", "Ready to deploy", "Blocked on owner", "Done"]);
+    assert.deepEqual(boardView(state, 1).options, ["Next", "In progress", "In review", "Ready to deploy", "Blocked on owner", "Done"]);
     assert.equal((await labels.setupBoard()).results[0].changed, false);
-    assert.deepEqual(state.boards[2].options, ["Todo", "In Progress", "Done"], "other projects' boards are untouched");
+    assert.deepEqual(boardView(state, 2).options, ["Todo", "In Progress", "Done"], "other projects' boards are untouched");
+  });
+
+  test("setup preserves option ids: cards on a populated board keep their column; unrecognised options are refused", async () => {
+    const state = freshState();
+    const b = state.boards[1];
+    b.items = { "node:todo": { id: "i1", optionId: b.options[0].id }, "node:prog": { id: "i2", optionId: b.options[1].id }, "node:done": { id: "i3", optionId: b.options[2].id } };
+    const { labels } = make("t3shepherd", state);
+    const result = await labels.setupBoard();
+    assert.equal(result.results[0].preservedOptionIds, 3);
+    assert.deepEqual(boardView(state, 1).items, { "node:todo": "Next", "node:prog": "In progress", "node:done": "Done" });
+    // A board with an extra option would lose that option's cards: refuse, change nothing.
+    const custom = freshState();
+    custom.boards[1].options.push({ id: "board-t3s:custom", name: "Parked" });
+    const { labels: l2 } = make("t3shepherd", custom);
+    await assert.rejects(l2.setupBoard(), { code: "board-unrecognized-options" });
+    assert.ok(!custom.calls.some(a => a.some(x => String(x).includes("mutation SetColumns"))));
   });
 
   test("a board problem is reported but the labels still apply", async () => {
@@ -281,7 +398,7 @@ describe("hook command line", () => {
   test("merged-from-broker takes the broker's accept line and derives the project from its repo", async () => {
     const state = freshState();
     const pr = state.repos[POOL].pulls[0];
-    Object.assign(pr, { state: "closed", merged: true, body: "Closes #1" });
+    Object.assign(pr, { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1" });
     const line = extra => JSON.stringify({ ok: true, outcome: "merged", repo: POOL, pr: 20, head: sha("d"), mergeSha: sha("1"), ...extra }) + "\n";
     const run = (stdin, argv = ["merged-from-broker", "--no-board"]) => runLabelCli(argv, { gh: createFakeGh(state), auditPath, stdin });
     const ok = await run(line());

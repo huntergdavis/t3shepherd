@@ -13,6 +13,17 @@ const pull = (repo, number, title, head, extra = {}) => ({
   head: { sha: head, ref: `branch-${number}` }, base: { repo: { full_name: repo } }, ...extra,
 });
 
+const board = (id, title) => ({ id, title, nextId: 1, items: {},
+  options: ["Todo", "In Progress", "Done"].map(name => ({ id: `${id}:default:${name}`, name })) });
+
+// Test view of a board: option names and the column name each card currently shows (null = no status).
+export function boardView(state, number) {
+  const b = state.boards[number];
+  return { options: b.options.map(o => o.name),
+    items: Object.fromEntries(Object.entries(b.items).map(([content, i]) => [content, b.options.find(o => o.id === i.optionId)?.name ?? null])) };
+}
+export const columnOf = (state, number, content) => boardView(state, number).items[content];
+
 export function freshState() {
   return {
     calls: [],
@@ -58,13 +69,15 @@ export function freshState() {
         compare: {},
       },
     },
+    // Options carry stable ids and cards point at an option id, as in GitHub: a card whose option id
+    // disappears from the Status field loses its status.
     boards: {
-      1: { id: "board-t3s", title: "t3shepherd", options: ["Todo", "In Progress", "Done"], items: {} },
-      2: { id: "board-pool", title: "poolrad-decomp", options: ["Todo", "In Progress", "Done"], items: {} },
-      3: { id: "board-lg", title: "LookingGlassNX", options: ["Todo", "In Progress", "Done"], items: {} },
+      1: board("board-t3s", "t3shepherd"),
+      2: board("board-pool", "poolrad-decomp"),
+      3: board("board-lg", "LookingGlassNX"),
     },
     // Test switches.
-    leakIssuesInto: null, failPath: null,
+    leakIssuesInto: null, failPath: null, failPatchOnce: false,
   };
 }
 
@@ -81,23 +94,24 @@ export function createFakeGh(state) {
       const board = state.boards[number];
       if (!board) return { data: { user: { projectV2: null } } };
       return { data: { user: { projectV2: { id: board.id, title: board.title, field: { id: `${board.id}-status`,
-        options: board.options.map(name => ({ id: `${board.id}:${name}`, name })) } } } } };
+        options: board.options.map(o => ({ ...o })) } } } } };
     }
     const board = Object.values(state.boards).find(b => query.includes(JSON.stringify(b.id)) || query.includes(`${b.id}-status`));
     if (query.includes("mutation SetColumns")) {
-      const names = [...query.matchAll(/name: "([^"]+)"/g)].map(m => m[1]);
-      board.options = names;
+      // GitHub semantics: an option given with an existing id keeps it; one without an id is new.
+      const wanted = [...query.matchAll(/\{ (?:id: "([^"]*)", )?name: "([^"]+)"/g)].map(m => ({ id: m[1], name: m[2] }));
+      board.options = wanted.map(w => ({ id: w.id && board.options.some(o => o.id === w.id) ? w.id : `${board.id}:new:${board.nextId++}`, name: w.name }));
       return { data: { updateProjectV2Field: { projectV2Field: { id: `${board.id}-status` } } } };
     }
     if (query.includes("mutation AddItem")) {
       const content = /contentId: "([^"]+)"/.exec(query)[1];
-      board.items[content] ??= { id: `item:${content}`, column: null };
+      board.items[content] ??= { id: `item:${content}`, optionId: null };
       return { data: { addProjectV2ItemById: { item: { id: board.items[content].id } } } };
     }
     if (query.includes("mutation SetStatus")) {
       const item = Object.values(board.items).find(i => query.includes(JSON.stringify(i.id)));
       const optionId = /singleSelectOptionId: "([^"]+)"/.exec(query)[1];
-      item.column = optionId.split(":").slice(1).join(":");
+      item.optionId = optionId;
       return { data: { updateProjectV2ItemFieldValue: { projectV2Item: { id: item.id } } } };
     }
     throw new Error("fake gh: unknown GraphQL");
@@ -139,6 +153,7 @@ export function createFakeGh(state) {
         return JSON.stringify(page(rows));
       }
       else if ((r = /^issues\/(\d+)$/.exec(route))) { const i = find(repoState, r[1]); if (!i) throw notFound(); return JSON.stringify(i.pull_request || i.head ? { ...i, pull_request: {} } : i); }
+      else if ((r = /^issues\/(\d+)\/events$/.exec(route))) return JSON.stringify(repoState.events?.[r[1]] ?? []);
       else if ((r = /^compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/.exec(route))) return JSON.stringify({ status: repoState.compare[`${r[1]}...${r[2]}`] ?? "diverged" });
       throw new Error(`fake gh: unhandled GET ${route}`);
     }
@@ -154,6 +169,7 @@ export function createFakeGh(state) {
       return "[]";
     }
     if (method === "PATCH" && (r = /^issues\/(\d+)$/.exec(route))) {
+      if (state.failPatchOnce) { state.failPatchOnce = false; throw Object.assign(new Error("gh failed (HTTP 503)"), { status: 503 }); }
       const i = find(repoState, r[1]);
       i.state = fields.state[0]; i.state_reason = fields.state_reason?.[0];
       return JSON.stringify(i);

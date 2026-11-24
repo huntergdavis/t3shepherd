@@ -68,9 +68,12 @@ is authenticated as; each caller sets its own role's `GH_TOKEN`.
 
 | Hook | Caller | Effect |
 |---|---|---|
-| `assign` | coordinator, when assigning | sets `in-progress` or `in-review`, removing the other |
-| `merged` | merge broker (#120), after a verified merge | refuses unless the PR is merged; PR and its same-repo closing-keyword issues (`Closes/Fixes/Resolves #N`) get `ready-to-deploy` and lose `in-*`; an issue GitHub closed at merge is reopened until deployed |
-| `deployed` | deploy tool (#123), after a verified deploy | with `--sha`, every merged `ready-to-deploy` PR whose merge commit is contained in that commit (GitHub compare `identical|ahead`) and its linked issues, plus any `--issue`, get `deployed` and lose `ready-to-deploy`/`in-*`; issues are closed |
+| `assign` | coordinator, when assigning | sets `in-progress` or `in-review`, removing the other; refused for a `deployed` item (a stale assignment never takes it back) |
+| `merged` | merge broker (#120), after a verified merge | refuses unless the PR is merged with a merge commit. Issues linked by GitHub's closing keywords only (`close/closes/closed`, `fix/fixes/fixed`, `resolve/resolves/resolved`; not "fixing" or "closing") plus any `--issue` become `ready-to-deploy` and lose `in-*`. An issue GitHub closed at **this** merge (its `closed` event names the merge commit) is reopened until deployed; an issue closed any other way is left untouched and reported. The PR is labelled last. `deployed` items are terminal and skipped, so a replayed receipt changes nothing |
+| `deployed` | deploy tool (#123), after a verified deploy | with `--sha`, every merged `ready-to-deploy` PR whose merge commit is contained in that commit (GitHub compare `identical|ahead`) and the **`ready-to-deploy`** issues it links get `deployed` and lose `ready-to-deploy`/`in-*`; issues are closed. `--issue N` deploys that issue directly. Each PR is labelled last, after its issues, so a failure part-way leaves the PR `ready-to-deploy` and the same call finishes the work. Refuses when 100 or more `ready-to-deploy` items exist (possibly partial list) |
+
+Every item a hook acts on is read first and must positively identify itself (`number` and `html_url` naming this
+project's repo); a foreign, missing or mismatched response is refused (`CrossProjectError`) before any write.
 
 ### Wiring the merge broker (#120) and deploy tool (#123)
 
@@ -78,7 +81,8 @@ Those are other authors' tools, and this change does not edit them. Each needs o
 own success; a hook failure must not undo a merge or a deploy.
 
 - merge broker: its `accept` result is already the input. Today, pipe it:
-  `node scripts/merge-broker.mjs accept ... | tee /dev/stderr | node scripts/status-label.mjs merged-from-broker`
+  `set -o pipefail; node scripts/merge-broker.mjs accept ... | tee /dev/stderr | node scripts/status-label.mjs merged-from-broker`
+  (with `pipefail` a broker refusal still fails the pipeline; the hook's own exit status is the last stage's otherwise)
   (`merged-from-broker` takes only a `merged` or `already-merged` result for a registered repo; the project comes
   from the result's `repo`). The permanent wiring is one call after the broker's merge verification step.
 - deploy tool, after the health checks pass:
@@ -90,7 +94,9 @@ and says exactly what is missing when they are not.
 ## Project boards
 
 Boards must have the Status columns `Next, In progress, In review, Ready to deploy, Blocked on owner, Done`.
-`setup-board` installs them idempotently (GitHub creates boards with `Todo/In Progress/Done`). Label hooks
+`setup-board` installs them idempotently (GitHub creates boards with `Todo/In Progress/Done`). Existing options keep
+their ids (matched by name, with Todo→Next and In Progress→In progress), so cards keep their column; an option that
+matches no agreed column is refused rather than dropped, and the ids are re-checked after the update. Label hooks
 then place the issue on the board: `deployed` → Done, `blocked-owner` → Blocked on owner, `ready-to-deploy`,
 `in-review`, `in-progress`, otherwise Next. Boards need the `project` token scope
 (`gh auth refresh -s project`). The board write follows the label write and is best effort; the label is the
