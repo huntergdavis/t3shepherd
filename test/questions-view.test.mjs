@@ -4114,6 +4114,177 @@ test("Projects revalidates an equal-sequence reconnect and refreshes only when t
   assert.deepEqual(scopedReads, ["fixture", "fixture", "new-env", "new-env"]);
 });
 
+async function reconnectProjectsShell(view, sequence) {
+  const stream = view.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+  assert.ok(stream);
+  stream.onclose();
+  await view.tick(1000);
+  const reconnected = view.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+  assert.ok(reconnected);
+  assert.notEqual(reconnected, stream);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: sequence } });
+  await view.tick(500);
+  await view.tick(0);
+  await settle();
+}
+
+test("embedded Projects revalidates a same-environment equal-sequence reconnect without reloading work", async t => {
+  let bootstraps = 0, holding = false;
+  const pending = Promise.withResolvers();
+  const scoped = [], totals = [];
+  let v;
+  t.after(() => {
+    pending.resolve();
+    document.activeElement = null;
+    if (v && !v.elements.get("#desk-projects").hidden) v.elements.get("#projects-toggle").onclick();
+  });
+  v = await mountShellList(t, "#projects/project", undefined, {
+    strip: true, holdBootstrap() { bootstraps++; },
+    getWork(tag, id) {
+      scoped.push(tag);
+      const title = tag === "issues.list" ? "issue" : "PR";
+      return holding ? pending.promise.then(() => projectWorkPage(id, "Updated " + title))
+        : projectWorkPage(id, "Cached " + title);
+    },
+    getScopedPage({ projectId, state }) {
+      totals.push(state);
+      const page = projectWorkPage(projectId, "Counted issue");
+      return holding && state === "closed" ? pending.promise.then(() => ({ ...page, entries: [] })) : page;
+    },
+  });
+  await v.tick(0);
+  const panel = v.elements.get("#desk-projects"), iframe = v.workspace.querySelector("iframe");
+  const issueLink = () => panel.querySelectorAll("a").find(link => link.textContent.includes("Cached issue"));
+  const field = panel.querySelector("input");
+  field.value = "Unsent role";
+  document.activeElement = field;
+  const before = { bootstraps, scoped: scoped.length, totals: totals.length, issueLink: issueLink() };
+  assert.ok(before.issueLink);
+  assert.match(v.text(panel), /1 open · 1 closed/);
+  await reconnectProjectsShell(v, 1);
+  assert.equal(bootstraps, before.bootstraps + 1);
+  assert.equal(scoped.length, before.scoped, "an equal snapshot must not reload the cached rows");
+  assert.equal(totals.length, before.totals, "an equal snapshot must not reload the counts");
+  assert.equal(issueLink(), before.issueLink);
+  assert.equal(document.activeElement, field);
+  assert.equal(field.value, "Unsent role");
+  assert.equal(v.workspace.querySelector("iframe"), iframe);
+  assert.equal(iframe.srcAssignments.length, 1);
+
+  holding = true;
+  v.advance(2);
+  v.emit({ kind: "thread.updated", sequence: 2 });
+  await v.tick(500);
+  await v.tick(0);
+  const workSockets = v.sockets.filter(socket => !socket.closed && socket.sent.some(frame =>
+    frame.tag === "issues.list" || frame.tag === "pullRequests.list"));
+  assert.ok(workSockets.length >= 3);
+  const inFlight = [scoped.length, totals.length];
+  await reconnectProjectsShell(v, 2);
+  assert.deepEqual([scoped.length, totals.length], inFlight);
+  assert.ok(workSockets.every(socket => !socket.closed), "same-environment verification keeps current work in flight");
+  pending.resolve();
+  await settle();
+  assert.match(v.text(panel), /Updated issue.*Updated PR/);
+  assert.match(v.text(panel), /1 open · 0 closed/);
+  assert.equal(document.activeElement, field);
+});
+
+for (const transition of ["reconnect", "bootstrap", "unpair"]) {
+  test(`embedded Projects fences cached and held work/counts across an equal-sequence ${transition}`, async t => {
+    let stage = "old";
+    const old = Promise.withResolvers(), replacement = Promise.withResolvers();
+    let v;
+    t.after(() => {
+      old.resolve();
+      replacement.resolve();
+      if (v && !v.elements.get("#desk-projects").hidden) v.elements.get("#projects-toggle").onclick();
+    });
+    v = await mountShellList(t, "#projects/project", undefined, {
+      strip: true,
+      getWork(tag, id) {
+        const title = (stage === "held" ? "Late A" : stage === "new" ? "Environment B" : "Environment A") +
+          (tag === "issues.list" ? " issue" : " PR");
+        const page = projectWorkPage(id, title);
+        if (stage === "held") return old.promise.then(() => page);
+        if (stage === "new") return replacement.promise.then(() => page);
+        return page;
+      },
+      getScopedPage({ projectId, state }) {
+        const page = projectWorkPage(projectId, "Counted");
+        if (stage === "held") return old.promise.then(() => ({ ...page, entries: [] }));
+        if (stage === "new") return replacement.promise.then(() => state === "closed" ? { ...page, entries: [] } : page);
+        return page;
+      },
+    });
+    await v.tick(0);
+    const panel = v.elements.get("#desk-projects");
+    assert.match(v.text(panel), /Environment A issue.*Environment A PR/);
+    assert.match(v.text(panel), /1 open · 1 closed/);
+    stage = "held";
+    v.advance(2);
+    v.emit({ kind: "thread.updated", sequence: 2 });
+    await v.tick(500);
+    await v.tick(0);
+    const before = v.workspace.querySelector("iframe");
+    assert.match(v.text(panel), /Refreshing issues and pull requests.*Environment A issue/);
+
+    stage = "new";
+    if (transition === "unpair") v.setPaired(false);
+    else {
+      v.switchEnvironment("env-b");
+      v.updateProject({ title: "Replacement project" });
+      v.updateWorker({ title: "Replacement thread" });
+    }
+    if (transition === "bootstrap") await v.refresh();
+    else await reconnectProjectsShell(v, 2);
+    assert.doesNotMatch(v.text(panel), /Environment A|Late A|1 open · 1 closed|Fixture thread/);
+    if (transition === "unpair") {
+      assert.equal(v.workspace.querySelector("iframe"), null);
+      assert.match(v.text(), /Connect to your desk/);
+    } else {
+      assert.notEqual(v.workspace.querySelector("iframe"), before);
+      assert.match(v.text(panel), /Replacement project.*Replacement thread/);
+    }
+    old.resolve();
+    await settle();
+    assert.doesNotMatch(v.text(panel), /Environment A|Late A|1 open · 1 closed/);
+    replacement.resolve();
+    await settle();
+    if (transition !== "unpair") {
+      assert.match(v.text(panel), /Environment B issue.*Environment B PR/);
+      assert.match(v.text(panel), /1 open · 0 closed/);
+    }
+  });
+}
+
+test("an embedded Projects reconnect with a rejected ticket promptly revalidates unpair", async t => {
+  let denied = false;
+  let v;
+  t.after(() => {
+    if (v && !v.elements.get("#desk-projects").hidden) v.elements.get("#projects-toggle").onclick();
+  });
+  v = await mountShellList(t, "#projects/project", undefined, {
+    strip: true, holdTicket() { if (denied) return Response.json({ error: "Unpaired" }, { status: 401 }); },
+  });
+  await v.tick(0);
+  const stream = v.sockets.findLast(socket => !socket.closed &&
+    socket.sent.some(frame => frame.tag === "orchestration.subscribeShell"));
+  assert.ok(stream);
+  assert.ok(v.workspace.querySelector("iframe"));
+  denied = true;
+  v.setPaired(false);
+  stream.onclose();
+  await v.tick(1000);
+  await v.tick(500);
+  await settle();
+  assert.match(v.text(), /Connect to your desk/);
+  assert.equal(v.workspace.querySelector("iframe"), null);
+  assert.equal(v.elements.get("#desk-projects").children.length, 0);
+});
+
 test("independent review: complete A absence with B offline allows A reopen",async t=>{
  const v=await mountDecisionAnswer(t,{route:"#questions",otherOffline:true});
  await findControl(v.content,"Submit answer").onclick();
@@ -5887,6 +6058,11 @@ test("embedded Projects keeps a role draft and iframe while reconciling a shell 
   await view.tick(500);
   await settle();
   assert.equal(projectPanel.contains(project), false);
+  assert.equal(frame.srcAssignments.length, 1);
+  view.advance(4, false);
+  await reconnectProjectsShell(view, 4);
+  assert.match(view.text(projectPanel), /Fixture project.*Fixture thread/);
+  assert.equal(view.workspace.querySelector("iframe"), frame);
   assert.equal(frame.srcAssignments.length, 1);
   button.onclick();
   assert.equal(projectPanel.hidden, true);
