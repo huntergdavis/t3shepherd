@@ -98,9 +98,11 @@ were merged on the shared account under the interim process.
 - An app approval cannot be retracted. If a verdict is later found wrong after a
   merge, the honest remedy is a revert commit and a recorded correction, never an
   edited history.
-- The app does not post a status check. No approval here should be read as a
-  required check. This is distinct from the policy precondition above, which is a
-  rule about when a merge may happen and not a GitHub status check.
+- The merge broker (see [merge-broker.md](merge-broker.md), issue #120) posts a
+  `dunkingsheep/review` commit status as a record of acceptance at the head. It
+  is not a required check and no branch protection enforces it. This is distinct
+  from the policy precondition above, which is a rule about when a merge may
+  happen and not a GitHub status check.
 - The app may not approve a change it authored. It authors none; the tooling
   refuses the case anyway.
 - The app key stays in owner custody outside this repository with mode `0600`.

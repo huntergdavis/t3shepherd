@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { t3SocketFailureKind } from "./lib/t3-socket.mjs";
 import { candidateStore } from "./completion-candidates.mjs";
 import { isWorkerRole } from "./public/team-roles.js";
+import { approvalNotices, eventText, finishedBuilds, githubEvents, journalBuilds, retainedBuildPage } from "./completion-events.mjs";
 import { confirmationSequence } from "./public/confirmation.js";
 
 const linkPart = value => typeof value === "string" && /^[\w-]{1,128}$/.test(value);
@@ -39,6 +40,10 @@ function destination(roles, project, source, refuse = () => null) {
   if (workers.length !== 1) return refuse("source-ambiguous");
   if (workers[0].project !== project) return refuse("source-project-mismatch");
   if (!isWorkerRole(workers[0].role)) return refuse("source-role-ineligible");
+  return coordinatorFor(roles, project, refuse, source);
+}
+
+function coordinatorFor(roles, project, refuse = () => null, source) {
   const coordinators = roles.filter(role => role.project === project && role.role.toLowerCase() === "coordinator");
   if (!coordinators.length) return refuse("coordinator-unregistered");
   if (coordinators.length !== 1) return refuse("coordinator-ambiguous");
@@ -64,7 +69,7 @@ function resultPointer(projection, { project, source, run }) {
 }
 
 const projection = threadId => ({ tag: "orchestration.getThreadProjection", payload: { threadId } });
-const messageText = (item, result) => [
+const messageText = (item, result) => item.event ? eventText(JSON.parse(item.event), item.environment) : [
   item.sweep_status
     ? "A registered lane run " + item.sweep_status + ". Inspect the run before deciding whether the assignment is complete."
     : "A registered lane run completed. Inspect its result before deciding whether the assignment is complete.",
@@ -74,7 +79,7 @@ const messageText = (item, result) => [
   ...(item.sweep_status ? [] : ["Result message ID " + JSON.stringify(result)]),
 ].join("\n");
 
-export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles, log = console.error, now = Date.now }) {
+export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles, eventSources, log = console.error, now = Date.now }) {
   if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
     throw new Error("Completion wake requires an exact environment and project scope.");
   const store = candidateStore(db);
@@ -82,6 +87,24 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   db.exec(`CREATE TABLE IF NOT EXISTS completion_shell_observations (
     command_id TEXT PRIMARY KEY,
     result_message TEXT
+  );
+  CREATE TABLE IF NOT EXISTS completion_shell_events (
+    command_id TEXT PRIMARY KEY,
+    event TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS completion_shell_build_start (
+    environment TEXT NOT NULL,
+    project TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    PRIMARY KEY(environment, project, prefix)
+  );
+  CREATE TABLE IF NOT EXISTS completion_shell_pr_heads (
+    environment TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    PRIMARY KEY(environment, repository, number)
   );
   CREATE TABLE IF NOT EXISTS completion_shell_sweep_start (
     environment TEXT PRIMARY KEY,
@@ -119,14 +142,16 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
-  const list = db.prepare(`SELECT c.*, s.sweep_status, c.rowid AS observation_order
+  const list = db.prepare(`SELECT c.*, s.sweep_status, e.event, c.rowid AS observation_order
     FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
     LEFT JOIN completion_shell_swept s USING (command_id)
+    LEFT JOIN completion_shell_events e USING (command_id)
     WHERE c.environment = ? AND c.validated = 1 AND c.status = 'pending'
       AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
-  const due = db.prepare(`SELECT c.*, s.sweep_status, c.rowid AS observation_order
+  const due = db.prepare(`SELECT c.*, s.sweep_status, e.event, c.rowid AS observation_order
     FROM completion_shell_readbacks r JOIN completion_candidates c USING (command_id)
     LEFT JOIN completion_shell_swept s USING (command_id)
+    LEFT JOIN completion_shell_events e USING (command_id)
     WHERE c.environment = ? AND c.validated = 1 AND c.status = 'uncertain'
       AND r.attempts < 2 AND r.due_at <= ?
     ORDER BY r.due_at, c.rowid LIMIT ${readbackBatchLimit}`);
@@ -135,6 +160,13 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     WHERE command_id = ? AND attempts < 2 AND due_at <= ?`);
 
 
+  const saveEvent = db.prepare("INSERT INTO completion_shell_events VALUES (?, ?)");
+  const prHead = db.prepare("SELECT head FROM completion_shell_pr_heads WHERE environment=? AND repository=? AND number=?");
+  const setPrHead = db.prepare(`INSERT INTO completion_shell_pr_heads VALUES (?, ?, ?, ?)
+    ON CONFLICT(environment, repository, number) DO UPDATE SET head=excluded.head`);
+  const saveBuildStart = db.prepare("INSERT OR IGNORE INTO completion_shell_build_start VALUES (?, ?, ?, ?)");
+  const readBuildStart = db.prepare("SELECT started_at FROM completion_shell_build_start WHERE environment=? AND project=? AND prefix=?");
+  const ciCursor = new Map(), unitCursor = new Map();
   const projects = new Map(), threads = new Map(), running = new Set(), queue = new Set(), staged = new Map();
   const counts = Object.create(null);
   const count = (reason, amount = 1) => { counts[reason] = (counts[reason] ?? 0) + amount; };
@@ -147,7 +179,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     else count("drop.lane-diagnostic-overflow");
     return null;
   }
-  let lastSequence = null, controller = new AbortController(), flight, retryTimer, sweepFlight;
+  let lastSequence = null, controller = new AbortController(), flight, retryTimer, sweepFlight, eventFlight, approvalCursor = 0, githubCursor = 0;
 
   function reset() {
     controller.abort();
@@ -164,6 +196,143 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         const entry = threads.get(thread);
         return active(entry) && entry.projectId === item.project;
       });
+  }
+
+  function configured(event) {
+    if (event.kind === "approval") return Boolean(eventSources?.wasDecided);
+    if (event.kind === "build") return eventSources?.units.some(unit =>
+      unit.project === event.project && event.unit.startsWith(unit.prefix));
+    return eventSources?.repos.some(repo => repo.project === event.project && repo.repo === event.repo);
+  }
+
+  function eventBound(event, coordinator, signal) {
+    if (signal.aborted || lastSequence === null || !allowedProjects.has(event.project) ||
+        !active(projects.get(event.project)) || !configured(event)) return false;
+    const scoped = thread => active(threads.get(thread)) && threads.get(thread).projectId === event.project;
+    return scoped(coordinator) && (!event.source || scoped(event.source));
+  }
+
+  function eventDestination(roles, event) {
+    if (event.source) {
+      const source = roles.filter(role => role.thread === event.source);
+      if (source.length !== 1 || source[0].project !== event.project) return null;
+    }
+    return coordinatorFor(roles, event.project, undefined, event.source);
+  }
+
+  function stageEvent(event, signal) {
+    return withRoles(environment, roles => {
+      const coordinator = eventDestination(roles, event);
+      if (!coordinator || !eventBound(event, coordinator, signal)) return "unbound";
+      const item = { environment, project: event.project, source: "event:" + event.kind,
+        run: event.key, status: "completed", coordinator };
+      const previous = store.get(item);
+      if (previous) return previous.coordinator === coordinator ? "duplicate" : "unbound";
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const candidate = store.observe(item, item);
+        if (!candidate) throw new Error("Event candidate unavailable");
+        observe.run(candidate.command_id);
+        saveEvent.run(candidate.command_id, JSON.stringify(event));
+        db.exec("COMMIT");
+      } catch (error) {
+        try { db.exec("ROLLBACK"); } catch { /* preserve original failure */ }
+        throw error;
+      }
+      queue.add(coordinator);
+      void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+      return "persisted";
+    });
+  }
+
+  const currentApprovals = (view, event, onlyRequest) => approvalNotices(view, environment, event.project,
+    event.source, now(), eventSources.wasDecided, onlyRequest);
+
+  async function sweepEvents(parent) {
+    const signal = AbortSignal.any([parent, AbortSignal.timeout(55_000)]);
+    const total = { approvalReads: 0, repositories: 0, unitPrefixes: 0, retainedUnits: 0, persisted: 0, duplicate: 0, unbound: 0, unavailable: 0 };
+    const offer = event => {
+      signal.throwIfAborted();
+      const result = stageEvent(event, signal);
+      total[result]++;
+      return result !== "unbound";
+    };
+    async function scanApprovals() {
+      if (!eventSources.wasDecided) return;
+      const roles = readRoles(environment);
+      const lanes = [...threads.values()].filter(thread => thread.pendingRuntimeRequest &&
+        linkPart(thread.id) && allowedProjects.has(thread.projectId) &&
+        eventDestination(roles, { project: thread.projectId, source: thread.id }));
+      for (let n = 0; n < Math.min(lanes.length, 16) && !signal.aborted; n++) {
+        const lane = lanes[approvalCursor++ % lanes.length];
+        total.approvalReads++;
+        try {
+          const [view] = await exchange(environment, [projection(lane.id)], signal);
+          for (const event of currentApprovals(view, { project: lane.projectId, source: lane.id })) offer(event);
+        } catch { if (!signal.aborted) total.unavailable++; }
+      }
+    }
+    function eligibleProject(source) {
+      const coordinator = eventDestination(readRoles(environment), source);
+      return Boolean(coordinator && active(projects.get(source.project)) &&
+        active(threads.get(coordinator)) && threads.get(coordinator).projectId === source.project);
+    }
+    async function scanBuilds() {
+      const configuredUnits = eventSources.units.filter(unit => {
+        if (eligibleProject(unit)) return true;
+        total.unbound++;
+        return false;
+      });
+      if (!configuredUnits.length || signal.aborted) return;
+      const watched = configuredUnits.map(unit => {
+        saveBuildStart.run(environment, unit.project, unit.prefix, now());
+        return { unit, started: readBuildStart.get(environment, unit.project, unit.prefix).started_at };
+      });
+      try {
+        const journal = await eventSources.readers.buildJournal(signal);
+        for (const { unit, started } of watched)
+          for (const event of journalBuilds(journal, unit, started, now())) offer(event);
+      } catch { if (!signal.aborted) total.unavailable++; }
+      for (const { unit, started } of watched) {
+        if (signal.aborted) break;
+        total.unitPrefixes++;
+        try {
+          const list = await eventSources.readers.unitNames(unit.prefix, signal);
+          const page = retainedBuildPage(list, unit.prefix, unitCursor.get(unit.prefix) ?? "");
+          if (!page.length) continue;
+          unitCursor.set(unit.prefix, page.at(-1));
+          total.retainedUnits += page.length;
+          const details = await eventSources.readers.units(page, signal);
+          for (const event of finishedBuilds(details, unit, started, now())) offer(event);
+        } catch { if (!signal.aborted) total.unavailable++; }
+      }
+    }
+    async function scanGithub() {
+      const repos = eventSources.repos;
+      for (let n = 0; n < repos.length && !signal.aborted; n++) {
+        const repo = repos[githubCursor++ % repos.length];
+        if (!eligibleProject(repo)) { total.unbound++; continue; }
+        total.repositories++;
+        try {
+          total.unavailable += await githubEvents(repo, { request: eventSources.readers.github, signal, offer,
+            previousHead: (repo, number) => prHead.get(environment, repo, number)?.head,
+            setHead: (repo, number, head) => setPrHead.run(environment, repo, number, head),
+            needsCi: (project, key) => !existing.get(environment, project, "event:ci", key),
+            takeCi(repo, pending) {
+              if (pending.length <= 4) return pending;
+              pending.sort((a, b) => a.number - b.number);
+              const offset = ciCursor.get(repo) ?? 0;
+              ciCursor.set(repo, (offset + 4) % pending.length);
+              return Array.from({ length: 4 }, (_, index) => pending[(offset + index) % pending.length]);
+            },
+          });
+        } catch { if (!signal.aborted) total.unavailable++; }
+      }
+    }
+    for (const result of await Promise.allSettled([scanApprovals(), scanBuilds(), scanGithub()])) {
+      if (result.status === "rejected" && !signal.aborted) total.unavailable++;
+    }
+    log("Completion wake event sweep " + JSON.stringify({ ...total, interrupted: signal.aborted }));
   }
 
   function stageCompletion(thread) {
@@ -368,17 +537,59 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     else count("defer.dispatch-receipt");
   }
 
+  async function examineEvent(item, signal) {
+    const event = JSON.parse(item.event);
+    if (!eventBound(event, item.coordinator, signal) ||
+        eventDestination(readRoles(environment), event) !== item.coordinator) return count("defer.event-scope");
+    const requests = [{
+      ...projection(item.coordinator),
+      validate(view) {
+        if (!active(view?.thread) || view.thread.id !== item.coordinator || view.thread.projectId !== item.project)
+          throw new Error("Event recipient changed.");
+      },
+    }];
+    if (event.kind === "approval") requests.push({
+      ...projection(event.source),
+      validate(view) {
+        if (!eventSources?.wasDecided || !currentApprovals(view, event, event.request).some(candidate => candidate.key === event.key)) {
+          // Fail closed when the exact card is missing, no longer pending, or outside the projection window.
+          throw new Error("Approval is no longer observable as undecided.");
+        }
+      },
+    });
+    requests.push({
+      tag: "orchestration.dispatchCommand",
+      payload: {
+        type: "message.dispatch", commandId: item.command_id, messageId: item.command_id,
+        threadId: item.coordinator, text: messageText(item),
+        attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "queue_after_active" },
+      },
+      onSendAttempt() {
+        if (!eventBound(event, item.coordinator, signal) ||
+            !withRoles(environment, roles => eventDestination(roles, event) === item.coordinator &&
+              (event.kind !== "approval" || !eventSources.wasDecided(environment, event.project, event.source, event.request)) &&
+              store.claim(item, item))) throw new Error("Event scope or claim changed.");
+      },
+    });
+    const receipt = (await exchange(environment, requests, signal)).at(-1);
+    if (confirmationSequence(receipt) !== null && store.resolve(item, "accepted")) count("dispatch-recorded");
+    else count("defer.dispatch-receipt");
+  }
+
   async function readBack(item, signal) {
     const now = Date.now();
     if (!reserveReadback.run(now + repeatReadbackMs, item.command_id, now).changes) return;
     const result = getResult.get(item.command_id)?.result_message;
-    if ((!result && !item.sweep_status) || !bound(item, signal) ||
-        destination(readRoles(environment), item.project, item.source) !== item.coordinator)
+    const event = item.event && JSON.parse(item.event);
+    const scoped = () => event
+      ? eventBound(event, item.coordinator, signal) &&
+        eventDestination(readRoles(environment), event) === item.coordinator
+      : bound(item, signal) && destination(readRoles(environment), item.project, item.source) === item.coordinator;
+    if ((!event && !result && !item.sweep_status) || !scoped())
       return count("defer.read-back-scope");
     const [view] = await exchange(environment, [projection(item.coordinator)], signal);
     const [message, extra] = byId(view?.messages, item.command_id);
-    if (bound(item, signal) && destination(readRoles(environment), item.project, item.source) === item.coordinator &&
-        active(view?.thread) && view.thread.id === item.coordinator && view.thread.projectId === item.project &&
+    if (scoped() && active(view?.thread) && view.thread.id === item.coordinator && view.thread.projectId === item.project &&
         message && !extra && message.threadId === item.coordinator && message.role === "user" &&
         message.text === messageText(item, result) && store.resolve(item, "accepted")) count("read-back");
     else count("defer.read-back");
@@ -406,6 +617,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         if (signal.aborted) break;
         try {
           if (item.status === "uncertain") await readBack(item, signal);
+          else if (item.event) await examineEvent(item, signal);
           else await examine(item, signal);
         }
         catch {
@@ -438,10 +650,13 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       if (staged.size) log("Completion wake stopped with uncommitted observations.");
       staged.clear();
     },
-    async idle() { await sweepFlight; await flight; },
+    async idle() { await Promise.all([sweepFlight, eventFlight]); await flight; },
     sweep() {
       if (lastSequence === null) return Promise.resolve();
-      return sweepFlight ??= sweepRuns(controller.signal).finally(() => { sweepFlight = null; });
+      const runSweep = sweepFlight ??= sweepRuns(controller.signal).finally(() => { sweepFlight = null; });
+      if (!eventSources) return runSweep;
+      const eventSweep = eventFlight ??= sweepEvents(controller.signal).finally(() => { eventFlight = null; });
+      return Promise.all([runSweep, eventSweep]);
     },
     report() {
       if (laneDiagnostics.size) {
