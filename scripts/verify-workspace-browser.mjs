@@ -57,6 +57,12 @@ const upstream = http.createServer((req, res) => {
     res.writeHead(204);
     return res.end();
   }
+  if (req.url === "/env-A/worker") {
+    // Commits at once; the image keeps the load event waiting, so the document is committed but not loaded for a while.
+    res.writeHead(200, doc);
+    return res.end(`<!doctype html><title>worker</title><p>T3 worker</p><img src="/slow.png">`);
+  }
+  if (req.url.startsWith("/slow.png")) return setTimeout(() => { if (!res.destroyed) { res.writeHead(200, { "content-type": "image/png" }); res.end(Buffer.alloc(0)); } }, 3000);
   json(res, {});
 });
 installBoundWebSocket(upstream, () => ({ environment: env, settings: { providerInstances: { shared: { driver: "pi", displayName: "Agent A" } } },
@@ -105,11 +111,6 @@ try {
   });
 
   await continuity.locator("#projects-toggle").click();
-  // Opening the panel resizes the iframe (it fills what the panel leaves), and a document may legitimately reflow or
-  // re-anchor its scroll when its viewport changes. The retention check is about the desk's own navigation, so its baseline
-  // is the scroll position once the iframe has its new size.
-  await continuity.waitForTimeout(300);
-  initial.scrollAtNavigation = await continuity.evaluate(() => document.querySelector("#workspace iframe").contentWindow.scrollY);
   const projects = continuity.getByRole("region", { name: "Projects", exact: true });
   await projects.waitFor({ state: "visible" });
   await projects.getByRole("link", { name: "Memory — all projects", exact: true }).click();
@@ -143,7 +144,7 @@ try {
   check(after.sameFrame && after.sameDocument, "desk navigation must retain the iframe and its document");
   check(after.path === "/env-A/terminal-state" && after.src === initial.src && after.writes === 0,
     "desk navigation must retain the live thread path with zero src assignments");
-  check(initial.scroll > 0 && initial.scrollAtNavigation > 0 && after.scroll === initial.scrollAtNavigation, `desk navigation must retain the fixture scroll position (${initial.scrollAtNavigation} before, ${after.scroll} after)`);
+  check(initial.scroll > 0 && after.scroll === initial.scroll, `desk navigation must retain the fixture scroll position (${initial.scroll} before, ${after.scroll} after)`);
   check(after.draft === "retained terminal draft" && after.output?.includes('"first fixture echo"'),
     "desk navigation must retain the fixture draft and output");
   check(initial.session === after.session && terminal.connections === 1 && terminal.sessions.size === 1 &&
@@ -156,7 +157,33 @@ try {
   check(errors.length === 0, "page errors: " + errors.join("; "));
   await continuity.close();
 
-  // Phase 2 (#114): the workspace fills the remaining viewport with the host details closed, open, closed and open
+  // Phase 2: the pending monitor (every 200 ms) reconciles a document that committed before load. The workspace shows no
+  // navigation state any more, so the frame's own data attributes are what is read: the requested destination stops being
+  // pending while the document is still loading, and is never mistaken for an unknown navigation.
+  const monitorPage = await context.newPage();
+  await monitorPage.goto(origin + "/desk/#workspace/worker", { waitUntil: "domcontentloaded" });
+  const samples = [], m0 = Date.now();
+  for (let i = 0; i < 60; i++) {
+    const sample = await monitorPage.evaluate(() => {
+      const frame = document.querySelector("#workspace iframe");
+      let path = null, ready = null;
+      try { path = frame.contentWindow.location.pathname; ready = frame.contentDocument.readyState; } catch { path = "cross-origin"; }
+      return { path, ready, pending: frame.dataset.pendingPath ?? null, unknown: frame.dataset.unknownNavigation ?? null };
+    });
+    samples.push({ t: Date.now() - m0, ...sample });
+    if (sample.ready === "complete" && sample.path === "/env-A/worker") break;
+    await sleep(100);
+  }
+  const committed = samples.filter((x) => x.path === "/env-A/worker" && x.ready !== "complete");
+  const reconciled = committed.find((x) => x.pending === null);
+  report.monitor = { samples: samples.length, committedBeforeLoad: committed.length, reconciledAtMs: reconciled ? reconciled.t : null, firstCommitMs: committed[0]?.t ?? null };
+  check(committed.length > 3, "the fixture must show the document committed before load");
+  check(Boolean(reconciled), "the pending monitor must reconcile the committed document before load");
+  check(reconciled && committed[0] && reconciled.t - committed[0].t <= 1000, `the committed document must stop being pending within 1000 ms of its commit (${reconciled && committed[0] ? reconciled.t - committed[0].t : "never"} ms)`);
+  check(!samples.some((x) => x.unknown !== null), "a requested document that committed before load must never be marked unknown");
+  await monitorPage.close();
+
+  // Phase 3 (#114): the workspace fills the remaining viewport with the host details closed, open, closed and open
   // again, at a wide and a narrow viewport. Geometry is measured in the browser, not read from CSS.
   report.layout = {};
   for (const [label, viewport] of [["wide", { width: 1280, height: 900 }], ["narrow", { width: 390, height: 700 }]]) {

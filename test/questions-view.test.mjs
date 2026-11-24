@@ -8115,8 +8115,9 @@ const trackedFrame = (view, pathname = "/fixture/worker") => {
 };
 const workspaceControl = (view, id) => view.workspace.querySelector("#" + id);
 // The workspace no longer shows its navigation state. Returning to the workspace without naming a thread is what
-// reconciles a document that committed before load without reloading anything (the pending monitor does the same on its
-// 200 ms tick, which only the real-browser check exercises), so the tests below do that and read the frame's own state.
+// reconciles a document that committed before load without reloading anything. The pending monitor does the same on its
+// 200 ms tick; the unit harness has no window.setTimeout, so that tick is exercised by the real-Chromium check in
+// scripts/verify-workspace-browser.mjs (its monitor phase), and these tests read the frame's own state.
 const reobserveWorkspace = async (view) => { view.href.hash = "#workspace"; await view.refresh(); };
 
 // #109: the host-details area (and the workspace panel) carry none of the removed controls, in any workspace state.
