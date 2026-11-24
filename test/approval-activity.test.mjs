@@ -260,6 +260,32 @@ for (const hadSnapshot of [false, true]) {
   });
 }
 
+test("repeated snapshot-required gaps back off to 30 seconds and an accepted snapshot resets recovery", async t => {
+  const { start, openSocket, sockets } = watcherSocketFixture(t);
+  const gap = { _tag: "Chunk", requestId: "1", values: [{ kind: "snapshot-required" }] };
+  start();
+  let socket = await openSocket();
+  async function reconnectAfter(delay) {
+    const count = sockets.length;
+    socket.deliver(gap);
+    assert.equal(socket.closed, true);
+    await settle();
+    if (delay > 0) {
+      t.mock.timers.tick(delay - 1);
+      await settle();
+      assert.equal(sockets.length, count, `reconnect must wait the full ${delay} ms`);
+    }
+    t.mock.timers.tick(1);
+    socket = await openSocket();
+    assert.equal(sockets.length, count + 1);
+  }
+
+  for (const delay of [0, 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]) await reconnectAfter(delay);
+  socket.deliver(shellFrame());
+  await reconnectAfter(0);
+  await reconnectAfter(1000);
+});
+
 for (const kind of ["thread.updated", "thread.removed"]) {
   test(`archive ${kind} clears its pending hint before any queued projection read`, async t => {
     const { start, openSocket, sends, reads, state } = watcherSocketFixture(t);
