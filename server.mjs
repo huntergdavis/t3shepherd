@@ -185,13 +185,16 @@ async function payload(req, limit) {
     fail(400, "Invalid JSON.");
   }
 }
+const SHELL_READ_TIMEOUT_MS = 30000;
 async function readT3Shell(cookie, environmentId, threadId) {
   const requests = [
     ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
     { tag: "orchestration.subscribeShell", payload: {}, snapshot: true },
   ];
   try {
-    const results = await t3SocketRequests(t3, cookie, environmentId, requests);
+    // The full shell snapshot is ~1.9 MB and took 9–13 s under host load on
+    // 2026-11-23, past the 8 s default; match the watcher's 30 s shell budget (#79).
+    const results = await t3SocketRequests(t3, cookie, environmentId, requests, { timeoutMs: SHELL_READ_TIMEOUT_MS });
     return { projection: threadId ? results[0] : null, shell: results.at(-1) };
   } catch (error) {
     fail(503, error.message);
