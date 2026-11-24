@@ -4,7 +4,7 @@ import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, wr
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  createHostMonitor, MAX_TOP_LEVEL, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanInWorker, scanTopLevel, STALE_AFTER_MS,
+  createHostMonitor, MAX_TOP_LEVEL, RETAIN_SCANS, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanInWorker, scanTopLevel, STALE_AFTER_MS,
   TMP_FIRST_SCAN_DELAY_MS, TMP_SCAN_INTERVAL_MS, TMP_STALE_AFTER_MS,
 } from "../lib/host-monitor.mjs";
 
@@ -488,13 +488,14 @@ test("a directory that shrinks but stays larger than one scan's allowance keeps 
 
 test("a walk the global budget cut short never replaces a bigger earlier sample, and the older value keeps its true age", async () => {
   const layout = { Z: 8, X: Object.fromEntries(Array.from({ length: 50 }, (_, i) => ["f" + i, 8])) };
-  const previous = new Map([["Z", { bytes: 4096, scan: 0, lowerBound: false, sampled: 1 }], ["X", { bytes: 99_999, scan: 1, lowerBound: true, sampled: 10 }]]);
+  const previous = new Map([["Z", { bytes: 4096, scan: 0, lowerBound: false, sampled: 1 }], ["X", { bytes: 99_999, scan: 1, lowerBound: true, sampled: 10, cut: "cap" }]]);
   const result = await scanTopLevel("/r", { ops: fake(layout), previous, generation: 2, maxEntries: 3, entryShare: 1 });
   const x = result.memory.get("X");
   assert.deepEqual([x.bytes, x.scan, x.lowerBound, x.sampled], [99_999, 1, true, 10]);
   assert.equal(result.entries.find((e) => e.name === "X").scansAgo, 1, "its last real measurement was one scan ago");
-  // A cut-short sample that looked at no fewer entries does replace it.
-  const fresh = await scanTopLevel("/r", { ops: fake(layout), previous: new Map([["X", { bytes: 99_999, scan: 1, lowerBound: true, sampled: 2 }]]), generation: 2, maxEntries: 5, entryShare: 1 });
+  // A sample that stopped at the entry cap having looked at no fewer entries IS comparable and does replace it.
+  const alone = { X: layout.X };
+  const fresh = await scanTopLevel("/r", { ops: fake(alone), previous: new Map([["X", { bytes: 99_999, scan: 1, lowerBound: true, sampled: 2, cut: "cap" }]]), generation: 2, maxEntries: 5, entryShare: 1 });
   assert.equal(fresh.memory.get("X").scan, 2);
 });
 
@@ -535,4 +536,127 @@ test("a directory listing past the cap is cut, said so, and the cap bounds what 
   assert.equal(result.partial, true);
   assert.equal(result.topLevelTotal, MAX_TOP_LEVEL);
   assert.ok(result.memory.size <= MAX_TOP_LEVEL);
+});
+
+// --- A complete sample must not outlive a rewritten directory, and kept values must not starve the rest ---
+const sizedDirs = (dirs) => ({
+  lstat(p) { const parts = p.split("/"); const d = p === "/r" || parts.length === 3; return { dev: 1, ino: 0, nlink: 1, blocks: d ? 8 : dirs[parts[2]].blocks, directory: d, link: false }; },
+  *readdir(p) { if (p === "/r") { yield* Object.keys(dirs); return; } for (let i = 0; i < dirs[p.slice(3)].n; i++) yield "f" + i; },
+});
+const GiB = 2 ** 30, MiB = 2 ** 20;
+
+test("a directory measured complete at 30,000 x 1 MiB and rewritten as 60,000 x 4 KiB no longer reports the old 29 GiB", async t => {
+  const dirs = { cache: { n: 30_000, blocks: 2048 }, a: { n: 10, blocks: 8 }, b: { n: 10, blocks: 8 } };
+  let clock = 0;
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r",
+    scan: (root, options) => scanTopLevel(root, { ...options, ops: sizedDirs(dirs), now: () => (clock += 0.00001) }) });
+  await monitor.scanTmp();
+  const before = monitor.snapshot().tmpTop.entries.find((e) => e.name === "cache");
+  assert.deepEqual([before.lowerBound, before.bytes > 29 * GiB], [false, true], "measured complete at ~29.3 GiB");
+  dirs.cache = { n: 60_000, blocks: 8 }; // now ~234 MiB, and larger than one scan reads (37,500 entries)
+  for (let scan = 2; scan <= 6; scan++) {
+    await monitor.scanTmp();
+    const cache = monitor.snapshot().tmpTop.entries.find((e) => e.name === "cache");
+    assert.ok(cache.bytes < GiB, `scan ${scan}: ${(cache.bytes / MiB).toFixed(1)} MiB, not the stale 29 GiB`);
+    assert.deepEqual([cache.lowerBound, cache.scansAgo], [true, 0], `scan ${scan}: an up-to-date 'at least'`);
+  }
+});
+
+test("entries whose value was kept do not crowd the rest out of every scan", async t => {
+  const dirs = {};
+  for (const name of ["big1", "big2", "big3", "big4"]) dirs[name] = { n: 30_000, blocks: 2048 };
+  for (let i = 0; i < 40; i++) dirs["s" + i] = { n: 100, blocks: 8 };
+  let clock = 0, memory;
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r",
+    scan: async (root, options) => { const result = await scanTopLevel(root, { ...options, ops: sizedDirs(dirs), now: () => (clock += 0.00001) }); memory = result.memory; return result; } });
+  for (let scan = 1; scan <= 12; scan++) {
+    if (scan === 3) for (const name of ["big1", "big2", "big3", "big4"]) dirs[name] = { n: 60_000, blocks: 8 }; // each now exceeds one scan's allowance
+    await monitor.scanTmp();
+    const idle = Math.max(...[...memory.values()].map((value) => scan - value.attempted));
+    assert.ok(idle <= 1, `scan ${scan}: every entry was walked within the last two scans (worst idle ${idle})`);
+    const smalls = [...memory].filter(([name]) => name.startsWith("s")).map(([, value]) => value.bytes);
+    assert.ok(smalls.every((bytes) => bytes === 101 * 4096), "the small directories are measured completely each time they are reached");
+  }
+});
+
+test("the comparable-sample rule: a no-smaller entry-cap walk replaces a complete one that found more bytes; a budget-cut one is kept, aged", async () => {
+  const layout = { X: Object.fromEntries(Array.from({ length: 50 }, (_, i) => ["f" + i, 1])) };
+  const complete = { bytes: 10_000_000, scan: 3, attempted: 3, lowerBound: false, sampled: 20 };
+  // Allowance of 30 entries (the cap) >= the 20 the complete sample looked at, but it finds far fewer bytes: the directory changed.
+  const changed = await scanTopLevel("/r", { ops: fake(layout), previous: new Map([["X", complete]]), generation: 5, maxEntries: 120, entryShare: 0.25 });
+  assert.deepEqual([changed.memory.get("X").lowerBound, changed.memory.get("X").scan, changed.memory.get("X").cut, changed.memory.get("X").bytes < 10_000_000], [true, 5, "cap", true]);
+  // Only 10 entries of budget left when X is reached (fewer than the 20 behind the old sample): not comparable, kept, aged.
+  const withZ = { Z: 8, ...layout };
+  const cut = await scanTopLevel("/r", { ops: fake(withZ), previous: new Map([["X", complete], ["Z", { bytes: 4096, scan: 0, attempted: 0, lowerBound: false, sampled: 1 }]]),
+    generation: 5, maxEntries: 11, entryShare: 1 });
+  const kept = cut.memory.get("X");
+  assert.deepEqual([kept.bytes, kept.scan, kept.sampled, kept.attempted], [10_000_000, 3, 20, 5], "the value and its age stay; only the attempt is recorded");
+  assert.equal(cut.entries.find((e) => e.name === "X").scansAgo, 2);
+});
+
+// A fake clock where each lstat costs `perOp` ms, so the per-entry TIME share (25% of maxMs), not the entry cap, ends the walk.
+const timedScan = (files, clockBox, previous, generation) => scanTopLevel("/r", {
+  previous, generation, maxMs: 1000, maxEntries: 1_000_000, sliceMs: 1e12, now: () => clockBox.t,
+  ops: { lstat(p) { clockBox.t += clockBox.perOp; return { dev: 1, ino: 0, nlink: 1, blocks: 8, directory: p === "/r" || p.split("/").length === 3, link: false }; },
+    *readdir(p) { if (p === "/r") { yield "big"; return; } for (let i = 0; i < files; i++) yield "f" + i; } },
+});
+
+test("time-cut samples are not comparable by entry count: a higher-latency sample is kept for RETAIN_SCANS scans, then replaces it", async () => {
+  const box = { t: 0, perOp: 0.5 };
+  let memory = new Map();
+  const first = await timedScan(100_000, box, memory, 1);
+  memory = first.memory;
+  const fast = memory.get("big");
+  assert.equal(fast.cut, "time", "the per-entry time share, not the entry cap, ended the walk");
+  assert.ok(fast.sampled > 400 && fast.sampled <= 500, `about 250 ms / 0.5 ms entries (${fast.sampled})`);
+  box.perOp = 2; // the disk gets four times slower: the same time share now reads a quarter of the entries
+  const seen = [];
+  for (let generation = 2; generation <= 6; generation++) {
+    const result = await timedScan(100_000, box, memory, generation);
+    memory = result.memory;
+    const value = memory.get("big");
+    seen.push([generation, value.scan, result.entries[0].scansAgo, value.attempted === generation]);
+  }
+  assert.deepEqual(seen.map(([, , age]) => age), [1, 2, 0, 0, 0],
+    `kept at ages 1 and 2 (< RETAIN_SCANS=${RETAIN_SCANS}), replaced at age 3, then refreshed every scan: ${JSON.stringify(seen)}`);
+  assert.ok(seen.every(([, , , attempted]) => attempted), "the attempt is recorded every scan even when the value is kept");
+  assert.ok(memory.get("big").sampled < fast.sampled, "the new value comes from the slower, smaller sample");
+});
+
+test("rotation follows when an entry was last walked, not when its value last changed", async () => {
+  const layout = { X: 8, Y: 8 };
+  const previous = new Map([
+    ["X", { bytes: 4096, scan: 1, attempted: 5, lowerBound: false, sampled: 1 }], // value is old, but it was walked last scan
+    ["Y", { bytes: 4096, scan: 3, attempted: 3, lowerBound: false, sampled: 1 }], // value is newer, walked longer ago
+  ]);
+  const result = await scanTopLevel("/r", { ops: fake(layout), previous, generation: 6, maxEntries: 2, entryShare: 1 });
+  assert.equal(result.memory.get("Y").scan, 6, "the entry walked least recently goes first");
+  assert.equal(result.memory.get("X").scan, 6, "then the other, both fit the budget of two");
+  const tight = await scanTopLevel("/r", { ops: fake(layout), previous, generation: 6, maxEntries: 1, entryShare: 1 });
+  assert.deepEqual([tight.memory.get("Y").scan, tight.memory.get("X").scan], [6, 1], "with room for one, the less recently walked Y is measured");
+});
+
+test("time-bound scans rotate through every entry, retained big values included, as latency rises", async t => {
+  const files = {};
+  for (let i = 0; i < 6; i++) files["big" + i] = 100_000;
+  for (let i = 0; i < 40; i++) files["mid" + String(i).padStart(2, "0")] = 300;
+  const box = { t: 0, perOp: 0.1 };
+  let memory;
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r", now: () => box.t,
+    scan: async (root, options) => {
+      const result = await scanTopLevel(root, { ...options, maxMs: 1000, maxEntries: 1_000_000, sliceMs: 1e12, now: () => box.t,
+        ops: { lstat(p) { box.t += box.perOp; return { dev: 1, ino: 0, nlink: 1, blocks: 8, directory: p === "/r" || p.split("/").length === 3, link: false }; },
+          *readdir(p) { if (p === "/r") { yield* Object.keys(files); return; } for (let i = 0; i < files[p.slice(3)]; i++) yield "f" + i; } } });
+      memory = result.memory;
+      return result;
+    } });
+  for (let scan = 1; scan <= 40; scan++) {
+    box.perOp = scan < 8 ? 0.1 : 0.5; // the disk slows down after a few scans; the time share now binds on the big ones
+    await monitor.scanTmp();
+    if (scan < 12) continue;
+    const idle = Math.max(...[...memory.values()].map((value) => scan - value.attempted));
+    assert.ok(idle <= 9, `scan ${scan}: every entry walked within the last ${idle + 1} scans`);
+    assert.ok([...memory.values()].filter((value) => value.cut === "time").length >= 1, "the time share is what binds");
+  }
+  assert.equal(memory.size, 46, "every entry has been measured");
 });
