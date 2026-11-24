@@ -278,6 +278,27 @@ describe("hook command line", () => {
     assert.equal(JSON.parse(leak.stdout).outcome, "cross-project");
   });
 
+  test("merged-from-broker takes the broker's accept line and derives the project from its repo", async () => {
+    const state = freshState();
+    const pr = state.repos[POOL].pulls[0];
+    Object.assign(pr, { state: "closed", merged: true, body: "Closes #1" });
+    const line = extra => JSON.stringify({ ok: true, outcome: "merged", repo: POOL, pr: 20, head: sha("d"), mergeSha: sha("1"), ...extra }) + "\n";
+    const run = (stdin, argv = ["merged-from-broker", "--no-board"]) => runLabelCli(argv, { gh: createFakeGh(state), auditPath, stdin });
+    const ok = await run(line());
+    assert.equal(ok.code, 0);
+    assert.equal(JSON.parse(ok.stdout).project, "poolrad");
+    assert.deepEqual(names(issueOf(state, POOL, 1)), ["ready-to-deploy"]);
+    assert.deepEqual(repos(state), [POOL]);
+    assert.equal((await run(line({ outcome: "already-merged" }))).code, 0);
+    for (const bad of [line({ ok: false, outcome: "checks-pending" }), line({ outcome: "verdict-recorded" }), line({ repo: "huntergdavis/LookingGlassNX" }),
+      line({ repo: "other/repo" }), line({ pr: "20; rm" }), "not json", ""]) {
+      const r = await run(bad);
+      assert.equal(r.code, 2, bad);
+      assert.equal(JSON.parse(r.stdout).outcome, "invalid-arguments");
+    }
+    assert.equal((await run(line(), ["merged-from-broker", "--project", "t3shepherd"])).code, 2, "the project cannot be overridden");
+  });
+
   test("scripts/status-label.mjs runs end to end with a stand-in gh", async () => {
     const stateFile = join(dir, "e2e.json");
     writeFileSync(stateFile, JSON.stringify(freshState()));

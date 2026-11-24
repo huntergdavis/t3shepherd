@@ -127,15 +127,16 @@ describe("pull requests", () => {
   test("broker verdicts are read for this repo and head only, when the store exists", () => {
     const path = join(dir, "broker.db");
     const db = new DatabaseSync(path);
-    db.exec("CREATE TABLE verdicts (id INTEGER PRIMARY KEY, repo TEXT, pr INTEGER, head TEXT, reviewer_key TEXT, verdict TEXT)");
+    db.exec("CREATE TABLE verdicts (id INTEGER PRIMARY KEY, repo TEXT, pr INTEGER, head TEXT, reviewer_key TEXT, verdict TEXT, blocking INTEGER NOT NULL DEFAULT 1)");
     const add = (repo, pr, head, key, verdict) => db.prepare("INSERT INTO verdicts (repo, pr, head, reviewer_key, verdict) VALUES (?,?,?,?,?)").run(repo, pr, head, key, verdict);
     add(PROJECTS.t3shepherd.repo, 10, "h1", "a", "PASS"); add(PROJECTS.t3shepherd.repo, 10, "h1", "b", "PASS");
     add(PROJECTS.t3shepherd.repo, 10, "h1", "b", "HOLD");        // latest per reviewer wins
     add(PROJECTS.t3shepherd.repo, 10, "h0", "c", "PASS");        // other head
     add(PROJECTS.poolrad.repo, 10, "h1", "d", "PASS");           // other repo, same PR number
+    db.prepare("INSERT INTO verdicts (repo, pr, head, reviewer_key, verdict, blocking) VALUES (?,?,?,?,?,0)").run(PROJECTS.t3shepherd.repo, 10, "h1", "e", "HOLD");
     db.close();
     const read = brokerVerdictReader(PROJECTS.t3shepherd, { dbPath: path });
-    assert.deepEqual(read(10, "h1"), { pass: 1, hold: 1 });
+    assert.deepEqual(read(10, "h1"), { pass: 1, hold: 1, nonBlockingHold: 1 });
     assert.equal(brokerVerdictReader(PROJECTS.t3shepherd, { dbPath: join(dir, "missing.db") })(10, "h1"), null);
     const bad = join(dir, "bad.db");
     new DatabaseSync(bad).exec("CREATE TABLE verdicts (x)");

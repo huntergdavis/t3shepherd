@@ -55,6 +55,7 @@ it uses and reports `T3 schema changed` rather than guessing.
 ```
 scripts/status-label.mjs assign   --project P --issue N --state in-progress|in-review
 scripts/status-label.mjs merged   --project P --pr N [--issue N ...]
+scripts/status-label.mjs merged-from-broker [--no-board]      # merge-broker accept output on stdin
 scripts/status-label.mjs deployed --project P (--sha FULL_SHA and/or --issue N ...)
 scripts/status-label.mjs setup-board --project P
 ```
@@ -71,13 +72,15 @@ is authenticated as; each caller sets its own role's `GH_TOKEN`.
 | `merged` | merge broker (#120), after a verified merge | refuses unless the PR is merged; PR and its same-repo closing-keyword issues (`Closes/Fixes/Resolves #N`) get `ready-to-deploy` and lose `in-*`; an issue GitHub closed at merge is reopened until deployed |
 | `deployed` | deploy tool (#123), after a verified deploy | with `--sha`, every merged `ready-to-deploy` PR whose merge commit is contained in that commit (GitHub compare `identical|ahead`) and its linked issues, plus any `--issue`, get `deployed` and lose `ready-to-deploy`/`in-*`; issues are closed |
 
-### Wiring #120 and #123 (not done here)
+### Wiring the merge broker (#120) and deploy tool (#123)
 
-Those PRs are other authors' work and are not on `main`. Each needs one best-effort call after its own success;
-a hook failure must not undo a merge or a deploy:
+Those are other authors' tools, and this change does not edit them. Each needs one best-effort call after its
+own success; a hook failure must not undo a merge or a deploy.
 
-- merge broker, after step 6 (merge verified):
-  `node scripts/status-label.mjs merged --project <key> --pr <N>`
+- merge broker: its `accept` result is already the input. Today, pipe it:
+  `node scripts/merge-broker.mjs accept ... | tee /dev/stderr | node scripts/status-label.mjs merged-from-broker`
+  (`merged-from-broker` takes only a `merged` or `already-merged` result for a registered repo; the project comes
+  from the result's `repo`). The permanent wiring is one call after the broker's merge verification step.
 - deploy tool, after the health checks pass:
   `node scripts/status-label.mjs deployed --project t3shepherd --sha <full-sha> [--issue <N>]`
 
