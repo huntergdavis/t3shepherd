@@ -141,6 +141,7 @@ function temperature() {
   } catch { /* Sensor not exposed to the desk. */ }
   return null;
 }
+// The `free` field carries bavail (blocks a non-root user can use, df's Avail), not bfree; the desk labels it "available".
 function filesystemStats(dir) {
   try {
     const fs = statfsSync(dir);
