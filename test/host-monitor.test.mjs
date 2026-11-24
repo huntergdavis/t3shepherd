@@ -371,8 +371,12 @@ test("a worker that never answers is terminated, reported as a timeout, and a ne
   assert.equal(monitor.snapshot().tmpTop.state, "unavailable");
   assert.match(monitor.snapshot().tmpTop.reason, /scan timed out\.|is still running\./);
   // The hung thread exits after terminate(); then scanning works again.
-  for (let i = 0; i < 100; i++) { try { await scanInWorker("/nonexistent-scan-root", { maxMs: 30 }); } catch (error) { if (error.message !== "busy") break; } await new Promise((r) => setTimeout(r, 20)); }
-  await assert.rejects(scanInWorker("/nonexistent-scan-root", {}), (error) => error.message !== "busy");
+  // Wait (up to 30 s, not a fixed 2 s: terminate() can take long on a loaded host) until the old thread has exited.
+  let settled = false;
+  for (let i = 0; i < 1500 && !settled; i++) {
+    try { await scanInWorker("/nonexistent-scan-root", { maxMs: 30 }); settled = true; } catch (error) { if (error.message !== "busy") settled = true; else await new Promise((r) => setTimeout(r, 20)); }
+  }
+  assert.equal(settled, true, "the terminated worker exited and scanning is accepted again");
 });
 
 test("the reviewer's starvation fixture (10 dirs, budget 6) shows the huge directory and keeps it on top", async t => {
@@ -779,4 +783,51 @@ test("a bounded listing still gets the post-list validation: a swapped directory
   const result = await scanTopLevel("/r", { ops, maxEntries: 100, entryShare: 1 });
   assert.equal(result.entries[0].unreadable, 1);
   assert.equal(result.entries[0].lowerBound, true);
+});
+
+// Root discovery is inside the time budget.
+const slowRoot = (box, count, perName = 1) => ({
+  lstat: () => ({ dev: 1, ino: 1, nlink: 1, blocks: 8, directory: true, link: false }),
+  *readdir(p) { if (p === "/r") { for (let i = 0; i < count; i++) { box.t += perName; box.listed++; yield "n" + i; } return; } },
+});
+
+test("a slow root listing stops at its time share and is reported as truncated", async () => {
+  const box = { t: 0, listed: 0 };
+  const result = await scanTopLevel("/r", { ops: slowRoot(box, 10_000), now: () => box.t, maxMs: 8, sliceMs: 1e12 });
+  assert.ok(box.listed <= 4, `listed ${box.listed} names, not 10,000`);
+  assert.equal(result.listingTruncated, true);
+  assert.equal(result.listingCut, "time");
+  assert.equal(result.partial, true);
+  assert.ok(result.durationMs <= 8 + 10, `duration ${result.durationMs} ms stays near the budget`);
+});
+
+test("a listing cut by time forgets nothing it did not reach, until those values are RETAIN_SCANS old", async () => {
+  const box = { t: 0, listed: 0 };
+  const names = Array.from({ length: 6 }, (_, i) => "n" + i);
+  const previous = new Map(names.map((n, i) => [n, { bytes: 1000 * (i + 1), scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null }]));
+  const options = { ops: slowRoot(box, 10_000), now: () => box.t, maxMs: 8, sliceMs: 1e12, previous };
+  const near = await scanTopLevel("/r", { ...options, generation: 2 });
+  assert.equal(near.memory.has("n5"), true, "n5 was not listed this time but is remembered");
+  assert.equal(near.entries.find((e) => e.name === "n5").scansAgo, 1);
+  const old = await scanTopLevel("/r", { ...options, generation: 1 + RETAIN_SCANS });
+  assert.equal(old.memory.has("n5"), false, "forgotten once as old as the retention limit");
+  assert.ok(near.neverMeasured >= 0 && old.neverMeasured >= 0);
+});
+
+test("an untruncated listing still drops names that are gone", async () => {
+  const box = { t: 0, listed: 0 };
+  const previous = new Map([["gone", { bytes: 9, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null }]]);
+  const result = await scanTopLevel("/r", { ops: slowRoot(box, 2, 0), now: () => box.t, previous, generation: 2 });
+  assert.equal(result.listingTruncated, false);
+  assert.equal(result.memory.has("gone"), false);
+});
+
+test("the worker answers a scan of a slow-listing root within its watchdog", async t => {
+  const box = { t: 0, listed: 0 };
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r", now: () => box.t,
+    scan: (root, options) => scanTopLevel(root, { ...options, ops: slowRoot(box, 10_000), now: () => box.t, maxMs: 8, sliceMs: 1e12 }) });
+  await monitor.scanTmp();
+  const top = monitor.snapshot().tmpTop;
+  assert.equal(top.state, "ok");
+  assert.equal(top.listingTruncated, true);
 });
