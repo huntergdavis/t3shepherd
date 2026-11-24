@@ -742,3 +742,41 @@ test("a capped walk that also hit an unreadable part is not comparable with an e
   assert.equal(result.entries[0].bytes, 50 * 2 ** 20);
   assert.equal(result.entries[0].scansAgo, 1);
 });
+
+// Pending traversal is bounded by the remaining allowance, not by the size of the listing.
+const wideOps = (counts) => ({
+  names: 0,
+  lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r" || p.split("/").length <= 3, link: false }),
+  *readdir(p) {
+    if (p === "/r") { yield "d"; return; }
+    for (let i = 0; i < counts; i++) { this.names++; yield "f" + i; }
+  },
+});
+
+test("a 10,000-name nested listing under maxEntries=4 holds only the allowance and reports the cap", async () => {
+  const ops = wideOps(10_000);
+  const result = await scanTopLevel("/r", { ops, maxEntries: 4, entryShare: 1 });
+  assert.ok(ops.names <= 5, `read ${ops.names} names, not 10,000`);
+  assert.equal(result.scanned, 4);
+  assert.equal(result.partial, true);
+  assert.equal(result.memory.get("d").cut, "cap");
+  assert.equal(result.memory.get("d").lowerBound, true);
+  assert.equal(result.entries[0].lowerBound, true);
+});
+
+test("an exact-fit listing is complete, and the global budget is named when it binds", async () => {
+  const fit = await scanTopLevel("/r", { ops: wideOps(3), maxEntries: 4, entryShare: 1 });
+  assert.equal(fit.memory.get("d").lowerBound, false, "1 directory + 3 names = 4 entries, nothing dropped");
+  const tight = await scanTopLevel("/r", { ops: wideOps(50), maxEntries: 4, entryShare: 10 });
+  assert.equal(tight.memory.get("d").cut, "budget");
+});
+
+test("a bounded listing still gets the post-list validation: a swapped directory is dropped as unreadable", async () => {
+  const ops = wideOps(10);
+  let n = 0;
+  const lstat = ops.lstat;
+  ops.lstat = (p) => ({ ...lstat(p), ino: p === "/r/d" && ++n > 1 ? "other" : p });
+  const result = await scanTopLevel("/r", { ops, maxEntries: 100, entryShare: 1 });
+  assert.equal(result.entries[0].unreadable, 1);
+  assert.equal(result.entries[0].lowerBound, true);
+});
