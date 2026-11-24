@@ -9071,9 +9071,9 @@ for (const route of retiredNavRoutes) {
     await settle();
     const tabs = view.nav.querySelectorAll("a");
     assert.deepEqual(tabs.map((tab) => tab.href), ["#projects", "#workspace", "#play"], "exactly Projects, Workspace and Play");
-    assert.ok(!view.nav.textContent.includes("Questions"), "no Questions label in the navigation: " + view.nav.textContent);
-    assert.doesNotMatch(view.nav.textContent, /\(\d|…|\+\)/, "no count badge in the navigation");
-    assert.ok(!tabs.some((tab) => tab.textContent.includes("Questions")));
+    // The fake DOM's textContent does not aggregate children, so the anchors are read one by one: a badge or any other
+    // suffix on any tab would change its exact label.
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ["Projects", "Workspace", "Play"], "exact tab labels, no badge on any tab");
   });
 }
 
