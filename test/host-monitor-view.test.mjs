@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { describeHostMonitor } from "../public/host-monitor.js";
+import { createHostMonitor } from "../lib/host-monitor.mjs";
 
 const base = (over = {}) => ({
   now: 1_700_000_100_000, intervalMs: 30_000,
@@ -86,7 +87,8 @@ test("an unbounded RAM-backed root says it has no size limit and never claims 0 
 test("without a known free figure the line shows what is available and no occupancy percentage", () => {
   const monitor = base();
   monitor.space = { ...monitor.space, roots: [{ path: "/", total: 100 * 4096, free: null, available: 15 * 4096, ramBacked: false, fsType: null }] };
-  assert.deepEqual(find(describeHostMonitor(monitor, { receivedAt: 1000, now: 1000 }), "Free space").lines, ["/: 60.0 KiB available of 400.0 KiB"]);
+  assert.deepEqual(find(describeHostMonitor(monitor, { receivedAt: 1000, now: 1000 }), "Free space").lines,
+    ["/: 60.0 KiB available of 400.0 KiB · used unknown (no free-block count reported)"]);
 });
 
 test("the wall clock is used as well as the monotonic one: a sleep, which only the wall clock sees, makes a reading stale", () => {
@@ -97,4 +99,49 @@ test("the wall clock is used as well as the monotonic one: a sleep, which only t
   assert.equal(find(describeHostMonitor(monitor, { ...fresh, now: 1000 + 91_000, nowWall: 5_000_000 - 300_000 }), "Pressure (PSI)").status, "stale", "a backward wall step does not freeze the monotonic age");
   assert.equal(find(describeHostMonitor(monitor, { ...fresh, nowWall: 5_000_000 + 80_000 }), "Pressure (PSI)").status, "ok", "boundary: 80 s of the 90 s bound after a 10 s old sample");
   assert.equal(find(describeHostMonitor(monitor, { ...fresh, nowWall: 5_000_000 + 80_001 }), "Pressure (PSI)").status, "stale");
+});
+
+// End to end: the real monitor (lib) feeds the page model (public), with injected /proc, statfs and clocks, so every
+// case below is deterministic and never touches the host's real files or sleep state.
+const EXT4 = 0xef53, TMPFS = 0x01021994;
+const psi = (avg10) => `some avg10=${avg10} avg60=0.80 avg300=0.00 total=1\n`;
+const fakeProc = (path) => {
+  if (["/proc/pressure/cpu", "/proc/pressure/memory", "/proc/pressure/io"].includes(path)) return psi("1.50");
+  if (path === "/proc/loadavg") return "0.52 0.58 0.59 1/1234 5678\n";
+  throw Object.assign(new Error("missing"), { code: "ENOENT" });
+};
+
+test("end to end: a filesystem without bfree reports used as unknown, with available from bavail and no estimated percentage", () => {
+  const wall = 1_700_000_000_000;
+  const monitor = createHostMonitor({ readText: fakeProc, cpuCount: () => 8, now: () => wall, monotonic: () => 1_000,
+    statfs: (path) => path === "/" ? { type: EXT4, blocks: 100, bsize: 4096, bavail: 15 }
+      : { type: TMPFS, blocks: 100, bsize: 4096, bfree: 20, bavail: 15 } });
+  monitor.sample();
+  const lines = find(describeHostMonitor(monitor.snapshot(), { receivedAt: 1000, now: 1000, receivedWall: wall, nowWall: wall }), "Free space").lines;
+  assert.equal(lines[0], "/: 60.0 KiB available of 400.0 KiB · used unknown (no free-block count reported)");
+  assert.equal(lines[1], "/tmp (RAM-backed tmpfs): 60.0 KiB available of 400.0 KiB · 80% occupied", "a reported bfree still gives used space");
+  assert.ok(!/%/.test(lines[0]), "no occupancy percentage is estimated from bavail");
+});
+
+test("end to end: a reading taken before a suspend is stale on wake, and the next sample after wake is fresh", () => {
+  let wall = 1_700_000_000_000, mono = 1_000;
+  const monitor = createHostMonitor({ readText: fakeProc, cpuCount: () => 8, now: () => wall, monotonic: () => mono,
+    statfs: () => ({ type: EXT4, blocks: 100, bsize: 4096, bfree: 20, bavail: 15 }) });
+  monitor.sample();
+  const received = { receivedAt: mono, receivedWall: wall };
+  const pressureStatus = (shown, clocks) => find(describeHostMonitor(shown, { ...received, now: mono, nowWall: wall, ...clocks }), "Pressure (PSI)").status;
+  const beforeSuspend = monitor.snapshot();
+  mono += 10_000; wall += 10_000;
+  assert.equal(pressureStatus(beforeSuspend), "ok", "ten seconds later: fresh");
+  // Suspend: the monotonic clock pauses, the wall clock keeps running for six hours.
+  wall += 6 * 3_600_000;
+  assert.equal(monitor.snapshot().pressure.stale, true, "the server marks the pre-suspend reading stale on wake");
+  assert.equal(pressureStatus(beforeSuspend), "stale", "and so does the page, which receives the same snapshot");
+  assert.equal(pressureStatus(beforeSuspend, { receivedWall: undefined, nowWall: undefined }), "ok",
+    "without wall readings the page clock cannot see a sleep: the app always supplies them");
+  // The page receives the post-wake snapshot now, so its receipt is recorded now.
+  monitor.sample();
+  const afterWake = { receivedAt: mono, receivedWall: wall };
+  assert.equal(find(describeHostMonitor(monitor.snapshot(), { ...afterWake, now: mono, nowWall: wall }), "Pressure (PSI)").status, "ok",
+    "the first sample after wake is fresh again");
 });

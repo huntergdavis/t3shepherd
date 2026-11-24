@@ -41,7 +41,7 @@ function section(title, raw, monitor, clocks, lines) {
   };
 }
 
-export function describeHostMonitor(monitor, { receivedAt = performance.now(), now = performance.now(), receivedWall, nowWall } = {}) {
+export function describeHostMonitor(monitor, { receivedAt = performance.now(), now = performance.now(), receivedWall, nowWall = Date.now() } = {}) {
   const clocks = { receivedAt, now, receivedWall, nowWall };
   if (!monitor || typeof monitor !== "object") {
     return [{ title: "Host pressure and space", status: "unavailable", source: null, sampledAt: null,
@@ -60,12 +60,12 @@ export function describeHostMonitor(monitor, { receivedAt = performance.now(), n
     section("Free space", monitor.space, monitor, clocks, (s) => [
       ...s.roots.map((r) => {
         if (r.unbounded) return `${r.path} (RAM-backed ${r.fsType}): no size limit, bounded only by RAM (no figure reported)`;
-        // Occupied is total minus every free block; "available" is what a non-root user can still use (reserved
-        // blocks are free but not available), so the two figures can differ and are labelled apart.
+        // Used is total minus every free block (bfree). "available" is what a non-root user can still use (bavail);
+        // reserved blocks are free but not available, so the two can differ and are labelled apart. Without a free
+        // count, used space is reported as unknown: it is never estimated from the available figure.
         const occupied = r.total > 0 && Number.isFinite(r.free) ? Math.round(100 * (r.total - r.free) / r.total) : null;
-        const available = Number.isFinite(r.available) ? r.available : r.free;
-        return `${r.path}${r.ramBacked ? ` (RAM-backed ${r.fsType})` : ""}: ${size(available)} available of ${size(r.total)}` +
-          (occupied === null ? "" : ` · ${occupied}% occupied`);
+        const used = occupied === null ? "used unknown (no free-block count reported)" : `${occupied}% occupied`;
+        return `${r.path}${r.ramBacked ? ` (RAM-backed ${r.fsType})` : ""}: ${size(r.available)} available of ${size(r.total)} · ${used}`;
       }),
       ...(s.problems ?? []),
     ]),
