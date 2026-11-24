@@ -1,0 +1,320 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { t3SocketFailureKind } from "./lib/t3-socket.mjs";
+import { candidateStore } from "./completion-candidates.mjs";
+import { isWorkerRole } from "./public/team-roles.js";
+import { confirmationSequence } from "./public/confirmation.js";
+
+const linkPart = value => typeof value === "string" && /^[\w-]{1,128}$/.test(value);
+const id = value => typeof value === "string" && value.length > 0 && value.length <= 512 &&
+  value.isWellFormed() && !/[\u0000-\u001f\u007f]/.test(value);
+const active = item => item && !item.archivedAt && !item.deletedAt;
+const byId = (items, value) => items?.filter(item => item.id === value) ?? [];
+const sequence = value => Number.isSafeInteger(value) && value >= 0;
+const observationRetryMs = [100, 500, 2000];
+const observationLifetimeMs = 10_000;
+const observationLimit = 256;
+
+function destination(roles, project, source) {
+  const workers = roles.filter(role => role.thread === source);
+  const coordinators = roles.filter(role => role.project === project && role.role.toLowerCase() === "coordinator");
+  if (workers.length !== 1 || workers[0].project !== project || !isWorkerRole(workers[0].role) ||
+      coordinators.length !== 1) return null;
+  const [{ thread }] = coordinators;
+  return linkPart(thread) && thread !== source && roles.filter(role => role.thread === thread).length === 1
+    ? thread : null;
+}
+
+function resultPointer(projection, { project, source, run }) {
+  if (!active(projection?.thread) || projection.thread.id !== source || projection.thread.projectId !== project)
+    return null;
+  const runs = byId(projection.runs, run);
+  if (runs.length !== 1 || runs[0].threadId !== source || runs[0].status !== "completed" ||
+      !runs[0].completedAt || runs[0].delegatedTaskId) return null;
+  const messages = (projection.messages ?? []).filter(message =>
+    message.threadId === source && message.runId === run && message.role === "assistant" &&
+    message.streaming === false && id(message.id) && typeof message.text === "string" &&
+    message.text.trim() && Number.isFinite(Date.parse(message.createdAt)));
+  messages.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt) ||
+    (a.id < b.id ? -1 : Number(a.id > b.id)));
+  return messages[0]?.id ?? null;
+}
+
+const projection = threadId => ({ tag: "orchestration.getThreadProjection", payload: { threadId } });
+const messageText = (item, result) => [
+  "A registered lane run completed. Inspect its result before deciding whether the assignment is complete.",
+  "Project ID " + JSON.stringify(item.project),
+  "Lane " + `t3-thread://v2/${item.environment}/${item.source}`,
+  "Run ID " + JSON.stringify(item.run),
+  "Result message ID " + JSON.stringify(result),
+].join("\n");
+
+export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles, log = console.error }) {
+  if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
+    throw new Error("Completion wake requires an exact environment and project scope.");
+  const store = candidateStore(db);
+  // Only candidates produced by this watcher can enter this delivery path.
+  db.exec(`CREATE TABLE IF NOT EXISTS completion_shell_observations (
+    command_id TEXT PRIMARY KEY,
+    result_message TEXT
+  )`);
+  const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
+  const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
+  const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
+  const list = db.prepare(`SELECT c.*, c.rowid AS observation_order
+    FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
+    WHERE c.environment = ? AND c.validated = 1 AND c.status IN ('pending', 'uncertain')
+      AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
+
+  const projects = new Map(), threads = new Map(), queue = new Set(), staged = new Map();
+  let lastSequence = null, controller = new AbortController(), flight, retryTimer;
+
+  function reset() {
+    controller.abort();
+    controller = new AbortController();
+    lastSequence = null;
+    projects.clear();
+    threads.clear();
+    queue.clear();
+  }
+  function bound(item, signal) {
+    return !signal.aborted && lastSequence !== null && allowedProjects.has(item.project) &&
+      active(projects.get(item.project)) && [item.source, item.coordinator].every(thread => {
+        const entry = threads.get(thread);
+        return active(entry) && entry.projectId === item.project;
+      });
+  }
+
+  function stageCompletion(thread) {
+    if (!allowedProjects.has(thread.projectId) || !active(projects.get(thread.projectId)) ||
+        thread.delegatedFrom || thread.lineage?.relationshipToParent === "subagent" || thread.lineage?.sideChat || thread.latestRunBackgroundWake ||
+        !linkPart(thread.id) || !id(thread.latestRunId)) return;
+    const key = JSON.stringify([thread.projectId, thread.id, thread.latestRunId]);
+    if (staged.has(key)) return;
+    if (staged.size >= observationLimit) {
+      log("Completion wake observation buffer full; observation not retained.");
+      return;
+    }
+    const item = { environment, project: thread.projectId, source: thread.id, run: thread.latestRunId, status: "completed" };
+    staged.set(key, { item, expires: performance.now() + observationLifetimeMs, retries: 0, coordinator: null });
+  }
+
+  function saveCompletion(observed) {
+    const { item } = observed;
+    const source = threads.get(item.source);
+    if (!active(projects.get(item.project)) || !active(source) || source.projectId !== item.project) return;
+    const recipient = destination(readRoles(environment), item.project, item.source);
+    if (!recipient || (observed.coordinator && observed.coordinator !== recipient) ||
+        !active(threads.get(recipient)) || threads.get(recipient).projectId !== item.project) return;
+    observed.coordinator = recipient;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const candidate = store.observe(item, { ...item, coordinator: recipient });
+      if (candidate) observe.run(candidate.command_id);
+      db.exec("COMMIT");
+      if (candidate) queue.add(item.source);
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* preserve the original database error */ }
+      throw error;
+    }
+  }
+
+  // Keep the immutable transition in FIFO order until it is durably written.
+  // A full snapshot replaces the routing hint, but it cannot replace the observation.
+  function persistStaged() {
+    if (lastSequence === null || retryTimer !== undefined) return;
+    for (const [key, observed] of staged) {
+      if (performance.now() < observed.expires) {
+        try {
+          saveCompletion(observed);
+          staged.delete(key);
+          continue;
+        } catch {
+          const wait = observationRetryMs[observed.retries++];
+          if (wait !== undefined) {
+            if (observed.retries === 1) log("Completion wake observation unavailable; retrying.");
+            retryTimer = setTimeout(() => {
+              retryTimer = undefined;
+              persistStaged();
+              void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+            }, wait);
+            return;
+          }
+        }
+      }
+      staged.delete(key);
+      log("Completion wake observation retry budget exhausted; no dispatch.");
+    }
+  }
+
+  async function examine(item, signal) {
+    if (!bound(item, signal) || destination(readRoles(environment), item.project, item.source) !== item.coordinator) return;
+    let result = getResult.get(item.command_id)?.result_message;
+    const recipient = {
+      ...projection(item.coordinator),
+      validate(view) {
+        if (!active(view?.thread) || view.thread.id !== item.coordinator || view.thread.projectId !== item.project)
+          throw new Error("Completion recipient changed.");
+      },
+    };
+    if (item.status === "uncertain") {
+      if (!result) return;
+      const [view] = await exchange(environment, [recipient], signal);
+      const [message, extra] = byId(view.messages, item.command_id);
+      if (bound(item, signal) && destination(readRoles(environment), item.project, item.source) === item.coordinator &&
+          message && !extra && message.threadId === item.coordinator && message.role === "user" &&
+          message.text === messageText(item, result)) store.resolve(item, "accepted");
+      return;
+    }
+
+    const source = {
+      ...projection(item.source),
+      validate(view) {
+        const verified = resultPointer(view, item);
+        if (!verified) throw new Error("Completion result unavailable.");
+        setResult.run(verified, item.command_id);
+        result = getResult.get(item.command_id)?.result_message;
+        if (result !== verified) throw new Error("Completion result changed.");
+      },
+    };
+    const [, , receipt] = await exchange(environment, [recipient, source, {
+      tag: "orchestration.dispatchCommand",
+      // The source validator establishes and persists the result before this send.
+      get payload() {
+        return {
+          type: "message.dispatch", commandId: item.command_id, messageId: item.command_id,
+          threadId: item.coordinator, text: messageText(item, result),
+          attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "queue_after_active" },
+        };
+      },
+      onSendAttempt() {
+        if (!result || !bound(item, signal) || !withRoles(environment, roles =>
+          destination(roles, item.project, item.source) === item.coordinator && store.claim(item, item)))
+          throw new Error("Completion is no longer eligible for a send.");
+      },
+    }], signal);
+    if (confirmationSequence(receipt) !== null) store.resolve(item, "accepted");
+  }
+
+  async function drain() {
+    while (queue.size) {
+      const keys = [...queue], signal = controller.signal;
+      let rows;
+      try {
+        rows = keys.includes(null) ? list.all(environment, null, null, null)
+          : keys.flatMap(key => list.all(environment, key, key, key));
+      } catch {
+        // Keep the keys for the next shell event or safety scan.
+        log("Completion wake could not read its outbox.");
+        return false;
+      }
+      queue.clear();
+      const unique = new Map(rows.map(row => [row.command_id, row]));
+      for (const item of [...unique.values()].sort((a, b) => a.observation_order - b.observation_order)) {
+        if (signal.aborted) break;
+        try { await examine(item, signal); }
+        catch { if (!signal.aborted) log("Completion wake result unavailable or dispatch unconfirmed."); }
+      }
+    }
+    return true;
+  }
+
+  function drainQueued() {
+    return flight ??= Promise.resolve().then(drain).then(complete => {
+      flight = null;
+      if (complete && queue.size) return drainQueued();
+    }, error => {
+      flight = null;
+      throw error;
+    });
+  }
+
+  return {
+    reset,
+    stop() {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      reset();
+      if (staged.size) log("Completion wake stopped with uncommitted observations.");
+      staged.clear();
+    },
+    idle: () => flight,
+    recheck() {
+      if (lastSequence !== null) queue.add(null);
+      persistStaged();
+      return drainQueued();
+    },
+    ingest(items) {
+      for (const item of items) {
+        if (item.kind === "snapshot" && !("resolvedRepositoryIdentityRoots" in item)) {
+          reset();
+          lastSequence = item.snapshot.snapshotSequence;
+          if (!sequence(lastSequence)) { reset(); continue; }
+          for (const project of item.snapshot.projects) if (active(project)) projects.set(project.id, project);
+          for (const thread of item.snapshot.threads) if (active(thread)) threads.set(thread.id, thread);
+          queue.add(null);
+        } else if (lastSequence !== null && sequence(item.sequence) && item.sequence >= lastSequence) {
+          lastSequence = item.sequence;
+          if (item.kind === "project.updated" && active(item.project)) projects.set(item.project.id, item.project);
+          if (item.kind === "project.updated" && !active(item.project)) projects.delete(item.project.id);
+          if (item.kind === "project.removed") projects.delete(item.projectId);
+          if (item.kind === "thread.removed") threads.delete(item.threadId);
+          if (item.kind !== "thread.updated") continue;
+          const { thread } = item;
+          const previous = threads.get(thread.id);
+          if (item.location !== "active" || !active(thread)) { threads.delete(thread.id); continue; }
+          threads.set(thread.id, thread);
+          if (previous?.status === "running" && thread.status === "completed" &&
+              previous.latestRunId === thread.latestRunId && previous.projectId === thread.projectId)
+            stageCompletion(thread);
+          if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
+        }
+      }
+      // Intake is synchronous and independent of any held network exchange.
+      persistStaged();
+      return drainQueued();
+    },
+  };
+}
+
+
+export async function followCompletionShell({ wake, subscribe, signal, log = console.error }) {
+  let backoff = 1000;
+  while (!signal.aborted) {
+    const stream = new AbortController();
+    const abort = AbortSignal.any([signal, stream.signal]);
+    let safety;
+    const checkOutbox = promise => {
+      void promise.catch(() => log("Completion wake could not read its outbox."));
+    };
+    try {
+      await subscribe(items => {
+        if (abort.aborted) return;
+        if (items.some(item => item.kind === "snapshot-required")) {
+          wake.reset();
+          stream.abort();
+          log("Completion wake shell coverage interrupted.");
+          return;
+        }
+        if (items.some(item => item.kind === "snapshot" && !("resolvedRepositoryIdentityRoots" in item))) {
+          backoff = 1000;
+          clearInterval(safety);
+          safety = setInterval(() => checkOutbox(wake.recheck()), 10 * 60_000);
+        }
+        // Updates are consumed synchronously before network work begins.
+        // A later removal or reset can still fence a held send.
+        checkOutbox(wake.ingest(items));
+      }, abort);
+    } catch (error) {
+      if (!abort.aborted) log(`Completion wake shell unavailable (${t3SocketFailureKind(error)}).`);
+    } finally {
+      clearInterval(safety);
+      wake.reset();
+    }
+    if (signal.aborted) break;
+    const wait = backoff;
+    backoff = Math.min(backoff * 2, 30_000);
+    await delay(wait, undefined, { signal }).catch(() => {});
+  }
+  wake.stop();
+  await wake.idle();
+}
