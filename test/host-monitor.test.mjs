@@ -882,3 +882,65 @@ test("names deleted while windowed are forgotten once they are older than the cy
   assert.equal((await scanTopLevel("/r", { ...opts, generation: 2, cycleScans: 3 })).memory.has("gone"), true);
   assert.equal((await scanTopLevel("/r", { ...opts, generation: 1 + RETAIN_SCANS + 3, cycleScans: 3 })).memory.has("gone"), false);
 });
+
+// Resumable discovery: a session keeps the directory handle, so progress never depends on re-skipping.
+test("with a session, 100 names at 1 ms each under an 8 ms budget are all measured: the listing resumes, it does not repeat", async t => {
+  const box = { t: 0 };
+  const session = {};
+  const covered = new Set(), cursors = [];
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r", now: () => box.t,
+    scan: async (root, options) => {
+      const result = await scanTopLevel(root, { ...options, session, ops: stableTail(box, 100, 1), now: () => box.t, sliceMs: 1e12, maxMs: 8 });
+      cursors.push(result.listingCursor);
+      for (const [name, value] of result.memory) if (value.scan === options.generation) covered.add(name);
+      return result;
+    } });
+  let wrapped = 0;
+  for (let scan = 1; scan <= 60 && !wrapped; scan++) {
+    await monitor.scanTmp();
+    assert.equal(monitor.snapshot().tmpTop.state, "ok");
+    if (cursors.at(-1) === 0) wrapped = scan;
+  }
+  assert.ok(wrapped > 3, `a cycle needs several windows (wrapped at ${wrapped})`);
+  assert.deepEqual(cursors.slice(0, wrapped - 1), [...cursors.slice(0, wrapped - 1)].sort((a, b) => a - b), "the cursor only moves forward until it wraps");
+  assert.equal(new Set(cursors.slice(0, wrapped - 1)).size, wrapped - 1, "no cursor value repeats (the old 3 -> 6 -> 0 loop)");
+  assert.equal(covered.size, 100, "every name measured within one cycle");
+  assert.equal(monitor.snapshot().tmpTop.partial, true);
+});
+
+test("the persistent worker resumes the root listing across scans on the real filesystem", async t => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hm-resume-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let i = 0; i < 12; i++) writeFileSync(join(root, "f" + String(i).padStart(2, "0")), "x");
+  let previous = new Map(), state = {}, threads = new Set(), cursors = [];
+  const covered = new Set();
+  for (let generation = 1; generation <= 40; generation++) {
+    const result = await scanInWorker(root, { generation, previous, listingShare: -1, maxMs: 8000, ...state }); // a window of exactly one name
+    threads.add(result.workerThreadId);
+    cursors.push(result.listingCursor);
+    for (const [name, value] of result.memory) if (value.scan === generation) covered.add(name);
+    previous = result.memory; state = { listingCursor: result.listingCursor, cycleScans: result.cycleScans };
+    if (result.listingCursor === 0) break;
+  }
+  assert.equal(threads.size, 1, "one worker thread kept its directory handle between scans");
+  assert.deepEqual(cursors.slice(0, 5), [1, 2, 3, 4, 5]);
+  assert.equal(covered.size, 12, "all 12 files measured across the windows");
+  assert.equal(cursors.at(-1), 0, "and the listing wrapped");
+});
+
+test("scanning 205,000 names with remembered values does no locale-aware comparison and keeps setup inside the budget", async () => {
+  const N = 205_000;
+  const names = Array.from({ length: N }, (_, i) => "n" + String(i).padStart(7, "0"));
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r", link: false }), *readdir(p) { if (p === "/r") yield* names; } };
+  const previous = new Map(names.map((name, i) => [name, { bytes: 4096 * (1 + (i % 7)), scan: 1, attempted: 1 + (i % 3), lowerBound: false, sampled: 1, cut: null }]));
+  const original = String.prototype.localeCompare;
+  let compares = 0;
+  String.prototype.localeCompare = function (...args) { compares++; return original.apply(this, args); };
+  let result, wall;
+  try { const t0 = Date.now(); result = await scanTopLevel("/r", { ops, previous, generation: 5, maxEntries: 1000 }); wall = Date.now() - t0; }
+  finally { String.prototype.localeCompare = original; }
+  assert.equal(compares, 0, "the rest ordering uses attempt buckets, not a locale comparator over the whole listing");
+  assert.ok(result.scanned > 0, "setup left time to measure");
+  assert.ok(wall < 8000, `205,000 names settled inside the default budget (${wall} ms)`);
+  assert.equal(result.entries.length, 5);
+});
