@@ -66,3 +66,19 @@ test("free space labels available apart from occupied: reserved blocks are not c
   assert.deepEqual(lines, ["/: 60.0 KiB available of 400.0 KiB · 80% occupied"]);
   assert.ok(!lines.some((line) => /85%|free of/.test(line)));
 });
+
+test("a negative server age cannot make a reading look fresher, and the boundary is exactly the stale bound", () => {
+  const monitor = base();
+  monitor.pressure = { ...monitor.pressure, ageMs: -300_000 };
+  // receivedAt/now are one monotonic clock: 90 s of staleAfter, age clamped to 0, so 90 s since receipt is the last ok moment.
+  assert.equal(find(describeHostMonitor(monitor, { receivedAt: 1000, now: 91_000 }), "Pressure (PSI)").status, "ok");
+  assert.equal(find(describeHostMonitor(monitor, { receivedAt: 1000, now: 91_001 }), "Pressure (PSI)").status, "stale");
+});
+
+test("an unbounded RAM-backed root says it has no size limit and never claims 0 B", () => {
+  const monitor = base();
+  monitor.space = { ...monitor.space, roots: [monitor.space.roots[0], { path: "/tmp", unbounded: true, total: null, free: null, available: null, ramBacked: true, fsType: "ramfs" }] };
+  const lines = find(describeHostMonitor(monitor, { receivedAt: 1000, now: 1000 }), "Free space").lines;
+  assert.equal(lines[1], "/tmp (RAM-backed ramfs): no size limit, bounded only by RAM (no figure reported)");
+  assert.ok(!lines.some((line) => /0 B|NaN/.test(line)));
+});

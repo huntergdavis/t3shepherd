@@ -1,6 +1,8 @@
 // Presentation model for the host monitor (issue #11). Pure: no DOM, no clock except the arguments.
 // Every reading shows its source and sample time, and is marked ok, stale or unavailable. A reading is stale
 // when the server judged it stale, or when this page last received it too long ago (the desk could not refresh).
+// `receivedAt` and `now` are readings of ONE monotonic clock (performance.now), never wall time, so a wall-clock
+// step cannot change an age; the sample's wall time (`sampledAt`) is only displayed.
 
 const size = (value) => {
   if (!Number.isFinite(value)) return "unavailable";
@@ -17,7 +19,7 @@ const time = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString().slice(11,
 function statusOf(section, monitor, receivedAt, now) {
   if (!section || section.state !== "ok") return "unavailable";
   const sinceReceipt = Number.isFinite(receivedAt) ? Math.max(0, now - receivedAt) : 0;
-  const age = (Number.isFinite(section.ageMs) ? section.ageMs : 0) + sinceReceipt;
+  const age = Math.max(0, Number.isFinite(section.ageMs) ? section.ageMs : 0) + sinceReceipt;
   return section.stale || age > (section.staleAfterMs ?? Infinity) ? "stale" : "ok";
 }
 
@@ -34,7 +36,7 @@ function section(title, raw, monitor, receivedAt, now, lines) {
   };
 }
 
-export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Date.now() } = {}) {
+export function describeHostMonitor(monitor, { receivedAt = performance.now(), now = performance.now() } = {}) {
   if (!monitor || typeof monitor !== "object") {
     return [{ title: "Host pressure and space", status: "unavailable", source: null, sampledAt: null,
       caption: "Source unknown · unavailable", lines: ["This desk did not report host pressure."] }];
@@ -51,6 +53,7 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
       [`${l.load1} · ${l.load5} · ${l.load15} (1 / 5 / 15 min) on ${l.cpus} CPUs`]),
     section("Free space", monitor.space, monitor, receivedAt, now, (s) => [
       ...s.roots.map((r) => {
+        if (r.unbounded) return `${r.path} (RAM-backed ${r.fsType}): no size limit, bounded only by RAM (no figure reported)`;
         // Occupied is total minus every free block; "available" is what a non-root user can still use (reserved
         // blocks are free but not available), so the two figures can differ and are labelled apart.
         const occupied = r.total > 0 && Number.isFinite(r.free) ? Math.round(100 * (r.total - r.free) / r.total) : null;

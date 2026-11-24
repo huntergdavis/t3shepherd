@@ -8992,9 +8992,9 @@ test("Host: the compact strip's details show the same readings when opened", asy
 test("Host: an open panel turns its readings stale when the desk stops refreshing, without any new render", async (t) => {
   const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
     getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
-  const realNow = Date.now();
+  const realNow = performance.now();
   let clock = realNow;
-  t.mock.method(Date, "now", () => clock);
+  t.mock.method(performance, "now", () => clock);
   view.elements.get("#host-toggle").onclick();
   await settle(); // opening the panel starts one status read, which the fixture fails
   const metrics = view.elements.get("#host-detail-metrics");
@@ -9009,9 +9009,9 @@ test("Host: an open panel turns its readings stale when the desk stops refreshin
 test("Host: aging stops when the page goes away (no timer left behind) and resumes when it returns", async (t) => {
   const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
     getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
-  const realNow = Date.now();
+  const realNow = performance.now();
   let clock = realNow;
-  t.mock.method(Date, "now", () => clock);
+  t.mock.method(performance, "now", () => clock);
   view.elements.get("#host-toggle").onclick();
   await settle();
   const metrics = view.elements.get("#host-detail-metrics");
@@ -9022,5 +9022,38 @@ test("Host: aging stops when the page goes away (no timer left behind) and resum
   view.events.get("pageshow")({ persisted: false });
   await view.tick(15_000);
   assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"], "aging resumes on return");
+  await settle();
+});
+
+test("Host: a wall-clock rollback in the page cannot freeze aging; the age comes from the monotonic clock, including across pagehide and pageshow", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const wall0 = Date.now(), mono0 = performance.now();
+  let wall = wall0, mono = mono0;
+  t.mock.method(Date, "now", () => wall);
+  t.mock.method(performance, "now", () => mono);
+  view.elements.get("#host-toggle").onclick();
+  await settle();
+  const metrics = view.elements.get("#host-detail-metrics");
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  wall = wall0 - 300_000; mono = mono0 + 91_000; // the wall clock steps back five minutes; 91 s really pass
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"], "stale at 91 s although Date.now went backwards");
+  await settle();
+});
+
+test("Host: a wall-clock step forward in the page does not make readings stale", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const wall0 = Date.now(), mono0 = performance.now();
+  let wall = wall0, mono = mono0;
+  t.mock.method(Date, "now", () => wall);
+  t.mock.method(performance, "now", () => mono);
+  view.elements.get("#host-toggle").onclick();
+  await settle();
+  const metrics = view.elements.get("#host-detail-metrics");
+  wall = wall0 + 3_600_000; mono = mono0 + 20_000;
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"]);
   await settle();
 });

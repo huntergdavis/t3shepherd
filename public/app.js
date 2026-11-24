@@ -35,7 +35,7 @@ const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
   .map(key => [key, document.querySelector("#metric-" + key)]));
 const compactHostVisible = () => pageActive && document.visibilityState !== "hidden" && strip && !strip.hidden;
 function renderCompactHost(host) {
-  if (compactHostSample !== host) compactHostReceivedAt = Date.now();
+  if (compactHostSample !== host) compactHostReceivedAt = monotonicNow();
   compactHostSample = host;
   for (const [key, value] of Object.entries(compactHostMetrics(host))) {
     const node = metricNodes[key];
@@ -55,12 +55,15 @@ function renderCompactHost(host) {
 // One block per reading: title, lines, then source, sample time and ok/stale/unavailable state. A block's age
 // keeps being re-evaluated while it is on screen, so a desk that stops refreshing (status fetch failing) turns
 // its readings stale instead of showing "ok" until the next render.
+// Host readings age by a MONOTONIC clock (receipt and the age recheck both use it), so a wall-clock step in either
+// direction cannot freeze or fast-forward staleness. Wall timestamps are only ever displayed.
+const monotonicNow = () => performance.now();
 const HOST_AGE_RECHECK_MS = 15_000;
 const hostMonitorBlocks = new Map();
 let hostMonitorAgeTimer = null;
 function fillHostMonitorBlock(block, monitor, receivedAt) {
   const cards = [];
-  for (const item of describeHostMonitor(monitor, { receivedAt, now: Date.now() })) {
+  for (const item of describeHostMonitor(monitor, { receivedAt, now: monotonicNow() })) {
     const card = tag("article", "", "metric-card");
     card.dataset.state = item.status;
     card.append(tag("h3", item.title), ...item.lines.map((line) => tag("p", line, item.status === "ok" ? "" : "muted")), tag("p", item.caption, "meta"));
@@ -2280,7 +2283,7 @@ function legacyProjectPanels(usageNodes) {
     const tempCard = tag("article", "", "metric-card");
     tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + new Date(host.temperature.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
     hostGrid.replaceChildren(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"), diskCard, tempCard);
-    monitorSlot.replaceChildren(hostMonitorBlock(host.monitor, Date.now()));
+    monitorSlot.replaceChildren(hostMonitorBlock(host.monitor, monotonicNow()));
   }
   updateHost(host);
   hostPanel.append(tag("p", host.name), hostGrid, monitorSlot);
