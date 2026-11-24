@@ -8886,3 +8886,22 @@ test("Host: an open panel turns its readings stale when the desk stops refreshin
   assert.match(view.text(metrics), /· stale/);
   await settle();
 });
+
+test("Host: aging stops when the page goes away (no timer left behind) and resumes when it returns", async (t) => {
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, hostMonitor: monitorFixture(),
+    getStatus: () => Response.json({ error: "status unavailable" }, { status: 503 }) });
+  const realNow = Date.now();
+  let clock = realNow;
+  t.mock.method(Date, "now", () => clock);
+  view.elements.get("#host-toggle").onclick();
+  await settle();
+  const metrics = view.elements.get("#host-detail-metrics");
+  view.events.get("pagehide")();
+  clock = realNow + 100_000;
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok", "ok"], "no recheck while the page is away");
+  view.events.get("pageshow")({ persisted: false });
+  await view.tick(15_000);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale", "ok"], "aging resumes on return");
+  await settle();
+});

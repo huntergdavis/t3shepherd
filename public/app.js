@@ -78,6 +78,14 @@ function recheckHostMonitorAge() {
   }
   if (!hostMonitorBlocks.size) { clearInterval(hostMonitorAgeTimer); hostMonitorAgeTimer = null; }
 }
+// A page that is going away stops its aging timer; pageshow re-arms it for the readings still on screen.
+function stopHostMonitorAging() {
+  clearInterval(hostMonitorAgeTimer);
+  hostMonitorAgeTimer = null;
+}
+function resumeHostMonitorAging() {
+  if (hostMonitorBlocks.size) hostMonitorAgeTimer ??= setInterval(recheckHostMonitorAge, HOST_AGE_RECHECK_MS);
+}
 function hostMonitorBlock(monitor, receivedAt) {
   const block = tag("section", "", "host-monitor");
   fillHostMonitorBlock(block, monitor, receivedAt);
@@ -3750,10 +3758,12 @@ window.addEventListener("pagehide", () => {
   invalidateNativeQuestions();
   clearInterval(hostTimer);
   hostTimer = null;
+  stopHostMonitorAging();
   stopShellUpdates();
 });
 window.addEventListener("pageshow", (event) => {
   pageActive = true;
+  resumeHostMonitorAging();
   syncStripVisibility();
   if (!event.persisted || document.visibilityState === "hidden") return;
   if (directBootstrap && currentBoundaryRead(directBootstrap.ticket)) return;
