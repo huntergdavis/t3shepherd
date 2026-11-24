@@ -11,6 +11,10 @@ const sha = /^[a-f0-9]{40}$/;
 const invocation = /^(?!0{32})[a-f0-9]{32}$/;
 const conclusions = new Set(["success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required", "stale", "startup_failure"]);
 const pageSize = 20;
+export const buildPageSize = 20;
+const buildUnit = /^[A-Za-z0-9_@.-]{1,180}\.service$/;
+const buildLogTag = "t3-coordinator-build";
+const terminal = (state, sub) => ["inactive:dead", "failed:failed", "active:exited"].includes(state + ":" + sub);
 export const noticeKey = (kind, ...parts) =>
   "event:" + kind + ":" + createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 
@@ -25,6 +29,8 @@ export function approvalNotices(view, environment, project, source, current, was
   }
   return requests.filter(request => (!onlyRequest || request.id === onlyRequest) && approvalKinds.has(request.kind) && request.status === "pending" &&
     request.decision == null && validApprovalRequestId(request.id) && !duplicates.has(request.id) &&
+    typeof request.createdAt === "string" &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(request.createdAt) &&
     current - Date.parse(request.createdAt) > stuckApprovalMs
   ).slice(0, pageSize).flatMap(request => {
     // Only non-secret identity travels. Command text, options and prompts stay in the source.
@@ -50,7 +56,8 @@ export function eventText(event, environment) {
   if (event.kind === "build") return [
     "A configured build invocation finished.", project,
     "Unit " + event.unit, "Invocation " + event.invocation,
-    "Exit code/status " + event.code + "/" + event.status + " (" + event.result + ")",
+    (["1", "exited"].includes(event.code) ? "Exit status " : "Terminated by signal ") + event.status +
+      (["3", "dumped"].includes(event.code) ? " (core dumped)" : "") + " (" + event.result + ")",
     "User journal: journalctl --user _SYSTEMD_INVOCATION_ID=" + event.invocation,
   ].join("\n");
   return [
@@ -108,24 +115,58 @@ export async function githubEvents({ project, repo }, { request, previousHead, s
   return unavailable;
 }
 
-export function finishedBuilds(output, { project, prefix }) {
+export function retainedBuildPage(list, prefix, after) {
+  if (!Array.isArray(list)) throw new Error("Invalid unit inventory");
+  const names = [...new Set(list.filter(row => typeof row?.unit === "string" && row.unit.startsWith(prefix) && buildUnit.test(row.unit) &&
+    terminal(row.active, row.sub)).map(row => row.unit))].sort();
+  const start = names.findIndex(name => name > after);
+  const offset = Math.max(start, 0);
+  return names.slice(offset, offset + buildPageSize);
+}
+
+export function finishedBuilds(output, { project, prefix }, after, through) {
   const checked = [];
   for (const block of output.trim().split(/\n\n+/)) {
     const fields = Object.fromEntries(block.split("\n").filter(line => line.includes("=")).map(line => {
       const index = line.indexOf("=");
       return [line.slice(0, index), line.slice(index + 1)];
     }));
-    const { Id, ActiveState, SubState, InvocationID, ExecMainCode, ExecMainStatus, Result } = fields;
+    const { Id, ActiveState, SubState, InvocationID, ExecMainCode, ExecMainStatus, Result, ExecMainExitTimestamp } = fields;
+    const finished = /^@(\d{1,12})$/.exec(ExecMainExitTimestamp ?? "");
+    const exitedAt = finished ? Number(finished[1]) * 1000 : 0;
     const start = Number(fields.ExecMainStartTimestampMonotonic), exit = Number(fields.ExecMainExitTimestampMonotonic);
-    if (!Id?.startsWith(prefix) || !/^[A-Za-z0-9_@.-]{1,180}\.service$/.test(Id) ||
-        !["inactive:dead", "failed:failed", "active:exited"].includes(ActiveState + ":" + SubState) ||
+    if (!Id?.startsWith(prefix) || !buildUnit.test(Id) || !terminal(ActiveState, SubState) ||
+        !(exitedAt > after && exitedAt <= through) ||
         !invocation.test(InvocationID ?? "") || !/^[123]$/.test(ExecMainCode ?? "") ||
         !/^\d{1,3}$/.test(ExecMainStatus ?? "") || !/^[a-z-]{1,32}$/.test(Result ?? "") ||
         !Number.isSafeInteger(start) || !Number.isSafeInteger(exit) || start <= 0 || exit < start) continue;
     checked.push({ kind: "build", project, unit: Id, invocation: InvocationID,
       code: ExecMainCode, status: ExecMainStatus, result: Result,
       key: noticeKey("build", Id, InvocationID) });
-    if (checked.length >= pageSize) break;
+    if (checked.length >= buildPageSize) break;
+  }
+  return checked;
+}
+
+export function journalBuilds(output, { project, prefix }, after, through) {
+  const checked = [];
+  for (const line of output.trim().split("\n")) {
+    if (!line) continue;
+    const entry = JSON.parse(line);
+    const { _SYSTEMD_USER_UNIT: unit, _SYSTEMD_INVOCATION_ID: run, __REALTIME_TIMESTAMP: timestamp } = entry;
+    const exitedAt = Number(timestamp) / 1000;
+    if (typeof unit !== "string" || !unit.startsWith(prefix) || !buildUnit.test(unit) ||
+        typeof run !== "string" || !invocation.test(run) || !(exitedAt > after && exitedAt <= through) ||
+        typeof entry.MESSAGE !== "string") continue;
+    let marker;
+    try { marker = JSON.parse(entry.MESSAGE); } catch { continue; }
+    const { type, code, status, result } = marker ?? {};
+    if (type !== "completion-build-exit-v1" || typeof status !== "string" || typeof result !== "string" ||
+        !/^[a-z-]{1,32}$/.test(result) ||
+        !(code === "exited" && /^\d{1,3}$/.test(status) ||
+          ["killed", "dumped"].includes(code) && /^[A-Z0-9+_-]{1,16}$/.test(status))) continue;
+    checked.push({ kind: "build", project, unit, invocation: run, code, status, result,
+      key: noticeKey("build", unit, run) });
   }
   return checked;
 }
@@ -139,10 +180,24 @@ export function localEventReaders() {
       const { stdout } = await exec("/usr/bin/gh", ["api", "--hostname", "github.com", "--method", "GET", endpoint], options(signal));
       return JSON.parse(stdout);
     },
-    async units(prefix, signal) {
-      const { stdout } = await exec("/usr/bin/systemctl", ["--user", "--no-pager", "--all", "show",
-        "--property=Id,ActiveState,SubState,InvocationID,ExecMainCode,ExecMainStatus,Result,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic",
-        "--", prefix + "*.service"], options(signal));
+    async unitNames(prefix, signal) {
+      const { stdout } = await exec("/usr/bin/systemctl", ["--user", "--no-pager", "--all", "--plain",
+        "--no-legend", "--full", "--type=service", "-o", "json", "list-units", "--", prefix + "*.service"],
+      { ...options(signal), maxBuffer: 4 * 1024 * 1024 });
+      return JSON.parse(stdout);
+    },
+    async units(names, signal) {
+      if (!names.length || names.length > buildPageSize || !names.every(name => buildUnit.test(name)))
+        throw new Error("Invalid unit page");
+      const { stdout } = await exec("/usr/bin/systemctl", ["--user", "--no-pager", "--all", "--timestamp=unix", "show",
+        "--property=Id,ActiveState,SubState,InvocationID,ExecMainCode,ExecMainStatus,Result,ExecMainExitTimestamp,ExecMainStartTimestampMonotonic,ExecMainExitTimestampMonotonic",
+        "--", ...names], options(signal));
+      return stdout;
+    },
+    async buildJournal(signal) {
+      const { stdout } = await exec("/usr/bin/journalctl", ["--user", "--no-pager", "--since=-15min", "-n", "128",
+        "-o", "json", "--output-fields=MESSAGE,_SYSTEMD_INVOCATION_ID,_SYSTEMD_USER_UNIT",
+        "SYSLOG_IDENTIFIER=" + buildLogTag, "_UID=" + process.getuid()], options(signal));
       return stdout;
     },
   };

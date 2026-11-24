@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { t3SocketFailureKind } from "./lib/t3-socket.mjs";
 import { candidateStore } from "./completion-candidates.mjs";
 import { isWorkerRole } from "./public/team-roles.js";
-import { approvalNotices, eventText, finishedBuilds, githubEvents } from "./completion-events.mjs";
+import { approvalNotices, eventText, finishedBuilds, githubEvents, journalBuilds, retainedBuildPage } from "./completion-events.mjs";
 import { confirmationSequence } from "./public/confirmation.js";
 
 const linkPart = value => typeof value === "string" && /^[\w-]{1,128}$/.test(value);
@@ -92,6 +92,13 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     command_id TEXT PRIMARY KEY,
     event TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS completion_shell_build_start (
+    environment TEXT NOT NULL,
+    project TEXT NOT NULL,
+    prefix TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    PRIMARY KEY(environment, project, prefix)
+  );
   CREATE TABLE IF NOT EXISTS completion_shell_pr_heads (
     environment TEXT NOT NULL,
     repository TEXT NOT NULL,
@@ -157,7 +164,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const prHead = db.prepare("SELECT head FROM completion_shell_pr_heads WHERE environment=? AND repository=? AND number=?");
   const setPrHead = db.prepare(`INSERT INTO completion_shell_pr_heads VALUES (?, ?, ?, ?)
     ON CONFLICT(environment, repository, number) DO UPDATE SET head=excluded.head`);
-  const ciCursor = new Map();
+  const saveBuildStart = db.prepare("INSERT OR IGNORE INTO completion_shell_build_start VALUES (?, ?, ?, ?)");
+  const readBuildStart = db.prepare("SELECT started_at FROM completion_shell_build_start WHERE environment=? AND project=? AND prefix=?");
+  const ciCursor = new Map(), unitCursor = new Map();
   const projects = new Map(), threads = new Map(), running = new Set(), queue = new Set(), staged = new Map();
   const counts = Object.create(null);
   const count = (reason, amount = 1) => { counts[reason] = (counts[reason] ?? 0) + amount; };
@@ -208,7 +217,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       const source = roles.filter(role => role.thread === event.source);
       if (source.length !== 1 || source[0].project !== event.project) return null;
     }
-    return coordinatorFor(roles, event.project);
+    return coordinatorFor(roles, event.project, undefined, event.source);
   }
 
   function stageEvent(event, signal) {
@@ -241,7 +250,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
 
   async function sweepEvents(parent) {
     const signal = AbortSignal.any([parent, AbortSignal.timeout(55_000)]);
-    const total = { approvalReads: 0, repositories: 0, unitPrefixes: 0, persisted: 0, duplicate: 0, unbound: 0, unavailable: 0 };
+    const total = { approvalReads: 0, repositories: 0, unitPrefixes: 0, retainedUnits: 0, persisted: 0, duplicate: 0, unbound: 0, unavailable: 0 };
     const offer = event => {
       signal.throwIfAborted();
       const result = stageEvent(event, signal);
@@ -268,15 +277,37 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       return Boolean(coordinator && active(projects.get(source.project)) &&
         active(threads.get(coordinator)) && threads.get(coordinator).projectId === source.project);
     }
-    async function scanExternal() {
-      for (const unit of eventSources.units) {
+    async function scanBuilds() {
+      const configuredUnits = eventSources.units.filter(unit => {
+        if (eligibleProject(unit)) return true;
+        total.unbound++;
+        return false;
+      });
+      if (!configuredUnits.length || signal.aborted) return;
+      const watched = configuredUnits.map(unit => {
+        saveBuildStart.run(environment, unit.project, unit.prefix, now());
+        return { unit, started: readBuildStart.get(environment, unit.project, unit.prefix).started_at };
+      });
+      try {
+        const journal = await eventSources.readers.buildJournal(signal);
+        for (const { unit, started } of watched)
+          for (const event of journalBuilds(journal, unit, started, now())) offer(event);
+      } catch { if (!signal.aborted) total.unavailable++; }
+      for (const { unit, started } of watched) {
         if (signal.aborted) break;
-        if (!eligibleProject(unit)) { total.unbound++; continue; }
         total.unitPrefixes++;
         try {
-          for (const event of finishedBuilds(await eventSources.readers.units(unit.prefix, signal), unit)) offer(event);
+          const list = await eventSources.readers.unitNames(unit.prefix, signal);
+          const page = retainedBuildPage(list, unit.prefix, unitCursor.get(unit.prefix) ?? "");
+          if (!page.length) continue;
+          unitCursor.set(unit.prefix, page.at(-1));
+          total.retainedUnits += page.length;
+          const details = await eventSources.readers.units(page, signal);
+          for (const event of finishedBuilds(details, unit, started, now())) offer(event);
         } catch { if (!signal.aborted) total.unavailable++; }
       }
+    }
+    async function scanGithub() {
       const repos = eventSources.repos;
       for (let n = 0; n < repos.length && !signal.aborted; n++) {
         const repo = repos[githubCursor++ % repos.length];
@@ -298,7 +329,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         } catch { if (!signal.aborted) total.unavailable++; }
       }
     }
-    for (const result of await Promise.allSettled([scanApprovals(), scanExternal()])) {
+    for (const result of await Promise.allSettled([scanApprovals(), scanBuilds(), scanGithub()])) {
       if (result.status === "rejected" && !signal.aborted) total.unavailable++;
     }
     log("Completion wake event sweep " + JSON.stringify({ ...total, interrupted: signal.aborted }));

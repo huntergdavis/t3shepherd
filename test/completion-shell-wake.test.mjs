@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settle } from "node:timers/promises";
 import test from "node:test";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
-import { finishedBuilds, validateEventSources } from "../completion-events.mjs";
+import { eventText, finishedBuilds, journalBuilds, validateEventSources } from "../completion-events.mjs";
 import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 
 const environment = "fixture";
@@ -753,11 +753,13 @@ const prefix = "issue118-build-";
 const headA = "a".repeat(40);
 const headB = "b".repeat(40);
 const invocation = "c".repeat(32);
+const epoch = Date.parse(time);
 const completedBuild = `Id=${prefix}check.service
 ActiveState=active
 SubState=exited
 InvocationID=${invocation}
 Result=exit-code
+ExecMainExitTimestamp=@${epoch / 1000 + 1}
 ExecMainStartTimestampMonotonic=100
 ExecMainExitTimestampMonotonic=200
 ExecMainCode=1
@@ -767,7 +769,7 @@ function events(t, db) {
   const f = fixture(t, db);
   f.control.now = Date.parse(time);
   let view = [worker("waiting", { pendingRuntimeRequest: { id: "fixture%253A/a" } }), coordinator];
-  let head = headA, ci = "in_progress", build = "";
+  let head = headA, ci = "in_progress", build = "", journal = "";
   const projection = f.views.get("worker");
   Object.assign(projection, {
     runtimeRequests: [{
@@ -775,7 +777,13 @@ function events(t, db) {
       createdAt: new Date(f.control.now - 180_000).toISOString(), prompt: "Never put this in a notice.",
     }],
   });
-  const reads = [], decisions = new Set();
+  const reads = [], decisions = new Set(), pages = [];
+  const blocks = () => build.split("\n\n").map(text => {
+    const unit = /^Id=(.*)$/m.exec(text)?.[1];
+    const active = /^ActiveState=(.*)$/m.exec(text)?.[1];
+    const sub = /^SubState=(.*)$/m.exec(text)?.[1];
+    return { text, unit, active, sub };
+  });
   f.control.eventSources = {
     repos: [{ project, repo }], units: [{ project, prefix }],
     wasDecided: (_env, _project, _thread, request) => decisions.has(request),
@@ -786,16 +794,25 @@ function events(t, db) {
         assert.match(endpoint, new RegExp(head));
         return { total_count: 1, check_suites: [{ head_sha: head, status: ci, conclusion: "failure" }] };
       },
-      async units(configuredPrefix) { reads.push(configuredPrefix); return build; },
+      async buildJournal() { return journal; },
+      async unitNames(configuredPrefix) {
+        reads.push(configuredPrefix);
+        return blocks().map(({ unit, active, sub }) => ({ unit, active, sub }));
+      },
+      async units(names) {
+        pages.push(names);
+        return blocks().filter(block => names.includes(block.unit)).map(block => block.text).join("\n\n");
+      },
     },
   };
   async function sweep(wake) { await wake.sweep(); await wake.idle(); }
-  return { ...f, reads, decisions, projection,
+  return { ...f, reads, decisions, projection, pages,
     start: async wake => wake.ingest(snapshot(view)),
     sweep, change: options => {
       if (options.head) head = options.head;
       if (options.ci) ci = options.ci;
       if (options.build != null) build = options.build;
+      if (options.journal != null) journal = options.journal;
       if (options.view) view = options.view;
     },
   };
@@ -808,6 +825,7 @@ test("a bound undecided approval wakes only after three minutes with its exact r
     { ...f.projection.runtimeRequests[0], id: "previous-decision", createdAt: "2026-11-23T11:55:00Z" },
     { ...f.projection.runtimeRequests[0], id: "owner-denied", decision: "decline", createdAt: "2026-11-23T11:55:00Z" },
     { ...f.projection.runtimeRequests[0], id: "user-input", kind: "user_input", createdAt: "2026-11-23T11:55:00Z" },
+    { ...f.projection.runtimeRequests[0], id: "malformed-time", createdAt: "2026-11-23T11:55:00Z (untrusted text)" },
   );
   f.decisions.add("previous-decision");
   const wake = f.wake();
@@ -850,10 +868,12 @@ test("a finished configured unit sends one notice carrying the exact invocation,
   f.change({ build: completedBuild.replace("SubState=exited", "SubState=running") });
   await f.sweep(wake);
   assert.deepEqual(f.sent, []);
+  f.control.now = epoch + 2000;
+  f.decisions.add("fixture%253A/a");
   f.change({ build: completedBuild + "\n\n" + completedBuild.replace(prefix, "unconfigured-") });
   await f.sweep(wake);
   assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0].text, /Exit code\/status 1\/2 \(exit-code\)/);
+  assert.match(f.sent[0].text, /Exit status 2 \(exit-code\)/);
   assert.ok(f.sent[0].text.includes("_SYSTEMD_INVOCATION_ID=" + invocation));
   assert.doesNotMatch(f.sent[0].text, /unconfigured-/);
 });
@@ -866,7 +886,7 @@ test("approval, PR head, CI and build IDs dedupe across a closed and reopened ou
   const initial = first.wake();
   await first.start(initial);
   await first.sweep(initial);
-  first.control.now++;
+  first.control.now = epoch + 2000;
   first.change({ build: completedBuild, head: headB, ci: "completed" });
   await first.sweep(initial);
   assert.equal(first.sent.length, 4);
@@ -875,7 +895,7 @@ test("approval, PR head, CI and build IDs dedupe across a closed and reopened ou
   const next = events(t, new DatabaseSync(path));
   t.after(() => next.db.close());
   const restarted = next.wake();
-  next.control.now++;
+  next.control.now = epoch + 3000;
   next.change({ build: completedBuild, head: headB, ci: "completed" });
   await next.start(restarted);
   await next.sweep(restarted);
@@ -927,7 +947,7 @@ test("unscoped and overlapping operator source configuration fails closed", () =
   ] }, allowed), /overlapping/);
   assert.deepEqual(validateEventSources({ repositories: [{ project, repo: "GitHub/Widget" }] }, allowed).repos,
     [{ project, repo: "github/widget" }]);
-  assert.deepEqual(finishedBuilds(completedBuild.replace(invocation, "0".repeat(32)), { project, prefix }), []);
+  assert.deepEqual(finishedBuilds(completedBuild.replace(invocation, "0".repeat(32)), { project, prefix }, epoch, epoch + 2000), []);
 });
 
 test("truncated CI check suites are not treated as a completed head", async t => {
@@ -943,4 +963,90 @@ test("truncated CI check suites are not treated as a completed head", async t =>
   f.change({ ci: "completed" });
   await f.sweep(wake);
   assert.deepEqual(f.sent, []);
+});
+
+test("rotates bounded retained-unit detail reads beyond 20 without announcing historical invocations", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.decisions.add("fixture%253A/a");
+  const wake = f.wake();
+  await f.start(wake);
+  const build = Array.from({ length: 25 }, (_, i) => completedBuild
+    .replace("check.service", String(i).padStart(2, "0") + ".service")
+    .replace(invocation, String(i + 1).padStart(32, "0"))).join("\n\n");
+  const old = completedBuild.replace("check.service", "old.service")
+    .replace("@" + (epoch / 1000 + 1), "@" + (epoch / 1000 - 1000));
+  f.change({ build: old });
+  await f.sweep(wake);
+  assert.deepEqual(f.sent, [], "first sweep baselines the retained history");
+  f.change({ build: build + "\n\n" + old });
+  f.control.now = epoch + 2000;
+  for (let n = 0; n < 4; n++) await f.sweep(wake);
+  assert.equal(f.sent.length, 25);
+  assert.equal(new Set(f.sent.map(message => message.commandId)).size, 25);
+  assert.ok(f.sent.every(message => !message.text.includes("old.service")));
+  assert.ok(f.pages.every(page => page.length > 0 && page.length <= 20));
+  assert.ok(f.pages.some(page => page.includes(prefix + "24.service")));
+});
+
+function journalRecord(unit, run, at, message = { type: "completion-build-exit-v1", result: "success", code: "exited", status: "0" }) {
+  return JSON.stringify({ _SYSTEMD_USER_UNIT: unit, _SYSTEMD_INVOCATION_ID: run,
+    __REALTIME_TIMESTAMP: String(at * 1000), MESSAGE: JSON.stringify(message) });
+}
+
+test("a collected success from the invocation journal wakes once even when no retained unit exists", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  f.decisions.add("fixture%253A/a");
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  f.control.now = epoch + 2000;
+  const unit = prefix + "check.service";
+  f.change({ journal: [
+    journalRecord(unit, invocation, epoch + 1000),
+    journalRecord("unconfigured.service", "d".repeat(32), epoch + 1000),
+    journalRecord(unit, "e".repeat(32), epoch - 1000),
+    journalRecord(unit, "0".repeat(32), epoch + 1000),
+  ].join("\n") });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /Exit status 0 \(success\)/);
+  assert.equal(f.pages.length, 0);
+  f.change({ build: completedBuild });
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 1, "the journal and manager share one invocation identity");
+});
+
+test("signal and core-dump terminations are distinguished from exit status", () => {
+  const retained = completedBuild.replace("ExecMainCode=1", "ExecMainCode=2")
+    .replace("ExecMainStatus=2", "ExecMainStatus=15");
+  const [killed] = finishedBuilds(retained, { project, prefix }, epoch, epoch + 2000);
+  assert.match(eventText(killed, environment), /Terminated by signal 15/);
+  const [dumped] = journalBuilds(journalRecord(prefix + "check.service", invocation, epoch + 1000,
+    { type: "completion-build-exit-v1", result: "core-dump", code: "dumped", status: "SEGV" }),
+  { project, prefix }, epoch, epoch + 2000);
+  assert.match(eventText(dumped, environment), /Terminated by signal SEGV \(core dumped\)/);
+});
+
+test("stuck Coordinator cards do not notify themselves and reserved-role notices stay in project", async t => {
+  const f = events(t);
+  t.after(() => f.db.close());
+  const lanes = [[coordinator.id, "Coordinator"], ["vp", "VP"], ["approver", "Approvals"]];
+  const hints = lanes.map(([id, role]) => {
+    const thread = { id, projectId: project, status: "waiting", pendingRuntimeRequest: { id: id + "-request" } };
+    if (id !== coordinator.id) f.roles.push({ thread: id, project, role });
+    f.views.set(id, { thread, runtimeRequests: [{ id: id + "-request", kind: "command", status: "pending",
+      createdAt: new Date(epoch - 360_000).toISOString() }] });
+    return thread;
+  });
+  f.change({ view: hints });
+  const wake = f.wake();
+  await f.start(wake);
+  await f.sweep(wake);
+  assert.equal(f.sent.length, 2);
+  assert.ok(f.sent.every(message => message.threadId === coordinator.id));
+  assert.deepEqual(f.sent.map(message => /Request ID "([^"]+)"/.exec(message.text)[1]).sort(),
+    ["approver-request", "vp-request"]);
+  assert.equal(f.rows().length, 2);
 });
