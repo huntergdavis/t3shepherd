@@ -1039,3 +1039,51 @@ test("80,000 names at 0.2 ms with default budgets: a big entry in the middle win
   assert.deepEqual(lost, [], "never absent after being found, through at least four wraps");
   assert.ok(cuts.has("time"), "windowed scans are reported as truncated listings");
 });
+
+// Fast root listing + expensive entries: the carried queue must stay a set and coverage must stay steady.
+const dirsOps = (dirs, files) => ({
+  lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r" || p.split("/").length === 3, link: false }),
+  *readdir(p) { if (p === "/r") { for (let i = 0; i < dirs; i++) yield "d" + String(i).padStart(4, "0"); return; } for (let i = 0; i < files; i++) yield "f" + i; },
+});
+
+test("through the actual monitor, 2000 expensive directories under a fast listing: the carry stays deduplicated and bounded, coverage is steady", async t => {
+  const session = {};
+  const measuredPerScan = [], seen = new Set(), carries = [];
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r",
+    scan: async (root, options) => {
+      const result = await scanTopLevel(root, { ...options, session, ops: dirsOps(2000, 200), maxEntries: 9000, sliceMs: 1e12 });
+      let n = 0;
+      for (const [name, value] of result.memory) if (value.scan === options.generation) { n++; seen.add(name); }
+      measuredPerScan.push(n); carries.push(result.carriedUnmeasured);
+      assert.equal(new Set(session.pending).size, session.pending.length, "no name is queued twice");
+      return result;
+    } });
+  for (let generation = 1; generation <= 90; generation++) await monitor.scanTmp();
+  assert.ok(Math.max(...carries) <= 2000, `the carry never exceeds the number of distinct names (${Math.max(...carries)})`);
+  assert.ok(measuredPerScan.slice(1).every((n) => n >= 20), `steady distinct measurement every scan (min ${Math.min(...measuredPerScan.slice(1))})`);
+  assert.equal(seen.size, 2000, "every directory measured");
+});
+
+test("the real worker, 120 expensive directories under a fast listing: distinct coverage stays steady and the carry is bounded", async t => {
+  const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "hm-fast-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let d = 0; d < 120; d++) { mkdirSync(join(root, "d" + String(d).padStart(3, "0"))); for (let f = 0; f < 40; f++) writeFileSync(join(root, "d" + String(d).padStart(3, "0"), "f" + f), "x"); }
+  const seen = new Set(), perScan = [], carries = [];
+  for (let generation = 1; generation <= 40; generation++) {
+    const result = await scanInWorker(root, { generation, includeMemory: true, maxEntries: 400 }); // about nine directories per scan
+    let n = 0;
+    for (const [name, value] of result.memory) if (value.scan === generation) { n++; seen.add(name); }
+    perScan.push(n); carries.push(result.carriedUnmeasured);
+  }
+  assert.ok(Math.max(...carries) <= 120, `carry bounded by distinct names (${Math.max(...carries)})`);
+  assert.ok(perScan.every((n) => n >= 4), `steady distinct walks every scan (${perScan.join(",")})`);
+  assert.equal(seen.size, 120, "all 120 directories measured");
+});
+
+test("a carried name deleted before it is measured is forgotten, not remembered as 0 bytes", async () => {
+  const session = { pending: ["gone1", "alive"], iter: null };
+  const ops = { lstat: (p) => { if (p === "/r/gone1") throw errno("ENOENT"); return { dev: 1, ino: p, nlink: 1, blocks: 8, directory: p === "/r", link: false }; }, *readdir(p) { if (p === "/r") yield "alive"; } };
+  const result = await scanTopLevel("/r", { ops, session, previous: new Map(), maxEntries: 100 });
+  assert.deepEqual(result.entries.map((e) => e.name), ["alive"]);
+  assert.equal(result.memory.has("gone1"), false);
+});
