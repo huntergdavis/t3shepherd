@@ -71,7 +71,7 @@ try {
     });
     const poller = watchEnabled ? createApprovalActivityPoller({
       db, environmentId, approverThreadId, readRoles,
-      exchange,
+      exchange, automatic: broker,
     }) : null;
     await listenApprovalSocket(server, socketPath);
     const stopWatcher = poller && startApprovalShellWatcher({
