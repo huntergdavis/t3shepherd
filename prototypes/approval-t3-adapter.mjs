@@ -112,7 +112,8 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
       const response = await openApproval(expected, current => {
         if (!sameApproval(current, expected) || current.status !== "pending" ||
             current.cardStatus !== "waiting" || current.responseCapability?.type !== "live" ||
-            current.responseCapability.providerSessionId !== expected.providerSessionId)
+            current.responseCapability.providerSessionId !== expected.providerSessionId ||
+            (expected.source === "automatic-watcher" && current.decision != null))
           return { outcome: "approval-changed" };
         if (!offersApprovalDecision(current.options, command.decision))
           return { outcome: "choice-withdrawn" };

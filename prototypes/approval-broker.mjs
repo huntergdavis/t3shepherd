@@ -1,10 +1,10 @@
 // Local broker core. Role registration is procedural, and the caller is unverified.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { confirmationSequence } from "../public/confirmation.js";
 import { approvalKinds, canChooseApproval, offersApprovalDecision, validApprovalRequestId } from "../public/native-approval.js";
 
 import { approvalDigest, matchesApprovalHandoff, registeredHandoffRecipient } from "../lib/approval-activity.mjs";
-import { isApprovalTarget, isWorkerRole, registeredApprover } from "../public/team-roles.js";
+import { isApprovalTarget, isApprovalsRole, isWorkerRole, registeredApprover } from "../public/team-roles.js";
 
 const identifier = (value) => typeof value === "string" && value.length > 0 && value.length <= 256 && value.trim() === value;
 
@@ -41,6 +41,9 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
     );
     CREATE UNIQUE INDEX IF NOT EXISTS prototype_approval_claim
       ON prototype_approval_audit(target) WHERE outcome = 'claimed';
+    CREATE UNIQUE INDEX IF NOT EXISTS prototype_approval_automatic_exception
+      ON prototype_approval_audit(target) WHERE outcome IN
+      ('auto-self-approval', 'auto-owner-reserved', 'auto-accept-not-offered', 'auto-request-id-out-of-budget');
     CREATE TABLE IF NOT EXISTS prototype_approval_observations (
       attempt TEXT PRIMARY KEY,
       approval TEXT NOT NULL
@@ -53,6 +56,9 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
   const claim = db.prepare(`
     INSERT OR IGNORE INTO prototype_approval_audit(target, attempt, claimed_actor, decision, outcome)
     VALUES (?, ?, ?, ?, 'claimed')
+  `);
+  const insertException = db.prepare(`
+    INSERT OR IGNORE INTO prototype_approval_audit(target, claimed_actor, outcome) VALUES (?, ?, ?)
   `);
   const recorded = db.prepare(`
     SELECT sequence FROM prototype_approval_audit WHERE attempt = ? AND outcome = 'dispatch-recorded'
@@ -76,6 +82,14 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       validApprovalRequestId(requestId) ? requestId : null]);
 
   return {
+    recordAutomaticException({ environmentId, projectId, threadId, requestId, claimedActor }, reason) {
+      if (![environmentId, projectId, threadId, claimedActor].every(identifier) ||
+          typeof requestId !== "string" || !requestId) return;
+      const key = validApprovalRequestId(requestId) ? requestId
+        : { sha256: createHash("sha256").update(requestId, "utf16le").digest("hex") };
+      insertException.run(JSON.stringify([environmentId, projectId, threadId, key]), claimedActor, "auto-" + reason);
+    },
+
     async review(input, handoffReference) {
       const { environmentId, projectId, threadId, requestId, claimedActor } = input;
       if (![environmentId, projectId, threadId, claimedActor].every(identifier) || !validApprovalRequestId(requestId))
@@ -133,7 +147,7 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       }
     },
 
-    async respond(input, handoffReference) {
+    async respond(input, handoffReference, automatic) {
       const { environmentId, projectId, threadId, requestId, decision, claimedActor, reviewedCard } = input;
       const target = targetKey(input);
       const record = (outcome, attempt = null, sequence = null) => {
@@ -145,16 +159,21 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       };
 
       if (![environmentId, projectId, threadId, claimedActor].every(identifier) || !validApprovalRequestId(requestId) ||
-          (decision !== "accept" && decision !== "decline"))
+          (decision !== "accept" && decision !== "decline") || (automatic && decision !== "accept"))
         return record("invalid-request");
 
       const handoff = handoffReference !== undefined;
+      const requiresApprover = handoff || Boolean(automatic);
       if (handoff && !matchesApprovalHandoff(handoffReference, input, reviewedCard)) return record("handoff-changed");
 
       let reviewMatches = false;
       const checkScope = (bindings, checkReview) => {
-        if (handoff && !registeredHandoffRecipient(bindings, claimedActor)) return "handoff-unavailable";
+        if (requiresApprover && !registeredHandoffRecipient(bindings, claimedActor))
+          return handoff ? "handoff-unavailable" : "role-unresolved";
+        if (automatic && bindings.some(binding => binding.thread === threadId && isApprovalsRole(binding.role)))
+          return "owner-required";
         if (handoff && checkReview && !reviewMatches) return "handoff-changed";
+        if (automatic && checkReview && !reviewMatches) return "review-required";
         return roleRefusal(bindings, claimedActor, projectId, threadId) ||
           (checkReview && !reviewMatches &&
             bindings.some(binding => binding.thread === claimedActor && registeredApprover(binding))
@@ -170,6 +189,7 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       const initialRefusal = scope();
       if (initialRefusal) return record(initialRefusal);
       const duplicate = () => {
+        if (automatic) return { outcome: "duplicate" };
         const previous = findClaim.get(target);
         return record("duplicate", previous?.actor === claimedActor ? previous.attempt : null);
       };
@@ -177,7 +197,8 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
 
       let pending;
       try {
-        const observation = await adapter.readPending({ environmentId, projectId, threadId, requestId });
+        const observation = automatic ? automatic.card
+          : await adapter.readPending({ environmentId, projectId, threadId, requestId });
         // Own a snapshot: an adapter or role lookup must not mutate the card
         // between choice validation and handing it to a conditional transport.
         pending = observation == null ? null : structuredClone(observation);
@@ -195,6 +216,7 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
         return record("not-actionable");
 
       reviewMatches = typeof reviewedCard === "string" && reviewedCard === approvalDigest(pending);
+      if (automatic && !automatic.isCurrent()) return record("approval-changed");
       const currentRefusal = scope(true);
       if (currentRefusal) return record(currentRefusal);
 
@@ -207,6 +229,7 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
         nodeId: pending.nodeId ?? null, itemId: pending.itemId ?? null,
         createdAt: pending.createdAt, cardUpdatedAt: pending.cardUpdatedAt,
         providerSessionId: pending.responseCapability.providerSessionId,
+        ...(automatic ? { source: "automatic-watcher", reviewedCard } : {}),
       };
       let claimed = false;
       const commitClaim = refusal => {
@@ -228,7 +251,8 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
       };
       const beforeSend = () => {
         if (claimed) return "duplicate";
-        if (!handoff) return commitClaim(scope(true));
+        if (automatic && !automatic.isCurrent()) return "approval-changed";
+        if (!requiresApprover) return commitClaim(scope(true));
         if (typeof withClaimRoles !== "function") return "roles-unavailable";
         return withClaimRoles(environmentId, bindings => commitClaim(checkScope(bindings, true)));
       };
