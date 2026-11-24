@@ -132,7 +132,7 @@ trap 'chmod -R u+w "$VERIFY" 2>/dev/null; rm -rf "$VERIFY"' EXIT
 git -C "$REPO" archive "$SHA" | tar -x -C "$VERIFY"
 if [[ -d $DIR ]]; then
   if [[ -f $DIR/.source-sha && $(cat "$DIR/.source-sha") != "$SHA" ]]; then refuse "$DIR records a different commit"; fi
-  diff -rq --exclude=.source-sha --exclude=.vp-deploy-receipt "$VERIFY" "$DIR" >/dev/null ||
+  diff -rq --no-dereference --exclude=.source-sha --exclude=.vp-deploy-receipt "$VERIFY" "$DIR" >/dev/null ||
     refuse "$DIR does not match a fresh archive of ${SHA:0:12}; remove or rename it, then retry"
   if [[ ! -f $DIR/.source-sha ]]; then chmod u+w "$DIR"; echo "$SHA" > "$DIR/.source-sha"; fi
 else
@@ -171,12 +171,9 @@ within() { # within SECONDS COMMAND...: poll once a second until the command suc
 }
 active() { [[ $(systemctl --user is-active "$UNIT" 2>/dev/null) == active ]]; }
 http_ok() { [[ $(curl -s -o /dev/null -m 5 -w '%{http_code}' "$1") == 200 ]]; }
-logged() { # a line from THIS invocation of the unit, not from the process it replaced
-  if [[ -n $INVOCATION ]]; then
-    journalctl --user -u "$UNIT" "_SYSTEMD_INVOCATION_ID=$INVOCATION" --no-pager 2>/dev/null | grep -qE "$1"
-  else
-    journalctl --user -u "$UNIT" --since "-$((HEALTH_TIMEOUT + 30))s" --no-pager 2>/dev/null | grep -qE "$1"
-  fi
+logged() { # a line from THIS invocation of the unit only; without an InvocationID there is no proof
+  [[ $INVOCATION =~ ^[0-9a-f]{32}$ ]] || return 1
+  journalctl --user -u "$UNIT" "_SYSTEMD_INVOCATION_ID=$INVOCATION" --no-pager 2>/dev/null | grep -qE "$1"
 }
 team_ok() {
   printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"team_directory","arguments":{"project":"t3shepherd","role":"VP"}}}' |

@@ -53,7 +53,7 @@ args="$*"; unit=""; for a in "$@"; do case "$a" in *.service) unit="$a";; esac; 
 case "$args" in
   *is-active*) cat "${state}/active" 2>/dev/null || echo active ;;
   *"-p WorkingDirectory"*) sed -n 's/^WorkingDirectory=//p' "${units}/$unit" ;;
-  *"-p InvocationID"*) echo inv1 ;;
+  *"-p InvocationID"*) if [ -e "${state}/no-invocation" ]; then echo ""; else echo 0123456789abcdef0123456789abcdef; fi ;;
   *"-p MainPID"*|*"-p NRestarts"*) echo 0 ;;
   restart*|*" restart "*)
     if [ -e "${state}/restart-fail-once" ]; then rm -f "${state}/restart-fail-once"; exit 1; fi ;;
@@ -203,4 +203,26 @@ test("audit flags processes from the development checkout and survives a missing
   assert.match(r.stdout, /STALE pid=101/);
   assert.doesNotMatch(r.stdout, /STALE pid=102/);
   assert.match(r.stdout, /^wake /m);
+});
+
+test("a symlink standing in for a tracked file is not accepted as the release", (t) => {
+  const s = sandbox(t);
+  mkdirSync(s.releaseB);
+  execFileSync("sh", ["-c", `git -C "${path.join(path.dirname(s.releases), "repo")}" archive ${s.B} | tar -x -C "${s.releaseB}"`]);
+  const real = path.join(path.dirname(s.releases), "elsewhere.mjs");
+  writeFileSync(real, readFileSync(path.join(s.releaseB, "server.mjs")));
+  unlinkSync(path.join(s.releaseB, "server.mjs"));
+  symlinkSync(real, path.join(s.releaseB, "server.mjs"));
+  const r = s.run("desk", s.B);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /does not match a fresh archive/);
+});
+
+test("without an InvocationID the watcher's readiness is not trusted", (t) => {
+  const s = sandbox(t);
+  s.write("journal", "Approval broker ready.\n");
+  s.write("no-invocation", "");
+  const r = s.run("watcher", s.B);
+  assert.equal(r.status, 1);
+  assert.equal(s.unitDir("t3shepherd-approval-watcher.service"), s.prevA);
 });
