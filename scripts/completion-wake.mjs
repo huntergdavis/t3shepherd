@@ -34,6 +34,7 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
       });
       process.once("SIGTERM", shutdown);
       process.once("SIGINT", shutdown);
+      console.error("Completion wake starting for " + new Set(projectIds).size + " allowed projects on loopback.");
       await followCompletionShell({ wake, signal: stop.signal, subscribe: (onShellItems, signal) =>
         send(environment, [{ tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems }],
           signal, 30_000),
