@@ -19,6 +19,10 @@ test("the page is a viewport-tall flex column while the workspace is shown, and 
   const main = rule("body:has(#workspace:not([hidden])) > main");
   assert.match(main, /flex:\s*1 1 0/);
   assert.match(main, /min-height:\s*0/);
+  // A flex column does not stretch an item with auto margins: main must have none, and must span the page.
+  assert.match(main, /margin:\s*0\b/, "main drops its margin:auto while the workspace is shown");
+  assert.match(main, /width:\s*100%/);
+  assert.match(main, /align-self:\s*stretch/);
   const panel = rule("main > #workspace:not([hidden])");
   assert.match(panel, /display:\s*flex/);
   assert.match(panel, /flex:\s*1 1 0/);

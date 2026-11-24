@@ -168,7 +168,7 @@ try {
     await layout.frameLocator("#workspace iframe").locator("body[data-session]").waitFor();
     const geometry = () => layout.evaluate(() => {
       const frame = document.querySelector("#workspace iframe").getBoundingClientRect(), host = document.getElementById("desk-host");
-      return { viewportHeight: innerHeight, iframeTop: Math.round(frame.top), iframeBottom: Math.round(frame.bottom), iframeHeight: Math.round(frame.height),
+      return { viewportWidth: innerWidth, iframeWidth: Math.round(frame.width), iframeLeft: Math.round(frame.left), iframeRight: Math.round(frame.right), viewportHeight: innerHeight, iframeTop: Math.round(frame.top), iframeBottom: Math.round(frame.bottom), iframeHeight: Math.round(frame.height),
         belowIframe: Math.round(innerHeight - frame.bottom), hostOpen: !host.hidden, hostBottom: host.hidden ? null : Math.round(host.getBoundingClientRect().bottom),
         pageScroll: document.documentElement.scrollHeight - innerHeight };
     });
@@ -190,6 +190,9 @@ try {
       // The only space allowed under the iframe is the page's own bottom padding (0.4em) and the iframe border.
       check(g.belowIframe >= 0 && g.belowIframe <= 16, `${label}/${name}: the workspace must fill the viewport (gap under the iframe ${g.belowIframe}px)`);
       check(g.pageScroll <= 1, `${label}/${name}: the page must not scroll (${g.pageScroll}px)`);
+      // Width (the main element has auto margins): the iframe spans the page, less only the page's own side padding (1vw each).
+      check(g.iframeWidth >= g.viewportWidth * 0.95, `${label}/${name}: the iframe must span the viewport width (${g.iframeWidth}px of ${g.viewportWidth}px)`);
+      check(Math.abs(g.iframeLeft - (g.viewportWidth - g.iframeRight)) <= 2, `${label}/${name}: the iframe must be centred, not pushed to a side (${g.iframeLeft}px left, ${g.viewportWidth - g.iframeRight}px right)`);
       check(g.iframeHeight >= 150, `${label}/${name}: the iframe must keep a usable height (${g.iframeHeight}px)`);
       if (g.hostOpen) check(g.iframeTop >= g.hostBottom - 1, `${label}/${name}: the iframe must start below the open host details`);
     }

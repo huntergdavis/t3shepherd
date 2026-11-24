@@ -315,6 +315,11 @@ body:has(#workspace:not([hidden])) {
   overflow: hidden;
 }
 body:has(#workspace:not([hidden])) > main {
+  /* A flex column does not stretch an item that has auto margins across it: main's own margin:auto would centre it at
+     its content width (the iframe collapsed to about 300px), so the margins go and main spans the page. */
+  margin: 0;
+  width: 100%;
+  align-self: stretch;
   flex: 1 1 0;
   min-height: 0;
   display: flex;
