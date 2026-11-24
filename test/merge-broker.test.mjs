@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createMergeBroker, evaluateVerdicts, assertApiBase, canonicalThread, publishable } from "../lib/merge-broker.mjs";
+import { createMergeBroker, evaluateVerdicts, assertApiBase, isThreadId, publishable, parseFindings } from "../lib/merge-broker.mjs";
 import { DatabaseSync } from "node:sqlite";
 
 const REPO = "huntergdavis/t3shepherd";
@@ -15,10 +15,12 @@ const HEAD = "a".repeat(40);
 const OTHER = "b".repeat(40);
 const MERGE_SHA = "c".repeat(40);
 const TOKEN = "ghs_FAKE_INSTALLATION_TOKEN_never_logged";
-const AUTHOR = "thread-author";
-const R1 = "thread-reviewer-1";
-const R2 = "thread-reviewer-2";
-const R3 = "thread-reviewer-3";
+// One of each native T3 thread-id grammar.
+const AUTHOR = "bdcc7b39-7954-4080-a98c-effcd9303c12";
+const R1 = `team-${"0123456789abcdef".repeat(2)}`;
+const R2 = `mcp:launch:${"0123456789abcdef".repeat(4)}`;
+const R3 = "thread:delegated-task:command%3Amcp%3A2e054e88-e44c-4fa5-8a01-a33335c11a8a%3Adelegate-task%3Af39cf0c1-d584-4bc9-a9e8-b597a2210ad1";
+const OTHER_AUTHOR = "934455b2-2867-4221-8734-2365fb68eec4";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PEM = privateKey.export({ type: "pkcs1", format: "pem" });
 
@@ -115,7 +117,8 @@ async function setup(t, overrides, brokerOptions = {}) {
   writeFileSync(join(dir, "app.json"), JSON.stringify({ id: 5531872, slug: "dunkingsheep-reviewer", pem: join(dir, "app.pem") }));
   const broker = createMergeBroker({ dbPath: join(dir, "merge-broker", "merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase, pollDelayMs: 1, pollAttempts: 3, timeoutMs: 5000, ...brokerOptions });
   t.after(async () => { broker.close(); await gh.close(); rmSync(dir, { recursive: true, force: true }); });
-  const pass = (reviewer, head = HEAD, verdict = "PASS") => broker.verdict({ repo: REPO, pr: "7", head, verdict, reviewer, author: AUTHOR, evidence: `evidence from ${reviewer}` });
+  const pass = (reviewer, head = HEAD, verdict = "PASS", findings = verdict === "HOLD" ? [`BLOCKER: blocking finding from ${reviewer}`] : undefined) =>
+    broker.verdict({ repo: REPO, pr: "7", head, verdict, reviewer, author: AUTHOR, evidence: `evidence from ${reviewer}`, findings });
   const accept = (head = HEAD) => broker.accept({ repo: REPO, pr: "7", head, author: AUTHOR });
   return { dir, gh, broker, pass, accept };
 }
@@ -161,7 +164,7 @@ test("the author cannot be a reviewer", async t => {
   const own = await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: AUTHOR, author: AUTHOR });
   assert.equal(own.outcome, "author-as-reviewer");
   // A verdict recorded under another claimed author cannot be laundered into acceptance.
-  const laundered = await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: R1, author: "someone-else" });
+  const laundered = await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: R1, author: OTHER_AUTHOR });
   assert.equal(laundered.outcome, "verdict-recorded");
   await pass(R2).then(r => assert.equal(r.outcome, "author-mismatch"));
   assert.equal((await broker.accept({ repo: REPO, pr: 7, head: HEAD, author: R1 })).outcome, "author-mismatch");
@@ -375,7 +378,7 @@ test("CLI prints one JSON line with an outcome and exit code", async t => {
   }).then(r => ({ code: 0, out: r.stdout }), e => ({ code: e.code, out: e.stdout }));
   const line = r => { const lines = r.out.trim().split("\n"); assert.equal(lines.length, 1); return JSON.parse(lines[0]); };
   for (const reviewer of [R1, R2]) {
-    const r = await run(["verdict", "--repo", REPO, "--pr", "7", "--head", HEAD, "--verdict", "PASS", "--reviewer", reviewer, "--author", AUTHOR, "--evidence", "focused tests"]);
+    const r = await run(["verdict", "--repo", REPO, "--pr", "7", "--head", HEAD, "--verdict", "PASS", "--reviewer", reviewer, "--author", AUTHOR, "--evidence", "focused tests", "--finding", "FOLLOW-UP: docs nit", "--finding", "FOLLOW-UP: second note"]);
     assert.equal(r.code, 0);
     assert.equal(line(r).outcome, "verdict-recorded");
   }
@@ -392,34 +395,70 @@ test("CLI prints one JSON line with an outcome and exit code", async t => {
   assert.equal(JSON.parse(evil.stdout).outcome, "invalid-arguments");
 });
 
-test("aliases of one thread collapse: case, percent-encoding and t3-thread URIs", async t => {
-  const uuid = "bdcc7b39-7954-4080-a98c-effcd9303c12";
-  const delegated = "thread:delegated-task:command:mcp:2e054e88";
-  for (const alias of [uuid.toUpperCase(), `t3-thread://v2/934455b2/${uuid}`, `T3-THREAD://v2/other-env/${uuid.toUpperCase()}/`, encodeURIComponent(uuid)]) {
-    assert.equal(canonicalThread(alias), uuid, alias);
-  }
-  assert.equal(canonicalThread(`t3-thread://v2/934455b2/${encodeURIComponent(delegated)}`), delegated);
-  assert.equal(canonicalThread(encodeURIComponent(encodeURIComponent(delegated))), delegated);
-  for (const bad of ["", "has space", "https://example/x", "a/b", "%E0%A4%A", "%C3%A9", "x".repeat(513)]) assert.equal(canonicalThread(bad), null, bad);
+/** Every alias the #122 round-2 probes used, built from a valid id. */
+function aliasesOf(id) {
+  return [
+    id.toUpperCase(), `t3-thread://v2/env/${id}`, `T3-THREAD://V2/ENV/${id}/`, `t3-thread://v2/env/${id}//`,
+    `t3-thread%3A%2F%2Fv2%2Fenv%2F${id}`, `t3-thread://v2/env/${id.replace(/[a-f]/, c => `%${c.charCodeAt(0).toString(16)}`)}`,
+    `%2574%2533-thread://v2/e/${id}`, `${id}%2F`, `${id}%252F`, `${id}%00`, `${id}%e2%80%8b`, `${id}%`, `%${id}`,
+    `${id}?x=1`, `t3-thread://v2/env/${id}?x=1`, `t3-thread://v2/env/${id}#frag`, `${id}#f`, `${id};p`, `${id}.`, `${id}:`,
+    `t3-thread://user@v2/env/${id}`, `t3-thread://v2/env/${id}\\`, `t3-thread://v2/env/%2e%2e/${id}`,
+    `t3-thread://v2/env/${id}%3Fx`, `t3-thread://v2/env/${id}%23f`, `${id}/`, ` ${id}`, `${id} `, `${id}\n`, `${id}2`, id.slice(0, -1),
+    encodeURIComponent(id), id.replace(/-/g, "%2D"), id.replace(/%3A/g, "%3a"), id.replace(/%3A/g, ":"),
+  ].filter(alias => alias !== id);
+}
+const ALIAS_PROBES = ["%25".repeat(5) + "41", "%2541", "%252541", "%25252541", "%2525252541", "%252525252541", "", "thread-author", "team-", "mcp:launch:", "thread:delegated-task:command:mcp:2e054e88"];
 
-  const { gh, broker, accept } = await setup(t);
-  const record = (reviewer, author = AUTHOR) => broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer, author });
-  assert.equal((await record("thread-reviewer-1")).outcome, "verdict-recorded");
-  assert.equal((await record("THREAD-REVIEWER-1")).outcome, "verdict-recorded");
-  assert.equal((await record("t3-thread://v2/env/thread%2Dreviewer%2D1")).outcome, "verdict-recorded");
-  assert.equal((await accept()).outcome, "insufficient-pass", "three spellings of one reviewer are one PASS");
-  // The author under any spelling is refused as a reviewer, and the author key must match.
-  assert.equal((await record("THREAD-AUTHOR")).outcome, "author-as-reviewer");
-  assert.equal((await record("t3-thread://v2/env/thread-author")).outcome, "author-as-reviewer");
-  assert.equal((await record(R2, "Thread-Author")).outcome, "verdict-recorded", "an author alias is the same author");
-  assert.equal((await broker.accept({ repo: REPO, pr: 7, head: HEAD, author: "t3-thread://v2/env/THREAD-AUTHOR" })).outcome, "merged");
-  assert.equal(gh.pr.merged, true);
+test("only native T3 thread-id grammars are accepted, matched in full", () => {
+  for (const id of [AUTHOR, R1, R2, R3, OTHER_AUTHOR]) assert.equal(isThreadId(id), true, id);
+  for (const id of [AUTHOR, R1, R2, R3]) for (const alias of aliasesOf(id)) assert.equal(isThreadId(alias), false, alias);
+  for (const probe of ALIAS_PROBES) assert.equal(isThreadId(probe), false, probe);
+  for (const value of [undefined, null, 7, ["x"], { toString: () => AUTHOR }]) assert.equal(isThreadId(value), false);
+  assert.equal(isThreadId(`team-${"0".repeat(31)}`), false);
+  assert.equal(isThreadId(`team-${"0".repeat(33)}`), false);
+  assert.equal(isThreadId(`mcp:launch:${"0".repeat(63)}`), false);
+  assert.equal(isThreadId(`mcp:launch:${"g".repeat(64)}`), false);
 });
 
-test("an author alias recorded as a reviewer elsewhere cannot launder acceptance", () => {
+test("every alias is refused as reviewer or author, so none can add a PASS or dodge author exclusion", async t => {
+  const { gh, broker, pass, accept } = await setup(t);
+  for (const reviewer of [R1, R2, R3]) {
+    for (const alias of aliasesOf(reviewer)) {
+      const result = await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: alias, author: AUTHOR });
+      assert.equal(result.outcome, "invalid-reviewer-id", alias);
+    }
+  }
+  for (const alias of aliasesOf(AUTHOR)) {
+    assert.equal((await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: R1, author: alias })).outcome, "invalid-author-id", alias);
+    assert.equal((await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: alias, author: R2 })).outcome, "invalid-reviewer-id", alias);
+    assert.equal((await broker.accept({ repo: REPO, pr: 7, head: HEAD, author: alias })).outcome, "invalid-author-id", alias);
+  }
+  assert.equal(broker.db.prepare("SELECT count(*) AS n FROM verdicts").get().n, 0, "no alias was recorded");
+  // The reviewer probe's scenario: one reviewer under a URI and URI#2 is not two PASSes.
+  assert.equal((await pass(R1)).outcome, "verdict-recorded");
+  assert.equal((await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: `${R1}#2`, author: AUTHOR })).outcome, "invalid-reviewer-id");
+  assert.equal((await accept()).outcome, "insufficient-pass");
+  assert.deepEqual(gh.writes(), []);
+  // Each valid grammar works as reviewer and as author.
+  assert.equal((await pass(R3)).outcome, "verdict-recorded");
+  assert.equal((await accept()).outcome, "merged");
+});
+
+test("each valid grammar can be the author, and is then excluded as a reviewer", async t => {
+  for (const author of [R1, R2, R3, AUTHOR]) {
+    const { broker } = await setup(t);
+    const reviewers = [AUTHOR, R1, R2, R3, OTHER_AUTHOR].filter(id => id !== author);
+    assert.equal((await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: author, author })).outcome, "author-as-reviewer", author);
+    for (const reviewer of reviewers.slice(0, 2)) {
+      assert.equal((await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer, author })).outcome, "verdict-recorded");
+    }
+  }
+});
+
+test("an author id recorded as a reviewer cannot launder acceptance", () => {
   const rows = [
     { id: 1, reviewer_key: R1, author_key: AUTHOR, verdict: "PASS" },
-    { id: 2, reviewer_key: canonicalThread("THREAD-AUTHOR"), author_key: AUTHOR, verdict: "PASS" },
+    { id: 2, reviewer_key: AUTHOR, author_key: AUTHOR, verdict: "PASS" },
   ];
   assert.equal(evaluateVerdicts(rows, AUTHOR).code, "author-as-reviewer");
 });
@@ -434,7 +473,7 @@ test("a HOLD racing the accept: refused while the lease is held, and a raw HOLD 
   const other = createMergeBroker({ dbPath: join(dir, "merge-broker", "merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase });
   t.after(() => other.close());
   let racing;
-  gh.onReady = () => { racing = other.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "HOLD", reviewer: R2, author: AUTHOR }); };
+  gh.onReady = () => { racing = other.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "HOLD", reviewer: R2, author: AUTHOR, findings: ["BLOCKER: late hold"] }); };
   const first = await accept();
   assert.equal(first.outcome, "merged");
   assert.equal((await racing).outcome, "accept-in-progress", "the HOLD is not silently recorded behind a running accept");
@@ -569,4 +608,85 @@ test("published evidence neutralises mentions, controls and secret shapes", asyn
   await accept();
   const body = gh.reviews[0].body;
   assert.ok(!/@someone/.test(body) && !/ghs_abc123/.test(body) && !/<script>/.test(body));
+});
+
+test("severity: finding grammar, HOLD needs a finding, PASS never carries a BLOCKER", async t => {
+  assert.deepEqual(parseFindings("HOLD", ["BLOCKER: race", "FOLLOW-UP: docs"]), { findings: [{ severity: "BLOCKER", summary: "race" }, { severity: "FOLLOW-UP", summary: "docs" }], blocking: true });
+  assert.deepEqual(parseFindings("HOLD", ["FOLLOW-UP: docs"]).blocking, false);
+  assert.deepEqual(parseFindings("PASS", undefined), { findings: [], blocking: false });
+  assert.deepEqual(parseFindings("PASS", ["FOLLOW-UP: note"]).blocking, false);
+  const { broker } = await setup(t);
+  const record = (verdict, findings) => broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict, reviewer: R1, author: AUTHOR, findings });
+  assert.equal((await record("HOLD")).outcome, "invalid-finding");
+  assert.equal((await record("HOLD", [])).outcome, "invalid-finding");
+  assert.equal((await record("PASS", ["BLOCKER: contradiction"])).outcome, "invalid-finding");
+  for (const bad of ["blocker: lower", "BLOCKER:nospace", "BLOCKER: ", "BLOCKER:  leading space", "NIT: other", "BLOCKER: two\nlines", "FOLLOW-UP: tab\tinside", `BLOCKER: ${"x".repeat(501)}`, "BLOCKER - dash", 7]) {
+    assert.equal((await record("HOLD", [bad])).outcome, "invalid-finding", String(bad));
+  }
+  assert.equal((await record("HOLD", Array.from({ length: 51 }, () => "FOLLOW-UP: x"))).outcome, "invalid-arguments");
+  assert.equal(broker.db.prepare("SELECT count(*) AS n FROM verdicts").get().n, 0);
+  const ok = await record("HOLD", ["BLOCKER: real", "FOLLOW-UP: later"]);
+  assert.equal(ok.outcome, "verdict-recorded");
+  assert.equal(ok.blocking, true);
+});
+
+test("severity: a latest HOLD with a BLOCKER blocks even with two other PASSes", async t => {
+  const { gh, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  await pass(R3, HEAD, "HOLD", ["FOLLOW-UP: minor", "BLOCKER: wrong merge method"]);
+  const result = await accept();
+  assert.equal(result.outcome, "hold");
+  assert.deepEqual(gh.writes(), []);
+});
+
+test("severity: a follow-up-only HOLD neither blocks nor counts as a PASS", async t => {
+  const { gh, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R3, HEAD, "HOLD", ["FOLLOW-UP: tidy naming"]);
+  assert.equal((await accept()).outcome, "insufficient-pass", "one PASS plus a follow-up HOLD is not two PASSes");
+  await pass(R2);
+  const merged = await accept();
+  assert.equal(merged.outcome, "merged", "two PASSes plus a follow-up HOLD merges");
+  const body = gh.reviews[0].body;
+  assert.match(body, /Recorded non-blocking follow-ups:/);
+  assert.match(body, /FOLLOW-UP \(verdict #\d+, HOLD\): tidy naming/);
+  assert.ok(!body.includes(`PASS from ${R3}`), "the follow-up HOLD is not cited as a PASS");
+});
+
+test("severity: latest verdict wins across PASS, follow-up HOLD and BLOCKER HOLD", async t => {
+  const { pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  // R2's PASS is replaced by a follow-up-only HOLD: no longer a PASS, not blocking.
+  await pass(R2, HEAD, "HOLD", ["FOLLOW-UP: note"]);
+  assert.equal((await accept()).outcome, "insufficient-pass");
+  // Escalated to a BLOCKER: blocks.
+  await pass(R2, HEAD, "HOLD", ["BLOCKER: found a bug"]);
+  await pass(R3);
+  assert.equal((await accept()).outcome, "hold");
+  // Downgraded to follow-up only: R1 and R3 PASS, R2 non-blocking.
+  await pass(R2, HEAD, "HOLD", ["FOLLOW-UP: fixed enough"]);
+  assert.equal((await accept()).outcome, "merged");
+});
+
+test("severity: a BLOCKER HOLD is converted only by that reviewer's later PASS", async t => {
+  const { pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2, HEAD, "HOLD", ["BLOCKER: x"]);
+  await pass(R3);
+  assert.equal((await accept()).outcome, "hold");
+  await pass(R2, HEAD, "PASS", ["FOLLOW-UP: residual note"]);
+  assert.equal((await accept()).outcome, "merged");
+});
+
+test("severity: a raw HOLD row without a severity flag is blocking (fail-closed)", () => {
+  const rows = [
+    { id: 1, reviewer_key: R1, author_key: AUTHOR, verdict: "PASS" },
+    { id: 2, reviewer_key: R2, author_key: AUTHOR, verdict: "PASS" },
+    { id: 3, reviewer_key: R3, author_key: AUTHOR, verdict: "HOLD" },
+  ];
+  assert.equal(evaluateVerdicts(rows, AUTHOR).code, "hold");
+  rows[2].blocking = 0;
+  assert.equal(evaluateVerdicts(rows, AUTHOR).code, "eligible");
 });

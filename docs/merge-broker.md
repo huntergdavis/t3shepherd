@@ -14,7 +14,8 @@ failure.
 
 ```sh
 node scripts/merge-broker.mjs verdict --repo R --pr N --head SHA --verdict PASS|HOLD \
-  --reviewer THREAD --author THREAD [--evidence TEXT]
+  --reviewer THREAD --author THREAD \
+  [--finding 'BLOCKER: <summary>' | --finding 'FOLLOW-UP: <summary>' ...] [--evidence TEXT]
 node scripts/merge-broker.mjs accept --repo R --pr N --head SHA --author THREAD
 node scripts/merge-broker.mjs status --repo R --pr N
 ```
@@ -26,19 +27,30 @@ rerun) and `mergeSha`.
 
 - The repository is on the allow-list: `huntergdavis/t3shepherd`,
   `huntergdavis/poolrad-decomp`.
-- At the exact head SHA, each reviewer's **latest** verdict counts. Any latest
-  HOLD blocks (`hold`). At least two distinct reviewer threads must have a latest
-  PASS (`insufficient-pass`). Verdicts at other heads never count.
+- At the exact head SHA, each reviewer's **latest** verdict counts. Verdicts at
+  other heads never count. At least two distinct reviewer threads must have a
+  latest PASS (`insufficient-pass`).
+- Severity (owner decision 2026-11-24, #120): every finding is labelled
+  `BLOCKER: <summary>` or `FOLLOW-UP: <summary>` (one line, up to 500
+  characters; `--finding` is repeatable, up to 50). A HOLD needs at least one
+  finding; a PASS may carry FOLLOW-UPs as notes but never a BLOCKER
+  (`invalid-finding`). A latest HOLD **with a BLOCKER** blocks (`hold`). A
+  latest HOLD with only FOLLOW-UPs neither blocks nor counts as a PASS, so two
+  PASSes are still required. FOLLOW-UPs on the latest verdicts are listed in
+  the app's approval as recorded non-blocking follow-ups. A HOLD row without a
+  severity flag is treated as blocking.
 - The author thread may not record a verdict (`author-as-reviewer`). All
   verdicts at a head must name the same author as `accept --author`
   (`author-mismatch`); verdicts are append-only, so a wrongly attributed head
   stays blocked rather than being silently corrected.
-- Identities compare by canonical key, so aliases of one thread are one thread:
-  percent-encoding is decoded (bounded), `t3-thread://v2/<environment>/<thread>`
-  reduces to its thread id, and the result is lower-cased. Any other URI form,
-  a `/`, whitespace or non-ASCII after decoding is refused. Collapsing is
-  fail-closed: two spellings count as one reviewer, and any spelling of the
-  author is the author.
+- `--reviewer` and `--author` must be native T3 thread ids, matched in full and
+  compared as exact strings (VP ruling, #122 round 2). The accepted grammars
+  are a lowercase UUID (`8-4-4-4-12` hex), `team-` plus 32 lowercase hex,
+  `mcp:launch:` plus 64 lowercase hex, and
+  `thread:delegated-task:command%3Amcp%3A<UUID>%3Adelegate-task%3A<UUID>`.
+  Nothing is decoded, case-folded or shortened; anything else, including every
+  `t3-thread://` URI, is refused with `invalid-reviewer-id` or
+  `invalid-author-id`. No spelling can therefore alias another thread.
 
 ## Live gates (Reviewer App installation token)
 
@@ -105,7 +117,7 @@ reruns `busy` until it lapses. A failed post-merge re-read is
 ## Trust model
 
 - Reviewer and author thread references are **asserted by the caller** (the
-  Coordinator recording verdicts). The broker canonicalises and compares them;
+  Coordinator recording verdicts). The broker checks their grammar and compares them exactly;
   it cannot prove that a thread gave a verdict, or that two threads are
   different agents.
 - Anything running as the same Unix user can read and write
