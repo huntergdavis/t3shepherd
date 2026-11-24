@@ -32,7 +32,10 @@ try {
     const adapter = credentialType === "bearer"
       ? localT3ApprovalAdapter({ bearerToken: credential })
       : localT3ApprovalAdapter({ cookie: credential });
-    const broker = createApprovalPrototype({ db, ...registry, adapter });
+    let watcher;
+    const broker = createApprovalPrototype({ db, ...registry, adapter,
+      onDecisionRecorded: target => watcher?.afterDecision(target),
+    });
     const environmentId = process.env.DESK_APPROVAL_WATCH_ENVIRONMENT;
     const approverThreadId = process.env.DESK_APPROVAL_WATCH_THREAD;
     const watchEnabled = environmentId !== undefined || approverThreadId !== undefined;
@@ -74,15 +77,15 @@ try {
       exchange, automatic: broker,
     }) : null;
     await listenApprovalSocket(server, socketPath);
-    const stopWatcher = poller && startApprovalShellWatcher({
-      poller,
+    watcher = poller && startApprovalShellWatcher({
+      poller, environmentId,
       subscribe: (onShellItems, signal) => exchange(environmentId, [
         { tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems },
       ], initialSnapshotTimeoutMs, undefined, signal),
     });
     function shutdown() {
       broker.stopAutomaticRecovery();
-      stopWatcher?.();
+      watcher?.stop();
       server.close();
     }
     process.once("SIGTERM", shutdown);
