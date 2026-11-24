@@ -17,6 +17,7 @@ import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 import { createPlayStatus } from "./play-status.mjs";
 import { createHostMonitor } from "./lib/host-monitor.mjs";
+import { createTmpConsumers } from "./lib/tmp-consumers.mjs";
 import { prepareRoleHistory } from "./lib/role-history.mjs";
 
 const port = Number(process.env.PORT || 3774);
@@ -95,6 +96,7 @@ const assets = new Map(
 // Pressure, load and free-space readings (issue #11): timer-sampled, never per request.
 const hostMonitor = createHostMonitor();
 hostMonitor.start();
+const tmpConsumers = createTmpConsumers();
 // Sample locally; history begins when this desk process starts, never backfills.
 const hostHistory = [];
 let previousCpu;
@@ -247,7 +249,7 @@ async function api(req, res, route) {
         history: hostHistory,
         disk: filesystemStats("/"),
         temperature: temperature(),
-        monitor: hostMonitor.snapshot(),
+        monitor: { ...hostMonitor.snapshot(), tmpConsumers: tmpConsumers.snapshot() },
       },
     };
     let environment, shell, entries;
@@ -679,4 +681,8 @@ server.on("upgrade", (req, socket, head) => {
     return socket.destroy();
   proxyUpgrade(req, socket, head, t3);
 });
-server.listen(port, "127.0.0.1", () => { void playStatus.refresh(); });
+server.on("close", () => tmpConsumers.stop());
+server.listen(port, "127.0.0.1", () => {
+  void playStatus.refresh();
+  tmpConsumers.start();
+});
