@@ -8941,14 +8941,12 @@ test("a non-2xx Play probe disables Play and records the check", async (t) => {
 
 // --- Host pressure and free space (issue #11) ---
 const monitorFixture = (over = {}) => ({
-  now: Date.parse("2026-11-24T12:00:30.000Z"), intervalMs: 30000, tmpScanIntervalMs: 300000,
+  now: Date.parse("2026-11-24T12:00:30.000Z"), intervalMs: 30000,
   pressure: { state: "ok", source: "/proc/pressure", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000,
     cpu: { some: { avg10: 1.5, avg60: 0.8 } }, memory: { some: { avg10: 0.2, avg60: 0.1 } }, io: { some: { avg10: 12, avg60: 7.25 } } },
   load: { state: "ok", source: "/proc/loadavg", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, load1: 0.52, load5: 0.58, load15: 0.59, cpus: 8 },
   space: { state: "ok", source: "statfs", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), ageMs: 10000, stale: false, staleAfterMs: 90000, problems: [],
     roots: [{ path: "/", total: 4 * 1024 ** 3, free: 1024 ** 3, ramBacked: false, fsType: null }, { path: "/tmp", total: 8 * 1024 ** 3, free: 4 * 1024 ** 3, ramBacked: true, fsType: "tmpfs" }] },
-  tmpTop: { state: "ok", source: "scan of /tmp (first-level entries, no shell)", sampledAt: Date.parse("2026-11-24T12:00:00.000Z"), ageMs: 30000, stale: false, staleAfterMs: 900000,
-    entries: [{ name: "big-dir", bytes: 3 * 1024 ** 3 }], scanned: 10, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 5 },
   ...over,
 });
 const monitorCards = (view, root = view.content) => [...root.descendants()].filter((node) => node.tag === "article" && node.dataset.state);
@@ -8956,14 +8954,13 @@ const monitorCards = (view, root = view.content) => [...root.descendants()].filt
 test("Host: the Projects panel shows each reading with its source, sample time and state", async (t) => {
   const view = await mountShellList(t, "#projects", undefined, { hostMonitor: monitorFixture() });
   const cards = monitorCards(view);
-  assert.deepEqual(cards.map((card) => card.dataset.state), ["ok", "ok", "ok", "ok"]);
+  assert.deepEqual(cards.map((card) => card.dataset.state), ["ok", "ok", "ok"]);
   const text = view.text();
   assert.match(text, /Source: \/proc\/pressure · sampled 12:00:20 UTC/);
   assert.match(text, /CPU: some avg10 1\.5% · avg60 0\.8%/);
   assert.match(text, /0\.52 · 0\.58 · 0\.59 \(1 \/ 5 \/ 15 min\) on 8 CPUs/);
   assert.match(text, /\/tmp \(RAM-backed tmpfs\): 4\.0 GiB free of 8\.0 GiB · 50% used/);
-  assert.match(text, /big-dir: 3\.0 GiB/);
-  assert.match(text, /Source: scan of \/tmp \(first-level entries, no shell\) · sampled 12:00:00 UTC/);
+  assert.doesNotMatch(text, /Largest \/tmp|big-dir/, "no /tmp consumers section");
 });
 
 test("Host: stale and unavailable readings are marked and carry no numbers", async (t) => {
@@ -8971,7 +8968,7 @@ test("Host: stale and unavailable readings are marked and carry no numbers", asy
     pressure: { state: "unavailable", source: "/proc/pressure", sampledAt: Date.parse("2026-11-24T12:00:20.000Z"), reason: "Pressure stall information is not available on this host." },
     load: { ...monitorFixture().load, stale: true, ageMs: 200000 },
   }) });
-  assert.deepEqual(monitorCards(view).map((card) => card.dataset.state), ["unavailable", "stale", "ok", "ok"]);
+  assert.deepEqual(monitorCards(view).map((card) => card.dataset.state), ["unavailable", "stale", "ok"]);
   assert.match(view.text(monitorCards(view)[0]), /Pressure stall information is not available on this host\./);
   assert.doesNotMatch(view.text(monitorCards(view)[0]), /avg10/);
   assert.match(view.text(monitorCards(view)[1]), /· stale/);
@@ -8988,7 +8985,7 @@ test("Host: the compact strip's details show the same readings when opened", asy
   view.elements.get("#host-toggle").onclick();
   assert.equal(view.elements.get("#desk-host").hidden, false);
   const cards = monitorCards(view, view.elements.get("#host-detail-metrics"));
-  assert.deepEqual(cards.map((card) => card.dataset.state), ["ok", "ok", "ok", "ok"]);
+  assert.deepEqual(cards.map((card) => card.dataset.state), ["ok", "ok", "ok"]);
   assert.match(view.text(view.elements.get("#host-detail-metrics")), /Source: statfs · sampled 12:00:20 UTC/);
 });
 
@@ -9001,10 +8998,10 @@ test("Host: an open panel turns its readings stale when the desk stops refreshin
   view.elements.get("#host-toggle").onclick();
   await settle(); // opening the panel starts one status read, which the fixture fails
   const metrics = view.elements.get("#host-detail-metrics");
-  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok", "ok"]);
-  clock = realNow + 100_000; // beyond the 90 s bound for pressure, load and space; /tmp's bound is 15 minutes
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"]);
+  clock = realNow + 100_000; // beyond the 90 s bound for pressure, load and space
   await view.tick(15_000);
-  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale", "ok"]);
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"]);
   assert.match(view.text(metrics), /· stale/);
   await settle();
 });
@@ -9021,9 +9018,9 @@ test("Host: aging stops when the page goes away (no timer left behind) and resum
   view.events.get("pagehide")();
   clock = realNow + 100_000;
   await view.tick(15_000);
-  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok", "ok"], "no recheck while the page is away");
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["ok", "ok", "ok"], "no recheck while the page is away");
   view.events.get("pageshow")({ persisted: false });
   await view.tick(15_000);
-  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale", "ok"], "aging resumes on return");
+  assert.deepEqual(monitorCards(view, metrics).map((card) => card.dataset.state), ["stale", "stale", "stale"], "aging resumes on return");
   await settle();
 });

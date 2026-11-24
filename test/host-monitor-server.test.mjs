@@ -38,7 +38,7 @@ test("the owner Host panel read carries the monitor with source and sample time,
     const first = await (await read("paired")).json();
     const monitor = first.host.monitor;
     assert.ok(Number.isFinite(monitor.now));
-    for (const name of ["pressure", "load", "space", "tmpTop"]) {
+    for (const name of ["pressure", "load", "space"]) {
       const section = monitor[name];
       assert.ok(["ok", "unavailable"].includes(section.state), name);
       if (section.state === "ok") {
@@ -47,6 +47,7 @@ test("the owner Host panel read carries the monitor with source and sample time,
         assert.equal(section.stale, false, name);
       } else assert.equal(typeof section.reason, "string", name);
     }
+    assert.equal(monitor.tmpTop, undefined, "no /tmp consumers scan");
     assert.equal(monitor.space.state, "ok");
     assert.deepEqual(monitor.space.roots.map((root) => root.path), ["/", "/tmp"]);
     assert.ok(monitor.space.roots.every((root) => root.total > 0 && root.free >= 0 && typeof root.ramBacked === "boolean"));

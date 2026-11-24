@@ -57,25 +57,5 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
       }),
       ...(s.problems ?? []),
     ]),
-    section("Largest /tmp entries", monitor.tmpTop, monitor, receivedAt, now, (t) => {
-      const lines = t.entries.length
-        ? t.entries.map((e) => `${e.name}: ${e.lowerBound ? "at least " : ""}${size(e.bytes)}` + (e.unreadable > 0 ? ` (${e.unreadable} unreadable)` : "") + (e.scansAgo > 0 ? ` (last measured ${e.scansAgo} scan${e.scansAgo === 1 ? "" : "s"} ago)` : ""))
-        : ["No entries."];
-      lines.push(`Scanned ${t.scanned} entries in ${t.durationMs} ms` + (t.unreadable ? ` · ${t.unreadable} unreadable` : ""));
-      if (t.partial) {
-        const total = Number.isFinite(t.topLevelTotal) ? ` of ${t.topLevelTotal}` : "";
-        const never = t.neverMeasured > 0 ? `, ${t.neverMeasured} never measured` : "";
-        lines.push(t.unscannedTopLevel > 0 || t.neverMeasured > 0
-          ? `Partial scan: sizes are lower bounds; ${t.unscannedTopLevel ?? 0}${total} top-level entries were not reached this time${never}.`
-          : "Partial scan: directories marked \"at least\" are larger than one scan reads, so those sizes are lower bounds.");
-      }
-      if (t.entries.some((e) => e.unreadable > 0)) lines.push("Some contents could not be read, so a directory with unreadable parts is a lower bound, not an exact size.");
-      if (t.listingTruncated) lines.push(t.listingCut
-        ? "This directory is too slow or too large to list in one scan, so it is read in parts across scans; names not reached this time keep their last measured value for up to two whole passes, if memory allows: when it is full, entries in the current window take priority and the largest remaining ones fill what is left."
-        : "This directory has more entries than the scan lists; the rest are not examined.");
-      if (t.droppedForCapacity > 0) lines.push(`Memory of earlier measurements is at its limit: ${t.droppedForCapacity} remembered entries were dropped to stay within memory: entries in the current window are kept first, then the largest of the rest (so an older, larger entry can be dropped for a fresh smaller one, and ties are arbitrary).`);
-      if (t.approximate) lines.push("Very many hard links: some files may be counted more than once.");
-      return lines;
-    }),
   ];
 }
