@@ -2564,11 +2564,20 @@ function projects(selected, target = content) {
       );
       return { missing, modelSelection: p.defaultModelSelection || ts[0]?.modelSelection };
     }
+    const coordinatorMode = tag("select");
+    coordinatorMode.append(
+      Object.assign(tag("option", "Full access"), { value: "full-access" }),
+      Object.assign(tag("option", "Supervised"), { value: "approval-required" }),
+    );
+    coordinatorMode.value = coordinatorMode.dataset.initialValue = "full-access";
+    const coordinatorPermissions = tag("label", "New Coordinator permissions ");
+    coordinatorPermissions.append(coordinatorMode);
     const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
     const setupButton = action("Set up missing team roles", async () => {
       if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !target.contains(setupButton) || !activeProject(state, p.id)) return;
       const { missing, modelSelection } = roleSetupInputs();
       if (!missing.length || !modelSelection) return;
+      const newCoordinatorMode = coordinatorMode.value === "full-access" ? "full-access" : "approval-required";
       const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
       const requireSetup = () => {
         if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !target.contains(setupButton) || !activeProject(state, p.id))
@@ -2600,7 +2609,7 @@ function projects(selected, target = content) {
               projectId: p.id,
               title: role,
               modelSelection,
-              runtimeMode: "approval-required",
+              runtimeMode: role === "Coordinator" ? newCoordinatorMode : "approval-required",
               interactionMode: "default",
               branch: null,
               worktreePath: null,
@@ -2619,9 +2628,14 @@ function projects(selected, target = content) {
     const setupHint = tag("small", "Choose a default project model in T3 to set up the team.");
     function renderRoleSetup() {
       const { missing, modelSelection } = roleSetupInputs();
+      coordinatorPermissions.hidden = !missing.includes("Coordinator");
       const control = !missing.length ? null : modelSelection ? setupButton : setupHint;
-      if ((setup.children[0] ?? null) !== control)
-        setup.replaceChildren(...(control ? [control] : []));
+      if (!control) {
+        if (setup.children.length) setup.replaceChildren();
+      } else if (!setup.contains(control)) {
+        if (control === setupButton) setup.replaceChildren(coordinatorPermissions, setupButton);
+        else setup.replaceChildren(setupHint);
+      }
     }
     renderRoleSetup();
     roleRenderers.add(renderRoleSetup);

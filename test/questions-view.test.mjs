@@ -6796,6 +6796,45 @@ test("same project metadata update refreshes Memory aliases, workspace disk, and
   v.elements.get("#projects-toggle").onclick();
 });
 
+for (const scenario of ["default", "Supervised override", "existing Coordinator thread"]) {
+  test(`team setup applies Coordinator permissions only to new threads: ${scenario}`, async t => {
+    const roles = ["VP", "Researcher", "Reviewer 1", "Reviewer 2"]
+      .map(role => ({ project: "project", role, thread: "existing-" + role }));
+    const coordinatorId = "team-" + createHash("sha256").update("project/Coordinator").digest("hex").slice(0, 32);
+    const existing = scenario === "existing Coordinator thread" ? [{
+      id: coordinatorId, projectId: "project", title: "Existing Coordinator", runtimeMode: "approval-required",
+    }] : [];
+    const view = await mountShellList(t, "#projects/project", null, {
+      strip: true, roles, extraThreads: existing,
+      modelSelection: { model: "fixture", providerInstanceId: "fixture" }, holdCreate: () => {},
+    });
+    const panel = view.elements.get("#desk-projects");
+    try {
+      const label = panel.querySelectorAll("label").find(node => node.textContent.startsWith("New Coordinator permissions"));
+      assert.ok(label);
+      assert.equal(label.hidden, false);
+      const select = label.querySelector("select");
+      assert.deepEqual(select.querySelectorAll("option").map(option => [option.textContent, option.value]),
+        [["Full access", "full-access"], ["Supervised", "approval-required"]]);
+      assert.equal(select.value, "full-access");
+      if (scenario === "Supervised override") select.value = "approval-required";
+      await findControl(panel, "Set up missing team roles").onclick();
+      const dispatches = view.sockets.flatMap(socket => socket.sent)
+        .filter(frame => frame.tag === "orchestration.dispatchCommand")
+        .map(frame => frame.payload);
+      const expected = scenario === "existing Coordinator thread" ? [] : [
+        ["Coordinator", scenario === "Supervised override" ? "approval-required" : "full-access"],
+      ];
+      assert.ok(dispatches.every(command => command.type === "thread.create"));
+      assert.deepEqual(dispatches.map(command => [command.title, command.runtimeMode]),
+        [...expected, ["Writer", "approval-required"]]);
+      assert.equal(view.roleAssignments.find(binding => binding.role === "Coordinator")?.thread, coordinatorId);
+    } finally {
+      if (!panel.hidden) view.elements.get("#projects-toggle").onclick();
+    }
+  });
+}
+
 for (const hadDefault of [true, false]) test(
   hadDefault
     ? "embedded team setup retains its focused button and creates with the updated project default"
