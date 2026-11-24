@@ -452,3 +452,6 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
   wake.stop();
   await wake.idle();
 }
+
+// Shared by the offline evidence report. Importing this module does not start a watcher.
+export { destination as completionDestination, messageText as completionNoticeText };

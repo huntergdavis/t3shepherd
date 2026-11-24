@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 
+export const completionCommandId = values =>
+  'command:completion-candidate:' + createHash('sha256').update(JSON.stringify(values)).digest('hex');
+
 // Prototype only: the caller must validate and own the assignment mapping. No
 // credential, T3 transport, event subscription, or automatic wake is provided.
 export function candidateStore(db) {
@@ -32,7 +35,7 @@ export function candidateStore(db) {
       const values = capture(event), assigned = capture(assignment);
       const { coordinator } = assignment;
       if (!values || !assigned || !valid(coordinator) || assigned.some((v, i) => v !== values[i]) || coordinator === values[2]) return null;
-      const id = 'command:completion-candidate:' + createHash('sha256').update(JSON.stringify(values)).digest('hex');
+      const id = completionCommandId(values);
       db.prepare("INSERT OR IGNORE INTO completion_candidates (environment, project, source, run, coordinator, command_id, status, validated) VALUES (?, ?, ?, ?, ?, ?, 'pending', 1)").run(...values, coordinator, id);
       const item = find.get(...values);
       // A changed destination must not silently redirect an existing receipt.
