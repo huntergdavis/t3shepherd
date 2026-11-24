@@ -317,7 +317,7 @@ let state,
   noticeTimer;
 // Replace the whole cache on pairing or environment changes. Pending work owns its old object.
 let issueCache = {}, issueCapabilityRevision = 0;
-let nativeCountVersion = 0;
+let nativeCountVersion = 0, nativeCountRead;
 let completedNative = new Map(), nativeCompletionRevision = 0, nativeObservation = 0, nativeAccepted = new Map(), nativeEvidenceRows = new Map(), nativeOutcomeVersion = new Map(), nativeOutcomeErrors = new Map();
 const nativeKey = (request) => JSON.stringify([request.thread.id, request.id, request.thread.projectId]);
 function retireNativeCompletions(result, startedRevision, observation, includeNewer = false) {
@@ -587,7 +587,9 @@ function commitBoundaryRead(candidate) {
   if (rolesChanged) for (const render of roleRenderers) render();
   verifiedDeskRead = Math.max(verifiedDeskRead, candidate.ticket.order);
   boundaryVerified = true;
-  if (!projects) reconcileNativeCounts(candidate.next.threads);
+  // A scoped render can be the first verified consumer of a replacement
+  // environment's deferred global count. Settled counts stay settled on probes.
+  if (!projects || state.loadQuestions) reconcileNativeCounts(candidate.next.threads, candidate.next.sequence);
   for (const item of questionRevalidators)
     item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged, projects?.probeOnly);
   if (projects?.probeOnly) navBar(scope()[0]);
@@ -604,26 +606,45 @@ function updateQuestionLinks(questions) {
   for (const link of content.querySelectorAll("[data-question-thread]"))
     link.hidden = !asking.has(link.dataset.questionThread);
 }
-function reconcileNativeCounts(threads) {
-  const targetState = state, generation = version, epoch = nextBoundaryRead, serial = ++nativeCountVersion;
-  const completionRevision = nativeCompletionRevision;
-  const observation = ++nativeObservation;
-  const promise = nativeQuestions(threads, undefined, rpcInEnvironment(targetState.env.environmentId), evidenceThreads());
-  const pending = () => promise;
-  targetState.loadQuestions = pending;
+function cancelNativeCount() {
+  nativeCountRead?.controller.abort();
+  nativeCountRead = undefined;
+}
+function reconcileNativeCounts(threads, sequence = state.sequence) {
+  const targetState = state, generation = version, epoch = nextBoundaryRead;
+  const evidence = evidenceThreads();
+  const targets = threads.filter(thread => thread.pendingRuntimeRequest || evidence.has(thread.id));
+  const key = JSON.stringify([sequence, targets]);
+  // An equal, verified snapshot can adopt the same read. An older observer
+  // cannot publish while authority is unverified or after a new read wins.
+  if (nativeCountRead?.state !== targetState || nativeCountRead?.key !== key ||
+      nativeCountRead?.serial !== nativeCountVersion || targetState.loadQuestions !== nativeCountRead?.load) {
+    cancelNativeCount();
+    const controller = new AbortController();
+    const promise = nativeQuestions(targets, undefined, rpcInEnvironment(targetState.env.environmentId, controller.signal), evidence);
+    const load = () => promise;
+    nativeCountRead = { state: targetState, key, serial: ++nativeCountVersion, controller, load,
+      completionRevision: nativeCompletionRevision, observation: ++nativeObservation };
+    targetState.loadQuestions = load;
+  }
+  const read = nativeCountRead;
+  const current = () => state === targetState && generation === version && epoch === nextBoundaryRead &&
+    read.serial === nativeCountVersion && targetState.loadQuestions === read.load && boundaryVerified && !boundaryReads;
   navBar(scope()[0]);
-  promise.then((result) => {
-    if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
-    retireNativeCompletions(result, completionRevision, observation, true);
+  read.load().then((result) => {
+    if (!current()) return;
+    retireNativeCompletions(result, read.completionRevision, read.observation, true);
     targetState.questions = result.entries.filter((entry) => !completedNative.has(nativeKey(entry)));
     targetState.questionErrors = result.errors;
     targetState.loadQuestions = null;
+    nativeCountRead = undefined;
     updateQuestionLinks(targetState.questions);
     navBar(scope()[0]);
   }).catch((error) => {
-    if (state !== targetState || generation !== version || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified) return;
+    if (!current()) return;
     targetState.questionErrors = [error.message];
     targetState.loadQuestions = null;
+    nativeCountRead = undefined;
     navBar(scope()[0]);
   });
 }
@@ -3518,6 +3539,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   const controller = snapshot === undefined && visibilityManaged ? new AbortController() : null;
   if (snapshot === undefined) invalidateNativeQuestions();
   boundaryVerified = false;
+  cancelNativeCount();
   const generation = ++version;
   legacyGoRefresh?.stop();
   legacyGoRefresh = null;
@@ -3664,7 +3686,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     }
     if (["inbox", "projects", "questions"].includes(view)) {
       if (view === "inbox") performance.mark("inbox-ready");
-      if (state.loadQuestions)
+      if (state.loadQuestions && state.loadQuestions !== nativeCountRead?.load)
         ((load, targetState, epoch, serial, completionRevision, observation) => load()
           .then((result) => {
             if (generation !== version || state !== targetState || state.loadQuestions !== load || epoch !== nextBoundaryRead || serial !== nativeCountVersion || !boundaryVerified || boundaryReads) return;
