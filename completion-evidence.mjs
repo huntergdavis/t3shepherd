@@ -19,7 +19,7 @@ const readCompletions = `
 `;
 
 function receiptEvidence(native, item) {
-  if (!identifier(item.run) || !identifier(item.result_message) ||
+  if (!identifier(item.run) || (!item.sweep_status && !identifier(item.result_message)) ||
       item.command_id !== completionCommandId([item.environment, item.project, item.source, item.run])) return { outcome: "uncertain" };
   const expected = completionNoticeText(item, item.result_message);
   const receipt = native.prepare(`
@@ -80,9 +80,11 @@ export function inspectCompletionEvidence({ native, roles, outbox, environment, 
     const activeProject = native.prepare("SELECT 1 FROM projection_projects WHERE project_id=? AND archived_at IS NULL AND deleted_at IS NULL");
     if (!activeProject.get(project) || !active(source) || !active(coordinator))
       return { ...report, status: "routing-unverified" };
+    const sweepLedger = outbox.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='completion_shell_swept'").get();
     const unresolved = outbox.prepare(`
-      SELECT c.*, o.result_message FROM completion_candidates c
+      SELECT c.*, o.result_message${sweepLedger ? ", s.sweep_status" : ""} FROM completion_candidates c
       JOIN completion_shell_observations o USING(command_id)
+      ${sweepLedger ? "LEFT JOIN completion_shell_swept s USING(command_id)" : ""}
       WHERE c.validated=1 AND c.environment=? AND c.project=? AND c.source=?
         AND c.coordinator=? AND c.status='uncertain'
       ORDER BY c.rowid LIMIT ${intervalLimit + 1}

@@ -152,3 +152,16 @@ test("the offline CLI opens captured database files read-only and leaves their b
   assert.deepEqual(JSON.parse(result.stdout).completions, [{ run: "missed", sequence: 12, outboxStatus: "no-row" }]);
   assert.deepEqual(files.map(path => readFileSync(path)), before);
 });
+
+test("captured receipt checks match swept failed-run notices without a result message", t => {
+  const f = fixture(t);
+  const item = f.observe("failed-sweep");
+  const swept = { ...item, sweep_status: "failed" };
+  f.outbox.exec("CREATE TABLE completion_shell_swept(command_id TEXT PRIMARY KEY, sweep_status TEXT)");
+  f.outbox.prepare("INSERT INTO completion_shell_swept VALUES (?, 'failed')").run(item.command_id);
+  f.outbox.exec("UPDATE completion_shell_observations SET result_message=NULL");
+  f.native.prepare("INSERT INTO orchestration_command_receipts VALUES (?, 'message.dispatch', 'thread', 'coordinator', 'accepted', 52)")
+    .run(item.command_id);
+  f.event(52, "coordinator", "message.updated", { ...f.notice(item), text: completionNoticeText(swept) }, item.command_id);
+  assert.deepEqual(f.report().uncertain, [{ commandId: item.command_id, outcome: "receipt-and-exact-message-event", sequence: 52 }]);
+});
