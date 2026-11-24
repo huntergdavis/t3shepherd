@@ -128,7 +128,7 @@ function watcherSocketFixture(t, ticketResponse = () => Response.json({ ticket: 
   const poller = createApprovalActivityPoller(options);
   const logs = [];
   const start = () => {
-    const stop = startApprovalShellWatcher({
+    const { stop } = startApprovalShellWatcher({
       poller,
       log: line => logs.push(line),
       subscribe: (onShellItems, signal) => t3SocketRequests(new URL("http://fixture.invalid"), null,

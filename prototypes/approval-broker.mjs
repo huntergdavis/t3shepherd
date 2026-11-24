@@ -33,7 +33,7 @@ function roleRefusal(bindings, actor, project, thread, parent = null, discover =
   return "outside-role-scope";
 }
 
-export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles, waitForRecovery = delay }) {
+export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles, waitForRecovery = delay, onDecisionRecorded = () => {} }) {
   const recovery = new AbortController();
   const recoverySignal = recovery.signal;
   db.exec(`
@@ -183,6 +183,12 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
           decision === "accept" || decision === "decline" ? decision : null, outcome, sequence,
         );
         return { outcome, attempt, sequence, identityVerified: false };
+      };
+
+      const recordedDecision = (attempt, sequence) => {
+        const result = record("dispatch-recorded", attempt, sequence);
+        try { onDecisionRecorded({ environmentId, projectId, threadId }); } catch { /* The audit receipt is already durable. */ }
+        return result;
       };
 
       if (![environmentId, projectId, threadId, claimedActor].every(identifier) || !validApprovalRequestId(requestId) ||
@@ -362,7 +368,8 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
           return;
         }
         const sequence = confirmationSequence(result);
-        record(sequence === null ? "dispatch-unknown" : "dispatch-recorded", retry, sequence);
+        if (sequence === null) record("dispatch-unknown", retry);
+        else recordedDecision(retry, sequence);
       }
 
       try {
@@ -375,7 +382,7 @@ export function createApprovalPrototype({ db, adapter, readRoles, withClaimRoles
           return record("preflight-unavailable");
         }
         const sequence = confirmationSequence(result);
-        if (sequence !== null) return record("dispatch-recorded", attempt, sequence);
+        if (sequence !== null) return recordedDecision(attempt, sequence);
       } catch {
         if (!claimed) return record("preflight-unavailable");
       }
