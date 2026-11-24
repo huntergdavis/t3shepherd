@@ -3258,20 +3258,35 @@ function memorySearch(container, projectAliases = null, visible = () => true) {
   return { results, cancel };
 }
 
-// Read-only, standalone and cross-project, like Memory: every user-input question asked in a thread bound to VP or
-// Coordinator (or holding a pending request), with its project, time and recorded answer. No response controls.
+// Read-only, standalone and cross-project, like Memory: every user-input question asked in a thread that is or was
+// bound to VP or Coordinator, or that holds a pending request, with its project, time and recorded answer. Archived
+// threads and threads from replaced role bindings are included when T3 still lists them. No response controls.
 async function questionsAuditView(generation) {
   const targetState = state, env = targetState.env;
-  const roleThreads = new Set(targetState.desk.roles.filter((r) => ["vp", "coordinator"].includes(String(r.role).toLowerCase())).map((r) => r.thread));
-  const threads = targetState.threads.filter((t) => roleThreads.has(t.id) || t.pendingRuntimeRequest);
-  const note = tag("p", "Read-only. User-input questions asked in threads bound to VP or Coordinator, newest first, with project, time and recorded answer (and when it was answered, if T3 recorded that). Issue decisions and coordinator reports are not listed here.", "meta");
-  const status = tag("p", "Reading " + threads.length + " thread" + (threads.length === 1 ? "" : "s") + "…", "meta");
+  const byId = new Map((targetState.rawThreads || targetState.threads).map((t) => [t.id, t]));
+  const isRole = (r) => ["vp", "coordinator"].includes(String(r.role).toLowerCase());
+  const activeIds = targetState.desk.roles.filter(isRole).map((r) => r.thread);
+  const pastIds = (targetState.desk.roleHistory || []).filter(isRole).map((r) => r.thread);
+  const pendingIds = targetState.threads.filter((t) => t.pendingRuntimeRequest).map((t) => t.id);
+  const wanted = [...new Set([...activeIds, ...pendingIds, ...pastIds])];
+  const threads = wanted.map((id) => byId.get(id)).filter(Boolean);
+  const gone = wanted.length - threads.length; // bound or past-bound threads T3 no longer lists (deleted)
+  const archived = threads.filter((t) => t.archivedAt).length;
+  const fromPast = threads.filter((t) => !activeIds.includes(t.id) && !pendingIds.includes(t.id)).length;
+  const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+  const note = tag("p", "Read-only. Native user-input questions (asked in a thread, with the answer T3 recorded), newest first, with project and time. "
+    + "Included: threads bound to VP or Coordinator now, threads from the " + plural((targetState.desk.roleHistory || []).filter(isRole).length, "replaced binding") + " the desk remembers (newest 500), threads with a pending request, and archived threads among them. "
+    + "Not included: owner-decision GitHub issues and coordinator reports; any other thread; and threads T3 no longer lists"
+    + (gone ? " (" + plural(gone, "bound or past-bound thread") + " not found in T3)" : "") + ". This is not a complete record of every question ever asked.", "meta");
+  const status = tag("p", "Reading " + plural(threads.length, "thread") + "…", "meta");
   const list = tag("div");
   const reload = action("Reload audit", () => { refresh(); });
   content.append(note, status, list, row(reload));
   const audit = await readQuestionAudit(threads, rpcInEnvironment(env.environmentId));
   if (generation !== version || state !== targetState) return;
-  status.textContent = audit.rows.length + " question" + (audit.rows.length === 1 ? "" : "s") + " in " + audit.threadsRead + " thread" + (audit.threadsRead === 1 ? "" : "s") + (audit.errors.length ? " · " + audit.errors.length + " thread" + (audit.errors.length === 1 ? "" : "s") + " could not be read" : "");
+  status.textContent = plural(audit.rows.length, "question") + " from " + audit.threadsRead + " of " + plural(audit.threadsAttempted, "thread") + " read"
+    + " (" + archived + " archived, " + fromPast + " from replaced bindings or no longer bound)"
+    + (audit.errors.length ? " · " + plural(audit.errors.length, "thread") + " could not be read" : "") + (gone ? " · " + gone + " not found in T3" : "");
   const shown = audit.rows.slice(0, 200);
   const when = (iso) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleString() : "time unknown");
   list.replaceChildren(
@@ -3280,7 +3295,7 @@ async function questionsAuditView(generation) {
       const item = tag("article", "", "metric-card");
       item.dataset.auditStatus = entry.status;
       item.append(
-        tag("h3", projectName(entry.projectId) + " · " + (entry.thread.title || entry.thread.id)),
+        tag("h3", ((targetState.rawProjects || targetState.projects).find((p) => p.id === entry.projectId)?.title || "Project") + " · " + (entry.thread.title || entry.thread.id) + (entry.thread.archivedAt ? " (archived thread)" : "")),
         tag("p", "Asked " + when(entry.createdAt) + " · " + (entry.status === "pending" ? "Pending, not answered" : entry.status === "answered" ? "Answered" + (entry.answeredAt ? " " + when(entry.answeredAt) : "") : "Closed without a recorded answer"), "meta"),
         ...(entry.questions.length ? entry.questions.map((q) => tag("p", q.question || q.id)) : [tag("p", "Question text unavailable.", "muted")]),
         ...(entry.status === "answered" ? [tag("pre", entry.answer ?? "Answered; the answer text is not in this projection.")] : []),

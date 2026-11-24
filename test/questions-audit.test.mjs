@@ -63,7 +63,8 @@ test("readQuestionAudit sorts newest first across threads, reads each thread onc
   const result = await readQuestionAudit(threads, get);
   assert.deepEqual(result.rows.map((r) => r.id), ["r-t2", "r-t1"], "newest first");
   assert.deepEqual(calls.map((c) => c[0]), Array(4).fill("orchestration.getThreadProjection"), "only the read-only projection call is made");
-  assert.equal(result.threadsRead, 4);
+  assert.equal(result.threadsAttempted, 4);
+  assert.equal(result.threadsRead, 2, "failed reads are not counted as read");
   assert.equal(result.errors.length, 2);
   assert.match(result.errors.join(" "), /Broken: offline/);
   assert.match(result.errors.join(" "), /Moved: scope changed/);

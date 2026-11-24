@@ -1090,7 +1090,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, archivedThreads = [], roleHistory, projectionFor } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1146,6 +1146,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       const projection = { thread: { ...thread, id: "worker2", projectId: secondProject }, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
+    const projectionMatch = path.match(/^\/api\/orchestration\/threads\/([^/]+)$/);
+    if (projectionMatch && projectionFor) { const custom = projectionFor(decodeURIComponent(projectionMatch[1])); if (custom) return custom; }
     if (path === "/api/orchestration/threads/worker") {
       const projection = { thread, runtimeRequests: thread.pendingRuntimeRequest ? [thread.pendingRuntimeRequest] : [], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
@@ -1166,10 +1168,11 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     return Response.json({
       paired,
       env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
-      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history, ...(hostMonitor ? { monitor: hostMonitor } : {}) },
+      desk: { roles, ...(roleHistory ? { roleHistory } : {}), host: { name: "fixture", load: 0, free: 1, total: 1, history, ...(hostMonitor ? { monitor: hostMonitor } : {}) },
         ...(identities ? { identities: typeof identities === "function" ? identities() : identities, identitiesCheckedAt: "2026-11-21T12:00:00.000Z", identitiesError: null } : {}) },
       shell: {
         snapshotSequence: sequence,
+        ...(archivedThreads.length ? { archivedThreads } : {}),
         projects: orderProjects([
           { ...project, archivedAt },
           ...extraProjects,
@@ -9200,4 +9203,66 @@ test("Questions audit leaves the #questions route and its data alone", async (t)
   await view.refresh(); await settle();
   assert.equal(view.href.hash, "#projects/project", "the retained route still returns to the embedded Projects panel");
   assert.match(view.text(view.elements.get("#desk-projects")), /Which format\?/, "the pending question is still there to answer");
+});
+
+// Coverage: archived threads and replaced bindings are read; what is omitted is stated, not implied away.
+const archivedAnswer = { requestId: "old-a", answers: { choice: "Yes" }, attachmentsByQuestionId: {}, questionTextById: { choice: "Archive it?" } };
+function historyProjection(id) {
+  const thread = (projectId, title, archivedAt) => ({ id, projectId, title, ...(archivedAt ? { archivedAt } : {}) });
+  if (id === "archived-vp") {
+    return Response.json({ projection: { thread: thread("project", "Old VP", "2026-11-15T00:00:00.000Z"),
+      runtimeRequests: [{ id: "old-a", kind: "user_input", status: "resolved", createdAt: "2026-11-10T09:00:00.000Z", resolvedAt: "2026-11-10T09:30:00.000Z" }],
+      turnItems: [{ type: "user_input_request", requestId: "old-a", questions: [], questionAnswer: archivedAnswer }] } });
+  }
+  if (id === "replaced-coord") {
+    return Response.json({ projection: { thread: thread("other", "Old coordinator"),
+      runtimeRequests: [{ id: "rc", kind: "user_input", status: "resolved", createdAt: "2026-11-12T09:00:00.000Z", resolvedAt: "2026-11-12T09:10:00.000Z", answers: { a: "Hold" } }],
+      turnItems: [{ type: "user_input_request", requestId: "rc", questions: [{ id: "a", question: "Hold the release?" }] }] } });
+  }
+  if (id === "unreadable") return new Response("nope", { status: 500 });
+  return null;
+}
+const mountHistory = (t, extra = {}) => mountAudit(t, "#questions-audit", {
+  archivedThreads: [
+    { id: "archived-vp", projectId: "project", title: "Old VP", archivedAt: "2026-11-15T00:00:00.000Z" },
+    { id: "unreadable", projectId: "project", title: "Broken archived", archivedAt: "2026-11-14T00:00:00.000Z" },
+  ],
+  extraThreads: [{ id: "replaced-coord", projectId: "other", title: "Old coordinator" }],
+  roleHistory: [
+    { project: "project", role: "VP", thread: "archived-vp", since: "2026-11-01", until: "2026-11-14" },
+    { project: "other", role: "Coordinator", thread: "replaced-coord", since: "2026-11-01", until: "2026-11-13" },
+    { project: "project", role: "Coordinator", thread: "unreadable", since: "2026-11-01", until: "2026-11-12" },
+    { project: "project", role: "VP", thread: "deleted-thread", since: "2026-11-01", until: "2026-11-11" },
+    { project: "project", role: "Writer", thread: "writer-thread", since: "2026-11-01", until: "2026-11-11" },
+  ],
+  projectionFor: historyProjection, ...extra,
+});
+
+test("Questions audit includes archived threads and replaced bindings, and says exactly what it covers and omits", async (t) => {
+  const view = await mountHistory(t);
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /Old VP \(archived thread\)/, "an archived thread's question is listed and labelled");
+  assert.match(text, /Archive it\?/, "its question text comes from the recorded envelope");
+  assert.match(text, /choice: Yes/);
+  assert.match(text, /Old coordinator/, "a replaced binding's non-archived thread is listed");
+  assert.match(text, /Hold the release\?/);
+  assert.match(text, /a: Hold/, "answers recorded on the request itself are shown");
+  // The coverage note names what is and is not included.
+  assert.match(text, /Included: threads bound to VP or Coordinator now, threads from the 4 replaced bindings the desk remembers \(newest 500\), threads with a pending request, and archived threads among them\./);
+  assert.match(text, /Not included: owner-decision GitHub issues and coordinator reports; any other thread; and threads T3 no longer lists \(1 bound or past-bound thread not found in T3\)\./);
+  assert.match(text, /not a complete record of every question ever asked/);
+  assert.ok(!/writer-thread/.test(text), "a Writer binding is not an owner-facing role and is not read");
+});
+
+test("Questions audit counts only threads that were actually read and says how many failed or were not found", async (t) => {
+  const view = await mountHistory(t);
+  await settle(); await settle();
+  const text = view.text(view.content);
+  // worker + worker2 (pending), archived-vp, replaced-coord and unreadable are read attempts (3 of them from replaced
+  // bindings, 2 archived); deleted-thread is not found; the unreadable one fails.
+  assert.match(text, /from 4 of 5 threads read \(2 archived, 3 from replaced bindings or no longer bound\)/, text);
+  assert.match(text, /1 thread could not be read/);
+  assert.match(text, /1 not found in T3/);
+  assert.match(text, /Broken archived/, "the unreadable thread is named");
 });

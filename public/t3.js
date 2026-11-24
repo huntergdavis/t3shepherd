@@ -327,7 +327,8 @@ export async function readQuestionAudit(threads, get) {
     }
   }));
   const rows = results.flatMap((r) => r.rows).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
-  return { rows, errors: results.flatMap((r) => (r.error ? [r.error] : [])), threadsRead: threads.length };
+  const errors = results.flatMap((r) => (r.error ? [r.error] : []));
+  return { rows, errors, threadsAttempted: threads.length, threadsRead: threads.length - errors.length };
 }
 export function questionSource(entries = [], errors = []) {
   return {

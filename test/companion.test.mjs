@@ -399,6 +399,8 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     projectArchived = true;
     const archivedSnapshot = await (await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).json();
     assert.ok(archivedSnapshot.shell.projects[0].archivedAt);
+    assert.ok(Array.isArray(archivedSnapshot.desk.roleHistory), "the owner bootstrap carries the replaced-binding history the Questions audit reads");
+    assert.ok(archivedSnapshot.desk.roleHistory.every((entry) => Object.keys(entry).sort().join() === "project,role,since,thread,until"));
     delayedRoleLookup.release.resolve();
     assert.equal((await archivedRace).status, 400);
     projectArchived = false; delayedRoleLookup = null;
