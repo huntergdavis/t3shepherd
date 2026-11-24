@@ -1090,7 +1090,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, archivedThreads = [], roleHistory, projectionFor } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1146,6 +1146,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       const projection = { thread: { ...thread, id: "worker2", projectId: secondProject }, runtimeRequests: [thread.pendingRuntimeRequest], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
     }
+    const projectionMatch = path.match(/^\/api\/orchestration\/threads\/([^/]+)$/);
+    if (projectionMatch && projectionFor) { const custom = projectionFor(decodeURIComponent(projectionMatch[1])); if (custom) return custom; }
     if (path === "/api/orchestration/threads/worker") {
       const projection = { thread, runtimeRequests: thread.pendingRuntimeRequest ? [thread.pendingRuntimeRequest] : [], turnItems: [] };
       return getProjection ? getProjection(projection) : Response.json({ projection });
@@ -1166,10 +1168,11 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     return Response.json({
       paired,
       env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
-      desk: { roles, host: { name: "fixture", load: 0, free: 1, total: 1, history, ...(hostMonitor ? { monitor: hostMonitor } : {}) },
+      desk: { roles, ...(roleHistory ? { roleHistory } : {}), host: { name: "fixture", load: 0, free: 1, total: 1, history, ...(hostMonitor ? { monitor: hostMonitor } : {}) },
         ...(identities ? { identities: typeof identities === "function" ? identities() : identities, identitiesCheckedAt: "2026-11-21T12:00:00.000Z", identitiesError: null } : {}) },
       shell: {
         snapshotSequence: sequence,
+        ...(archivedThreads.length ? { archivedThreads } : {}),
         projects: orderProjects([
           { ...project, archivedAt },
           ...extraProjects,
@@ -3263,10 +3266,10 @@ for (const role of [null, "Coordinator", "vp"]) {
     const view = await mountShellList(t, "#projects", undefined, { roles });
     const globalLinks = () => view.content.querySelectorAll("a").filter((anchor) =>
       ["All threads", "Memory — all projects", "Questions audit"].includes(anchor.textContent));
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#questions", "#inbox"]);
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#questions-audit", "#inbox"]);
     view.href.hash = "#projects/project";
     await view.refresh();
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#questions", "#inbox"] : []);
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#questions-audit", "#inbox"] : []);
     if (role === "vp") assert.equal(globalLinks()[0].parent.querySelector("strong")?.textContent, "vp");
   });
 }
@@ -8888,7 +8891,7 @@ for (const route of retiredNavRoutes) {
   });
 }
 
-test("the Questions audit link sits beside Memory, goes to #questions, and carries no badge", async (t) => {
+test("the Questions audit link sits beside Memory, goes to #questions-audit, and carries no badge", async (t) => {
   const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const view = await mountShellList(t, "#projects", undefined, { pendingRequest });
   await settle();
@@ -8896,28 +8899,290 @@ test("the Questions audit link sits beside Memory, goes to #questions, and carri
   const memory = links.findIndex((anchor) => anchor.textContent === "Memory — all projects");
   assert.ok(memory >= 0, "the Memory link is there");
   assert.equal(links[memory + 1].textContent, "Questions audit", "the audit link is the next link after Memory");
-  assert.equal(links[memory + 1].href, "#questions");
-  assert.ok(!view.nav.querySelectorAll("a").some((anchor) => anchor.href === "#questions"), "and it is not in the navigation");
+  assert.equal(links[memory + 1].href, "#questions-audit");
+  assert.ok(!view.nav.querySelectorAll("a").some((anchor) => /^#questions/.test(anchor.href)), "and it is not in the navigation");
   assert.doesNotMatch(links[memory + 1].textContent, /\d|\(|…/, "the audit link carries no count");
 });
 
-test("the #questions route stays reachable from the audit link and still shows the preserved question data", async (t) => {
+test("the audit link opens the standalone audit; the retained #questions route still shows the preserved question data", async (t) => {
   const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
-  const view = await mountShellList(t, "#projects", undefined, {
-    pendingRequest,
-    getProjection: (projection) => Response.json({ projection: {
-      ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
-    } }),
-  });
+  const getProjection = (projection) => Response.json({ projection: {
+    ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+  } });
+  const view = await mountShellList(t, "#projects", undefined, { pendingRequest, getProjection });
   await settle();
   const audit = view.content.querySelectorAll("a").find((anchor) => anchor.textContent === "Questions audit");
   assert.ok(audit);
   view.href.hash = audit.href; // following the link
   await view.refresh();
-  await settle();
-  assert.equal(view.content.querySelector("h1")?.textContent, "Questions", "the Questions view renders");
-  assert.match(view.text(), /Proceed\?/, "the pending native question is still listed");
-  assert.ok(view.content.querySelectorAll("input").some((input) => input.placeholder === "Your answer"), "and can still be answered");
+  await settle(); await settle();
+  assert.equal(view.content.querySelector("h1")?.textContent, "Questions audit", "the standalone audit renders");
+  assert.match(view.text(), /Proceed\?/, "the pending native question is listed");
+  assert.equal(view.content.querySelectorAll("input").length, 0, "read-only");
   assert.deepEqual(view.nav.querySelectorAll("a").map((tab) => tab.href), ["#projects", "#workspace", "#play"], "the route does not bring the tab back");
   assert.deepEqual(view.nav.querySelectorAll("a").filter((tab) => tab["aria-current"] === "page").map((tab) => tab.href), ["#projects"], "Projects stays current");
+  view.href.hash = "#questions";
+  await view.refresh();
+  await settle();
+  assert.equal(view.content.querySelector("h1")?.textContent, "Questions", "the retained route still renders the answerable view");
+  assert.ok(view.content.querySelectorAll("input").some((input) => input.placeholder === "Your answer"), "and can still be answered");
+});
+
+// --- Questions audit: standalone, read-only, cross-project (issue #107) ---
+const auditProjection = (projection) => {
+  const id = projection.thread.id;
+  const pending = projection.runtimeRequests[0];
+  const items = [{ type: "user_input_request", requestId: pending.id, questions: [{ id: "a", question: "Which format?" }] }];
+  const requests = [pending];
+  if (id === "worker") {
+    requests.push({ id: "done", kind: "user_input", status: "resolved", createdAt: "2026-11-20T10:00:00.000Z", responseCapability: { type: "message" } },
+      { id: "gone", kind: "user_input", status: "cancelled", createdAt: "2026-11-19T10:00:00.000Z", responseCapability: { type: "message" } });
+    items.push({ type: "user_input_request", requestId: "done", questions: [{ id: "a", question: "Ship on Friday?" }], questionAnswer: { a: "Yes, ship it" } },
+      { type: "user_input_request", requestId: "gone", questions: [{ id: "a", question: "Rename the repo?" }] });
+  } else {
+    requests.push({ id: "other-done", kind: "user_input", status: "resolved", createdAt: "2026-11-21T10:00:00.000Z", resolvedAt: "2026-11-21T11:00:00.000Z", responseCapability: { type: "message" } });
+    // T3's own recorded shape: an envelope with the answers, the question text and (empty) attachments.
+    items.push({ type: "user_input_request", requestId: "other-done", questions: [], questionAnswer: { requestId: "other-done", answers: { choice: "Proceed" }, attachmentsByQuestionId: {}, questionTextById: { choice: "Use SQLite?" } } });
+  }
+  return Response.json({ projection: { ...projection, runtimeRequests: requests, turnItems: items } });
+};
+const auditPending = { id: "q", kind: "user_input", status: "pending", createdAt: "2026-11-22T10:00:00.000Z", responseCapability: { type: "message" } };
+async function mountAudit(t, route, extra = {}) {
+  let view;
+  t.after(() => { // an open embedded Projects panel keeps a shell socket; close it before the fixture's teardown check
+    document.activeElement = null;
+    if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick();
+  });
+  view = await mountShellList(t, route, undefined, { strip: true, pendingRequest: auditPending, secondWorker: true, secondProject: "other",
+    extraProjects: [{ id: "other", title: "Other project" }], getProjection: auditProjection, ...extra });
+  return view;
+}
+const auditCards = (view) => view.content.querySelectorAll("article").filter((card) => card.dataset.auditStatus);
+
+test("Questions audit: one click from the production strip layout opens a standalone cross-project view like Memory", async (t) => {
+  const view = await mountAudit(t, "#projects");
+  await settle();
+  const panel = view.elements.get("#desk-projects");
+  if (panel.hidden) view.elements.get("#projects-toggle").onclick();
+  await settle();
+  const audit = panel.querySelectorAll("a").find((anchor) => anchor.textContent === "Questions audit");
+  assert.equal(audit.href, "#questions-audit");
+  view.href.hash = audit.href; // the one click
+  await view.refresh();
+  await settle(); await settle();
+  assert.equal(view.href.hash, "#questions-audit", "the hash is not rewritten to #projects");
+  assert.equal(view.content.hidden, false, "the standalone content area is shown, like Memory");
+  // Like Memory, a panel the owner had open stays as they left it; the audit is the content area, not the panel.
+  assert.equal(view.content.querySelector("h1")?.textContent, "Questions audit");
+  const cards = auditCards(view);
+  assert.equal(cards.length, 5, "pending, answered and closed questions across both projects, without selecting a project");
+  const text = view.text(view.content);
+  for (const expected of ["Fixture project", "Other project", "Which format?", "Ship on Friday?", "Rename the repo?", "Use SQLite?", "a: Yes, ship it", "choice: Proceed"]) assert.ok(text.includes(expected), expected + " in " + text);
+  assert.deepEqual(cards.map((card) => card.dataset.auditStatus).sort(), ["answered", "answered", "closed", "pending", "pending"]);
+  assert.equal((text.match(/Asked /g) || []).length, 5, "each row says when it was asked");
+  assert.match(text, /Answered \S/, "and an answered row says when T3 recorded the answer");
+});
+
+test("Questions audit is read-only: no inputs, no submit, no response or dispatch is sent", async (t) => {
+  const view = await mountAudit(t, "#questions-audit");
+  await settle(); await settle();
+  assert.equal(auditCards(view).length, 5);
+  assert.equal(view.content.querySelectorAll("input").length + view.content.querySelectorAll("textarea").length + view.content.querySelectorAll("select").length, 0, "no fields");
+  const buttons = view.content.querySelectorAll("button").map((button) => button.textContent);
+  assert.deepEqual(buttons, ["Reload audit"], "the only control reloads the read");
+  const frames = view.sockets.flatMap((socket) => socket.sent);
+  assert.ok(!frames.some((frame) => /respond|dispatchCommand/.test(JSON.stringify(frame))), "nothing is dispatched");
+});
+
+test("Questions audit lists every recorded answer and shows a thread that cannot be read without hiding the rest", async (t) => {
+  const view = await mountAudit(t, "#questions-audit", { getProjection: (projection) => {
+    if (projection.thread.id === "worker2") throw new Error("projection offline");
+    return auditProjection(projection);
+  } });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.equal(auditCards(view).length, 3, "the readable thread's questions are still listed");
+  assert.match(text, /could not be read/);
+  assert.match(text, /projection offline/);
+  assert.match(text, /a: Yes, ship it/);
+});
+
+test("Questions audit leaves the #questions route and its data alone", async (t) => {
+  const view = await mountAudit(t, "#questions-audit");
+  await settle(); await settle();
+  view.href.hash = "#questions/project";
+  await view.refresh(); await settle();
+  assert.equal(view.href.hash, "#projects/project", "the retained route still returns to the embedded Projects panel");
+  assert.match(view.text(view.elements.get("#desk-projects")), /Which format\?/, "the pending question is still there to answer");
+});
+
+// Coverage: archived threads and replaced bindings are read; what is omitted is stated, not implied away.
+const archivedAnswer = { requestId: "old-a", answers: { choice: "Yes" }, attachmentsByQuestionId: {}, questionTextById: { choice: "Archive it?" } };
+function historyProjection(id) {
+  const thread = (projectId, title, archivedAt) => ({ id, projectId, title, ...(archivedAt ? { archivedAt } : {}) });
+  if (id === "archived-vp") {
+    return Response.json({ projection: { thread: thread("project", "Old VP", "2026-11-15T00:00:00.000Z"),
+      runtimeRequests: [{ id: "old-a", kind: "user_input", status: "resolved", createdAt: "2026-11-10T09:00:00.000Z", resolvedAt: "2026-11-10T09:30:00.000Z" }],
+      turnItems: [{ type: "user_input_request", requestId: "old-a", questions: [], questionAnswer: archivedAnswer }] } });
+  }
+  if (id === "replaced-coord") {
+    return Response.json({ projection: { thread: thread("other", "Old coordinator"),
+      runtimeRequests: [{ id: "rc", kind: "user_input", status: "resolved", createdAt: "2026-11-12T09:00:00.000Z", resolvedAt: "2026-11-12T09:10:00.000Z", answers: { a: "Hold" } }],
+      turnItems: [{ type: "user_input_request", requestId: "rc", questions: [{ id: "a", question: "Hold the release?" }] }] } });
+  }
+  if (id === "unreadable") return new Response("nope", { status: 500 });
+  return null;
+}
+const mountHistory = (t, extra = {}) => mountAudit(t, "#questions-audit", {
+  archivedThreads: [
+    { id: "archived-vp", projectId: "project", title: "Old VP", archivedAt: "2026-11-15T00:00:00.000Z" },
+    { id: "unreadable", projectId: "project", title: "Broken archived", archivedAt: "2026-11-14T00:00:00.000Z" },
+  ],
+  extraThreads: [{ id: "replaced-coord", projectId: "other", title: "Old coordinator" }],
+  roleHistory: [
+    { project: "project", role: "VP", thread: "archived-vp", since: "2026-11-01", until: "2026-11-14" },
+    { project: "other", role: "Coordinator", thread: "replaced-coord", since: "2026-11-01", until: "2026-11-13" },
+    { project: "project", role: "Coordinator", thread: "unreadable", since: "2026-11-01", until: "2026-11-12" },
+    { project: "project", role: "VP", thread: "deleted-thread", since: "2026-11-01", until: "2026-11-11" },
+    { project: "project", role: "Writer", thread: "writer-thread", since: "2026-11-01", until: "2026-11-11" },
+  ],
+  projectionFor: historyProjection, ...extra,
+});
+
+test("Questions audit includes archived threads and replaced bindings, and says exactly what it covers and omits", async (t) => {
+  const view = await mountHistory(t);
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /Old VP \(archived thread\)/, "an archived thread's question is listed and labelled");
+  assert.match(text, /Archive it\?/, "its question text comes from the recorded envelope");
+  assert.match(text, /choice: Yes/);
+  assert.match(text, /Old coordinator/, "a replaced binding's non-archived thread is listed");
+  assert.match(text, /Hold the release\?/);
+  assert.match(text, /a: Hold/, "answers recorded on the request itself are shown");
+  // The coverage note names what is and is not included.
+  assert.match(text, /Read: threads bound to VP or Coordinator now, threads from the 4 replaced bindings the desk remembers \(newest 500\), threads with a pending request, and then the 300 most recently active other threads, archived ones included\./);
+  assert.match(text, /Not read: older threads beyond that limit, bound or past-bound threads T3 no longer lists \(1 thread not found\), owner-decision GitHub issues and coordinator reports\./);
+  assert.match(text, /not a complete record of every question ever asked/);
+  assert.ok(!/writer-thread/.test(text), "a Writer binding is not an owner-facing role and is not read");
+});
+
+test("Questions audit counts only threads that were actually read and says how many failed or were not found", async (t) => {
+  const view = await mountHistory(t);
+  await settle(); await settle();
+  const text = view.text(view.content);
+  // worker + worker2 (pending), archived-vp, replaced-coord and unreadable are read attempts (3 of them from replaced
+  // bindings, 2 archived); deleted-thread is not found; the unreadable one fails.
+  assert.match(text, /from 4 of 5 threads read \(2 archived, 0 ordinary threads beyond the bound and pending ones\)/, text);
+  assert.match(text, /1 thread could not be read/);
+  assert.match(text, /1 not found in T3/);
+  assert.match(text, /Broken archived/, "the unreadable thread is named");
+});
+
+// Ordinary threads: a question answered in a Worker/Reviewer/Writer thread stays in the audit.
+const workerAnswered = { requestId: "wq", answers: { choice: "Option B" }, attachmentsByQuestionId: {}, questionTextById: { choice: "Which option?" } };
+const ordinaryProjection = (id) => {
+  if (id !== "ordinary-worker" && !id.startsWith("busy-")) return null;
+  const common = { id, projectId: "project", title: id };
+  if (id === "ordinary-worker") {
+    return Response.json({ projection: { thread: common, runtimeRequests: [{ id: "wq", kind: "user_input", status: "resolved", createdAt: "2026-11-18T09:00:00.000Z", resolvedAt: "2026-11-18T09:20:00.000Z" }],
+      turnItems: [{ type: "user_input_request", requestId: "wq", questions: [], questionAnswer: workerAnswered }] } });
+  }
+  return Response.json({ projection: { thread: common, runtimeRequests: [], turnItems: [] } });
+};
+
+test("Questions audit keeps a question answered in an ordinary Worker thread that is neither bound nor pending", async (t) => {
+  const view = await mountAudit(t, "#questions-audit", {
+    extraThreads: [{ id: "ordinary-worker", projectId: "project", title: "Ordinary worker", updatedAt: "2026-11-18T10:00:00.000Z" }],
+    projectionFor: ordinaryProjection,
+  });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /Ordinary worker/, "the ordinary thread is read although it is not VP or Coordinator and has nothing pending");
+  assert.match(text, /Which option\?/);
+  assert.match(text, /choice: Option B/, "its recorded answer stays visible after the owner answered it");
+  assert.match(text, /1 ordinary threads? beyond the bound and pending ones/);
+});
+
+test("Questions audit reads at most the newest 300 ordinary threads, counts the rest as not read, and never reads more than six at once", async (t) => {
+  const many = Array.from({ length: 330 }, (_, i) => ({ id: "busy-" + String(i).padStart(3, "0"), projectId: "project", title: "busy " + i, updatedAt: "2026-11-" + String(1 + Math.floor(i / 20)).padStart(2, "0") + "T00:00:" + String(i % 60).padStart(2, "0") + ".000Z" }));
+  // Distinct threads in flight: the fixture's RPC layer can deliver a request twice, which is not the audit's concurrency.
+  const inFlightIds = new Map();
+  let peak = 0;
+  const readIds = new Set();
+  const held = [];
+  // The mount waits for the first render, which waits for the reads, so the reads are released while it is pending.
+  let mounted = false;
+  const mounting = mountAudit(t, "#questions-audit", { extraThreads: many, projectionFor: (id) => {
+    const response = ordinaryProjection(id);
+    if (!response) return null;
+    readIds.add(id);
+    inFlightIds.set(id, (inFlightIds.get(id) ?? 0) + 1); peak = Math.max(peak, inFlightIds.size);
+    return new Promise((resolve) => held.push(() => { const n = inFlightIds.get(id) - 1; if (n) inFlightIds.set(id, n); else inFlightIds.delete(id); resolve(response); }));
+  } }).then((view) => { mounted = true; return view; });
+  for (let i = 0; i < 20000 && !mounted; i++) {
+    await settle();
+    for (const release of held.splice(0, 1)) release(); // one read finishes at a time, so the pool refills continuously
+  }
+  const view = await mounting;
+  await settle();
+  const text = view.text(view.content);
+  assert.match(text, /30 older threads not read \(limit\)/, "330 ordinary threads: 300 read, 30 counted as not read");
+  assert.ok(peak <= 6, "at most six distinct threads were being read at once (peak " + peak + ")");
+  assert.equal(readIds.size, 300, "exactly the 300 newest ordinary threads were read");
+  assert.ok(readIds.has("busy-329") && !readIds.has("busy-029"), "newest first: the 30 oldest are the ones left out");
+});
+
+test("Questions audit: overlapping reloads never leave more than six raw projection calls open, because a new run aborts the old one", async (t) => {
+  const many = Array.from({ length: 40 }, (_, i) => ({ id: "busy-" + String(i).padStart(3, "0"), projectId: "project", title: "busy " + i, updatedAt: "2026-11-" + String(1 + (i % 28)).padStart(2, "0") + "T00:00:00.000Z" }));
+  const held = [];
+  let view, peakRaw = 0;
+  // Raw calls: every audit socket that is open and has sent a projection request, duplicates and aborted runs included.
+  const rawOpen = () => view ? view.sockets.filter((s) => !s.closed && s.sent.some((r) => r.tag === "orchestration.getThreadProjection" && r.payload.threadId.startsWith("busy-"))).length : 0;
+  let mounted = false;
+  const mounting = mountAudit(t, "#questions-audit", { extraThreads: many, projectionFor: (id) => {
+    const response = ordinaryProjection(id);
+    if (!response) return null;
+    peakRaw = Math.max(peakRaw, rawOpen());
+    return new Promise((resolve) => held.push(() => resolve(response)));
+  } }).then((v) => { view = v; mounted = true; return v; });
+  for (let i = 0; i < 20000 && !mounted; i++) { await settle(); for (const release of held.splice(0, 1)) release(); }
+  await mounting;
+  peakRaw = 0;
+  // Three overlapping runs in a row, each started while the previous one still has reads in flight.
+  const runs = [];
+  for (let n = 0; n < 3; n++) {
+    runs.push(view.refresh());
+    for (let i = 0; i < 40 && rawOpen() < 6; i++) await settle(); // wait until this run has its six in flight
+    peakRaw = Math.max(peakRaw, rawOpen());
+  }
+  for (let i = 0; i < 20000; i++) { // let the last run finish
+    await settle();
+    peakRaw = Math.max(peakRaw, rawOpen());
+    for (const release of held.splice(0, 1)) release();
+    if (!view.content.querySelectorAll("button").length) continue;
+    if (/\d+ questions? from/.test(view.text(view.content))) break;
+  }
+  await Promise.allSettled(runs);
+  assert.ok(peakRaw >= 1, "reads were in flight");
+  assert.ok(peakRaw <= 6, "raw open projection sockets stayed within the pool size across superseded runs (peak " + peakRaw + ")");
+  assert.equal(view.sockets.filter((s) => !s.closed && s.sent.some((r) => r.tag === "orchestration.getThreadProjection")).length <= 6, true);
+});
+
+test("Questions audit reads an old archived thread that still holds a pending request, even past the ordinary-thread cap", async (t) => {
+  const many = Array.from({ length: 310 }, (_, i) => ({ id: "busy-" + String(i).padStart(3, "0"), projectId: "project", title: "busy " + i, updatedAt: "2026-11-20T00:00:00." + String(i).padStart(3, "0") + "Z" }));
+  const projectionFor = (id) => {
+    if (id === "old-pending") return Response.json({ projection: { thread: { id, projectId: "project", title: "Old archived", archivedAt: "2026-01-02T00:00:00.000Z" },
+      runtimeRequests: [{ id: "op", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00.000Z", responseCapability: { type: "message" } }],
+      turnItems: [{ type: "user_input_request", requestId: "op", questions: [{ id: "a", question: "Still waiting?" }] }] } });
+    return ordinaryProjection(id);
+  };
+  const view = await mountAudit(t, "#questions-audit", {
+    extraThreads: many,
+    archivedThreads: [{ id: "old-pending", projectId: "project", title: "Old archived", archivedAt: "2026-01-02T00:00:00.000Z", updatedAt: "2026-01-02T00:00:00.000Z", pendingRuntimeRequest: { id: "op", kind: "user_input", status: "pending", createdAt: "2026-01-01T00:00:00.000Z" } }],
+    projectionFor,
+  });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /Still waiting\?/, "the old archived thread with a pending request was read as a priority thread");
+  assert.match(text, /Old archived \(archived thread\)/);
 });

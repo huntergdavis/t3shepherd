@@ -259,6 +259,103 @@ export function requestsFor(thread, projection) {
       nativeOnly: !actionableCapability(r.responseCapability) || items.get(r.id)?.questionAnswer != null,
     }));
 }
+// --- Questions audit (issue #107): read-only, every status, no response controls ---
+// The recorded answer is T3's own shape (checked in the installed client schema, t3-0.1.11-nightly.20261117.4851):
+//   questionAnswer = { requestId, questionTextById: {id: text}, answers: {id: string | array}, attachmentsByQuestionId: {id: [...]} }
+// and a runtime request may itself carry `answers` and `resolvedAt` once resolved. A bare answers map, a string or an
+// array of such is accepted too. Anything unreadable is reported as answered with the text unavailable, never guessed.
+const valueText = (value) => {
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    const items = value.map(valueText);
+    return items.length && items.every((item) => item !== null) ? items.join(", ") : null;
+  }
+  if (value && typeof value === "object") return valueText(value.answer ?? value.label ?? value.value ?? value.text ?? null);
+  return null;
+};
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+export function answerText(recorded) {
+  if (recorded == null) return null;
+  if (typeof recorded === "string" || typeof recorded === "number" || typeof recorded === "boolean") return String(recorded);
+  const envelope = isRecord(recorded) && isRecord(recorded.answers);
+  const answers = envelope ? recorded.answers : recorded;
+  const parts = Array.isArray(answers) ? answers : Object.entries(answers).map(([key, value]) => ({ id: key, value }));
+  const lines = parts.map((part) => {
+    if (part == null) return null;
+    if (typeof part === "string") return part;
+    const text = valueText(part.value ?? part.answer ?? part.text);
+    return text === null ? null : (part.id ? part.id + ": " : "") + text;
+  });
+  if (!lines.length || !lines.every((line) => line !== null)) return null;
+  const attachments = envelope && isRecord(recorded.attachmentsByQuestionId) ? Object.values(recorded.attachmentsByQuestionId).reduce((n, list) => n + (Array.isArray(list) ? list.length : 0), 0) : 0;
+  return lines.join("\n") + (attachments ? "\n[" + attachments + " attachment" + (attachments === 1 ? "" : "s") + " not shown]" : "");
+}
+export function auditEntries(thread, projection) {
+  const items = new Map((projection.turnItems || []).filter((item) => item.type === "user_input_request").map((item) => [item.requestId, item]));
+  const requests = (projection.runtimeRequests || []).filter((r) => r.kind === "user_input");
+  const seen = new Set();
+  const entry = (id, request, item) => {
+    // Recorded on the turn item, or on the resolved runtime request itself (T3's request schema has `answers`).
+    const recorded = item?.questionAnswer ?? request?.answers;
+    const pending = (request ? request.status === "pending" : false) && recorded == null;
+    const texts = isRecord(item?.questionAnswer?.questionTextById) ? item.questionAnswer.questionTextById : {};
+    const asked = (item?.questions || []).map((q) => ({ id: q.id, question: q.question ?? q.header ?? texts[q.id] ?? "" }));
+    return {
+      thread, id, projectId: thread.projectId, createdAt: request?.createdAt ?? item?.createdAt ?? null,
+      answeredAt: request?.resolvedAt ?? null,
+      // "closed" is a request that is no longer pending and has no recorded answer anywhere (for example cancelled or expired).
+      status: pending ? "pending" : recorded != null ? "answered" : "closed",
+      // When the item carries no question list, the question text recorded with the answer is used.
+      questions: asked.length ? asked : Object.entries(texts).map(([qid, question]) => ({ id: qid, question: String(question) })),
+      answer: answerText(recorded), answerRecorded: recorded != null,
+    };
+  };
+  const rows = requests.map((request) => { seen.add(request.id); return entry(request.id, request, items.get(request.id)); });
+  for (const [id, item] of items) if (!seen.has(id)) rows.push(entry(id, null, item));
+  return rows;
+}
+// Which threads the audit reads. `priorityIds` (bound to VP or Coordinator now or in the past, or holding a pending
+// request) are always read. Every other thread T3 lists, archived ones included, follows newest-activity first up to
+// `cap` of them; the rest are counted as not read, never silently dropped. The projection call is read-only and the
+// number of simultaneous calls is bounded by readQuestionAudit.
+export const AUDIT_OTHER_THREAD_CAP = 300;
+export function selectAuditThreads(allThreads, priorityIds, cap = AUDIT_OTHER_THREAD_CAP) {
+  const byId = new Map(allThreads.map((t) => [t.id, t]));
+  const chosen = [...new Set(priorityIds)].filter((id) => byId.has(id));
+  const missing = new Set(priorityIds).size - chosen.length;
+  const taken = new Set(chosen);
+  const recency = (t) => String(t.updatedAt ?? t.latestTurn?.completedAt ?? t.createdAt ?? "");
+  const rest = allThreads.filter((t) => !taken.has(t.id)).sort((a, b) => recency(b).localeCompare(recency(a)));
+  const others = rest.slice(0, cap);
+  return { threads: [...chosen.map((id) => byId.get(id)), ...others], priority: chosen.length, others: others.length, notRead: rest.length - others.length, missing };
+}
+// Each thread is read once through the same scoped projection call the Questions view uses, so access is the owner
+// session's. At most `concurrency` reads are in flight; `isCurrent` lets the caller stop the pool when the render or
+// environment it belongs to is gone (unread threads are then not counted as failures).
+export async function readQuestionAudit(threads, get, { concurrency = 6, isCurrent = () => true, onProgress = () => {} } = {}) {
+  const results = new Array(threads.length);
+  let next = 0, done = 0;
+  const worker = async () => {
+    while (isCurrent()) {
+      const index = next++;
+      if (index >= threads.length) return;
+      const thread = threads[index];
+      try {
+        const projection = await get("orchestration.getThreadProjection", { threadId: thread.id });
+        if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId) throw new Error("scope changed");
+        results[index] = { rows: auditEntries(thread, projection), error: null };
+      } catch (error) {
+        results[index] = { rows: [], error: (thread.title || thread.id) + ": " + error.message };
+      }
+      onProgress(++done, threads.length);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(concurrency, threads.length)) }, worker));
+  const finished = results.filter(Boolean);
+  const rows = finished.flatMap((r) => r.rows).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+  const errors = finished.flatMap((r) => (r.error ? [r.error] : []));
+  return { rows, errors, threadsAttempted: finished.length, threadsRead: finished.length - errors.length, stopped: finished.length < threads.length };
+}
 export function questionSource(entries = [], errors = []) {
   return {
     entries,
