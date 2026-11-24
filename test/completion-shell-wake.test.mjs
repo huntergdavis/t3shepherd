@@ -162,23 +162,79 @@ test("pending result and destination are rechecked after a new snapshot and comp
   assert.equal(f.rows()[0].status, "accepted");
 });
 
-test("lost dispatch receipt survives restart and reconciles only exact recipient read-back", async t => {
-  const f = fixture(t);
-  t.after(() => f.db.close());
-  const w = f.wake();
-  await start(w);
+test("delayed receipt checks survive reopening the outbox and require an exact recipient message", async t => {
+  const directory = mkdtempSync(join(process.cwd(), ".completion-readback-fixture-"));
+  const path = join(directory, "outbox.db");
+  const firstDb = new DatabaseSync(path), reopenedDb = new DatabaseSync(path);
+  const f = fixture(t, firstDb);
+  const first = f.wake();
+  let firstOpen = true;
+  t.after(() => {
+    first.stop();
+    if (firstOpen) firstDb.close();
+    reopenedDb.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await start(first);
   f.control.onSend = () => { throw new Error("receipt lost"); };
-  await w.ingest(update(worker("completed")));
-  assert.equal(f.rows()[0].status, "uncertain");
+  const claimedAfter = Date.now();
+  await first.ingest(update(worker("completed")));
+  first.stop();
+  firstDb.close();
+  firstOpen = false;
+  const schedule = () => reopenedDb.prepare("SELECT attempts, due_at FROM completion_shell_readbacks").get();
+  const status = () => reopenedDb.prepare("SELECT status FROM completion_candidates").get().status;
+  const dueAt = schedule().due_at;
+  assert.ok(dueAt >= claimedAfter + 30_000 && dueAt <= Date.now() + 30_000);
+  assert.equal(status(), "uncertain");
+  let now = dueAt - 1;
+  t.mock.method(Date, "now", () => now);
+  const replay = f.wake(reopenedDb);
   const [sent] = f.sent;
-  const replay = f.wake();
   const message = { id: sent.messageId, threadId: "coordinator", role: "user", text: sent.text };
   f.views.get("coordinator").messages = [{ ...message, text: "competing body" }];
   await replay.ingest(snapshot([worker("completed"), coordinator], 3));
-  assert.equal(f.rows()[0].status, "uncertain");
+  await replay.checkReadbacks();
+  assert.deepEqual(f.reads, ["coordinator", "worker"]);
+  assert.equal(schedule().attempts, 0);
+
+  now = dueAt;
+  await replay.checkReadbacks();
+  assert.equal(status(), "uncertain");
+  assert.equal(schedule().attempts, 1);
+  assert.equal(schedule().due_at, dueAt + 90_000);
   f.views.get("coordinator").messages = [message];
-  await replay.ingest(snapshot([worker("completed"), coordinator], 4));
-  assert.equal(f.rows()[0].status, "accepted");
+  now = schedule().due_at - 1;
+  await replay.checkReadbacks();
+  assert.equal(status(), "uncertain");
+  now++;
+  await replay.checkReadbacks();
+  assert.equal(status(), "accepted");
+  assert.equal(schedule(), undefined);
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(f.reads, ["coordinator", "worker", "coordinator", "coordinator"]);
+});
+
+test("two absent recipient checks retain the claim without another dispatch or further native reads", async t => {
+  const f = fixture(t);
+  const w = f.wake();
+  t.after(() => { w.stop(); f.db.close(); });
+  await start(w);
+  f.control.onSend = () => { throw new Error("receipt lost"); };
+  await w.ingest(update(worker("completed")));
+  const schedule = () => f.db.prepare("SELECT attempts, due_at FROM completion_shell_readbacks").get();
+  let now = schedule().due_at;
+  t.mock.method(Date, "now", () => now);
+  await w.checkReadbacks();
+  now = schedule().due_at;
+  await w.checkReadbacks();
+  assert.equal(schedule().attempts, 2);
+  now += 600_000;
+  await w.ingest(snapshot([worker("completed"), coordinator], 3));
+  await w.recheck();
+  await w.checkReadbacks();
+  assert.equal(f.rows()[0].status, "uncertain");
+  assert.deepEqual(f.reads, ["coordinator", "worker", "coordinator", "coordinator"]);
   assert.equal(f.sent.length, 1);
 });
 
@@ -503,8 +559,55 @@ test("completion counters distinguish missing scope and report only fixed labels
   w.report();
   assert.deepEqual(JSON.parse(f.logs.at(-1).slice("Completion wake counters ".length)), {
     "shell-snapshots": 1, "thread-updates": 2, "completed-updates": 2,
-    "drop.project-not-allowed": 1, "drop.role-binding-unavailable": 1,
+    "drop.project-not-allowed": 1, "drop.role-binding-unavailable": 1, "drop.source-unregistered": 1,
   });
-  assert.doesNotMatch(f.logs.at(-1), /private-foreign|fixture|worker/);
+  assert.doesNotMatch(f.logs.join("\n"), /private-foreign|fixture/);
   assert.deepEqual(f.sent, []);
+});
+
+test("scoped lane diagnostics distinguish absent, ineligible and ambiguous registrations from delegation", async t => {
+  const f = fixture(t);
+  const w = f.wake();
+  t.after(() => { w.stop(); f.db.close(); });
+  const lanes = ["unregistered", "ineligible", "ambiguous", "delegated"];
+  const threads = lanes.map(id => worker("running", { id, delegatedFrom: id === "delegated" ? "private-parent" : undefined }));
+  f.roles.push(
+    { thread: "ineligible", project, role: "private-role" },
+    { thread: "ambiguous", project, role: "Reviewer 1" },
+    { thread: "ambiguous", project, role: "Reviewer 2" },
+    { thread: "delegated", project, role: "Reviewer 1" },
+  );
+  await w.ingest(snapshot([...threads, coordinator]));
+  await w.ingest(threads.flatMap(thread => update({ ...thread, status: "completed" })));
+  w.report();
+  const line = f.logs.find(line => line.startsWith("Completion wake lane drops "));
+  const reasons = JSON.parse(line.slice("Completion wake lane drops ".length));
+  assert.deepEqual(reasons.map(({ thread, reason, count }) => [thread, reason, count]).sort(), [
+    ["ambiguous", "source-ambiguous", 1], ["delegated", "delegated-lane", 1],
+    ["ineligible", "source-role-ineligible", 1], ["unregistered", "source-unregistered", 1],
+  ]);
+  assert.doesNotMatch(line, /private-|project-a|run:worker/);
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.reads, []);
+  w.report();
+  assert.equal(f.logs.filter(entry => entry.startsWith("Completion wake lane drops ")).length, 1);
+});
+
+test("legacy uncertain rows receive no new dispatch or automatic read-back", async t => {
+  const f = fixture(t);
+  const w = f.wake();
+  t.after(() => { w.stop(); f.db.close(); });
+  await start(w);
+  f.control.onSend = () => { throw new Error("receipt lost"); };
+  await w.ingest(update(worker("completed")));
+  // Model an uncertain row created before the durable read-back schedule existed.
+  f.db.exec("DELETE FROM completion_shell_readbacks");
+  const before = [...f.reads];
+  const reopened = f.wake();
+  await reopened.ingest(snapshot([worker("completed"), coordinator], 3));
+  await reopened.checkReadbacks();
+  await reopened.recheck();
+  assert.deepEqual(f.reads, before);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.rows()[0].status, "uncertain");
 });
