@@ -139,7 +139,7 @@ const stripRefresh = new Map();
 const populatedPanels = new Set();
 let legacyGoRefresh;
 let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
-let embeddedProjectsSequence;
+let embeddedProjectsSequence, embeddedShellProbe, embeddedShellNeedsWork = false;
 
 function closePanelPicker(returnFocus = false) {
   if (!panelsPopover || panelsPopover.hidden) return;
@@ -204,7 +204,10 @@ function setPanel(key, open, hasFreshBootstrap = false) {
           authority = ++deskReadOrder;
           return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
         }
-        if (await retryBoundary(signal) && !signal.aborted && visible()) await embeddedProjects?.reload(signal);
+        if (await retryBoundary(signal) && !signal.aborted && visible()) {
+          embeddedShellNeedsWork = false;
+          await embeddedProjects?.reload(signal);
+        }
       },
       publish(result) {
         if (!read || authority < verifiedDeskRead) return;
@@ -230,12 +233,18 @@ for (const [key, { button, checkbox }] of stripPanels) {
   if (button) button.onclick = () => setPanel(key, !openPanels.has(key));
   if (checkbox) checkbox.onchange = () => setPanel(key, checkbox.checked);
 }
-function resetStripPanels(clear = false) {
-  embeddedProjects?.suspend();
-  embeddedProjects = null;
+function stopEmbeddedShellUpdates() {
   stopEmbeddedShell?.();
   stopEmbeddedShell = null;
   clearTimeout(embeddedShellTimer);
+  embeddedShellProbe?.abort();
+  embeddedShellProbe = null;
+  embeddedShellNeedsWork = false;
+}
+function resetStripPanels(clear = false) {
+  embeddedProjects?.suspend();
+  embeddedProjects = null;
+  stopEmbeddedShellUpdates();
   closePanelPicker();
   if (clear) openPanels.clear();
   for (const poll of stripRefresh.values()) poll.stop();
@@ -250,20 +259,39 @@ function resetStripPanels(clear = false) {
 }
 function syncEmbeddedShell() {
   if (!compactHostVisible() || !openPanels.has("projects") || !embeddedProjects?.expanded()) {
-    stopEmbeddedShell?.();
-    stopEmbeddedShell = null;
-    clearTimeout(embeddedShellTimer);
+    stopEmbeddedShellUpdates();
     return;
+  }
+  function checkShell(reload) {
+    ++nextBoundaryRead;
+    embeddedShellProbe?.abort();
+    embeddedShellNeedsWork ||= reload;
+    if (embeddedShellNeedsWork) {
+      stripRefresh.get("projects")?.cancel();
+      embeddedProjects?.suspend({ keepMemorySearch: true });
+    }
+    // A full snapshot or rejected ticket can signal a different environment
+    // even without a newer sequence. Verify it without discarding useful reads.
+    invalidateNativeQuestions(!embeddedShellNeedsWork);
+    clearTimeout(embeddedShellTimer);
+    embeddedShellTimer = setTimeout(() => {
+      if (embeddedShellNeedsWork) return stripRefresh.get("projects")?.request();
+      const read = embeddedShellProbe = new AbortController();
+      void retryBoundary(read.signal, true).then(changed => {
+        if (!changed || read.signal.aborted) return;
+        embeddedProjects?.suspend({ keepMemorySearch: true });
+        return embeddedProjects?.reload(read.signal);
+      }).catch(error => {
+        if (!read.signal.aborted) feedback(error.message);
+      }).finally(() => {
+        if (embeddedShellProbe === read) embeddedShellProbe = null;
+      });
+    }, 500);
   }
   stopEmbeddedShell ??= subscribeShell((sequence, snapshot) => {
     if (!snapshot && sequence <= embeddedProjectsSequence) return;
-    ++nextBoundaryRead;
-    stripRefresh.get("projects")?.cancel();
-    embeddedProjects?.suspend({ keepMemorySearch: true });
-    invalidateNativeQuestions();
-    clearTimeout(embeddedShellTimer);
-    embeddedShellTimer = setTimeout(() => stripRefresh.get("projects")?.request(), 500);
-  });
+    checkShell(!snapshot || sequence > embeddedProjectsSequence);
+  }, () => checkShell(false));
 }
 function syncStripVisibility() {
   compactHostRefresh?.visibilityChanged();
@@ -473,18 +501,18 @@ function roleBindings(roles) {
   return JSON.stringify(roles.map((r) => [r.project, r.role.toLowerCase(), r.thread ?? null, registeredApprover(r)])
     .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
 }
-function invalidateNativeQuestions() {
+function invalidateNativeQuestions(keepRows = false) {
   boundaryVerified = false;
   const active = document.activeElement;
   const key = active?.closest?.("article")?.dataset?.nativeKey;
   if (key && active?.dataset?.nativeResponse)
     interruptedQuestionFocus = { key, text: active.textContent, environmentId: state?.env.environmentId };
-  for (const item of questionRevalidators) item.invalidate();
+  for (const item of questionRevalidators) item.invalidate(keepRows);
   if (state) navBar(scope()[0]);
 }
-function beginBoundaryRead(signal) {
+function beginBoundaryRead(signal, keepRows = false) {
   if (boundaryReads++ === 0) boundaryCandidate = null;
-  invalidateNativeQuestions();
+  invalidateNativeQuestions(keepRows);
   return { id: ++nextBoundaryRead, generation: version, order: ++deskReadOrder, signal };
 }
 function currentBoundaryRead(ticket) {
@@ -509,10 +537,7 @@ function endBoundaryRead(ticket, next) {
 function commitBoundaryRead(candidate) {
   const projects = candidate.ticket.projects;
   // A shell/status invalidation supersedes reads before the debounce starts.
-  if (candidate.ticket.id !== nextBoundaryRead || candidate.ticket.signal?.aborted) {
-    invalidateNativeQuestions();
-    return;
-  }
+  if (candidate.ticket.id !== nextBoundaryRead || candidate.ticket.signal?.aborted) return;
   if (candidate.ticket.generation !== version) {
     // Only a successfully validated newer render can restore its own authority.
     boundaryVerified = Boolean(state && validatedRenderGeneration === version);
@@ -525,11 +550,12 @@ function commitBoundaryRead(candidate) {
     return;
   }
   if (!candidate?.next || candidate.next.env.environmentId !== state?.env.environmentId) {
-    invalidateNativeQuestions();
+    invalidateNativeQuestions(Boolean(projects));
     return;
   }
   const rolesChanged = roleBindings(state.desk.roles) !== roleBindings(candidate.next.desk.roles);
   const issuesChanged = Boolean(state.env.capabilities.issues) !== Boolean(candidate.next.env.capabilities.issues);
+  const reload = !projects?.probeOnly || candidate.next.sequence !== embeddedProjectsSequence || rolesChanged || issuesChanged;
   state.env = candidate.next.env;
   if (issuesChanged) {
     issueCapabilityRevision++;
@@ -554,14 +580,16 @@ function commitBoundaryRead(candidate) {
   verifiedDeskRead = Math.max(verifiedDeskRead, candidate.ticket.order);
   boundaryVerified = true;
   if (!projects) reconcileNativeCounts(candidate.next.threads);
-  for (const item of questionRevalidators) item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged);
+  for (const item of questionRevalidators)
+    item.revalidate(candidate.next.threads, Boolean(projects), issuesChanged, projects?.probeOnly);
+  if (projects?.probeOnly) navBar(scope()[0]);
   if (!hostTimer && shellViewVisible()) resumeStatusPolling?.();
   if (shellGeneration === version && candidate.next.sequence > state.sequence) {
     // Verification can advance the snapshot without rendering the shell view.
     shellDirty = true;
     scheduleShellRefresh();
   }
-  return true;
+  return reload;
 }
 function updateQuestionLinks(questions) {
   const asking = new Set(questions.map((question) => question.thread.id));
@@ -591,10 +619,12 @@ function reconcileNativeCounts(threads) {
     navBar(scope()[0]);
   });
 }
-async function retryBoundary(signal) {
-  const ticket = beginBoundaryRead(signal);
+async function retryBoundary(signal, probeOnly = false) {
+  // Scoped Projects reads verify the boundary before starting any data reload.
+  // Keep settled question rows visible, with actions blocked during verification.
+  const ticket = beginBoundaryRead(signal, Boolean(signal));
   const commit = signal && Promise.withResolvers();
-  if (commit) ticket.projects = { resolve: commit.resolve };
+  if (commit) ticket.projects = { resolve: commit.resolve, probeOnly };
   let next;
   try {
     next = await readDesk({ deferQuestions: true, signal });
@@ -1397,12 +1427,14 @@ async function questionView(project, generation, target = content, panel) {
     await loadNative();
   }
 
-  function invalidateNative() {
-    ++nativeLoad;
-    sources.native = loadingQuestions(sources.native.entries);
+  function invalidateNative(keepRows) {
+    if (!keepRows) {
+      ++nativeLoad;
+      sources.native = loadingQuestions(sources.native.entries);
+    }
     render();
   }
-  const revalidator = { invalidate: invalidateNative, revalidate(latestThreads, scoped, issuesChanged) {
+  const revalidator = { invalidate: invalidateNative, revalidate(latestThreads, scoped, issuesChanged, renderRetained) {
     latestVerifiedThreads = latestThreads;
     if (issuesChanged) {
       issueLoad++;
@@ -1413,6 +1445,7 @@ async function questionView(project, generation, target = content, panel) {
       if (!scoped && panelVisible()) void loadIssues();
     }
     if (!scoped && panelVisible()) return loadNative();
+    if (renderRetained && !issuesChanged) render();
   } };
   questionRevalidators.add(revalidator);
   panel?.register({
