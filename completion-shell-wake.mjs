@@ -10,6 +10,9 @@ const id = value => typeof value === "string" && value.length > 0 && value.lengt
 const active = item => item && !item.archivedAt && !item.deletedAt;
 const byId = (items, value) => items?.filter(item => item.id === value) ?? [];
 const sequence = value => Number.isSafeInteger(value) && value >= 0;
+const observationRetryMs = [100, 500, 2000];
+const observationLifetimeMs = 10_000;
+const observationLimit = 256;
 
 function destination(roles, project, source) {
   const workers = roles.filter(role => role.thread === source);
@@ -57,14 +60,17 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
-  const list = db.prepare(`SELECT c.* FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
+  const list = db.prepare(`SELECT c.*, c.rowid AS observation_order
+    FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
     WHERE c.environment = ? AND c.validated = 1 AND c.status IN ('pending', 'uncertain')
       AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
 
-  const projects = new Map(), threads = new Map(), queue = new Set();
-  let lastSequence = null, controller = new AbortController(), flight;
+  const projects = new Map(), threads = new Map(), queue = new Set(), staged = new Map();
+  let lastSequence = null, controller = new AbortController(), flight, retryTimer;
 
   function reset() {
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
     controller.abort();
     controller = new AbortController();
     lastSequence = null;
@@ -80,21 +86,64 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       });
   }
 
-  function saveCompletion(thread) {
+  function stageCompletion(thread) {
     if (!allowedProjects.has(thread.projectId) || !active(projects.get(thread.projectId)) ||
         thread.delegatedFrom || thread.lineage?.relationshipToParent === "subagent" || thread.lineage?.sideChat || thread.latestRunBackgroundWake ||
         !linkPart(thread.id) || !id(thread.latestRunId)) return;
-    const recipient = destination(readRoles(environment), thread.projectId, thread.id);
-    if (!recipient || !active(threads.get(recipient)) || threads.get(recipient).projectId !== thread.projectId) return;
+    const key = JSON.stringify([thread.projectId, thread.id, thread.latestRunId]);
+    if (staged.has(key)) return;
+    if (staged.size >= observationLimit) {
+      log("Completion wake observation buffer full; observation not retained.");
+      return;
+    }
     const item = { environment, project: thread.projectId, source: thread.id, run: thread.latestRunId, status: "completed" };
+    staged.set(key, { item, expires: performance.now() + observationLifetimeMs, retries: 0, coordinator: null });
+  }
+
+  function saveCompletion(observed) {
+    const { item } = observed;
+    const source = threads.get(item.source);
+    if (!active(projects.get(item.project)) || !active(source) || source.projectId !== item.project) return;
+    const recipient = destination(readRoles(environment), item.project, item.source);
+    if (!recipient || (observed.coordinator && observed.coordinator !== recipient) ||
+        !active(threads.get(recipient)) || threads.get(recipient).projectId !== item.project) return;
+    observed.coordinator = recipient;
     db.exec("BEGIN IMMEDIATE");
     try {
       const candidate = store.observe(item, { ...item, coordinator: recipient });
       if (candidate) observe.run(candidate.command_id);
       db.exec("COMMIT");
+      if (candidate) queue.add(item.source);
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
+    }
+  }
+
+  // Keep the immutable transition in FIFO order until it is durably written.
+  // A full snapshot replaces the routing hint, but it cannot replace the observation.
+  function persistStaged() {
+    if (lastSequence === null || retryTimer !== undefined) return;
+    for (const [key, observed] of staged) {
+      if (performance.now() < observed.expires) {
+        try {
+          saveCompletion(observed);
+          staged.delete(key);
+          continue;
+        } catch {
+          const wait = observationRetryMs[observed.retries++];
+          if (wait !== undefined) {
+            if (observed.retries === 1) log("Completion wake observation unavailable; retrying.");
+            retryTimer = setTimeout(() => {
+              retryTimer = undefined;
+              void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+            }, wait);
+            return;
+          }
+        }
+      }
+      staged.delete(key);
+      log("Completion wake observation retry budget exhausted; no dispatch.");
     }
   }
 
@@ -148,29 +197,36 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   }
 
   async function drain() {
+    persistStaged();
     while (queue.size) {
       const keys = [...queue], signal = controller.signal;
       queue.clear();
       const rows = keys.includes(null) ? list.all(environment, null, null, null)
         : keys.flatMap(key => list.all(environment, key, key, key));
       const unique = new Map(rows.map(row => [row.command_id, row]));
-      for (const item of unique.values()) {
+      for (const item of [...unique.values()].sort((a, b) => a.observation_order - b.observation_order)) {
         if (signal.aborted) break;
         try { await examine(item, signal); }
         catch { if (!signal.aborted) log("Completion wake result unavailable or dispatch unconfirmed."); }
       }
+      persistStaged();
     }
   }
 
   function drainQueued() {
     return flight ??= Promise.resolve().then(drain).finally(() => {
       flight = null;
-      if (queue.size) return drainQueued();
+      if (queue.size || (staged.size && lastSequence !== null && retryTimer === undefined)) return drainQueued();
     });
   }
 
   return {
     reset,
+    stop() {
+      reset();
+      if (staged.size) log("Completion wake stopped with uncommitted observations.");
+      staged.clear();
+    },
     idle: () => flight,
     recheck() {
       if (lastSequence !== null) queue.add(null);
@@ -198,7 +254,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           threads.set(thread.id, thread);
           if (previous?.status === "running" && thread.status === "completed" &&
               previous.latestRunId === thread.latestRunId && previous.projectId === thread.projectId)
-            saveCompletion(thread);
+            stageCompletion(thread);
           if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
         }
       }
@@ -246,5 +302,6 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
     backoff = Math.min(backoff * 2, 30_000);
     await delay(wait, undefined, { signal }).catch(() => {});
   }
+  wake.stop();
   await wake.idle();
 }
