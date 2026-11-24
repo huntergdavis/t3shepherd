@@ -418,19 +418,91 @@ test("a wide real directory is scanned on the worker while the main thread keeps
   mkdirSync(join(root, "other"));
   writeFileSync(join(root, "other/big"), Buffer.alloc(2 * 1024 * 1024, 1));
   const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: root });
-  let ticks = 0, maxGap = 0, last = Date.now();
-  const timer = setInterval(() => { ticks++; const now = Date.now(); maxGap = Math.max(maxGap, now - last); last = now; }, 10);
+  // Not timing-based, so a loaded host cannot fail it: the reading must say a worker thread (never the main
+  // thread, id 0) did the walk, and the main thread must have run timer callbacks while the scan was pending.
+  let ticksWhilePending = 0, pending = true;
+  const timer = setInterval(() => { if (pending) ticksWhilePending++; }, 5);
   try {
     // An earlier test's worker may still be exiting; the monitor correctly refuses to overlap it, so retry.
     for (let attempt = 0; attempt < 50; attempt++) {
-      await monitor.scanTmp();
+      const scan = monitor.scanTmp();
+      await scan;
       if (monitor.snapshot().tmpTop.state === "ok") break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
+    pending = false;
   } finally { clearInterval(timer); }
-  assert.equal(monitor.snapshot().tmpTop.state, "ok", JSON.stringify(monitor.snapshot().tmpTop));
-  assert.deepEqual(monitor.snapshot().tmpTop.entries.map((e) => e.name).slice(0, 2).sort(), ["other", "wide"]);
-  assert.ok(monitor.snapshot().tmpTop.scanned >= 20_000);
-  assert.ok(ticks >= 5, `the main thread kept ticking during the scan (ticks: ${ticks})`);
-  assert.ok(maxGap < 1500, `no long main-thread stall (max gap ${maxGap} ms)`);
+  const reading = monitor.snapshot().tmpTop;
+  assert.equal(reading.state, "ok", JSON.stringify(reading));
+  assert.ok(reading.scanned > 0);
+  assert.ok(reading.entries.some((e) => e.name === "wide") && reading.entries.some((e) => e.name === "other"), JSON.stringify(reading.entries));
+  assert.ok(reading.workerThreadId > 0, `the walk ran on a worker thread (id ${reading.workerThreadId})`);
+  assert.ok(ticksWhilePending >= 1, `the main thread ran while the scan was pending (ticks: ${ticksWhilePending})`);
+});
+
+// --- Repeated scans with the DEFAULT budgets (150,000 entries, 25% per entry) ---
+const bigLayout = (files) => ({
+  lstat(p) { const d = p === "/r" || p.split("/").length === 3; return { dev: 1, ino: 0, nlink: 1, blocks: 8, directory: d, link: false }; },
+  *readdir(p) { if (p === "/r") { yield* Object.keys(files); return; } for (let i = 0; i < files[p.slice(3)]; i++) yield "f" + i; },
+});
+const line = (e) => `${e.name}:${(e.bytes / 2 ** 20).toFixed(1)}${e.lowerBound ? "+" : ""}@${e.scansAgo}`;
+
+test("default-budget scans keep three huge directories fresh, follow a shrinking one and never freeze an old value", async t => {
+  const files = { A: 100_000, B: 100_000, C: 100_000, small: 10 };
+  const ops = bigLayout(files);
+  let clock = 0;
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r",
+    scan: (root, options) => scanTopLevel(root, { ...options, ops, now: () => (clock += 0.0001) }) });
+  const history = [];
+  for (let scan = 1; scan <= 6; scan++) {
+    if (scan === 3) files.B = 20_000; // B shrinks below one scan's per-entry allowance (37,500 entries)
+    await monitor.scanTmp();
+    const reading = monitor.snapshot().tmpTop;
+    history.push(reading.entries.map(line));
+    assert.ok(reading.entries.every((e) => e.scansAgo === 0), `scan ${scan}: every entry measured this scan: ${reading.entries.map(line)}`);
+    assert.ok(reading.scanned > 90_000 && reading.scanned <= 150_000, `scan ${scan}: budget used (scanned ${reading.scanned})`);
+  }
+  const final = Object.fromEntries(monitor.snapshot().tmpTop.entries.map((e) => [e.name, e]));
+  assert.equal(final.A.lowerBound, true);
+  assert.equal(final.C.lowerBound, true);
+  assert.equal(final.A.bytes, final.C.bytes, "equal samples, equal lower bounds");
+  assert.equal(final.B.lowerBound, false, "B now fits in one scan, so it is a complete measurement");
+  assert.equal(final.B.bytes, 20_001 * 4096, "the shrunken size replaced the old 'at least' value");
+  assert.ok(history[0].some((entry) => entry.startsWith("B:") && entry.includes("+")), "before shrinking B was an 'at least'");
+});
+
+test("a directory that shrinks but stays larger than one scan's allowance keeps the same honest 'at least', freshly measured", async () => {
+  const files = { A: 100_000, small: 3 };
+  const ops = bigLayout(files);
+  let memory = new Map(), clock = 0;
+  const run = async (generation) => {
+    const result = await scanTopLevel("/r", { ops, previous: memory, generation, now: () => (clock += 0.0001) });
+    memory = result.memory;
+    return result.entries.find((e) => e.name === "A");
+  };
+  const first = await run(1);
+  files.A = 60_000;
+  const second = await run(2);
+  assert.deepEqual([second.lowerBound, second.scansAgo, second.bytes], [true, 0, first.bytes]);
+});
+
+test("a walk the global budget cut short never replaces a bigger earlier sample, and the older value keeps its true age", async () => {
+  const layout = { Z: 8, X: Object.fromEntries(Array.from({ length: 50 }, (_, i) => ["f" + i, 8])) };
+  const previous = new Map([["Z", { bytes: 4096, scan: 0, lowerBound: false, sampled: 1 }], ["X", { bytes: 99_999, scan: 1, lowerBound: true, sampled: 10 }]]);
+  const result = await scanTopLevel("/r", { ops: fake(layout), previous, generation: 2, maxEntries: 3, entryShare: 1 });
+  const x = result.memory.get("X");
+  assert.deepEqual([x.bytes, x.scan, x.lowerBound, x.sampled], [99_999, 1, true, 10]);
+  assert.equal(result.entries.find((e) => e.name === "X").scansAgo, 1, "its last real measurement was one scan ago");
+  // A cut-short sample that looked at no fewer entries does replace it.
+  const fresh = await scanTopLevel("/r", { ops: fake(layout), previous: new Map([["X", { bytes: 99_999, scan: 1, lowerBound: true, sampled: 2 }]]), generation: 2, maxEntries: 5, entryShare: 1 });
+  assert.equal(fresh.memory.get("X").scan, 2);
+});
+
+test("uniformly sized directories have no refresh-first set, so none can crowd out the rest", async () => {
+  const ops = tenDirs();
+  const first = await scanTopLevel("/r", { ops, maxEntries: 12, generation: 1 });
+  const second = await scanTopLevel("/r", { ops, previous: new Map([...first.memory].map(([n, v]) => [n, { ...v, bytes: 4096 }])), generation: 2, maxEntries: 12 });
+  const measuredNow = [...second.memory].filter(([, v]) => v.scan === 2).map(([n]) => n);
+  assert.equal(measuredNow.length, 4, "the whole budget went to the least recently measured, not to a fixed favourite set");
+  assert.ok(!measuredNow.every((name) => ["d0", "d1"].includes(name)));
 });

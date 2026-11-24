@@ -74,6 +74,15 @@ test("a partial scan says its sizes are lower bounds and how much was not reache
   assert.equal(find(empty, "Largest /tmp directories").lines[0], "No entries.");
 });
 
+test("when every entry was reached but some were cut short, the note says which sizes are lower bounds instead of claiming entries were missed", () => {
+  const items = describeHostMonitor(base({ tmpTop: { ...base().tmpTop, partial: true, unscannedTopLevel: 0, neverMeasured: 0, topLevelTotal: 4,
+    entries: [{ name: "huge", bytes: 5 * 1024 ** 3, scansAgo: 0, lowerBound: true }, { name: "fits", bytes: 78 * 1024 ** 2, scansAgo: 0, lowerBound: false }] } }), { receivedAt: 1, now: 1 });
+  assert.deepEqual(find(items, "Largest /tmp directories").lines.slice(0, 2), ["huge: at least 5.0 GiB", "fits: 78.0 MiB"]);
+  const note = find(items, "Largest /tmp directories").lines.at(-1);
+  assert.match(note, /^Partial scan: directories marked "at least" are larger than one scan reads, so those sizes are lower bounds\.$/);
+  assert.doesNotMatch(note, /not reached/);
+});
+
 test("a desk that reports no monitor is shown as unavailable, never as healthy", () => {
   for (const missing of [undefined, null, "x"]) {
     const [only, ...rest] = describeHostMonitor(missing);

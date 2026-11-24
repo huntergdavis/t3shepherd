@@ -65,7 +65,9 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
       if (t.partial) {
         const total = Number.isFinite(t.topLevelTotal) ? ` of ${t.topLevelTotal}` : "";
         const never = t.neverMeasured > 0 ? `, ${t.neverMeasured} never measured` : "";
-        lines.push(`Partial scan: sizes are lower bounds; ${t.unscannedTopLevel ?? 0}${total} top-level entries were not reached this time${never}.`);
+        lines.push(t.unscannedTopLevel > 0 || t.neverMeasured > 0
+          ? `Partial scan: sizes are lower bounds; ${t.unscannedTopLevel ?? 0}${total} top-level entries were not reached this time${never}.`
+          : "Partial scan: directories marked \"at least\" are larger than one scan reads, so those sizes are lower bounds.");
       }
       if (t.approximate) lines.push("Very many hard links: some files may be counted more than once.");
       return lines;
