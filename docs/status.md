@@ -84,7 +84,9 @@ own success; a hook failure must not undo a merge or a deploy.
   `set -o pipefail; node scripts/merge-broker.mjs accept ... | tee /dev/stderr | node scripts/status-label.mjs merged-from-broker`
   (with `pipefail` a broker refusal still fails the pipeline; the hook's own exit status is the last stage's otherwise)
   (`merged-from-broker` takes only a `merged` or `already-merged` result for a registered repo; the project comes
-  from the result's `repo`). The permanent wiring is one call after the broker's merge verification step.
+  from the result's `repo`. It accepts the broker's `accept` line or the slimmer `{repo,pr,head,outcome,mergeSha}`
+  payload, and a `mergeSha` that differs from the PR's merge commit is refused as a stale receipt. A caller that
+  runs the hook with a minimal environment must still pass `PATH`, `HOME` (for `gh` auth) or `GH_TOKEN`, and `DESK_DATA`.) The permanent wiring is one call after the broker's merge verification step.
 - deploy tool, after the health checks pass:
   `node scripts/status-label.mjs deployed --project t3shepherd --sha <full-sha> [--issue <N>]`
 

@@ -414,6 +414,15 @@ describe("hook command line", () => {
       assert.equal(JSON.parse(r.stdout).outcome, "invalid-arguments");
     }
     assert.equal((await run(line(), ["merged-from-broker", "--project", "t3shepherd"])).code, 2, "the project cannot be overridden");
+    // The #120 author's hook payload has no ok field; a mismatched mergeSha is a stale receipt and writes nothing.
+    const slim = extra => JSON.stringify({ repo: POOL, pr: 20, head: sha("d"), outcome: "merged", mergeSha: sha("1"), ...extra }) + "\n";
+    assert.equal((await run(slim())).code, 0);
+    state.calls.length = 0;
+    const stale = await run(slim({ mergeSha: sha("2") }));
+    assert.equal(stale.code, 2);
+    assert.equal(JSON.parse(stale.stdout).outcome, "merge-sha-mismatch");
+    assert.equal(writes(state).length, 0);
+    assert.equal(JSON.parse((await run(slim({ mergeSha: "abc" }))).stdout).outcome, "invalid-arguments");
   });
 
   test("scripts/status-label.mjs runs end to end with a stand-in gh", async () => {
