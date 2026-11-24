@@ -13,15 +13,25 @@ const sequence = value => Number.isSafeInteger(value) && value >= 0;
 const observationRetryMs = [100, 500, 2000];
 const observationLifetimeMs = 10_000;
 const observationLimit = 256;
+const initialReadbackMs = 30_000;
+const repeatReadbackMs = 90_000;
+const readbackBatchLimit = 4;
+const laneDiagnosticLimit = 64;
+const readbacks = Symbol("receipt read-back");
 
-function destination(roles, project, source) {
+function destination(roles, project, source, refuse = () => null) {
   const workers = roles.filter(role => role.thread === source);
+  if (!workers.length) return refuse("source-unregistered");
+  if (workers.length !== 1) return refuse("source-ambiguous");
+  if (workers[0].project !== project) return refuse("source-project-mismatch");
+  if (!isWorkerRole(workers[0].role)) return refuse("source-role-ineligible");
   const coordinators = roles.filter(role => role.project === project && role.role.toLowerCase() === "coordinator");
-  if (workers.length !== 1 || workers[0].project !== project || !isWorkerRole(workers[0].role) ||
-      coordinators.length !== 1) return null;
+  if (!coordinators.length) return refuse("coordinator-unregistered");
+  if (coordinators.length !== 1) return refuse("coordinator-ambiguous");
   const [{ thread }] = coordinators;
-  return linkPart(thread) && thread !== source && roles.filter(role => role.thread === thread).length === 1
-    ? thread : null;
+  if (!linkPart(thread) || thread === source) return refuse("coordinator-invalid");
+  if (roles.filter(role => role.thread === thread).length !== 1) return refuse("coordinator-ambiguous");
+  return thread;
 }
 
 function resultPointer(projection, { project, source, run }) {
@@ -56,18 +66,57 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   db.exec(`CREATE TABLE IF NOT EXISTS completion_shell_observations (
     command_id TEXT PRIMARY KEY,
     result_message TEXT
-  )`);
+  );
+  CREATE TABLE IF NOT EXISTS completion_shell_readbacks (
+    command_id TEXT PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    due_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS completion_shell_readbacks_due
+    ON completion_shell_readbacks(due_at) WHERE attempts < 2;
+  CREATE TRIGGER IF NOT EXISTS completion_shell_schedule_readback
+    AFTER UPDATE OF status ON completion_candidates
+    WHEN OLD.status = 'pending' AND NEW.status = 'uncertain'
+      AND EXISTS (SELECT 1 FROM completion_shell_observations WHERE command_id = NEW.command_id)
+    BEGIN
+      INSERT INTO completion_shell_readbacks(command_id, attempts, due_at)
+        VALUES (NEW.command_id, 0, CAST(unixepoch('subsec') * 1000 AS INTEGER) + ${initialReadbackMs});
+    END;
+  CREATE TRIGGER IF NOT EXISTS completion_shell_clear_readback
+    AFTER UPDATE OF status ON completion_candidates
+    WHEN OLD.status = 'uncertain' AND NEW.status IN ('accepted', 'denied')
+    BEGIN
+      DELETE FROM completion_shell_readbacks WHERE command_id = NEW.command_id;
+    END`);
   const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
   const list = db.prepare(`SELECT c.*, c.rowid AS observation_order
     FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
-    WHERE c.environment = ? AND c.validated = 1 AND c.status IN ('pending', 'uncertain')
+    WHERE c.environment = ? AND c.validated = 1 AND c.status = 'pending'
       AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
+  const due = db.prepare(`SELECT c.*, c.rowid AS observation_order
+    FROM completion_shell_readbacks r JOIN completion_candidates c USING (command_id)
+    WHERE c.environment = ? AND c.validated = 1 AND c.status = 'uncertain'
+      AND r.attempts < 2 AND r.due_at <= ?
+    ORDER BY r.due_at, c.rowid LIMIT ${readbackBatchLimit}`);
+  const reserveReadback = db.prepare(`UPDATE completion_shell_readbacks
+    SET attempts = attempts + 1, due_at = ?
+    WHERE command_id = ? AND attempts < 2 AND due_at <= ?`);
+
 
   const projects = new Map(), threads = new Map(), running = new Set(), queue = new Set(), staged = new Map();
   const counts = Object.create(null);
   const count = (reason, amount = 1) => { counts[reason] = (counts[reason] ?? 0) + amount; };
+  const laneDiagnostics = new Map();
+  function laneDrop(reason, thread) {
+    count(`drop.${reason}`);
+    const key = JSON.stringify([thread, reason]);
+    if (laneDiagnostics.has(key)) laneDiagnostics.get(key).count++;
+    else if (laneDiagnostics.size < laneDiagnosticLimit) laneDiagnostics.set(key, { thread, reason, count: 1 });
+    else count("drop.lane-diagnostic-overflow");
+    return null;
+  }
   let lastSequence = null, controller = new AbortController(), flight, retryTimer;
 
   function reset() {
@@ -90,9 +139,13 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   function stageCompletion(thread) {
     if (!allowedProjects.has(thread.projectId)) return count("drop.project-not-allowed");
     if (!active(projects.get(thread.projectId))) return count("drop.project-inactive");
-    if (thread.delegatedFrom || thread.lineage?.relationshipToParent === "subagent" ||
-        thread.lineage?.sideChat || thread.latestRunBackgroundWake) return count("drop.excluded-lane");
     if (!linkPart(thread.id) || !id(thread.latestRunId)) return count("drop.invalid-identifiers");
+    const exclusion = thread.delegatedFrom || thread.lineage?.relationshipToParent === "subagent" ? "delegated-lane"
+      : thread.lineage?.sideChat ? "side-chat" : thread.latestRunBackgroundWake ? "background-wake" : null;
+    if (exclusion) {
+      count("drop.excluded-lane");
+      return laneDrop(exclusion, thread.id);
+    }
     const key = JSON.stringify([thread.projectId, thread.id, thread.latestRunId]);
     if (staged.has(key)) return count("drop.already-staged");
     if (staged.size >= observationLimit) {
@@ -109,7 +162,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     const source = threads.get(item.source);
     if (!active(projects.get(item.project)) || !active(source) || source.projectId !== item.project)
       return count("drop.source-scope-changed");
-    const recipient = destination(readRoles(environment), item.project, item.source);
+    const recipient = destination(readRoles(environment), item.project, item.source,
+      reason => laneDrop(reason, item.source));
     if (!recipient) return count("drop.role-binding-unavailable");
     if (observed.coordinator && observed.coordinator !== recipient) return count("drop.coordinator-changed");
     if (!active(threads.get(recipient)) || threads.get(recipient).projectId !== item.project)
@@ -171,16 +225,6 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           throw new Error("Completion recipient changed.");
       },
     };
-    if (item.status === "uncertain") {
-      if (!result) return;
-      const [view] = await exchange(environment, [recipient], signal);
-      const [message, extra] = byId(view.messages, item.command_id);
-      if (bound(item, signal) && destination(readRoles(environment), item.project, item.source) === item.coordinator &&
-          message && !extra && message.threadId === item.coordinator && message.role === "user" &&
-          message.text === messageText(item, result) && store.resolve(item, "accepted")) count("read-back");
-      else count("defer.read-back");
-      return;
-    }
 
     const source = {
       ...projection(item.source),
@@ -217,13 +261,30 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     else count("defer.dispatch-receipt");
   }
 
+  async function readBack(item, signal) {
+    const now = Date.now();
+    if (!reserveReadback.run(now + repeatReadbackMs, item.command_id, now).changes) return;
+    const result = getResult.get(item.command_id)?.result_message;
+    if (!result || !bound(item, signal) ||
+        destination(readRoles(environment), item.project, item.source) !== item.coordinator)
+      return count("defer.read-back-scope");
+    const [view] = await exchange(environment, [projection(item.coordinator)], signal);
+    const [message, extra] = byId(view?.messages, item.command_id);
+    if (bound(item, signal) && destination(readRoles(environment), item.project, item.source) === item.coordinator &&
+        active(view?.thread) && view.thread.id === item.coordinator && view.thread.projectId === item.project &&
+        message && !extra && message.threadId === item.coordinator && message.role === "user" &&
+        message.text === messageText(item, result) && store.resolve(item, "accepted")) count("read-back");
+    else count("defer.read-back");
+  }
+
   async function drain() {
     while (queue.size) {
       const keys = [...queue], signal = controller.signal;
       let rows;
       try {
         rows = keys.includes(null) ? list.all(environment, null, null, null)
-          : keys.flatMap(key => list.all(environment, key, key, key));
+          : keys.filter(key => key !== readbacks).flatMap(key => list.all(environment, key, key, key));
+        if (keys.includes(readbacks)) rows.push(...due.all(environment, Date.now()));
       } catch {
         // Keep the keys for the next shell event or safety scan.
         count("defer.outbox-read");
@@ -232,9 +293,14 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       }
       queue.clear();
       const unique = new Map(rows.map(row => [row.command_id, row]));
-      for (const item of [...unique.values()].sort((a, b) => a.observation_order - b.observation_order)) {
+      const ordered = [...unique.values()].sort((a, b) => Number(a.status === "uncertain") -
+        Number(b.status === "uncertain") || a.observation_order - b.observation_order);
+      for (const item of ordered) {
         if (signal.aborted) break;
-        try { await examine(item, signal); }
+        try {
+          if (item.status === "uncertain") await readBack(item, signal);
+          else await examine(item, signal);
+        }
         catch {
           if (!signal.aborted) {
             count("defer.exchange");
@@ -266,7 +332,17 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       staged.clear();
     },
     idle: () => flight,
-    report() { log("Completion wake counters " + JSON.stringify(counts)); },
+    report() {
+      if (laneDiagnostics.size) {
+        log("Completion wake lane drops " + JSON.stringify([...laneDiagnostics.values()]));
+        laneDiagnostics.clear();
+      }
+      log("Completion wake counters " + JSON.stringify(counts));
+    },
+    checkReadbacks() {
+      if (lastSequence !== null) queue.add(readbacks);
+      return drainQueued();
+    },
     recheck() {
       if (lastSequence !== null) queue.add(null);
       persistStaged();
@@ -337,6 +413,7 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
     const checkOutbox = promise => {
       void promise.catch(() => log("Completion wake could not read its outbox."));
     };
+    const receiptCheck = setInterval(() => checkOutbox(wake.checkReadbacks()), initialReadbackMs);
     try {
       await subscribe(items => {
         if (abort.aborted) return;
@@ -364,6 +441,7 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
       if (!abort.aborted) log(`Completion wake shell unavailable (${t3SocketFailureKind(error)}).`);
     } finally {
       clearInterval(safety);
+      clearInterval(receiptCheck);
       wake.reset();
     }
     if (signal.aborted) break;
