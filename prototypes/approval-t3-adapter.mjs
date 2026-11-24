@@ -1,5 +1,7 @@
 import { canChooseApproval, matchApproval, offersApprovalDecision, validApprovalRequestId } from "../public/native-approval.js";
 
+import { delegatedApprovalParent } from "../lib/approval-delegation.mjs";
+
 export const approvalDispatchTimeoutMs = 30_000;
 
 // The owner credential is sent only to the fixed local T3 service.
@@ -26,8 +28,41 @@ function approvalSocketExchange(url, target, timeoutMs, onApproval) {
       finish(new Error("T3 approval RPC did not complete."));
     }
 
+    let approval, parentId = target.parentId;
+    function activeThread(value, id, project) {
+      const thread = value?.thread;
+      return thread?.id === id && !thread.archivedAt && !thread.deletedAt &&
+        (project === undefined || thread.projectId === project) &&
+        [null, "fork"].includes(thread.lineage?.relationshipToParent);
+    }
+
     function send(id, tag, payload) {
       socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
+    }
+
+    function readTarget() {
+      phase = "projection";
+      send("2", "orchestration.getThreadProjection", { threadId: target.threadId });
+    }
+
+    function readParent() {
+      phase = "parent";
+      send("parent", "orchestration.getThreadProjection", { threadId: parentId });
+    }
+
+    function readDecisionInputs() {
+      // During dispatch the parent is already pinned. Read it before the
+      // final target card so no extra network read separates card and claim.
+      if (parentId) readParent();
+      else readTarget();
+    }
+
+    function authorization() {
+      if (!onApproval) return finish(null, approval);
+      const next = onApproval(approval);
+      if (!next.command) return finish(null, next);
+      phase = "decision";
+      send("3", "orchestration.dispatchCommand", next.command);
     }
 
     socket.onopen = () => {
@@ -56,23 +91,44 @@ function approvalSocketExchange(url, target, timeoutMs, onApproval) {
             const identity = frame.exit.value?.environment?.environmentId;
             if (typeof identity !== "string" || !identity || identity !== target.environmentId)
               return finish(null, null);
-            phase = "projection";
-            send("2", "orchestration.getThreadProjection", { threadId: target.threadId });
+            if (target.claimedActor) {
+              phase = "actor";
+              send("actor", "orchestration.getThreadProjection", { threadId: target.claimedActor });
+            } else readDecisionInputs();
+          } else if (phase === "actor" && id === "actor") {
+            if (frame.exit?._tag !== "Success") return fail();
+            const actor = frame.exit.value;
+            // Linked delegates have root lineage in this executor despite
+            // being subagents of a thread in another environment.
+            if (!activeThread(actor, target.claimedActor) || actor.thread.delegatedFrom != null)
+              return finish(null, { refusal: "role-unresolved" });
+            readDecisionInputs();
           } else if (phase === "projection" && id === "2") {
             if (frame.exit?._tag !== "Success") return fail();
             const projection = frame.exit.value;
-            const approval = matchApproval(projection, target);
+            approval = matchApproval(projection, target);
             if (approval && target.requireLiveSession) {
               const sessions = Array.isArray(projection.providerSessions) ? projection.providerSessions : [];
               const matching = sessions.filter(session => session?.id === approval.responseCapability?.providerSessionId);
               approval.providerSessionActive = matching.length === 1 &&
                 ["ready", "running", "waiting"].includes(matching[0].status);
             }
-            if (!onApproval) return finish(null, approval);
-            const next = onApproval(approval);
-            if (!next.command) return finish(null, next);
-            phase = "decision";
-            send("3", "orchestration.dispatchCommand", next.command);
+            if (!target.resolveDelegated && !target.parentId) return authorization();
+            const observedParent = delegatedApprovalParent(projection?.thread);
+            if (!approval || !observedParent || (target.parentId && observedParent !== target.parentId))
+              return finish(null, { refusal: "role-unresolved" });
+            if (target.parentId) return authorization();
+            parentId = observedParent;
+            readParent();
+          } else if (phase === "parent" && id === "parent") {
+            if (frame.exit?._tag !== "Success") return fail();
+            if (!activeThread(frame.exit.value, parentId, target.projectId))
+              return finish(null, { refusal: "role-unresolved" });
+            if (target.parentId) readTarget();
+            else {
+              approval.delegatedParentId = parentId;
+              authorization();
+            }
           } else if (phase === "decision" && id === "3") {
             if (frame.exit?._tag !== "Success") return fail();
             return finish(null, frame.exit.value);
@@ -113,9 +169,10 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
   }
 
   return {
+    supportsDelegatedTargets: true,
     async readPending(target) {
       const approval = await openApproval(target);
-      return approval?.cardStatus === "waiting" ? approval : null;
+      return approval?.refusal || approval?.cardStatus === "waiting" ? approval : null;
     },
     async dispatchVerified(command, expected, beforeSend) {
       if (command.type !== "runtime-request.respond" || command.threadId !== expected.threadId ||
@@ -128,7 +185,7 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
             current.cardStatus !== "waiting" || current.responseCapability?.type !== "live" ||
             current.responseCapability.providerSessionId !== expected.providerSessionId ||
             (expected.requireLiveSession && !current.providerSessionActive) ||
-            (expected.source === "automatic-watcher" && current.decision != null))
+            ((expected.source === "automatic-watcher" || expected.parentId) && current.decision != null))
           return { outcome: "approval-changed" };
         if (!offersApprovalDecision(current.options, command.decision))
           return { outcome: "choice-withdrawn" };
@@ -140,7 +197,7 @@ export function localT3ApprovalAdapter({ cookie, bearerToken, request = fetch, t
         const refusal = beforeSend();
         return refusal ? { outcome: refusal } : { command };
       }, dispatchTimeoutMs);
-      return response ?? { outcome: "approval-changed" };
+      return response?.refusal ? { outcome: response.refusal } : response ?? { outcome: "approval-changed" };
     },
     async readDecision(expected) {
       const approval = await openApproval(expected);

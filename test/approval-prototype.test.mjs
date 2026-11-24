@@ -484,6 +484,9 @@ function nativeApprovalFixture(t, bearer = false) {
       runtimeRequests: [{ ...pending, id: target.requestId, nodeId: "node" }],
       turnItems: [card],
     },
+    nativeThreads: new Map([...bindings, { thread: "approver", project: "home" }].map(({ thread, project }) => [thread, {
+      id: thread, projectId: project, lineage: { parentThreadId: null, relationshipToParent: null },
+    }])),
     dropProjection: false,
     dropReceipt: false,
     onTicket: () => {},
@@ -510,7 +513,8 @@ function nativeApprovalFixture(t, bearer = false) {
       }
       let value;
       if (frame.tag === "server.getConfig") value = { environment: { environmentId: fixture.environmentId } };
-      else if (frame.tag === "orchestration.getThreadProjection") value = fixture.projection;
+      else if (frame.tag === "orchestration.getThreadProjection")
+        value = ["actor", "parent"].includes(frame.id) ? { thread: fixture.nativeThreads.get(frame.payload.threadId) } : fixture.projection;
       else {
         assert.equal(frame.tag, "orchestration.dispatchCommand");
         fixture.onDispatch(frame.payload);
@@ -572,14 +576,15 @@ for (const decision of ["accept", "decline"]) {
     assert.equal(result.outcome, "dispatch-recorded");
     assert.equal(result.sequence, 17);
     assert.equal(requests.length, 2);
-    const reads = [["server.getConfig", {}], ["orchestration.getThreadProjection", { threadId: target.threadId }]];
+    const reads = [["server.getConfig", {}], ["orchestration.getThreadProjection", { threadId: target.claimedActor }],
+      ["orchestration.getThreadProjection", { threadId: target.threadId }]];
     assert.deepEqual(frames.map(({ frame }) => [frame.tag, frame.payload]), [...reads, ...reads,
       ["orchestration.dispatchCommand", {
         type: "runtime-request.respond", commandId: result.attempt, threadId: target.threadId,
         requestId: target.requestId, decision,
       }]]);
     assert.equal(sockets.length, 2);
-    assert.deepEqual(frames.map(({ socket }) => sockets.indexOf(socket)), [0, 0, 1, 1, 1]);
+    assert.deepEqual(frames.map(({ socket }) => sockets.indexOf(socket)), [0, 0, 0, 1, 1, 1, 1]);
     assert.ok(sockets.every(socket => socket.closed));
     assert.equal(await broker.observeDelivery(result.attempt), "unverified");
     assert.ok(!JSON.stringify(db.prepare("SELECT * FROM prototype_approval_audit").all()).includes(cookie));
