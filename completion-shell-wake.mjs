@@ -69,8 +69,6 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   let lastSequence = null, controller = new AbortController(), flight, retryTimer;
 
   function reset() {
-    clearTimeout(retryTimer);
-    retryTimer = undefined;
     controller.abort();
     controller = new AbortController();
     lastSequence = null;
@@ -115,7 +113,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       db.exec("COMMIT");
       if (candidate) queue.add(item.source);
     } catch (error) {
-      db.exec("ROLLBACK");
+      try { db.exec("ROLLBACK"); } catch { /* preserve the original database error */ }
       throw error;
     }
   }
@@ -136,6 +134,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
             if (observed.retries === 1) log("Completion wake observation unavailable; retrying.");
             retryTimer = setTimeout(() => {
               retryTimer = undefined;
+              persistStaged();
               void drainQueued().catch(() => log("Completion wake could not read its outbox."));
             }, wait);
             return;
@@ -197,32 +196,43 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   }
 
   async function drain() {
-    persistStaged();
     while (queue.size) {
       const keys = [...queue], signal = controller.signal;
+      let rows;
+      try {
+        rows = keys.includes(null) ? list.all(environment, null, null, null)
+          : keys.flatMap(key => list.all(environment, key, key, key));
+      } catch {
+        // Keep the keys for the next shell event or safety scan.
+        log("Completion wake could not read its outbox.");
+        return false;
+      }
       queue.clear();
-      const rows = keys.includes(null) ? list.all(environment, null, null, null)
-        : keys.flatMap(key => list.all(environment, key, key, key));
       const unique = new Map(rows.map(row => [row.command_id, row]));
       for (const item of [...unique.values()].sort((a, b) => a.observation_order - b.observation_order)) {
         if (signal.aborted) break;
         try { await examine(item, signal); }
         catch { if (!signal.aborted) log("Completion wake result unavailable or dispatch unconfirmed."); }
       }
-      persistStaged();
     }
+    return true;
   }
 
   function drainQueued() {
-    return flight ??= Promise.resolve().then(drain).finally(() => {
+    return flight ??= Promise.resolve().then(drain).then(complete => {
       flight = null;
-      if (queue.size || (staged.size && lastSequence !== null && retryTimer === undefined)) return drainQueued();
+      if (complete && queue.size) return drainQueued();
+    }, error => {
+      flight = null;
+      throw error;
     });
   }
 
   return {
     reset,
     stop() {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
       reset();
       if (staged.size) log("Completion wake stopped with uncommitted observations.");
       staged.clear();
@@ -230,6 +240,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     idle: () => flight,
     recheck() {
       if (lastSequence !== null) queue.add(null);
+      persistStaged();
       return drainQueued();
     },
     ingest(items) {
@@ -258,6 +269,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
         }
       }
+      // Intake is synchronous and independent of any held network exchange.
+      persistStaged();
       return drainQueued();
     },
   };

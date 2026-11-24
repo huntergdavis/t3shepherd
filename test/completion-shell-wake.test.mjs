@@ -353,16 +353,98 @@ test("a fresh snapshot preserves observed completion order during outbox content
     await w.ingest(update(worker("completed"), 2));
     await w.ingest(update({ ...laterRun, status: "running" }, 3));
     await w.ingest(update(laterRun, 4));
+    for (let seq = 5; seq < 9; seq++) await w.ingest(snapshot([laterRun, coordinator], seq));
     assert.deepEqual(f.rows(), []);
     assert.deepEqual(f.sent, []);
   } finally {
     other.exec("ROLLBACK");
   }
   w.reset();
-  await w.ingest(snapshot([laterRun, coordinator], 5));
+  await w.ingest(snapshot([laterRun, coordinator], 9));
+  assert.deepEqual(f.sent, []);
+  t.mock.timers.tick(100);
+  await w.idle();
   assert.equal(f.sent.length, 2);
   assert.match(f.sent[0].text, /Run ID "run:worker:1"/);
   assert.match(f.sent[1].text, /Run ID "a-later-run"/);
-  await w.ingest(update(laterRun, 6));
+  await w.ingest(update(laterRun, 10));
   assert.equal(f.sent.length, 2);
+});
+
+
+test("a held exchange on one lane cannot expire another lane's observed completion", async t => {
+  const f = fixture(t);
+  const w = f.wake();
+  const held = Promise.withResolvers(), entered = Promise.withResolvers();
+  let first;
+  t.after(async () => {
+    held.resolve();
+    w.stop();
+    await first;
+    f.db.close();
+  });
+  const second = worker("running", { id: "second", latestRunId: "run:second:1" });
+  const completed = { ...second, status: "completed" };
+  f.roles.push({ thread: second.id, project, role: "Worker" });
+  f.views.set(second.id, {
+    thread: completed, runs: [{ id: second.latestRunId, threadId: second.id, status: "completed", completedAt: time }],
+    messages: [{ ...result, id: "second-result", threadId: second.id, runId: second.latestRunId }],
+  });
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  await w.ingest(snapshot([worker("running"), second, coordinator]));
+  f.control.beforeRequest = async request => {
+    if (request.payload.threadId === coordinator.id) {
+      entered.resolve();
+      await held.promise;
+    }
+  };
+  first = w.ingest(update(worker("completed"), 2));
+  await entered.promise;
+  void w.ingest(update(completed, 3));
+  const writtenWhileHeld = f.rows().map(row => [row.source, row.status]);
+  assert.deepEqual(f.sent, []);
+  elapsed += 12_000;
+  held.resolve();
+  await first;
+  assert.deepEqual(writtenWhileHeld, [["worker", "pending"], ["second", "pending"]]);
+  assert.equal(f.sent.length, 2);
+  assert.match(f.sent[0].text, /Run ID "run:worker:1"/);
+  assert.match(f.sent[1].text, /Run ID "run:second:1"/);
+  await w.ingest(snapshot([worker("completed"), completed, coordinator], 4));
+  assert.equal(f.sent.length, 2);
+});
+
+test("a failed outbox read preserves dispatch work for the next wake", async t => {
+  const db = new DatabaseSync(":memory:");
+  let fail = false, reads = 0;
+  const wrapped = {
+    exec: sql => db.exec(sql),
+    prepare(sql) {
+      const statement = db.prepare(sql);
+      if (!sql.includes("c.rowid AS observation_order")) return statement;
+      return { all(...parameters) {
+        reads++;
+        if (fail) throw new Error("fixture private outbox error");
+        return statement.all(...parameters);
+      } };
+    },
+  };
+  const f = fixture(t, wrapped);
+  const w = f.wake();
+  t.after(() => { w.stop(); db.close(); });
+  await start(w);
+  fail = true;
+  await w.ingest(update(worker("completed")));
+  const blockedReads = reads;
+  await settle();
+  assert.equal(reads, blockedReads, "the outbox must not spin on errors");
+  assert.deepEqual(f.sent, []);
+  assert.deepEqual(f.rows().map(row => row.status), ["pending"]);
+  assert.ok(f.logs.some(message => message.includes("outbox")));
+  assert.ok(f.logs.every(message => !message.includes("fixture private")));
+  fail = false;
+  await w.ingest([]);
+  assert.equal(f.sent.length, 1, "retained work can drain without a new thread event");
+  assert.deepEqual(f.rows().map(row => row.status), ["accepted"]);
 });
