@@ -57,10 +57,18 @@ export function describeHostMonitor(monitor, { receivedAt = Date.now(), now = Da
       }),
       ...(s.problems ?? []),
     ]),
-    section("Largest /tmp directories", monitor.tmpTop, monitor, receivedAt, now, (t) => [
-      ...(t.entries.length ? t.entries.map((e) => `${e.name}: ${size(e.bytes)}`) : ["No entries."]),
-      `Scanned ${t.scanned} entries in ${t.durationMs} ms` + (t.unreadable ? ` · ${t.unreadable} unreadable` : "") +
-        (t.partial ? ` · partial scan: totals are lower bounds, ${t.unscannedTopLevel ?? 0} top-level entries not scanned` : ""),
-    ]),
+    section("Largest /tmp directories", monitor.tmpTop, monitor, receivedAt, now, (t) => {
+      const lines = t.entries.length
+        ? t.entries.map((e) => `${e.name}: ${e.lowerBound ? "at least " : ""}${size(e.bytes)}` + (e.scansAgo > 0 ? ` (last measured ${e.scansAgo} scan${e.scansAgo === 1 ? "" : "s"} ago)` : ""))
+        : ["No entries."];
+      lines.push(`Scanned ${t.scanned} entries in ${t.durationMs} ms` + (t.unreadable ? ` · ${t.unreadable} unreadable` : ""));
+      if (t.partial) {
+        const total = Number.isFinite(t.topLevelTotal) ? ` of ${t.topLevelTotal}` : "";
+        const never = t.neverMeasured > 0 ? `, ${t.neverMeasured} never measured` : "";
+        lines.push(`Partial scan: sizes are lower bounds; ${t.unscannedTopLevel ?? 0}${total} top-level entries were not reached this time${never}.`);
+      }
+      if (t.approximate) lines.push("Very many hard links: some files may be counted more than once.");
+      return lines;
+    }),
   ];
 }

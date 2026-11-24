@@ -61,9 +61,15 @@ test("a reading is stale when the server says so, and when this page received it
   assert.equal(find(describeHostMonitor(base(), { receivedAt: 0, now: 840_001 }), "Largest /tmp directories").status, "stale");
 });
 
-test("a partial scan says its totals are lower bounds; an empty scan says so", () => {
-  const partial = describeHostMonitor(base({ tmpTop: { ...base().tmpTop, partial: true, unscannedTopLevel: 7, unreadable: 0 } }), { receivedAt: 1, now: 1 });
-  assert.match(find(partial, "Largest /tmp directories").lines.at(-1), /partial scan: totals are lower bounds, 7 top-level entries not scanned/);
+test("a partial scan says its sizes are lower bounds and how much was not reached; ages, lower bounds and hard-link counting are stated", () => {
+  const partial = describeHostMonitor(base({ tmpTop: { ...base().tmpTop, partial: true, unscannedTopLevel: 7, topLevelTotal: 120, neverMeasured: 3, unreadable: 0,
+    approximate: true, entries: [{ name: "big", bytes: 3 * 1024 ** 3, scansAgo: 0, lowerBound: true }, { name: "old", bytes: 2048, scansAgo: 1 }, { name: "older", bytes: 1024, scansAgo: 4 }] } }), { receivedAt: 1, now: 1 });
+  assert.deepEqual(find(partial, "Largest /tmp directories").lines, [
+    "big: at least 3.0 GiB", "old: 2.0 KiB (last measured 1 scan ago)", "older: 1.0 KiB (last measured 4 scans ago)",
+    "Scanned 1500 entries in 40 ms",
+    "Partial scan: sizes are lower bounds; 7 of 120 top-level entries were not reached this time, 3 never measured.",
+    "Very many hard links: some files may be counted more than once.",
+  ]);
   const empty = describeHostMonitor(base({ tmpTop: { ...base().tmpTop, entries: [] } }), { receivedAt: 1, now: 1 });
   assert.equal(find(empty, "Largest /tmp directories").lines[0], "No entries.");
 });

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
-  createHostMonitor, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanTopLevel, STALE_AFTER_MS,
+  createHostMonitor, MONITOR_INTERVAL_MS, parseLoadavg, parsePressure, scanInWorker, scanTopLevel, STALE_AFTER_MS,
   TMP_SCAN_INTERVAL_MS, TMP_STALE_AFTER_MS,
 } from "../lib/host-monitor.mjs";
 
@@ -167,69 +167,117 @@ test("scanTopLevel totals allocated bytes per first-level entry and ranks them",
   const result = await scanTopLevel(tree(t), { top: 3 });
   assert.deepEqual(result.entries.map((e) => e.name), ["big", "medium", "top-level-file.bin"]);
   assert.ok(result.entries[0].bytes >= 4 * 1024 * 1024 && result.entries[0].bytes < 5 * 1024 * 1024, "big ~ 4 MiB allocated");
-  assert.ok(result.entries[1].bytes >= 2 * 1024 * 1024);
+  assert.ok(result.entries.every((e) => e.scansAgo === 0));
   assert.equal(result.partial, false);
   assert.equal(result.unreadable, 0);
   assert.equal(result.unscannedTopLevel, 0);
+  assert.equal(result.topLevelTotal, 5);
   assert.ok(result.scanned >= 9);
 });
 
-test("scanTopLevel does not follow symlinks", async t => {
+test("scanTopLevel does not follow symlinks and counts a hard-linked file once", async t => {
   const root = tree(t);
   symlinkSync(join(root, "big"), join(root, "link-to-big"));
+  mkdirSync(join(root, "hl"));
+  writeFileSync(join(root, "hl/a"), Buffer.alloc(1024 * 1024, 2));
+  for (let i = 0; i < 9; i++) linkSync(join(root, "hl/a"), join(root, `hl/link${i}`));
   const sizes = Object.fromEntries((await scanTopLevel(root, { top: 10 })).entries.map((e) => [e.name, e.bytes]));
   assert.ok(sizes["link-to-big"] < 8192, "the link itself, not its 4 MiB target");
+  assert.ok(sizes.hl >= 1024 * 1024 && sizes.hl < 1.5 * 1024 * 1024, `ten names for one inode count once, got ${sizes.hl}`);
 });
 
-const fake = (layout, devs = {}) => ({
-  readdir(path) {
-    const dir = layout[path];
-    if (dir instanceof Error) throw dir;
-    return Object.entries(dir ?? {}).map(([name, value]) => ({ name, directory: typeof value === "object", link: false }));
-  },
-  lstat(path) {
-    const parts = path.split("/").filter(Boolean);
-    let value = layout["/r"];
-    for (const part of parts.slice(1)) value = value?.[part];
-    if (value instanceof Error) throw value;
-    return { dev: devs[path] ?? 1, blocks: typeof value === "number" ? value : 0, size: 0 };
-  },
-});
+// A fake /r tree. Numbers are file blocks, objects are directories. lstat reports the type, as the real one does.
+const fake = (layout, { devs = {}, inos = {}, nlinks = {}, swap = {}, links = [] } = {}) => {
+  const calls = { lstat: {} };
+  return {
+    calls,
+    readdir(path) {
+      const dir = path === "/r" ? layout : path.split("/").slice(2).reduce((v, part) => v?.[part], layout);
+      if (dir instanceof Error) throw dir;
+      if (typeof dir !== "object") throw Object.assign(new Error("ENOTDIR"), { code: "ENOTDIR" });
+      calls.readdir = [...(calls.readdir ?? []), path];
+      return Object.keys(dir);
+    },
+    lstat(path) {
+      calls.lstat[path] = (calls.lstat[path] ?? 0) + 1;
+      const value = path === "/r" ? layout : path.split("/").slice(2).reduce((v, part) => v?.[part], layout);
+      if (value instanceof Error) throw value;
+      const ino = swap[path] && calls.lstat[path] > 1 ? swap[path] : (inos[path] ?? path);
+      return { dev: devs[path] ?? 1, ino, nlink: nlinks[path] ?? 1, blocks: typeof value === "number" ? value : 0, size: 0,
+        directory: typeof value === "object" && !links.includes(path), link: links.includes(path) };
+    },
+  };
+};
 
 test("scanTopLevel skips other filesystems, counts unreadable entries and keeps going", async () => {
-  const layout = { "/r": { a: { x: 8 }, mnt: { y: 800 }, denied: { z: 1 } }, "/r/a": { x: 8 }, "/r/mnt": { y: 800 }, "/r/denied": new Error("EACCES") };
-  const ops = fake(layout, { "/r/mnt": 2, "/r/mnt/y": 2 });
-  const result = await scanTopLevel("/r", { ops });
+  const layout = { a: { x: 8 }, mnt: { y: 800 }, denied: new Error("EACCES") };
+  const ops = fake(layout, { devs: { "/r/mnt": 2, "/r/mnt/y": 2 } });
+  ops.lstat = ((original) => (path) => { if (path === "/r/denied") throw new Error("EACCES"); return original(path); })(ops.lstat);
+  const result = await scanTopLevel("/r", { ops, top: 10 });
   const sizes = Object.fromEntries(result.entries.map((e) => [e.name, e.bytes]));
   assert.equal(sizes.a, 4096, "8 blocks of 512 bytes");
   assert.equal(sizes.mnt, 0, "another device is not counted");
   assert.equal(result.unreadable, 1);
 });
 
-test("scanTopLevel stops at its entry budget and says so", async () => {
-  const layout = { "/r": { a: { x: 1, y: 1 }, b: { x: 9 }, c: { x: 9 } }, "/r/a": { x: 1, y: 1 }, "/r/b": { x: 9 }, "/r/c": { x: 9 } };
+test("an entry that lstat reports as a symlink is not followed even if the listing said directory; a swapped directory is dropped", async () => {
+  const layout = { evil: { secret: 9000 }, real: { ok: 8 }, swapped: { inner: 9000 } };
+  const ops = fake(layout, { links: ["/r/evil"], swap: { "/r/swapped": "other-inode" } });
+  const result = await scanTopLevel("/r", { ops, top: 10 });
+  assert.ok(!ops.calls.readdir.includes("/r/evil"), "no descent into a symlink");
+  assert.ok(!(ops.calls.lstat["/r/evil/secret"]));
+  const sizes = Object.fromEntries(result.entries.map((e) => [e.name, e.bytes]));
+  assert.equal(sizes.evil, 0);
+  assert.equal(sizes.real, 4096);
+  assert.equal(sizes.swapped, 0, "children of a directory whose inode changed are discarded");
+  assert.equal(result.unreadable, 1);
+});
+
+test("hard links: one inode seen under several names (and entries) is counted once", async () => {
+  const layout = { a: { f1: 8, f2: 8 }, b: { f3: 8 } };
+  const ops = fake(layout, { inos: { "/r/a/f1": 7, "/r/a/f2": 7, "/r/b/f3": 7 }, nlinks: { "/r/a/f1": 3, "/r/a/f2": 3, "/r/b/f3": 3 } });
+  const result = await scanTopLevel("/r", { ops, top: 10 });
+  assert.equal(result.entries.reduce((sum, e) => sum + e.bytes, 0), 4096, "one inode, once");
+  assert.equal(result.approximate, false);
+});
+
+test("scanTopLevel stops at its entry budget, says so, and reports cut-short entries as lower bounds", async () => {
+  const layout = { a: { x: 1, y: 1 }, b: { x: 9 }, c: { x: 9 }, d: { x: 9 } };
   const result = await scanTopLevel("/r", { ops: fake(layout), maxEntries: 3 });
   assert.equal(result.partial, true);
-  assert.ok(result.unscannedTopLevel >= 1);
   assert.ok(result.scanned <= 3);
+  assert.equal(result.topLevelTotal, 4);
+  assert.ok(result.unscannedTopLevel >= 1);
+  assert.ok(result.entries.every((e) => e.lowerBound), "each entry that was cut short is a lower bound");
 });
 
 test("scanTopLevel stops at its time budget", async () => {
   let clock = 0;
-  const layout = { "/r": { a: { x: 1 }, b: { x: 1 } }, "/r/a": { x: 1 }, "/r/b": { x: 1 } };
-  const ops = fake(layout);
+  const ops = fake({ a: { x: 1 }, b: { x: 1 } });
   const lstat = ops.lstat;
   ops.lstat = (path) => { clock += 2000; return lstat(path); };
   const result = await scanTopLevel("/r", { ops, now: () => clock, maxMs: 3000 });
   assert.equal(result.partial, true);
 });
 
+test("a known big entry cannot spend more than its share of the budget", async () => {
+  const wide = Object.fromEntries(Array.from({ length: 100 }, (_, i) => ["f" + i, 9]));
+  const layout = { huge: wide, s1: { x: 1 }, s2: { x: 1 } };
+  const previous = new Map([["huge", { bytes: 1e9, scan: 1 }]]);
+  const result = await scanTopLevel("/r", { ops: fake(layout), previous, generation: 2, maxEntries: 20, top: 1, priorityShare: 0.4 });
+  assert.equal(result.partial, true);
+  assert.ok(result.scanned <= 20);
+  assert.equal(result.unscannedTopLevel, 0, "the small entries were reached despite the huge one");
+  assert.deepEqual(result.entries.map((e) => e.name), ["huge"]);
+});
+
 test("a /tmp scan result and failure appear in the snapshot with source and time", async t => {
-  let clock = 1000;
+  const clock = 1000;
   const good = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({}),
-    scan: async () => ({ entries: [{ name: "big", bytes: 5 }], scanned: 3, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 4 }) });
+    scan: async () => ({ entries: [{ name: "big", bytes: 5, scansAgo: 0 }], scanned: 3, unreadable: 0, partial: false, unscannedTopLevel: 0, topLevelTotal: 1, neverMeasured: 0, durationMs: 4, memory: new Map() }) });
   await good.scanTmp();
-  assert.deepEqual(good.snapshot().tmpTop.entries, [{ name: "big", bytes: 5 }]);
+  assert.deepEqual(good.snapshot().tmpTop.entries, [{ name: "big", bytes: 5, scansAgo: 0 }]);
+  assert.equal(good.snapshot().tmpTop.memory, undefined, "the remembered table is not published");
   assert.equal(good.snapshot().tmpTop.source, "scan of /tmp (first-level directories, no shell)");
   const failing = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({}), scan: async () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); } });
   await failing.scanTmp();
@@ -237,25 +285,104 @@ test("a /tmp scan result and failure appear in the snapshot with source and time
   assert.equal(failing.snapshot().tmpTop.reason, "/tmp is not available on this host.");
 });
 
-test("a tight budget is spent on the previously largest entries first, and the rest rotate across scans", async () => {
-  const layout = { "/r": { a: { x: 1 }, b: { x: 900 }, c: { x: 5 }, d: { x: 5 } }, "/r/a": { x: 1 }, "/r/b": { x: 900 }, "/r/c": { x: 5 }, "/r/d": { x: 5 } };
-  const previous = new Map([["b", 1_000_000], ["a", 10]]);
-  const first = await scanTopLevel("/r", { ops: fake(layout), previous, maxEntries: 4 });
-  assert.equal(first.entries[0].name, "b", "the known big consumer is measured first");
-  assert.equal(first.partial, true);
-  const visited = (rotation) => scanTopLevel("/r", { ops: fake(layout), previous: new Map(), maxEntries: 2, rotation }).then((r) => r.entries.map((e) => e.name));
-  const seen = new Set([...(await visited(0)), ...(await visited(1)), ...(await visited(2)), ...(await visited(3))]);
-  assert.deepEqual([...seen].sort(), ["a", "b", "c", "d"], "rotation reaches every entry over successive scans");
+// --- Regressions through the actual monitor across repeated scans ---
+const tenDirs = () => {
+  const layout = Object.fromEntries(Array.from({ length: 10 }, (_, i) => ["d" + i, { f1: i === 9 ? 1e9 : 8, f2: i === 9 ? 1e9 : 8 }]));
+  return fake(layout);
+};
+
+test("repeated budgeted scans through the monitor reach every directory, including a huge unseen one", async t => {
+  const ops = tenDirs();
+  const measuredPerScan = [];
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r",
+    scan: async (root, options) => {
+      const result = await scanTopLevel(root, { ...options, ops, maxEntries: 12 });
+      measuredPerScan.push([...result.memory].filter(([, v]) => v.scan === options.generation).map(([name]) => name));
+      return result;
+    } });
+  let firstSeen = null;
+  for (let scan = 1; scan <= 50; scan++) {
+    await monitor.scanTmp();
+    if (firstSeen === null && monitor.snapshot().tmpTop.entries.some((e) => e.name === "d9")) firstSeen = scan;
+  }
+  assert.ok(firstSeen !== null && firstSeen <= 6, `the huge d9 appears within the first rotation, not never (first seen: ${firstSeen})`);
+  const final = monitor.snapshot().tmpTop;
+  assert.equal(final.entries[0].name, "d9");
+  assert.ok(final.partial);
+  // No directory goes unmeasured for long: every window of 8 consecutive scans measured all ten.
+  for (let start = 0; start + 8 <= measuredPerScan.length; start++) {
+    const window = new Set(measuredPerScan.slice(start, start + 8).flat());
+    assert.equal(window.size, 10, `scans ${start + 1}-${start + 8} left someone unmeasured: ${[...window]}`);
+  }
 });
 
-test("the monitor feeds each scan's measurements into the next scan's ordering", async t => {
-  const calls = [];
-  let clock = 0;
-  const monitor = createHostMonitor({ proc: procFixture(t), now: () => clock, statfs: fakeStatfs({}),
-    scan: async (root, options) => { calls.push({ previous: [...options.previous], rotation: options.rotation });
-      return { entries: [], scanned: 1, unreadable: 0, partial: false, unscannedTopLevel: 0, durationMs: 0, sizes: new Map([["big", 9], ["small", 1]]) }; } });
+test("churn: the monitor's memory follows the current listing and does not grow with deleted names", async t => {
+  let names = 0;
+  const sizes = [];
+  const churn = { readdir: (p) => p === "/C" ? Array.from({ length: 100 }, () => "t" + names++) : [], lstat: () => ({ dev: 1, ino: 1, nlink: 1, blocks: 8, directory: false, link: false }) };
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/C",
+    scan: (root, options) => { sizes.push(options.previous.size); return scanTopLevel(root, { ...options, ops: churn }); } });
+  for (let i = 0; i < 20; i++) await monitor.scanTmp();
+  assert.deepEqual(sizes, [0, ...Array(19).fill(100)], "only the previous listing's names are remembered");
+  assert.ok(monitor.snapshot().tmpTop.entries.every((e) => Number(e.name.slice(1)) >= 1900), "deleted names are not ranked");
+});
+
+test("a shrinking listing forgets deleted entries immediately and a carried size shows its age", async () => {
+  const live = { a: { x: 100 }, b: { x: 1 } };
+  const valueAt = (p) => p.split("/").slice(2).reduce((v, part) => v?.[part], live);
+  const ops = { readdir: (p) => Object.keys(valueAt(p) ?? {}),
+    lstat: (p) => { const v = valueAt(p); return { dev: 1, ino: p, nlink: 1, blocks: typeof v === "number" ? v : 0, directory: typeof v === "object", link: false }; } };
+  const first = await scanTopLevel("/r", { ops: { ...ops, readdir: (p) => (p === "/r" ? Object.keys(live) : ops.readdir(p)), lstat: (p) => (p === "/r" ? { dev: 1, ino: "r", directory: true } : ops.lstat(p)) }, generation: 1 });
+  assert.deepEqual(first.entries.map((e) => e.name), ["a", "b"]);
+  delete live.a;
+  const second = await scanTopLevel("/r", { ops: { ...ops, readdir: (p) => (p === "/r" ? Object.keys(live) : ops.readdir(p)), lstat: (p) => (p === "/r" ? { dev: 1, ino: "r", directory: true } : ops.lstat(p)) },
+    previous: first.memory, generation: 3, maxEntries: 0 });
+  assert.deepEqual([...second.memory.keys()], ["b"], "deleted a is gone");
+  assert.deepEqual(second.entries.map((e) => [e.name, e.scansAgo]), [["b", 2]], "b was last measured two scans ago");
+});
+
+// --- The scan runs off the event loop ---
+test("the default scan runs on a worker thread against the real filesystem and remembers sizes for the next scan", async t => {
+  const root = tree(t);
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: root });
   await monitor.scanTmp();
+  const first = monitor.snapshot().tmpTop;
+  assert.equal(first.state, "ok");
+  assert.deepEqual(first.entries.map((e) => e.name).slice(0, 3), ["big", "medium", "top-level-file.bin"]);
+  assert.equal(first.memory, undefined);
   await monitor.scanTmp();
-  assert.deepEqual(calls, [{ previous: [], rotation: 0 }, { previous: [["big", 9], ["small", 1]], rotation: 1 }]);
-  assert.equal(monitor.snapshot().tmpTop.sizes, undefined, "the full size table is not published");
+  assert.ok(monitor.snapshot().tmpTop.entries.every((e) => e.scansAgo === 0));
+});
+
+test("a worker that never answers is terminated, reported as a timeout, and a new scan is refused until it has exited", async t => {
+  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "host-worker-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const hang = join(dir, "hang.mjs");
+  writeFileSync(hang, "setInterval(() => {}, 1000);\n");
+  await assert.rejects(scanInWorker("/x", { maxMs: 30 }, { workerFile: hang, graceMs: 30 }), /timeout/);
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/x",
+    scan: (root, options) => scanInWorker(root, { ...options, maxMs: 30 }, { workerFile: hang, graceMs: 30 }) });
+  await monitor.scanTmp();
+  assert.equal(monitor.snapshot().tmpTop.state, "unavailable");
+  assert.match(monitor.snapshot().tmpTop.reason, /scan timed out\.|is still running\./);
+  // The hung thread exits after terminate(); then scanning works again.
+  for (let i = 0; i < 100; i++) { try { await scanInWorker("/nonexistent-scan-root", { maxMs: 30 }); } catch (error) { if (error.message !== "busy") break; } await new Promise((r) => setTimeout(r, 20)); }
+  await assert.rejects(scanInWorker("/nonexistent-scan-root", {}), (error) => error.message !== "busy");
+});
+
+test("the reviewer's starvation fixture (10 dirs, budget 6) shows the huge directory and keeps it on top", async t => {
+  const ops = tenDirs();
+  const monitor = createHostMonitor({ proc: procFixture(t), statfs: fakeStatfs({}), tmpRoot: "/r",
+    scan: (root, options) => scanTopLevel(root, { ...options, ops, maxEntries: 6 }) });
+  let first = null;
+  for (let scan = 1; scan <= 50; scan++) {
+    await monitor.scanTmp();
+    const names = monitor.snapshot().tmpTop.entries.map((e) => e.name);
+    if (first === null && names.includes("d9")) first = scan;
+  }
+  assert.ok(first !== null && first <= 6, `d9 first shown at scan ${first}`);
+  const final = monitor.snapshot().tmpTop;
+  assert.equal(final.entries[0].name, "d9");
+  assert.equal(final.partial, true);
+  assert.equal(final.entries[0].lowerBound, true, "a budget smaller than the directory is reported as at least");
 });
