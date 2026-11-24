@@ -259,6 +259,57 @@ export function requestsFor(thread, projection) {
       nativeOnly: !actionableCapability(r.responseCapability) || items.get(r.id)?.questionAnswer != null,
     }));
 }
+// --- Questions audit (issue #107): read-only, every status, no response controls ---
+// An answer's exact shape is not documented here, so it is shown as text when it is a string, as "id: value" lines
+// when it is an object or an array of such, and otherwise reported as answered with the text unavailable.
+export function answerText(answer) {
+  if (answer == null) return null;
+  if (typeof answer === "string") return answer;
+  if (typeof answer === "number" || typeof answer === "boolean") return String(answer);
+  const parts = Array.isArray(answer) ? answer : Object.entries(answer).map(([key, value]) => ({ id: key, value }));
+  const lines = parts.map((part) => {
+    if (part == null) return null;
+    if (typeof part === "string") return part;
+    const value = part.value ?? part.answer ?? part.text;
+    const text = typeof value === "string" || typeof value === "number" ? String(value) : Array.isArray(value) && value.every((v) => typeof v === "string") ? value.join(", ") : null;
+    return text === null ? null : (part.id ? part.id + ": " : "") + text;
+  });
+  return lines.every((line) => line !== null) && lines.length ? lines.join("\n") : null;
+}
+export function auditEntries(thread, projection) {
+  const items = new Map((projection.turnItems || []).filter((item) => item.type === "user_input_request").map((item) => [item.requestId, item]));
+  const requests = (projection.runtimeRequests || []).filter((r) => r.kind === "user_input");
+  const seen = new Set();
+  const entry = (id, request, item) => {
+    const answer = item?.questionAnswer;
+    const pending = (request ? request.status === "pending" : false) && answer == null;
+    return {
+      thread, id, projectId: thread.projectId, createdAt: request?.createdAt ?? item?.createdAt ?? null,
+      // "closed" is a request that is no longer pending but has no recorded answer (for example cancelled or expired).
+      status: pending ? "pending" : answer != null ? "answered" : "closed",
+      questions: (item?.questions || []).map((q) => ({ id: q.id, question: q.question ?? q.header ?? "" })),
+      answer: answerText(answer), answerRecorded: answer != null,
+    };
+  };
+  const rows = requests.map((request) => { seen.add(request.id); return entry(request.id, request, items.get(request.id)); });
+  for (const [id, item] of items) if (!seen.has(id)) rows.push(entry(id, null, item));
+  return rows;
+}
+// `threads` are the ones that can ask the owner (bound to VP or Coordinator, or holding a pending request); each is
+// read once through the same scoped projection call the Questions view uses, so access is the owner session's.
+export async function readQuestionAudit(threads, get) {
+  const results = await Promise.all(threads.map(async (thread) => {
+    try {
+      const projection = await get("orchestration.getThreadProjection", { threadId: thread.id });
+      if (projection.thread?.id !== thread.id || projection.thread.projectId !== thread.projectId) throw new Error("scope changed");
+      return { rows: auditEntries(thread, projection), error: null };
+    } catch (error) {
+      return { rows: [], error: (thread.title || thread.id) + ": " + error.message };
+    }
+  }));
+  const rows = results.flatMap((r) => r.rows).sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
+  return { rows, errors: results.flatMap((r) => (r.error ? [r.error] : [])), threadsRead: threads.length };
+}
 export function questionSource(entries = [], errors = []) {
   return {
     entries,

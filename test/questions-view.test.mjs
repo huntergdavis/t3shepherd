@@ -3268,10 +3268,10 @@ for (const role of [null, "Coordinator", "vp"]) {
     const view = await mountShellList(t, "#projects", undefined, { roles });
     const globalLinks = () => view.content.querySelectorAll("a").filter((anchor) =>
       ["All threads", "Memory — all projects", "Questions audit"].includes(anchor.textContent));
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#questions", "#inbox"]);
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#questions-audit", "#inbox"]);
     view.href.hash = "#projects/project";
     await view.refresh();
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#questions", "#inbox"] : []);
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#questions-audit", "#inbox"] : []);
     if (role === "vp") assert.equal(globalLinks()[0].parent.querySelector("strong")?.textContent, "vp");
   });
 }
@@ -9077,7 +9077,7 @@ for (const route of retiredNavRoutes) {
   });
 }
 
-test("the Questions audit link sits beside Memory, goes to #questions, and carries no badge", async (t) => {
+test("the Questions audit link sits beside Memory, goes to #questions-audit, and carries no badge", async (t) => {
   const pendingRequest = { id: "q", kind: "permission", status: "pending", createdAt, responseCapability: { type: "live", providerSessionId: "fixture-provider" } };
   const view = await mountShellList(t, "#projects", undefined, { pendingRequest });
   await settle();
@@ -9085,28 +9085,117 @@ test("the Questions audit link sits beside Memory, goes to #questions, and carri
   const memory = links.findIndex((anchor) => anchor.textContent === "Memory — all projects");
   assert.ok(memory >= 0, "the Memory link is there");
   assert.equal(links[memory + 1].textContent, "Questions audit", "the audit link is the next link after Memory");
-  assert.equal(links[memory + 1].href, "#questions");
-  assert.ok(!view.nav.querySelectorAll("a").some((anchor) => anchor.href === "#questions"), "and it is not in the navigation");
+  assert.equal(links[memory + 1].href, "#questions-audit");
+  assert.ok(!view.nav.querySelectorAll("a").some((anchor) => /^#questions/.test(anchor.href)), "and it is not in the navigation");
   assert.doesNotMatch(links[memory + 1].textContent, /\d|\(|…/, "the audit link carries no count");
 });
 
-test("the #questions route stays reachable from the audit link and still shows the preserved question data", async (t) => {
+test("the audit link opens the standalone audit; the retained #questions route still shows the preserved question data", async (t) => {
   const pendingRequest = { id: "q", kind: "user_input", status: "pending", createdAt, responseCapability: { type: "message" } };
-  const view = await mountShellList(t, "#projects", undefined, {
-    pendingRequest,
-    getProjection: (projection) => Response.json({ projection: {
-      ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
-    } }),
-  });
+  const getProjection = (projection) => Response.json({ projection: {
+    ...projection, turnItems: [{ type: "user_input_request", requestId: "q", questions: [{ id: "answer", question: "Proceed?" }] }],
+  } });
+  const view = await mountShellList(t, "#projects", undefined, { pendingRequest, getProjection });
   await settle();
   const audit = view.content.querySelectorAll("a").find((anchor) => anchor.textContent === "Questions audit");
   assert.ok(audit);
   view.href.hash = audit.href; // following the link
   await view.refresh();
-  await settle();
-  assert.equal(view.content.querySelector("h1")?.textContent, "Questions", "the Questions view renders");
-  assert.match(view.text(), /Proceed\?/, "the pending native question is still listed");
-  assert.ok(view.content.querySelectorAll("input").some((input) => input.placeholder === "Your answer"), "and can still be answered");
+  await settle(); await settle();
+  assert.equal(view.content.querySelector("h1")?.textContent, "Questions audit", "the standalone audit renders");
+  assert.match(view.text(), /Proceed\?/, "the pending native question is listed");
+  assert.equal(view.content.querySelectorAll("input").length, 0, "read-only");
   assert.deepEqual(view.nav.querySelectorAll("a").map((tab) => tab.href), ["#projects", "#workspace", "#play"], "the route does not bring the tab back");
   assert.deepEqual(view.nav.querySelectorAll("a").filter((tab) => tab["aria-current"] === "page").map((tab) => tab.href), ["#projects"], "Projects stays current");
+  view.href.hash = "#questions";
+  await view.refresh();
+  await settle();
+  assert.equal(view.content.querySelector("h1")?.textContent, "Questions", "the retained route still renders the answerable view");
+  assert.ok(view.content.querySelectorAll("input").some((input) => input.placeholder === "Your answer"), "and can still be answered");
+});
+
+// --- Questions audit: standalone, read-only, cross-project (issue #107) ---
+const auditProjection = (projection) => {
+  const id = projection.thread.id;
+  const pending = projection.runtimeRequests[0];
+  const items = [{ type: "user_input_request", requestId: pending.id, questions: [{ id: "a", question: "Which format?" }] }];
+  const requests = [pending];
+  if (id === "worker") {
+    requests.push({ id: "done", kind: "user_input", status: "resolved", createdAt: "2026-11-20T10:00:00.000Z", responseCapability: { type: "message" } },
+      { id: "gone", kind: "user_input", status: "cancelled", createdAt: "2026-11-19T10:00:00.000Z", responseCapability: { type: "message" } });
+    items.push({ type: "user_input_request", requestId: "done", questions: [{ id: "a", question: "Ship on Friday?" }], questionAnswer: { a: "Yes, ship it" } },
+      { type: "user_input_request", requestId: "gone", questions: [{ id: "a", question: "Rename the repo?" }] });
+  } else {
+    requests.push({ id: "other-done", kind: "user_input", status: "resolved", createdAt: "2026-11-21T10:00:00.000Z", responseCapability: { type: "message" } });
+    items.push({ type: "user_input_request", requestId: "other-done", questions: [{ id: "a", question: "Use SQLite?" }], questionAnswer: "No, stay on files" });
+  }
+  return Response.json({ projection: { ...projection, runtimeRequests: requests, turnItems: items } });
+};
+const auditPending = { id: "q", kind: "user_input", status: "pending", createdAt: "2026-11-22T10:00:00.000Z", responseCapability: { type: "message" } };
+async function mountAudit(t, route, extra = {}) {
+  let view;
+  t.after(() => { // an open embedded Projects panel keeps a shell socket; close it before the fixture's teardown check
+    document.activeElement = null;
+    if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick();
+  });
+  view = await mountShellList(t, route, undefined, { strip: true, pendingRequest: auditPending, secondWorker: true, secondProject: "other",
+    extraProjects: [{ id: "other", title: "Other project" }], getProjection: auditProjection, ...extra });
+  return view;
+}
+const auditCards = (view) => view.content.querySelectorAll("article").filter((card) => card.dataset.auditStatus);
+
+test("Questions audit: one click from the production strip layout opens a standalone cross-project view like Memory", async (t) => {
+  const view = await mountAudit(t, "#projects");
+  await settle();
+  const panel = view.elements.get("#desk-projects");
+  if (panel.hidden) view.elements.get("#projects-toggle").onclick();
+  await settle();
+  const audit = panel.querySelectorAll("a").find((anchor) => anchor.textContent === "Questions audit");
+  assert.equal(audit.href, "#questions-audit");
+  view.href.hash = audit.href; // the one click
+  await view.refresh();
+  await settle(); await settle();
+  assert.equal(view.href.hash, "#questions-audit", "the hash is not rewritten to #projects");
+  assert.equal(view.content.hidden, false, "the standalone content area is shown, like Memory");
+  // Like Memory, a panel the owner had open stays as they left it; the audit is the content area, not the panel.
+  assert.equal(view.content.querySelector("h1")?.textContent, "Questions audit");
+  const cards = auditCards(view);
+  assert.equal(cards.length, 5, "pending, answered and closed questions across both projects, without selecting a project");
+  const text = view.text(view.content);
+  for (const expected of ["Fixture project", "Other project", "Which format?", "Ship on Friday?", "Rename the repo?", "Use SQLite?", "a: Yes, ship it", "No, stay on files"]) assert.ok(text.includes(expected), expected + " in " + text);
+  assert.deepEqual(cards.map((card) => card.dataset.auditStatus).sort(), ["answered", "answered", "closed", "pending", "pending"]);
+  assert.equal((text.match(/Asked /g) || []).length, 5, "each row says when it was asked");
+});
+
+test("Questions audit is read-only: no inputs, no submit, no response or dispatch is sent", async (t) => {
+  const view = await mountAudit(t, "#questions-audit");
+  await settle(); await settle();
+  assert.equal(auditCards(view).length, 5);
+  assert.equal(view.content.querySelectorAll("input").length + view.content.querySelectorAll("textarea").length + view.content.querySelectorAll("select").length, 0, "no fields");
+  const buttons = view.content.querySelectorAll("button").map((button) => button.textContent);
+  assert.deepEqual(buttons, ["Reload audit"], "the only control reloads the read");
+  const frames = view.sockets.flatMap((socket) => socket.sent);
+  assert.ok(!frames.some((frame) => /respond|dispatchCommand/.test(JSON.stringify(frame))), "nothing is dispatched");
+});
+
+test("Questions audit lists every recorded answer and shows a thread that cannot be read without hiding the rest", async (t) => {
+  const view = await mountAudit(t, "#questions-audit", { getProjection: (projection) => {
+    if (projection.thread.id === "worker2") throw new Error("projection offline");
+    return auditProjection(projection);
+  } });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.equal(auditCards(view).length, 3, "the readable thread's questions are still listed");
+  assert.match(text, /could not be read/);
+  assert.match(text, /projection offline/);
+  assert.match(text, /a: Yes, ship it/);
+});
+
+test("Questions audit leaves the #questions route and its data alone", async (t) => {
+  const view = await mountAudit(t, "#questions-audit");
+  await settle(); await settle();
+  view.href.hash = "#questions/project";
+  await view.refresh(); await settle();
+  assert.equal(view.href.hash, "#projects/project", "the retained route still returns to the embedded Projects panel");
+  assert.match(view.text(view.elements.get("#desk-projects")), /Which format\?/, "the pending question is still there to answer");
 });

@@ -16,7 +16,7 @@ import {
   uniqueIssueEntries,
 } from "./project.js";
 import {
-  api, dispatch, nativeQuestions, questionSource,
+  api, dispatch, nativeQuestions, questionSource, readQuestionAudit,
   readDesk, respondToQuestion, rpc, rpcInEnvironment, subscribeShell,
 } from "./t3.js";
 import { approvalsRole, isApprovalTarget, registeredApprover } from "./team-roles.js";
@@ -741,7 +741,7 @@ function countLabel(project) {
 }
 const viewLabels = {
   inbox: "Inbox", questions: "Questions", projects: "Projects",
-  workspace: "Workspace", memory: "Memory", play: "Play",
+  workspace: "Workspace", memory: "Memory", play: "Play", "questions-audit": "Questions audit",
 };
 // Questions is retired as an owner surface (docs/decisions/2026-11-23-retire-questions-view.md): no tab and no
 // badge. The #questions route stays for audit, reached from the "Questions audit" link beside Memory.
@@ -878,7 +878,7 @@ function navBar(view) {
     ...views.map((key) => {
       const a = link(viewLabels[key], h(key));
       // Inbox, Memory and the Questions audit are sub-views of Projects, so Projects stays marked.
-      if ((view === "inbox" || view === "memory" || view === "questions" ? "projects" : view) === key) a.setAttribute("aria-current", "page");
+      if ((view === "inbox" || view === "memory" || view === "questions" || view === "questions-audit" ? "projects" : view) === key) a.setAttribute("aria-current", "page");
       return a;
     }),
   );
@@ -2150,7 +2150,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(threadLink);
 }
 function globalProjectLinks() {
-  return [link("Memory — all projects", h("memory")), link("Questions audit", h("questions")), link("All threads", h("inbox"))];
+  return [link("Memory — all projects", h("memory")), link("Questions audit", h("questions-audit")), link("All threads", h("inbox"))];
 }
 
 // Preserve accordion choices while live shell snapshots redraw the page.
@@ -3258,6 +3258,40 @@ function memorySearch(container, projectAliases = null, visible = () => true) {
   return { results, cancel };
 }
 
+// Read-only, standalone and cross-project, like Memory: every user-input question asked in a thread bound to VP or
+// Coordinator (or holding a pending request), with its project, time and recorded answer. No response controls.
+async function questionsAuditView(generation) {
+  const targetState = state, env = targetState.env;
+  const roleThreads = new Set(targetState.desk.roles.filter((r) => ["vp", "coordinator"].includes(String(r.role).toLowerCase())).map((r) => r.thread));
+  const threads = targetState.threads.filter((t) => roleThreads.has(t.id) || t.pendingRuntimeRequest);
+  const note = tag("p", "Read-only. User-input questions asked in threads bound to VP or Coordinator, newest first, with project, time and recorded answer. Issue decisions and coordinator reports are not listed here.", "meta");
+  const status = tag("p", "Reading " + threads.length + " thread" + (threads.length === 1 ? "" : "s") + "…", "meta");
+  const list = tag("div");
+  const reload = action("Reload audit", () => { refresh(); });
+  content.append(note, status, list, row(reload));
+  const audit = await readQuestionAudit(threads, rpcInEnvironment(env.environmentId));
+  if (generation !== version || state !== targetState) return;
+  status.textContent = audit.rows.length + " question" + (audit.rows.length === 1 ? "" : "s") + " in " + audit.threadsRead + " thread" + (audit.threadsRead === 1 ? "" : "s") + (audit.errors.length ? " · " + audit.errors.length + " thread" + (audit.errors.length === 1 ? "" : "s") + " could not be read" : "");
+  const shown = audit.rows.slice(0, 200);
+  const when = (iso) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleString() : "time unknown");
+  list.replaceChildren(
+    ...audit.errors.map((message) => tag("p", message, "muted")),
+    ...shown.map((entry) => {
+      const item = tag("article", "", "metric-card");
+      item.dataset.auditStatus = entry.status;
+      item.append(
+        tag("h3", projectName(entry.projectId) + " · " + (entry.thread.title || entry.thread.id)),
+        tag("p", "Asked " + when(entry.createdAt) + " · " + (entry.status === "pending" ? "Pending, not answered" : entry.status === "answered" ? "Answered" : "Closed without a recorded answer"), "meta"),
+        ...(entry.questions.length ? entry.questions.map((q) => tag("p", q.question || q.id)) : [tag("p", "Question text unavailable.", "muted")]),
+        ...(entry.status === "answered" ? [tag("pre", entry.answer ?? "Answered; the answer text is not in this projection.")] : []),
+        laneLink(entry.thread),
+      );
+      return item;
+    }),
+    ...(audit.rows.length > shown.length ? [tag("p", "Showing the newest " + shown.length + " of " + audit.rows.length + ".", "muted")] : []),
+  );
+}
+
 async function memoryView(id, generation) {
   const { results } = memorySearch(content);
   if (id && !id.startsWith("page-")) {
@@ -3732,9 +3766,10 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     }
     else if (view === "workspace") return;
     else if (view === "memory") await memoryView(id, generation);
+    else if (view === "questions-audit") return await questionsAuditView(generation);
     else if (view === "play") return await playView(generation);
     else inbox();
-    if (view !== "workspace" && view !== "memory") {
+    if (view !== "workspace" && view !== "memory" && view !== "questions-audit") {
       const button = action("Refresh", async () => {
         const ticket = beginBoundaryRead();
         let snapshot;
