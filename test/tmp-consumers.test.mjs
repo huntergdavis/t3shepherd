@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import test from "node:test";
 import { Worker } from "node:worker_threads";
 import { createTmpScanner } from "../lib/tmp-consumers-worker.mjs";
@@ -9,7 +10,7 @@ import { createTmpConsumers, TMP_SCAN_INTERVAL_MS } from "../lib/tmp-consumers.m
 import { describeHostMonitor } from "../public/host-monitor.js";
 
 function tree(t) {
-  const workspace = mkdtempSync(join(process.cwd(), ".tmp-consumers-"));
+  const workspace = mkdtempSync(join(tmpdir(), "tmp-consumers-"));
   t.after(() => rmSync(workspace, { recursive: true, force: true }));
   const root = join(workspace, "root");
   mkdirSync(root);
