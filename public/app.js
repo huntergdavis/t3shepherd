@@ -2150,7 +2150,12 @@ function startStatusPolling(generation, view, update = () => {}) {
   clearInterval(hostTimer);
   hostTimer = null;
   if (!pageActive || document.visibilityState === "hidden") return;
+  // One status read at a time per tab: each read takes the full ~1.9 MB shell
+  // snapshot, which can outlast this 15 s interval under host load.
+  let statusInFlight = false;
   hostTimer = setInterval(async () => {
+    if (statusInFlight) return;
+    statusInFlight = true;
     const request = ++statusSequence;
     const boundaryAtStart = nextBoundaryRead;
     try {
@@ -2182,6 +2187,8 @@ function startStatusPolling(generation, view, update = () => {}) {
         if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
       }
       // Keep the last telemetry sample visible while authority is revalidated.
+    } finally {
+      statusInFlight = false;
     }
   }, 15000);
   hostTimer?.unref?.();
