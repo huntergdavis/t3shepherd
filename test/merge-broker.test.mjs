@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createMergeBroker, evaluateVerdicts, assertApiBase } from "../lib/merge-broker.mjs";
+import { createMergeBroker, evaluateVerdicts, assertApiBase, canonicalThread, publishable } from "../lib/merge-broker.mjs";
+import { DatabaseSync } from "node:sqlite";
 
 const REPO = "huntergdavis/t3shepherd";
 const HEAD = "a".repeat(40);
@@ -53,7 +54,13 @@ async function fakeGitHub(overrides = {}) {
     const repoPath = `/repos/${REPO}`;
     if (path.startsWith("/repos/") && !path.startsWith(repoPath)) return send(404, { message: "nope" });
     if (path === `${repoPath}/installation`) return verifyJwt(req.headers.authorization) ? send(200, { id: 77, permissions: state.permissions }) : send(401, {});
-    if (path === "/app/installations/77/access_tokens" && req.method === "POST") return verifyJwt(req.headers.authorization) ? send(201, { token: TOKEN }) : send(401, {});
+    if (path === "/app/installations/77/access_tokens" && req.method === "POST") {
+      if (!verifyJwt(req.headers.authorization)) return send(401, {});
+      // Mirrors the live API for this app: a requested permissions subset is refused with 422.
+      if (body?.permissions) return send(422, { message: "permissions subset refused" });
+      if (JSON.stringify(body) !== JSON.stringify({ repositories: ["t3shepherd"] })) return send(422, {});
+      return send(201, { token: TOKEN, permissions: state.mintPermissions ?? state.permissions, repositories: state.mintRepositories ?? [{ full_name: REPO }] });
+    }
     if (req.headers.authorization !== `Bearer ${TOKEN}`) return send(401, { message: "bad token" });
     const pr = state.pr;
     if (path === repoPath) return send(200, { default_branch: state.defaultBranch });
@@ -101,12 +108,12 @@ async function fakeGitHub(overrides = {}) {
   return state;
 }
 
-async function setup(t, overrides) {
+async function setup(t, overrides, brokerOptions = {}) {
   const dir = mkdtempSync(join(tmpdir(), "merge-broker-test-"));
   const gh = await fakeGitHub(overrides);
   writeFileSync(join(dir, "app.pem"), PEM, { mode: 0o600 });
   writeFileSync(join(dir, "app.json"), JSON.stringify({ id: 5531872, slug: "dunkingsheep-reviewer", pem: join(dir, "app.pem") }));
-  const broker = createMergeBroker({ dbPath: join(dir, "merge-broker", "merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase, pollDelayMs: 1, pollAttempts: 3, timeoutMs: 5000 });
+  const broker = createMergeBroker({ dbPath: join(dir, "merge-broker", "merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase, pollDelayMs: 1, pollAttempts: 3, timeoutMs: 5000, ...brokerOptions });
   t.after(async () => { broker.close(); await gh.close(); rmSync(dir, { recursive: true, force: true }); });
   const pass = (reviewer, head = HEAD, verdict = "PASS") => broker.verdict({ repo: REPO, pr: "7", head, verdict, reviewer, author: AUTHOR, evidence: `evidence from ${reviewer}` });
   const accept = (head = HEAD) => broker.accept({ repo: REPO, pr: "7", head, author: AUTHOR });
@@ -130,7 +137,7 @@ test("happy path: two distinct non-author PASSes, green checks, approve, status,
   assert.match(review.body, /did not review the code/);
   assert.deepEqual(gh.statuses, [{ context: "dunkingsheep/review", state: "success" }]);
   const steps = broker.db.prepare("SELECT step, outcome FROM audit WHERE command = 'accept' ORDER BY id").all().map(r => `${r.step}:${r.outcome}`);
-  assert.deepEqual(steps, ["verdicts:eligible", "credentials:ok", "gates:ok", "ready:skipped", "reverify:ok", "approve:done", "status:done", "merge:done", "verify:ok", "result:merged"]);
+  assert.deepEqual(steps, ["verdicts:eligible", "credentials:ok", "gates:ok", "ready:skipped", "reverify:ok", "approve:attempt", "approve:done", "status:attempt", "status:done", "merge:attempt", "merge:done", "verify:ok", "result:merged"]);
 });
 
 test("only one PASS is refused before any GitHub call", async t => {
@@ -161,7 +168,7 @@ test("the author cannot be a reviewer", async t => {
   assert.equal((await accept()).outcome, "author-mismatch");
   assert.equal(gh.requests.length, 0);
   // The rule itself, independent of storage.
-  const rows = [{ id: 1, reviewer: AUTHOR, author: AUTHOR, verdict: "PASS" }, { id: 2, reviewer: R1, author: AUTHOR, verdict: "PASS" }, { id: 3, reviewer: R2, author: AUTHOR, verdict: "PASS" }];
+  const rows = [{ id: 1, reviewer_key: AUTHOR, author_key: AUTHOR, verdict: "PASS" }, { id: 2, reviewer_key: R1, author_key: AUTHOR, verdict: "PASS" }, { id: 3, reviewer_key: R2, author_key: AUTHOR, verdict: "PASS" }];
   assert.equal(evaluateVerdicts(rows, AUTHOR).code, "author-as-reviewer");
 });
 
@@ -383,4 +390,183 @@ test("CLI prints one JSON line with an outcome and exit code", async t => {
     env: { ...process.env, DESK_DATA: join(dir, "desk"), MERGE_BROKER_APP_CONFIG: join(dir, "app.json"), MERGE_BROKER_GITHUB_API: "https://evil.example" },
   }).then(() => null, e => e);
   assert.equal(JSON.parse(evil.stdout).outcome, "invalid-arguments");
+});
+
+test("aliases of one thread collapse: case, percent-encoding and t3-thread URIs", async t => {
+  const uuid = "bdcc7b39-7954-4080-a98c-effcd9303c12";
+  const delegated = "thread:delegated-task:command:mcp:2e054e88";
+  for (const alias of [uuid.toUpperCase(), `t3-thread://v2/934455b2/${uuid}`, `T3-THREAD://v2/other-env/${uuid.toUpperCase()}/`, encodeURIComponent(uuid)]) {
+    assert.equal(canonicalThread(alias), uuid, alias);
+  }
+  assert.equal(canonicalThread(`t3-thread://v2/934455b2/${encodeURIComponent(delegated)}`), delegated);
+  assert.equal(canonicalThread(encodeURIComponent(encodeURIComponent(delegated))), delegated);
+  for (const bad of ["", "has space", "https://example/x", "a/b", "%E0%A4%A", "%C3%A9", "x".repeat(513)]) assert.equal(canonicalThread(bad), null, bad);
+
+  const { gh, broker, accept } = await setup(t);
+  const record = (reviewer, author = AUTHOR) => broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer, author });
+  assert.equal((await record("thread-reviewer-1")).outcome, "verdict-recorded");
+  assert.equal((await record("THREAD-REVIEWER-1")).outcome, "verdict-recorded");
+  assert.equal((await record("t3-thread://v2/env/thread%2Dreviewer%2D1")).outcome, "verdict-recorded");
+  assert.equal((await accept()).outcome, "insufficient-pass", "three spellings of one reviewer are one PASS");
+  // The author under any spelling is refused as a reviewer, and the author key must match.
+  assert.equal((await record("THREAD-AUTHOR")).outcome, "author-as-reviewer");
+  assert.equal((await record("t3-thread://v2/env/thread-author")).outcome, "author-as-reviewer");
+  assert.equal((await record(R2, "Thread-Author")).outcome, "verdict-recorded", "an author alias is the same author");
+  assert.equal((await broker.accept({ repo: REPO, pr: 7, head: HEAD, author: "t3-thread://v2/env/THREAD-AUTHOR" })).outcome, "merged");
+  assert.equal(gh.pr.merged, true);
+});
+
+test("an author alias recorded as a reviewer elsewhere cannot launder acceptance", () => {
+  const rows = [
+    { id: 1, reviewer_key: R1, author_key: AUTHOR, verdict: "PASS" },
+    { id: 2, reviewer_key: canonicalThread("THREAD-AUTHOR"), author_key: AUTHOR, verdict: "PASS" },
+  ];
+  assert.equal(evaluateVerdicts(rows, AUTHOR).code, "author-as-reviewer");
+});
+
+test("a HOLD racing the accept: refused while the lease is held, and a raw HOLD is caught at the next write fence", async t => {
+  const { dir, gh, broker, pass, accept } = await setup(t);
+  gh.pr.draft = true;
+  gh.pr.mergeable_state = "draft";
+  await pass(R1);
+  await pass(R2);
+  // A second broker on the same database, as a separate coordinator process would be.
+  const other = createMergeBroker({ dbPath: join(dir, "merge-broker", "merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase });
+  t.after(() => other.close());
+  let racing;
+  gh.onReady = () => { racing = other.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "HOLD", reviewer: R2, author: AUTHOR }); };
+  const first = await accept();
+  assert.equal(first.outcome, "merged");
+  assert.equal((await racing).outcome, "accept-in-progress", "the HOLD is not silently recorded behind a running accept");
+
+  // Bypassing the broker (same-UID raw write) during the ready step is still caught before approval.
+  const { gh: gh2, broker: b2, pass: pass2, accept: accept2 } = await setup(t);
+  gh2.pr.draft = true;
+  gh2.pr.mergeable_state = "draft";
+  await pass2(R1);
+  await pass2(R2);
+  gh2.onReady = () => {
+    const raw = new DatabaseSync(b2.db.location());
+    raw.prepare("INSERT INTO verdicts (attempt_id, repo, pr, head, reviewer, reviewer_key, author, author_key, verdict, recorded_at) VALUES ('raw', ?, 7, ?, ?, ?, ?, ?, 'HOLD', ?)").run(REPO, HEAD, R2, R2, AUTHOR, AUTHOR, new Date().toISOString());
+    raw.close();
+  };
+  const second = await accept2();
+  assert.equal(second.outcome, "hold");
+  assert.equal(second.detail.step, "approve");
+  assert.deepEqual(gh2.writes(), ["POST /graphql"]);
+  assert.equal(gh2.pr.merged, false);
+});
+
+test("once the lease is released, a later verdict records normally", async t => {
+  const { broker, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  assert.equal((await accept()).outcome, "merged");
+  assert.equal((await pass(R3)).outcome, "verdict-recorded");
+  assert.equal(broker.db.prepare("SELECT count(*) AS n FROM leases").get().n, 0);
+});
+
+test("token mint sends only the repository filter and checks the response scope", async t => {
+  const { gh, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  gh.mintRepositories = [{ full_name: REPO }, { full_name: "huntergdavis/poolrad-decomp" }];
+  assert.equal((await accept()).outcome, "token-scope-mismatch");
+  gh.mintRepositories = undefined;
+  gh.mintPermissions = { contents: "write", pull_requests: "write", statuses: "write", metadata: "read" };
+  assert.equal((await accept()).outcome, "app-permissions-insufficient");
+  assert.deepEqual(gh.writes(), []);
+  const mint = gh.requests.find(r => r.path.includes("access_tokens"));
+  assert.deepEqual(mint.body, { repositories: ["t3shepherd"] });
+});
+
+test("pagination ignores an understated total_count and fails closed on short or endless listings", async t => {
+  const runs = Array.from({ length: 150 }, (_, i) => ({ name: `job${i}`, status: "completed", conclusion: i === 140 ? "failure" : "success" }));
+  let mode = "understated";
+  const fetchImpl = async (url, opts) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith("/check-runs")) {
+      const page = Number(u.searchParams.get("page"));
+      const per = Number(u.searchParams.get("per_page"));
+      if (mode === "endless") return Response.json({ total_count: 99999, check_runs: Array.from({ length: per }, (_, i) => ({ name: `n${i}`, status: "completed", conclusion: "success" })) });
+      if (mode === "short") return Response.json({ total_count: 150, check_runs: page === 1 ? runs.slice(0, 50) : [] });
+      return Response.json({ total_count: 100, check_runs: runs.slice((page - 1) * per, page * per) });
+    }
+    return fetch(url, opts);
+  };
+  const { gh, pass, accept } = await setup(t, {}, { fetch: fetchImpl });
+  await pass(R1);
+  await pass(R2);
+  const understated = await accept();
+  assert.equal(understated.outcome, "checks-failing");
+  assert.deepEqual(understated.detail.failing, ["job140"]);
+  mode = "short";
+  assert.equal((await accept()).outcome, "github-error");
+  mode = "endless";
+  assert.match((await accept()).message, /Too many pages/);
+  assert.deepEqual(gh.writes(), []);
+});
+
+test("a lost merge response is resolved from GitHub's record, and a write-ahead row precedes it", async t => {
+  let drop = true;
+  const fetchImpl = async (url, opts) => {
+    const response = await fetch(url, opts);
+    if (drop && opts.method === "PUT") { drop = false; throw new TypeError("socket hang up"); }
+    return response;
+  };
+  const { broker, pass, accept } = await setup(t, {}, { fetch: fetchImpl });
+  await pass(R1);
+  await pass(R2);
+  const result = await accept();
+  assert.equal(result.outcome, "merged");
+  assert.equal(result.mergeSha, MERGE_SHA);
+  const steps = broker.db.prepare("SELECT step, outcome FROM audit WHERE command = 'accept' ORDER BY id").all().map(r => `${r.step}:${r.outcome}`);
+  assert.deepEqual(steps.slice(-4), ["merge:attempt", "merge:recovered", "verify:ok", "result:merged"]);
+});
+
+test("a lost merge response with no merge upstream is reported as uncertain, not merged", async t => {
+  const fetchImpl = async (url, opts) => {
+    if (opts.method === "PUT") throw new TypeError("socket hang up");
+    return fetch(url, opts);
+  };
+  const { gh, pass, accept } = await setup(t, {}, { fetch: fetchImpl });
+  await pass(R1);
+  await pass(R2);
+  assert.equal((await accept()).outcome, "merge-uncertain");
+  assert.equal(gh.pr.merged, false);
+});
+
+test("a locked audit store after the merge still reports merged with the merge SHA", async t => {
+  const { gh, broker, pass, accept } = await setup(t, {}, { busyTimeoutMs: 200 });
+  await pass(R1);
+  await pass(R2);
+  let lock;
+  const mergeHandler = gh.requests.push.bind(gh.requests);
+  gh.requests.push = r => {
+    if (r.method === "PUT" && !lock) {
+      lock = new DatabaseSync(broker.db.location());
+      lock.exec("PRAGMA busy_timeout = 100; BEGIN IMMEDIATE");
+    }
+    return mergeHandler(r);
+  };
+  const result = await accept();
+  lock.exec("ROLLBACK");
+  lock.close();
+  assert.equal(result.ok, true);
+  assert.equal(result.outcome, "merged");
+  assert.equal(result.mergeSha, MERGE_SHA);
+  assert.equal(result.auditIncomplete, true);
+  // The unreleased lease lapses; until then a rerun is busy, and afterwards already-merged.
+  assert.equal((await accept()).outcome, "busy");
+});
+
+test("published evidence neutralises mentions, controls and secret shapes", async t => {
+  assert.equal(publishable("ping @someone\nnext\u0000"), "ping @\u200bsomeone next");
+  assert.equal(publishable("token ghs_abc123 and github_pat_ABCDEF123"), "token [redacted token] and [redacted token]");
+  assert.equal(publishable("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY----- tail"), "[redacted key] tail");
+  const { gh, broker, accept } = await setup(t);
+  for (const r of [R1, R2]) await broker.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "PASS", reviewer: r, author: AUTHOR, evidence: "see @someone token ghs_abc123\n<script>" });
+  await accept();
+  const body = gh.reviews[0].body;
+  assert.ok(!/@someone/.test(body) && !/ghs_abc123/.test(body) && !/<script>/.test(body));
 });

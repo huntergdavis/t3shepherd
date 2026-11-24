@@ -33,6 +33,12 @@ rerun) and `mergeSha`.
   verdicts at a head must name the same author as `accept --author`
   (`author-mismatch`); verdicts are append-only, so a wrongly attributed head
   stays blocked rather than being silently corrected.
+- Identities compare by canonical key, so aliases of one thread are one thread:
+  percent-encoding is decoded (bounded), `t3-thread://v2/<environment>/<thread>`
+  reduces to its thread id, and the result is lower-cased. Any other URI form,
+  a `/`, whitespace or non-ASCII after decoding is refused. Collapsing is
+  fail-closed: two spellings count as one reviewer, and any spelling of the
+  author is the author.
 
 ## Live gates (Reviewer App installation token)
 
@@ -43,9 +49,21 @@ the PR is mergeable (`clean` or `has_hooks`, with unknown mergeability polled a
 bounded number of times). A draft passes the first gates without mergeability,
 is marked ready, and is then re-checked in full.
 
+Only `success` passes: `skipped`, `neutral` and every other conclusion refuse,
+and so does a pre-existing non-success `dunkingsheep/review` status.
+
 The app must hold `contents`, `pull_requests` and `statuses` write and `checks`
 read on the installation, or `accept` refuses with
-`app-permissions-insufficient` before minting a token.
+`app-permissions-insufficient` before minting a token. The owner granted
+`checks: read` on 2026-11-24. There is no user-token fallback. The token is
+minted with a repository filter only (`{"repositories": [name]}`), because a
+requested permissions subset is answered 422 for this app
+(sheep-recall:chunk:266841). The response must name exactly that repository
+and carry the required permissions, or the broker refuses.
+
+The base branch is checked by name, not pinned by SHA: the base may advance
+between review and merge, and the merge commit integrates whatever the base is
+then. The base SHA is recorded in the audit at each gate and at the merge.
 
 ## Writes, in order, each audited; the first failure stops
 
@@ -60,7 +78,45 @@ read on the installation, or `accept` refuses with
 6. Verify the PR is merged at that head and record the merge SHA.
 
 A rerun skips finished steps and reports `already-merged` when the PR merged at
-that head. A per-PR lease in SQLite keeps two `accept` runs from overlapping.
+that head.
+
+### Serialisation and write fences
+
+`accept` takes a per-PR lease (10 minutes, renewed at every write). While the
+lease is live, a second `accept` refuses with `busy` and `verdict` refuses with
+`accept-in-progress`; the caller records the verdict after the attempt ends.
+Immediately before each write (ready, approve, status, merge) a fence runs in
+one SQLite `BEGIN IMMEDIATE` transaction: it confirms this attempt still holds
+the lease, renews it, re-applies the acceptance rule to the verdicts recorded
+now, and appends a write-ahead `<step>:attempt` audit row. A HOLD or a lost
+PASS therefore stops the next write, and no write happens without its intent
+on record. If the process dies, the lease lapses at its expiry.
+
+### Uncertain and post-merge results
+
+If the merge response is lost or unclear, GitHub's record decides: merged at
+this head is `merged` (audited `merge:recovered`); not merged is
+`merge-uncertain`. Once merged, a failing audit store or lease release does not
+turn the result into a failure: the result is still `merged` with `mergeSha`,
+flagged `auditIncomplete: true`. A lease that could not be released makes
+reruns `busy` until it lapses. A failed post-merge re-read is
+`merge-unverified` with the `mergeSha` in its detail.
+
+## Trust model
+
+- Reviewer and author thread references are **asserted by the caller** (the
+  Coordinator recording verdicts). The broker canonicalises and compares them;
+  it cannot prove that a thread gave a verdict, or that two threads are
+  different agents.
+- Anything running as the same Unix user can read and write
+  `merge.db` directly. The append-only triggers stop mistakes through the
+  broker; they are not tamper-proof. Integrity rests on the same procedural
+  trust as the rest of the desk: only the Coordinator runs the broker.
+- Evidence text is **published** in the app's review body on the PR. Before
+  publishing, the broker strips control characters, neutralises `@` mentions,
+  removes `<`/`>`, redacts token and private-key shapes and truncates. That is
+  a safety net, not a confidentiality guarantee: never put confidential text in
+  `--evidence`.
 
 ## Storage and credentials
 
