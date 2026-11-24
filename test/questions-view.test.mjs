@@ -1281,15 +1281,15 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
 
 for (const { name, pathname, thread, assignments } of [
   {
-    name: "the external link follows the matching live thread without assigning iframe src",
+    name: "the matching live thread is resumed without assigning iframe src",
     pathname: "/fixture/current", thread: "current", assignments: [],
   },
   {
-    name: "workspace navigation assigns iframe src once and the external link follows the live committed document",
+    name: "workspace navigation assigns iframe src once and a committed document is left alone",
     pathname: "/fixture/current", thread: "old", assignments: ["/fixture/old"],
   },
   {
-    name: "the external link follows the trailing-slash resume without assigning iframe src",
+    name: "the trailing-slash resume does not assign iframe src",
     pathname: "/fixture/current/", thread: "current", assignments: [],
   },
 ]) {
@@ -1306,11 +1306,6 @@ for (const { name, pathname, thread, assignments } of [
 
     assert.equal(view.workspace.querySelector("iframe"), frame);
     assert.deepEqual(frame.srcAssignments.slice(1), assignments);
-    assert.equal(
-      view.workspace.querySelector("#workspace-external")?.href,
-      view.href.origin + pathname,
-      "The external workspace link is stale.",
-    );
   });
 }
 
@@ -7150,7 +7145,7 @@ test("closing Projects cancels the latest boundary and leaves Inbox send blocked
   }
 });
 
-test("a new Host sample updates details without replacing the workspace link's parent", async t => {
+test("a new Host sample updates details without replacing the panel or touching the workspace frame", async t => {
   let reads = 0;
   const v = await mountShellList(t, "#workspace", null, {
     strip: true,
@@ -7165,9 +7160,8 @@ test("a new Host sample updates details without replacing the workspace link's p
   const panel = v.elements.get("#desk-host");
   assert.equal(panel.hidden, false);
   assert.match(v.text(panel), /Collecting samples/);
-  const link = panel.querySelector("#workspace-external");
   const frame = v.workspace.querySelector("iframe");
-  assert.ok(link);
+  assert.ok(frame);
   const replacePanel = t.mock.method(panel, "replaceChildren");
   await v.tick(60_000);
   await settle();
@@ -7175,7 +7169,6 @@ test("a new Host sample updates details without replacing the workspace link's p
   assert.match(v.text(panel), /New Host sample/);
   assert.match(v.text(panel), /42\.0%/);
   assert.equal(replacePanel.mock.callCount(), 0);
-  assert.equal(panel.querySelector("#workspace-external"), link);
   assert.equal(v.workspace.querySelector("iframe"), frame);
   assert.equal(frame.srcAssignments.length, 1);
 });
@@ -7346,7 +7339,6 @@ for (const outcome of status === 403 ? ["current", "stale", "stale after redraw"
     try {
       v.elements.get("#host-toggle").onclick();
       const panel = v.elements.get("#desk-host"), frame = v.workspace.querySelector("iframe");
-      const external = panel.querySelector("#workspace-external");
       let draft = v.content.querySelector("textarea");
       if (outcome !== "stale after redraw") {
         draft.value = "Keep this Inbox draft";
@@ -7379,7 +7371,6 @@ for (const outcome of status === 403 ? ["current", "stale", "stale after redraw"
       if (outcome === "current") {
         assert.equal(v.elements.get("#desk-strip").hidden, true);
         assert.equal(panel.hidden, true);
-        assert.equal(panel.contains(external), false);
         assert.equal(v.workspace.querySelector("iframe"), null);
         assert.match(v.text(), status === 403 ? /Owner desk access required/ : /Enter a pairing code/);
         await v.tick(60_000);
@@ -7387,7 +7378,6 @@ for (const outcome of status === 403 ? ["current", "stale", "stale after redraw"
       } else {
         assert.equal(v.elements.get("#desk-strip").hidden, false);
         assert.equal(panel.hidden, false);
-        assert.equal(panel.querySelector("#workspace-external"), external);
         assert.equal(v.content.querySelector("textarea"), draft);
         assert.equal(draft.value, "Keep this Inbox draft");
         assert.equal(document.activeElement, draft);
@@ -7415,7 +7405,7 @@ for (const staleEnvironment of ["earlier-environment", "fixture"]) test(
     try {
       v.elements.get("#host-toggle").onclick();
       const panel = v.elements.get("#desk-host");
-      const link = panel.querySelector("#workspace-external"), frame = v.workspace.querySelector("iframe");
+      const frame = v.workspace.querySelector("iframe");
       const originalDraft = v.content.querySelector("textarea");
       await v.tick(60_000);
       assert.equal(statusReads, 1);
@@ -7435,7 +7425,6 @@ for (const staleEnvironment of ["earlier-environment", "fixture"]) test(
       assert.equal(document.activeElement, draft);
       assert.equal(bootstraps, beforeRefresh + 1);
       assert.doesNotMatch(v.text(panel), /Superseded Host sample/);
-      assert.equal(panel.querySelector("#workspace-external"), link);
       assert.equal(v.workspace.querySelector("iframe"), frame);
       assert.equal(frame.srcAssignments.length, 1);
     } finally {
@@ -8128,88 +8117,40 @@ const trackedFrame = (view, pathname = "/fixture/worker") => {
   return { frame, navigation: contentWindow.navigation, contentWindow };
 };
 const workspaceControl = (view, id) => view.workspace.querySelector("#" + id);
+// The workspace no longer shows its navigation state. Returning to the workspace without naming a thread is what
+// reconciles a document that committed before load without reloading anything. The pending monitor does the same on its
+// 200 ms tick; the unit harness has no window.setTimeout, so that tick is exercised by the real-Chromium check in
+// scripts/verify-workspace-browser.mjs (its monitor phase), and these tests read the frame's own state.
+const reobserveWorkspace = async (view) => { view.href.hash = "#workspace"; await view.refresh(); };
 
-test("Lane identity: the workspace row shows the committed thread's lane and leaves the iframe alone", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame } = trackedFrame(view);
-  const assigned = frame.srcAssignments.length;
-  frame.emit("load");
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Coordinator\s+· Agent A \(pi\) · gpt-5 · effort=high · approval-required/);
-  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/worker");
-  assert.equal(frame.srcAssignments.length, assigned, "showing identity does not navigate the frame");
-  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
-});
-
-test("Lane identity: a thread the desk does not list shows absence, not a lane", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame } = trackedFrame(view, "/fixture/unlisted");
-  frame.emit("load");
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable in this desk/);
-  assert.doesNotMatch(view.text(workspaceControl(view, "workspace-identity")), /Agent A/);
-});
-
-test("Workspace keeps a pending destination until an explicit Stay", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation, contentWindow } = trackedFrame(view);
-  frame.emit("load");
-  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Navigation pending or not completed: \/fixture\/other/);
-  assert.equal(workspaceControl(view, "workspace-stay").hidden, false);
-  assert.equal(workspaceControl(view, "workspace-retry").hidden, false);
-  assert.match(view.text(workspaceControl(view, "workspace-current")), /last observed; may change/);
-  await workspaceControl(view, "workspace-stay").onclick();
-  assert.equal(contentWindow.stopped, true);
-  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
-  assert.equal(view.href.hash, "#workspace/worker", "the route keeps naming the document that stays");
-});
-
-test("Workspace Retry navigates the frame to the pending destination once", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  const assigned = frame.srcAssignments.length;
-  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  await workspaceControl(view, "workspace-retry").onclick();
-  assert.deepEqual(frame.srcAssignments.slice(assigned), ["/fixture/other"]);
-});
-
-for (const [name, event] of [
-  ["a form submission", { destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: {} }],
-  ["a cross-origin destination", { destination: { url: "http://elsewhere.test/fixture/other", sameDocument: false }, formData: null }],
-]) test(`Workspace does not offer Retry for ${name}`, async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  navigation.handlers.get("navigate")(event);
-  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
-  assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
-  assert.equal(workspaceControl(view, "workspace-stay").hidden, false);
-});
-
-test("Workspace hides its lane and external link when same-document navigation cannot be tracked", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, contentWindow } = trackedFrame(view);
-  delete contentWindow.navigation;
-  frame.emit("load");
-  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
-  assert.doesNotMatch(view.text(workspaceControl(view, "workspace-identity")), /Agent A/);
-});
-
-test("Workspace lane identity and pending status live in the host strip when the strip is mounted, and are replaced on environment change", async (t) => {
+// #109: the host-details area (and the workspace panel) carry none of the removed controls, in any workspace state.
+const removedWorkspaceControls = ["workspace-external", "workspace-current", "workspace-identity", "workspace-pending", "workspace-stay", "workspace-retry"];
+const removedWorkspaceText = /Open T3 in a tab|Current document|Open in T3|Navigation pending|Stay here|Retry destination|Destination unavailable|approval-required|effort=|Agent A \(pi\)/;
+test("the host-details area and workspace panel carry no Open T3 in a tab, Current document, lane line or Open in T3 link", async (t) => {
   const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities(), strip: true });
   const host = view.elements.get("#desk-host");
-  const inHost = (id) => host.querySelector("#" + id);
   const { frame, navigation } = trackedFrame(view);
+  const audit = (when) => {
+    for (const id of removedWorkspaceControls) {
+      assert.equal(host.querySelector("#" + id), null, `${id} is not in the host-details area ${when}`);
+      assert.equal(view.workspace.querySelector("#" + id), null, `${id} is not in the workspace panel ${when}`);
+    }
+    assert.doesNotMatch(view.text(host), removedWorkspaceText, "no removed text in the host-details area " + when);
+    assert.doesNotMatch(view.text(view.workspace), removedWorkspaceText, "no removed text in the workspace panel " + when);
+    assert.equal(host.querySelectorAll("a").filter((a) => /T3/.test(a.textContent)).length, 0, "no T3 link in the host-details area " + when);
+  };
+  audit("before load");
   frame.emit("load");
-  assert.ok(inHost("workspace-external") && inHost("workspace-identity") && inHost("workspace-stay") && inHost("workspace-retry"));
-  assert.equal(view.workspace.querySelector("#workspace-identity"), null, "controls are not duplicated in the workspace panel");
-  assert.match(view.text(inHost("workspace-identity")), /Agent A \(pi\)/);
+  audit("after load");
   navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  assert.match(view.text(inHost("workspace-pending")), /\/fixture\/other/);
+  audit("while a navigation is pending");
+  view.elements.get("#host-toggle").onclick(); // open the host details
+  assert.equal(host.hidden, false);
+  audit("with the host details open");
   view.switchEnvironment("other-environment");
   await view.refresh();
-  assert.equal(host.querySelectorAll("#workspace-external").length <= 1, true, "one external link at most");
-  assert.doesNotMatch(view.text(host), /Agent A \(pi\)/, "the old environment's lane is gone");
+  audit("after an environment change");
+  assert.equal(view.workspace.querySelectorAll("iframe").length <= 1, true);
 });
 
 // --- Review HOLD (Reviewer 2, 7b4622b): commit-before-load, Stay continuity, ported race coverage ---
@@ -8222,60 +8163,27 @@ const commitDocument = (frame, pathname) => {
   return navigation;
 };
 
-test("Workspace: a requested document that commits before load is current, tracked at once, and offers neither Stay nor Retry", async (t) => {
+test("Workspace: a requested document that commits before load is current and tracked at once", async (t) => {
   const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
   const frame = view.workspace.querySelector("iframe");
   assert.equal(frame.dataset.pendingPath, "/fixture/worker");
   const navigation = commitDocument(frame, "/fixture/worker"); // commit; no load event yet
-  workspaceControl(view, "workspace-external").emit("focus"); // any status refresh observes the commit
+  await reobserveWorkspace(view); // returning to the workspace observes the commit
   assert.equal(frame.dataset.pendingPath, undefined);
   assert.equal(frame.dataset.unknownNavigation, undefined);
-  assert.equal(workspaceControl(view, "workspace-stay").hidden, true);
-  assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
-  assert.equal(workspaceControl(view, "workspace-pending").hidden, true);
-  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/worker");
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Agent A \(pi\)/);
   assert.ok(navigation.handlers.has("navigate") && navigation.handlers.has("currententrychange"), "tracking is installed before load");
   navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  assert.match(view.text(workspaceControl(view, "workspace-pending")), /\/fixture\/other/);
+  assert.equal(frame.dataset.pendingPath, "/fixture/other", "a later in-frame navigation is tracked as pending");
 });
 
-test("Workspace: a document that commits at a different path than requested leaves the destination unknown with no Retry", async (t) => {
+test("Workspace: a document that commits at a different path than requested leaves the destination unknown", async (t) => {
   const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
   const frame = view.workspace.querySelector("iframe");
   const navigation = commitDocument(frame, "/fixture/redirected");
-  workspaceControl(view, "workspace-external").emit("focus");
+  await reobserveWorkspace(view);
   assert.equal(frame.dataset.pendingPath, undefined);
   assert.equal(frame.dataset.unknownNavigation, "true");
-  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
-  assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
   assert.ok(navigation.handlers.has("navigate"), "the committed document is tracked");
-});
-
-test("Workspace: Stay here does not stop a document that has already committed", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  const stay = workspaceControl(view, "workspace-stay");
-  assert.equal(stay.hidden, false);
-  commitDocument(frame, "/fixture/other"); // the destination commits before the user clicks
-  await stay.onclick();
-  assert.notEqual(frame.contentWindow.stopped, true, "stop() would cut the committed document's load");
-  assert.equal(frame.dataset.pendingPath, undefined);
-  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/other");
-});
-
-for (const [name, live, expected] of [
-  ["keeps the route naming the thread that stays", "/fixture/worker", "#workspace/worker"],
-  ["falls back to the generic route only when no listed thread names the staying document", "/fixture/unlisted", "#workspace"],
-]) test(`Workspace: Stay here ${name}`, async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view, live);
-  frame.emit("load");
-  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  await workspaceControl(view, "workspace-stay").onclick();
-  assert.equal(view.href.hash, expected);
 });
 
 // Names refresh (POST then bootstrap) under the current boundary-ticket and generation guards.
@@ -8417,7 +8325,6 @@ test("Environment change discards the hidden generic workspace frame", async (t)
   view.switchEnvironment("new-env");
   await view.refresh();
   assert.equal(view.workspace.querySelector("iframe"), null);
-  assert.equal(workspaceControl(view, "workspace-external"), null);
 });
 
 // --- Ported lane race and workspace coverage (see docs/pr42-test-mapping.md) ---
@@ -8460,29 +8367,6 @@ test("Inbox: a late drawer projection cannot appear after an environment switch"
   assert.doesNotMatch(view.text(), /late text/);
 });
 
-test("Workspace: Stay here installs tracking on the committed document, which then updates the link and lane", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  const next = { handlers: new Map(), addEventListener(type, fn) { this.handlers.set(type, fn); } };
-  frame.contentWindow.navigation = next; // the committed document's own Navigation object
-  await workspaceControl(view, "workspace-stay").onclick();
-  frame.contentWindow.location.pathname = "/fixture/unlisted";
-  next.handlers.get("currententrychange")();
-  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/unlisted");
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable in this desk/);
-});
-
-test("Workspace: the current document link retains query and fragment", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame } = trackedFrame(view, "/fixture/worker");
-  Object.assign(frame.contentWindow.location, { search: "?view=changes", hash: "#details" });
-  frame.emit("load");
-  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/worker?view=changes#details");
-  assert.equal(view.text(workspaceControl(view, "workspace-current")).trim(), "Current document: /fixture/worker?view=changes#details");
-});
-
 test("Workspace: an explicit return supersedes a different pending navigation", async (t) => {
   const other = { id: "other", projectId: "project", title: "Other thread", status: "idle", updatedAt: "2026-11-18T00:00:00Z", ...laneFields };
   const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities(), extraThreads: [other] });
@@ -8496,39 +8380,23 @@ test("Workspace: an explicit return supersedes a different pending navigation", 
   view.href.hash = "#workspace/worker";
   await view.refresh();
   assert.deepEqual(frame.srcAssignments.slice(-2), ["/fixture/other", "/fixture/worker"]);
-  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable/);
+  assert.equal(frame.dataset.pendingPath, "/fixture/worker", "the explicit return is the pending destination");
   frame.emit("load");
-  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/worker");
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Agent A \(pi\)/);
+  assert.equal(frame.dataset.pendingPath, undefined, "its load settles it");
 });
 
-test("Workspace: the initial request keeps Retry while its attached document is unchanged", async (t) => {
+test("Workspace: the initial request stays pending while its attached document is unchanged, and re-renders do not re-assign src", async (t) => {
   const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
   const frame = view.workspace.querySelector("iframe");
-  const retry = workspaceControl(view, "workspace-retry");
   assert.equal(frame.dataset.pendingPath, "/fixture/worker");
-  retry.emit("focus");
-  assert.equal(frame.dataset.pendingPath, "/fixture/worker");
-  assert.equal(retry.hidden, false);
   const count = frame.srcAssignments.length;
-  await retry.onclick();
-  assert.equal(frame.srcAssignments.length, count + 1);
-  assert.equal(frame.srcAssignments.at(-1), "/fixture/worker");
+  await reobserveWorkspace(view);
+  await reobserveWorkspace(view);
+  assert.equal(frame.dataset.pendingPath, "/fixture/worker", "an unchanged attached document is still the pending request");
+  assert.equal(frame.srcAssignments.length, count, "re-rendering the same route never reloads the frame");
 });
 
-test("Workspace: an internal navigation withholds the old link and lane before the iframe load event", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  frame.contentWindow.location.pathname = "/fixture/other"; // the new document committed; load is pending
-  workspaceControl(view, "workspace-external").emit("focus");
-  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
-  assert.equal(workspaceControl(view, "workspace-identity").querySelectorAll("a").length, 0);
-});
-
-test("Workspace: a newer internal navigation replaces the pending Retry destination and an old document cannot", async (t) => {
+test("Workspace: a newer internal navigation replaces the pending destination and an old document cannot", async (t) => {
   const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
   const { frame, navigation } = trackedFrame(view);
   frame.emit("load");
@@ -8536,74 +8404,21 @@ test("Workspace: a newer internal navigation replaces the pending Retry destinat
   navigate({ destination: { url: "http://desk.test/fixture/first", sameDocument: false }, formData: null });
   navigate({ destination: { url: "http://desk.test/fixture/latest", sameDocument: false }, formData: null });
   assert.equal(frame.dataset.pendingPath, "/fixture/latest");
-  assert.match(view.text(workspaceControl(view, "workspace-pending")), /\/fixture\/latest/);
-  await workspaceControl(view, "workspace-retry").onclick();
-  assert.equal(frame.srcAssignments.at(-1), "/fixture/latest");
   frame.contentWindow.navigation = { addEventListener() {} }; // a newer document owns the frame now
   navigate({ destination: { url: "http://desk.test/fixture/stale", sameDocument: false }, formData: null });
   assert.equal(frame.dataset.pendingPath, "/fixture/latest", "the old document's events cannot replace the destination");
 });
 
 for (const url of ["http://desk.test/pull-requests?repository=fixture&number=42", "http://desk.test/fixture/worker?view=changes", "http://desk.test/fixture/worker#details", "http://desk.test/fixture/worker/"]) {
-  test(`Workspace: an unrepresentable navigation to ${url} withholds Retry`, async (t) => {
+  test(`Workspace: an unrepresentable navigation to ${url} is tracked as unknown, not as a pending destination`, async (t) => {
     const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
     const { frame, navigation } = trackedFrame(view);
     frame.emit("load");
     navigation.handlers.get("navigate")({ destination: { url, sameDocument: false }, formData: null });
     assert.equal(frame.dataset.pendingPath, undefined);
     assert.equal(frame.dataset.unknownNavigation, "true");
-    assert.equal(workspaceControl(view, "workspace-retry").hidden, true);
-    assert.equal(workspaceControl(view, "workspace-external").hidden, true);
   });
 }
-
-test("Workspace: while a navigation is pending the lane and link are withheld, then follow the committed document", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  navigation.handlers.get("navigate")({ destination: { url: "http://desk.test/fixture/other", sameDocument: false }, formData: null });
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable/);
-  assert.equal(workspaceControl(view, "workspace-external").hidden, true);
-  assert.equal(workspaceControl(view, "workspace-external").href, "http://desk.test/fixture/worker", "the link is not retargeted to the pending destination");
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  frame.emit("load");
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /Agent A \(pi\)/);
-});
-
-test("Workspace: identity follows same-document navigation, hides unknown threads and updates in place on a shell refresh", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  frame.contentWindow.location.pathname = "/fixture/unlisted";
-  navigation.handlers.get("currententrychange")();
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /unavailable in this desk/);
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  navigation.handlers.get("currententrychange")();
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /gpt-5/);
-  view.updateWorker({ modelSelection: { model: "gpt-7", options: [] } });
-  view.advance(2, false);
-  await view.refresh();
-  assert.equal(view.workspace.querySelector("iframe"), frame, "the frame is untouched");
-  assert.match(view.text(workspaceControl(view, "workspace-identity")), /gpt-7/);
-});
-
-test("Workspace: a detached frame's callbacks cannot change the new environment's identity", async (t) => {
-  const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
-  const { frame, navigation } = trackedFrame(view);
-  frame.emit("load");
-  view.switchEnvironment("new-env");
-  await view.refresh();
-  const replacement = view.workspace.querySelector("iframe");
-  assert.notEqual(replacement, frame, "the old environment's frame was replaced");
-  const identity = workspaceControl(view, "workspace-identity");
-  const before = view.text(identity), href = workspaceControl(view, "workspace-external").href;
-  frame.contentWindow.location.pathname = "/fixture/worker";
-  navigation.handlers.get("currententrychange")(); // callbacks of the detached frame
-  frame.emit("load");
-  assert.equal(workspaceControl(view, "workspace-identity"), identity);
-  assert.equal(view.text(identity), before);
-  assert.equal(workspaceControl(view, "workspace-external").href, href);
-});
 
 test("Environment change discards the open generic workspace frame", async (t) => {
   const view = await laneMount(t, "#workspace", { identities: laneIdentities() });
@@ -8731,22 +8546,18 @@ test("Workspace: an explicit navigation applies the requested route after a held
   assert.equal(view.href.hash, "#workspace/worker");
 });
 
-test("Workspace: an initial request whose committed document is unreadable is terminal, withdraws Retry and never re-enters", async (t) => {
+test("Workspace: an initial request whose committed document is unreadable is terminal and never re-enters", async (t) => {
   const view = await laneMount(t, "#workspace/worker", { identities: laneIdentities() });
   const frame = view.workspace.querySelector("iframe");
-  assert.equal(workspaceControl(view, "workspace-retry").hidden, false, "Retry is offered while the request is attached");
+  assert.equal(frame.dataset.pendingPath, "/fixture/worker", "the request is pending while it is attached");
   const window = frame.contentWindow, denied = () => { throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError"); };
   // Chromium commits the redirected, sandboxed (opaque-origin) document before load; the desk can read neither its document nor its location.
   Object.defineProperty(window, "document", { get: denied, configurable: true });
   Object.defineProperty(window, "location", { get: denied, configurable: true });
-  for (let i = 0; i < 3; i++) workspaceControl(view, "workspace-external").emit("focus"); // no RangeError, however often status refreshes
+  for (let i = 0; i < 3; i++) await reobserveWorkspace(view); // no RangeError, however often the workspace is returned to
   assert.equal(frame.dataset.pendingPath, undefined);
   assert.equal(frame.dataset.unknownNavigation, "true");
-  assert.match(view.text(workspaceControl(view, "workspace-pending")), /Destination unavailable/);
-  assert.equal(workspaceControl(view, "workspace-retry").hidden, true, "the stale Retry is withdrawn");
-  assert.equal(workspaceControl(view, "workspace-stay").hidden, true);
-  await workspaceControl(view, "workspace-retry").onclick();
-  assert.equal(frame.srcAssignments.length, 1, "Retry cannot navigate a destination that is unknown");
+  assert.equal(frame.srcAssignments.length, 1, "nothing navigates a destination that is unknown");
   // A new explicit request ends the terminal state.
   Object.defineProperty(window, "document", { value: {}, configurable: true });
   Object.defineProperty(window, "location", { value: { pathname: "/fixture/other", search: "", hash: "", href: "http://desk.test/fixture/other" }, configurable: true });

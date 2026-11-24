@@ -89,7 +89,7 @@ test("the owner Host panel read carries the monitor with source and sample time,
         assert.equal(section.stale, false, name);
       } else assert.equal(typeof section.reason, "string", name);
     }
-    assert.equal(monitor.tmpTop, undefined, "no /tmp consumers scan");
+    assert.ok(["ok", "unavailable"].includes(monitor.tmpConsumers.state), "paired host status includes the cached /tmp sample");
     assert.equal(monitor.space.state, "ok");
     assert.deepEqual(monitor.space.roots.map((root) => root.path), ["/", "/tmp"]);
     assert.ok(monitor.space.roots.every(validRoot), "every root is a bounded reading or a supported unbounded RAM-backed one");
