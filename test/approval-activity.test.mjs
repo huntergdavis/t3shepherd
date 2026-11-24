@@ -234,6 +234,53 @@ test("a cleared hint fences its held projection while a different pending thread
   assert.deepEqual(sends.map(message => JSON.parse(message.text.slice(message.text.indexOf("{"))).threadId), ["coordinator"]);
 });
 
+for (const hadSnapshot of [false, true]) {
+  test(`snapshot-required reconnects without backoff ${hadSnapshot ? "after" : "before"} the first snapshot`, async t => {
+    const { start, openSocket, sends, reads, state } = watcherSocketFixture(t);
+    const gate = Promise.withResolvers();
+    state.projectionGate = gate.promise;
+    state.workerIds = ["request"];
+    start();
+    const first = await openSocket();
+    if (hadSnapshot) first.deliver(shellFrame(threads[1], threads[2]));
+    try {
+      first.deliver({ _tag: "Chunk", requestId: "1", values: [{ kind: "snapshot-required" }] });
+      assert.equal(first.closed, true);
+      await settle();
+      t.mock.timers.tick(1);
+      const second = await openSocket();
+      assert.notEqual(second, first);
+      second.deliver(shellFrame(threads[1]));
+    } finally {
+      gate.resolve();
+    }
+    await settle();
+    assert.equal(sends.length, 1);
+    assert.equal(reads.includes("coordinator"), false);
+  });
+}
+
+for (const kind of ["thread.updated", "thread.removed"]) {
+  test(`archive ${kind} clears its pending hint before any queued projection read`, async t => {
+    const { start, openSocket, sends, reads, state } = watcherSocketFixture(t);
+    const gate = Promise.withResolvers();
+    state.projectionGate = gate.promise;
+    state.workerIds = ["request"];
+    start();
+    const socket = await openSocket();
+    socket.deliver(shellFrame(threads[1]));
+    socket.deliver(threadUpdate(threads[2], 2));
+    socket.deliver({ _tag: "Chunk", requestId: "1", values: [{
+      kind, location: "archive", sequence: 3,
+      ...(kind === "thread.updated" ? { thread: threads[2] } : { threadId: threads[2].id }),
+    }] });
+    gate.resolve();
+    await settle();
+    assert.equal(sends.length, 1);
+    assert.equal(reads.includes("coordinator"), false);
+  });
+}
+
 test("watcher logs a typed timeout for a snapshot beyond 30 seconds without claiming or sending", async t => {
   const { db, logs, openSocket, start } = watcherSocketFixture(t);
   start();
