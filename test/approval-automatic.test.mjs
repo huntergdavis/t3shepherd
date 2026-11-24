@@ -700,3 +700,30 @@ test("a reconnect gap during the final recovery projection blocks the resend", a
     await stop();
   }
 });
+
+test("a registered VP binding with approval authority is the single automatic approver", async t => {
+  const f = fixture(t);
+  f.roles.find(r => r.thread === approverThreadId).approvalAuthority = 0;
+  f.roles.find(r => r.thread === "vp").approvalAuthority = 1;
+  const worker = hint(lanes[1]), coordinator = hint(lanes[2]), own = hint(lanes[3]);
+  for (const thread of [worker, coordinator, own]) f.responses.set(thread.id, projection(thread));
+  const poller = createApprovalActivityPoller({
+    db: f.db, environmentId, approverThreadId: "vp", readRoles: id => id === environmentId ? f.roles : [],
+    automatic: f.broker,
+    async exchange(_, commands) { return [f.responses.get(commands[0].payload.threadId)]; },
+  });
+  await poller.check([worker, coordinator, own]);
+  const accepted = f.audit().filter(row => row.outcome === "dispatch-recorded");
+  assert.deepEqual(accepted.map(row => JSON.parse(row.target)[2]).sort(), ["coordinator", "worker"]);
+  assert.ok(accepted.every(row => row.claimed_actor === "vp"));
+  assert.equal(f.frames.filter(frame => frame.threadId === "vp").length, 0);
+});
+
+test("two bindings holding approval authority leave automatic approval unresolved", async t => {
+  const f = fixture(t);
+  f.roles.find(r => r.thread === "vp").approvalAuthority = 1;
+  const worker = hint(lanes[1]);
+  f.responses.set(worker.id, projection(worker));
+  await f.createPoller().check([worker]);
+  assert.equal(f.frames.length, 0);
+});
