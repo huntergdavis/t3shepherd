@@ -1232,3 +1232,16 @@ test("a leader seen late and then genuinely deleted is still dropped at the seco
   assert.equal((await done(2)).memory.has("zleader"), true, "kept when the first absent cycle completes");
   assert.equal((await done(3)).memory.has("zleader"), false, "dropped when the second completes");
 });
+
+test("at capacity the current window takes priority and the largest eligible out-of-window entries fill what is left (what the README and view say)", async () => {
+  const entry = (bytes) => ({ bytes, scan: 1, attempted: 1, lowerBound: false, sampled: 1, cut: null, seen: 1 });
+  const previous = new Map([["out-big", entry(8192)], ["out-mid", entry(4096)], ["out-small", entry(1024)]]);
+  const session = { root: "/r", iter: ["fresh"][Symbol.iterator](), pos: 0, pending: [] };
+  const ops = { lstat: (p) => ({ dev: 1, ino: p, nlink: 1, blocks: 1, directory: p === "/r", link: false }), readdir: () => [] }; // "fresh" = 512 B
+  const result = await scanTopLevel("/r", { ops, session, previous, generation: 2, cycleId: 2, maxEntries: 1, memoryLimit: 3 });
+  assert.deepEqual([...result.memory.keys()].sort(), ["fresh", "out-big", "out-mid"], "the window's 512 B entry is kept ahead of the smallest out-of-window one");
+  assert.equal(result.droppedForCapacity, 1);
+  const tight = await scanTopLevel("/r", { ops, session: { root: "/r", iter: ["fresh"][Symbol.iterator](), pos: 0, pending: [] }, previous, generation: 2, cycleId: 2, maxEntries: 1, memoryLimit: 2 });
+  assert.deepEqual([...tight.memory.keys()].sort(), ["fresh", "out-big"], "an eligible 8192 B entry can be displaced only by the window entry, and only the largest others stay");
+  assert.equal(tight.droppedForCapacity, 2);
+});

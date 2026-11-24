@@ -118,7 +118,10 @@ test("the /tmp section is named for entries, a cap-cut listing says it is read i
   const monitor = base();
   monitor.tmpTop = { ...monitor.tmpTop, partial: true, listingTruncated: true, listingCut: "cap", droppedForCapacity: 7, unscannedTopLevel: 0, neverMeasured: 0 };
   const lines = find(describeHostMonitor(monitor, { receivedAt: 0, now: 0 }), "Largest /tmp entries").lines;
-  assert.ok(lines.some((line) => line.includes("read in parts across scans")));
+  const parts = lines.find((line) => line.includes("read in parts across scans"));
+  assert.ok(parts, "says the directory is read in parts");
+  assert.match(parts, /for up to two whole passes, if memory allows/, "retention is qualified, not unconditional");
+  assert.match(parts, /entries in the current window take priority and the largest remaining ones fill what is left/);
   assert.ok(lines.some((line) => line.includes("7 smaller remembered entries were dropped")));
   assert.equal(find(describeHostMonitor(monitor, { receivedAt: 0, now: 0 }), "Largest /tmp directories"), undefined);
 });
