@@ -1,4 +1,5 @@
 import { armCodewordAssist, readCodewordState } from "./play-codeword.js";
+import { installGameKeyboard } from "./play-keyboard.js";
 
 const identity = document.querySelector('meta[name="play-identity"]').content;
 const save = document.querySelector("#save");
@@ -84,25 +85,6 @@ async function loadSave() {
   status.textContent = "Restore sent to the emulator. Check the game scene.";
 }
 
-const heldKeys = new Map();
-game.addEventListener("keydown", event => {
-  if (event.isTrusted) heldKeys.set(event.code, event);
-}, true);
-game.addEventListener("keyup", event => heldKeys.delete(event.code), true);
-function releaseKeys() {
-  for (const event of heldKeys.values()) {
-    event.target.dispatchEvent(new KeyboardEvent("keyup", {
-      bubbles: true, cancelable: true, key: event.key, code: event.code,
-      keyCode: event.keyCode, which: event.which, location: event.location,
-    }));
-  }
-  heldKeys.clear();
-}
-window.addEventListener("blur", releaseKeys);
-game.addEventListener("focusout", event => {
-  if (!game.contains(event.relatedTarget)) releaseKeys();
-});
-
 window.addEventListener("pagehide", () => stopAssist?.());
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) stopAssist?.();
@@ -110,6 +92,12 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("keydown", event => {
   if (event.isTrusted) stopAssist?.();
 }, true);
+
+installGameKeyboard(game, () => {
+  const emulator = window.EJS_emulator;
+  if (manager && !busy && !emulator.paused && !emulator.isPopupOpen() &&
+      emulator.settingsMenu.style.display === "none") return emulator;
+});
 
 function beginAssist(emulator) {
   const core = new URL("./data/cores/dosbox_pure-thread-legacy-wasm.data", location.href).href;
