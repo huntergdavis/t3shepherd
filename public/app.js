@@ -1,4 +1,5 @@
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
+import { installDeskResize } from "./desk-resize.js";
 import { describeHostMonitor } from "./host-monitor.js";
 import {
   caughtUp,
@@ -144,6 +145,8 @@ const stripPanels = new Map(["host", "providers", "projects", "play"].map(key =>
   checkbox: document.querySelector("#" + key + "-check"),
 }]));
 const projectPanel = stripPanels.get("projects").panel;
+const deskDivider = document.querySelector("#desk-resize");
+if (deskDivider) installDeskResize(deskDivider, document.querySelector("#desk-upper"), workspacePanel);
 const panelsToggle = document.querySelector("#panels-toggle");
 const panelsPopover = document.querySelector("#panels-popover");
 const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");

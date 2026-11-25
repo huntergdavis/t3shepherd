@@ -314,6 +314,40 @@ body:has(#workspace:not([hidden])) {
   height: 100dvh;
   overflow: hidden;
 }
+#desk-resize { display: none; }
+main:has(> #workspace:not([hidden])) > #desk-resize {
+  flex: 0 0 24px;
+  display: grid;
+  place-items: center;
+  cursor: row-resize;
+  touch-action: none;
+}
+#desk-resize::before {
+  content: "";
+  width: 3rem;
+  height: 3px;
+  border-radius: 2px;
+  background: #879991;
+}
+#desk-resize:focus-visible { outline: 2px solid #ffc883; outline-offset: -3px; }
+main:has(> #workspace:not([hidden])) > #desk-upper {
+  flex: 0 1 var(--desk-upper-height, auto);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+}
+main:has(> #workspace:not([hidden])) > #desk-upper:has(:where(.desk-panel:not([hidden]), #content:not([hidden]))) {
+  min-height: min(6rem, 20dvh);
+}
+main:has(> #workspace:not([hidden])) > #desk-upper:has(#desk-play > iframe) {
+  min-height: min(12rem, 25dvh);
+}
+main:has(> #workspace:not([hidden])) > #desk-upper > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe) {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-block-size: none;
+}
 body:has(#workspace:not([hidden])) > main {
   /* A flex column does not stretch an item that has auto margins across it: main's own margin:auto would centre it at
      its content width (the iframe collapsed to about 300px), so the margins go and main spans the page. */
@@ -328,13 +362,13 @@ body:has(#workspace:not([hidden])) > main {
 }
 main > #workspace:not([hidden]) {
   flex: 1 1 0;
-  min-height: 12rem;
+  min-height: min(12rem, 25dvh);
   display: flex;
   flex-direction: column;
 }
 #workspace iframe { flex: 1 1 0; height: auto; min-height: 0; }
 #notice:empty { display: none; }
-#desk-strip:not([hidden]) + main:has(> #workspace:not([hidden])) > #content:not([hidden]) {
+#desk-strip:not([hidden]) + main:has(> #workspace:not([hidden])) > #desk-upper > #content:not([hidden]) {
   max-height: min(24rem, 46dvh);
   overflow: auto;
   overscroll-behavior: contain;

@@ -48,3 +48,10 @@ test("the Play iframe fills its panel within a bounded disclosure row", () => {
   assert.match(rule("#desk-play iframe"), /height:\s*100%/);
   assert.match(rule("#desk-play iframe"), /width:\s*100%/);
 });
+
+test("the shared divider and resized upper pane apply whenever Workspace is visible", () => {
+  assert.match(rule("#desk-resize"), /display:\s*none/);
+  assert.match(rule("main:has(> #workspace:not([hidden])) > #desk-resize"), /display:\s*grid/);
+  assert.match(rule("main:has(> #workspace:not([hidden])) > #desk-upper"), /flex:\s*0 1 var\(--desk-upper-height, auto\)/);
+  assert.match(rule("main:has(> #workspace:not([hidden])) > #desk-upper > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe)"), /max-block-size:\s*none/);
+});
