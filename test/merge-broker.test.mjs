@@ -322,6 +322,19 @@ test("a head that moves after approval is refused before merging", async t => {
   assert.equal(gh.requests.filter(r => r.method === "PUT").length, 0, "no merge attempted");
 });
 
+test("a base retargeted after approval is refused before merging", async t => {
+  for (const retarget of [pr => { pr.base = { ...pr.base, ref: "release" }; }, pr => { pr.base = { ...pr.base, repo: { full_name: "someone/fork" } }; }]) {
+    const { gh, pass, accept } = await setup(t);
+    await pass(R1);
+    await pass(R2);
+    gh.pr.mergeable_state = "blocked";
+    gh.onPrGet = state => { if (state.statuses.length) retarget(state.pr); };
+    const result = await accept();
+    assert.equal(result.outcome, "base-not-default");
+    assert.equal(gh.requests.filter(r => r.method === "PUT").length, 0, "no merge attempted");
+  }
+});
+
 test("blocked with a merge conflict is still refused at reverify", async t => {
   const { gh, pass, accept } = await setup(t);
   await pass(R1);
