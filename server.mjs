@@ -17,6 +17,7 @@ import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 import { createPlayStatus } from "./play-status.mjs";
 import { openPlaySaveStore, playSaveRoute } from "./lib/play-save.mjs";
+import { createPlayRuntime } from "./lib/play-runtime.mjs";
 import { createHostMonitor } from "./lib/host-monitor.mjs";
 import { createTmpConsumers } from "./lib/tmp-consumers.mjs";
 import { prepareRoleHistory } from "./lib/role-history.mjs";
@@ -231,6 +232,13 @@ function requireDeskOwner(session) {
 }
 
 const playSaveIdentity = process.env.DESK_PLAY_SAVE_ID;
+let playRuntime;
+try {
+  playRuntime = createPlayRuntime({ dataDirectory: process.env.DESK_PLAY_RUNTIME_DIR,
+    mediaPath: process.env.DESK_PLAY_MEDIA, codewheelPath: process.env.DESK_PLAY_CODEWHEEL,
+    saveIdentity: playSaveIdentity,
+  });
+} catch { console.error("Browser Play provisioning failed. The existing Play entry remains available."); }
 const playSaveStore = playSaveIdentity ? openPlaySaveStore(dir, playSaveIdentity) : null;
 const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStore, origins,
   confirmOwner: async headers => requireDeskOwner(await deskSession(headers)),
@@ -247,6 +255,10 @@ async function api(req, res, route) {
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   requireDeskOwner(session);
   if (route === "play/save") return await playSave(req, res, sessionHeaders);
+  if (route.startsWith("play/runtime/")) {
+    if (!playRuntime?.(req, res, route.slice("play/runtime/".length))) fail(404, "Browser Play is unavailable.");
+    return;
+  }
   if (route === "opencode-go-usage" && req.method === "GET") {
     const { environmentId } = await descriptor(true);
     const usage = await openCodeGoUsage();
@@ -258,6 +270,7 @@ async function api(req, res, route) {
   if (["status", "bootstrap"].includes(route) && req.method === "GET") {
     const desk = {
       roles: [],
+      ...(playRuntime ? { browserPlay: true } : {}),
       host: {
         name: os.hostname(),
         load: os.loadavg()[0],
@@ -684,6 +697,8 @@ const server = http.createServer(async (req, res) => {
       "Content-Security-Policy",
       "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     );
+    if (pathname.startsWith("/desk/play/"))
+      return await api(req, res, "play/runtime/" + pathname.slice("/desk/play/".length));
     if (pathname.startsWith("/desk/api/"))
       return await api(req, res, pathname.slice(10));
     const name = pathname.slice(6) || "index.html";
