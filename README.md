@@ -21,6 +21,7 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 | `DESK_DATA` | Directory for the role registry and binding history; defaults to `~/.local/share/t3shepard/desk` |
 | `RECALL_URL`, `SHEEP_RECALL_TOKEN` | Server-side Sheep Recall connection for Memory; its bearer credential belongs in the service environment |
 | `DESK_PLAY_URL` | Optional address of the existing Pool of Radiance game interface |
+| `DESK_PLAY_SAVE_ID` | Optional 64-digit lowercase hex digest identifying the exact emulator build and private media combination. Enables the owner-only quick-save storage API for #71. Leave unset until provisioning the browser integration. |
 | `T3_READER_TOKEN` | Ingestion timer’s T3 orchestration-read credential |
 | `T3_CODEX_SESSIONS`, `T3_CLAUDE_PROJECTS`, `T3_PI_SESSIONS` | Optional native transcript roots for their respective providers |
 | `T3_OPENCODE_DB` | OpenCode source database opened read-only, defaults to `~/.local/share/opencode/opencode.db` |
