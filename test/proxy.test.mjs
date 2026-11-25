@@ -85,3 +85,60 @@ test("Play isolation applies only to verified Workspace iframe documents and kee
     await Promise.all([new Promise(resolve => proxy.close(resolve)), new Promise(resolve => upstream.close(resolve))]);
   }
 });
+
+test("isolated Workspace can embed signed T3 HTML assets without changing upstream authorization or framing", async () => {
+  const signed = "/api/assets/fixture.signature/";
+  const csp = "sandbox allow-scripts";
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("Content-Type", req.url.endsWith(".png") ? "image/png" : "text/html; charset=utf-8");
+    res.setHeader("Content-Security-Policy", csp);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Vary", "Accept-Encoding");
+    if (req.url === signed + "protected.html" && req.headers.cookie !== "fixture=owner") res.statusCode = 403;
+    if (req.url === signed + "download.html") res.setHeader("Content-Disposition", "attachment; filename=download.html");
+    if (req.url === signed + "policy.html") res.setHeader("Cross-Origin-Embedder-Policy", "credentialless");
+    res.end("fixture");
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const target = new URL("http://127.0.0.1:" + upstream.address().port);
+  const proxy = http.createServer((req, res) => proxyWorkspace(req, res, target, null,
+    undefined, req.headers["x-test-isolated"] === "yes"));
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  try {
+    const cases = [
+      { policy: "require-corp", varies: true },
+      { method: "HEAD", policy: "require-corp", varies: true },
+      { dest: "document", varies: true },
+      { dest: "empty", varies: true },
+      { enabled: false },
+      { cookie: "", status: 403 },
+      { file: "download.html" },
+      { file: "policy.html", policy: "credentialless" },
+      { file: "image.png" },
+      { method: "POST" },
+      { path: "/api/assets/unsigned/report.html" },
+      { path: "/api/other/fixture.signature/report.html" },
+    ];
+    for (const { method = "GET", dest = "iframe", enabled = true, cookie = "fixture=owner", status = 200,
+      file = "protected.html", path = signed + file, policy = null, varies = false } of cases) {
+      const response = await fetch("http://127.0.0.1:" + proxy.address().port + path, {
+        method,
+        headers: { "Sec-Fetch-Dest": dest, "X-Test-Isolated": enabled ? "yes" : "no", Cookie: cookie },
+      });
+      assert.equal(response.status, status, path);
+      assert.equal(response.headers.get("cross-origin-embedder-policy"), policy, path + " " + dest);
+      assert.equal(response.headers.get("content-security-policy"), csp);
+      assert.equal(response.headers.get("content-disposition"), file === "download.html" ? "attachment; filename=download.html" : null);
+      assert.equal(response.headers.get("cache-control"), "private, no-store");
+      assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+      assert.equal(response.headers.get("vary"), varies ? "Accept-Encoding, Sec-Fetch-Dest" : "Accept-Encoding");
+      assert.equal(await response.text(), method === "HEAD" ? "" : "fixture");
+    }
+  } finally {
+    proxy.closeAllConnections(); upstream.closeAllConnections();
+    await Promise.all([new Promise(resolve => proxy.close(resolve)), new Promise(resolve => upstream.close(resolve))]);
+  }
+});
