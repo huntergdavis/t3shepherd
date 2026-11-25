@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { MAX_RECORDS, MAX_RECORD_BYTES, collectDecisions, parseOptIn, parseRecord, readOptIn, readProjectDecisions } from "../lib/decisions.mjs";
+import { MAX_RECORDS, MAX_RECORD_BYTES, MAX_TOTAL_BYTES, collectDecisions, parseOptIn, parseRecord, readOptIn, readProjectDecisions, runGit } from "../lib/decisions.mjs";
 
 const sh = (cwd, ...args) => execFileSync("git", args, { cwd, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null" }, stdio: "pipe" }).toString();
 function repo(t) {
@@ -125,10 +125,113 @@ test("git is only ever called with read-only subcommands", async (t) => {
   write(dir, "2026-11-23-x.md", record("X"));
   commit(dir);
   const calls = [];
-  const { runGit } = await import("../lib/decisions.mjs");
   const result = await readProjectDecisions(dir, { git: (root, args, options) => { calls.push(args[0]); return runGit(root, args, options); } });
   assert.equal(result.status, "ok");
   assert.deepEqual([...new Set(calls)].sort(), ["cat-file", "ls-tree", "rev-parse", "symbolic-ref"]);
+});
+
+test("the tree is listed and read by the resolved commit, never by the moving name HEAD", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-x.md", record("X"));
+  commit(dir);
+  const calls = [];
+  const result = await readProjectDecisions(dir, { git: (root, args, options) => { calls.push(args); return runGit(root, args, options); } });
+  const sha = result.commit;
+  const tree = calls.find((a) => a[0] === "ls-tree");
+  assert.ok(tree.includes(sha), "ls-tree names the resolved commit: " + tree.join(" "));
+  assert.ok(!tree.includes("HEAD"), "and not HEAD");
+});
+
+test("when HEAD moves during the read the result is a consistent snapshot of the newer commit, with its own branch and sha", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-20-old.md", record("Old"));
+  commit(dir, "first");
+  let moved = false;
+  const git = async (root, args, options) => {
+    if (args[0] === "ls-tree" && !moved) { // another commit and a branch switch land while the read is in flight
+      moved = true;
+      write(dir, "2026-11-24-newer.md", record("Newer"));
+      commit(dir, "second");
+      sh(dir, "checkout", "-q", "-b", "other");
+    }
+    return runGit(root, args, options);
+  };
+  const result = await readProjectDecisions(dir, { git });
+  assert.equal(result.status, "ok");
+  assert.equal(result.branch, "other", "the branch is the one HEAD is on for the commit that was read");
+  assert.equal(result.commit, sh(dir, "rev-parse", "HEAD").trim());
+  assert.deepEqual(result.records.map((r) => r.title), ["Newer", "Old"], "the records belong to the reported commit");
+  // And a HEAD that never settles is reported, not guessed.
+  let n = 0;
+  const unsettled = await readProjectDecisions(dir, { git: async (root, args, options) => {
+    if (args[0] === "ls-tree") { write(dir, `2026-12-${String(10 + ++n)}-moving.md`, record("Moving " + n)); commit(dir, "move " + n); }
+    return runGit(root, args, options);
+  } });
+  assert.equal(unsettled.status, "unreadable");
+});
+
+test("the byte budget keeps the newest records that fit and says it truncated, instead of failing the whole read", async (t) => {
+  const dir = repo(t);
+  const big = (i) => `# Big ${i}\n\n- State: active\n- Answer (verbatim): "${"x".repeat(60 * 1024)}"\n`;
+  const count = Math.ceil(MAX_TOTAL_BYTES / (60 * 1024)) + 12;
+  for (let i = 0; i < count; i++) write(dir, `2026-02-01-big${String(i).padStart(3, "0")}.md`, big(i));
+  commit(dir);
+  const result = await readProjectDecisions(dir);
+  assert.equal(result.status, "ok", "bounded results, not unreadable");
+  assert.equal(result.truncated, true);
+  assert.ok(result.records.length > 100 && result.records.length < count, `read ${result.records.length} of ${count}`);
+  assert.equal(result.records[0].file, `2026-02-01-big${String(count - 1).padStart(3, "0")}.md`, "newest first");
+  assert.ok(result.records.reduce((n, r) => n + r.fields.reduce((m, f) => m + f.value.length, 0), 0) <= MAX_TOTAL_BYTES);
+});
+
+test("an owner's answer is shown whole: no clipping of long values, many fields, or a non-conforming file", () => {
+  const long = "word ".repeat(3000).trim();
+  const many = Array.from({ length: 40 }, (_, i) => `- Field ${i}: value ${i}`).join("\n");
+  const parsed = parseRecord(`# T\n\n- Answer (verbatim): "${long}"\n${many}\n`, "docs/decisions/2026-11-23-t.md");
+  assert.equal(parsed.fields[0].value, `"${long}"`);
+  assert.equal(parsed.fields.length, 41, "no field is dropped");
+  const loose = "prose ".repeat(5000);
+  assert.equal(parseRecord(loose, "docs/decisions/2026-11-23-loose.md").text, loose);
+});
+
+test("git never fetches: the lazy-fetch switches are set, and a missing object fails the read closed", async (t) => {
+  // runGit is the only place git is spawned; a stub on PATH shows exactly what it is given.
+  const bin = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "decisions-bin-"));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  writeFileSync(join(bin, "git"), '#!/bin/sh\necho "args:$*"\necho "lazy:$GIT_NO_LAZY_FETCH"\n');
+  chmodSync(join(bin, "git"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = bin + ":" + savedPath;
+  let out;
+  try { out = (await runGit("/somewhere", ["ls-tree", "x"])).toString(); } finally { process.env.PATH = savedPath; }
+  assert.match(out, /args:--no-lazy-fetch -C \/somewhere ls-tree x/);
+  assert.match(out, /lazy:1/);
+  // A loose blob removed from the object database: the read fails closed, with no partial list.
+  const dir = repo(t);
+  write(dir, "2026-11-24-a.md", record("A"));
+  write(dir, "2026-11-23-b.md", record("B"));
+  commit(dir);
+  const blob = sh(dir, "rev-parse", "HEAD:docs/decisions/2026-11-23-b.md").trim();
+  unlinkSync(join(dir, ".git/objects", blob.slice(0, 2), blob.slice(2)));
+  assert.equal((await readProjectDecisions(dir)).status, "unreadable");
+});
+
+test("a partial clone with its blobs missing fails closed and does not fetch them", async (t) => {
+  const source = repo(t);
+  write(source, "2026-11-24-a.md", record("A"));
+  commit(source);
+  sh(source, "config", "uploadpack.allowFilter", "true");
+  sh(source, "config", "uploadpack.allowAnySHA1InWant", "true");
+  const clone = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "decisions-partial-"));
+  t.after(() => rmSync(clone, { recursive: true, force: true }));
+  try { sh(clone, "clone", "-q", "--no-checkout", "--no-local", "--filter=blob:none", "file://" + source, "."); }
+  catch (error) { return t.skip("this git cannot make a local partial clone: " + String(error.message).slice(0, 80)); }
+  const blobs = () => sh(clone, "--no-lazy-fetch", "rev-list", "--objects", "--missing=print", "HEAD").split("\n").filter((l) => l.startsWith("?"));
+  const before = blobs();
+  assert.ok(before.length > 0, "the clone really is missing blobs");
+  const result = await readProjectDecisions(clone);
+  assert.equal(result.status, "unreadable", "a missing object fails closed");
+  assert.deepEqual(blobs(), before, "and nothing was fetched from the remote");
 });
 
 test("parseRecord reads fields and continuation lines, normalizes the state, and keeps a non-conforming file as text", () => {
@@ -141,7 +244,6 @@ test("parseRecord reads fields and continuation lines, normalizes the state, and
   const loose = parseRecord("Just some prose without a shape.", "docs/decisions/2026-11-23-loose.md");
   assert.equal(loose.title, "loose");
   assert.equal(loose.text, "Just some prose without a shape.");
-  assert.equal(parseRecord("# T\n- A: " + "x".repeat(9000) + "\n", "docs/decisions/2026-11-23-t.md").fields[0].value.length, 4000);
 });
 
 test("the opt-in file is an explicit allowlist and fails closed", () => {
