@@ -42,3 +42,9 @@ test("no fixed viewport offset sizes the workspace iframe, and an empty notice t
 test("decision records keep their whitespace: the raw record style is pre-wrap", () => {
   assert.match(rule(".decision-raw"), /white-space:\s*pre-wrap/);
 });
+
+test("the Play iframe fills its panel within a bounded disclosure row", () => {
+  assert.match(rule("#desk-disclosures:has(> #desk-play:not([hidden]))"), /block-size:\s*min\(24rem,\s*46dvh\)/);
+  assert.match(rule("#desk-play iframe"), /height:\s*100%/);
+  assert.match(rule("#desk-play iframe"), /width:\s*100%/);
+});

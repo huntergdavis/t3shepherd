@@ -138,7 +138,7 @@ function setCompactHost(next) {
     compactHostRefresh.start();
   }
 }
-const stripPanels = new Map(["host", "providers", "projects"].map(key => [key, {
+const stripPanels = new Map(["host", "providers", "projects", "play"].map(key => [key, {
   panel: document.querySelector("#desk-" + key),
   button: document.querySelector("#" + key + "-toggle"),
   checkbox: document.querySelector("#" + key + "-check"),
@@ -198,6 +198,19 @@ function setPanel(key, open, hasFreshBootstrap = false) {
   if (!open && key === "projects") embeddedProjects?.suspend();
   button.setAttribute("aria-expanded", String(open));
   checkbox.checked = open;
+  if (key === "play") {
+    if (!open) return panel.replaceChildren();
+    if (!state?.desk.browserPlay) {
+      panel.replaceChildren(tag("p", "Browser Play is unavailable until its private runtime and game files are configured."));
+    } else if (!panel.querySelector("iframe")) {
+      const frame = tag("iframe");
+      frame.setAttribute("title", "Pool of Radiance");
+      frame.setAttribute("allow", "cross-origin-isolated; autoplay; fullscreen");
+      frame.src = "/desk/play/";
+      panel.replaceChildren(frame);
+    }
+    return;
+  }
   if (key === "host") {
     if (open) renderCompactHost(compactHostSample);
     return;
@@ -264,7 +277,7 @@ function resetStripPanels(clear = false) {
   stripRefresh.clear();
   populatedPanels.clear();
   for (const [key, { panel }] of stripPanels) {
-    if (!panel) continue;
+    if (!panel || (key === "play" && !clear)) continue;
     panel.hidden = true;
     if (key !== "host") panel.replaceChildren();
     if (clear) setPanel(key, false);
@@ -747,7 +760,7 @@ const viewLabels = {
 };
 // Questions is retired as an owner surface (docs/decisions/2026-11-23-retire-questions-view.md): no tab and no
 // badge. The #questions route stays for audit, reached from the "Questions audit" link beside Memory.
-const views = ["projects", "workspace", "play"];
+const views = ["projects", "workspace"];
 const tag = (name, text = "", cls = "") =>
   Object.assign(document.createElement(name), {
     textContent: text,
@@ -3347,43 +3360,6 @@ async function memoryView(id, generation) {
       ),
     );
 }
-async function playView(generation) {
-  if (state.desk.browserPlay)
-    content.append(row(external("Try browser Play", new URL("/desk/play/", location.origin).href)));
-  const result = tag("section");
-  const check = tag("p", "", "meta");
-  check.setAttribute("role", "status");
-  content.append(result, check);
-  await update();
-  if (generation === version)
-    content.append(row(action("Refresh", () => update(true))));
-
-  async function update(reprobe = false) {
-    check.textContent = "Checking the configured Play address…";
-    let status;
-    try {
-      status = reprobe
-        ? await api("/desk/api/play/refresh", {})
-        : await api("/desk/api/status");
-    } catch (error) {
-      status = { play: null, playReason: error.message };
-    }
-    if (generation !== version) return;
-    if (status.play) {
-      result.replaceChildren(external("Open Pool of Radiance", status.play));
-    } else {
-      const unavailable = tag("button", "Pool of Radiance is unavailable");
-      unavailable.type = "button";
-      unavailable.disabled = true;
-      result.replaceChildren(unavailable, tag("p", status.playReason));
-    }
-    check.textContent = status.checkedAt
-      ? (reprobe ? "Checked at " : "Last checked at ") +
-        new Date(status.checkedAt).toLocaleString() + "."
-      : "";
-  }
-}
-
 function pairing() {
   content.replaceChildren(
     tag("h1", "Connect to your desk"),
@@ -3439,7 +3415,7 @@ function stopShellUpdates() {
 }
 
 function usesEmbeddedPanels(view) {
-  return Boolean(strip) && ["projects", "questions", "providers"].includes(view);
+  return Boolean(strip) && ["projects", "questions", "providers", "play"].includes(view);
 }
 
 function usesLegacyShell(view) {
@@ -3693,7 +3669,8 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     const panelRoute = usesEmbeddedPanels(view);
     selectedStripProject = panelRoute && ["projects", "questions"].includes(view) ? id : undefined;
     if (panelRoute) {
-      openPanels.add(view === "providers" ? "providers" : "projects");
+      openPanels.add(view === "questions" ? "projects" : view);
+      if (view === "play") history.replaceState(history.state, "", h("workspace"));
       if (view === "questions") history.replaceState(history.state, "", h("projects", id));
     }
     for (const key of openPanels) setPanel(key, true, recoveringDeferredBootstrap);
@@ -3759,7 +3736,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "questions-audit") return await questionsAuditView(generation);
     else if (view === "decisions") return await decisionsView(generation);
-    else if (view === "play") return await playView(generation);
+    else if (view === "play") content.append(tag("p", "Open Play from the desk strip."));
     else inbox();
     if (view !== "workspace" && view !== "memory" && view !== "questions-audit" && view !== "decisions") {
       const button = action("Refresh", async () => {

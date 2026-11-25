@@ -387,6 +387,15 @@ main > #workspace:not([hidden]) {
   grid-auto-rows: minmax(0, 1fr);
   max-block-size: min(24rem, 46dvh);
 }
+#desk-disclosures:has(> #desk-play:not([hidden])) {
+  block-size: min(24rem, 46dvh);
+}
+#desk-play iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
 .desk-panel {
   min-height: 0;
   min-width: 0;

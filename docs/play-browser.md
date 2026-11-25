@@ -1,6 +1,8 @@
 # Browser Play candidate
 
-This stage adds a private, opt-in browser Play page at `/desk/play/`. The existing Play link stays in place through qualification. The new Play page opens as its own desk document, with cross-origin isolation for the threaded DOSBox core. It does not change the policies for the general desk or T3 iframe. The owner session covers its HTML, emulator files, DOS package, codewheel and quick saves.
+Open **Play** from the desk strip, or select it in the narrow **Panels** menu. Play mounts the private `/desk/play/` document in the panel. Old `#play` bookmarks open that panel and settle on the Workspace route. The panel never links to the old DS address. Closing the panel stops the game by destroying its iframe. Save explicitly before closing to keep progress. An upload interrupted before commit preserves the previous save. If confirmation was interrupted, check the server copy before saving again.
+
+The threaded core uses [Document Isolation Policy](https://developer.chrome.com/blog/document-isolation-policy) on the Play iframe document. Use a desktop browser that supports it, such as Chrome 137 or later. Play reports when the browser cannot isolate the frame. The Play response also keeps its restricted CSP and opener, embedder and resource policies. The desk shell, Workspace and direct T3 retain their pre-Play policies. The Play runtime stays on the existing owner origin and uses the existing owner-session gate.
 
 ## Pin and provision
 
@@ -19,7 +21,7 @@ The server checks the pinned file hashes before enabling the Play link. The opti
 
 ## Owner acceptance and #5 cutover
 
-1. In a paired laptop browser, open Try browser Play from the desk, start the emulator, launch the private game and verify normal keyboard input and sound. Record browser/version, startup time and sustained responsiveness against the current DOS installation. Once assets load, disable the network and play long enough to confirm frames, input and sound stay local.
+1. In a paired laptop browser, open the Play panel from the desk, start the emulator, launch the private game and verify normal keyboard input and sound. Record browser/version, startup time and sustained responsiveness against the current DOS installation. Once assets load, disable the network and play long enough to confirm frames, input and sound stay local.
 2. Open the private codewheel, complete a lookup, close it with keyboard and verify emulator focus and key behavior without restarting the game. Import a copy of a retained DOS save and verify the scene. Preserve originals and document the browser core's DOS-file overlays before any long-term save-file migration.
 3. Quick Save at a distinctive scene and wait for confirmation. Reload, start, Quick Load and compare the scene and controls. Sign into the same desk separately on the second laptop and repeat Quick Load. Fail an upload before commit and verify both laptops can still restore the last committed save. Resolve a lost acknowledgement with a read before another save.
-4. Present launch, codewheel, retained-save, two-laptop and failure evidence to the owner. Keep private media, save data and screenshots out of public artifacts. After acceptance, the VP can deploy the exact accepted revision and replace the old entry as the #5 follow-up. Rollback disables the candidate configuration and preserves `DESK_DATA/play` and the original files. The retired service need not run at any stage.
+4. Present launch, codewheel, retained-save, two-laptop and failure evidence to the owner. Keep private media, save data and screenshots out of public artifacts. After acceptance, the VP can deploy the exact accepted revision containing the panel replacement for #5. Rollback disables the candidate configuration and preserves `DESK_DATA/play` and the original files. The retired service need not run at any stage.
