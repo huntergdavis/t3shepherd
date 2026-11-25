@@ -248,3 +248,19 @@ test("a failing status-label hook warns but never undoes a verified deploy", (t)
   assert.match(r.stdout, /status labels were not updated/);
   assert.equal(readlinkSync(s.current), s.releaseB);
 });
+
+test("the status-label hook is skipped when the GitHub repository is overridden", (t) => {
+  const s = sandbox(t, { statusHook: 0 });
+  const r = spawnSync("bash", [script, "desk", s.B, "--issue", "42"],
+    { env: { ...s.env, T3_DEPLOY_GH_REPO: "fixture/test-fork" }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /status labels skipped/);
+  assert.equal(existsSync(path.join(path.dirname(s.releases), "status-hook.log")), false);
+});
+
+test("the retry guidance for a failed hook keeps the issue number", (t) => {
+  const s = sandbox(t, { statusHook: 1 });
+  const r = s.run("desk", s.B, "--issue", "42");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /status-label\.mjs deployed --project t3shepherd --sha [0-9a-f]{40} --issue 42/);
+});
