@@ -114,6 +114,28 @@ flagged `auditIncomplete: true`. A lease that could not be released makes
 reruns `busy` until it lapses. A failed post-merge re-read is
 `merge-unverified` with the `mergeSha` in its detail.
 
+## Status-label hook (#130)
+
+After `accept` prints a verified `merged` or `already-merged` result with a
+merge SHA, the CLI runs `scripts/status-label.mjs merged-from-broker` with a
+minimal receipt on stdin: `{repo, pr, head, outcome, mergeSha}`. The hook
+applies `ready-to-deploy` (and board moves) as the **operator's own `gh`
+identity**; the Reviewer App is not used for bookkeeping and gains no grant.
+
+The hook is best effort and bounded: it gets at most 60 s (killed with
+`SIGKILL`; `MERGE_BROKER_HOOK_TIMEOUT_MS` can only lower it) as the leader of
+its own process group. When it exits or hits the bound, the broker kills that
+group (the hook and ordinary descendants such as `gh`) and waits, bounded,
+until it is empty, so a suggested rerun cannot overlap a leftover mutation. A
+descendant that deliberately leaves the group (`setsid`) is out of scope. It
+also gets an allow-listed
+environment (`PATH`, `HOME`, locale, `TZ`, `DESK_DATA`, `GH_BIN`, `GH_TOKEN`,
+`GH_HOST`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`). The app JWT and installation
+token are never in any environment. Hook output goes to stderr. A missing,
+failing or hanging hook prints a warning with the rerun command; the broker's
+stdout line, outcome, merge SHA and exit code never change. Refusals never run
+the hook.
+
 ## Trust model
 
 - Reviewer and author thread references are **asserted by the caller** (the
