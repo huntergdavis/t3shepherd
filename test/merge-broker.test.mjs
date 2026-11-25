@@ -690,3 +690,12 @@ test("severity: a raw HOLD row without a severity flag is blocking (fail-closed)
   rows[2].blocking = 0;
   assert.equal(evaluateVerdicts(rows, AUTHOR).code, "eligible");
 });
+
+test("an mcp:<UUID> native thread id (registered lanes such as Poolrad Reviewer 3) is accepted exactly", () => {
+  const id = "mcp:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2";
+  assert.equal(isThreadId(id), true);
+  for (const alias of ["MCP:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2", "mcp:42F307E5-faa6-4eeb-ac5c-8e418aab9ea2",
+    "mcp:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2 ", "mcp%3A42f307e5-faa6-4eeb-ac5c-8e418aab9ea2",
+    "mcp:42f307e5faa64eebac5c8e418aab9ea2", "mcp:launch:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2",
+    "t3-thread://v2/env/mcp:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2", "mcp:"]) assert.equal(isThreadId(alias), false, alias);
+});
