@@ -672,13 +672,12 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
     if (!pathname.startsWith("/desk/")) {
-      const isolateWorkspace = Boolean(playRuntime);
       const documentRequest = pathname === "/" || /^\/[\w-]+\/[\w-]+\/?$/.test(pathname) || req.headers.accept?.includes("text/html");
-      if (!documentRequest) return proxyWorkspace(req, res, t3, null, undefined, isolateWorkspace);
+      if (!documentRequest) return proxyWorkspace(req, res, t3, null);
       const observation = ++observationSerial;
       let before;
       try { before = await descriptor(); }
-      catch { return proxyWorkspace(req, res, t3, null, undefined, isolateWorkspace); }
+      catch { return proxyWorkspace(req, res, t3, null); }
       if (res.destroyed || res.writableEnded || req.aborted) return;
       const revision = observeEnvironment(observation, before.environmentId);
       return proxyWorkspace(req, res, t3, before.environmentId, async () => {
@@ -689,7 +688,7 @@ const server = http.createServer(async (req, res) => {
           return revision !== null && before.environmentId === after.environmentId &&
             currentRevision === revision;
         } catch { return false; }
-      }, isolateWorkspace);
+      });
     }
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -713,10 +712,6 @@ const server = http.createServer(async (req, res) => {
           ? "text/css"
           : "text/html; charset=utf-8",
     );
-    if (name === "index.html" && playRuntime) {
-      res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
-      res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
-    }
     res.end(assets.get(name));
   } catch (error) {
     res.statusCode = error.status || 503;

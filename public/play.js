@@ -113,7 +113,7 @@ wheel.addEventListener("close", () => {
 });
 
 if (!crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
-  status.textContent = "This browser session cannot run the threaded DOS emulator.";
+  status.textContent = "Play needs a desktop browser with Document Isolation Policy, such as Chrome 137 or later.";
 } else {
   Object.assign(window, {
     EJS_player: "#game",
