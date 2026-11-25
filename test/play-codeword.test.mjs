@@ -154,7 +154,9 @@ test("the real pinned digest rejects synthetic records even with a stable prompt
   assert.deepEqual(f.keys, []);
 });
 
-test("invoking Quick Load disarms before an unsuccessful save read starts", async t => {
+for (const manual of [false, true]) test(manual
+  ? "a trusted physical arrow disarms before Play delivers the remapped keypad event"
+  : "invoking Quick Load disarms before an unsuccessful save read starts", async t => {
   const elements = new Map();
   const element = selector => {
     if (!elements.has(selector)) elements.set(selector, {
@@ -165,11 +167,22 @@ test("invoking Quick Load disarms before an unsuccessful save read starts", asyn
     return elements.get(selector);
   };
   element('meta[name="play-identity"]').content = "fixture";
-  const timers = new Map(), requests = [];
+  const timers = new Map(), requests = [], listeners = {}, dispatched = [];
   let timer = 0, reads = 0;
-  const emulator = { gameManager: { Module: { get HEAPU8() { reads++; } } } };
+  const game = element("#game");
+  game.contains = target => target === game;
+  game.dispatchEvent = event => dispatched.push([event.code, timers.size]);
+  const emulator = {
+    gameManager: { Module: { get HEAPU8() { reads++; } } },
+    elements: { parent: game }, canvas: game,
+    isPopupOpen: () => false, settingsMenu: { style: { display: "none" } },
+  };
   const globals = {
-    window: { EJS_emulator: emulator, addEventListener() {} },
+    window: {
+      EJS_emulator: emulator,
+      addEventListener(type, callback) { (listeners[type] ??= []).push(callback); },
+    },
+    KeyboardEvent: class { constructor(type, init) { Object.assign(this, { type, ...init }); } },
     document: { querySelector: element, createElement: () => ({}), head: { append() {} }, addEventListener() {} },
     location: { href: "http://localhost/desk/play/" },
     performance: { getEntriesByName: () => [{}] },
@@ -186,17 +199,28 @@ test("invoking Quick Load disarms before an unsuccessful save read starts", asyn
     Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
     t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
   }
-  await import("../public/play.js");
+  await import("../public/play.js?manual=" + manual);
   await window.EJS_onGameStart();
   assert.equal(timers.size, 1);
   const callback = [...timers.values()][0];
-  element("#load").handlers.click();
-  assert.deepEqual(requests, [{ method: "HEAD", scheduled: 1 }, { method: "GET", scheduled: 0 }]);
+  if (manual) {
+    const keydown = { type: "keydown", code: "ArrowUp", location: 0, target: game,
+      preventDefault() {}, stopImmediatePropagation() {} };
+    for (const callback of listeners.keydown) callback({ ...keydown, isTrusted: false });
+    assert.equal(timers.size, 1);
+    assert.deepEqual(dispatched, []);
+    for (const callback of listeners.keydown) callback({ ...keydown, isTrusted: true });
+    assert.deepEqual(dispatched, [["Numpad8", 0]]);
+    assert.deepEqual(requests, [{ method: "HEAD", scheduled: 1 }]);
+  } else {
+    element("#load").handlers.click();
+    assert.deepEqual(requests, [{ method: "HEAD", scheduled: 1 }, { method: "GET", scheduled: 0 }]);
+  }
   await callback();
   assert.equal(reads, 0);
   assert.equal(timers.size, 0);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(element("#status").textContent, "No quick save is available.");
+  if (!manual) assert.equal(element("#status").textContent, "No quick save is available.");
   await window.EJS_onGameStart();
   assert.equal(timers.size, 0, "a repeated start event cannot rearm the same frame");
 });
