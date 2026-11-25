@@ -70,9 +70,7 @@ try {
   for (const enabled of [false, true]) {
     const work = await mkdtemp(join(tmpdir(), "play-previews-"));
     const mediaPath = join(work, "synthetic.dosz");
-    const wheelPath = join(work, "synthetic.png");
     await writeFile(mediaPath, media, { mode: 0o600 });
-    await writeFile(wheelPath, png, { mode: 0o600 });
     const reserve = http.createServer();
     const port = await listen(reserve);
     await new Promise(resolve => reserve.close(resolve));
@@ -81,7 +79,7 @@ try {
       PATH: process.env.PATH, PORT: String(port), DESK_DATA: work, T3_URL: "http://127.0.0.1:" + upstreamPort,
       ...(enabled ? {
         DESK_PLAY_RUNTIME_DIR: data, DESK_PLAY_MEDIA: mediaPath,
-        DESK_PLAY_CODEWHEEL: wheelPath, DESK_PLAY_SAVE_ID: saveId,
+        DESK_PLAY_SAVE_ID: saveId,
       } : {}),
     } });
     try {

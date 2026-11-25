@@ -241,7 +241,7 @@ try {
 }
 try {
   if (!playSetupError) playRuntime = createPlayRuntime({ dataDirectory: process.env.DESK_PLAY_RUNTIME_DIR,
-    mediaPath: process.env.DESK_PLAY_MEDIA, codewheelPath: process.env.DESK_PLAY_CODEWHEEL,
+    mediaPath: process.env.DESK_PLAY_MEDIA,
     saveIdentity: playSaveIdentity,
   });
 } catch {
