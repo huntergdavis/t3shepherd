@@ -3,7 +3,7 @@ import test from "node:test";
 import { installGameKeyboard } from "../public/play-keyboard.js";
 
 function fixture(t) {
-  const handlers = new Map(), input = [];
+  const handlers = new Map(), gameHandlers = new Map(), input = [];
   function target() {
     return { dispatchEvent(event) { input.push(event); } };
   }
@@ -11,7 +11,7 @@ function fixture(t) {
   const canvas = target(), parent = target(), control = target(), outside = target();
   const game = {
     contains: node => [canvas, parent, control].includes(node),
-    addEventListener: (type, handler) => handlers.set(type, handler),
+    addEventListener: (type, handler) => gameHandlers.set(type, handler),
   };
   const globals = {
     window: { addEventListener: (type, handler) => handlers.set(type, handler) },
@@ -24,7 +24,7 @@ function fixture(t) {
   }
   const emulator = { canvas, elements: { parent } };
   let active = true;
-  installGameKeyboard(game, () => active ? emulator : undefined);
+  installGameKeyboard(game, () => emulator, () => active);
 
   function key(type, code, options = {}) {
     const event = {
@@ -36,7 +36,7 @@ function fixture(t) {
     handlers.get(type)(event);
     return event;
   }
-  return { input, key, handlers, canvas, control, outside, pause: () => { active = false; } };
+  return { input, key, handlers, gameHandlers, canvas, parent, control, outside, pause: () => { active = false; } };
 }
 
 function shape({ type, key, code, keyCode, which, location, repeat }) {
@@ -74,7 +74,7 @@ test("physical numpad, synthetic events, and arrows on controls or outside Play 
 test("focus loss releases the translated key once and uses the original keypad location", t => {
   const f = fixture(t);
   f.key("keydown", "ArrowLeft");
-  f.handlers.get("focusout")({ relatedTarget: f.outside });
+  f.gameHandlers.get("focusout")({ relatedTarget: f.outside });
   f.handlers.get("blur")();
   assert.deepEqual(f.input.map(shape), [
     ["keydown", "4", "Numpad4", 100, 100, 3, false],
@@ -113,4 +113,27 @@ test("a keypad key remains held until both physical sources are released", t => 
   assert.deepEqual(f.input.map(event => [event.type, event.code]), [
     ["keydown", "Numpad8"], ["keyup", "Numpad8"],
   ]);
+});
+
+test("moving from gameplay to a descendant slider releases the keypad and passes native repeats", t => {
+  const f = fixture(t);
+  f.key("keydown", "ArrowLeft");
+  f.key("keydown", "Numpad4", { key: "4", keyCode: 100, location: 3 });
+  f.gameHandlers.get("focusout")({ target: f.parent, relatedTarget: f.canvas });
+  assert.deepEqual(f.input.map(event => event.type), ["keydown"]);
+  f.gameHandlers.get("focusout")({ target: f.canvas, relatedTarget: f.control });
+  assert.deepEqual(f.input.map(event => [event.type, event.code]), [
+    ["keydown", "Numpad4"], ["keyup", "Numpad4"],
+  ]);
+  for (const [type, repeat] of [["keydown", true], ["keyup", false]]) {
+    const event = f.key(type, "ArrowLeft", { target: f.control, repeat });
+    assert.equal(event.prevented, undefined);
+    assert.equal(event.stopped, undefined);
+    // The slider can use the event before its bubble reaches the game wrapper.
+    f.gameHandlers.get(type)(event);
+    assert.equal(event.prevented, undefined);
+    assert.equal(event.stopped, true);
+  }
+  f.handlers.get("blur")();
+  assert.equal(f.input.length, 2);
 });

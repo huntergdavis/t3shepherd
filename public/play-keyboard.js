@@ -12,17 +12,21 @@ function sendKey(target, type, { key, code, keyCode, location }, repeat = false)
   }));
 }
 
-export function installGameKeyboard(game, activeEmulator) {
+function isGameplayTarget(target, emulator) {
+  return Boolean(emulator && (target === emulator.elements.parent || target === emulator.canvas));
+}
+
+export function installGameKeyboard(game, getEmulator, canRemap = () => true) {
   const held = new Map();
 
   function handleKey(event) {
-    if (!event.isTrusted || !game.contains(event.target)) return;
+    if (!event.isTrusted) return;
+    const emulator = getEmulator();
+    if (!isGameplayTarget(event.target, emulator)) return;
     const down = event.type === "keydown";
     const previous = held.get(event.code);
     const digit = event.location === 0 ? arrows.get(event.code) : undefined;
-    const emulator = digit && down && !previous ? activeEmulator() : undefined;
-    const inGame = emulator && (event.target === emulator.elements.parent || event.target === emulator.canvas);
-    const mapped = previous?.mapped ?? Boolean(inGame);
+    const mapped = previous?.mapped ?? Boolean(digit && down && canRemap(emulator));
     const key = previous?.key ?? (mapped ? {
       key: digit, code: "Numpad" + digit, keyCode: 96 + Number(digit), location: 3,
     } : event);
@@ -50,10 +54,19 @@ export function installGameKeyboard(game, activeEmulator) {
     }
   }
 
+  function stopControlArrowAtGame(event) {
+    const emulator = getEmulator();
+    // Let the control handle the native event before it reaches the emulator.
+    if (emulator && event.isTrusted && event.location === 0 && arrows.has(event.code) &&
+        !isGameplayTarget(event.target, emulator)) event.stopImmediatePropagation();
+  }
+
+  game.addEventListener("keydown", stopControlArrowAtGame);
+  game.addEventListener("keyup", stopControlArrowAtGame);
   window.addEventListener("keydown", handleKey, true);
   window.addEventListener("keyup", handleKey, true);
   window.addEventListener("blur", releaseKeys);
   game.addEventListener("focusout", event => {
-    if (!game.contains(event.relatedTarget)) releaseKeys();
+    if (!isGameplayTarget(event.relatedTarget, getEmulator())) releaseKeys();
   });
 }

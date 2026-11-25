@@ -93,11 +93,9 @@ window.addEventListener("keydown", event => {
   if (event.isTrusted) stopAssist?.();
 }, true);
 
-installGameKeyboard(game, () => {
-  const emulator = window.EJS_emulator;
-  if (manager && !busy && !emulator.paused && !emulator.isPopupOpen() &&
-      emulator.settingsMenu.style.display === "none") return emulator;
-});
+installGameKeyboard(game, () => manager && window.EJS_emulator,
+  emulator => !busy && !emulator.paused && !emulator.isPopupOpen() &&
+    emulator.settingsMenu.style.display === "none");
 
 function beginAssist(emulator) {
   const core = new URL("./data/cores/dosbox_pure-thread-legacy-wasm.data", location.href).href;
