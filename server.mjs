@@ -232,14 +232,22 @@ function requireDeskOwner(session) {
 }
 
 const playSaveIdentity = process.env.DESK_PLAY_SAVE_ID;
-let playRuntime;
+let playRuntime, playSaveStore, playSetupError;
 try {
-  playRuntime = createPlayRuntime({ dataDirectory: process.env.DESK_PLAY_RUNTIME_DIR,
+  if (playSaveIdentity) playSaveStore = openPlaySaveStore(dir, playSaveIdentity);
+} catch {
+  playSetupError = "Play quick-save storage is unavailable. Ask the desk operator to check its private directory.";
+  console.error(playSetupError);
+}
+try {
+  if (!playSetupError) playRuntime = createPlayRuntime({ dataDirectory: process.env.DESK_PLAY_RUNTIME_DIR,
     mediaPath: process.env.DESK_PLAY_MEDIA, codewheelPath: process.env.DESK_PLAY_CODEWHEEL,
     saveIdentity: playSaveIdentity,
   });
-} catch { console.error("Browser Play provisioning failed. The existing Play entry remains available."); }
-const playSaveStore = playSaveIdentity ? openPlaySaveStore(dir, playSaveIdentity) : null;
+} catch {
+  playSetupError = "Browser Play provisioning failed. Ask the desk operator to check its runtime and private files.";
+  console.error(playSetupError);
+}
 const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStore, origins,
   confirmOwner: async headers => requireDeskOwner(await deskSession(headers)),
 });
@@ -271,6 +279,7 @@ async function api(req, res, route) {
     const desk = {
       roles: [],
       ...(playRuntime ? { browserPlay: true } : {}),
+      ...(playSetupError ? { browserPlayError: playSetupError } : {}),
       host: {
         name: os.hostname(),
         load: os.loadavg()[0],
