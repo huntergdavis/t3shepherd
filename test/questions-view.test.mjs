@@ -8586,7 +8586,7 @@ test("Workspace: an initial request whose committed document is unreadable is te
 });
 
 const playDeskOrigin = "https://owner.desk.test:8443";
-async function mountPlay(t, url, probeResponse, beforeSettled) {
+async function mountPlay(t, url, probeResponse, beforeSettled, browserPlay = false) {
   const probes = [];
   const play = createPlayStatus(url, new Set([playDeskOrigin]), async (target, options) => {
     probes.push({ target, method: options.method, redirect: options.redirect, credentials: options.credentials });
@@ -8601,7 +8601,7 @@ async function mountPlay(t, url, probeResponse, beforeSettled) {
       return Response.json({
         paired: true,
         env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-        desk: { roles: [], ...play.current() },
+        desk: { roles: [], browserPlay, ...play.current() },
         shell: { projects: [], threads: [] },
       });
     }
@@ -8623,6 +8623,17 @@ async function mountPlay(t, url, probeResponse, beforeSettled) {
   await startup;
   return { ...view, probes, play };
 }
+
+test("configured browser Play is a separate same-origin link and preserves the legacy Play link", async t => {
+  const legacy = "http://127.0.0.1:8787/game";
+  const view = await mountPlay(t, legacy, () => new Response(null, { status: 200 }), undefined, true);
+  const links = view.content.querySelectorAll("a");
+  assert.deepEqual(links.map(link => [link.textContent, link.href]), [
+    ["Try browser Play", view.href.origin + "/desk/play/"],
+    ["Open Pool of Radiance", legacy],
+  ]);
+  assert.equal(links[0].target, "_blank");
+});
 
 function assertPlayDisabled(view, reason) {
   const button = findControl(view.content, "Pool of Radiance is unavailable");
