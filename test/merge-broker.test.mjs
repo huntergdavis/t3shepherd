@@ -140,7 +140,7 @@ test("happy path: two distinct non-author PASSes, green checks, approve, status,
   assert.match(review.body, /did not review the code/);
   assert.deepEqual(gh.statuses, [{ context: "dunkingsheep/review", state: "success" }]);
   const steps = broker.db.prepare("SELECT step, outcome FROM audit WHERE command = 'accept' ORDER BY id").all().map(r => `${r.step}:${r.outcome}`);
-  assert.deepEqual(steps, ["verdicts:eligible", "credentials:ok", "gates:ok", "ready:skipped", "reverify:ok", "approve:attempt", "approve:done", "status:attempt", "status:done", "merge:attempt", "merge:done", "verify:ok", "result:merged"]);
+  assert.deepEqual(steps, ["verdicts:eligible", "credentials:ok", "gates:ok", "ready:skipped", "reverify:ok", "approve:attempt", "approve:done", "status:attempt", "status:done", "mergeable:ok", "merge:attempt", "merge:done", "verify:ok", "result:merged"]);
 });
 
 test("only one PASS is refused before any GitHub call", async t => {
@@ -279,6 +279,70 @@ test("unknown mergeability is polled, and a conflicting PR is refused", async t 
   let polls = 0;
   gh.onPrGet = state => { if (++polls === 3) Object.assign(state.pr, { mergeable: true, mergeable_state: "clean" }); };
   assert.equal((await accept()).outcome, "merged");
+});
+
+/** Branch protection: "blocked" until the app's approval and dunkingsheep/review status exist. */
+function protectBranch(gh, { extraRequirement = false } = {}) {
+  gh.pr.mergeable_state = "blocked";
+  gh.onPrGet = state => {
+    const approved = state.reviews.some(r => r.state === "APPROVED" && r.commit_id === HEAD);
+    const reviewed = state.statuses.some(s => s.context === "dunkingsheep/review" && s.state === "success");
+    state.pr.mergeable_state = approved && reviewed && !extraRequirement ? "clean" : "blocked";
+  };
+}
+
+test("branch protection requiring the app's own approval and status does not deadlock", async t => {
+  const { gh, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  protectBranch(gh);
+  const result = await accept();
+  assert.equal(result.outcome, "merged");
+  assert.deepEqual(gh.writes(), ["POST /pulls/7/reviews", "POST /statuses/" + HEAD, "PUT /pulls/7/merge"]);
+});
+
+test("a PR still blocked after the app's approval and status is refused before merging", async t => {
+  const { gh, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  protectBranch(gh, { extraRequirement: true });
+  const result = await accept();
+  assert.equal(result.outcome, "not-mergeable");
+  assert.equal(gh.requests.filter(r => r.method === "PUT").length, 0, "no merge attempted");
+});
+
+test("a head that moves after approval is refused before merging", async t => {
+  const { gh, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  gh.pr.mergeable_state = "blocked";
+  gh.onPrGet = state => { if (state.statuses.length) state.pr.head.sha = OTHER; };
+  const result = await accept();
+  assert.equal(result.outcome, "head-changed");
+  assert.equal(gh.requests.filter(r => r.method === "PUT").length, 0, "no merge attempted");
+});
+
+test("a base retargeted after approval is refused before merging", async t => {
+  for (const retarget of [pr => { pr.base = { ...pr.base, ref: "release" }; }, pr => { pr.base = { ...pr.base, repo: { full_name: "someone/fork" } }; }]) {
+    const { gh, pass, accept } = await setup(t);
+    await pass(R1);
+    await pass(R2);
+    gh.pr.mergeable_state = "blocked";
+    gh.onPrGet = state => { if (state.statuses.length) retarget(state.pr); };
+    const result = await accept();
+    assert.equal(result.outcome, "base-not-default");
+    assert.equal(gh.requests.filter(r => r.method === "PUT").length, 0, "no merge attempted");
+  }
+});
+
+test("blocked with a merge conflict is still refused at reverify", async t => {
+  const { gh, pass, accept } = await setup(t);
+  await pass(R1);
+  await pass(R2);
+  gh.pr.mergeable = false;
+  gh.pr.mergeable_state = "blocked";
+  assert.equal((await accept()).outcome, "not-mergeable");
+  assert.deepEqual(gh.writes(), []);
 });
 
 test("an idempotent rerun skips finished steps and reports already merged", async t => {

@@ -61,6 +61,15 @@ the PR is mergeable (`clean` or `has_hooks`, with unknown mergeability polled a
 bounded number of times). A draft passes the first gates without mergeability,
 is marked ready, and is then re-checked in full.
 
+Before the approval and status writes, `blocked` also passes when GitHub
+reports `mergeable: true`: branch protection that requires an approving review
+and the `dunkingsheep/review` status necessarily reports `blocked` until the
+app records them (poolrad-decomp #1986 deadlocked on this). After both writes
+and immediately before the merge, the head is re-pinned and `clean` or
+`has_hooks` is required, polled a bounded number of times while GitHub
+recomputes; a PR still `blocked` then has another unmet protection requirement
+and is refused `not-mergeable` without a merge attempt.
+
 Only `success` passes: `skipped`, `neutral` and every other conclusion refuse,
 and so does a pre-existing non-success `dunkingsheep/review` status.
 
