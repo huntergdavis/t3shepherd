@@ -54,7 +54,26 @@ process.stdout.write('{"ok":true,"command":"merged"}\\n');`,
   failing: `process.stderr.write("labels: gh refused\\n"); process.exit(3);`,
   throwing: `throw new Error("hook bug");`,
   hanging: `process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);`,
+  // An execFile'd gh stand-in the hook waits on forever, as a stuck \`gh api\` call would.
+  "descendant-hang": `import { execFile } from "node:child_process";
+execFile(process.execPath, [new URL("./fake-gh.mjs", import.meta.url).pathname], () => {});
+process.on("SIGTERM", () => {});`,
+  // The hook exits 0 but leaves its gh stand-in running.
+  "descendant-orphan": `import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+spawn(process.execPath, [new URL("./fake-gh.mjs", import.meta.url).pathname], { stdio: "ignore" });
+const pidFile = new URL("./gh.pid", import.meta.url);
+const wait = setInterval(() => { if (existsSync(pidFile)) { clearInterval(wait); process.exit(0); } }, 10);`,
 };
+const FAKE_GH = `import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {});
+writeFileSync(new URL("./gh.pid", import.meta.url), String(process.pid));
+setInterval(() => {}, 1000);`;
+
+/** Gone or a zombie awaiting its reaper: either way it can no longer act. */
+function stopped(pid) {
+  try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] === "Z"; } catch { return true; }
+}
 
 /** A copy of the broker in a scratch tree, so the hook beside it can be swapped per case. */
 async function scenario(t, { hook, merged = true, verdicts = [R1, R2] }) {
@@ -65,6 +84,7 @@ async function scenario(t, { hook, merged = true, verdicts = [R1, R2] }) {
   copyFileSync(new URL("../scripts/merge-broker.mjs", import.meta.url), join(dir, "scripts/merge-broker.mjs"));
   copyFileSync(new URL("../lib/merge-broker.mjs", import.meta.url), join(dir, "lib/merge-broker.mjs"));
   if (hook) writeFileSync(join(dir, "scripts/status-label.mjs"), HOOKS[hook]);
+  writeFileSync(join(dir, "scripts/fake-gh.mjs"), FAKE_GH);
   writeFileSync(join(dir, "app.pem"), PEM, { mode: 0o600 });
   writeFileSync(join(dir, "app.json"), JSON.stringify({ id: 5531872, slug: "dunkingsheep-reviewer", pem: join(dir, "app.pem") }));
   const seed = createMergeBroker({ dbPath: join(dir, "desk/merge-broker/merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase });
@@ -78,7 +98,12 @@ async function scenario(t, { hook, merged = true, verdicts = [R1, R2] }) {
   const lines = run.stdout.trim().split("\n");
   assert.equal(lines.length, 1, `exactly one stdout line: ${run.stdout}`);
   const record = join(dir, "scripts/hook-record.json");
-  return { ...run, result: JSON.parse(lines[0]), elapsed: Date.now() - started, record: existsSync(record) ? JSON.parse(readFileSync(record, "utf8")) : null };
+  const ghPid = join(dir, "scripts/gh.pid");
+  // Read immediately at broker completion, before any test cleanup.
+  const descendant = existsSync(ghPid) ? Number(readFileSync(ghPid, "utf8")) : null;
+  const descendantStopped = descendant ? stopped(descendant) : null;
+  if (descendant && !descendantStopped) try { process.kill(descendant, "SIGKILL"); } catch { /* gone */ }
+  return { ...run, result: JSON.parse(lines[0]), elapsed: Date.now() - started, descendant, descendantStopped, record: existsSync(record) ? JSON.parse(readFileSync(record, "utf8")) : null };
 }
 
 const expectMerged = (run, outcome) => {
@@ -132,4 +157,21 @@ test("a refused accept never runs the hook", async t => {
   assert.equal(run.result.outcome, "insufficient-pass");
   assert.equal(run.record, null);
   assert.ok(!run.stderr.includes("status labels"));
+});
+
+test("a timed-out hook's gh descendant is stopped by broker completion", async t => {
+  const run = await scenario(t, { hook: "descendant-hang" });
+  expectMerged(run, "already-merged");
+  assert.match(run.stderr, /status labels not updated \(timed out\)/);
+  assert.ok(run.descendant, "the gh stand-in started");
+  assert.equal(run.descendantStopped, true, "no gh stand-in survives the broker");
+  assert.ok(!run.stderr.includes("did not stop"));
+});
+
+test("a gh descendant left behind by a hook that exited 0 is stopped too", async t => {
+  const run = await scenario(t, { hook: "descendant-orphan" });
+  expectMerged(run, "already-merged");
+  assert.ok(!run.stderr.includes("status labels not updated"), run.stderr);
+  assert.ok(run.descendant, "the gh stand-in started");
+  assert.equal(run.descendantStopped, true, "no gh stand-in survives the broker");
 });
