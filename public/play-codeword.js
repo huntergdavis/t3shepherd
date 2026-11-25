@@ -36,7 +36,7 @@ export function readCodewordState(heap) {
 
   // Only walk live parents of the current BIOS call. Stored stack bytes from
   // other frames may still contain a valid unit return and selection.
-  let parent = bp, preceding, unit;
+  let parent = bp, preceding, unit, complete = false;
   for (let depth = 0; depth < 12 && parent <= 0xfffa; depth++) {
     const saved = word(stack + parent), ret = word(stack + parent + 2), segment = word(stack + parent + 4);
     if (ret === 0x0302) {
@@ -47,11 +47,15 @@ export function readCodewordState(heap) {
         return state;
       unit = { segment, parent, saved };
     }
-    if (saved <= parent) break;
+    if (saved <= parent) {
+      complete = true;
+      break;
+    }
     preceding = { ret, segment };
     parent = saved;
   }
-  if (!unit) return state;
+  // An unvisited parent could contain another matching frame.
+  if (!unit || !complete) return state;
   const index = heap[stack + unit.saved - 0x2a], attempt = heap[stack + unit.saved - 0x2b];
   if (index >= 13 || attempt < 1 || attempt > 3) return state;
   const table = heap.slice(base + ds * 16, base + ds * 16 + 512);

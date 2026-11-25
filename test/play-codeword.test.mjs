@@ -43,6 +43,26 @@ test("only the live BIOS return and unique unit frame can use the table", () => 
     heap.set([6, 65, 66, 67, 68, 69, 70], pointer + 2 + 21 * record);
 
   assert.equal(readCodewordState(heap).prompt?.index, 12);
+
+  // The initial two frames already include the matching caller. Extend the
+  // same chain to the scan boundary, then move the duplicate past it.
+  for (let frame = 3; frame < 12; frame++) {
+    const bp = 0x1c0 + (frame - 3) * 0x40;
+    word(stack + bp, bp + 0x40);
+  }
+  const last = stack + 0x1c0 + 9 * 0x40;
+  assert.equal(readCodewordState(heap).prompt?.index, 12, "a complete 12-frame chain can match");
+  word(last + 2, 0x0302);
+  assert.equal(readCodewordState(heap).prompt, null, "duplicate in frame 12");
+  word(last + 2, 0);
+  word(last, 0x1c0 + 10 * 0x40);
+  word(last + 0x42, 0x0302);
+  assert.equal(readCodewordState(heap).prompt, null, "an unseen frame 13 could contain a duplicate");
+  word(last + 0x42, 0);
+  assert.equal(readCodewordState(heap).prompt, null, "an incomplete chain cannot establish uniqueness");
+  word(last, 0xfffc);
+  assert.equal(readCodewordState(heap).prompt, null, "an out-of-range continuation is incomplete");
+  word(last, 0);
   word(stack + 0x1c2, 0x0302);
   assert.equal(readCodewordState(heap).prompt, null, "ambiguous live frame");
   word(stack + 0x1c2, 0);
