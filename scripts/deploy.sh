@@ -228,4 +228,9 @@ if [[ -n $ISSUE ]]; then
   gh issue comment "$ISSUE" -R "$GH_REPO" -b "Deployed with scripts/deploy.sh: $LINE" >/dev/null ||
     say "warning: the deploy succeeded but commenting on issue #$ISSUE failed"
 fi
+# Status labels (#130): best effort; a hook failure never undoes a verified deploy.
+if [[ -f $DIR/scripts/status-label.mjs ]]; then
+  node --no-warnings "$DIR/scripts/status-label.mjs" deployed --project t3shepherd --sha "$SHA" ${ISSUE:+--issue "$ISSUE"} >/dev/null ||
+    say "warning: the deploy succeeded but the status labels were not updated; rerun: node scripts/status-label.mjs deployed --project t3shepherd --sha $SHA"
+fi
 say "$LINE"
