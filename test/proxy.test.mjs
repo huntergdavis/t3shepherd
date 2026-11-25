@@ -46,3 +46,42 @@ test('upstream disconnect during frame verification terminates downstream', asyn
     await Promise.all([new Promise((resolve) => proxy.close(resolve)), new Promise((resolve) => upstream.close(resolve))]);
   }
 });
+
+test("Play isolation applies only to verified Workspace iframe documents and keeps upstream policy", async () => {
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'");
+    if (req.url === "/env/with-policy") res.setHeader("Cross-Origin-Embedder-Policy", "credentialless");
+    res.end("<p>fixture</p>");
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const target = new URL("http://127.0.0.1:" + upstream.address().port);
+  const proxy = http.createServer((req, res) => proxyWorkspace(req, res, target, "env",
+    async () => req.url !== "/env/unverified", req.headers["x-test-isolated"] === "yes"));
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  try {
+    const cases = [
+      ["/env/thread", "iframe", true, "require-corp", "frame-ancestors 'self'"],
+      ["/env/thread", "document", true, null, "frame-ancestors 'self'"],
+      ["/env/thread", "iframe", false, null, "frame-ancestors 'self'"],
+      ["/env/with-policy", "iframe", true, "credentialless", "frame-ancestors 'self'"],
+      ["/env/unverified", "iframe", true, null, "frame-ancestors 'none'"],
+      ["/preview", "iframe", true, null, "frame-ancestors 'none'"],
+    ];
+    for (const [path, dest, isolate, expectedCOEP, expectedCSP] of cases) {
+      const response = await fetch("http://127.0.0.1:" + proxy.address().port + path, {
+        headers: { "Sec-Fetch-Dest": dest, "X-Test-Isolated": isolate ? "yes" : "no" },
+      });
+      assert.equal(response.headers.get("cross-origin-embedder-policy"), expectedCOEP, path + " " + dest);
+      assert.equal(response.headers.get("content-security-policy"), expectedCSP, path);
+      if (path === "/env/thread" && isolate) assert.match(response.headers.get("vary"), /sec-fetch-dest/i);
+      await response.text();
+    }
+  } finally {
+    proxy.closeAllConnections();
+    upstream.closeAllConnections();
+    await Promise.all([new Promise(resolve => proxy.close(resolve)), new Promise(resolve => upstream.close(resolve))]);
+  }
+});

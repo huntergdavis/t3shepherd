@@ -688,7 +688,7 @@ const server = http.createServer(async (req, res) => {
           return revision !== null && before.environmentId === after.environmentId &&
             currentRevision === revision;
         } catch { return false; }
-      });
+      }, Boolean(playRuntime));
     }
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -712,6 +712,10 @@ const server = http.createServer(async (req, res) => {
           ? "text/css"
           : "text/html; charset=utf-8",
     );
+    if (name === "index.html" && playRuntime) {
+      res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+      res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    }
     res.end(assets.get(name));
   } catch (error) {
     res.statusCode = error.status || 503;

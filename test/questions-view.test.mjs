@@ -5,7 +5,6 @@ import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { setImmediate as settle } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
-import { createPlayStatus } from "../play-status.mjs";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 import { workspaceThreadPath } from "../public/workspace.js";
 const decisionFingerprint = (issue) => "sha256:" + createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
@@ -182,12 +181,12 @@ async function mountQuestions(t, hash = "#questions/project", strip = false, vis
     ["nav", new Element("nav")], ["#notice", notice],
   ]);
   if (strip) {
-    for (const id of ["desk-strip", "desk-host", "desk-providers", "desk-projects", "panels-popover"])
+    for (const id of ["desk-strip", "desk-host", "desk-providers", "desk-projects", "desk-play", "panels-popover"])
       elements.set("#" + id, new Element("section"));
     const hostMetrics = new Element("div");
     elements.set("#host-detail-metrics", hostMetrics);
     elements.get("#desk-host").append(hostMetrics);
-    for (const key of ["host", "providers", "projects", "panels"]) {
+    for (const key of ["host", "providers", "projects", "play", "panels"]) {
       elements.set("#" + key + "-toggle", new Element("button"));
       elements.set("#" + key + "-check", new Element("input"));
     }
@@ -3266,7 +3265,7 @@ test("Project Memory makes no recall reads on a shell render and searches each a
   assert.equal(reads.filter(({ path }) => path.endsWith("/projects")).length, 1);
 });
 
-test("retained Memory and Inbox routes keep the three tabs and mark Projects current", async (t) => {
+test("retained Memory and Inbox routes keep the two tabs and mark Projects current", async (t) => {
   const view = await mountShellList(t, "#memory", (path) =>
     path.endsWith("/sessions") ? { sessions: [] } : {});
   assert.equal(view.content.querySelector("h1")?.textContent, "Memory");
@@ -3274,7 +3273,7 @@ test("retained Memory and Inbox routes keep the three tabs and mark Projects cur
     view.href.hash = route;
     await view.refresh();
     const tabs = view.nav.querySelectorAll("a");
-    assert.deepEqual(tabs.map((tab) => tab.href), ["#projects", "#workspace", "#play"]);
+    assert.deepEqual(tabs.map((tab) => tab.href), ["#projects", "#workspace"]);
     assert.deepEqual(tabs.filter((tab) => tab["aria-current"] === "page").map((tab) => tab.href), ["#projects"]);
   }
 });
@@ -8586,205 +8585,64 @@ test("Workspace: an initial request whose committed document is unreadable is te
   assert.equal(frame.srcAssignments.at(-1), "/fixture/other");
 });
 
-const playDeskOrigin = "https://owner.desk.test:8443";
-async function mountPlay(t, url, probeResponse, beforeSettled, browserPlay = false) {
-  const probes = [];
-  const play = createPlayStatus(url, new Set([playDeskOrigin]), async (target, options) => {
-    probes.push({ target, method: options.method, redirect: options.redirect, credentials: options.credentials });
-    assert.equal(options.headers, undefined);
-    const { ok, status, headers } = await probeResponse();
-    return { ok, status, headers };
+test("the legacy Play bookmark opens the strip panel without requesting or linking the legacy target", async t => {
+  const calls = [];
+  let environmentId = "fixture";
+  t.mock.method(globalThis, "fetch", async route => {
+    calls.push(route);
+    if (route !== "/desk/api/bootstrap") return Response.json({}, { status: 404 });
+    return Response.json({
+      paired: true, env: { environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+      desk: { roles: [], browserPlay: true, play: "http://127.0.0.1:8787/game" },
+      shell: { projects: [], threads: [] },
+    });
   });
-  // Start the same probe the server starts when its listener is ready.
-  const startup = play.refresh();
-  t.mock.method(globalThis, "fetch", async (route, options) => {
-    if (route === "/desk/api/bootstrap") {
-      return Response.json({
-        paired: true,
-        env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
-        desk: { roles: [], browserPlay, ...play.current() },
-        shell: { projects: [], threads: [] },
-      });
-    }
-    if (route === "/desk/api/status") {
-      assert.equal(options.method, "GET");
-      return Response.json(await play.read());
-    }
-    assert.equal(route, "/desk/api/play/refresh");
-    assert.equal(options.method, "POST");
-    return Response.json(await play.refresh());
-  });
-  const view = await mountQuestions(t, "#play");
-  const rendering = view.refresh();
-  if (beforeSettled) {
-    await settle();
-    await beforeSettled(view);
-  }
-  await rendering;
-  await startup;
-  return { ...view, probes, play };
-}
-
-test("configured browser Play is a separate same-origin link and preserves the legacy Play link", async t => {
-  const legacy = "http://127.0.0.1:8787/game";
-  const view = await mountPlay(t, legacy, () => new Response(null, { status: 200 }), undefined, true);
-  const links = view.content.querySelectorAll("a");
-  assert.deepEqual(links.map(link => [link.textContent, link.href]), [
-    ["Try browser Play", view.href.origin + "/desk/play/"],
-    ["Open Pool of Radiance", legacy],
-  ]);
-  assert.equal(links[0].target, "_blank");
-});
-
-function assertPlayDisabled(view, reason) {
-  const button = findControl(view.content, "Pool of Radiance is unavailable");
-  assert.ok(button);
-  assert.equal(button.disabled, true);
-  assert.match(view.text(), reason);
-  assert.equal(view.content.querySelector("a"), null);
-}
-
-function assertHeadProbes(probes, target, count = 1) {
-  assert.deepEqual(probes, Array.from({ length: count }, () => ({
-    target, method: "HEAD", redirect: "manual", credentials: "omit",
-  })));
-}
-
-test("unset Play is disabled with the issue 5 reason and no check timestamp", async (t) => {
-  const view = await mountPlay(t, undefined);
-  assert.equal(view.play.current().play, null);
-  assertPlayDisabled(view, /hosting decision in issue #5/);
-  assert.match(view.text(), /No Play address configured/);
-  await findControl(view.content, "Refresh").onclick();
-  assert.match(view.text(), /No Play address configured/);
-  assert.doesNotMatch(view.text(), /checked at/i);
-  assert.equal(view.play.current().checkedAt, null);
-  assert.deepEqual(view.probes, []);
-});
-
-test("Play redirects to either desk root stay disabled and show the newer check time after Refresh", async (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-11-17T12:00:00Z") });
-  const target = "http://100.91.92.49:8787/play";
-  let location = playDeskOrigin + "/desk/";
-  const view = await mountPlay(t, target, () =>
-    new Response(null, { status: 302, headers: { location } }),
-  );
-  assertPlayDisabled(view, /hosting decision in issue #5/);
-  assertHeadProbes(view.probes, target);
-  const before = view.text();
-  assert.match(before, /Last checked at/);
-  const previousCheck = Date.parse(view.play.current().checkedAt);
-  assert.ok(before.includes(new Date(previousCheck).toLocaleDateString()));
-  t.mock.timers.tick(24 * 60 * 60 * 1000);
-  location = playDeskOrigin + "/";
-  await findControl(view.content, "Refresh").onclick();
-  assertPlayDisabled(view, /hosting decision in issue #5/);
-  assert.match(view.text(), /Checked at/);
-  assert.notEqual(view.text(), before);
-  assert.ok(Date.parse(view.play.current().checkedAt) > previousCheck);
-  assertHeadProbes(view.probes, target, 2);
-});
-
-test("Play redirects outside the desk root show the sign-in reason and no link", async (t) => {
-  const target = "http://127.0.0.1:1234/play";
-  let location = "https://login.other.test/continue";
-  const view = await mountPlay(t, target, () =>
-    new Response(null, { status: 302, headers: { location } }),
-  );
-  assertPlayDisabled(view, /may require sign-in/);
-  assertHeadProbes(view.probes, target);
-  location = playDeskOrigin + "/sign-in";
-  await findControl(view.content, "Refresh").onclick();
-  assertPlayDisabled(view, /may require sign-in/);
-  assertHeadProbes(view.probes, target, 2);
-});
-
-test("a 2xx Play probe renders the exact configured URL and rechecks only on explicit Refresh", async (t) => {
-  const target = playDeskOrigin + "/play?view=board";
-  const view = await mountPlay(t, target.replace("owner.desk.test", "OWNER.DESK.TEST"), () =>
-    new Response(null, { status: 204 }),
-  );
-  const link = view.content.querySelector("a");
-  assert.equal(link.textContent, "Open Pool of Radiance");
-  assert.equal(link.href, target);
+  const view = await mountQuestions(t, "#play", true);
   await view.refresh();
-  assertHeadProbes(view.probes, target);
-  await findControl(view.content, "Refresh").onclick();
-  assertHeadProbes(view.probes, target, 2);
-  assert.equal(view.content.querySelector("a").href, target);
+  const panel = view.elements.get("#desk-play"), toggle = view.elements.get("#play-toggle");
+  const play = panel.querySelector("iframe"), workspace = view.workspace.querySelector("iframe");
+  assert.equal(view.href.hash, "#workspace");
+  assert.equal(view.content.hidden, true);
+  assert.equal(panel.hidden, false);
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(play.src, "/desk/play/");
+  assert.equal(panel.querySelector("a"), null);
+  assert.ok(!calls.some(path => path === "/desk/api/status" || path.includes("play/refresh") || path.includes("8787")));
+  assert.ok(workspace);
+  await view.refresh();
+  assert.equal(panel.querySelector("iframe"), play, "refresh does not restart the game");
+  toggle.onclick();
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.querySelector("iframe"), null, "closing destroys the game context");
+  assert.equal(view.workspace.querySelector("iframe"), workspace);
+  const checkbox = view.elements.get("#play-check");
+  checkbox.checked = true;
+  checkbox.onchange();
+  assert.equal(panel.hidden, false);
+  assert.notEqual(panel.querySelector("iframe"), play);
+  environmentId = "different";
+  await view.refresh();
+  assert.equal(panel.hidden, true);
+  assert.equal(panel.querySelector("iframe"), null, "an environment change stops Play");
 });
 
-test("a non-allowlisted Play target is refused before any probe request", async (t) => {
-  const view = await mountPlay(t, "http://100.128.0.1/play");
-  assertPlayDisabled(view, /Not checked — that address is not allowed/);
-  assert.equal(view.play.current().checkedAt, null);
-  assert.doesNotMatch(view.text(), /checked at/i);
-  assert.deepEqual(view.probes, []);
-});
-
-test("Play shows a checking message while the startup probe is pending", async (t) => {
-  const probe = Promise.withResolvers();
-  const target = "http://127.0.0.1:1234/play";
-  const view = await mountPlay(t, target, () => probe.promise, (pending) => {
-    try {
-      assert.match(pending.text(), /Checking the configured Play address/);
-      assert.equal(pending.content.querySelector("a"), null);
-    } finally {
-      probe.resolve(new Response(null, { status: 204 }));
-    }
+test("unprovisioned Play opens in the strip without an iframe or external fallback", async t => {
+  t.mock.method(globalThis, "fetch", async route => {
+    assert.equal(route, "/desk/api/bootstrap");
+    return Response.json({
+      paired: true, env: { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } },
+      desk: { roles: [], play: "http://127.0.0.1:8787/game" },
+      shell: { projects: [], threads: [] },
+    });
   });
-  assert.doesNotMatch(view.text(), /Checking the configured Play address/);
-  assert.equal(view.content.querySelector("a").href, target);
+  const view = await mountQuestions(t, "#workspace", true);
+  await view.refresh();
+  const panel = view.elements.get("#desk-play");
+  view.elements.get("#play-toggle").onclick();
+  assert.match(view.text(panel), /private runtime and game files/);
+  assert.equal(panel.querySelector("iframe"), null);
+  assert.equal(panel.querySelector("a"), null);
 });
-
-test("overlapping Play refreshes issue one HEAD and share its checked time", async () => {
-  const probe = Promise.withResolvers();
-  const target = "http://127.0.0.1:1234/play";
-  const requests = [];
-  const play = createPlayStatus(target, new Set(), (url, options) => {
-    requests.push({ url, method: options.method });
-    return probe.promise;
-  });
-  const first = play.refresh();
-  const second = play.refresh();
-  probe.resolve(new Response(null, { status: 204 }));
-  const [original, joined] = await Promise.all([first, second]);
-  assert.deepEqual(requests, [{ url: target, method: "HEAD" }]);
-  assert.equal(original, joined);
-  assert.ok(Number.isFinite(Date.parse(original.checkedAt)));
-});
-
-test("a 200 at a desk root disables Play while a 200 at a game path keeps the link", async (t) => {
-  await t.test("desk root", async (t) => {
-    const target = playDeskOrigin + "/";
-    const view = await mountPlay(t, target, () => new Response(null, { status: 200 }));
-    assertPlayDisabled(view, /hosting decision in issue #5/);
-    assertHeadProbes(view.probes, target);
-  });
-  await t.test("game path", async (t) => {
-    const target = playDeskOrigin + "/game";
-    const view = await mountPlay(t, target, () => new Response(null, { status: 200 }));
-    assert.equal(view.content.querySelector("a")?.href, target);
-    assertHeadProbes(view.probes, target);
-  });
-});
-
-test("a thrown Play probe disables Play and records the check", async (t) => {
-  const target = playDeskOrigin + "/game";
-  const view = await mountPlay(t, target, () => { throw new Error("connection lost"); });
-  assertPlayDisabled(view, /could not be reached/);
-  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
-  assertHeadProbes(view.probes, target);
-});
-
-test("a non-2xx Play probe disables Play and records the check", async (t) => {
-  const target = playDeskOrigin + "/game";
-  const view = await mountPlay(t, target, () => new Response(null, { status: 503 }));
-  assertPlayDisabled(view, /did not return a successful response/);
-  assert.ok(Number.isFinite(Date.parse(view.play.current().checkedAt)));
-  assertHeadProbes(view.probes, target);
-});
-
 
 // --- Host pressure and free space (issue #11) ---
 const monitorFixture = (over = {}) => ({
@@ -8914,10 +8772,10 @@ for (const route of retiredNavRoutes) {
     const view = await mountShellList(t, route, (path) => (path.endsWith("/sessions") ? { sessions: [] } : {}), { pendingRequest });
     await settle();
     const tabs = view.nav.querySelectorAll("a");
-    assert.deepEqual(tabs.map((tab) => tab.href), ["#projects", "#workspace", "#play"], "exactly Projects, Workspace and Play");
+    assert.deepEqual(tabs.map((tab) => tab.href), ["#projects", "#workspace"], "exactly Projects and Workspace");
     // The fake DOM's textContent does not aggregate children, so the anchors are read one by one: a badge or any other
     // suffix on any tab would change its exact label.
-    assert.deepEqual(tabs.map((tab) => tab.textContent), ["Projects", "Workspace", "Play"], "exact tab labels, no badge on any tab");
+    assert.deepEqual(tabs.map((tab) => tab.textContent), ["Projects", "Workspace"], "exact tab labels, no badge on any tab");
   });
 }
 
@@ -8949,7 +8807,7 @@ test("the audit link opens the standalone audit; the retained #questions route s
   assert.equal(view.content.querySelector("h1")?.textContent, "Questions audit", "the standalone audit renders");
   assert.match(view.text(), /Proceed\?/, "the pending native question is listed");
   assert.equal(view.content.querySelectorAll("input").length, 0, "read-only");
-  assert.deepEqual(view.nav.querySelectorAll("a").map((tab) => tab.href), ["#projects", "#workspace", "#play"], "the route does not bring the tab back");
+  assert.deepEqual(view.nav.querySelectorAll("a").map((tab) => tab.href), ["#projects", "#workspace"], "the route does not bring the tab back");
   assert.deepEqual(view.nav.querySelectorAll("a").filter((tab) => tab["aria-current"] === "page").map((tab) => tab.href), ["#projects"], "Projects stays current");
   view.href.hash = "#questions";
   await view.refresh();
@@ -9255,7 +9113,7 @@ test("Decisions: a link beside Memory opens a standalone read-only view of the o
   assert.deepEqual(view.content.querySelectorAll("article").map((a) => a.dataset.decisionState), ["active", "superseded", "unspecified"]);
   assert.equal(view.content.querySelectorAll("input").length + view.content.querySelectorAll("textarea").length + view.content.querySelectorAll("select").length, 0, "no fields");
   assert.deepEqual(view.content.querySelectorAll("button").map((b) => b.textContent), ["Reload decisions"], "the only control reloads the read");
-  assert.deepEqual(view.nav.querySelectorAll("a").map((a) => a.href), ["#projects", "#workspace", "#play"], "no navigation tab was added");
+  assert.deepEqual(view.nav.querySelectorAll("a").map((a) => a.href), ["#projects", "#workspace"], "no navigation tab was added");
   assert.deepEqual(view.nav.querySelectorAll("a").filter((a) => a["aria-current"] === "page").map((a) => a.href), ["#projects"]);
   assert.ok(calls.length >= 1 && calls.every((method) => method === "GET"), "only GET reads: " + calls.join(","));
 });
