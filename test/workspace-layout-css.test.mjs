@@ -48,3 +48,20 @@ test("the Play iframe fills its panel within a bounded disclosure row", () => {
   assert.match(rule("#desk-play iframe"), /height:\s*100%/);
   assert.match(rule("#desk-play iframe"), /width:\s*100%/);
 });
+
+test("the shared divider and resized upper pane apply whenever Workspace is visible", () => {
+  assert.match(rule("#desk-resize"), /display:\s*none/);
+  assert.match(rule("main:has(> #workspace:not([hidden])) > #desk-resize"), /display:\s*grid/);
+  assert.match(rule("main:has(> #workspace:not([hidden])) > #desk-upper"), /flex:\s*0 1 var\(--desk-upper-height, auto\)/);
+  assert.match(rule("main:has(> #workspace:not([hidden])) > #desk-upper > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe)"), /max-block-size:\s*none/);
+});
+
+test("opening Play reserves its own height and bounds the scrollable upper content", () => {
+  const area = "main:has(> #workspace:not([hidden])) > #desk-upper";
+  const disclosures = " > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe)";
+  assert.match(rule(area + " #desk-play:has(> iframe)"), /flex:\s*1 0 max\(7.5rem, var\(--desk-play-pane-min\)\)/);
+  assert.match(rule(area + disclosures), /flex:\s*1 0 auto/);
+  assert.match(rule(area + disclosures + " > .desk-panel:not(#desk-play)"), /flex:\s*0 0 var\(--desk-context-band\)/);
+  assert.match(rule("#desk-strip:not([hidden]) + " + area + ":has(#desk-play:not([hidden]) > iframe) > #content:not([hidden])"), /max-height:\s*var\(--desk-context-band\)/);
+  assert.match(rule(area), /overflow:\s*auto/);
+});

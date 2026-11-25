@@ -39,17 +39,21 @@
       </fieldset>
     </header>
     <main>
-      <div id="desk-disclosures">
-        <section id="desk-host" class="desk-panel" aria-label="Host details" hidden>
-          <div id="host-detail-metrics"></div>
+      <div id="desk-upper">
+        <div id="desk-disclosures">
+          <section id="desk-host" class="desk-panel" aria-label="Host details" hidden>
+            <div id="host-detail-metrics"></div>
+          </section>
+          <section id="desk-providers" class="desk-panel" aria-label="Providers" hidden></section>
+          <section id="desk-projects" class="desk-panel" aria-label="Projects" hidden></section>
+          <section id="desk-play" class="desk-panel" aria-label="Play" hidden></section>
+        </div>
+        <section id="content" aria-live="polite">
+          Connecting to your desk…
         </section>
-        <section id="desk-providers" class="desk-panel" aria-label="Providers" hidden></section>
-        <section id="desk-projects" class="desk-panel" aria-label="Projects" hidden></section>
-        <section id="desk-play" class="desk-panel" aria-label="Play" hidden></section>
       </div>
-      <section id="content" aria-live="polite">
-        Connecting to your desk…
-      </section>
+      <div id="desk-resize" role="separator" tabindex="0" aria-orientation="horizontal"
+           aria-label="Space above Workspace" aria-controls="desk-upper"></div>
       <section id="workspace" hidden></section>
     </main>
     <p id="notice" role="status"></p>
