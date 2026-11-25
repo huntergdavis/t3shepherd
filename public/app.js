@@ -3286,6 +3286,8 @@ async function memoryView(id, generation) {
     );
 }
 async function playView(generation) {
+  if (state.desk.browserPlay)
+    content.append(row(external("Try browser Play", new URL("/desk/play/", location.origin).href)));
   const result = tag("section");
   const check = tag("p", "", "meta");
   check.setAttribute("role", "status");
