@@ -154,15 +154,17 @@ function streamFixture(t, f) {
   };
 }
 
-test("waiting scan recovers a coalesced second card created eleven seconds after the first", async t => {
+test("the periodic scan accepts a hintless second card within 30 seconds while the lane still reports running", async t => {
   const f = fixture(t);
   const stream = streamFixture(t, f);
-  const first = { ...hint(lanes[1], "first"), status: "waiting", runtimeMode: "approval-required" };
+  await stream.tick(5000);
+  // Model the shell behavior observed for Claude in #142.
+  const first = { ...hint(lanes[1], "first"), status: "running", runtimeMode: "approval-required" };
   f.responses.set(first.id, projection(first));
   stream.update(first, 2);
   await settle();
   assert.deepEqual(f.frames.map(frame => frame.requestId), ["first"]);
-  // The shell clears the first card and keeps reporting a waiting thread.
+  // The shell clears the first hint and keeps reporting a running thread.
   stream.update({ ...first, pendingRuntimeRequest: null }, 3);
   f.responses.set(first.id, { thread: first, runtimeRequests: [], turnItems: [] });
   await stream.tick(1999);
@@ -171,9 +173,10 @@ test("waiting scan recovers a coalesced second card created eleven seconds after
   assert.deepEqual(f.reads, [first.id, first.id]);
   await stream.tick(8000);
   assert.deepEqual(f.reads, [first.id, first.id, first.id]);
-  await stream.tick(1000);
-  f.responses.set(first.id, projection(hint(lanes[1], "coalesced")));
-  await stream.tick(18_999);
+  await stream.tick(2000);
+  f.responses.set(first.id, projection({ ...first, pendingRuntimeRequest: { id: "coalesced" } }));
+  // The 30s periodic tick is 25s after the first decision, before its +30s probe.
+  await stream.tick(12_999);
   assert.equal(f.frames.length, 1);
   await stream.tick(1);
   assert.deepEqual(f.frames.map(frame => [frame.requestId, frame.decision]), [["first", "accept"], ["coalesced", "accept"]]);
@@ -198,21 +201,62 @@ test("a confirmed manual decline schedules a fresh read and never replays that d
   assert.deepEqual(f.frames.map(frame => [frame.requestId, frame.decision]), [["declined", "decline"], ["later", "accept"]]);
 });
 
-test("waiting scan reads only waiting approval-required active lanes", async t => {
+test("the periodic scan reads an idle approval-required lane without sending a decision", async t => {
   const f = fixture(t);
   const stream = streamFixture(t, f);
-  stream.update({ ...hint(lanes[1]), pendingRuntimeRequest: null, status: "running", runtimeMode: "approval-required" }, 2);
+  const { id, projectId } = hint(lanes[1]);
+  const idle = { id, projectId, status: "idle", runtimeMode: "approval-required" };
+  f.responses.set(id, { thread: idle, runtimeRequests: [], turnItems: [] });
+  stream.update(idle, 2);
   stream.update({ ...hint(lanes[2]), pendingRuntimeRequest: null, status: "waiting", runtimeMode: "full-access" }, 3);
   await stream.tick(30_000);
-  assert.deepEqual(f.reads, []);
-  stream.update({ ...hint(lanes[1]), pendingRuntimeRequest: null, status: "waiting", runtimeMode: "approval-required" }, 4);
-  f.responses.set(lanes[1].thread, projection(hint(lanes[1], "new")));
-  await stream.tick(30_000);
-  assert.deepEqual(f.reads, [lanes[1].thread]);
-  assert.deepEqual(f.frames.map(frame => frame.requestId), ["new"]);
+  assert.deepEqual(f.reads, [id]);
+  assert.deepEqual(f.frames, []);
+  assert.deepEqual(f.audit(), []);
 });
 
-test("archive fences post-decision probes and a held waiting projection", async t => {
+test("periodic discovery rotates through more than 16 eligible lanes across two sweeps", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const candidates = Array.from({ length: 20 }, (_, index) => ({
+    id: "rotation-" + String(index).padStart(2, "0"), projectId: lanes[1].project,
+    status: "idle", runtimeMode: "approval-required",
+  }));
+  for (const [index, thread] of candidates.entries()) {
+    f.roles.push({ thread: thread.id, project: thread.projectId, role: "Worker" });
+    f.responses.set(thread.id, { thread, runtimeRequests: [], turnItems: [] });
+    stream.update(thread, index + 2);
+  }
+  await stream.tick(30_000);
+  assert.equal(f.reads.length, 16);
+  assert.equal(new Set(f.reads).size, 16);
+  await stream.tick(30_000);
+  assert.equal(f.reads.length, 32);
+  assert.deepEqual([...new Set(f.reads)].sort(), candidates.map(thread => thread.id));
+  assert.deepEqual(f.frames, []);
+});
+
+test("post-decision discovery runs at +2, +10, +30 and +60 seconds without replaying a card", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  // This fixture has no periodic-scan runtime mode, so only confirmed receipt timers can read it.
+  const worker = hint(lanes[1], "recorded");
+  f.responses.set(worker.id, projection(worker));
+  stream.update(worker, 2);
+  await settle();
+  assert.deepEqual(f.frames.map(frame => frame.requestId), ["recorded"]);
+  stream.update({ ...worker, pendingRuntimeRequest: null }, 3);
+  for (const [index, interval] of [2000, 8000, 20_000, 30_000].entries()) {
+    await stream.tick(interval - 1);
+    assert.equal(f.reads.length, index + 1);
+    await stream.tick(1);
+    assert.equal(f.reads.length, index + 2);
+  }
+  assert.deepEqual(f.frames.map(frame => frame.requestId), ["recorded"]);
+  assert.equal(f.audit().filter(row => row.outcome === "claimed").length, 1);
+});
+
+test("archive fences post-decision probes and a held periodic projection", async t => {
   const f = fixture(t);
   const stream = streamFixture(t, f);
   const worker = { ...hint(lanes[1]), status: "waiting", runtimeMode: "approval-required" };
@@ -232,6 +276,25 @@ test("archive fences post-decision probes and a held waiting projection", async 
   gate.resolve(projection(hint(lanes[1], "coalesced")));
   await settle();
   assert.equal(f.frames.length, 1);
+});
+
+test("a periodic read held across a runtime mode change cannot dispatch a decision", async t => {
+  const f = fixture(t);
+  const stream = streamFixture(t, f);
+  const card = { ...hint(lanes[1]), status: "running", runtimeMode: "approval-required" };
+  const shell = { ...card, pendingRuntimeRequest: null };
+  const held = Promise.withResolvers();
+  f.state.discoveryProjection = () => held.promise;
+  stream.update(shell, 2);
+  await stream.tick(30_000);
+  assert.deepEqual(f.reads, [card.id]);
+  stream.update({ ...shell, runtimeMode: "full-access" }, 3);
+  held.resolve(projection(card));
+  await settle();
+  assert.deepEqual(f.frames, []);
+  assert.deepEqual(f.audit(), []);
+  await stream.tick(30_000);
+  assert.deepEqual(f.reads, [card.id]);
 });
 
 test("an unavailable hint projection retries after two seconds and records one exact accept", async t => {
