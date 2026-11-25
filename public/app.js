@@ -201,7 +201,8 @@ function setPanel(key, open, hasFreshBootstrap = false) {
   if (key === "play") {
     if (!open) return panel.replaceChildren();
     if (!state?.desk.browserPlay) {
-      panel.replaceChildren(tag("p", "Browser Play is unavailable until its private runtime and game files are configured."));
+      panel.replaceChildren(tag("p", state?.desk.browserPlayError ??
+        "Browser Play is unavailable until its private runtime and game files are configured."));
     } else if (!panel.querySelector("iframe")) {
       const frame = tag("iframe");
       frame.setAttribute("title", "Pool of Radiance");

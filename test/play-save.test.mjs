@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { openPlaySaveStore, playSaveLimit } from "../lib/play-save.mjs";
+import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 
 const identity = "a".repeat(64);
 const snapshot = Buffer.from([0, 255, 13, 10, 42]);
@@ -157,6 +158,59 @@ test("paired owners share confirmed saves while unauthorized, stale, oversized a
     assert.deepEqual(Buffer.from(await confirmed.arrayBuffer()), replacement);
   } finally {
     child.kill("SIGTERM");
+    await exited;
+    await new Promise(resolve => upstream.close(resolve));
+  }
+});
+
+test("an unsafe quick-save directory disables Play while leaving the desk and owner bootstrap available", async t => {
+  const env = { environmentId: "fixture", orchestrationProtocolVersion: 2, capabilities: { issues: false } };
+  const upstream = http.createServer((req, res) => {
+    const replies = {
+      "/api/auth/session": { authenticated: true, permissions: ["access:write"] },
+      "/api/auth/websocket-ticket/rpc": { ticket: "fixture" },
+      "/.well-known/t3/environment": env,
+    };
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(replies[req.url] ?? {}));
+  });
+  installBoundWebSocket(upstream, () => ({ environment: env, settings: {},
+    shell: { snapshotSequence: 1, projects: [], threads: [] },
+  }));
+  const upstreamPort = await listen(upstream);
+  const reserve = http.createServer();
+  const port = await listen(reserve);
+  await new Promise(resolve => reserve.close(resolve));
+  const directory = scratch(t);
+  mkdirSync(join(directory, "play"), { mode: 0o700 });
+  chmodSync(join(directory, "play"), 0o755);
+  const origin = "http://127.0.0.1:" + port;
+  const child = spawn(process.execPath, ["server.mjs"], { env: {
+    ...process.env, PORT: String(port), DESK_DATA: directory, DESK_ORIGINS: "", DESK_PLAY_URL: "",
+    DESK_PLAY_SAVE_ID: identity, T3_URL: "http://127.0.0.1:" + upstreamPort,
+  }, stdio: "ignore" });
+  const exited = once(child, "exit");
+  try {
+    let ready;
+    const deadline = Date.now() + 15_000;
+    while (!ready && Date.now() < deadline && child.exitCode === null) {
+      try { ready = await fetch(origin + "/desk/", { signal: AbortSignal.timeout(1000) }); }
+      catch { await delay(50); }
+    }
+    assert.equal(ready?.status, 200);
+    assert.equal(ready.headers.get("cross-origin-embedder-policy"), null);
+    await ready.text();
+    const bootstrap = await fetch(origin + "/desk/api/bootstrap");
+    assert.equal(bootstrap.status, 200);
+    const { paired, desk } = await bootstrap.json();
+    assert.equal(paired, true);
+    assert.equal(desk.browserPlay, undefined);
+    assert.match(desk.browserPlayError, /quick-save storage is unavailable/);
+    assert.ok(!desk.browserPlayError.includes(directory));
+    assert.equal((await fetch(origin + "/desk/play/")).status, 404);
+    assert.equal((await fetch(origin + "/desk/api/play/save", { headers: { "X-Play-Identity": identity } })).status, 404);
+  } finally {
+    child.kill();
     await exited;
     await new Promise(resolve => upstream.close(resolve));
   }

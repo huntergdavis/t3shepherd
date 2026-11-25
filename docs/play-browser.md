@@ -25,3 +25,7 @@ The server checks the pinned file hashes before enabling the Play link. The opti
 2. Open the private codewheel, complete a lookup, close it with keyboard and verify emulator focus and key behavior without restarting the game. Import a copy of a retained DOS save and verify the scene. Preserve originals and document the browser core's DOS-file overlays before any long-term save-file migration.
 3. Quick Save at a distinctive scene and wait for confirmation. Reload, start, Quick Load and compare the scene and controls. Sign into the same desk separately on the second laptop and repeat Quick Load. Fail an upload before commit and verify both laptops can still restore the last committed save. Resolve a lost acknowledgement with a read before another save.
 4. Present launch, codewheel, retained-save, two-laptop and failure evidence to the owner. Keep private media, save data and screenshots out of public artifacts. After acceptance, the VP can deploy the exact accepted revision containing the panel replacement for #5. Rollback disables the candidate configuration and preserves `DESK_DATA/play` and the original files. The retired service need not run at any stage.
+
+## Disposable HTTP verification
+
+With the verified public release unpacked and `TMPDIR` directed outside the checkout, run `node scripts/verify-play-http.mjs /absolute/extracted/data`. It uses synthetic media bytes and a disposable auth server. It verifies the active owner endpoint, response methods, headers, and the exact source rewrites. It does not exercise actual DOS gameplay.
