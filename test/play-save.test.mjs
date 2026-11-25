@@ -21,6 +21,18 @@ function scratch(t) {
   return dir;
 }
 
+test("the quick-save connection uses a DELETE journal and EXTRA synchronization", t => {
+  let connection;
+  const store = openPlaySaveStore(scratch(t), identity, filename => {
+    connection = new DatabaseSync(filename);
+    return connection;
+  });
+  t.after(store.close);
+  assert.equal(connection.prepare("PRAGMA journal_mode").get().journal_mode, "delete");
+  assert.equal(connection.prepare("PRAGMA synchronous").get().synchronous, 3, "SQLite EXTRA");
+  assert.ok(store.save(null, snapshot));
+});
+
 test("a failed SQLite update preserves the durable bytes and version across reopen", t => {
   const directory = scratch(t);
   let store = openPlaySaveStore(directory, identity);
