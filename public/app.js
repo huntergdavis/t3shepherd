@@ -46,7 +46,7 @@ function renderCompactHost(host) {
   if (hostDetails && !hostDetails.hidden) {
     const grid = tag("div", "", "host-grid");
     grid.append(historyCard("CPU", host?.history, "cpu"), historyCard("Memory", host?.history, "memory"));
-    const disk = tag("p", host?.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on /" : "Disk metrics unavailable.");
+    const disk = tag("p", host?.disk ? bytes(host.disk.free) + " available of " + bytes(host.disk.total) + " on /" : "Disk metrics unavailable.");
     const temp = host?.temperature ? tag("p", host.temperature.celsius + " °C · " + host.temperature.sensor) : null;
     hostDetailMetrics.replaceChildren(tag("p", host?.name || "Host metrics unavailable."), grid, disk,
       ...(temp ? [temp] : []), hostMonitorBlock(host?.monitor, compactHostReceivedAt, compactHostReceivedWall));
@@ -2283,7 +2283,7 @@ function legacyProjectPanels(usageNodes) {
   const hostGrid = tag("div", "", "host-grid"), monitorSlot = tag("div");
   function updateHost(host) {
     const diskCard = tag("article", "", "metric-card");
-    diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " free of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
+    diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " available of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
     const tempCard = tag("article", "", "metric-card");
     tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + new Date(host.temperature.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
     hostGrid.replaceChildren(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"), diskCard, tempCard);
@@ -2472,7 +2472,7 @@ function projects(selected, target = content) {
       }
       diskPath.textContent = root || "Workspace path unavailable.";
       diskFree.textContent = p.workspaceDisk
-        ? bytes(p.workspaceDisk.free) + " free of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " +
+        ? bytes(p.workspaceDisk.free) + " available of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " +
           new Date(p.workspaceDisk.sampledAt).toLocaleTimeString()
         : "Filesystem space unavailable.";
       usage.textContent = workspaceUsageLabel(p.workspaceUsage);

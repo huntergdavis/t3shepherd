@@ -1090,7 +1090,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, archivedThreads = [], roleHistory, projectionFor } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1168,7 +1168,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     return Response.json({
       paired,
       env: { environmentId: captureBoundaryAtStart ? startingEnvironment : environmentId, orchestrationProtocolVersion: 2, capabilities: { issues: issuesEnabled?.() ?? Boolean(getWork) } },
-      desk: { roles, ...(roleHistory ? { roleHistory } : {}), host: { name: "fixture", load: 0, free: 1, total: 1, history, ...(hostMonitor ? { monitor: hostMonitor } : {}) },
+      desk: { roles, ...(roleHistory ? { roleHistory } : {}), host: { name: "fixture", load: 0, free: 1, total: 1, history, ...(disk ? { disk } : {}), ...(hostMonitor ? { monitor: hostMonitor } : {}) },
         ...(identities ? { identities: typeof identities === "function" ? identities() : identities, identitiesCheckedAt: "2026-11-21T12:00:00.000Z", identitiesError: null } : {}) },
       shell: {
         snapshotSequence: sequence,
@@ -3206,6 +3206,24 @@ test("Projects host charts report actual sampled values", async (t) => {
     "CPU, last 30 minutes. Latest 27.0 percent.",
     "Memory, last 30 minutes. Latest 61.0 percent.",
   ]);
+});
+
+test("the legacy Disk card labels the figure available, never free", async (t) => {
+  const view = await mountShellList(t, "#projects", undefined, {
+    disk: { free: 60 * 1024, total: 400 * 1024, sampledAt: Date.now() },
+  });
+  assert.match(view.text(), /60\.0 KiB available of 400\.0 KiB on \/ · sampled/);
+  assert.doesNotMatch(view.text(), /KiB free of/);
+});
+
+test("Host details label the disk figure available, never free", async (t) => {
+  const view = await laneMount(t, "#workspace/worker", {
+    disk: { free: 60 * 1024, total: 400 * 1024, sampledAt: Date.now() }, strip: true,
+  });
+  view.elements.get("#host-toggle").onclick(); // open the host details
+  const details = view.text(view.elements.get("#desk-host"));
+  assert.match(details, /60\.0 KiB available of 400\.0 KiB on \//);
+  assert.doesNotMatch(details, /KiB free of/);
 });
 
 test("Projects combines the owner sections in order and embeds existing question actions", async (t) => {
@@ -6862,7 +6880,7 @@ test("same project metadata update refreshes Memory aliases, workspace disk, and
   });
   assert.equal(repoLink("Repository knowledge").href, "https://github.com/second/new-repository#readme");
   assert.equal(repoLink("Open GitHub Issues").href, "https://github.com/second/new-repository/issues");
-  assert.match(v.text(panel), /\/workspace\/new-root.*1\.0 KiB free of 2\.0 KiB on workspace filesystem/);
+  assert.match(v.text(panel), /\/workspace\/new-root.*1\.0 KiB available of 2\.0 KiB on workspace filesystem/);
   assert.doesNotMatch(v.text(panel), /\/workspace\/fixture-root/);
   await findControl(panel, "Search").onclick();
   assert.deepEqual(requests, ["Renamed project", "new-root", "new-repository"]
