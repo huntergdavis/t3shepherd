@@ -340,13 +340,23 @@ main:has(> #workspace:not([hidden])) > #desk-upper {
 main:has(> #workspace:not([hidden])) > #desk-upper:has(:where(.desk-panel:not([hidden]), #content:not([hidden]))) {
   min-height: min(6rem, 20dvh);
 }
-main:has(> #workspace:not([hidden])) > #desk-upper:has(#desk-play > iframe) {
-  min-height: min(12rem, 25dvh);
+main:has(> #workspace:not([hidden])) > #desk-upper:has(#desk-play:not([hidden]) > iframe) {
+  --desk-play-pane-min: min(12rem, 25dvh);
+  --desk-context-band: min(6rem, 7dvh);
+  min-height: var(--desk-play-pane-min);
 }
 main:has(> #workspace:not([hidden])) > #desk-upper > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe) {
-  flex: 1 1 auto;
-  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  block-size: auto;
   max-block-size: none;
+}
+main:has(> #workspace:not([hidden])) > #desk-upper > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe) > .desk-panel:not(#desk-play) {
+  flex: 0 0 var(--desk-context-band);
+}
+main:has(> #workspace:not([hidden])) > #desk-upper #desk-play:has(> iframe) {
+  flex: 1 0 max(7.5rem, var(--desk-play-pane-min));
 }
 body:has(#workspace:not([hidden])) > main {
   /* A flex column does not stretch an item that has auto margins across it: main's own margin:auto would centre it at
@@ -372,6 +382,13 @@ main > #workspace:not([hidden]) {
   max-height: min(24rem, 46dvh);
   overflow: auto;
   overscroll-behavior: contain;
+}
+
+/* Keep context scrollable in small bands while Play gets the remaining space.
+   If the bands and game floor cannot fit, the upper region scrolls as a whole. */
+#desk-strip:not([hidden]) + main:has(> #workspace:not([hidden])) > #desk-upper:has(#desk-play:not([hidden]) > iframe) > #content:not([hidden]) {
+  flex: none;
+  max-height: var(--desk-context-band);
 }
 
 #desk-strip {
