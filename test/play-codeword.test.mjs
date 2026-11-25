@@ -62,7 +62,13 @@ test("only the live BIOS return and unique unit frame can use the table", () => 
   assert.equal(readCodewordState(heap).prompt, null, "an incomplete chain cannot establish uniqueness");
   word(last, 0xfffc);
   assert.equal(readCodewordState(heap).prompt, null, "an out-of-range continuation is incomplete");
+  word(last, last - stack);
+  const selfLinkMatches = Boolean(readCodewordState(heap).prompt);
+  word(last, last - stack - 0x40);
+  const backEdgeMatches = Boolean(readCodewordState(heap).prompt);
+  assert.deepEqual({ selfLinkMatches, backEdgeMatches }, { selfLinkMatches: false, backEdgeMatches: false });
   word(last, 0);
+  assert.equal(readCodewordState(heap).prompt?.index, 12, "frame 12 can end the chain with zero");
   word(stack + 0x1c2, 0x0302);
   assert.equal(readCodewordState(heap).prompt, null, "ambiguous live frame");
   word(stack + 0x1c2, 0);

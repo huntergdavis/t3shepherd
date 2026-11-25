@@ -47,10 +47,12 @@ export function readCodewordState(heap) {
         return state;
       unit = { segment, parent, saved };
     }
-    if (saved <= parent) {
+    if (saved === 0) {
       complete = true;
       break;
     }
+    // A nonzero parent must advance. Self-links and back edges can revisit frames.
+    if (saved <= parent) return state;
     preceding = { ret, segment };
     parent = saved;
   }
