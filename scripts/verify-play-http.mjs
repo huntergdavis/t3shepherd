@@ -52,8 +52,8 @@ try {
     try { desk = await request("/desk/", ""); } catch { await delay(50); }
   }
   assert.equal(desk?.status, 200);
-  assert.equal(desk.headers.get("cross-origin-opener-policy"), "same-origin");
-  assert.equal(desk.headers.get("cross-origin-embedder-policy"), "require-corp");
+  for (const name of ["document-isolation-policy", "cross-origin-opener-policy", "cross-origin-embedder-policy"])
+    assert.equal(desk.headers.get(name), null, name);
   await desk.text();
   const owner = path => request(path, "owner");
   for (const path of ["/desk/play/", "/desk/play/game.dosz", "/desk/play/codewheel.png", "/desk/play/data/loader.js"]) {
@@ -66,6 +66,11 @@ try {
     assert.equal((await head.arrayBuffer()).byteLength, 0);
     assert.equal(get.headers.get("cache-control"), "no-store");
     assert.equal(get.headers.get("cross-origin-resource-policy"), "same-origin");
+    assert.equal(get.headers.get("cross-origin-opener-policy"), "same-origin");
+    assert.equal(get.headers.get("cross-origin-embedder-policy"), "require-corp");
+    const isolation = path === "/desk/play/" ? "isolate-and-require-corp" : null;
+    assert.equal(get.headers.get("document-isolation-policy"), isolation);
+    assert.equal(head.headers.get("document-isolation-policy"), isolation);
     assert.equal((await get.arrayBuffer()).byteLength, Number(get.headers.get("content-length")));
   }
   const html = await owner("/desk/play/");
