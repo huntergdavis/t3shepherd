@@ -16,8 +16,7 @@ const source = new URL("../", import.meta.url);
 console.log("Tested checkout", execFileSync("git", ["rev-parse", "HEAD"], { cwd: source, encoding: "utf8" }).trim());
 const scratch = await mkdtemp(join(tmpdir(), "play-http-"));
 const media = Uint8Array.of(0x50, 0x4b, 0x03, 0x04, 0x00);
-const wheel = Buffer.from("89504e470d0a1a0a", "hex");
-const files = { game: join(scratch, "synthetic.dosz"), wheel: join(scratch, "synthetic.png") };
+const files = { game: join(scratch, "synthetic.dosz") };
 const upstream = http.createServer((req, res) => {
   const cookie = req.headers.cookie;
   res.setHeader("content-type", "application/json");
@@ -31,7 +30,6 @@ async function listen(server) {
 let child, exited;
 try {
   await writeFile(files.game, media, { mode: 0o600 });
-  await writeFile(files.wheel, wheel, { mode: 0o600 });
   const upstreamPort = await listen(upstream);
   const reserve = http.createServer();
   const port = await listen(reserve);
@@ -40,7 +38,7 @@ try {
   child = spawn(process.execPath, ["server.mjs"], { cwd: source, stdio: "ignore", env: {
     ...process.env, PORT: String(port), DESK_DATA: scratch, DESK_ORIGINS: "", DESK_PLAY_URL: "",
     T3_URL: "http://127.0.0.1:" + upstreamPort, DESK_PLAY_SAVE_ID: playRuntimeIdentity(media),
-    DESK_PLAY_RUNTIME_DIR: data, DESK_PLAY_MEDIA: files.game, DESK_PLAY_CODEWHEEL: files.wheel,
+    DESK_PLAY_RUNTIME_DIR: data, DESK_PLAY_MEDIA: files.game,
   } });
   exited = once(child, "exit");
   async function request(path, cookie, method = "GET") {
@@ -56,7 +54,7 @@ try {
     assert.equal(desk.headers.get(name), null, name);
   await desk.text();
   const owner = path => request(path, "owner");
-  for (const path of ["/desk/play/", "/desk/play/game.dosz", "/desk/play/codewheel.png", "/desk/play/data/loader.js"]) {
+  for (const path of ["/desk/play/", "/desk/play/game.dosz", "/desk/play/play-codeword.js", "/desk/play/data/loader.js"]) {
     assert.equal((await request(path, "")).status, 401);
     assert.equal((await request(path, "reader")).status, 403);
     const get = await owner(path), head = await request(path, "owner", "HEAD");
@@ -89,6 +87,7 @@ try {
   assert.ok(!frontend.includes("https://cdn.emulatorjs.org/stable/data/version.json"));
   assert.ok(frontend.includes('t==="7z"?"extract7z.js":t==="zip"?"extractzip.js":null'));
   assert.ok(frontend.includes("Unsupported Play archive type."));
+  assert.equal((await owner("/desk/play/codewheel.png")).status, 404);
   assert.equal((await owner("/desk/play/data/compression/libunrar.js")).status, 404);
   assert.equal((await request("/desk/play/", "owner", "POST")).status, 404);
   console.log("Enabled HTTP Play: auth, GET/HEAD, no-store, isolation, pinned rewrite and unsupported routes passed");

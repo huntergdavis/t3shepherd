@@ -1,13 +1,13 @@
+import { armCodewordAssist, readCodewordState } from "./play-codeword.js";
+
 const identity = document.querySelector('meta[name="play-identity"]').content;
 const save = document.querySelector("#save");
 const load = document.querySelector("#load");
-const lookup = document.querySelector("#lookup");
-const wheel = document.querySelector("#codewheel");
 const game = document.querySelector("#game");
 const status = document.querySelector("#status");
 const saveURL = "/desk/api/play/save";
 const headers = { "X-Play-Identity": identity };
-let version = undefined, manager, busy = false, resumeAfterLookup = false;
+let version, manager, busy = false, stopAssist;
 
 const focusGame = () => (window.EJS_emulator?.elements?.parent ?? game).focus();
 function updateControls() {
@@ -31,7 +31,7 @@ async function operation(work) {
   finally {
     busy = false;
     updateControls();
-    if (!wheel.open) focusGame();
+    focusGame();
   }
 }
 
@@ -60,7 +60,12 @@ save.addEventListener("click", () => void operation(async () => {
   status.textContent = "Quick save confirmed.";
 }));
 
-load.addEventListener("click", () => void operation(async () => {
+load.addEventListener("click", () => {
+  stopAssist?.();
+  void operation(loadSave);
+});
+
+async function loadSave() {
   status.textContent = "Fetching quick save…";
   const response = await fetch(saveURL, { headers, cache: "no-store" });
   if (response.status === 404) {
@@ -77,7 +82,7 @@ load.addEventListener("click", () => void operation(async () => {
   version = etag;
   // The pinned frontend's native load API exposes no reliable outcome.
   status.textContent = "Restore sent to the emulator. Check the game scene.";
-}));
+}
 
 const heldKeys = new Map();
 game.addEventListener("keydown", event => {
@@ -98,19 +103,32 @@ game.addEventListener("focusout", event => {
   if (!game.contains(event.relatedTarget)) releaseKeys();
 });
 
-lookup.addEventListener("click", () => {
-  releaseKeys();
-  const emulator = window.EJS_emulator;
-  resumeAfterLookup = Boolean(manager && !emulator.paused);
-  if (resumeAfterLookup) emulator.pause();
-  wheel.showModal();
+window.addEventListener("pagehide", () => stopAssist?.());
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) stopAssist?.();
 });
-document.querySelector("#close-wheel").addEventListener("click", () => wheel.close());
-wheel.addEventListener("close", () => {
-  if (resumeAfterLookup) window.EJS_emulator.play();
-  resumeAfterLookup = false;
-  focusGame();
-});
+window.addEventListener("keydown", event => {
+  if (event.isTrusted) stopAssist?.();
+}, true);
+
+function beginAssist(emulator) {
+  const core = new URL("./data/cores/dosbox_pure-thread-legacy-wasm.data", location.href).href;
+  if (stopAssist || document.hidden || !performance.getEntriesByName(core, "resource").length) return;
+  stopAssist = armCodewordAssist({
+    read: () => readCodewordState(manager.Module.HEAPU8),
+    canPress: () => !busy && !emulator.paused && document.hasFocus() &&
+      game.contains(document.activeElement) && !emulator.isPopupOpen() &&
+      emulator.settingsMenu.style.display === "none",
+    press(keyCode) {
+      const key = keyCode === 13 ? "Enter" : String.fromCharCode(keyCode).toLowerCase();
+      const code = keyCode === 13 ? key : "Key" + key.toUpperCase();
+      for (const type of ["keydown", "keyup"])
+        emulator.canvas.dispatchEvent(new KeyboardEvent(type, {
+          key, code, keyCode, which: keyCode, bubbles: true, cancelable: true,
+        }));
+    },
+  });
+}
 
 if (!crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
   status.textContent = "Play needs a desktop browser with Document Isolation Policy, such as Chrome 137 or later.";
@@ -127,7 +145,9 @@ if (!crossOriginIsolated || typeof SharedArrayBuffer !== "function") {
     EJS_Buttons: { saveState: false, loadState: false, cacheManager: false, netplay: false },
     EJS_ready: () => { status.textContent = "Press Start to play."; },
     EJS_onGameStart: async () => {
-      manager = window.EJS_emulator.gameManager;
+      const emulator = window.EJS_emulator;
+      manager = emulator.gameManager;
+      beginAssist(emulator);
       status.textContent = "Playing";
       try { await versionOnStart(); }
       catch { status.textContent = "Quick-save storage is unavailable. Try Quick Load to reconnect."; }

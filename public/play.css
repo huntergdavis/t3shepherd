@@ -5,6 +5,4 @@ header p { margin: 0; min-width: 12ch; }
 button, header > a { min-height: 2rem; font: inherit; }
 main { display: grid; place-items: center; background: #000; }
 #game { width: min(100%, 960px); height: min(75vh, 720px); }
-dialog { max-width: min(92vw, 56rem); max-height: 90vh; }
-dialog img { display: block; max-width: 100%; margin-top: .75rem; }
 :focus-visible { outline: 2px solid #9bd6ff; outline-offset: 2px; }
