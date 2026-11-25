@@ -75,8 +75,9 @@ is authenticated as; each caller sets its own role's `GH_TOKEN`.
 The closing-issue set of a merged PR is fixed on the first run for each (repo, PR, merge SHA) and recorded in
 `$DESK_DATA/status-labels/ledger.jsonl` (append-only, 0600, first row wins). Retries and replays of `merged` and
 `deployed` act only on that recorded set, so editing the PR body later neither strands nor adds an issue. The PR must
-be merged, and its merge commit must equal the receipt's `mergeSha` when one is given, before the set is recorded or
-any issue is written; an unreadable or unwritable ledger refuses before any write.
+be merged, and its merge commit must equal the receipt's `mergeSha` when one is given, and every candidate issue must
+exist in the repo, before the set is recorded or any issue is written (a typo such as `Closes #999` refuses without
+freezing anything, so a corrected description succeeds; a concurrent winner's set is validated before use); an unreadable or unwritable ledger refuses before any write.
 
 Every item a hook acts on is read first and must positively identify itself (`number` and `html_url` naming this
 project's repo); a foreign, missing or mismatched response is refused (`CrossProjectError`) before any write.

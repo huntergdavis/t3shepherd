@@ -323,6 +323,45 @@ describe("deployed (deploy tool)", () => {
     assert.equal(writes(fresh).length, 0);
   });
 
+  test("a nonexistent closing issue (#999) refuses without freezing the set; the corrected description then succeeds (merged)", async () => {
+    const state = freshState();
+    Object.assign(state.repos[T3S].pulls[0], { state: "closed", merged: true, merge_commit_sha: sha("1"), body: "Closes #1 and closes #999", labels: [{ name: "in-review" }] });
+    const path = join(dir, "ledger-999-merged.jsonl");
+    const { labels } = make("t3shepherd", state, { syncBoard: false, ledgerPath: path });
+    await assert.rejects(labels.merged({ pr: 10 }), { code: "closing-issue-invalid" });
+    assert.equal(writes(state).length, 0);
+    assert.throws(() => readFileSync(path), { code: "ENOENT" }, "nothing was recorded");
+    state.repos[T3S].pulls[0].body = "Closes #1";
+    const ok = await labels.merged({ pr: 10 });
+    assert.equal(ok.ledger[0].recorded, true);
+    assert.deepEqual(names(issueOf(state, T3S, 1)), ["ready-to-deploy"]);
+    assert.deepEqual(names(state.repos[T3S].pulls[0]), ["ready-to-deploy"]);
+    assert.deepEqual(readFileSync(path, "utf8").trim().split("\n").map(l => JSON.parse(l).issues), [[1]]);
+  });
+
+  test("a nonexistent closing issue (#999) refuses without freezing the set; the corrected description then succeeds (deployed)", async () => {
+    const state = readyState();
+    state.repos[T3S].pulls.find(p => p.number === 10).body = "Closes #1, closes #999";
+    const path = join(dir, "ledger-999-deployed.jsonl");
+    const { labels } = make("t3shepherd", state, { syncBoard: false, ledgerPath: path });
+    await assert.rejects(labels.deployed({ sha: sha("9") }), { code: "closing-issue-invalid" });
+    assert.equal(writes(state).length, 0);
+    assert.throws(() => readFileSync(path), { code: "ENOENT" });
+    state.repos[T3S].pulls.find(p => p.number === 10).body = "Closes #1";
+    await labels.deployed({ sha: sha("9") });
+    assert.equal(issueOf(state, T3S, 1).state, "closed");
+    assert.deepEqual(names(state.repos[T3S].pulls.find(p => p.number === 10)), ["deployed"]);
+  });
+
+  test("a recorded set that another run won with an unreadable issue is revalidated and refused before any write", async () => {
+    const state = readyState();
+    const path = join(dir, "ledger-winner.jsonl");
+    writeFileSync(path, `${JSON.stringify({ key: `${T3S}#10@${sha("1")}`, issues: [1, 999] })}\n`, { mode: 0o600 });
+    const { labels } = make("t3shepherd", state, { syncBoard: false, ledgerPath: path });
+    await assert.rejects(labels.deployed({ sha: sha("9") }), /404|not-found|failed/);
+    assert.equal(writes(state).length, 0);
+  });
+
   test("an unmerged PR or a receipt for another merge commit is refused before the ledger or any issue write", async () => {
     const state = freshState();
     const path = join(dir, "ledger-refused.jsonl");
