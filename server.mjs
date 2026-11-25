@@ -21,6 +21,7 @@ import { createPlayRuntime } from "./lib/play-runtime.mjs";
 import { createHostMonitor } from "./lib/host-monitor.mjs";
 import { createTmpConsumers } from "./lib/tmp-consumers.mjs";
 import { prepareRoleHistory } from "./lib/role-history.mjs";
+import { collectDecisions, readOptIn } from "./lib/decisions.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -347,6 +348,19 @@ async function api(req, res, route) {
       env: environment,
       shell,
     });
+  }
+  // Read-only Decisions view (#76): committed docs/decisions of the projects the owner opted in. Owner session only (the gate
+  // above); the opt-in list is a file the owner edits, never written here; nothing is inferred or backfilled.
+  if (route === "decisions" && req.method === "GET") {
+    const environment = await descriptor(true);
+    const optIn = readOptIn(path.join(dir, "decisions-optin.json"));
+    const { shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId);
+    if ((await descriptor(true)).environmentId !== environment.environmentId)
+      fail(503, "T3 environment changed during the decisions read. Retry.");
+    if (!Array.isArray(shell?.projects)) fail(503, "T3 project identities are unavailable.");
+    res.setHeader("cache-control", "no-store");
+    return json(res, await collectDecisions({ environmentId: environment.environmentId, projects: shell.projects,
+      optInEntries: optIn.entries, optInError: optIn.error }));
   }
   if (
     req.method !== "POST" ||

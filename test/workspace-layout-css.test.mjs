@@ -38,3 +38,7 @@ test("no fixed viewport offset sizes the workspace iframe, and an empty notice t
   assert.doesNotMatch(css, /@media[^{]*\{[^@]*\n\s*iframe\s*\{[^}]*calc\(100dvh/, "no per-breakpoint viewport offset on iframes");
   assert.match(rule("#notice:empty"), /display:\s*none/);
 });
+
+test("decision records keep their whitespace: the raw record style is pre-wrap", () => {
+  assert.match(rule(".decision-raw"), /white-space:\s*pre-wrap/);
+});
