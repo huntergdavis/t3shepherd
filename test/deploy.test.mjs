@@ -10,7 +10,7 @@ const script = path.resolve("scripts/deploy.sh");
 
 // A sandbox with a git repo (A <- B on origin/main, C off main), a releases folder,
 // unit files, and stub gh/systemctl/journalctl/curl/ps on PATH driven by files in state/.
-function sandbox(t) {
+function sandbox(t, { statusHook = null } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "t3-deploy-test-"));
   t.after(() => {
     spawnSync("chmod", ["-R", "u+w", root]);
@@ -29,7 +29,13 @@ function sandbox(t) {
     git("commit", "-q", "-m", body);
     return git("rev-parse", "HEAD");
   };
-  const A = commit("export const v = 1;\n"), B = commit("export const v = 2;\n");
+  const A = commit("export const v = 1;\n");
+  if (statusHook !== null) {
+    mkdirSync(path.join(repo, "scripts"), { recursive: true });
+    writeFileSync(path.join(repo, "scripts", "status-label.mjs"),
+      `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(path.join(root, "status-hook.log"))}, process.argv.slice(2).join(" ") + "\\n");\nprocess.exit(${statusHook});\n`);
+  }
+  const B = commit("export const v = 2;\n");
   git("update-ref", "refs/remotes/origin/main", B);
   git("checkout", "-q", "-b", "side", A);
   const C = commit("export const v = 3;\n");
@@ -225,4 +231,36 @@ test("without an InvocationID the watcher's readiness is not trusted", (t) => {
   const r = s.run("watcher", s.B);
   assert.equal(r.status, 1);
   assert.equal(s.unitDir("t3shepherd-approval-watcher.service"), s.prevA);
+});
+
+test("a deploy marks its issues deployed through the release's status-label hook", (t) => {
+  const s = sandbox(t, { statusHook: 0 });
+  const r = s.run("desk", s.B, "--issue", "42");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const log = readFileSync(path.join(path.dirname(s.releases), "status-hook.log"), "utf8");
+  assert.match(log, new RegExp(`^deployed --project t3shepherd --sha ${s.B} --issue 42$`, "m"));
+});
+
+test("a failing status-label hook warns but never undoes a verified deploy", (t) => {
+  const s = sandbox(t, { statusHook: 1 });
+  const r = s.run("desk", s.B);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /status labels were not updated/);
+  assert.equal(readlinkSync(s.current), s.releaseB);
+});
+
+test("the status-label hook is skipped when the GitHub repository is overridden", (t) => {
+  const s = sandbox(t, { statusHook: 0 });
+  const r = spawnSync("bash", [script, "desk", s.B, "--issue", "42"],
+    { env: { ...s.env, T3_DEPLOY_GH_REPO: "fixture/test-fork" }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /status labels skipped/);
+  assert.equal(existsSync(path.join(path.dirname(s.releases), "status-hook.log")), false);
+});
+
+test("the retry guidance for a failed hook keeps the issue number", (t) => {
+  const s = sandbox(t, { statusHook: 1 });
+  const r = s.run("desk", s.B, "--issue", "42");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /status-label\.mjs deployed --project t3shepherd --sha [0-9a-f]{40} --issue 42/);
 });

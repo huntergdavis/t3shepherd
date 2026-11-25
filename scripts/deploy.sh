@@ -228,4 +228,14 @@ if [[ -n $ISSUE ]]; then
   gh issue comment "$ISSUE" -R "$GH_REPO" -b "Deployed with scripts/deploy.sh: $LINE" >/dev/null ||
     say "warning: the deploy succeeded but commenting on issue #$ISSUE failed"
 fi
+# Status labels (#130): best effort; a hook failure never undoes a verified deploy.
+# The hook only knows the canonical t3shepherd project, so it runs only for that repository.
+if [[ -f $DIR/scripts/status-label.mjs ]]; then
+  if [[ $GH_REPO != huntergdavis/t3shepherd ]]; then
+    say "note: status labels skipped because T3_DEPLOY_GH_REPO=$GH_REPO is not huntergdavis/t3shepherd"
+  else
+    node --no-warnings "$DIR/scripts/status-label.mjs" deployed --project t3shepherd --sha "$SHA" ${ISSUE:+--issue "$ISSUE"} >/dev/null ||
+      say "warning: the deploy succeeded but the status labels were not updated; rerun: node scripts/status-label.mjs deployed --project t3shepherd --sha $SHA${ISSUE:+ --issue $ISSUE}"
+  fi
+fi
 say "$LINE"
