@@ -25,6 +25,7 @@ test("committed records are read from HEAD, newest first, with the commit and br
   const result = await readProjectDecisions(dir);
   assert.equal(result.status, "ok");
   assert.equal(result.branch, "main");
+  assert.equal(result.branchState, "branch");
   assert.match(result.commit, /^[0-9a-f]{40}$/);
   assert.deepEqual(result.records.map((r) => r.file), ["2026-11-24-second.md", "2026-11-20-first.md"]);
   const [second] = result.records;
@@ -98,6 +99,7 @@ test("a repository with no commits says so; a detached HEAD has no branch", asyn
   const result = await readProjectDecisions(dir);
   assert.equal(result.status, "ok");
   assert.equal(result.branch, null);
+  assert.equal(result.branchState, "detached");
 });
 
 test("the list is capped and says it was truncated", async (t) => {
@@ -142,32 +144,71 @@ test("the tree is listed and read by the resolved commit, never by the moving na
   assert.ok(!tree.includes("HEAD"), "and not HEAD");
 });
 
-test("when HEAD moves during the read the result is a consistent snapshot of the newer commit, with its own branch and sha", async (t) => {
+// BLOCKER 1 (broker #41): a branch is displayed only with a coherent, verified ref/sha attribution; never guessed.
+test("a branch is shown with the sha its own ref resolves to, and a detached HEAD says so", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-x.md", record("X"));
+  commit(dir);
+  const result = await readProjectDecisions(dir);
+  assert.equal(result.branchState, "branch");
+  assert.equal(result.branch, "main");
+  assert.equal(result.commit, sh(dir, "rev-parse", "refs/heads/main").trim(), "the sha is that branch's own tip");
+  sh(dir, "checkout", "-q", "--detach");
+  const detached = await readProjectDecisions(dir);
+  assert.deepEqual([detached.branchState, detached.branch], ["detached", null]);
+});
+
+test("the reviewer's torn probe: HEAD switching branch between the two samples never produces a branch/sha pair that did not exist", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-old.md", record("Old"));
+  commit(dir, "old");
+  const main = sh(dir, "rev-parse", "HEAD").trim();
+  sh(dir, "checkout", "-q", "-b", "other");
+  write(dir, "2026-11-24-new.md", record("New"));
+  commit(dir, "new");
+  const other = sh(dir, "rev-parse", "HEAD").trim();
+  sh(dir, "checkout", "-q", "main");
+  // The probe's switches: HEAD is moved back to main before each commit lookup and to other before each symbolic-ref.
+  const result = await readProjectDecisions(dir, { git: async (root, args, options) => {
+    if (args[0] === "rev-parse" && args.at(-1) === "HEAD^{commit}") sh(dir, "checkout", "-q", "main");
+    if (args[0] === "symbolic-ref") sh(dir, "checkout", "-q", "other");
+    return runGit(root, args, options);
+  } });
+  assert.equal(result.status, "ok");
+  const attributed = result.branchState === "branch";
+  assert.ok(!(result.branch === "other" && result.commit === main), "never branch other with main's sha");
+  assert.ok(!(result.branch === "main" && result.commit === other), "never branch main with other's sha");
+  if (attributed) assert.equal(result.commit, sh(dir, "rev-parse", "refs/heads/" + result.branch).trim(), "an attributed pair is the ref's own tip");
+  assert.deepEqual(result.records.map((r) => r.title), result.commit === other ? ["New", "Old"] : ["Old"], "and the records are those of the reported commit");
+});
+
+test("a branch that cannot be verified after the read is shown as unknown, with the records of the commit that was read", async (t) => {
   const dir = repo(t);
   write(dir, "2026-11-20-old.md", record("Old"));
   commit(dir, "first");
+  const old = sh(dir, "rev-parse", "HEAD").trim();
   let moved = false;
-  const git = async (root, args, options) => {
-    if (args[0] === "ls-tree" && !moved) { // another commit and a branch switch land while the read is in flight
+  const result = await readProjectDecisions(dir, { git: async (root, args, options) => {
+    if (args[0] === "ls-tree" && !moved) { // a new commit and a branch switch land while the read is in flight
       moved = true;
       write(dir, "2026-11-24-newer.md", record("Newer"));
       commit(dir, "second");
       sh(dir, "checkout", "-q", "-b", "other");
     }
     return runGit(root, args, options);
-  };
-  const result = await readProjectDecisions(dir, { git });
+  } });
   assert.equal(result.status, "ok");
-  assert.equal(result.branch, "other", "the branch is the one HEAD is on for the commit that was read");
-  assert.equal(result.commit, sh(dir, "rev-parse", "HEAD").trim());
-  assert.deepEqual(result.records.map((r) => r.title), ["Newer", "Old"], "the records belong to the reported commit");
-  // And a HEAD that never settles is reported, not guessed.
+  assert.deepEqual([result.branchState, result.branch], ["unknown", null], "branch: unknown, never main and never other");
+  assert.equal(result.commit, old, "the commit is the one that was read");
+  assert.deepEqual(result.records.map((r) => r.title), ["Old"], "and the records are that commit's");
+  // A ref that keeps moving under the read is unknown too, never guessed.
   let n = 0;
-  const unsettled = await readProjectDecisions(dir, { git: async (root, args, options) => {
+  const churn = await readProjectDecisions(dir, { git: async (root, args, options) => {
     if (args[0] === "ls-tree") { write(dir, `2026-12-${String(10 + ++n)}-moving.md`, record("Moving " + n)); commit(dir, "move " + n); }
     return runGit(root, args, options);
   } });
-  assert.equal(unsettled.status, "unreadable");
+  assert.equal(churn.branchState, "unknown");
+  assert.equal(churn.branch, null);
 });
 
 test("the byte budget keeps the newest records that fit and says it truncated, instead of failing the whole read", async (t) => {
@@ -192,6 +233,35 @@ test("an owner's answer is shown whole: no clipping of long values, many fields,
   assert.equal(parsed.fields.length, 41, "no field is dropped");
   const loose = "prose ".repeat(5000);
   assert.equal(parseRecord(loose, "docs/decisions/2026-11-23-loose.md").text, loose);
+});
+
+// BLOCKER 2 (broker #41): the owner's multiline answers keep their paragraphs and indentation.
+test("a multiline verbatim answer keeps its blank lines and indentation, the reviewer's probe", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-24-answer.md", "# Decision\n- Answer (verbatim): First paragraph.\n  \n  Second paragraph.\n    An indented line.\n- Scope: synthetic\n");
+  commit(dir);
+  const [rec] = (await readProjectDecisions(dir)).records;
+  assert.equal(rec.fields[0].value, "First paragraph.\n\nSecond paragraph.\n  An indented line.");
+  assert.equal(rec.fields[1].value, "synthetic");
+  assert.equal(rec.text, null);
+});
+
+test("parseRecord keeps paragraph breaks, deeper indentation, several blank lines, and drops only the list indent", () => {
+  const parsed = parseRecord("# T\n\n- Answer: line one\n\n  para two\n\n\n    deep\n      deeper\n  back\n- Next: x\n", "docs/decisions/2026-11-23-t.md");
+  assert.equal(parsed.fields[0].value, "line one\n\npara two\n\n\n  deep\n    deeper\nback");
+  assert.equal(parsed.fields[1].value, "x");
+  // Blank lines after the last continuation belong to nobody and are not added to the value.
+  assert.equal(parseRecord("# T\n- A: x\n  y\n\n\n- B: z\n", "docs/decisions/2026-11-23-t.md").fields[0].value, "x\ny");
+  // A value's first line keeps what follows the colon, apart from the single space after it.
+  assert.equal(parseRecord("# T\n- A:   spaced\n", "docs/decisions/2026-11-23-t.md").fields[0].value, "  spaced");
+});
+
+test("prose around the fields is kept, not dropped", () => {
+  const parsed = parseRecord("# T\n\nIntro paragraph.\n\n- State: active\n- Answer: yes\n\nA closing note\n\n  indented note line\n", "docs/decisions/2026-11-23-t.md");
+  assert.equal(parsed.fields.length, 2);
+  // The two blank lines are the ones around the removed field block, kept as they were.
+  assert.equal(parsed.text, "Intro paragraph.\n\n\nA closing note\n\n  indented note line");
+  assert.equal(parseRecord("# T\n\n- State: active\n", "docs/decisions/2026-11-23-t.md").text, null, "nothing left over means no text");
 });
 
 test("git never fetches: the lazy-fetch switches are set, and a missing object fails the read closed", async (t) => {

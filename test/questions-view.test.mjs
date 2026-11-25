@@ -9210,7 +9210,7 @@ test("Questions audit reads an old archived thread that still holds a pending re
 const decisionRecord = (over = {}) => ({ file: "2026-11-24-example.md", date: "2026-11-24", title: "Example decision", state: "active",
   fields: [{ label: "Project", value: "demo" }, { label: "Decided by", value: "owner, 2026-11-24" }, { label: "Answer (verbatim)", value: "\"Yes, do it\"" }], text: null, ...over });
 const decisionsResponse = (projects, extra = {}) => Response.json({ environmentId: "fixture", optInError: null, projects, unknownOptIns: [], ...extra });
-const optedProject = { id: "project", title: "Fixture project", optedIn: true, status: "ok", branch: "main", commit: "abcdef0123456789abcdef0123456789abcdef01", records: [
+const optedProject = { id: "project", title: "Fixture project", optedIn: true, status: "ok", branch: "main", branchState: "branch", commit: "abcdef0123456789abcdef0123456789abcdef01", records: [
   decisionRecord(), decisionRecord({ file: "2026-11-20-old.md", date: "2026-11-20", title: "Old decision", state: "superseded", fields: [{ label: "Answer (verbatim)", value: "\"No\"" }] }),
   decisionRecord({ file: "2026-11-19-loose.md", date: "2026-11-19", title: "loose", state: "unspecified", fields: [], text: "Free text with no shape." })], skipped: 2, truncated: false };
 
@@ -9245,6 +9245,28 @@ test("Decisions: a link beside Memory opens a standalone read-only view of the o
   assert.deepEqual(view.nav.querySelectorAll("a").map((a) => a.href), ["#projects", "#workspace", "#play"], "no navigation tab was added");
   assert.deepEqual(view.nav.querySelectorAll("a").filter((a) => a["aria-current"] === "page").map((a) => a.href), ["#projects"]);
   assert.ok(calls.length >= 1 && calls.every((method) => method === "GET"), "only GET reads: " + calls.join(","));
+});
+
+test("Decisions: a branch is named only when verified; otherwise it says branch: unknown or detached HEAD", async (t) => {
+  const mk = (id, branchState, branch) => ({ ...optedProject, id, title: "P " + id, branch, branchState, records: [], skipped: 0 });
+  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse([mk("a", "branch", "feature/x"), mk("b", "unknown", null), mk("c", "detached", null)]) });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /branch feature\/x at abcdef0/);
+  assert.match(text, /branch: unknown at abcdef0/);
+  assert.match(text, /detached HEAD at abcdef0/);
+  assert.equal((text.match(/branch main/g) || []).length, 0, "nothing is guessed");
+});
+
+test("Decisions: a multiline answer is shown as written, with its blank lines and indentation, pre-wrapped", async (t) => {
+  const answer = "\"First paragraph.\n\nSecond paragraph.\n  An indented line.\"";
+  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse([{ ...optedProject, records: [
+    decisionRecord({ fields: [{ label: "Answer (verbatim)", value: answer }, { label: "Scope", value: "all" }], text: "Free text\n\n  kept" })] }]) });
+  await settle(); await settle();
+  const fields = view.content.querySelectorAll("p").filter((p) => /decision-field/.test(p.className));
+  assert.deepEqual(fields.map((p) => p.textContent), ["Answer (verbatim): " + answer, "Scope: all"], "the text is exactly the value, newlines and spaces intact");
+  assert.ok(fields.every((p) => /\bdecision-field\b/.test(p.className)), "styled to keep whitespace");
+  assert.equal(view.content.querySelectorAll("pre").map((p) => p.textContent)[0], "Free text\n\n  kept", "leftover text is shown whole too");
 });
 
 test("Decisions: every non-ok status, an unusable opt-in file and unknown opt-ins are stated, never shown as empty success", async (t) => {

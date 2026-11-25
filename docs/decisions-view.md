@@ -12,15 +12,20 @@ A read-only desk page, reached from the **Decisions** link beside Memory and Que
 - **Regular, correctly named, small files only:** `docs/decisions/YYYY-MM-DD-slug.md`, mode 100644, at most 64 KiB each,
   newest 500 and at most 8 MiB in all; when a budget is reached the newest records that fit are shown and the page says it is
   truncated. Symlinks, executables, nested folders and oddly named files are skipped and counted, never followed.
-- **One consistent snapshot.** The branch and commit are read together, the tree is listed and read by that resolved commit
-  (not by the moving name `HEAD`), and the read is repeated if `HEAD` moved meanwhile; the page shows that branch and short SHA.
+- **One consistent snapshot, and no guessed branch.** The commit is resolved once (from the branch's own ref when `HEAD` is on a
+  branch) and the tree is listed and read by that commit, never by the moving name `HEAD`. The page names a branch only when
+  the same ref still resolves to the same commit after the read and `HEAD` is still on it; otherwise it says `branch: unknown`
+  (or `detached HEAD`), always with the short SHA that was actually read.
 - **Git never fetches.** Lazy fetching is disabled (git 2.44 or newer), so an object missing from a partial clone makes the
   project's read fail closed ("could not be read") instead of reaching a remote; a damaged object does the same.
 - **The project's own repository only.** The project folder (from T3) must itself be the top of a git repository; a
   project inside a larger repository, or not a repository, is reported and nothing is read.
 - A record is shown as its title, date, state (`active`, `superseded`, `withdrawn`, else `unspecified`) and its
   `- Label: value` fields (question, owner's verbatim answer, scope, source, ...), **whole and unclipped** (a record is
-  already capped at 64 KiB). A file that does not follow the shape is shown whole as text, never dropped.
+  already capped at 64 KiB), with their line breaks, blank lines and indentation as written (only the two-space list
+  indent of a continuation line is removed; the page shows them pre-wrapped). Lines that are not part of a field are
+  kept and shown as text, and a file that does not follow the shape is shown whole; nothing is dropped. Line endings are
+  normalised to `\n`.
 
 ## Opt-in is explicit and is not this feature
 

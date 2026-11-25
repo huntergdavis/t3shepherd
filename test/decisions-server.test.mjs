@@ -74,6 +74,7 @@ test("Decisions: owner session only; opted-in projects show their committed reco
   assert.equal(opted.status, "ok");
   assert.deepEqual(opted.records.map((r) => r.title), ["Newer decision", "Older decision"]);
   assert.equal(opted.branch, "main");
+  assert.equal(opted.branchState, "branch");
   assert.deepEqual(Object.keys(other).sort(), ["id", "optedIn", "title"], "a project that is not opted in carries no repository data at all");
   assert.ok(!JSON.stringify(body).includes("PRIVATE-ANSWER"), "its records are never read");
   assert.deepEqual(body.unknownOptIns, ["p9"], "an opt-in naming no live project is reported, not silently dropped");

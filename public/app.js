@@ -3257,7 +3257,8 @@ async function decisionsView(generation) {
       return section;
     }
     section.append(tag("p", project.records.length + " committed record" + (project.records.length === 1 ? "" : "s")
-      + " · " + (project.branch ? "branch " + project.branch : "detached HEAD") + " at " + String(project.commit).slice(0, 7)
+      + " · " + (project.branchState === "branch" ? "branch " + project.branch : project.branchState === "detached" ? "detached HEAD" : "branch: unknown")
+      + " at " + String(project.commit).slice(0, 7)
       + (project.truncated ? " · only the newest " + project.records.length + " are shown" : "")
       + (project.skipped ? " · " + project.skipped + " file" + (project.skipped === 1 ? "" : "s") + " skipped (not a regular, correctly named, small record)" : ""), "meta"));
     for (const record of project.records) {
@@ -3266,7 +3267,8 @@ async function decisionsView(generation) {
       item.append(
         tag("h3", record.title),
         tag("p", when(record.date) + " · " + record.state + " · " + record.file, "meta"),
-        ...record.fields.map((field) => tag("p", field.label + ": " + field.value)),
+        // Whole and as written: line breaks, blank lines and indentation survive (textContent, pre-wrap in CSS).
+        ...record.fields.map((field) => tag("p", field.label + ": " + field.value, "decision-field")),
         ...(record.text ? [tag("pre", record.text)] : []),
       );
       section.append(item);
