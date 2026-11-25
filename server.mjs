@@ -16,6 +16,7 @@ import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/nativ
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 import { createPlayStatus } from "./play-status.mjs";
+import { openPlaySaveStore, playSaveRoute } from "./lib/play-save.mjs";
 import { createHostMonitor } from "./lib/host-monitor.mjs";
 import { createTmpConsumers } from "./lib/tmp-consumers.mjs";
 import { prepareRoleHistory } from "./lib/role-history.mjs";
@@ -213,23 +214,38 @@ const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || 
 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
 
+async function deskSession(headers) {
+  const auth = await fetch(new URL("/api/auth/session", t3), {
+    headers,
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!auth.ok) fail(503, "T3 sign-in is unavailable.");
+  return auth.json();
+}
+
+function requireDeskOwner(session) {
+  if (!session.authenticated) fail(401, "Pair this browser with T3.");
+  if (!(session.permissions || []).includes("access:write"))
+    fail(403, "An owner desk session is required.");
+}
+
+const playSaveIdentity = process.env.DESK_PLAY_SAVE_ID;
+const playSaveStore = playSaveIdentity ? openPlaySaveStore(dir, playSaveIdentity) : null;
+const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStore, origins,
+  confirmOwner: async headers => requireDeskOwner(await deskSession(headers)),
+});
+
 async function api(req, res, route) {
   // Reserve ordering before authentication or request-body reads can suspend.
   // Reserving does not publish an environment; only authenticated results do.
   const observation = route === "bootstrap" ? ++observationSerial : null;
   const sessionHeaders = { cookie: req.headers.cookie || "" };
-  const auth = await fetch(new URL("/api/auth/session", t3), {
-    headers: sessionHeaders,
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!auth.ok) fail(503, "T3 sign-in is unavailable.");
-  const session = await auth.json();
+  const session = await deskSession(sessionHeaders);
   if (!session.authenticated && route === "bootstrap")
     return json(res, { paired: false });
-  if (!session.authenticated) fail(401, "Pair this browser with T3.");
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
-  if (!(session.permissions || []).includes("access:write"))
-    fail(403, "An owner desk session is required.");
+  requireDeskOwner(session);
+  if (route === "play/save") return await playSave(req, res, sessionHeaders);
   if (route === "opencode-go-usage" && req.method === "GET") {
     const { environmentId } = await descriptor(true);
     const usage = await openCodeGoUsage();
@@ -682,7 +698,10 @@ server.on("upgrade", (req, socket, head) => {
     return socket.destroy();
   proxyUpgrade(req, socket, head, t3);
 });
-server.on("close", () => tmpConsumers.stop());
+server.on("close", () => {
+  tmpConsumers.stop();
+  playSaveStore?.close();
+});
 server.listen(port, "127.0.0.1", () => {
   void playStatus.refresh();
   tmpConsumers.start();
