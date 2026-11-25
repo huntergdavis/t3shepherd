@@ -39,6 +39,6 @@ test("no fixed viewport offset sizes the workspace iframe, and an empty notice t
   assert.match(rule("#notice:empty"), /display:\s*none/);
 });
 
-test("decision records keep their whitespace: the field style is pre-wrap", () => {
-  assert.match(rule(".decision-field"), /white-space:\s*pre-wrap/);
+test("decision records keep their whitespace: the raw record style is pre-wrap", () => {
+  assert.match(rule(".decision-raw"), /white-space:\s*pre-wrap/);
 });

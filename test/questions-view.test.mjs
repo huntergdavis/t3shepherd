@@ -9218,12 +9218,13 @@ test("Questions audit reads an old archived thread that still holds a pending re
 });
 
 // --- Decisions view (issue #76): read-only, opted-in projects' committed records ---
+const sha = "abcdef0123456789abcdef0123456789abcdef01";
 const decisionRecord = (over = {}) => ({ file: "2026-11-24-example.md", date: "2026-11-24", title: "Example decision", state: "active",
-  fields: [{ label: "Project", value: "demo" }, { label: "Decided by", value: "owner, 2026-11-24" }, { label: "Answer (verbatim)", value: "\"Yes, do it\"" }], text: null, ...over });
+  raw: "# Example decision\n\n- Project: demo\n- Decided by: owner, 2026-11-24\n- Answer (verbatim): \"Yes, do it\"\n", ...over });
 const decisionsResponse = (projects, extra = {}) => Response.json({ environmentId: "fixture", optInError: null, projects, unknownOptIns: [], ...extra });
-const optedProject = { id: "project", title: "Fixture project", optedIn: true, status: "ok", branch: "main", branchState: "branch", commit: "abcdef0123456789abcdef0123456789abcdef01", records: [
-  decisionRecord(), decisionRecord({ file: "2026-11-20-old.md", date: "2026-11-20", title: "Old decision", state: "superseded", fields: [{ label: "Answer (verbatim)", value: "\"No\"" }] }),
-  decisionRecord({ file: "2026-11-19-loose.md", date: "2026-11-19", title: "loose", state: "unspecified", fields: [], text: "Free text with no shape." })], skipped: 2, truncated: false };
+const optedProject = { id: "project", title: "Fixture project", optedIn: true, status: "ok", commit: sha, records: [
+  decisionRecord(), decisionRecord({ file: "2026-11-20-old.md", date: "2026-11-20", title: "Old decision", state: "superseded", raw: "# Old decision\n- Answer (verbatim): \"No\"\n" }),
+  decisionRecord({ file: "2026-11-19-loose.md", date: "2026-11-19", title: "loose", state: "unspecified", raw: "Free text with no shape." })], skipped: 2, truncated: false };
 
 test("Decisions: a link beside Memory opens a standalone read-only view of the opted-in projects' committed records", async (t) => {
   const calls = [];
@@ -9246,9 +9247,10 @@ test("Decisions: a link beside Memory opens a standalone read-only view of the o
   assert.equal(view.content.querySelector("h1")?.textContent, "Decisions");
   const text = view.text(view.content);
   assert.match(text, /1 of 2 projects opted in/);
-  assert.match(text, /3 committed records · branch main at abcdef0/);
+  assert.match(text, new RegExp("3 committed records · read at commit " + sha));
+  assert.doesNotMatch(text, /branch|detached/i, "no branch name or state is shown anywhere");
   assert.match(text, /2 files skipped/);
-  for (const expected of ["Example decision", "Old decision", "2026-11-24 · active · 2026-11-24-example.md", "2026-11-20 · superseded", "Answer (verbatim): \"Yes, do it\"", "Free text with no shape."]) assert.ok(text.includes(expected), expected);
+  for (const expected of ["Example decision", "Old decision", "2026-11-24 · active · 2026-11-24-example.md", "2026-11-20 · superseded", "- Answer (verbatim): \"Yes, do it\"", "Free text with no shape."]) assert.ok(text.includes(expected), expected);
   assert.match(text, /Other project[\s\S]*Not opted in\. Its decision records, if any, are not read\./);
   assert.deepEqual(view.content.querySelectorAll("article").map((a) => a.dataset.decisionState), ["active", "superseded", "unspecified"]);
   assert.equal(view.content.querySelectorAll("input").length + view.content.querySelectorAll("textarea").length + view.content.querySelectorAll("select").length, 0, "no fields");
@@ -9258,26 +9260,25 @@ test("Decisions: a link beside Memory opens a standalone read-only view of the o
   assert.ok(calls.length >= 1 && calls.every((method) => method === "GET"), "only GET reads: " + calls.join(","));
 });
 
-test("Decisions: a branch is named only when verified; otherwise it says branch: unknown or detached HEAD", async (t) => {
-  const mk = (id, branchState, branch) => ({ ...optedProject, id, title: "P " + id, branch, branchState, records: [], skipped: 0 });
-  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse([mk("a", "branch", "feature/x"), mk("b", "unknown", null), mk("c", "detached", null)]) });
+test("Decisions: the page shows the commit sha each project was read at and never a branch", async (t) => {
+  const mk = (id, commit) => ({ ...optedProject, id, title: "P " + id, commit, records: [], skipped: 0 });
+  const other = "0123456789abcdef0123456789abcdef01234567";
+  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse([mk("a", sha), mk("b", other)]) });
   await settle(); await settle();
   const text = view.text(view.content);
-  assert.match(text, /branch feature\/x at abcdef0/);
-  assert.match(text, /branch: unknown at abcdef0/);
-  assert.match(text, /detached HEAD at abcdef0/);
-  assert.equal((text.match(/branch main/g) || []).length, 0, "nothing is guessed");
+  assert.ok(text.includes("read at commit " + sha) && text.includes("read at commit " + other), "each project's own sha, in full");
+  assert.doesNotMatch(text, /branch|detached|unknown/i);
 });
 
-test("Decisions: a multiline answer is shown as written, with its blank lines and indentation, pre-wrapped", async (t) => {
-  const answer = "\"First paragraph.\n\nSecond paragraph.\n  An indented line.\"";
-  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse([{ ...optedProject, records: [
-    decisionRecord({ fields: [{ label: "Answer (verbatim)", value: answer }, { label: "Scope", value: "all" }], text: "Free text\n\n  kept" })] }]) });
+test("Decisions: each record is its exact raw text in a pre-wrapped element, with tabs, blank lines, indentation and markup characters intact", async (t) => {
+  const raw = "# Decision\n- Answer (verbatim): First paragraph.\n\n  \tIndented <literal> & text.\n    A line with spaces.\n  Last paragraph.\n- Scope: synthetic\n";
+  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse([{ ...optedProject, records: [decisionRecord({ raw })] }]) });
   await settle(); await settle();
-  const fields = view.content.querySelectorAll("p").filter((p) => /decision-field/.test(p.className));
-  assert.deepEqual(fields.map((p) => p.textContent), ["Answer (verbatim): " + answer, "Scope: all"], "the text is exactly the value, newlines and spaces intact");
-  assert.ok(fields.every((p) => /\bdecision-field\b/.test(p.className)), "styled to keep whitespace");
-  assert.equal(view.content.querySelectorAll("pre").map((p) => p.textContent)[0], "Free text\n\n  kept", "leftover text is shown whole too");
+  const pres = view.content.querySelectorAll("pre");
+  assert.equal(pres.length, 1, "one raw block per record");
+  assert.equal(pres[0].textContent, raw, "exactly the record's text: textContent, so markup characters are text, not HTML");
+  assert.match(pres[0].className, /\bdecision-raw\b/, "styled pre-wrap, in the original order");
+  assert.equal(view.content.querySelectorAll("p").filter((p) => /decision-field/.test(p.className)).length, 0, "no parsed answer fields");
 });
 
 test("Decisions: every non-ok status, an unusable opt-in file and unknown opt-ins are stated, never shown as empty success", async (t) => {
