@@ -1,0 +1,180 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { MAX_RECORDS, MAX_RECORD_BYTES, collectDecisions, parseOptIn, parseRecord, readOptIn, readProjectDecisions } from "../lib/decisions.mjs";
+
+const sh = (cwd, ...args) => execFileSync("git", args, { cwd, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t", GIT_CONFIG_GLOBAL: "/dev/null" }, stdio: "pipe" }).toString();
+function repo(t) {
+  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "decisions-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  sh(dir, "init", "-q", "-b", "main");
+  return dir;
+}
+const record = (title, state = "active", answer = "Yes") => `# ${title}\n\n- Project: demo\n- Decided by: owner, 2026-11-23\n- State: ${state}\n- Question: Should we?\n- Answer (verbatim): "${answer}"\n- Scope: everything\n- Source: VP thread\n`;
+const write = (dir, name, text) => { mkdirSync(join(dir, "docs/decisions"), { recursive: true }); writeFileSync(join(dir, "docs/decisions", name), text); };
+const commit = (dir, message = "records") => { sh(dir, "add", "-A"); sh(dir, "commit", "-q", "-m", message); };
+
+test("committed records are read from HEAD, newest first, with the commit and branch they came from", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-20-first.md", record("First decision"));
+  write(dir, "2026-11-24-second.md", record("Second decision", "superseded", "No, the other way"));
+  commit(dir);
+  const result = await readProjectDecisions(dir);
+  assert.equal(result.status, "ok");
+  assert.equal(result.branch, "main");
+  assert.match(result.commit, /^[0-9a-f]{40}$/);
+  assert.deepEqual(result.records.map((r) => r.file), ["2026-11-24-second.md", "2026-11-20-first.md"]);
+  const [second] = result.records;
+  assert.equal(second.title, "Second decision");
+  assert.equal(second.date, "2026-11-24");
+  assert.equal(second.state, "superseded");
+  assert.deepEqual(second.fields.find((f) => f.label === "Answer (verbatim)"), { label: "Answer (verbatim)", value: "\"No, the other way\"" });
+  assert.equal(second.text, null);
+});
+
+test("decisions that exist only on disk, untracked or git-excluded, are never read: no opt-in by presence", async (t) => {
+  const dir = repo(t);
+  writeFileSync(join(dir, "README.md"), "x");
+  commit(dir, "code only");
+  write(dir, "2026-11-23-on-disk.md", record("Only on disk"));
+  assert.equal((await readProjectDecisions(dir)).status, "no-decisions", "untracked records are invisible");
+  writeFileSync(join(dir, ".git/info/exclude"), "/docs/decisions/\n");
+  assert.equal((await readProjectDecisions(dir)).status, "no-decisions", "excluded records are invisible, as on today's projects");
+});
+
+test("only the committed content is shown: later working-tree edits and deletions do not change it", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-kept.md", record("Committed title", "active", "Committed answer"));
+  commit(dir);
+  write(dir, "2026-11-23-kept.md", record("Edited on disk", "withdrawn", "Edited answer"));
+  write(dir, "2026-11-24-new-uncommitted.md", record("Uncommitted"));
+  const result = await readProjectDecisions(dir);
+  assert.deepEqual(result.records.map((r) => r.title), ["Committed title"]);
+  assert.match(result.records[0].fields.find((f) => f.label.startsWith("Answer")).value, /Committed answer/);
+});
+
+test("symlinks, executables, oversize and oddly named files are skipped and counted, never followed", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-good.md", record("Good"));
+  write(dir, "2026-11-23-exec.md", record("Executable"));
+  chmodSync(join(dir, "docs/decisions/2026-11-23-exec.md"), 0o755);
+  write(dir, "notes.md", record("Badly named"));
+  write(dir, "2026-11-23-big.md", record("Big") + "x".repeat(MAX_RECORD_BYTES + 10));
+  writeFileSync(join(dir, "secret.txt"), "private");
+  symlinkSync("../../secret.txt", join(dir, "docs/decisions/2026-11-23-link.md"));
+  mkdirSync(join(dir, "docs/decisions/nested"));
+  write(dir, "nested/2026-11-23-deeper.md", record("Nested"));
+  commit(dir);
+  const result = await readProjectDecisions(dir);
+  assert.deepEqual(result.records.map((r) => r.title), ["Good"]);
+  assert.equal(result.skipped >= 4, true, `skipped ${result.skipped}`);
+  assert.ok(!JSON.stringify(result).includes("private"), "a symlink target is never read");
+});
+
+test("a project inside a larger repository, a non-repository, a missing path and a relative path are not read", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-x.md", record("X"));
+  mkdirSync(join(dir, "sub/project"), { recursive: true });
+  writeFileSync(join(dir, "sub/project/f"), "1");
+  commit(dir);
+  assert.equal((await readProjectDecisions(join(dir, "sub/project"))).status, "not-a-repository");
+  const plain = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "decisions-plain-"));
+  t.after(() => rmSync(plain, { recursive: true, force: true }));
+  assert.equal((await readProjectDecisions(plain)).status, "not-a-repository");
+  assert.equal((await readProjectDecisions(join(dir, "missing"))).status, "not-a-repository");
+  assert.equal((await readProjectDecisions("relative/path")).status, "unreadable");
+  assert.equal((await readProjectDecisions(undefined)).status, "unreadable");
+});
+
+test("a repository with no commits says so; a detached HEAD has no branch", async (t) => {
+  const dir = repo(t);
+  assert.equal((await readProjectDecisions(dir)).status, "no-commits");
+  write(dir, "2026-11-23-x.md", record("X"));
+  commit(dir);
+  sh(dir, "checkout", "-q", "--detach");
+  const result = await readProjectDecisions(dir);
+  assert.equal(result.status, "ok");
+  assert.equal(result.branch, null);
+});
+
+test("the list is capped and says it was truncated", async (t) => {
+  const dir = repo(t);
+  for (let i = 0; i < MAX_RECORDS + 5; i++) write(dir, `2026-01-01-r${String(i).padStart(4, "0")}.md`, `# R${i}\n\n- State: active\n`);
+  commit(dir);
+  const result = await readProjectDecisions(dir);
+  assert.equal(result.records.length, MAX_RECORDS);
+  assert.equal(result.truncated, true);
+  assert.equal(result.records[0].file, `2026-01-01-r${String(MAX_RECORDS + 4).padStart(4, "0")}.md`, "newest names first");
+});
+
+test("ambient git environment cannot redirect the read", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-x.md", record("X"));
+  commit(dir);
+  const saved = { GIT_DIR: process.env.GIT_DIR, GIT_WORK_TREE: process.env.GIT_WORK_TREE };
+  process.env.GIT_DIR = "/nonexistent/.git"; process.env.GIT_WORK_TREE = "/nonexistent";
+  t.after(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+  assert.equal((await readProjectDecisions(dir)).status, "ok");
+});
+
+test("git is only ever called with read-only subcommands", async (t) => {
+  const dir = repo(t);
+  write(dir, "2026-11-23-x.md", record("X"));
+  commit(dir);
+  const calls = [];
+  const { runGit } = await import("../lib/decisions.mjs");
+  const result = await readProjectDecisions(dir, { git: (root, args, options) => { calls.push(args[0]); return runGit(root, args, options); } });
+  assert.equal(result.status, "ok");
+  assert.deepEqual([...new Set(calls)].sort(), ["cat-file", "ls-tree", "rev-parse", "symbolic-ref"]);
+});
+
+test("parseRecord reads fields and continuation lines, normalizes the state, and keeps a non-conforming file as text", () => {
+  const text = "# Title here\n\n- Project: p\n- State: Active (since today)\n- Scope: line one\n  line two\n- Answer (verbatim): \"ok\"\n";
+  const parsed = parseRecord(text, "docs/decisions/2026-11-23-title-here.md");
+  assert.equal(parsed.title, "Title here");
+  assert.equal(parsed.state, "active");
+  assert.equal(parsed.fields.find((f) => f.label === "Scope").value, "line one\nline two");
+  assert.equal(parseRecord("# T\n\n- State: maybe\n", "docs/decisions/2026-11-23-t.md").state, "unspecified");
+  const loose = parseRecord("Just some prose without a shape.", "docs/decisions/2026-11-23-loose.md");
+  assert.equal(loose.title, "loose");
+  assert.equal(loose.text, "Just some prose without a shape.");
+  assert.equal(parseRecord("# T\n- A: " + "x".repeat(9000) + "\n", "docs/decisions/2026-11-23-t.md").fields[0].value.length, 4000);
+});
+
+test("the opt-in file is an explicit allowlist and fails closed", () => {
+  assert.deepEqual(parseOptIn('{"projects":[{"environmentId":"e","project":"p"}]}'), { entries: [{ environmentId: "e", project: "p" }], error: null });
+  assert.deepEqual(parseOptIn('{"projects":[]}'), { entries: [], error: null });
+  for (const bad of ["not json", "[]", "{}", '{"projects":{}}', '{"projects":[{"environmentId":"e"}]}', '{"projects":[{"environmentId":"e","project":1}]}',
+    '{"projects":[{"environmentId":"e","project":"p"},{"environmentId":"","project":"q"}]}', '{"projects":[null]}']) {
+    const result = parseOptIn(bad);
+    assert.deepEqual(result.entries, [], "no one is opted in by a bad file: " + bad);
+    assert.equal(typeof result.error, "string");
+  }
+  const missing = readOptIn("/nonexistent/decisions-optin.json");
+  assert.deepEqual(missing, { entries: [], error: null }, "no file means nobody is opted in, and it is not an error");
+});
+
+test("collectDecisions reads only opted-in live projects of this environment and never touches the others", async () => {
+  const reads = [];
+  const read = async (root) => { reads.push(root); return { status: "ok", records: [], commit: "c", branch: "main" }; };
+  const projects = [
+    { id: "a", title: "A", workspaceRoot: "/r/a" }, { id: "b", title: "B", workspaceRoot: "/r/b" },
+    { id: "c", title: "C", workspaceRoot: "/r/c", archivedAt: "2026-01-01" }, { id: "d", workspaceRoot: "/r/d" },
+  ];
+  const result = await collectDecisions({ environmentId: "env-1", projects, read, optInEntries: [
+    { environmentId: "env-1", project: "a" }, { environmentId: "env-1", project: "c" }, { environmentId: "env-1", project: "zzz" },
+    { environmentId: "env-2", project: "b" }] });
+  assert.deepEqual(reads, ["/r/a"], "only the opted-in live project's folder is read; b is opted in for another environment, c is archived");
+  assert.deepEqual(result.projects.map((p) => [p.id, p.optedIn]), [["a", true], ["b", false], ["d", false]]);
+  assert.deepEqual(Object.keys(result.projects[1]).sort(), ["id", "optedIn", "title"], "a project that is not opted in carries nothing else");
+  assert.equal(result.projects[2].title, "d", "a project without a title is named by its id");
+  assert.deepEqual(result.unknownOptIns.sort(), ["c", "zzz"], "an opt-in naming an archived or missing project is reported");
+  assert.equal(result.environmentId, "env-1");
+  const none = await collectDecisions({ environmentId: "env-1", projects, read, optInEntries: [], optInError: "bad file" });
+  assert.deepEqual(reads, ["/r/a"], "an empty or unusable opt-in reads nothing");
+  assert.equal(none.optInError, "bad file");
+  assert.ok(none.projects.every((p) => p.optedIn === false));
+});

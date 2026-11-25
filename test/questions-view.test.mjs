@@ -1090,7 +1090,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1125,6 +1125,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return Response.json({ ticket: "fixture" });
     }
     if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
+    if (path === "/desk/api/decisions") return getDecisions ? getDecisions(options) : Response.json({ environmentId, optInError: null, projects: [], unknownOptIns: [] });
     if (path === "/desk/api/opencode-go-usage")
       return getGoUsage ? getGoUsage(options?.signal) : Response.json({ environmentId, usage: {} });
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
@@ -3283,11 +3284,11 @@ for (const role of [null, "Coordinator", "vp"]) {
     const roles = role ? [{ project: "project", thread: "worker", role }] : [];
     const view = await mountShellList(t, "#projects", undefined, { roles });
     const globalLinks = () => view.content.querySelectorAll("a").filter((anchor) =>
-      ["All threads", "Memory — all projects", "Questions audit"].includes(anchor.textContent));
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#questions-audit", "#inbox"]);
+      ["All threads", "Memory — all projects", "Questions audit", "Decisions"].includes(anchor.textContent));
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), ["#memory", "#questions-audit", "#decisions", "#inbox"]);
     view.href.hash = "#projects/project";
     await view.refresh();
-    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#questions-audit", "#inbox"] : []);
+    assert.deepEqual(globalLinks().map((anchor) => anchor.href), role === "vp" ? ["#memory", "#questions-audit", "#decisions", "#inbox"] : []);
     if (role === "vp") assert.equal(globalLinks()[0].parent.querySelector("strong")?.textContent, "vp");
   });
 }
@@ -9203,4 +9204,69 @@ test("Questions audit reads an old archived thread that still holds a pending re
   const text = view.text(view.content);
   assert.match(text, /Still waiting\?/, "the old archived thread with a pending request was read as a priority thread");
   assert.match(text, /Old archived \(archived thread\)/);
+});
+
+// --- Decisions view (issue #76): read-only, opted-in projects' committed records ---
+const decisionRecord = (over = {}) => ({ file: "2026-11-24-example.md", date: "2026-11-24", title: "Example decision", state: "active",
+  fields: [{ label: "Project", value: "demo" }, { label: "Decided by", value: "owner, 2026-11-24" }, { label: "Answer (verbatim)", value: "\"Yes, do it\"" }], text: null, ...over });
+const decisionsResponse = (projects, extra = {}) => Response.json({ environmentId: "fixture", optInError: null, projects, unknownOptIns: [], ...extra });
+const optedProject = { id: "project", title: "Fixture project", optedIn: true, status: "ok", branch: "main", commit: "abcdef0123456789abcdef0123456789abcdef01", records: [
+  decisionRecord(), decisionRecord({ file: "2026-11-20-old.md", date: "2026-11-20", title: "Old decision", state: "superseded", fields: [{ label: "Answer (verbatim)", value: "\"No\"" }] }),
+  decisionRecord({ file: "2026-11-19-loose.md", date: "2026-11-19", title: "loose", state: "unspecified", fields: [], text: "Free text with no shape." })], skipped: 2, truncated: false };
+
+test("Decisions: a link beside Memory opens a standalone read-only view of the opted-in projects' committed records", async (t) => {
+  const calls = [];
+  let view;
+  t.after(() => { document.activeElement = null; if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick(); }); // an open panel holds a shell socket
+  view = await mountShellList(t, "#projects", undefined, { strip: true, getDecisions: (options) => { calls.push(options?.method ?? "GET"); return decisionsResponse([optedProject, { id: "other", title: "Other project", optedIn: false }]); } });
+  await settle();
+  const panel = view.elements.get("#desk-projects");
+  if (panel.hidden) view.elements.get("#projects-toggle").onclick();
+  await settle();
+  const links = panel.querySelectorAll("a");
+  const memory = links.findIndex((anchor) => anchor.textContent === "Memory — all projects");
+  assert.deepEqual(links.slice(memory, memory + 3).map((a) => a.textContent), ["Memory — all projects", "Questions audit", "Decisions"]);
+  const link = links[memory + 2];
+  assert.equal(link.href, "#decisions");
+  view.href.hash = link.href;
+  await view.refresh(); await settle(); await settle();
+  assert.equal(view.href.hash, "#decisions", "the hash is not rewritten to #projects");
+  assert.equal(view.content.hidden, false, "the standalone content area is shown, like Memory");
+  assert.equal(view.content.querySelector("h1")?.textContent, "Decisions");
+  const text = view.text(view.content);
+  assert.match(text, /1 of 2 projects opted in/);
+  assert.match(text, /3 committed records · branch main at abcdef0/);
+  assert.match(text, /2 files skipped/);
+  for (const expected of ["Example decision", "Old decision", "2026-11-24 · active · 2026-11-24-example.md", "2026-11-20 · superseded", "Answer (verbatim): \"Yes, do it\"", "Free text with no shape."]) assert.ok(text.includes(expected), expected);
+  assert.match(text, /Other project[\s\S]*Not opted in\. Its decision records, if any, are not read\./);
+  assert.deepEqual(view.content.querySelectorAll("article").map((a) => a.dataset.decisionState), ["active", "superseded", "unspecified"]);
+  assert.equal(view.content.querySelectorAll("input").length + view.content.querySelectorAll("textarea").length + view.content.querySelectorAll("select").length, 0, "no fields");
+  assert.deepEqual(view.content.querySelectorAll("button").map((b) => b.textContent), ["Reload decisions"], "the only control reloads the read");
+  assert.deepEqual(view.nav.querySelectorAll("a").map((a) => a.href), ["#projects", "#workspace", "#play"], "no navigation tab was added");
+  assert.deepEqual(view.nav.querySelectorAll("a").filter((a) => a["aria-current"] === "page").map((a) => a.href), ["#projects"]);
+  assert.ok(calls.length >= 1 && calls.every((method) => method === "GET"), "only GET reads: " + calls.join(","));
+});
+
+test("Decisions: every non-ok status, an unusable opt-in file and unknown opt-ins are stated, never shown as empty success", async (t) => {
+  const mk = (status) => ({ id: status, title: "P " + status, optedIn: true, status });
+  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse(
+    ["no-decisions", "no-commits", "not-a-repository", "unreadable"].map(mk), { optInError: "The opt-in file is not valid JSON.", unknownOptIns: ["ghost-project"] }) });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /the opt-in file could not be used, so no project is opted in: The opt-in file is not valid JSON\./);
+  assert.match(text, /no committed docs\/decisions folder/);
+  assert.match(text, /no commits yet/);
+  assert.match(text, /not the top of a git repository/);
+  assert.match(text, /could not be read/);
+  assert.match(text, /Opted in but not found among this environment's projects: ghost-project/);
+  assert.equal(view.content.querySelectorAll("article").length, 0);
+});
+
+test("Decisions: no opted-in project says so and shows only names; the route works without the strip layout", async (t) => {
+  const view = await mountShellList(t, "#decisions", undefined, { getDecisions: () => decisionsResponse([{ id: "project", title: "Fixture project", optedIn: false }]) });
+  await settle(); await settle();
+  const text = view.text(view.content);
+  assert.match(text, /0 of 1 projects opted in/);
+  assert.match(text, /Not opted in\./);
+  assert.equal(view.content.querySelectorAll("article").length, 0);
 });
