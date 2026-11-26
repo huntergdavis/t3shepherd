@@ -16,7 +16,7 @@ async function fixture(t, resetTimes = ["2026-11-30T00:00:00Z", null]) {
   await mkdir(cwd);
   const binary = join(home, "agy");
   await writeFile(binary, `#!${process.execPath}
-const { appendFileSync, readFileSync } = require('node:fs');
+const { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 if (process.env.GEMINI_API_KEY || process.env.GOOGLE_APPLICATION_CREDENTIALS) process.exit(1);
 const args = process.argv.slice(2);
@@ -28,7 +28,9 @@ if (args.length === 1 && args[0] === '--version') {
 }
 const name = args[1]?.slice(1);
 if (!['usage', 'credits'].includes(name) || JSON.stringify(args) !==
-    JSON.stringify(['--print', '/' + name, '--output-format', 'json', '--print-timeout', '4s'])) process.exit(1);
+    JSON.stringify(['--print', '/' + name, '--output-format', 'json', '--print-timeout', '15s'])) process.exit(1);
+writeFileSync(join(process.env.HOME, name + ".pid"), String(process.pid));
+function report() {
 const data = name === 'usage' ? { groups: [
   { name: 'Gemini Models', buckets: [
     { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0, reset_time: ${JSON.stringify(resetTimes[0])} },
@@ -36,51 +38,140 @@ const data = name === 'usage' ? { groups: [
     { id: 'other-5h', window: '5h', remaining_fraction: 1 },
   ] },
   { name: 'Claude and GPT models', buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 0.9 }] },
-] } : { remaining_credits: 71, upgrade_uri: 'synthetic sensitive field' };
-console.log(JSON.stringify({ status: 'SUCCESS', num_turns: variant === 'bad-credits' && name === 'credits' ? 1 : 0,
+] } : { remaining_credits: variant === 'held' ? 0 : 71, upgrade_uri: 'synthetic sensitive field' };
+console.log(JSON.stringify({ status: 'SUCCESS', num_turns: variant.endsWith('bad-credits') && name === 'credits' ? 1 : 0,
   command: { name, data } }));
+}
+if (variant.startsWith('held') || (variant === 'timeout' && name === 'credits')) {
+  const timer = setInterval(() => {
+    if (!existsSync(join(process.env.HOME, name + '.release'))) return;
+    clearInterval(timer);
+    report();
+  }, 10);
+} else report();
 `, { mode: 0o700 });
   const variant = value => writeFile(join(home, "variant"), value);
   await variant("ok");
   return { cwd, env: { HOME: home, GEMINI_API_KEY: "synthetic", GOOGLE_APPLICATION_CREDENTIALS: "synthetic",
     DESK_ANTIGRAVITY_CLI: binary, DESK_ANTIGRAVITY_ENVIRONMENT_ID: "bound" },
-    variant, calls: () => readFile(join(home, "calls"), "utf8").catch(error => {
+    variant, release: name => writeFile(join(home, name + ".release"), ""),
+    pid: name => readFile(join(home, name + ".pid"), "utf8").then(Number).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    }),
+    calls: () => readFile(join(home, "calls"), "utf8").catch(error => {
       if (error.code !== "ENOENT") throw error;
       return "";
     }) };
 }
 
-test("Antigravity native commands scope, coalesce and bound usage and AI-credit results", async t => {
+async function until(check, label) {
+  const deadline = performance.now() + 30_000;
+  while (performance.now() < deadline) {
+    const result = await check();
+    if (result) return result;
+    await delay(20);
+  }
+  assert.fail("Timed out waiting for " + label);
+}
+
+function settled(read) {
+  return until(async () => {
+    const snapshot = await read("bound");
+    return snapshot.state !== "checking" && !snapshot.refreshing && snapshot;
+  }, "settled native observation");
+}
+
+function processExited(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+    return true;
+  }
+}
+
+test("Antigravity starts both commands in parallel and serves cached data during single-flight refresh", async t => {
   const f = await fixture(t);
-  let clock = 0;
-  const read = cachedAntigravityQuota({ ...f, now: () => clock });
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  let clock = 0, usageStamped = false;
+  const read = cachedAntigravityQuota({ ...f, signal: controller.signal, now: () => {
+    if (clock === 100) usageStamped = true;
+    return clock;
+  } });
   assert.deepEqual(await read("foreign"), { state: "scope-unverified" });
   assert.equal(await f.calls(), "");
-  const values = await Promise.all([read("bound"), read("bound")]);
-  assert.deepEqual(values[0], values[1]);
-  assert.deepEqual(values[0], { state: "checked",
-    quota: { state: "reported", checkedAt: new Date(0).toISOString(), windows: [
+  await f.variant("held");
+  const first = await Promise.all([read("bound"), read("bound")]);
+  assert.deepEqual(first, [{ state: "checking" }, { state: "checking" }]);
+  await until(async () => await f.pid("usage") && await f.pid("credits"), "both commands before either is released");
+  assert.deepEqual(await read("bound"), { state: "checking" });
+  clock = 100;
+  await f.release("usage");
+  await until(() => usageStamped, "quota observation timestamp while credits are still held");
+  clock = 200;
+  await f.release("credits");
+  const result = await settled(read);
+  assert.deepEqual(result, { state: "checked",
+    quota: { state: "reported", checkedAt: new Date(100).toISOString(), windows: [
       { window: "weekly", remainingFraction: 0, resetsAt: "2026-11-30T00:00:00.000Z" },
       { window: "5h", remainingFraction: 0.75, resetsAt: null },
     ] },
-    aiCredits: { state: "reported", balance: 71, checkedAt: new Date(0).toISOString() },
+    aiCredits: { state: "reported", balance: 0, checkedAt: new Date(200).toISOString() },
   });
-  assert.deepEqual(await read("bound"), values[0]);
+  clock = 60_199;
+  assert.deepEqual(await read("bound"), result);
   assert.equal((await f.calls()).trim().split("\n").length, 3);
-  clock = 30_000;
+  clock++;
   await f.variant("bad-credits");
-  const partial = await read("bound");
+  for (const snapshot of await Promise.all([read("bound"), read("bound")]))
+    assert.deepEqual(snapshot, { ...result, refreshing: true });
+  assert.deepEqual(await read("foreign"), { state: "scope-unverified" });
+  const partial = await settled(read);
   assert.equal(partial.quota.checkedAt, new Date(clock).toISOString());
   assert.deepEqual(partial.aiCredits, { state: "unavailable" });
-  clock += 30_000;
+  assert.equal((await f.calls()).trim().split("\n").length, 6);
+  clock += 60_000;
   await f.variant("unknown");
-  assert.deepEqual(await read("bound"), { state: "unsupported-version" });
+  assert.deepEqual(await read("bound"), { ...partial, refreshing: true });
+  assert.deepEqual(await settled(read), { state: "unsupported-version" });
   assert.equal((await f.calls()).trim().split("\n").length, 7, "unqualified version runs no slash command");
+});
+
+test("Antigravity reader lifetime cancellation kills both commands and prevents another read", async t => {
+  const f = await fixture(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const read = cachedAntigravityQuota({ ...f, signal: controller.signal });
+  await f.variant("held");
+  assert.deepEqual(await read("bound"), { state: "checking" });
+  const usage = await until(() => f.pid("usage"), "usage child");
+  const credits = await until(() => f.pid("credits"), "credits child");
+  controller.abort();
+  await until(() => processExited(usage) && processExited(credits), "aborted children to exit");
+  assert.deepEqual(await read("bound"), { state: "unavailable" });
+  assert.equal((await f.calls()).trim().split("\n").length, 3);
+});
+
+test("Antigravity credit watchdog kills a hung command and retains its independent quota sample", async t => {
+  const f = await fixture(t);
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  const read = cachedAntigravityQuota({ ...f, signal: controller.signal });
+  await f.variant("timeout");
+  assert.deepEqual(await read("bound"), { state: "checking" });
+  const credits = await until(() => f.pid("credits"), "hung credits child");
+  const result = await settled(read);
+  assert.ok(processExited(credits));
+  assert.equal(result.quota.state, "reported");
+  assert.deepEqual(result.aiCredits, { state: "unavailable" });
+  assert.equal((await f.calls()).trim().split("\n").length, 3, "no retry during the TTL");
 });
 
 test("Antigravity drops impossible resets without losing either quota window or credits", async t => {
   const f = await fixture(t, ["2026-02-30T00:00:00Z", "2026-11-30T24:00:00Z"]);
-  const usage = await cachedAntigravityQuota(f)("bound");
+  const usage = await settled(cachedAntigravityQuota(f));
   assert.deepEqual(usage.quota.windows, [
     { window: "weekly", remainingFraction: 0, resetsAt: null },
     { window: "5h", remainingFraction: 0.75, resetsAt: null },
@@ -90,7 +181,7 @@ test("Antigravity drops impossible resets without losing either quota window or 
 
 test("Antigravity preserves valid leap-day resets with fractional seconds and UTC offsets", async t => {
   const f = await fixture(t, ["2028-02-29T00:15:00.123456789+02:30", "2028-02-29T23:59:59.250-05:00"]);
-  const usage = await cachedAntigravityQuota(f)("bound");
+  const usage = await settled(cachedAntigravityQuota(f));
   assert.deepEqual(usage.quota.windows.map(window => window.resetsAt), [
     "2028-02-28T21:45:00.123Z", "2028-03-01T04:59:59.250Z",
   ]);
@@ -136,7 +227,12 @@ test("Antigravity quota route checks owner and environment before and after a re
   environment = "bound";
   const response = await get("owner");
   assert.equal(response.headers.get("cache-control"), "no-store");
-  assert.equal((await response.json()).usage.aiCredits.balance, 71);
+  assert.deepEqual((await response.json()).usage, { state: "checking" });
+  const checked = await until(async () => {
+    const { usage } = await (await get("owner")).json();
+    return usage.state === "checked" && usage;
+  }, "checked HTTP response");
+  assert.equal(checked.aiCredits.balance, 71);
   let authorizations = 0;
   afterAuth = () => { if (++authorizations === 2) environment = "foreign"; };
   const switched = await get("owner");
