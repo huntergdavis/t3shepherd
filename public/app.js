@@ -251,11 +251,12 @@ function setPanel(key, open, hasFreshBootstrap = false) {
         read.config(null);
       },
     }));
-    if (read) for (const [path, publish] of providerUsageReads(read))
+    if (read) for (const [path, publish] of providerUsageReads(read).concat([["antigravity-quota", read.antigravity]]))
       stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
   }
   if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance"])
     stripRefresh.get(path)?.visibilityChanged();
+  if (key === "providers") stripRefresh.get("antigravity-quota")?.visibilityChanged();
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
   else poll?.visibilityChanged();
@@ -2312,6 +2313,7 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
     },
     failed(error) {
       if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
+      if (path === "antigravity-quota") return publish({ state: "unavailable" });
       clearTimeout(expiry);
       publish(balance ? { state: "error" } :
         { unavailable: "Could not refresh OpenCode Go usage." });
@@ -2357,7 +2359,7 @@ function legacyProjectPanels(usageNodes) {
   content.append(providers);
   const visible = () => pageActive && document.visibilityState !== "hidden" &&
     generation === version && content.contains(providers) && providers.open;
-  for (const [path, publish] of providerUsageReads(render)) {
+  for (const [path, publish] of providerUsageReads(render).concat([["antigravity-quota", render.antigravity]])) {
     const poll = createProviderUsageRefresh(visible, environmentId, path, publish);
     legacyUsageRefresh.push(poll);
     providers.addEventListener("toggle", poll.visibilityChanged);
@@ -2383,6 +2385,7 @@ function codexBalanceText(result) {
 function providerRenderer(target) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
+  let antigravity;
   for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini"]) {
     const box = tag("article", "", "card");
     box.append(tag("h3", name), tag("p", "Loading provider usage…", "muted"));
@@ -2397,6 +2400,27 @@ function providerRenderer(target) {
       children.push(tag("p", "Prepaid credit balance unavailable.", "muted"));
       const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity" && provider.enabled !== false);
       let hasQuota = false;
+      if (antigravity && antigravity.state !== "not-configured") {
+        children.push(tag("p", "Antigravity CLI · signed-in Google account", "meta"));
+        if (antigravity?.quota?.state === "reported") {
+          for (const window of antigravity.quota.windows) {
+            const label = window.window === "weekly" ? "Gemini weekly" : "Gemini five-hour";
+            const left = Number((100 * window.remainingFraction).toFixed(2));
+            const used = Number((100 - left).toFixed(2));
+            children.push(tag("p", label + ": " + used + "% used · " + left + "% left" +
+              (window.resetsAt ? " · resets " + new Date(window.resetsAt).toLocaleString() : "")));
+          }
+          children.push(tag("p", "Quota read " + new Date(antigravity.quota.checkedAt).toLocaleString(), "meta"));
+        } else {
+          children.push(tag("p", "Antigravity CLI Gemini quota unavailable.", "muted"));
+        }
+        if (antigravity?.aiCredits?.state === "reported") {
+          children.push(tag("p", "Antigravity AI credits: " + antigravity.aiCredits.balance.toLocaleString() +
+            " · read " + new Date(antigravity.aiCredits.checkedAt).toLocaleString()));
+        } else {
+          children.push(tag("p", "Antigravity AI credit balance unavailable.", "muted"));
+        }
+      }
       for (const provider of instances) {
         const usage = provider.usageLimits;
         const checked = Date.parse(usage?.checkedAt);
@@ -2461,6 +2485,10 @@ function providerRenderer(target) {
     box.replaceChildren(...children);
   }
   return {
+    antigravity(next) {
+      antigravity = next;
+      render("Gemini", providerBoxes.get("Gemini"));
+    },
     config(next) {
       config = next;
       for (const [name, box] of providerBoxes) render(name, box);
