@@ -102,6 +102,40 @@ test("cache scopes one read to the paired provider and marks a failed refresh st
   assert.deepEqual(await balance("fixture"), { state: "scope-unverified" });
 });
 
+test("with the pilot instance retired, the built-in Codex account is read through the operator-named binary", async t => {
+  const data = await scratch(t);
+  const userdata = join(data, "userdata");
+  await mkdir(userdata);
+  await writeFile(join(userdata, "environment-id"), "fixture");
+  await writeFile(join(data, "auth.json"), "synthetic");
+  const settings = join(userdata, "settings.json");
+  const pilot = { driver: "codex", config: { binaryPath: "/disposable/pilot-codex" } };
+  const write = value => writeFile(settings, JSON.stringify(value));
+  const binaries = [];
+  const reader = env => cachedCodexCreditBalance({
+    env: { DESK_CODEX_CREDITS_T3_DATA: data, DESK_CODEX_CREDITS_HOME: data, ...env },
+    read: async binary => { binaries.push(binary); return { state: "balance", balance: "7" }; },
+  });
+  // An enabled pilot instance still wins, and an unqualified one is never bypassed.
+  await write({ providerInstances: { "pilot-codex-recall": pilot } });
+  assert.equal((await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture")).balance, "7");
+  await write({ providerInstances: { "pilot-codex-recall": { ...pilot, environment: [{ name: "CODEX_HOME", value: "/elsewhere" }] } } });
+  assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture"), { state: "scope-unverified" });
+  // Retired (disabled) or absent: the built-in provider, only with an absolute operator-named binary.
+  for (const value of [{ providerInstances: { "pilot-codex-recall": { ...pilot, enabled: false } } }, {}]) {
+    await write(value);
+    assert.equal((await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture")).balance, "7");
+    assert.deepEqual(await reader({})("fixture"), { state: "scope-unverified" });
+    assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "codex" })("fixture"), { state: "scope-unverified" });
+  }
+  // A settings override of the built-in provider is not qualified.
+  await write({ providerInstances: { codex: { driver: "codex", config: { binaryPath: "/other/codex" } } } });
+  assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture"), { state: "scope-unverified" });
+  await write({ providers: { codex: { binaryPath: "/other/codex" } } });
+  assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture"), { state: "scope-unverified" });
+  assert.deepEqual(binaries, ["/disposable/pilot-codex", "/disposable/builtin-codex", "/disposable/builtin-codex"]);
+});
+
 test("profile switches and in-place sign-in changes cannot use previous balances", async t => {
   const data = await scratch(t);
   const userdata = join(data, "userdata"), a = join(data, "a"), b = join(data, "b");
