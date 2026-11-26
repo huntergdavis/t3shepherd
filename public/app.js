@@ -2447,12 +2447,11 @@ function geminiStatusLines(status) {
   lines.push(keyText ? tag("p", keyText + checked, key.state === "working" ? "" : "muted")
     : tag("p", "API key check not configured on this desk.", "muted"));
   if (cli.state === "recorded") {
-    lines.push(tag("p", "Usage recorded by the Gemini CLI on this host", "meta"));
     if (cli.partial) lines.push(tag("p", "Partial: some session logs were skipped or cut short, so these are minimums.", "muted"));
     if (!cli.all.requests) lines.push(tag("p", cli.partial ? "No requests found in the logs that were read." : "No Gemini CLI requests recorded yet.", "muted"));
     else {
-      lines.push(tag("p", geminiUsageLine("Last 24 hours", cli.day)));
-      lines.push(tag("p", geminiUsageLine("Last 7 days", cli.week)));
+      lines.push(tag("p", geminiUsageLine("Gemini CLI · Last 24 hours", cli.day)));
+      lines.push(tag("p", geminiUsageLine("Gemini CLI · Last 7 days", cli.week)));
       for (const model of cli.models || [])
         lines.push(tag("p", model.model + ": " + tokenCount(model.total) + " tokens · " + tokenCount(model.requests) + " requests (7 days)", "meta"));
       if (cli.lastActivityAt) lines.push(tag("p", "Last request " + new Date(cli.lastActivityAt).toLocaleString(), "meta"));
@@ -2462,8 +2461,7 @@ function geminiStatusLines(status) {
   } else {
     lines.push(tag("p", "Gemini CLI usage unavailable: the desk could not read the configured CLI home.", "muted"));
   }
-  lines.push(tag("p", "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.", "meta"),
-    external("Open Google AI Studio", "https://aistudio.google.com/"));
+  lines.push(external("Open Google AI Studio", "https://aistudio.google.com/"));
   return lines;
 }
 
@@ -2482,34 +2480,36 @@ function providerRenderer(target) {
   function render(name, box) {
     const children = [tag("h3", name)];
     if (name === "Gemini") {
-      children.push(...geminiStatusLines(geminiStatus));
       const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity" && provider.enabled !== false);
       let hasQuota = false;
       const cliQuota = antigravity?.quota?.state === "reported";
       const cliCredits = antigravity?.aiCredits?.state === "reported";
       const cliChecking = antigravity?.state === "checking" || antigravity?.refreshing === true;
       if (antigravity && antigravity.state !== "not-configured") {
-        children.push(tag("p", cliQuota || cliCredits ? "Antigravity CLI · signed-in Google account" : "Antigravity CLI", "meta"));
-        if (cliChecking) children.push(tag("p", "Checking Antigravity quota and AI credits…", "muted"));
         if (cliQuota) {
-          for (const window of antigravity.quota.windows) {
-            const label = window.window === "weekly" ? "Gemini weekly" : "Gemini five-hour";
+          for (const [kind, label] of [["weekly", "Gemini weekly"], ["5h", "Gemini five-hour"]]) {
+            const window = antigravity.quota.windows.find(window => window.window === kind);
+            if (!window) continue;
             const left = Number((100 * window.remainingFraction).toFixed(2));
             const used = Number((100 - left).toFixed(2));
             children.push(tag("p", label + ": " + used + "% used · " + left + "% left" +
-              (window.resetsAt ? " · resets " + new Date(window.resetsAt).toLocaleString() : "")));
+              (window.resetsAt ? " · resets " + new Date(window.resetsAt).toLocaleString() : " · reset time unavailable")));
           }
-          children.push(tag("p", "Quota read " + new Date(antigravity.quota.checkedAt).toLocaleString(), "meta"));
         } else if (!cliChecking) {
           children.push(tag("p", "Antigravity CLI Gemini quota unavailable.", "muted"));
         }
         if (cliCredits) {
-          children.push(tag("p", "Antigravity AI credits: " + antigravity.aiCredits.balance.toLocaleString() +
-            " · read " + new Date(antigravity.aiCredits.checkedAt).toLocaleString()));
+          children.push(tag("p", "Antigravity AI credits: " + antigravity.aiCredits.balance.toLocaleString()));
         } else if (!cliChecking) {
           children.push(tag("p", "Antigravity AI credit balance unavailable.", "muted"));
         }
       }
+      if (cliChecking) children.push(tag("p", "Checking Antigravity quota…", "muted"));
+      children.push(...geminiStatusLines(geminiStatus));
+      const checks = [cliQuota ? antigravity.quota.checkedAt : undefined,
+        cliCredits ? antigravity.aiCredits.checkedAt : undefined].map(value => Date.parse(value)).filter(Number.isFinite);
+      if (checks.length)
+        children.push(tag("p", "Antigravity checked " + new Date(Math.min(...checks)).toLocaleString(), "meta"));
       for (const provider of instances) {
         const usage = provider.usageLimits;
         const checked = Date.parse(usage?.checkedAt);
