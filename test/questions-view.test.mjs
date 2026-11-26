@@ -2512,26 +2512,31 @@ test("provider cards identify reported window scope and absent credits and windo
   assert.match(view.text(), /Monthly usage not reported/);
 });
 
-test("Codex account balance is separate from reset credits and hides expired amounts", async t => {
+test("Codex balance expires between polls without losing reset credits and windows", async t => {
   const providers = [{ instanceId: "pilot-codex-recall", displayName: "Codex", driver: "codex", usageLimits: {
     checkedAt: "2026-11-20T00:00:00Z", resetCredits: { availableCount: 3 },
     windows: [{ kind: "weekly", label: "Weekly", usedPercent: 12 }],
   }}];
-  const observedAt = new Date().toISOString(), validUntil = new Date(Date.now()+30_000).toISOString();
-  let usage = { state: "balance", balance: "0", observedAt, validUntil };
+  const start = Date.now(), observedAt = new Date(start - 59_000).toISOString();
+  const validUntil = new Date(start + 1000).toISOString();
+  t.mock.method(Date, "now", () => start);
+  let balanceReads = 0;
   const view = await mountShellList(t, "#projects", undefined, {
-    providers, getCodexBalance: () => Response.json({ environmentId: "fixture", usage }),
+    providers, getCodexBalance: () => {
+      balanceReads++;
+      return Response.json({ environmentId: "fixture", usage: { state: "balance", balance: "0", observedAt, validUntil } });
+    },
   });
   t.mock.timers.tick(0);
   await settle();
   assert.match(view.text(), /Codex credit balance: 0 credits · observed/);
   assert.match(view.text(), /3 reset credits/);
   assert.match(view.text(), /Weekly: 12% used/);
-  usage = { ...usage, balance: "987654321", validUntil: observedAt };
-  t.mock.timers.tick(60_000);
+  t.mock.timers.tick(1000);
   await settle();
+  assert.equal(balanceReads, 1);
   assert.match(view.text(), /Codex credit balance: Stale · refresh needed/);
-  assert.doesNotMatch(view.text(), /987654321/);
+  assert.doesNotMatch(view.text(), /Codex credit balance: 0 credits/);
   assert.match(view.text(), /3 reset credits/);
 });
 

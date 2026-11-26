@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cachedCodexCreditBalance, readCodexCreditBalance } from "../lib/codex-credit-balance.mjs";
@@ -71,6 +71,7 @@ test("cache scopes one read to the paired provider and marks a failed refresh st
   const userdata = join(data, "userdata");
   await mkdir(userdata);
   await writeFile(join(userdata, "environment-id"), "fixture");
+  await writeFile(join(data, "auth.json"), "synthetic");
   const settings = join(userdata, "settings.json");
   await writeFile(settings, JSON.stringify({ providerInstances: {
     "pilot-codex-recall": { driver: "codex", config: { binaryPath: "/disposable/codex" } },
@@ -99,4 +100,45 @@ test("cache scopes one read to the paired provider and marks a failed refresh st
   assert.equal(reads, 2);
   await writeFile(settings, "{}");
   assert.deepEqual(await balance("fixture"), { state: "scope-unverified" });
+});
+
+test("profile switches and in-place sign-in changes cannot use previous balances", async t => {
+  const data = await scratch(t);
+  const userdata = join(data, "userdata"), a = join(data, "a"), b = join(data, "b");
+  for (const dir of [userdata, a, b]) await mkdir(dir);
+  for (const dir of [a, b]) await writeFile(join(dir, "auth.json"), "synthetic");
+  const home = join(data, "profile");
+  await symlink(a, home);
+  await writeFile(join(userdata, "environment-id"), "fixture");
+  await writeFile(join(userdata, "settings.json"), JSON.stringify({ providerInstances: {
+    "pilot-codex-recall": { driver: "codex", config: { binaryPath: "/disposable/codex" } },
+  } }));
+  let reads = 0, hold, started;
+  const reading = new Promise(resolve => { started = resolve; });
+  const paused = new Promise(resolve => { hold = resolve; });
+  let time = 0;
+  const balance = cachedCodexCreditBalance({
+    env: { DESK_CODEX_CREDITS_T3_DATA: data, DESK_CODEX_CREDITS_HOME: home },
+    now: () => time,
+    read: async (_binary, profile) => {
+      assert.ok(profile === a || profile === b, "probe must use a canonical profile path");
+      if (++reads === 4) { started(); await paused; }
+      return { state: "balance", balance: String(reads) };
+    },
+  });
+  assert.equal((await balance("fixture")).balance, "1");
+  await unlink(home);
+  await symlink(b, home);
+  assert.equal((await balance("fixture")).balance, "2");
+  await writeFile(join(b, "next-auth"), "synthetic replacement");
+  await rename(join(b, "next-auth"), join(b, "auth.json"));
+  assert.equal((await balance("fixture")).balance, "3");
+  time = 60_001;
+  const pending = balance("fixture");
+  await reading;
+  const coalesced = balance("fixture");
+  await unlink(join(b, "auth.json"));
+  hold();
+  for (const result of await Promise.all([pending, coalesced]))
+    assert.deepEqual(result, { state: "scope-unverified" });
 });

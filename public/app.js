@@ -2282,25 +2282,45 @@ function providerUsageReads(render) {
 }
 
 function createProviderUsageRefresh(visible, environmentId, path, publish) {
-  let authority;
-  return createHostRefresh({
+  const balance = path === "codex-credit-balance";
+  let authority, expiry;
+  const poll = createHostRefresh({
     visible,
     read(signal) {
       authority = ++deskReadOrder;
-      if (path === "codex-credit-balance") publish();
+      if (balance) publish();
       return api("/desk/api/" + path, undefined, signal);
     },
     publish(result) {
       if (authority < verifiedDeskRead) return;
-      if (result?.environmentId !== environmentId) verifyPanelEnvironment();
-      else publish(result.usage);
+      if (result?.environmentId !== environmentId) {
+        verifyPanelEnvironment();
+        return;
+      }
+      publish(result.usage);
+      clearTimeout(expiry);
+      if (balance && ["balance", "unlimited"].includes(result.usage?.state)) {
+        const remaining = Date.parse(result.usage.validUntil) - Date.now();
+        if (remaining > 0) {
+          expiry = setTimeout(() => publish({ state: "stale", observedAt: result.usage.observedAt }), remaining);
+          expiry?.unref?.();
+        }
+      }
     },
     failed(error) {
       if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
-      publish(path === "codex-credit-balance" ? { state: "error" } :
+      clearTimeout(expiry);
+      publish(balance ? { state: "error" } :
         { unavailable: "Could not refresh OpenCode Go usage." });
     },
   });
+  return {
+    ...poll,
+    stop() {
+      clearTimeout(expiry);
+      poll.stop();
+    },
+  };
 }
 
 function legacyProjectPanels(usageNodes) {
