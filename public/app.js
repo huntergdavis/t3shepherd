@@ -2290,6 +2290,7 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
     refreshDelay: () => checkingAntigravity ? 3_000 : undefined,
     read(signal) {
       authority = ++deskReadOrder;
+      if (antigravity) checkingAntigravity = true;
       if (balance || antigravity) publish();
       return api("/desk/api/" + path, undefined, signal);
     },
@@ -2580,7 +2581,8 @@ function providerRenderer(target) {
   }
   return {
     antigravity(next) {
-      antigravity = next ?? antigravity ?? { state: "checking" };
+      if (next === undefined && antigravity) return;
+      antigravity = next ?? { state: "checking" };
       render("Gemini", providerBoxes.get("Gemini"));
     },
     config(next) {
