@@ -95,3 +95,83 @@ test("Codex balance requires current owner access in the same environment", asyn
     await rm(scratch, {recursive:true,force:true});
   }
 });
+
+test("the built-in fallback is qualified against T3's effective config through the real route", async () => {
+  const {installBoundWebSocket} = await import("./fixtures/bound-websocket.mjs");
+  const scratch = await mkdtemp(join(tmpdir(), "route-builtin-"));
+  const dir = join(scratch, "t3");
+  await mkdir(join(dir, "userdata"), {recursive:true});
+  await mkdir(join(scratch, "profile"));
+  await writeFile(join(scratch, "profile", "auth.json"), "synthetic");
+  await writeFile(join(dir, "userdata", "environment-id"), "B");
+  // Raw settings carry no Codex entry at all: the pilot instance is gone and nothing overrides the built-in.
+  await writeFile(join(dir, "userdata", "settings.json"), "{}");
+  const binary = join(scratch, "fixture-codex");
+  await writeFile(binary, `#!/usr/bin/env node
+  require("node:readline").createInterface({input:process.stdin}).on("line", line => {
+   const {id, method} = JSON.parse(line);
+   if (!id) return;
+   const result = method === "account/read" ? {account:{type:"chatgpt"}} :
+     method === "account/rateLimits/read" ? {rateLimits:{credits:{balance:"70.25"}}} : {};
+   console.log(JSON.stringify({id,result}));
+  });
+  `, {mode:0o700});
+  let tickets = true, config = {};
+  const upstream = createServer((req, res) => {
+    let result = {};
+    if (req.url === "/api/auth/session") {
+      const owner = req.headers.cookie === "fixture=owner";
+      result = {authenticated:owner,permissions:owner ? ["access:write"] : []};
+    } else if (req.url === "/.well-known/t3/environment") result = {environmentId:"B"};
+    else if (req.url === "/api/auth/websocket-ticket/rpc" && tickets) result = {ticket:"fixture"};
+    else res.statusCode = 404;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(result));
+  });
+  installBoundWebSocket(upstream, () => ({environment:{environmentId:"B"}, settings:{providerInstances:{}},
+    config:{providers:[{instanceId:"codex",driver:"codex",enabled:true}], ...config}}));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const portFinder = createServer().listen(0, "127.0.0.1");
+  await once(portFinder, "listening");
+  const port = portFinder.address().port;
+  await new Promise(resolve => portFinder.close(resolve));
+  const origin = "http://127.0.0.1:" + port;
+  const desk = spawn(process.execPath, ["server.mjs"], {
+    cwd:new URL("../", import.meta.url),
+    env:{PATH: process.env.PATH, HOME: scratch, PORT:String(port), T3_URL:"http://127.0.0.1:" + upstream.address().port,
+      DESK_DATA:join(scratch,"desk"), DESK_CODEX_CREDITS_T3_DATA:dir, DESK_CODEX_CREDITS_HOME:join(scratch,"profile"),
+      DESK_CODEX_CREDITS_BINARY:binary},
+    stdio:"ignore",
+  });
+  try {
+    for (let i=0; i<100; i++) {
+      try { await fetch(origin + "/"); break; } catch { await delay(50); }
+    }
+    const usage = async () => {
+      const response = await fetch(origin + "/desk/api/codex-credit-balance", {headers:{cookie:"fixture=owner"}});
+      assert.equal(response.status, 200);
+      return (await response.json()).usage;
+    };
+    assert.equal((await usage()).balance, "70.25");
+    // An administrator's policy appears only in T3's effective configuration.
+    config = {managedPolicy:{organization:"Example Corp",lockedSettings:["providerInstances.codex.environment"]}};
+    const managed = await usage();
+    assert.deepEqual([managed.state, managed.balance], ["scope-unverified", undefined]);
+    config = {settings:{providerInstances:{codex:{driver:"codex",environment:[{name:"CODEX_HOME",value:"/policy/profile-b"}]}}}};
+    assert.equal((await usage()).state, "scope-unverified");
+    config = {};
+    assert.equal((await usage()).balance, "70.25");
+    // T3's effective configuration cannot be read: refuse.
+    tickets = false;
+    const offline = await usage();
+    assert.deepEqual([offline.state, offline.balance], ["scope-unverified", undefined]);
+  } finally {
+    const exited = once(desk, "exit");
+    desk.kill();
+    await exited;
+    upstream.closeAllConnections();
+    await new Promise(resolve => upstream.close(resolve));
+    await rm(scratch, {recursive:true,force:true});
+  }
+});

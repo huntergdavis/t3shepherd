@@ -102,7 +102,7 @@ test("cache scopes one read to the paired provider and marks a failed refresh st
   assert.deepEqual(await balance("fixture"), { state: "scope-unverified" });
 });
 
-test("with the pilot instance retired, the built-in Codex account is read through the operator-named binary", async t => {
+test("with the pilot instance retired, the built-in Codex account is read only when T3's effective config matches", async t => {
   const data = await scratch(t);
   const userdata = join(data, "userdata");
   await mkdir(userdata);
@@ -112,28 +112,97 @@ test("with the pilot instance retired, the built-in Codex account is read throug
   const pilot = { driver: "codex", config: { binaryPath: "/disposable/pilot-codex" } };
   const write = value => writeFile(settings, JSON.stringify(value));
   const binaries = [];
+  const BUILTIN = { DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" };
   const reader = env => cachedCodexCreditBalance({
     env: { DESK_CODEX_CREDITS_T3_DATA: data, DESK_CODEX_CREDITS_HOME: data, ...env },
     read: async binary => { binaries.push(binary); return { state: "balance", balance: "7" }; },
   });
-  // An enabled pilot instance still wins, and an unqualified one is never bypassed.
+  // What T3 reports for an unmanaged host whose raw settings are `raw`.
+  const defaults = (raw = {}) => ({ environment: { environmentId: "fixture" },
+    settings: { providerInstances: raw.providerInstances ?? {} },
+    providers: [{ instanceId: "codex", driver: "codex", enabled: true }, { instanceId: "claudeAgent", driver: "claudeAgent" }] });
+  const unverified = { state: "scope-unverified" };
+
+  // An enabled, qualified pilot instance still wins and needs no effective read.
   await write({ providerInstances: { "pilot-codex-recall": pilot } });
-  assert.equal((await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture")).balance, "7");
+  assert.equal((await reader(BUILTIN)("fixture", undefined, () => assert.fail("pilot path reads raw settings only"))).balance, "7");
+  // An enabled but unqualified pilot instance is never bypassed by the fallback.
   await write({ providerInstances: { "pilot-codex-recall": { ...pilot, environment: [{ name: "CODEX_HOME", value: "/elsewhere" }] } } });
-  assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture"), { state: "scope-unverified" });
-  // Retired (disabled) or absent: the built-in provider, only with an absolute operator-named binary.
-  for (const value of [{ providerInstances: { "pilot-codex-recall": { ...pilot, enabled: false } } }, {}]) {
-    await write(value);
-    assert.equal((await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture")).balance, "7");
-    assert.deepEqual(await reader({})("fixture"), { state: "scope-unverified" });
-    assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "codex" })("fixture"), { state: "scope-unverified" });
+  assert.deepEqual(await reader(BUILTIN)("fixture", undefined, async () => defaults()), unverified);
+
+  // Retired (disabled) or absent: the built-in provider, with an absolute operator-named binary
+  // and a matching effective configuration.
+  for (const raw of [{ providerInstances: { "pilot-codex-recall": { ...pilot, enabled: false } } }, {}]) {
+    await write(raw);
+    assert.equal((await reader(BUILTIN)("fixture", undefined, async () => defaults(raw))).balance, "7");
+    assert.deepEqual(await reader({})("fixture", undefined, async () => defaults(raw)), unverified);
+    assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "codex" })("fixture", undefined, async () => defaults(raw)), unverified);
+    // Fail closed when the effective configuration cannot be read at all.
+    assert.deepEqual(await reader(BUILTIN)("fixture"), unverified);
+    assert.deepEqual(await reader(BUILTIN)("fixture", undefined, async () => { throw new Error("T3 unavailable"); }), unverified);
+    assert.deepEqual(await reader(BUILTIN)("fixture", undefined, async () => null), unverified);
   }
-  // A settings override of the built-in provider is not qualified.
+
+  // Managed policy regression. Raw settings stay empty: an administrator's policy is laid over the
+  // effective settings only. A locked CODEX_HOME pin materialises an effective `codex` instance
+  // and reports a policy summary; either sign alone refuses, since the pinned profile is not the
+  // desk's configured one.
+  await write({});
+  const pinned = { driver: "codex", environment: [{ name: "CODEX_HOME", value: "/policy/profile-b", sensitive: false }] };
+  const policy = { organization: "Example Corp", lockedSettings: ["providerInstances.codex.environment"] };
+  const managedCases = [
+    { ...defaults(), settings: { providerInstances: { codex: pinned } }, managedPolicy: policy },
+    { ...defaults(), settings: { providerInstances: { codex: pinned } } },
+    { ...defaults(), managedPolicy: policy },
+    { ...defaults(), managedPolicy: { organization: "Example Corp", lockedSettings: [] } },
+  ];
+  for (const effective of managedCases)
+    assert.deepEqual(await reader(BUILTIN)("fixture", undefined, async () => effective), unverified);
+
+  // Other effective mismatches also refuse: a different environment, an effective pilot instance
+  // still enabled, the built-in provider missing, disabled, duplicated or of another driver, and
+  // malformed shapes.
+  const mismatches = [
+    { ...defaults(), environment: { environmentId: "foreign" } },
+    { ...defaults(), settings: { providerInstances: { "pilot-codex-recall": pilot } } },
+    { ...defaults(), providers: [] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex", enabled: false }] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "opencode" }] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex" }, { instanceId: "codex", driver: "codex" }] },
+    { ...defaults(), providers: undefined },
+    { ...defaults(), settings: {} },
+    { ...defaults(), settings: { providerInstances: [] } },
+    {},
+  ];
+  for (const effective of mismatches)
+    assert.deepEqual(await reader(BUILTIN)("fixture", undefined, async () => effective), unverified);
+
+  // A raw settings override of the built-in provider is not qualified, whatever T3 reports.
   await write({ providerInstances: { codex: { driver: "codex", config: { binaryPath: "/other/codex" } } } });
-  assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture"), { state: "scope-unverified" });
+  assert.deepEqual(await reader(BUILTIN)("fixture", undefined, async () => defaults()), unverified);
   await write({ providers: { codex: { binaryPath: "/other/codex" } } });
-  assert.deepEqual(await reader({ DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" })("fixture"), { state: "scope-unverified" });
+  assert.deepEqual(await reader(BUILTIN)("fixture", undefined, async () => defaults()), unverified);
   assert.deepEqual(binaries, ["/disposable/pilot-codex", "/disposable/builtin-codex", "/disposable/builtin-codex"]);
+});
+
+test("a policy applied while a built-in balance is cached withdraws it", async t => {
+  const data = await scratch(t);
+  const userdata = join(data, "userdata");
+  await mkdir(userdata);
+  await writeFile(join(userdata, "environment-id"), "fixture");
+  await writeFile(join(data, "auth.json"), "synthetic");
+  await writeFile(join(userdata, "settings.json"), "{}");
+  let managed = false, reads = 0;
+  const effective = async () => ({ environment: { environmentId: "fixture" }, settings: { providerInstances: {} },
+    providers: [{ instanceId: "codex", driver: "codex" }], ...(managed ? { managedPolicy: { organization: "Example Corp", lockedSettings: [] } } : {}) });
+  const balance = cachedCodexCreditBalance({
+    env: { DESK_CODEX_CREDITS_T3_DATA: data, DESK_CODEX_CREDITS_HOME: data, DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" },
+    now: () => 0, read: async () => { reads++; return { state: "balance", balance: "9" }; },
+  });
+  assert.equal((await balance("fixture", undefined, effective)).balance, "9");
+  managed = true;
+  assert.deepEqual(await balance("fixture", undefined, effective), { state: "scope-unverified" });
+  assert.equal(reads, 1, "the cached value is not served once the policy appears");
 });
 
 test("profile switches and in-place sign-in changes cannot use previous balances", async t => {

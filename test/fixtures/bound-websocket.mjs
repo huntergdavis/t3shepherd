@@ -32,7 +32,7 @@ export function installBoundWebSocket(server, snapshot) {
         if (frame._tag !== 'Request') continue;
         if (frame.tag === 'server.getConfig') {
           captured.onConfig?.();
-          const respond = () => send({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { environment: captured.environment, settings: captured.settings } } });
+          const respond = () => send({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { environment: captured.environment, settings: captured.settings, ...captured.config } } });
           if (captured.gate) captured.gate.then(respond); else respond();
         }
         if (frame.tag === 'orchestration.subscribeShell') send({ _tag: 'Chunk', requestId: frame.id, values: [{ kind: 'snapshot', snapshot: captured.shell }] });

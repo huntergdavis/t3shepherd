@@ -282,8 +282,11 @@ async function api(req, res, route) {
       requireDeskOwner(await deskSession(sessionHeaders));
       await checkEnvironment();
     };
+    // T3's effective configuration for this owner and environment, including any managed policy.
+    const effectiveConfig = async () => (await t3SocketRequests(t3, sessionHeaders.cookie, balanceEnvironment,
+      [{ tag: "server.getConfig", payload: {} }], { timeoutMs: SHELL_READ_TIMEOUT_MS }))[0];
     const usage = ["127.0.0.1", "[::1]"].includes(t3.hostname)
-      ? await codexCreditBalance(balanceEnvironment, verifyOwner) : { state: "scope-unverified" };
+      ? await codexCreditBalance(balanceEnvironment, verifyOwner, effectiveConfig) : { state: "scope-unverified" };
     res.setHeader("cache-control", "no-store");
     return json(res, { environmentId: balanceEnvironment, usage });
   }
