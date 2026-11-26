@@ -2505,11 +2505,82 @@ test("provider cards identify reported window scope and absent credits and windo
   } }];
   const view = await mountShellList(t, "#projects", undefined, { providers });
   await settle();
-  assert.match(view.text(), /project attribution is unavailable/);
+  assert.doesNotMatch(view.text(), /Usage is reported for this provider account or instance; project attribution is unavailable/);
   assert.match(view.text(), /Reset credits not reported/);
   assert.match(view.text(), /Weekly: 12% used · models: m1/);
   assert.match(view.text(), /Hourly usage not reported/);
   assert.match(view.text(), /Monthly usage not reported/);
+});
+
+test("Gemini shows only reported T3 Antigravity Gemini quota and withholds prepaid balance", async t => {
+  const checkedAt = "2026-11-26T00:00:00Z";
+  const gemini = { id: "gemini-argon-weekly", label: "Gemini Argon · Weekly", usedPercent: 0,
+    resetsAt: "2026-11-30T00:00:00Z" };
+  let reported = true;
+  const providers = () => [
+    { instanceId: "antigravity", driver: "antigravity", displayName: "Fixture Antigravity", usageLimits: {
+      checkedAt, ...(reported ? {} : { unavailable: { reason: "probeFailed" } }),
+      windows: [gemini, { id: "3p-weekly", label: "Claude & GPT shared", usedPercent: 37 }],
+    } },
+    { instanceId: "disabled", driver: "antigravity", enabled: false, usageLimits: {
+      checkedAt, windows: [{ ...gemini, label: "Disabled quota" }],
+    } },
+    { instanceId: "gemini-proxy", driver: "opencode", usageLimits: {
+      checkedAt, windows: [{ ...gemini, label: "OpenCode Gemini quota" }],
+    } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, {
+    strip: true,
+    readProviderConfig: () => ({ environment: { environmentId: "fixture" }, providers: providers() }),
+  });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const grid = view.elements.get("#desk-providers").children[0];
+    assert.deepEqual([...grid.querySelectorAll("h3")].map(node => node.textContent),
+      ["Claude", "Codex", "OpenCode Go", "Gemini"]);
+    const card = [...grid.querySelectorAll("article")].at(-1);
+    assert.match(view.text(card), /Prepaid credit balance unavailable/);
+    assert.match(view.text(card), /T3 Antigravity quota · Fixture Antigravity/);
+    assert.match(view.text(card), /Gemini Argon · Weekly: 0% used · resets/);
+    assert.match(view.text(card), /Last checked/);
+    assert.doesNotMatch(view.text(card), /Claude & GPT shared|OpenCode Gemini quota|Disabled quota/);
+    reported = false;
+    await view.tick(60_000);
+    assert.match(view.text(card), /Antigravity Gemini quota unavailable/);
+    assert.match(view.text(card), /Prepaid credit balance unavailable/);
+    assert.doesNotMatch(view.text(card), /0% used|Last checked/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("Gemini distinguishes same-name Antigravity quota by instance", async t => {
+  const checkedAt = "2026-11-26T00:00:00Z";
+  const providers = [["antigravity-personal", 0], ["antigravity-work", 75]].map(([instanceId, usedPercent]) => ({
+    instanceId, driver: "antigravity", displayName: "Antigravity", enabled: true, usageLimits: {
+      checkedAt, windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", usedPercent }],
+    },
+  }));
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const grid = view.elements.get("#desk-providers").children[0];
+    const card = [...grid.querySelectorAll("article")].at(-1);
+    const stamp = "Last checked " + new Date(checkedAt).toLocaleString();
+    assert.deepEqual([...card.children].map(node => node.textContent), [
+      "Gemini", "Prepaid credit balance unavailable.",
+      "T3 Antigravity quota · Antigravity (instance: antigravity-personal)",
+      "Gemini · Weekly: 0% used", stamp,
+      "T3 Antigravity quota · Antigravity (instance: antigravity-work)",
+      "Gemini · Weekly: 75% used", stamp,
+    ]);
+  } finally {
+    toggle.onclick();
+  }
 });
 
 test("Codex balance expires between polls without losing reset credits and windows", async t => {
@@ -2530,6 +2601,7 @@ test("Codex balance expires between polls without losing reset credits and windo
   t.mock.timers.tick(0);
   await settle();
   assert.match(view.text(), /Codex credit balance: 0 credits · observed/);
+  assert.doesNotMatch(view.text(), /Source: Codex app-server · desk host account for pilot-codex-recall/);
   assert.match(view.text(), /3 reset credits/);
   assert.match(view.text(), /Weekly: 12% used/);
   t.mock.timers.tick(1000);
@@ -8026,6 +8098,7 @@ test("OpenCode Go usage updates only the visible Providers card and keeps the T3
     await v.tick(0);
     assert.equal(reads, 1);
     assert.match(v.text(panel), /Weekly: 1% used · 99% left/);
+    assert.doesNotMatch(v.text(panel), /Shared allowance for the desk host’s Go account/);
     assert.match(v.text(panel), /Rolling 5-hour usage unavailable/);
     assert.equal(v.workspace.querySelector("iframe"), frame);
     await v.tick(60_000);
