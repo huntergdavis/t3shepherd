@@ -9,7 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { cachedAntigravityQuota } from "../lib/antigravity-quota.mjs";
 
-async function fixture(t) {
+async function fixture(t, resetTimes = ["2026-11-30T00:00:00Z", null]) {
   const home = await mkdtemp(join(tmpdir(), "antigravity-test-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cwd = join(home, "desk");
@@ -31,8 +31,8 @@ if (!['usage', 'credits'].includes(name) || JSON.stringify(args) !==
     JSON.stringify(['--print', '/' + name, '--output-format', 'json', '--print-timeout', '4s'])) process.exit(1);
 const data = name === 'usage' ? { groups: [
   { name: 'Gemini Models', buckets: [
-    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0, reset_time: '2026-11-30T00:00:00Z' },
-    { id: 'gemini-5h', window: '5h', remaining_fraction: 0.75 },
+    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0, reset_time: ${JSON.stringify(resetTimes[0])} },
+    { id: 'gemini-5h', window: '5h', remaining_fraction: 0.75, reset_time: ${JSON.stringify(resetTimes[1])} },
     { id: 'other-5h', window: '5h', remaining_fraction: 1 },
   ] },
   { name: 'Claude and GPT models', buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 0.9 }] },
@@ -76,6 +76,24 @@ test("Antigravity native commands scope, coalesce and bound usage and AI-credit 
   await f.variant("unknown");
   assert.deepEqual(await read("bound"), { state: "unsupported-version" });
   assert.equal((await f.calls()).trim().split("\n").length, 7, "unqualified version runs no slash command");
+});
+
+test("Antigravity drops impossible resets without losing either quota window or credits", async t => {
+  const f = await fixture(t, ["2026-02-30T00:00:00Z", "2026-11-30T24:00:00Z"]);
+  const usage = await cachedAntigravityQuota(f)("bound");
+  assert.deepEqual(usage.quota.windows, [
+    { window: "weekly", remainingFraction: 0, resetsAt: null },
+    { window: "5h", remainingFraction: 0.75, resetsAt: null },
+  ]);
+  assert.equal(usage.aiCredits.balance, 71);
+});
+
+test("Antigravity preserves valid leap-day resets with fractional seconds and UTC offsets", async t => {
+  const f = await fixture(t, ["2028-02-29T00:15:00.123456789+02:30", "2028-02-29T23:59:59.250-05:00"]);
+  const usage = await cachedAntigravityQuota(f)("bound");
+  assert.deepEqual(usage.quota.windows.map(window => window.resetsAt), [
+    "2028-02-28T21:45:00.123Z", "2028-03-01T04:59:59.250Z",
+  ]);
 });
 
 test("Antigravity quota route checks owner and environment before and after a read", async t => {
