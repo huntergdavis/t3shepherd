@@ -7,6 +7,7 @@ import { mkdirSync, readFileSync, statfsSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { proxyWorkspace, proxyUpgrade } from "./lib/proxy.mjs";
 import { t3SocketRequests } from "./lib/t3-socket.mjs";
+import { cachedAntigravityQuota } from "./lib/antigravity-quota.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
@@ -256,7 +257,29 @@ const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStor
   confirmOwner: async headers => requireDeskOwner(await deskSession(headers)),
 });
 
+const antigravityQuota = cachedAntigravityQuota({ cwd: dir });
+
+async function antigravityQuotaRoute(req, res) {
+  const { environmentId } = await descriptor();
+  const checkEnvironment = async () => {
+    if ((await descriptor()).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the Antigravity read. Retry.");
+  };
+  const verifyOwner = async () => {
+    requireDeskOwner(await deskSession({ cookie: req.headers.cookie || "" }));
+    await checkEnvironment();
+  };
+  await verifyOwner();
+  const usage = ["127.0.0.1", "[::1]"].includes(t3.hostname)
+    ? await antigravityQuota(environmentId) : { state: "scope-unverified" };
+  await checkEnvironment();
+  await verifyOwner();
+  res.setHeader("cache-control", "no-store");
+  return json(res, { environmentId, usage });
+}
+
 async function api(req, res, route) {
+  if (route === "antigravity-quota" && req.method === "GET") return antigravityQuotaRoute(req, res);
   // Reserve ordering before authentication or request-body reads can suspend.
   // Reserving does not publish an environment; only authenticated results do.
   const observation = route === "bootstrap" ? ++observationSerial : null;
