@@ -251,12 +251,11 @@ function setPanel(key, open, hasFreshBootstrap = false) {
         read.config(null);
       },
     }));
-    if (read) for (const [path, publish] of providerUsageReads(read).concat([["antigravity-quota", read.antigravity]]))
+    if (read) for (const [path, publish] of providerUsageReads(read))
       stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
   }
-  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status"])
+  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status", "antigravity-quota"])
     stripRefresh.get(path)?.visibilityChanged();
-  if (key === "providers") stripRefresh.get("antigravity-quota")?.visibilityChanged();
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
   else poll?.visibilityChanged();
@@ -2279,17 +2278,19 @@ function startStatusPolling(generation, view, update = () => {}) {
   hostTimer?.unref?.();
 }
 function providerUsageReads(render) {
-  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex], ["gemini-status", render.gemini]];
+  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex], ["gemini-status", render.gemini], ["antigravity-quota", render.antigravity]];
 }
 
 function createProviderUsageRefresh(visible, environmentId, path, publish) {
   const balance = path === "codex-credit-balance";
-  let authority, expiry;
+  const antigravity = path === "antigravity-quota";
+  let authority, expiry, checkingAntigravity = false;
   const poll = createHostRefresh({
     visible,
+    refreshDelay: () => checkingAntigravity ? 3_000 : undefined,
     read(signal) {
       authority = ++deskReadOrder;
-      if (balance) publish();
+      if (balance || antigravity) publish();
       return api("/desk/api/" + path, undefined, signal);
     },
     publish(result) {
@@ -2298,6 +2299,7 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
         verifyPanelEnvironment();
         return;
       }
+      checkingAntigravity = antigravity && (result.usage?.state === "checking" || result.usage?.refreshing === true);
       publish(result.usage);
       clearTimeout(expiry);
       if (balance && ["balance", "unlimited"].includes(result.usage?.state)) {
@@ -2313,7 +2315,10 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
     },
     failed(error) {
       if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
-      if (path === "antigravity-quota") return publish({ state: "unavailable" });
+      if (antigravity) {
+        checkingAntigravity = false;
+        return publish({ state: "unavailable" });
+      }
       clearTimeout(expiry);
       publish(balance ? { state: "error" } : path === "gemini-status" ? { failed: true } :
         { unavailable: "Could not refresh OpenCode Go usage." });
@@ -2359,7 +2364,7 @@ function legacyProjectPanels(usageNodes) {
   content.append(providers);
   const visible = () => pageActive && document.visibilityState !== "hidden" &&
     generation === version && content.contains(providers) && providers.open;
-  for (const [path, publish] of providerUsageReads(render).concat([["antigravity-quota", render.antigravity]])) {
+  for (const [path, publish] of providerUsageReads(render)) {
     const poll = createProviderUsageRefresh(visible, environmentId, path, publish);
     legacyUsageRefresh.push(poll);
     providers.addEventListener("toggle", poll.visibilityChanged);
@@ -2479,9 +2484,13 @@ function providerRenderer(target) {
       children.push(...geminiStatusLines(geminiStatus));
       const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity" && provider.enabled !== false);
       let hasQuota = false;
+      const cliQuota = antigravity?.quota?.state === "reported";
+      const cliCredits = antigravity?.aiCredits?.state === "reported";
+      const cliChecking = antigravity?.state === "checking" || antigravity?.refreshing === true;
       if (antigravity && antigravity.state !== "not-configured") {
-        children.push(tag("p", "Antigravity CLI · signed-in Google account", "meta"));
-        if (antigravity?.quota?.state === "reported") {
+        children.push(tag("p", cliQuota || cliCredits ? "Antigravity CLI · signed-in Google account" : "Antigravity CLI", "meta"));
+        if (cliChecking) children.push(tag("p", "Checking Antigravity quota and AI credits…", "muted"));
+        if (cliQuota) {
           for (const window of antigravity.quota.windows) {
             const label = window.window === "weekly" ? "Gemini weekly" : "Gemini five-hour";
             const left = Number((100 * window.remainingFraction).toFixed(2));
@@ -2490,13 +2499,13 @@ function providerRenderer(target) {
               (window.resetsAt ? " · resets " + new Date(window.resetsAt).toLocaleString() : "")));
           }
           children.push(tag("p", "Quota read " + new Date(antigravity.quota.checkedAt).toLocaleString(), "meta"));
-        } else {
+        } else if (!cliChecking) {
           children.push(tag("p", "Antigravity CLI Gemini quota unavailable.", "muted"));
         }
-        if (antigravity?.aiCredits?.state === "reported") {
+        if (cliCredits) {
           children.push(tag("p", "Antigravity AI credits: " + antigravity.aiCredits.balance.toLocaleString() +
             " · read " + new Date(antigravity.aiCredits.checkedAt).toLocaleString()));
-        } else {
+        } else if (!cliChecking) {
           children.push(tag("p", "Antigravity AI credit balance unavailable.", "muted"));
         }
       }
@@ -2518,9 +2527,9 @@ function providerRenderer(target) {
       }
       const keySignIn = provider => provider.auth?.status === "authenticated" && provider.auth.type === "gemini-api-key" &&
         provider.usageLimits?.unavailable?.reason === "unsupported";
-      if (!hasQuota && instances.some(keySignIn))
+      if (!hasQuota && !cliQuota && !cliChecking && instances.some(keySignIn))
         children.push(tag("p", "T3 Antigravity is signed in with a Gemini API key; T3 reports no quota for that sign-in.", "meta"));
-      else if (!hasQuota) children.push(tag("p", "T3 Antigravity reports no Gemini quota.", "muted"));
+      else if (!hasQuota && !cliQuota && !cliChecking) children.push(tag("p", "T3 Antigravity reports no Gemini quota.", "muted"));
       box.replaceChildren(...children);
       return;
     }
@@ -2571,7 +2580,7 @@ function providerRenderer(target) {
   }
   return {
     antigravity(next) {
-      antigravity = next;
+      antigravity = next ?? antigravity ?? { state: "checking" };
       render("Gemini", providerBoxes.get("Gemini"));
     },
     config(next) {

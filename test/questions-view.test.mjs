@@ -9536,11 +9536,13 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
     strip: true,
     getAntigravityQuota: () => {
       reads++;
+      if (reads === 1) return Response.json({ environmentId: "fixture", usage: { state: "checking" } });
       return Response.json({ environmentId: "fixture", usage: { state: "checked",
         quota: { state: "reported", checkedAt, windows: [
           { window: "weekly", remainingFraction: 0.75, resetsAt: "2026-11-30T00:00:00.000Z" },
         ] },
-        aiCredits: reads === 1 ? { state: "reported", balance: 0, checkedAt } : { state: "unavailable" },
+        refreshing: reads === 3,
+        aiCredits: reads <= 3 ? { state: "reported", balance: 0, checkedAt } : { state: "unavailable" },
       } });
     },
   });
@@ -9550,17 +9552,26 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
   try {
     await view.tick(0);
     const panel = view.elements.get("#desk-providers");
+    assert.match(view.text(panel), /Checking Antigravity quota and AI credits/);
+    assert.doesNotMatch(view.text(panel), /Antigravity CLI Gemini quota unavailable|T3 Antigravity reports no Gemini quota/);
+    await view.tick(2_999);
+    assert.equal(reads, 1);
+    await view.tick(1);
     assert.match(view.text(panel), /Antigravity CLI · signed-in Google account/);
     assert.match(view.text(panel), /Gemini weekly: 25% used · 75% left · resets/);
     assert.match(view.text(panel), /Quota read/);
     assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
     assert.match(view.text(panel), /Prepaid (?:credit )?balance/i);
+    assert.doesNotMatch(view.text(panel), /T3 Antigravity reports no Gemini quota/);
     await view.tick(60_000);
+    assert.match(view.text(panel), /Checking Antigravity quota and AI credits/);
+    assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
+    await view.tick(3_000);
     assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
     assert.doesNotMatch(view.text(panel), /Antigravity AI credits: 0/);
   } finally {
     toggle.onclick();
   }
   await view.tick(60_000);
-  assert.equal(reads, 2);
+  assert.equal(reads, 4);
 });

@@ -15,7 +15,7 @@ export function compactHostMetrics(host) {
   };
 }
 
-export function createHostRefresh({ visible, read, publish, failed, interval = HOST_REFRESH_MS }) {
+export function createHostRefresh({ visible, read, publish, failed, interval = HOST_REFRESH_MS, refreshDelay }) {
   let timer, flight, stopped = false, resume = false;
   function schedule(delay) {
     clearTimeout(timer);
@@ -40,7 +40,7 @@ export function createHostRefresh({ visible, read, publish, failed, interval = H
         if (current()) failed(error);
       } finally {
         flight = null;
-        const next = resume ? 0 : interval;
+        const next = resume ? 0 : (refreshDelay?.() ?? interval);
         resume = false;
         schedule(next);
       }
