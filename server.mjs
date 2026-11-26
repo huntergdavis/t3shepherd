@@ -12,6 +12,7 @@ import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
+import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
@@ -216,6 +217,7 @@ async function readT3Shell(cookie, environmentId, threadId) {
 const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
+const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
 
 async function deskSession(headers) {
@@ -286,6 +288,14 @@ async function api(req, res, route) {
       ? await codexCreditBalance(balanceEnvironment, verifyOwner) : { state: "scope-unverified" };
     res.setHeader("cache-control", "no-store");
     return json(res, { environmentId: balanceEnvironment, usage });
+  }
+  if (route === "gemini-status" && req.method === "GET") {
+    const { environmentId } = await descriptor(true);
+    const usage = await geminiStatus();
+    if ((await descriptor(true)).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the Gemini read. Retry.");
+    res.setHeader("cache-control", "no-store");
+    return json(res, { environmentId, usage });
   }
   if (route === "opencode-go-usage" && req.method === "GET") {
     const { environmentId } = await descriptor(true);

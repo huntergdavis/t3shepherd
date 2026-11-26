@@ -1089,7 +1089,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getGeminiStatus, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1127,6 +1127,9 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/desk/api/decisions") return getDecisions ? getDecisions(options) : Response.json({ environmentId, optInError: null, projects: [], unknownOptIns: [] });
     if (path === "/desk/api/codex-credit-balance")
       return getCodexBalance ? getCodexBalance(options?.signal) : Response.json({ environmentId, usage: { state: "not-configured" } });
+    if (path === "/desk/api/gemini-status")
+      return getGeminiStatus ? getGeminiStatus(options?.signal)
+        : Response.json({ environmentId, usage: { key: { state: "not-configured" }, cli: { state: "not-configured" } } });
     if (path === "/desk/api/opencode-go-usage")
       return getGoUsage ? getGoUsage(options?.signal) : Response.json({ environmentId, usage: {} });
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
@@ -2512,7 +2515,7 @@ test("provider cards identify reported window scope and absent credits and windo
   assert.match(view.text(), /Monthly usage not reported/);
 });
 
-test("Gemini shows only reported T3 Antigravity Gemini quota and withholds prepaid balance", async t => {
+test("Gemini shows only reported T3 Antigravity Gemini quota and never a guessed prepaid balance", async t => {
   const checkedAt = "2026-11-26T00:00:00Z";
   const gemini = { id: "gemini-argon-weekly", label: "Gemini Argon · Weekly", usedPercent: 0,
     resetsAt: "2026-11-30T00:00:00Z" };
@@ -2541,16 +2544,77 @@ test("Gemini shows only reported T3 Antigravity Gemini quota and withholds prepa
     assert.deepEqual([...grid.querySelectorAll("h3")].map(node => node.textContent),
       ["Claude", "Codex", "OpenCode Go", "Gemini"]);
     const card = [...grid.querySelectorAll("article")].at(-1);
-    assert.match(view.text(card), /Prepaid credit balance unavailable/);
+    assert.match(view.text(card), /Prepaid balance: Google shows it only in AI Studio/);
+    assert.doesNotMatch(view.text(card), /\$\s?\d|Prepaid credit balance unavailable/);
     assert.match(view.text(card), /T3 Antigravity quota · Fixture Antigravity/);
     assert.match(view.text(card), /Gemini Argon · Weekly: 0% used · resets/);
     assert.match(view.text(card), /Last checked/);
     assert.doesNotMatch(view.text(card), /Claude & GPT shared|OpenCode Gemini quota|Disabled quota/);
     reported = false;
     await view.tick(60_000);
-    assert.match(view.text(card), /Antigravity Gemini quota unavailable/);
-    assert.match(view.text(card), /Prepaid credit balance unavailable/);
+    assert.match(view.text(card), /T3 Antigravity reports no Gemini quota/);
     assert.doesNotMatch(view.text(card), /0% used|Last checked/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("Gemini shows the live key state and the Gemini CLI's recorded usage", async t => {
+  const usage = (requests, total) => ({ requests, input: total - 30, output: 10, cached: 400, thoughts: 20, total });
+  let status = {
+    key: { state: "working", serviceTier: "standard", checkedAt: "2026-11-26T16:35:30.899Z" },
+    cli: { state: "recorded", day: usage(13, 224921), week: usage(40, 1224921), all: usage(40, 1224921),
+      models: [{ model: "gemini-3.8-flash", ...usage(40, 1224921) }], lastActivityAt: "2026-11-26T15:30:50.394Z" },
+  };
+  const providers = [{ instanceId: "antigravity", driver: "antigravity", displayName: "Antigravity", enabled: true,
+    auth: { status: "authenticated", type: "gemini-api-key" },
+    usageLimits: { checkedAt: "2026-11-26T16:26:16.195Z", windows: [], unavailable: { reason: "unsupported" } } }];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers,
+    getGeminiStatus: () => Response.json({ environmentId: "fixture", usage: status }) });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    await settle();
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")].at(-1);
+    const text = view.text(card);
+    assert.match(text, /API key: working · standard tier · checked /);
+    assert.match(text, /Usage recorded by the Gemini CLI on this host/);
+    assert.match(text, new RegExp("Last 24 hours: " + (224921).toLocaleString() + " tokens · 13 requests"));
+    assert.match(text, new RegExp("Last 7 days: " + (1224921).toLocaleString() + " tokens · 40 requests"));
+    assert.match(text, /gemini-3\.8-flash: .* tokens · 40 requests \(7 days\)/);
+    assert.match(text, /T3 Antigravity signs in with a Gemini API key: billed per token, no quota window/);
+    assert.doesNotMatch(text, /unavailable|\$\s?\d/);
+    status = { key: { state: "out-of-credit", checkedAt: "2026-11-26T17:00:00Z" }, cli: { state: "error" } };
+    await view.tick(60_000);
+    await settle();
+    assert.match(view.text(card), /API key: out of prepaid credit \(Google returned 402\)/);
+    assert.match(view.text(card), /Gemini CLI usage could not be read/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("Codex instances that share one signed-in account show as a single Codex entry", async t => {
+  const usageLimits = { checkedAt: "2026-11-26T16:27:55Z", windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 100 }],
+    resetCredits: { availableCount: 1 } };
+  const account = { continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true,
+    auth: { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" }, usageLimits };
+  const providers = [
+    { instanceId: "pilot-codex-recall", driver: "codex", displayName: "Codex with Sheep Recall", ...account },
+    { instanceId: "codex", driver: "codex", displayName: "Codex", ...account },
+    { instanceId: "codex-other", driver: "codex", displayName: "Other Codex account", ...account,
+      auth: { ...account.auth, email: "second@example.test" } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Other Codex account"]);
+    assert.doesNotMatch(view.text(card), /Codex with Sheep Recall/);
+    assert.equal(view.text(card).match(/1 reset credits/g).length, 2);
   } finally {
     toggle.onclick();
   }
@@ -2572,7 +2636,9 @@ test("Gemini distinguishes same-name Antigravity quota by instance", async t => 
     const card = [...grid.querySelectorAll("article")].at(-1);
     const stamp = "Last checked " + new Date(checkedAt).toLocaleString();
     assert.deepEqual([...card.children].map(node => node.textContent), [
-      "Gemini", "Prepaid credit balance unavailable.",
+      "Gemini", "API key check not configured on this desk.", "Gemini CLI usage not configured on this desk.",
+      "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.",
+      "Open Google AI Studio",
       "T3 Antigravity quota · Antigravity (instance: antigravity-personal)",
       "Gemini · Weekly: 0% used", stamp,
       "T3 Antigravity quota · Antigravity (instance: antigravity-work)",

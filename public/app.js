@@ -254,7 +254,7 @@ function setPanel(key, open, hasFreshBootstrap = false) {
     if (read) for (const [path, publish] of providerUsageReads(read))
       stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
   }
-  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance"])
+  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status"])
     stripRefresh.get(path)?.visibilityChanged();
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
@@ -2278,7 +2278,7 @@ function startStatusPolling(generation, view, update = () => {}) {
   hostTimer?.unref?.();
 }
 function providerUsageReads(render) {
-  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex]];
+  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex], ["gemini-status", render.gemini]];
 }
 
 function createProviderUsageRefresh(visible, environmentId, path, publish) {
@@ -2313,7 +2313,7 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
     failed(error) {
       if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
       clearTimeout(expiry);
-      publish(balance ? { state: "error" } :
+      publish(balance ? { state: "error" } : path === "gemini-status" ? { failed: true } :
         { unavailable: "Could not refresh OpenCode Go usage." });
     },
   });
@@ -2380,6 +2380,62 @@ function codexBalanceText(result) {
   return "Unavailable · account read failed";
 }
 
+// Instances of one driver that share a continuation group and signed-in account are one
+// account's usage: show it once, under the built-in instance when there is one.
+function singleAccountProviders(providers) {
+  const groups = new Map();
+  for (const provider of providers) {
+    const account = [provider.driver, provider.continuation?.groupKey, provider.auth?.type, provider.auth?.email, provider.auth?.workspaceId];
+    const key = provider.enabled !== false && provider.continuation?.groupKey && provider.auth?.status === "authenticated"
+      ? JSON.stringify(account) : "instance:" + provider.instanceId;
+    const group = groups.get(key);
+    if (!group || (provider.instanceId === provider.driver && group.instanceId !== group.driver)) groups.set(key, provider);
+  }
+  return [...groups.values()];
+}
+
+const tokenCount = value => Number(value).toLocaleString();
+function geminiUsageLine(label, usage) {
+  return label + ": " + tokenCount(usage.total) + " tokens · " + tokenCount(usage.requests) + " requests (" +
+    tokenCount(usage.input) + " in, " + tokenCount(usage.cached) + " cached, " + tokenCount(usage.output) + " out, " +
+    tokenCount(usage.thoughts) + " thinking)";
+}
+function geminiStatusLines(status) {
+  if (!status) return [tag("p", "Loading Gemini status…", "muted")];
+  if (status.failed) return [tag("p", "Could not refresh Gemini status.", "muted")];
+  const lines = [], key = status.key || {}, cli = status.cli || {};
+  const checked = Number.isFinite(Date.parse(key.checkedAt)) ? " · checked " + new Date(key.checkedAt).toLocaleTimeString() : "";
+  const keyText = {
+    working: "API key: working" + (key.serviceTier ? " · " + key.serviceTier + " tier" : ""),
+    "out-of-credit": "API key: out of prepaid credit (Google returned 402). Add credit in AI Studio.",
+    "rate-limited": "API key: rate limited right now (Google returned 429).",
+    rejected: "API key: rejected by Google. Check the key.",
+    unreachable: "API key: could not reach Google.",
+    error: "API key: check failed.",
+    "scope-unverified": "API key: the desk could not read the configured key file.",
+  }[key.state];
+  lines.push(keyText ? tag("p", keyText + checked, key.state === "working" ? "" : "muted")
+    : tag("p", "API key check not configured on this desk.", "muted"));
+  if (cli.state === "recorded") {
+    lines.push(tag("p", "Usage recorded by the Gemini CLI on this host", "meta"));
+    if (!cli.all.requests) lines.push(tag("p", "No Gemini CLI requests recorded yet.", "muted"));
+    else {
+      lines.push(tag("p", geminiUsageLine("Last 24 hours", cli.day)));
+      lines.push(tag("p", geminiUsageLine("Last 7 days", cli.week)));
+      for (const model of cli.models || [])
+        lines.push(tag("p", model.model + ": " + tokenCount(model.total) + " tokens · " + tokenCount(model.requests) + " requests (7 days)", "meta"));
+      if (cli.lastActivityAt) lines.push(tag("p", "Last request " + new Date(cli.lastActivityAt).toLocaleString(), "meta"));
+    }
+  } else if (cli.state === "not-configured") {
+    lines.push(tag("p", "Gemini CLI usage not configured on this desk.", "muted"));
+  } else {
+    lines.push(tag("p", "Gemini CLI usage could not be read.", "muted"));
+  }
+  lines.push(tag("p", "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.", "meta"),
+    external("Open Google AI Studio", "https://aistudio.google.com/"));
+  return lines;
+}
+
 function providerRenderer(target) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
@@ -2390,11 +2446,11 @@ function providerRenderer(target) {
     providerGrid.append(box);
   }
   target.append(providerGrid);
-  let config, goUsage, codexBalance;
+  let config, goUsage, codexBalance, geminiStatus;
   function render(name, box) {
     const children = [tag("h3", name)];
     if (name === "Gemini") {
-      children.push(tag("p", "Prepaid credit balance unavailable.", "muted"));
+      children.push(...geminiStatusLines(geminiStatus));
       const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity" && provider.enabled !== false);
       let hasQuota = false;
       for (const provider of instances) {
@@ -2413,7 +2469,9 @@ function providerRenderer(target) {
         }
         children.push(tag("p", "Last checked " + new Date(checked).toLocaleString(), "meta"));
       }
-      if (!hasQuota) children.push(tag("p", "Antigravity Gemini quota unavailable.", "muted"));
+      if (!hasQuota && instances.some(provider => provider.auth?.type === "gemini-api-key"))
+        children.push(tag("p", "T3 Antigravity signs in with a Gemini API key: billed per token, no quota window.", "meta"));
+      else if (!hasQuota && instances.length) children.push(tag("p", "T3 Antigravity reports no Gemini quota.", "muted"));
       box.replaceChildren(...children);
       return;
     }
@@ -2436,9 +2494,11 @@ function providerRenderer(target) {
       const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
       return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
     });
-    for (const provider of matches) {
+    const accounts = singleAccountProviders(matches);
+    for (const provider of accounts) {
       const usage = provider.usageLimits;
-      children.push(tag("strong", provider.displayName || provider.instanceId));
+      if (accounts.length > 1 || (provider.displayName || provider.instanceId) !== name)
+        children.push(tag("strong", provider.displayName || provider.instanceId));
       if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
       children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
       children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
@@ -2468,6 +2528,10 @@ function providerRenderer(target) {
     codex(next) {
       if (next !== undefined) codexBalance = next;
       render("Codex", providerBoxes.get("Codex"));
+    },
+    gemini(next) {
+      geminiStatus = next;
+      render("Gemini", providerBoxes.get("Gemini"));
     },
     go(next) {
       goUsage = next;
