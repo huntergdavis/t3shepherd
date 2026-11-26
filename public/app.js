@@ -2382,18 +2382,14 @@ function codexBalanceText(result) {
 
 // Codex instances that T3 reports as the same signed-in account (same continuation group, sign-in
 // type, account email and workspace, all present) share one account's usage, so the Codex card shows
-// it once. Two entries merge only when nothing the card would show is lost: one of them carries no
-// windows, reset credits or spend cap, or both carry the same usage. A snapshot marked unavailable
-// can still carry such data, so "unavailable" alone never discards it. Entries whose data differs,
-// entries without that account evidence and all other providers keep their own rows.
+// it once. Two entries merge only when the card would show the same thing for both: either one has
+// no usage snapshot at all, or their snapshots are identical apart from the check time, and then the
+// most recently checked one is kept. Any other difference (figures, reset credits, an unavailable
+// reason or message, an empty successful read beside a failed one) keeps both rows, as do entries
+// without that account evidence and all other providers.
 // This groups the Providers card only; which instances the model picker offers is T3 configuration.
-const carriesUsage = provider => {
-  const usage = provider.usageLimits;
-  return Boolean(usage) && ((Array.isArray(usage.windows) && usage.windows.length > 0) ||
-    usage.resetCredits != null || usage.zeroSpendCap != null);
-};
-const usageRank = provider => carriesUsage(provider) ? 2 : provider.usageLimits ? 1 : 0;
 const reportedUsage = provider => JSON.stringify({ ...provider.usageLimits, checkedAt: undefined });
+const checkedTime = provider => { const time = Date.parse(provider.usageLimits?.checkedAt); return Number.isFinite(time) ? time : -Infinity; };
 const nonEmptyText = value => typeof value === "string" && value.length > 0;
 function singleAccountProviders(providers) {
   const builtin = entry => entry.instanceId === entry.driver;
@@ -2406,13 +2402,14 @@ function singleAccountProviders(providers) {
     const key = JSON.stringify([provider.continuation.groupKey, auth.type, auth.email, auth.workspaceId]);
     if (!accounts.has(key)) accounts.set(key, []);
     const kept = accounts.get(key);
-    const match = kept.find(row => !carriesUsage(row[0]) || !carriesUsage(provider) || reportedUsage(row[0]) === reportedUsage(provider));
+    const match = kept.find(row => !row[0].usageLimits || !provider.usageLimits || reportedUsage(row[0]) === reportedUsage(provider));
     if (!match) {
       const row = [provider];
       kept.push(row);
       rows.push(row);
-    } else if (usageRank(provider) > usageRank(match[0]) ||
-        (usageRank(provider) === usageRank(match[0]) && builtin(provider) && !builtin(match[0]))) {
+    } else if ((provider.usageLimits && !match[0].usageLimits) ||
+        (Boolean(provider.usageLimits) === Boolean(match[0].usageLimits) && (checkedTime(provider) > checkedTime(match[0]) ||
+          (checkedTime(provider) === checkedTime(match[0]) && builtin(provider) && !builtin(match[0]))))) {
       match[0] = provider;
     }
   }

@@ -2685,7 +2685,7 @@ test("a Codex snapshot marked unavailable that still carries data is never disca
     // still carries a window and reset credits, so both rows stay.
     { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:27:55Z", windows: [week(40)] } },
     { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: stale },
-    // An entry with no usage object, and one whose unavailable snapshot is empty, carry nothing to lose.
+    // An entry with no usage snapshot merges; an empty unavailable snapshot differs, so it keeps its row.
     { ...base, instanceId: "codex-none", displayName: "Codex none" },
     { ...base, instanceId: "codex-empty", displayName: "Codex empty", usageLimits: { checkedAt: "2026-11-26T16:00:00Z", windows: [], unavailable: { reason: "unsupported" } } },
   ];
@@ -2695,7 +2695,8 @@ test("a Codex snapshot marked unavailable that still carries data is never disca
   try {
     await view.tick(0);
     const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
-    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall"]);
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall", "Codex empty"]);
+    assert.match(view.text(card), /unsupported/);
     assert.match(view.text(card), /Weekly: 40% used/);
     assert.match(view.text(card), /Weekly: 61% used/);
     assert.match(view.text(card), /5 reset credits/);
@@ -2705,7 +2706,7 @@ test("a Codex snapshot marked unavailable that still carries data is never disca
   }
 });
 
-test("an unavailable Codex snapshot that carries data is kept over entries that carry none", async t => {
+test("a failed empty Codex snapshot and an unavailable one that carries data both stay", async t => {
   const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
   const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
   const providers = [
@@ -2719,9 +2720,36 @@ test("an unavailable Codex snapshot that carries data is kept over entries that 
   try {
     await view.tick(0);
     const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
-    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex with Sheep Recall"]);
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall"]);
     assert.match(view.text(card), /Weekly: 61% used/);
     assert.match(view.text(card), /5 reset credits/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("a successful empty Codex snapshot keeps its freshness beside a failed empty one", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const providers = [
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:00:00Z", windows: [], unavailable: { reason: "probeFailed", message: "first failure" } } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: { checkedAt: "2026-11-26T16:30:00Z", windows: [] } },
+    { ...base, instanceId: "codex-third", displayName: "Codex third", usageLimits: { checkedAt: "2026-11-26T16:10:00Z", windows: [], unavailable: { reason: "timeout", message: "second failure" } } },
+    // Identical to the successful read apart from an older check time: merges, and the newer time shows.
+    { ...base, instanceId: "codex-older", displayName: "Codex older", usageLimits: { checkedAt: "2026-11-26T15:00:00Z", windows: [] } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall", "Codex third"]);
+    const text = view.text(card);
+    assert.match(text, /Checked 2026-11-26T16:00:00Z · first failure/);
+    assert.match(text, /Checked 2026-11-26T16:30:00Z(?! ·)/);
+    assert.match(text, /Checked 2026-11-26T16:10:00Z · second failure/);
+    assert.doesNotMatch(text, /15:00:00Z/);
   } finally {
     toggle.onclick();
   }
@@ -2746,7 +2774,9 @@ for (const [label, builtinUsage] of [["none", undefined],
       const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
       assert.match(view.text(card), /3 reset credits/);
       assert.match(view.text(card), /Weekly: 42% used/);
-      assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex with Sheep Recall"]);
+      assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent),
+        builtinUsage ? ["Codex", "Codex with Sheep Recall"] : ["Codex with Sheep Recall"]);
+      if (builtinUsage) assert.match(view.text(card), /probeFailed/);
     } finally {
       toggle.onclick();
     }
