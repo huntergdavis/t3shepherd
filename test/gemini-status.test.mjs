@@ -60,6 +60,18 @@ test("the probe sends one minimal request with the key only in a header and maps
   assert.deepEqual(await probeGeminiKey(KEY, { fetchImpl: respond(400, {}, invalid) }), { state: "rejected" });
   assert.deepEqual(await probeGeminiKey(KEY, { fetchImpl: respond(400, {}, { error: { code: 400, status: "INVALID_ARGUMENT" } }) }), { state: "error" });
   assert.deepEqual(await probeGeminiKey(KEY, { fetchImpl: async () => new Response("not json " + KEY, { status: 400 }) }), { state: "error" });
+  // Response bodies are never buffered without a bound: an endless 200 body is cancelled unread,
+  // and an oversized 400 body is abandoned at the limit and treated as a failed check.
+  let pulled = 0, cancelled = 0;
+  const endless = status => async () => new Response(new ReadableStream({
+    pull(controller) { pulled++; controller.enqueue(new Uint8Array(8192)); },
+    cancel() { cancelled++; },
+  }), { status });
+  assert.deepEqual(await probeGeminiKey(KEY, { fetchImpl: endless(200) }), { state: "working" });
+  assert.ok(pulled <= 2 && cancelled === 1, "a 200 body is cancelled, not read");
+  pulled = 0;
+  assert.deepEqual(await probeGeminiKey(KEY, { fetchImpl: endless(400) }), { state: "error" });
+  assert.ok(pulled <= 6 && cancelled === 2, "a 400 body stops at the size limit");
   assert.deepEqual(await probeGeminiKey(KEY, { fetchImpl: respond(500) }), { state: "error" });
   assert.deepEqual(await probeGeminiKey(KEY, { fetchImpl: async () => { throw new Error("offline " + KEY); } }), { state: "unreachable" });
 });

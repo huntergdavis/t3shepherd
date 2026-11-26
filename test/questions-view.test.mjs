@@ -2647,6 +2647,33 @@ test("Codex instances proven to be one signed-in account show as a single Codex 
   }
 });
 
+test("matched Codex accounts whose usage snapshots differ keep both rows", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const week = usedPercent => ({ id: "primary", kind: "weekly", label: "Weekly", usedPercent });
+  const providers = [
+    // Both snapshots succeed but disagree: the built-in one lacks reset credits and a window.
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:27:55Z", windows: [week(40)] } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: { checkedAt: "2026-11-26T16:20:00Z",
+      windows: [week(40), { id: "five_hour", kind: "session", label: "Session", usedPercent: 9 }], resetCredits: { availableCount: 2 } } },
+    // Same data as the built-in apart from the check time: this one merges into it.
+    { ...base, instanceId: "codex-copy", displayName: "Codex copy", usageLimits: { checkedAt: "2026-11-26T16:00:00Z", windows: [week(40)] } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall"]);
+    assert.match(view.text(card), /2 reset credits/);
+    assert.match(view.text(card), /Session: 9% used/);
+    assert.equal(view.text(card).match(/Weekly: 40% used/g).length, 2);
+  } finally {
+    toggle.onclick();
+  }
+});
+
 for (const [label, builtinUsage] of [["none", undefined],
   ["an unavailable read", { checkedAt: "2026-11-26T16:27:55Z", windows: [], unavailable: { reason: "probeFailed" } }]]) {
   test("a grouped Codex account keeps the instance that reports usage when the built-in has " + label, async t => {

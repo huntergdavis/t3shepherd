@@ -2382,26 +2382,35 @@ function codexBalanceText(result) {
 
 // Codex instances that T3 reports as the same signed-in account (same continuation group, sign-in
 // type, account email and workspace, all present) share one account's usage, so the Codex card shows
-// it once. Without that positive evidence every instance keeps its own entry. The entry kept is the
-// one that reports usable usage, preferring the built-in instance, so no reported data is hidden.
+// it once. Two entries merge only when nothing reported would be lost: one of them reports no usable
+// usage, or both report the same usage. Entries whose usage differs, entries without that account
+// evidence and all other providers keep their own rows.
 // This groups the Providers card only; which instances the model picker offers is T3 configuration.
 const usableUsage = provider => Boolean(provider.usageLimits) && !provider.usageLimits.unavailable;
+const reportedUsage = provider => JSON.stringify({ ...provider.usageLimits, checkedAt: undefined });
 const nonEmptyText = value => typeof value === "string" && value.length > 0;
 function singleAccountProviders(providers) {
-  const groups = new Map();
+  const builtin = entry => entry.instanceId === entry.driver;
+  const rows = [], accounts = new Map();
   for (const provider of providers) {
     const auth = provider.auth || {};
     const proven = provider.driver === "codex" && provider.enabled !== false && auth.status === "authenticated" &&
       [provider.continuation?.groupKey, auth.type, auth.email, auth.workspaceId].every(nonEmptyText);
-    const key = proven
-      ? JSON.stringify(["codex", provider.continuation.groupKey, auth.type, auth.email, auth.workspaceId])
-      : "instance:" + provider.instanceId;
-    const kept = groups.get(key);
-    const builtin = entry => entry.instanceId === entry.driver;
-    if (!kept || (usableUsage(provider) && !usableUsage(kept)) ||
-        (usableUsage(provider) === usableUsage(kept) && builtin(provider) && !builtin(kept))) groups.set(key, provider);
+    if (!proven) { rows.push([provider]); continue; }
+    const key = JSON.stringify([provider.continuation.groupKey, auth.type, auth.email, auth.workspaceId]);
+    if (!accounts.has(key)) accounts.set(key, []);
+    const kept = accounts.get(key);
+    const match = kept.find(row => !usableUsage(row[0]) || !usableUsage(provider) || reportedUsage(row[0]) === reportedUsage(provider));
+    if (!match) {
+      const row = [provider];
+      kept.push(row);
+      rows.push(row);
+    } else if ((usableUsage(provider) && !usableUsage(match[0])) ||
+        (usableUsage(provider) === usableUsage(match[0]) && builtin(provider) && !builtin(match[0]))) {
+      match[0] = provider;
+    }
   }
-  return [...groups.values()];
+  return rows.map(row => row[0]);
 }
 
 const tokenCount = value => Number(value).toLocaleString();
