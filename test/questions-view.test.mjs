@@ -1089,7 +1089,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions, getAntigravityQuota } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1127,6 +1127,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/desk/api/decisions") return getDecisions ? getDecisions(options) : Response.json({ environmentId, optInError: null, projects: [], unknownOptIns: [] });
     if (path === "/desk/api/codex-credit-balance")
       return getCodexBalance ? getCodexBalance(options?.signal) : Response.json({ environmentId, usage: { state: "not-configured" } });
+    if (path === "/desk/api/antigravity-quota")
+      return getAntigravityQuota?.() ?? Response.json({ environmentId, usage: { state: "not-configured" } });
     if (path === "/desk/api/opencode-go-usage")
       return getGoUsage ? getGoUsage(options?.signal) : Response.json({ environmentId, usage: {} });
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
@@ -9295,4 +9297,41 @@ test("Decisions: no opted-in project says so and shows only names; the route wor
   assert.match(text, /0 of 1 projects opted in/);
   assert.match(text, /Not opted in\./);
   assert.equal(view.content.querySelectorAll("article").length, 0);
+});
+
+
+test("Gemini shows signed-in Antigravity quota and AI credits separately from prepaid balance", async t => {
+  const checkedAt = "2026-11-26T00:00:00Z";
+  let reads = 0;
+  const view = await mountShellList(t, "#inbox", undefined, {
+    strip: true,
+    getAntigravityQuota: () => {
+      reads++;
+      return Response.json({ environmentId: "fixture", usage: { state: "checked",
+        quota: { state: "reported", checkedAt, windows: [
+          { window: "weekly", remainingFraction: 0.75, resetsAt: "2026-11-30T00:00:00.000Z" },
+        ] },
+        aiCredits: reads === 1 ? { state: "reported", balance: 0, checkedAt } : { state: "unavailable" },
+      } });
+    },
+  });
+  const toggle = view.elements.get("#providers-toggle");
+  assert.equal(reads, 0);
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const panel = view.elements.get("#desk-providers");
+    assert.match(view.text(panel), /Antigravity CLI · signed-in Google account/);
+    assert.match(view.text(panel), /Gemini weekly: 25% used · 75% left · resets/);
+    assert.match(view.text(panel), /Quota read/);
+    assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
+    assert.match(view.text(panel), /Prepaid (?:credit )?balance/i);
+    await view.tick(60_000);
+    assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
+    assert.doesNotMatch(view.text(panel), /Antigravity AI credits: 0/);
+  } finally {
+    toggle.onclick();
+  }
+  await view.tick(60_000);
+  assert.equal(reads, 2);
 });
