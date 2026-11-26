@@ -10,6 +10,7 @@ import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
+import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
@@ -215,6 +216,7 @@ async function readT3Shell(cookie, environmentId, threadId) {
 const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
+const codexCreditBalance = cachedCodexCreditBalance();
 
 async function deskSession(headers) {
   const auth = await fetch(new URL("/api/auth/session", t3), {
@@ -267,9 +269,11 @@ async function api(req, res, route) {
     if (!playRuntime?.(req, res, route.slice("play/runtime/".length))) fail(404, "Browser Play is unavailable.");
     return;
   }
-  if (route === "opencode-go-usage" && req.method === "GET") {
+  if (["opencode-go-usage", "codex-credit-balance"].includes(route) && req.method === "GET") {
     const { environmentId } = await descriptor(true);
-    const usage = await openCodeGoUsage();
+    const usage = route === "codex-credit-balance"
+      ? (["127.0.0.1", "[::1]"].includes(t3.hostname) ? await codexCreditBalance(environmentId) : { state: "scope-unverified" })
+      : await openCodeGoUsage();
     if ((await descriptor(true)).environmentId !== environmentId)
       fail(503, "T3 environment changed during the usage read. Retry.");
     res.setHeader("cache-control", "no-store");

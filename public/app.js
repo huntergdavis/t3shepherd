@@ -153,7 +153,7 @@ const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
 const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
-let legacyGoRefresh;
+const legacyUsageRefresh = [];
 let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
 let embeddedProjectsSequence, embeddedShellProbe, embeddedShellNeedsWork = false;
 
@@ -251,9 +251,11 @@ function setPanel(key, open, hasFreshBootstrap = false) {
         read.config(null);
       },
     }));
-    if (read) stripRefresh.set("opencode-go", createGoRefresh(visible, environmentId, read.go));
+    if (read) for (const [path, publish] of providerUsageReads(read))
+      stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
   }
-  if (key === "providers") stripRefresh.get("opencode-go")?.visibilityChanged();
+  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance"])
+    stripRefresh.get(path)?.visibilityChanged();
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
   else poll?.visibilityChanged();
@@ -325,7 +327,7 @@ function syncEmbeddedShell() {
 }
 function syncStripVisibility() {
   compactHostRefresh?.visibilityChanged();
-  legacyGoRefresh?.visibilityChanged();
+  for (const poll of legacyUsageRefresh) poll.visibilityChanged();
   for (const poll of stripRefresh.values()) poll.visibilityChanged();
   if (!compactHostVisible()) embeddedProjects?.suspend();
   syncEmbeddedShell();
@@ -2275,13 +2277,18 @@ function startStatusPolling(generation, view, update = () => {}) {
   }, 15000);
   hostTimer?.unref?.();
 }
-function createGoRefresh(visible, environmentId, publish) {
+function providerUsageReads(render) {
+  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex]];
+}
+
+function createProviderUsageRefresh(visible, environmentId, path, publish) {
   let authority;
   return createHostRefresh({
     visible,
     read(signal) {
       authority = ++deskReadOrder;
-      return api("/desk/api/opencode-go-usage", undefined, signal);
+      if (path === "codex-credit-balance") publish();
+      return api("/desk/api/" + path, undefined, signal);
     },
     publish(result) {
       if (authority < verifiedDeskRead) return;
@@ -2290,7 +2297,8 @@ function createGoRefresh(visible, environmentId, publish) {
     },
     failed(error) {
       if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
-      publish({ unavailable: "Could not refresh OpenCode Go usage." });
+      publish(path === "codex-credit-balance" ? { state: "error" } :
+        { unavailable: "Could not refresh OpenCode Go usage." });
     },
   });
 }
@@ -2324,11 +2332,29 @@ function legacyProjectPanels(usageNodes) {
     if (generation === version) render.config(config?.environment?.environmentId === environmentId ? config : null);
   }).catch(() => { if (generation === version) render.config(null); });
   content.append(providers);
-  const poll = createGoRefresh(() => pageActive && document.visibilityState !== "hidden" &&
-    generation === version && content.contains(providers) && providers.open, environmentId, render.go);
-  legacyGoRefresh = poll;
-  providers.addEventListener("toggle", poll.visibilityChanged);
-  poll.visibilityChanged();
+  const visible = () => pageActive && document.visibilityState !== "hidden" &&
+    generation === version && content.contains(providers) && providers.open;
+  for (const [path, publish] of providerUsageReads(render)) {
+    const poll = createProviderUsageRefresh(visible, environmentId, path, publish);
+    legacyUsageRefresh.push(poll);
+    providers.addEventListener("toggle", poll.visibilityChanged);
+    poll.visibilityChanged();
+  }
+}
+
+function codexBalanceText(result) {
+  if (!result) return "Checking…";
+  const observed = Date.parse(result.observedAt);
+  const checked = Number.isFinite(observed) ? " · observed " + new Date(observed).toLocaleString() : "";
+  if (result.state === "stale" || (["balance", "unlimited"].includes(result.state) &&
+      !(Date.parse(result.validUntil) > Date.now()))) return "Stale · refresh needed" + checked;
+  if (result.state === "balance") return result.balance + " credits" + checked;
+  if (result.state === "unlimited") return "Unlimited" + checked;
+  if (result.state === "absent") return "Not reported by Codex" + checked;
+  if (result.state === "not-configured") return "Unavailable · account read not configured";
+  if (result.state === "scope-unverified") return "Unavailable · provider scope could not be verified";
+  if (result.state === "unavailable-account") return "Unavailable · no supported ChatGPT account";
+  return "Unavailable · account read failed";
 }
 
 function providerRenderer(target) {
@@ -2341,7 +2367,7 @@ function providerRenderer(target) {
     providerGrid.append(box);
   }
   target.append(providerGrid);
-  let config, goUsage;
+  let config, goUsage, codexBalance;
   function render(name, box) {
     const children = [tag("h3", name)];
     if (name === "OpenCode Go" && goUsage?.windows) {
@@ -2354,6 +2380,11 @@ function providerRenderer(target) {
             : " · reset time unavailable") : label + " usage unavailable.", window ? "" : "muted"));
       }
       children.push(tag("p", "Checked " + new Date(goUsage.checkedAt).toLocaleString(), "meta"));
+    }
+    if (name === "Codex") {
+      const balance = codexBalanceText(codexBalance);
+      children.push(tag("p", "Codex credit balance: " + balance, "meta"));
+      children.push(tag("p", "Source: Codex app-server · desk host account for pilot-codex-recall", "meta"));
     }
     const matches = (config?.providers || []).filter((p) => {
       const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
@@ -2381,13 +2412,18 @@ function providerRenderer(target) {
     }
     if (name === "OpenCode Go" && goUsage?.unavailable)
       children.push(tag("p", goUsage.unavailable, "muted"));
-    else if (children.length === 1) children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
+    else if (!matches.length && !(name === "OpenCode Go" && goUsage?.windows))
+      children.push(tag("p", "Credits and usage limits unavailable.", "muted"));
     box.replaceChildren(...children);
   }
   return {
     config(next) {
       config = next;
       for (const [name, box] of providerBoxes) render(name, box);
+    },
+    codex(next) {
+      if (next !== undefined) codexBalance = next;
+      render("Codex", providerBoxes.get("Codex"));
     },
     go(next) {
       goUsage = next;
@@ -3554,8 +3590,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   const generation = ++version;
   auditRun?.abort(); // a new render ends the audit read that belonged to the old one, sockets included
   decisionsRun?.abort();
-  legacyGoRefresh?.stop();
-  legacyGoRefresh = null;
+  for (const poll of legacyUsageRefresh.splice(0)) poll.stop();
   if (snapshot === undefined) pendingDirectGeneration = generation;
   let directTicket = snapshot === undefined ? beginBoundaryRead(controller?.signal) : null;
   const read = controller && { controller, ticket: directTicket };
