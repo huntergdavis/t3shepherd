@@ -2301,9 +2301,12 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
       clearTimeout(expiry);
       if (balance && ["balance", "unlimited"].includes(result.usage?.state)) {
         const remaining = Date.parse(result.usage.validUntil) - Date.now();
+        const expire = () => publish({ state: "stale", observedAt: result.usage.observedAt });
         if (remaining > 0) {
-          expiry = setTimeout(() => publish({ state: "stale", observedAt: result.usage.observedAt }), remaining);
+          expiry = setTimeout(expire, remaining);
           expiry?.unref?.();
+        } else {
+          expire();
         }
       }
     },

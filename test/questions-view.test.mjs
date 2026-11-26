@@ -2540,6 +2540,37 @@ test("Codex balance expires between polls without losing reset credits and windo
   assert.match(view.text(), /3 reset credits/);
 });
 
+test("Codex balance goes stale when its deadline crosses the first render", async t => {
+  const start = Date.now(), observedAt = new Date(start - 59_999).toISOString();
+  const validUntil = new Date(start + 1).toISOString();
+  let balanceReads = 0, crossed = false;
+  t.mock.method(Date, "now", () => {
+    if (crossed) return start + 1;
+    if (balanceReads && new Error().stack.includes("codexBalanceText")) crossed = true;
+    return start;
+  });
+  const view = await mountShellList(t, "#projects", undefined, {
+    providers: [{ instanceId: "pilot-codex-recall", driver: "codex", usageLimits: {
+      checkedAt: observedAt, resetCredits: { availableCount: 3 },
+      windows: [{ kind: "weekly", label: "Weekly", usedPercent: 12 }],
+    }}],
+    getCodexBalance: () => {
+      balanceReads++;
+      return Response.json({ environmentId: "fixture", usage: {
+        state: "balance", balance: "700.25", observedAt, validUntil,
+      } });
+    },
+  });
+  t.mock.timers.tick(0);
+  await settle();
+  assert.ok(crossed, "the renderer reached the last millisecond of validity");
+  assert.equal(balanceReads, 1);
+  assert.match(view.text(), /3 reset credits/);
+  assert.match(view.text(), /Weekly: 12% used/);
+  assert.doesNotMatch(view.text(), /700\.25 credits/);
+  assert.match(view.text(), /Codex credit balance: Stale · refresh needed/);
+});
+
 for (const configEnvironment of ["foreign", undefined]) {
   test(`Projects withholds provider data from a ${configEnvironment ? "different" : "missing"} environment`, async (t) => {
     const view = await mountShellList(t, "#projects/project", undefined, {
