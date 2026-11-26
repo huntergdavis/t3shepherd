@@ -18,6 +18,6 @@ Unset settings show "not configured" on the card. The route is `GET /desk/api/ge
 
 ## Codex entry
 
-Codex instances that T3 reports as the same signed-in account (same continuation group, sign-in type, account email and workspace, all present) report one account's usage. The Codex card shows that usage once, but only when nothing reported would be lost: one of the entries reports no usable usage, or both report the same usage (ignoring the check time). Among mergeable entries it keeps the one with usable usage, preferring the built-in `codex`. Matched entries whose usage differs, instances without that evidence, and all other providers keep their own rows.
+Codex instances that T3 reports as the same signed-in account (same continuation group, sign-in type, account email and workspace, all present) report one account's usage. The Codex card shows that usage once, but only when nothing reported would be lost: one of the entries carries no windows, reset credits or spend cap, or both carry the same usage (ignoring the check time). A snapshot marked unavailable can still carry such data and is treated like any other. Among mergeable entries it keeps the one that carries data, preferring the built-in `codex` among equals. Matched entries whose usage differs, instances without that evidence, and all other providers keep their own rows.
 
 This groups the Providers card only. Which Codex instances the model picker offers is T3 configuration: retiring a duplicate instance is a separate operator migration (move its live threads, then disable it in T3 settings).

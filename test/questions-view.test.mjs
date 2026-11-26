@@ -2674,6 +2674,59 @@ test("matched Codex accounts whose usage snapshots differ keep both rows", async
   }
 });
 
+test("a Codex snapshot marked unavailable that still carries data is never discarded", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const week = usedPercent => ({ id: "primary", kind: "weekly", label: "Weekly", usedPercent });
+  const stale = { checkedAt: "2026-11-26T16:20:00Z", unavailable: { reason: "probeFailed", message: "last read failed" },
+    windows: [week(61)], resetCredits: { availableCount: 5 } };
+  const providers = [
+    // The built-in read succeeded with different figures; the other is marked unavailable but
+    // still carries a window and reset credits, so both rows stay.
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:27:55Z", windows: [week(40)] } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: stale },
+    // An entry with no usage object, and one whose unavailable snapshot is empty, carry nothing to lose.
+    { ...base, instanceId: "codex-none", displayName: "Codex none" },
+    { ...base, instanceId: "codex-empty", displayName: "Codex empty", usageLimits: { checkedAt: "2026-11-26T16:00:00Z", windows: [], unavailable: { reason: "unsupported" } } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall"]);
+    assert.match(view.text(card), /Weekly: 40% used/);
+    assert.match(view.text(card), /Weekly: 61% used/);
+    assert.match(view.text(card), /5 reset credits/);
+    assert.match(view.text(card), /last read failed/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("an unavailable Codex snapshot that carries data is kept over entries that carry none", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const providers = [
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:27:55Z", windows: [], unavailable: { reason: "probeFailed" } } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: { checkedAt: "2026-11-26T16:20:00Z",
+      unavailable: { reason: "probeFailed" }, windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 61 }], resetCredits: { availableCount: 5 } } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex with Sheep Recall"]);
+    assert.match(view.text(card), /Weekly: 61% used/);
+    assert.match(view.text(card), /5 reset credits/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
 for (const [label, builtinUsage] of [["none", undefined],
   ["an unavailable read", { checkedAt: "2026-11-26T16:27:55Z", windows: [], unavailable: { reason: "probeFailed" } }]]) {
   test("a grouped Codex account keeps the instance that reports usage when the built-in has " + label, async t => {
