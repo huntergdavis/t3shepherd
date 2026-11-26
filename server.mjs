@@ -10,6 +10,7 @@ import { t3SocketRequests } from "./lib/t3-socket.mjs";
 import { createApprovals, dispatchOverT3 } from "./approvals.mjs";
 import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
+import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
@@ -215,6 +216,7 @@ async function readT3Shell(cookie, environmentId, threadId) {
 const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
+const codexCreditBalance = cachedCodexCreditBalance();
 
 async function deskSession(headers) {
   const auth = await fetch(new URL("/api/auth/session", t3), {
@@ -257,6 +259,8 @@ async function api(req, res, route) {
   // Reserving does not publish an environment; only authenticated results do.
   const observation = route === "bootstrap" ? ++observationSerial : null;
   const sessionHeaders = { cookie: req.headers.cookie || "" };
+  const balanceRead = route === "codex-credit-balance" && req.method === "GET";
+  const balanceEnvironment = balanceRead ? (await descriptor()).environmentId : undefined;
   const session = await deskSession(sessionHeaders);
   if (!session.authenticated && route === "bootstrap")
     return json(res, { paired: false });
@@ -266,6 +270,22 @@ async function api(req, res, route) {
   if (route.startsWith("play/runtime/")) {
     if (!playRuntime?.(req, res, route.slice("play/runtime/".length))) fail(404, "Browser Play is unavailable.");
     return;
+  }
+  if (balanceRead) {
+    const checkEnvironment = async () => {
+      if ((await descriptor()).environmentId !== balanceEnvironment)
+        fail(503, "T3 environment changed during the balance read. Retry.");
+    };
+    await checkEnvironment();
+    const verifyOwner = async () => {
+      await checkEnvironment();
+      requireDeskOwner(await deskSession(sessionHeaders));
+      await checkEnvironment();
+    };
+    const usage = ["127.0.0.1", "[::1]"].includes(t3.hostname)
+      ? await codexCreditBalance(balanceEnvironment, verifyOwner) : { state: "scope-unverified" };
+    res.setHeader("cache-control", "no-store");
+    return json(res, { environmentId: balanceEnvironment, usage });
   }
   if (route === "opencode-go-usage" && req.method === "GET") {
     const { environmentId } = await descriptor(true);

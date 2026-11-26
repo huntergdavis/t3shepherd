@@ -281,6 +281,8 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       DESK_DATA: dir,
       OPENCODE_GO_API_KEY: "",
       OPENCODE_GO_API_KEY_FILE: path.join(dir, "missing-go-key"),
+      DESK_CODEX_CREDITS_T3_DATA: "",
+      DESK_CODEX_CREDITS_HOME: "",
       DESK_PLAY_URL: playUrl,
     },
     stdio: "ignore",
@@ -336,6 +338,13 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       environmentId: envId,
       usage: { unavailable: "Could not read the configured OpenCode Go key." },
     });
+    const balanceUrl = origin + "/desk/api/codex-credit-balance";
+    assert.equal((await fetch(balanceUrl)).status, 401);
+    assert.equal((await fetch(balanceUrl, { headers: { cookie: "reader" } })).status, 403);
+    const balance = await fetch(balanceUrl, { headers: { cookie: "paired" } });
+    assert.equal(balance.status, 200);
+    assert.equal(balance.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await balance.json(), { environmentId: envId, usage: { state: "not-configured" } });
     assert.equal(
       (await bind("Coordinator", "original", "http://other.invalid")).status,
       403,

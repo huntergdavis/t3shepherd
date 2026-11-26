@@ -1089,7 +1089,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1125,6 +1125,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     }
     if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
     if (path === "/desk/api/decisions") return getDecisions ? getDecisions(options) : Response.json({ environmentId, optInError: null, projects: [], unknownOptIns: [] });
+    if (path === "/desk/api/codex-credit-balance")
+      return getCodexBalance ? getCodexBalance(options?.signal) : Response.json({ environmentId, usage: { state: "not-configured" } });
     if (path === "/desk/api/opencode-go-usage")
       return getGoUsage ? getGoUsage(options?.signal) : Response.json({ environmentId, usage: {} });
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
@@ -2508,6 +2510,65 @@ test("provider cards identify reported window scope and absent credits and windo
   assert.match(view.text(), /Weekly: 12% used · models: m1/);
   assert.match(view.text(), /Hourly usage not reported/);
   assert.match(view.text(), /Monthly usage not reported/);
+});
+
+test("Codex balance expires between polls without losing reset credits and windows", async t => {
+  const providers = [{ instanceId: "pilot-codex-recall", displayName: "Codex", driver: "codex", usageLimits: {
+    checkedAt: "2026-11-20T00:00:00Z", resetCredits: { availableCount: 3 },
+    windows: [{ kind: "weekly", label: "Weekly", usedPercent: 12 }],
+  }}];
+  const start = Date.now(), observedAt = new Date(start - 59_000).toISOString();
+  const validUntil = new Date(start + 1000).toISOString();
+  t.mock.method(Date, "now", () => start);
+  let balanceReads = 0;
+  const view = await mountShellList(t, "#projects", undefined, {
+    providers, getCodexBalance: () => {
+      balanceReads++;
+      return Response.json({ environmentId: "fixture", usage: { state: "balance", balance: "0", observedAt, validUntil } });
+    },
+  });
+  t.mock.timers.tick(0);
+  await settle();
+  assert.match(view.text(), /Codex credit balance: 0 credits · observed/);
+  assert.match(view.text(), /3 reset credits/);
+  assert.match(view.text(), /Weekly: 12% used/);
+  t.mock.timers.tick(1000);
+  await settle();
+  assert.equal(balanceReads, 1);
+  assert.match(view.text(), /Codex credit balance: Stale · refresh needed/);
+  assert.doesNotMatch(view.text(), /Codex credit balance: 0 credits/);
+  assert.match(view.text(), /3 reset credits/);
+});
+
+test("Codex balance goes stale when its deadline crosses the first render", async t => {
+  const start = Date.now(), observedAt = new Date(start - 59_999).toISOString();
+  const validUntil = new Date(start + 1).toISOString();
+  let balanceReads = 0, crossed = false;
+  t.mock.method(Date, "now", () => {
+    if (crossed) return start + 1;
+    if (balanceReads && new Error().stack.includes("codexBalanceText")) crossed = true;
+    return start;
+  });
+  const view = await mountShellList(t, "#projects", undefined, {
+    providers: [{ instanceId: "pilot-codex-recall", driver: "codex", usageLimits: {
+      checkedAt: observedAt, resetCredits: { availableCount: 3 },
+      windows: [{ kind: "weekly", label: "Weekly", usedPercent: 12 }],
+    }}],
+    getCodexBalance: () => {
+      balanceReads++;
+      return Response.json({ environmentId: "fixture", usage: {
+        state: "balance", balance: "700.25", observedAt, validUntil,
+      } });
+    },
+  });
+  t.mock.timers.tick(0);
+  await settle();
+  assert.ok(crossed, "the renderer reached the last millisecond of validity");
+  assert.equal(balanceReads, 1);
+  assert.match(view.text(), /3 reset credits/);
+  assert.match(view.text(), /Weekly: 12% used/);
+  assert.doesNotMatch(view.text(), /700\.25 credits/);
+  assert.match(view.text(), /Codex credit balance: Stale · refresh needed/);
 });
 
 for (const configEnvironment of ["foreign", undefined]) {

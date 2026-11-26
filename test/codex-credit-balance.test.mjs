@@ -1,0 +1,144 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { chmod, mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cachedCodexCreditBalance, readCodexCreditBalance } from "../lib/codex-credit-balance.mjs";
+
+async function scratch(t) {
+  const path = await mkdtemp(join(tmpdir(), "codex-credits-"));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+}
+
+async function mockPeer(t, credits, type = "chatgpt", error = false) {
+  const path = await scratch(t);
+  const binary = join(path, "codex");
+  await writeFile(binary, "#!/usr/bin/env node\n" + `
+const assert = require("node:assert/strict");
+const { createInterface } = require("node:readline");
+assert.equal(process.argv[2],"app-server");
+assert.equal(process.env.CODEX_HOME,${JSON.stringify(path)});
+assert.equal(process.env.OPENAI_API_KEY,undefined);
+let initialized = false;
+createInterface({input:process.stdin}).on("line", line => {
+  const {id,method,params}=JSON.parse(line);
+  if (method==="initialized") { initialized=true; return; }
+  let result;
+  if (method==="initialize") result={};
+  else if (method==="account/read") {
+    assert.equal(initialized,true);
+    assert.equal(params.refreshToken,false);
+    result={account:{type:${JSON.stringify(type)},email:"do-not-project"}};
+  } else if (method==="account/rateLimits/read") {
+    assert.equal(params,null);
+    result={accountId:"do-not-project",rateLimitResetCredits:{availableCount:7},rateLimits:{credits:${JSON.stringify(credits)}}};
+  }
+  console.log(JSON.stringify(${error} && method==="account/rateLimits/read" ?
+    {id,error:{message:"private provider error"}} : {id,result}));
+});`);
+  await chmod(binary, 0o700);
+  return { path, binary };
+}
+
+test("reads the decimal Codex account balance with zero and reset counts kept distinct", async t => {
+  const peer = await mockPeer(t, { balance: "0.00", unlimited: false, hasCredits: false });
+  assert.deepEqual(await readCodexCreditBalance(peer.binary, peer.path), { state: "balance", balance: "0.00" });
+});
+
+test("the protocol keeps unlimited, absent and unsuitable accounts distinct", async t => {
+  for (const [credits, type, state] of [
+    [{ balance: null, unlimited: true }, "chatgpt", "unlimited"],
+    [null, "chatgpt", "absent"],
+    [{ balance: "99" }, "apiKey", "unavailable-account"],
+  ]) {
+    const peer = await mockPeer(t, credits, type);
+    assert.deepEqual(await readCodexCreditBalance(peer.binary, peer.path), { state });
+  }
+});
+
+test("API errors are sanitized and a hung app-server is bounded", async t => {
+  const peer = await mockPeer(t, null, "chatgpt", true);
+  const safe = { message: "Could not read Codex credit balance." };
+  await assert.rejects(readCodexCreditBalance(peer.binary, peer.path), safe);
+  const hung = join(peer.path, "hung");
+  await writeFile(hung, "#!/bin/sh\nsleep 60\n", { mode: 0o700 });
+  await assert.rejects(readCodexCreditBalance(hung, peer.path, { timeoutMs: 50 }), safe);
+});
+
+test("cache scopes one read to the paired provider and marks a failed refresh stale without a value", async t => {
+  const data = await scratch(t);
+  const userdata = join(data, "userdata");
+  await mkdir(userdata);
+  await writeFile(join(userdata, "environment-id"), "fixture");
+  await writeFile(join(data, "auth.json"), "synthetic");
+  const settings = join(userdata, "settings.json");
+  await writeFile(settings, JSON.stringify({ providerInstances: {
+    "pilot-codex-recall": { driver: "codex", config: { binaryPath: "/disposable/codex" } },
+  } }));
+  let now = 0, reads = 0;
+  const balance = cachedCodexCreditBalance({
+    env: { DESK_CODEX_CREDITS_T3_DATA: data, DESK_CODEX_CREDITS_HOME: data },
+    now: () => now,
+    read: async (binary, home) => {
+      assert.equal(binary, "/disposable/codex");
+      assert.equal(home, data);
+      if (++reads !== 1) throw new Error("private provider error");
+      return { state: "balance", balance: "10.05" };
+    },
+  });
+  const [first, second] = await Promise.all([balance("fixture"), balance("fixture")]);
+  assert.equal(reads, 1);
+  assert.deepEqual(first, second);
+  assert.equal(first.balance, "10.05");
+  now = 60_000;
+  const stale = await balance("fixture");
+  assert.equal(stale.state, "stale");
+  assert.equal(stale.observedAt, first.observedAt);
+  assert.equal(stale.balance, undefined);
+  assert.deepEqual(await balance("foreign"), { state: "scope-unverified" });
+  assert.equal(reads, 2);
+  await writeFile(settings, "{}");
+  assert.deepEqual(await balance("fixture"), { state: "scope-unverified" });
+});
+
+test("profile switches and in-place sign-in changes cannot use previous balances", async t => {
+  const data = await scratch(t);
+  const userdata = join(data, "userdata"), a = join(data, "a"), b = join(data, "b");
+  for (const dir of [userdata, a, b]) await mkdir(dir);
+  for (const dir of [a, b]) await writeFile(join(dir, "auth.json"), "synthetic");
+  const home = join(data, "profile");
+  await symlink(a, home);
+  await writeFile(join(userdata, "environment-id"), "fixture");
+  await writeFile(join(userdata, "settings.json"), JSON.stringify({ providerInstances: {
+    "pilot-codex-recall": { driver: "codex", config: { binaryPath: "/disposable/codex" } },
+  } }));
+  let reads = 0, hold, started;
+  const reading = new Promise(resolve => { started = resolve; });
+  const paused = new Promise(resolve => { hold = resolve; });
+  let time = 0;
+  const balance = cachedCodexCreditBalance({
+    env: { DESK_CODEX_CREDITS_T3_DATA: data, DESK_CODEX_CREDITS_HOME: home },
+    now: () => time,
+    read: async (_binary, profile) => {
+      assert.ok(profile === a || profile === b, "probe must use a canonical profile path");
+      if (++reads === 4) { started(); await paused; }
+      return { state: "balance", balance: String(reads) };
+    },
+  });
+  assert.equal((await balance("fixture")).balance, "1");
+  await unlink(home);
+  await symlink(b, home);
+  assert.equal((await balance("fixture")).balance, "2");
+  await writeFile(join(b, "next-auth"), "synthetic replacement");
+  await rename(join(b, "next-auth"), join(b, "auth.json"));
+  assert.equal((await balance("fixture")).balance, "3");
+  time = 60_001;
+  const pending = balance("fixture");
+  await reading;
+  const coalesced = balance("fixture");
+  await unlink(join(b, "auth.json"));
+  hold();
+  for (const result of await Promise.all([pending, coalesced]))
+    assert.deepEqual(result, { state: "scope-unverified" });
+});
