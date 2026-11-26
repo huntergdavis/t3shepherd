@@ -167,8 +167,15 @@ test("with the pilot instance retired, the built-in Codex account is read only w
     { ...defaults(), settings: { providerInstances: { "pilot-codex-recall": pilot } } },
     { ...defaults(), providers: [] },
     { ...defaults(), providers: [{ instanceId: "codex", driver: "codex", enabled: false }] },
+    // `enabled` must be an affirmative boolean true: absent and malformed values refuse.
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex" }] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex", enabled: null }] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex", enabled: "true" }] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex", enabled: 1 }] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex", enabled: {} }] },
+    { ...defaults(), providers: [null, { instanceId: "codex", driver: "codex", enabled: true }, { instanceId: "codex", driver: "codex", enabled: true }] },
     { ...defaults(), providers: [{ instanceId: "codex", driver: "opencode" }] },
-    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex" }, { instanceId: "codex", driver: "codex" }] },
+    { ...defaults(), providers: [{ instanceId: "codex", driver: "codex", enabled: true }, { instanceId: "codex", driver: "codex", enabled: true }] },
     { ...defaults(), providers: undefined },
     { ...defaults(), settings: {} },
     { ...defaults(), settings: { providerInstances: [] } },
@@ -194,7 +201,7 @@ test("a policy applied while a built-in balance is cached withdraws it", async t
   await writeFile(join(userdata, "settings.json"), "{}");
   let managed = false, reads = 0;
   const effective = async () => ({ environment: { environmentId: "fixture" }, settings: { providerInstances: {} },
-    providers: [{ instanceId: "codex", driver: "codex" }], ...(managed ? { managedPolicy: { organization: "Example Corp", lockedSettings: [] } } : {}) });
+    providers: [{ instanceId: "codex", driver: "codex", enabled: true }], ...(managed ? { managedPolicy: { organization: "Example Corp", lockedSettings: [] } } : {}) });
   const balance = cachedCodexCreditBalance({
     env: { DESK_CODEX_CREDITS_T3_DATA: data, DESK_CODEX_CREDITS_HOME: data, DESK_CODEX_CREDITS_BINARY: "/disposable/builtin-codex" },
     now: () => 0, read: async () => { reads++; return { state: "balance", balance: "9" }; },
