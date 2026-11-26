@@ -2383,7 +2383,7 @@ function codexBalanceText(result) {
 function providerRenderer(target) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
-  for (const name of ["Claude", "Codex", "OpenCode Go"]) {
+  for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini"]) {
     const box = tag("article", "", "card");
     box.append(tag("h3", name), tag("p", "Loading provider usage…", "muted"));
     providerBoxes.set(name, box);
@@ -2393,8 +2393,29 @@ function providerRenderer(target) {
   let config, goUsage, codexBalance;
   function render(name, box) {
     const children = [tag("h3", name)];
+    if (name === "Gemini") {
+      children.push(tag("p", "Prepaid credit balance unavailable.", "muted"));
+      const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity");
+      let hasQuota = false;
+      for (const provider of instances) {
+        const usage = provider.usageLimits;
+        const checked = Date.parse(usage?.checkedAt);
+        const windows = (usage?.windows || []).filter(window => /^gemini-/.test(window.id) &&
+          Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100);
+        if (provider.enabled === false || usage?.unavailable || !Number.isFinite(checked) || !windows.length) continue;
+        hasQuota = true;
+        children.push(tag("p", "T3 Antigravity quota · " + (provider.displayName || provider.instanceId), "meta"));
+        for (const window of windows) {
+          children.push(tag("p", window.label + ": " + window.usedPercent + "% used" +
+            (window.resetsAt ? " · resets " + window.resetsAt : "")));
+        }
+        children.push(tag("p", "Last checked " + new Date(checked).toLocaleString(), "meta"));
+      }
+      if (!hasQuota) children.push(tag("p", "Antigravity Gemini quota unavailable.", "muted"));
+      box.replaceChildren(...children);
+      return;
+    }
     if (name === "OpenCode Go" && goUsage?.windows) {
-      children.push(tag("p", "Shared allowance for the desk host’s Go account", "meta"));
       for (const [kind, label] of [["rolling", "Rolling 5-hour"], ["weekly", "Weekly"], ["monthly", "Monthly"]]) {
         const window = goUsage.windows[kind];
         children.push(tag("p", window ? label + ": " + window.usedPercent + "% used · " +
@@ -2407,7 +2428,6 @@ function providerRenderer(target) {
     if (name === "Codex") {
       const balance = codexBalanceText(codexBalance);
       children.push(tag("p", "Codex credit balance: " + balance, "meta"));
-      children.push(tag("p", "Source: Codex app-server · desk host account for pilot-codex-recall", "meta"));
     }
     const matches = (config?.providers || []).filter((p) => {
       const id = [p.instanceId, p.driver, p.displayName].filter(Boolean).join(" ").toLowerCase();
@@ -2417,7 +2437,6 @@ function providerRenderer(target) {
     for (const provider of matches) {
       const usage = provider.usageLimits;
       children.push(tag("strong", provider.displayName || provider.instanceId));
-      children.push(tag("p", "Usage is reported for this provider account or instance; project attribution is unavailable.", "meta"));
       if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
       children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
       children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
