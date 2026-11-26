@@ -2546,7 +2546,7 @@ test("Gemini shows only reported T3 Antigravity Gemini quota and never a guessed
     assert.deepEqual([...grid.querySelectorAll("h3")].map(node => node.textContent),
       ["Claude", "Codex", "OpenCode Go", "Gemini"]);
     const card = [...grid.querySelectorAll("article")].at(-1);
-    assert.match(view.text(card), /Prepaid balance: Google shows it only in AI Studio/);
+    assert.match(view.text(card), /Open Google AI Studio/);
     assert.doesNotMatch(view.text(card), /\$\s?\d|Prepaid credit balance unavailable/);
     assert.match(view.text(card), /T3 Antigravity quota · Fixture Antigravity/);
     assert.match(view.text(card), /Gemini Argon · Weekly: 0% used · resets/);
@@ -2581,7 +2581,7 @@ test("Gemini shows the live key state and the Gemini CLI's recorded usage", asyn
     const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")].at(-1);
     const text = view.text(card);
     assert.match(text, /API key: working · standard tier · checked /);
-    assert.match(text, /Usage recorded by the Gemini CLI on this host/);
+    assert.doesNotMatch(text, /Usage recorded by the Gemini CLI on this host/);
     assert.match(text, new RegExp("Last 24 hours: " + (224921).toLocaleString() + " tokens · 13 requests"));
     assert.match(text, new RegExp("Last 7 days: " + (1224921).toLocaleString() + " tokens · 40 requests"));
     assert.match(text, /gemini-3\.8-flash: .* tokens · 40 requests \(7 days\)/);
@@ -2802,7 +2802,6 @@ test("Gemini distinguishes same-name Antigravity quota by instance", async t => 
     const stamp = "Last checked " + new Date(checkedAt).toLocaleString();
     assert.deepEqual([...card.children].map(node => node.textContent), [
       "Gemini", "API key check not configured on this desk.", "Gemini CLI usage not configured on this desk.",
-      "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.",
       "Open Google AI Studio",
       "T3 Antigravity quota · Antigravity (instance: antigravity-personal)",
       "Gemini · Weekly: 0% used", stamp,
@@ -9529,24 +9528,32 @@ test("Decisions: no opted-in project says so and shows only names; the route wor
 });
 
 
-test("Gemini shows signed-in Antigravity quota and AI credits separately from prepaid balance", async t => {
+test("Gemini orders quota, credits, key state and unheaded CLI usage while keeping independent failures", async t => {
   const checkedAt = "2026-11-26T00:00:00Z";
+  const reset = "2026-11-30T00:00:00.000Z";
+  const cliUsage = { requests: 1, total: 18, input: 12, output: 6, cached: 0, thoughts: 0 };
+  const geminiStatus = { key: { state: "working", serviceTier: "standard" },
+    cli: { state: "recorded", day: cliUsage, week: cliUsage, all: cliUsage,
+      models: [{ model: "gemini-test", ...cliUsage }] } };
   let reads = 0;
   const view = await mountShellList(t, "#inbox", undefined, {
     strip: true,
     providers: [{ instanceId: "antigravity", driver: "antigravity", enabled: true,
       auth: { status: "authenticated", type: "oauth-personal" },
       usageLimits: { checkedAt, windows: [], unavailable: { reason: "unsupported" } } }],
+    getGeminiStatus: () => Response.json({ environmentId: "fixture", usage: geminiStatus }),
     getAntigravityQuota: () => {
       reads++;
       if (reads === 1) return Response.json({ environmentId: "fixture", usage: { state: "checking" } });
       if (reads === 5) return Response.json({ error: "Request failed." }, { status: 503 });
       return Response.json({ environmentId: "fixture", usage: { state: "checked",
-        quota: { state: "reported", checkedAt, windows: [
-          { window: "weekly", remainingFraction: 0.75, resetsAt: "2026-11-30T00:00:00.000Z" },
+        quota: reads === 6 ? { state: "unavailable" } : { state: "reported", checkedAt, windows: [
+          { window: "5h", remainingFraction: 1, resetsAt: null },
+          { window: "weekly", remainingFraction: 0.75, resetsAt: reset },
         ] },
         refreshing: reads === 3,
-        aiCredits: reads <= 3 ? { state: "reported", balance: 0, checkedAt } : { state: "unavailable" },
+        aiCredits: reads === 4 ? { state: "unavailable" }
+          : { state: "reported", balance: 0, checkedAt: "2026-11-26T00:00:15Z" },
       } });
     },
   });
@@ -9556,31 +9563,51 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
   try {
     await view.tick(0);
     const panel = view.elements.get("#desk-providers");
-    assert.match(view.text(panel), /Checking Antigravity quota and AI credits/);
+    assert.match(view.text(panel), /Checking Antigravity quota…/);
     assert.doesNotMatch(view.text(panel), /Antigravity CLI Gemini quota unavailable|T3 Antigravity reports no Gemini quota/);
     await view.tick(2_999);
     assert.equal(reads, 1);
     await view.tick(1);
-    assert.match(view.text(panel), /Antigravity CLI · signed-in Google account/);
-    assert.match(view.text(panel), /Gemini weekly: 25% used · 75% left · resets/);
-    assert.match(view.text(panel), /Quota read/);
-    assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
-    assert.match(view.text(panel), /Prepaid balance: Google shows it only in AI Studio/);
-    assert.doesNotMatch(view.text(panel), /Prepaid credit balance unavailable/);
-    assert.doesNotMatch(view.text(panel), /T3 Antigravity reports no Gemini quota/);
+    const card = [...panel.children[0].querySelectorAll("article")].at(-1);
+    const lines = [...card.children].map(node => node.textContent);
+    assert.deepEqual(lines.slice(0, 5), [
+      "Gemini",
+      "Gemini weekly: 25% used · 75% left · resets " + new Date(reset).toLocaleString(),
+      "Gemini five-hour: 0% used · 100% left · reset time unavailable",
+      "Antigravity AI credits: 0",
+      "API key: working · standard tier",
+    ]);
+    assert.match(lines[5], /^Last 24 hours: 18 tokens · 1 requests/);
+    assert.match(lines[6], /^Last 7 days: 18 tokens · 1 requests/);
+    assert.match(lines[7], /^gemini-test: 18 tokens · 1 requests/);
+    assert.deepEqual(lines.slice(8), ["Open Google AI Studio",
+      "Antigravity checked " + new Date(checkedAt).toLocaleString()]);
+    for (const removed of [
+      "Usage recorded by the Gemini CLI on this host",
+      "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.",
+      "Antigravity CLI · signed-in Google account",
+    ]) assert.ok(!lines.includes(removed), "unexpected row " + removed);
+    assert.doesNotMatch(view.text(panel), /Quota read|Antigravity AI credits: 0 · read|T3 Antigravity reports no Gemini quota/);
     await view.tick(60_000);
-    assert.match(view.text(panel), /Checking Antigravity quota and AI credits/);
-    assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
+    assert.match(view.text(panel), /Checking Antigravity quota…/);
+    assert.match(view.text(panel), /Antigravity AI credits: 0/);
     await view.tick(3_000);
     assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
     assert.doesNotMatch(view.text(panel), /Antigravity AI credits: 0/);
+    assert.match(view.text(panel), /Gemini weekly: 25% used · 75% left/);
+    assert.match(view.text(panel), /API key: working · standard tier/);
     await view.tick(60_000);
     assert.match(view.text(panel), /Antigravity CLI Gemini quota unavailable/);
     assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
     assert.doesNotMatch(view.text(panel), /Checking Antigravity quota|Antigravity CLI · signed-in Google account|Gemini weekly: 25% used/);
+    await view.tick(60_000);
+    assert.match(view.text(panel), /Antigravity CLI Gemini quota unavailable/);
+    assert.match(view.text(panel), /Antigravity AI credits: 0/);
+    assert.match(view.text(panel), /API key: working · standard tier/);
+    assert.doesNotMatch(view.text(panel), /Gemini weekly: 25% used|Antigravity AI credit balance unavailable/);
   } finally {
     toggle.onclick();
   }
   await view.tick(60_000);
-  assert.equal(reads, 5);
+  assert.equal(reads, 6);
 });
