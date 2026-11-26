@@ -13,6 +13,7 @@ import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
+import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
@@ -217,6 +218,7 @@ async function readT3Shell(cookie, environmentId, threadId) {
 const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
+const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
 
 async function deskSession(headers) {
@@ -255,7 +257,8 @@ const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStor
   confirmOwner: async headers => requireDeskOwner(await deskSession(headers)),
 });
 
-const antigravityQuota = cachedAntigravityQuota({ cwd: dir });
+const antigravityLifetime = new AbortController();
+const antigravityQuota = cachedAntigravityQuota({ cwd: dir, signal: antigravityLifetime.signal });
 
 async function antigravityQuotaRoute(req, res) {
   const { environmentId } = await descriptor();
@@ -283,7 +286,9 @@ async function api(req, res, route) {
   const observation = route === "bootstrap" ? ++observationSerial : null;
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const balanceRead = route === "codex-credit-balance" && req.method === "GET";
-  const balanceEnvironment = balanceRead ? (await descriptor()).environmentId : undefined;
+  const geminiRead = route === "gemini-status" && req.method === "GET";
+  // Account reads bind the environment before authenticating, so the owner verdict is for it.
+  const balanceEnvironment = balanceRead || geminiRead ? (await descriptor()).environmentId : undefined;
   const session = await deskSession(sessionHeaders);
   if (!session.authenticated && route === "bootstrap")
     return json(res, { paired: false });
@@ -294,10 +299,10 @@ async function api(req, res, route) {
     if (!playRuntime?.(req, res, route.slice("play/runtime/".length))) fail(404, "Browser Play is unavailable.");
     return;
   }
-  if (balanceRead) {
+  if (balanceRead || geminiRead) {
     const checkEnvironment = async () => {
       if ((await descriptor()).environmentId !== balanceEnvironment)
-        fail(503, "T3 environment changed during the balance read. Retry.");
+        fail(503, "T3 environment changed during the " + (geminiRead ? "Gemini" : "balance") + " read. Retry.");
     };
     await checkEnvironment();
     const verifyOwner = async () => {
@@ -305,6 +310,13 @@ async function api(req, res, route) {
       requireDeskOwner(await deskSession(sessionHeaders));
       await checkEnvironment();
     };
+    if (geminiRead) {
+      const usage = await geminiStatus();
+      // The read took time: the same owner must still hold access in the same environment.
+      await verifyOwner();
+      res.setHeader("cache-control", "no-store");
+      return json(res, { environmentId: balanceEnvironment, usage });
+    }
     // T3's effective configuration for this owner and environment, including any managed policy.
     const effectiveConfig = async () => (await t3SocketRequests(t3, sessionHeaders.cookie, balanceEnvironment,
       [{ tag: "server.getConfig", payload: {} }], { timeoutMs: SHELL_READ_TIMEOUT_MS }))[0];
@@ -783,6 +795,7 @@ server.on("upgrade", (req, socket, head) => {
   proxyUpgrade(req, socket, head, t3);
 });
 server.on("close", () => {
+  antigravityLifetime.abort();
   tmpConsumers.stop();
   playSaveStore?.close();
 });

@@ -251,12 +251,11 @@ function setPanel(key, open, hasFreshBootstrap = false) {
         read.config(null);
       },
     }));
-    if (read) for (const [path, publish] of providerUsageReads(read).concat([["antigravity-quota", read.antigravity]]))
+    if (read) for (const [path, publish] of providerUsageReads(read))
       stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
   }
-  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance"])
+  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status", "antigravity-quota"])
     stripRefresh.get(path)?.visibilityChanged();
-  if (key === "providers") stripRefresh.get("antigravity-quota")?.visibilityChanged();
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
   else poll?.visibilityChanged();
@@ -2279,17 +2278,20 @@ function startStatusPolling(generation, view, update = () => {}) {
   hostTimer?.unref?.();
 }
 function providerUsageReads(render) {
-  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex]];
+  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex], ["gemini-status", render.gemini], ["antigravity-quota", render.antigravity]];
 }
 
 function createProviderUsageRefresh(visible, environmentId, path, publish) {
   const balance = path === "codex-credit-balance";
-  let authority, expiry;
+  const antigravity = path === "antigravity-quota";
+  let authority, expiry, checkingAntigravity = false;
   const poll = createHostRefresh({
     visible,
+    refreshDelay: () => checkingAntigravity ? 3_000 : undefined,
     read(signal) {
       authority = ++deskReadOrder;
-      if (balance) publish();
+      if (antigravity) checkingAntigravity = true;
+      if (balance || antigravity) publish();
       return api("/desk/api/" + path, undefined, signal);
     },
     publish(result) {
@@ -2298,6 +2300,7 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
         verifyPanelEnvironment();
         return;
       }
+      checkingAntigravity = antigravity && (result.usage?.state === "checking" || result.usage?.refreshing === true);
       publish(result.usage);
       clearTimeout(expiry);
       if (balance && ["balance", "unlimited"].includes(result.usage?.state)) {
@@ -2313,9 +2316,12 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
     },
     failed(error) {
       if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
-      if (path === "antigravity-quota") return publish({ state: "unavailable" });
+      if (antigravity) {
+        checkingAntigravity = false;
+        return publish({ state: "unavailable" });
+      }
       clearTimeout(expiry);
-      publish(balance ? { state: "error" } :
+      publish(balance ? { state: "error" } : path === "gemini-status" ? { failed: true } :
         { unavailable: "Could not refresh OpenCode Go usage." });
     },
   });
@@ -2359,7 +2365,7 @@ function legacyProjectPanels(usageNodes) {
   content.append(providers);
   const visible = () => pageActive && document.visibilityState !== "hidden" &&
     generation === version && content.contains(providers) && providers.open;
-  for (const [path, publish] of providerUsageReads(render).concat([["antigravity-quota", render.antigravity]])) {
+  for (const [path, publish] of providerUsageReads(render)) {
     const poll = createProviderUsageRefresh(visible, environmentId, path, publish);
     legacyUsageRefresh.push(poll);
     providers.addEventListener("toggle", poll.visibilityChanged);
@@ -2382,6 +2388,85 @@ function codexBalanceText(result) {
   return "Unavailable · account read failed";
 }
 
+// Codex instances that T3 reports as the same signed-in account (same continuation group, sign-in
+// type, account email and workspace, all present) share one account's usage, so the Codex card shows
+// it once. Two entries merge only when the card would show the same thing for both: either one has
+// no usage snapshot at all, or their snapshots are identical apart from the check time, and then the
+// most recently checked one is kept. Any other difference (figures, reset credits, an unavailable
+// reason or message, an empty successful read beside a failed one) keeps both rows, as do entries
+// without that account evidence and all other providers.
+// This groups the Providers card only; which instances the model picker offers is T3 configuration.
+const reportedUsage = provider => JSON.stringify({ ...provider.usageLimits, checkedAt: undefined });
+const checkedTime = provider => { const time = Date.parse(provider.usageLimits?.checkedAt); return Number.isFinite(time) ? time : -Infinity; };
+const nonEmptyText = value => typeof value === "string" && value.length > 0;
+function singleAccountProviders(providers) {
+  const builtin = entry => entry.instanceId === entry.driver;
+  const rows = [], accounts = new Map();
+  for (const provider of providers) {
+    const auth = provider.auth || {};
+    const proven = provider.driver === "codex" && provider.enabled !== false && auth.status === "authenticated" &&
+      [provider.continuation?.groupKey, auth.type, auth.email, auth.workspaceId].every(nonEmptyText);
+    if (!proven) { rows.push([provider]); continue; }
+    const key = JSON.stringify([provider.continuation.groupKey, auth.type, auth.email, auth.workspaceId]);
+    if (!accounts.has(key)) accounts.set(key, []);
+    const kept = accounts.get(key);
+    const match = kept.find(row => !row[0].usageLimits || !provider.usageLimits || reportedUsage(row[0]) === reportedUsage(provider));
+    if (!match) {
+      const row = [provider];
+      kept.push(row);
+      rows.push(row);
+    } else if ((provider.usageLimits && !match[0].usageLimits) ||
+        (Boolean(provider.usageLimits) === Boolean(match[0].usageLimits) && (checkedTime(provider) > checkedTime(match[0]) ||
+          (checkedTime(provider) === checkedTime(match[0]) && builtin(provider) && !builtin(match[0]))))) {
+      match[0] = provider;
+    }
+  }
+  return rows.map(row => row[0]);
+}
+
+const tokenCount = value => Number(value).toLocaleString();
+function geminiUsageLine(label, usage) {
+  return label + ": " + tokenCount(usage.total) + " tokens · " + tokenCount(usage.requests) + " requests (" +
+    tokenCount(usage.input) + " in, " + tokenCount(usage.cached) + " cached, " + tokenCount(usage.output) + " out, " +
+    tokenCount(usage.thoughts) + " thinking)";
+}
+function geminiStatusLines(status) {
+  if (!status) return [tag("p", "Loading Gemini status…", "muted")];
+  if (status.failed) return [tag("p", "Could not refresh Gemini status.", "muted")];
+  const lines = [], key = status.key || {}, cli = status.cli || {};
+  const checked = Number.isFinite(Date.parse(key.checkedAt)) ? " · checked " + new Date(key.checkedAt).toLocaleTimeString() : "";
+  const keyText = {
+    working: "API key: working" + (key.serviceTier ? " · " + key.serviceTier + " tier" : ""),
+    "out-of-credit": "API key: out of prepaid credit (Google returned 402). Add credit in AI Studio.",
+    "rate-limited": "API key: rate limited right now (Google returned 429).",
+    rejected: "API key: rejected by Google. Check the key.",
+    unreachable: "API key: could not reach Google.",
+    error: "API key: check failed.",
+    "scope-unverified": "API key: the desk could not read the configured key file.",
+  }[key.state];
+  lines.push(keyText ? tag("p", keyText + checked, key.state === "working" ? "" : "muted")
+    : tag("p", "API key check not configured on this desk.", "muted"));
+  if (cli.state === "recorded") {
+    lines.push(tag("p", "Usage recorded by the Gemini CLI on this host", "meta"));
+    if (cli.partial) lines.push(tag("p", "Partial: some session logs were skipped or cut short, so these are minimums.", "muted"));
+    if (!cli.all.requests) lines.push(tag("p", cli.partial ? "No requests found in the logs that were read." : "No Gemini CLI requests recorded yet.", "muted"));
+    else {
+      lines.push(tag("p", geminiUsageLine("Last 24 hours", cli.day)));
+      lines.push(tag("p", geminiUsageLine("Last 7 days", cli.week)));
+      for (const model of cli.models || [])
+        lines.push(tag("p", model.model + ": " + tokenCount(model.total) + " tokens · " + tokenCount(model.requests) + " requests (7 days)", "meta"));
+      if (cli.lastActivityAt) lines.push(tag("p", "Last request " + new Date(cli.lastActivityAt).toLocaleString(), "meta"));
+    }
+  } else if (cli.state === "not-configured") {
+    lines.push(tag("p", "Gemini CLI usage not configured on this desk.", "muted"));
+  } else {
+    lines.push(tag("p", "Gemini CLI usage unavailable: the desk could not read the configured CLI home.", "muted"));
+  }
+  lines.push(tag("p", "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.", "meta"),
+    external("Open Google AI Studio", "https://aistudio.google.com/"));
+  return lines;
+}
+
 function providerRenderer(target) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
@@ -2393,16 +2478,20 @@ function providerRenderer(target) {
     providerGrid.append(box);
   }
   target.append(providerGrid);
-  let config, goUsage, codexBalance;
+  let config, goUsage, codexBalance, geminiStatus;
   function render(name, box) {
     const children = [tag("h3", name)];
     if (name === "Gemini") {
-      children.push(tag("p", "Prepaid credit balance unavailable.", "muted"));
+      children.push(...geminiStatusLines(geminiStatus));
       const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity" && provider.enabled !== false);
       let hasQuota = false;
+      const cliQuota = antigravity?.quota?.state === "reported";
+      const cliCredits = antigravity?.aiCredits?.state === "reported";
+      const cliChecking = antigravity?.state === "checking" || antigravity?.refreshing === true;
       if (antigravity && antigravity.state !== "not-configured") {
-        children.push(tag("p", "Antigravity CLI · signed-in Google account", "meta"));
-        if (antigravity?.quota?.state === "reported") {
+        children.push(tag("p", cliQuota || cliCredits ? "Antigravity CLI · signed-in Google account" : "Antigravity CLI", "meta"));
+        if (cliChecking) children.push(tag("p", "Checking Antigravity quota and AI credits…", "muted"));
+        if (cliQuota) {
           for (const window of antigravity.quota.windows) {
             const label = window.window === "weekly" ? "Gemini weekly" : "Gemini five-hour";
             const left = Number((100 * window.remainingFraction).toFixed(2));
@@ -2411,13 +2500,13 @@ function providerRenderer(target) {
               (window.resetsAt ? " · resets " + new Date(window.resetsAt).toLocaleString() : "")));
           }
           children.push(tag("p", "Quota read " + new Date(antigravity.quota.checkedAt).toLocaleString(), "meta"));
-        } else {
+        } else if (!cliChecking) {
           children.push(tag("p", "Antigravity CLI Gemini quota unavailable.", "muted"));
         }
-        if (antigravity?.aiCredits?.state === "reported") {
+        if (cliCredits) {
           children.push(tag("p", "Antigravity AI credits: " + antigravity.aiCredits.balance.toLocaleString() +
             " · read " + new Date(antigravity.aiCredits.checkedAt).toLocaleString()));
-        } else {
+        } else if (!cliChecking) {
           children.push(tag("p", "Antigravity AI credit balance unavailable.", "muted"));
         }
       }
@@ -2437,7 +2526,11 @@ function providerRenderer(target) {
         }
         children.push(tag("p", "Last checked " + new Date(checked).toLocaleString(), "meta"));
       }
-      if (!hasQuota) children.push(tag("p", "Antigravity Gemini quota unavailable.", "muted"));
+      const keySignIn = provider => provider.auth?.status === "authenticated" && provider.auth.type === "gemini-api-key" &&
+        provider.usageLimits?.unavailable?.reason === "unsupported";
+      if (!hasQuota && !cliQuota && !cliChecking && instances.some(keySignIn))
+        children.push(tag("p", "T3 Antigravity is signed in with a Gemini API key; T3 reports no quota for that sign-in.", "meta"));
+      else if (!hasQuota && !cliQuota && !cliChecking) children.push(tag("p", "T3 Antigravity reports no Gemini quota.", "muted"));
       box.replaceChildren(...children);
       return;
     }
@@ -2460,9 +2553,11 @@ function providerRenderer(target) {
       const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
       return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
     });
-    for (const provider of matches) {
+    const accounts = name === "Codex" ? singleAccountProviders(matches) : matches;
+    for (const provider of accounts) {
       const usage = provider.usageLimits;
-      children.push(tag("strong", provider.displayName || provider.instanceId));
+      if (name !== "Codex" || accounts.length > 1 || (provider.displayName || provider.instanceId) !== name)
+        children.push(tag("strong", provider.displayName || provider.instanceId));
       if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
       children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
       children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
@@ -2486,7 +2581,8 @@ function providerRenderer(target) {
   }
   return {
     antigravity(next) {
-      antigravity = next;
+      if (next === undefined && antigravity) return;
+      antigravity = next ?? { state: "checking" };
       render("Gemini", providerBoxes.get("Gemini"));
     },
     config(next) {
@@ -2496,6 +2592,10 @@ function providerRenderer(target) {
     codex(next) {
       if (next !== undefined) codexBalance = next;
       render("Codex", providerBoxes.get("Codex"));
+    },
+    gemini(next) {
+      geminiStatus = next;
+      render("Gemini", providerBoxes.get("Gemini"));
     },
     go(next) {
       goUsage = next;

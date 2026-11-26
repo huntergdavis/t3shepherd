@@ -1089,7 +1089,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions, getAntigravityQuota } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getGeminiStatus, getProjection, workspaceUsage = null, holdBootstrap, getStatus, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getDecisions, getAntigravityQuota } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1127,6 +1127,9 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     if (path === "/desk/api/decisions") return getDecisions ? getDecisions(options) : Response.json({ environmentId, optInError: null, projects: [], unknownOptIns: [] });
     if (path === "/desk/api/codex-credit-balance")
       return getCodexBalance ? getCodexBalance(options?.signal) : Response.json({ environmentId, usage: { state: "not-configured" } });
+    if (path === "/desk/api/gemini-status")
+      return getGeminiStatus ? getGeminiStatus(options?.signal)
+        : Response.json({ environmentId, usage: { key: { state: "not-configured" }, cli: { state: "not-configured" } } });
     if (path === "/desk/api/antigravity-quota")
       return getAntigravityQuota?.() ?? Response.json({ environmentId, usage: { state: "not-configured" } });
     if (path === "/desk/api/opencode-go-usage")
@@ -2514,7 +2517,7 @@ test("provider cards identify reported window scope and absent credits and windo
   assert.match(view.text(), /Monthly usage not reported/);
 });
 
-test("Gemini shows only reported T3 Antigravity Gemini quota and withholds prepaid balance", async t => {
+test("Gemini shows only reported T3 Antigravity Gemini quota and never a guessed prepaid balance", async t => {
   const checkedAt = "2026-11-26T00:00:00Z";
   const gemini = { id: "gemini-argon-weekly", label: "Gemini Argon · Weekly", usedPercent: 0,
     resetsAt: "2026-11-30T00:00:00Z" };
@@ -2543,20 +2546,244 @@ test("Gemini shows only reported T3 Antigravity Gemini quota and withholds prepa
     assert.deepEqual([...grid.querySelectorAll("h3")].map(node => node.textContent),
       ["Claude", "Codex", "OpenCode Go", "Gemini"]);
     const card = [...grid.querySelectorAll("article")].at(-1);
-    assert.match(view.text(card), /Prepaid credit balance unavailable/);
+    assert.match(view.text(card), /Prepaid balance: Google shows it only in AI Studio/);
+    assert.doesNotMatch(view.text(card), /\$\s?\d|Prepaid credit balance unavailable/);
     assert.match(view.text(card), /T3 Antigravity quota · Fixture Antigravity/);
     assert.match(view.text(card), /Gemini Argon · Weekly: 0% used · resets/);
     assert.match(view.text(card), /Last checked/);
     assert.doesNotMatch(view.text(card), /Claude & GPT shared|OpenCode Gemini quota|Disabled quota/);
     reported = false;
     await view.tick(60_000);
-    assert.match(view.text(card), /Antigravity Gemini quota unavailable/);
-    assert.match(view.text(card), /Prepaid credit balance unavailable/);
+    assert.match(view.text(card), /T3 Antigravity reports no Gemini quota/);
     assert.doesNotMatch(view.text(card), /0% used|Last checked/);
   } finally {
     toggle.onclick();
   }
 });
+
+test("Gemini shows the live key state and the Gemini CLI's recorded usage", async t => {
+  const usage = (requests, total) => ({ requests, input: total - 30, output: 10, cached: 400, thoughts: 20, total });
+  let status = {
+    key: { state: "working", serviceTier: "standard", checkedAt: "2026-11-26T16:35:30.899Z" },
+    cli: { state: "recorded", day: usage(13, 224921), week: usage(40, 1224921), all: usage(40, 1224921),
+      models: [{ model: "gemini-3.8-flash", ...usage(40, 1224921) }], lastActivityAt: "2026-11-26T15:30:50.394Z" },
+  };
+  const providers = [{ instanceId: "antigravity", driver: "antigravity", displayName: "Antigravity", enabled: true,
+    auth: { status: "authenticated", type: "gemini-api-key" },
+    usageLimits: { checkedAt: "2026-11-26T16:26:16.195Z", windows: [], unavailable: { reason: "unsupported" } } }];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers,
+    getGeminiStatus: () => Response.json({ environmentId: "fixture", usage: status }) });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    await settle();
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")].at(-1);
+    const text = view.text(card);
+    assert.match(text, /API key: working · standard tier · checked /);
+    assert.match(text, /Usage recorded by the Gemini CLI on this host/);
+    assert.match(text, new RegExp("Last 24 hours: " + (224921).toLocaleString() + " tokens · 13 requests"));
+    assert.match(text, new RegExp("Last 7 days: " + (1224921).toLocaleString() + " tokens · 40 requests"));
+    assert.match(text, /gemini-3\.8-flash: .* tokens · 40 requests \(7 days\)/);
+    assert.match(text, /T3 Antigravity is signed in with a Gemini API key; T3 reports no quota for that sign-in/);
+    assert.doesNotMatch(text, /unavailable|Partial|billed|\$\s?\d/);
+    status = { key: { state: "out-of-credit", checkedAt: "2026-11-26T17:00:00Z" }, cli: { state: "unavailable" } };
+    // A signed-out API-key instance, or one whose quota read failed, gets no sign-in claim.
+    providers[0].auth = { status: "unauthenticated", type: "gemini-api-key" };
+    await view.tick(60_000);
+    await settle();
+    assert.match(view.text(card), /API key: out of prepaid credit \(Google returned 402\)/);
+    assert.match(view.text(card), /Gemini CLI usage unavailable: the desk could not read the configured CLI home/);
+    assert.match(view.text(card), /T3 Antigravity reports no Gemini quota/);
+    assert.doesNotMatch(view.text(card), /is signed in with a Gemini API key|No Gemini CLI requests recorded yet/);
+    status = { key: { state: "working", checkedAt: "2026-11-26T17:05:00Z" },
+      cli: { state: "recorded", partial: true, day: usage(0, 30), week: usage(2, 500), all: usage(2, 500), models: [], lastActivityAt: null } };
+    providers[0].auth = { status: "authenticated", type: "gemini-api-key" };
+    providers[0].usageLimits = { checkedAt: "2026-11-26T16:26:16.195Z", windows: [], unavailable: { reason: "probeFailed" } };
+    await view.tick(60_000);
+    await settle();
+    assert.match(view.text(card), /Partial: some session logs were skipped or cut short, so these are minimums/);
+    assert.match(view.text(card), /T3 Antigravity reports no Gemini quota/);
+    assert.doesNotMatch(view.text(card), /is signed in with a Gemini API key/);
+    status = { key: { state: "working" }, cli: { state: "recorded", partial: true, day: usage(0, 30), week: usage(0, 30), all: { ...usage(0, 30), requests: 0 }, models: [] } };
+    await view.tick(60_000);
+    await settle();
+    assert.match(view.text(card), /No requests found in the logs that were read/);
+    assert.doesNotMatch(view.text(card), /No Gemini CLI requests recorded yet/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("Codex instances proven to be one signed-in account show as a single Codex entry", async t => {
+  const usageLimits = { checkedAt: "2026-11-26T16:27:55Z", windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 100 }],
+    resetCredits: { availableCount: 1 } };
+  const account = { continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true,
+    auth: { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" }, usageLimits };
+  const noIdentity = { ...account, auth: { status: "authenticated", type: "chatgpt" } };
+  const providers = [
+    { instanceId: "pilot-codex-recall", driver: "codex", displayName: "Codex with Sheep Recall", ...account },
+    { instanceId: "codex", driver: "codex", displayName: "Codex", ...account },
+    { instanceId: "codex-other", driver: "codex", displayName: "Other Codex account", ...account,
+      auth: { ...account.auth, email: "second@example.test" } },
+    // Same group and sign-in type but no account identity: no evidence, so both stay.
+    { instanceId: "codex-anon-a", driver: "codex", displayName: "Unidentified A", ...noIdentity },
+    { instanceId: "codex-anon-b", driver: "codex", displayName: "Unidentified B", ...noIdentity },
+    // Grouping is Codex-only: identical Claude entries are left alone.
+    { instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude", ...account },
+    { instanceId: "claude-second", driver: "claudeAgent", displayName: "Claude second", ...account },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const cards = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")];
+    const names = card => [...card.querySelectorAll("strong")].map(node => node.textContent);
+    assert.deepEqual(names(cards[1]), ["Codex", "Other Codex account", "Unidentified A", "Unidentified B"]);
+    assert.doesNotMatch(view.text(cards[1]), /Codex with Sheep Recall/);
+    assert.equal(view.text(cards[1]).match(/1 reset credits/g).length, 4);
+    assert.deepEqual(names(cards[0]), ["Claude", "Claude second"]);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("matched Codex accounts whose usage snapshots differ keep both rows", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const week = usedPercent => ({ id: "primary", kind: "weekly", label: "Weekly", usedPercent });
+  const providers = [
+    // Both snapshots succeed but disagree: the built-in one lacks reset credits and a window.
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:27:55Z", windows: [week(40)] } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: { checkedAt: "2026-11-26T16:20:00Z",
+      windows: [week(40), { id: "five_hour", kind: "session", label: "Session", usedPercent: 9 }], resetCredits: { availableCount: 2 } } },
+    // Same data as the built-in apart from the check time: this one merges into it.
+    { ...base, instanceId: "codex-copy", displayName: "Codex copy", usageLimits: { checkedAt: "2026-11-26T16:00:00Z", windows: [week(40)] } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall"]);
+    assert.match(view.text(card), /2 reset credits/);
+    assert.match(view.text(card), /Session: 9% used/);
+    assert.equal(view.text(card).match(/Weekly: 40% used/g).length, 2);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("a Codex snapshot marked unavailable that still carries data is never discarded", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const week = usedPercent => ({ id: "primary", kind: "weekly", label: "Weekly", usedPercent });
+  const stale = { checkedAt: "2026-11-26T16:20:00Z", unavailable: { reason: "probeFailed", message: "last read failed" },
+    windows: [week(61)], resetCredits: { availableCount: 5 } };
+  const providers = [
+    // The built-in read succeeded with different figures; the other is marked unavailable but
+    // still carries a window and reset credits, so both rows stay.
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:27:55Z", windows: [week(40)] } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: stale },
+    // An entry with no usage snapshot merges; an empty unavailable snapshot differs, so it keeps its row.
+    { ...base, instanceId: "codex-none", displayName: "Codex none" },
+    { ...base, instanceId: "codex-empty", displayName: "Codex empty", usageLimits: { checkedAt: "2026-11-26T16:00:00Z", windows: [], unavailable: { reason: "unsupported" } } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall", "Codex empty"]);
+    assert.match(view.text(card), /unsupported/);
+    assert.match(view.text(card), /Weekly: 40% used/);
+    assert.match(view.text(card), /Weekly: 61% used/);
+    assert.match(view.text(card), /5 reset credits/);
+    assert.match(view.text(card), /last read failed/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("a failed empty Codex snapshot and an unavailable one that carries data both stay", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const providers = [
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:27:55Z", windows: [], unavailable: { reason: "probeFailed" } } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: { checkedAt: "2026-11-26T16:20:00Z",
+      unavailable: { reason: "probeFailed" }, windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 61 }], resetCredits: { availableCount: 5 } } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall"]);
+    assert.match(view.text(card), /Weekly: 61% used/);
+    assert.match(view.text(card), /5 reset credits/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+test("a successful empty Codex snapshot keeps its freshness beside a failed empty one", async t => {
+  const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+  const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+  const providers = [
+    { ...base, instanceId: "codex", displayName: "Codex", usageLimits: { checkedAt: "2026-11-26T16:00:00Z", windows: [], unavailable: { reason: "probeFailed", message: "first failure" } } },
+    { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: { checkedAt: "2026-11-26T16:30:00Z", windows: [] } },
+    { ...base, instanceId: "codex-third", displayName: "Codex third", usageLimits: { checkedAt: "2026-11-26T16:10:00Z", windows: [], unavailable: { reason: "timeout", message: "second failure" } } },
+    // Identical to the successful read apart from an older check time: merges, and the newer time shows.
+    { ...base, instanceId: "codex-older", displayName: "Codex older", usageLimits: { checkedAt: "2026-11-26T15:00:00Z", windows: [] } },
+  ];
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall", "Codex third"]);
+    const text = view.text(card);
+    assert.match(text, /Checked 2026-11-26T16:00:00Z · first failure/);
+    assert.match(text, /Checked 2026-11-26T16:30:00Z(?! ·)/);
+    assert.match(text, /Checked 2026-11-26T16:10:00Z · second failure/);
+    assert.doesNotMatch(text, /15:00:00Z/);
+  } finally {
+    toggle.onclick();
+  }
+});
+
+for (const [label, builtinUsage] of [["none", undefined],
+  ["an unavailable read", { checkedAt: "2026-11-26T16:27:55Z", windows: [], unavailable: { reason: "probeFailed" } }]]) {
+  test("a grouped Codex account keeps the instance that reports usage when the built-in has " + label, async t => {
+    const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+    const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+    const reported = { checkedAt: "2026-11-26T16:27:55Z", windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 42 }],
+      resetCredits: { availableCount: 3 } };
+    const providers = [
+      { ...base, instanceId: "codex", displayName: "Codex", ...(builtinUsage ? { usageLimits: builtinUsage } : {}) },
+      { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: reported },
+    ];
+    const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+    const toggle = view.elements.get("#providers-toggle");
+    toggle.onclick();
+    try {
+      await view.tick(0);
+      const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+      assert.match(view.text(card), /3 reset credits/);
+      assert.match(view.text(card), /Weekly: 42% used/);
+      assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent),
+        builtinUsage ? ["Codex", "Codex with Sheep Recall"] : ["Codex with Sheep Recall"]);
+      if (builtinUsage) assert.match(view.text(card), /probeFailed/);
+    } finally {
+      toggle.onclick();
+    }
+  });
+}
 
 test("Gemini distinguishes same-name Antigravity quota by instance", async t => {
   const checkedAt = "2026-11-26T00:00:00Z";
@@ -2574,7 +2801,9 @@ test("Gemini distinguishes same-name Antigravity quota by instance", async t => 
     const card = [...grid.querySelectorAll("article")].at(-1);
     const stamp = "Last checked " + new Date(checkedAt).toLocaleString();
     assert.deepEqual([...card.children].map(node => node.textContent), [
-      "Gemini", "Prepaid credit balance unavailable.",
+      "Gemini", "API key check not configured on this desk.", "Gemini CLI usage not configured on this desk.",
+      "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.",
+      "Open Google AI Studio",
       "T3 Antigravity quota · Antigravity (instance: antigravity-personal)",
       "Gemini · Weekly: 0% used", stamp,
       "T3 Antigravity quota · Antigravity (instance: antigravity-work)",
@@ -9305,13 +9534,19 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
   let reads = 0;
   const view = await mountShellList(t, "#inbox", undefined, {
     strip: true,
+    providers: [{ instanceId: "antigravity", driver: "antigravity", enabled: true,
+      auth: { status: "authenticated", type: "oauth-personal" },
+      usageLimits: { checkedAt, windows: [], unavailable: { reason: "unsupported" } } }],
     getAntigravityQuota: () => {
       reads++;
+      if (reads === 1) return Response.json({ environmentId: "fixture", usage: { state: "checking" } });
+      if (reads === 5) return Response.json({ error: "Request failed." }, { status: 503 });
       return Response.json({ environmentId: "fixture", usage: { state: "checked",
         quota: { state: "reported", checkedAt, windows: [
           { window: "weekly", remainingFraction: 0.75, resetsAt: "2026-11-30T00:00:00.000Z" },
         ] },
-        aiCredits: reads === 1 ? { state: "reported", balance: 0, checkedAt } : { state: "unavailable" },
+        refreshing: reads === 3,
+        aiCredits: reads <= 3 ? { state: "reported", balance: 0, checkedAt } : { state: "unavailable" },
       } });
     },
   });
@@ -9321,17 +9556,31 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
   try {
     await view.tick(0);
     const panel = view.elements.get("#desk-providers");
+    assert.match(view.text(panel), /Checking Antigravity quota and AI credits/);
+    assert.doesNotMatch(view.text(panel), /Antigravity CLI Gemini quota unavailable|T3 Antigravity reports no Gemini quota/);
+    await view.tick(2_999);
+    assert.equal(reads, 1);
+    await view.tick(1);
     assert.match(view.text(panel), /Antigravity CLI · signed-in Google account/);
     assert.match(view.text(panel), /Gemini weekly: 25% used · 75% left · resets/);
     assert.match(view.text(panel), /Quota read/);
     assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
-    assert.match(view.text(panel), /Prepaid (?:credit )?balance/i);
+    assert.match(view.text(panel), /Prepaid balance: Google shows it only in AI Studio/);
+    assert.doesNotMatch(view.text(panel), /Prepaid credit balance unavailable/);
+    assert.doesNotMatch(view.text(panel), /T3 Antigravity reports no Gemini quota/);
     await view.tick(60_000);
+    assert.match(view.text(panel), /Checking Antigravity quota and AI credits/);
+    assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
+    await view.tick(3_000);
     assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
     assert.doesNotMatch(view.text(panel), /Antigravity AI credits: 0/);
+    await view.tick(60_000);
+    assert.match(view.text(panel), /Antigravity CLI Gemini quota unavailable/);
+    assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
+    assert.doesNotMatch(view.text(panel), /Checking Antigravity quota|Antigravity CLI · signed-in Google account|Gemini weekly: 25% used/);
   } finally {
     toggle.onclick();
   }
   await view.tick(60_000);
-  assert.equal(reads, 2);
+  assert.equal(reads, 5);
 });
