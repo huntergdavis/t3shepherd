@@ -2380,16 +2380,26 @@ function codexBalanceText(result) {
   return "Unavailable · account read failed";
 }
 
-// Instances of one driver that share a continuation group and signed-in account are one
-// account's usage: show it once, under the built-in instance when there is one.
+// Codex instances that T3 reports as the same signed-in account (same continuation group, sign-in
+// type, account email and workspace, all present) share one account's usage, so the Codex card shows
+// it once. Without that positive evidence every instance keeps its own entry. The entry kept is the
+// one that reports usable usage, preferring the built-in instance, so no reported data is hidden.
+// This groups the Providers card only; which instances the model picker offers is T3 configuration.
+const usableUsage = provider => Boolean(provider.usageLimits) && !provider.usageLimits.unavailable;
+const nonEmptyText = value => typeof value === "string" && value.length > 0;
 function singleAccountProviders(providers) {
   const groups = new Map();
   for (const provider of providers) {
-    const account = [provider.driver, provider.continuation?.groupKey, provider.auth?.type, provider.auth?.email, provider.auth?.workspaceId];
-    const key = provider.enabled !== false && provider.continuation?.groupKey && provider.auth?.status === "authenticated"
-      ? JSON.stringify(account) : "instance:" + provider.instanceId;
-    const group = groups.get(key);
-    if (!group || (provider.instanceId === provider.driver && group.instanceId !== group.driver)) groups.set(key, provider);
+    const auth = provider.auth || {};
+    const proven = provider.driver === "codex" && provider.enabled !== false && auth.status === "authenticated" &&
+      [provider.continuation?.groupKey, auth.type, auth.email, auth.workspaceId].every(nonEmptyText);
+    const key = proven
+      ? JSON.stringify(["codex", provider.continuation.groupKey, auth.type, auth.email, auth.workspaceId])
+      : "instance:" + provider.instanceId;
+    const kept = groups.get(key);
+    const builtin = entry => entry.instanceId === entry.driver;
+    if (!kept || (usableUsage(provider) && !usableUsage(kept)) ||
+        (usableUsage(provider) === usableUsage(kept) && builtin(provider) && !builtin(kept))) groups.set(key, provider);
   }
   return [...groups.values()];
 }
@@ -2418,7 +2428,8 @@ function geminiStatusLines(status) {
     : tag("p", "API key check not configured on this desk.", "muted"));
   if (cli.state === "recorded") {
     lines.push(tag("p", "Usage recorded by the Gemini CLI on this host", "meta"));
-    if (!cli.all.requests) lines.push(tag("p", "No Gemini CLI requests recorded yet.", "muted"));
+    if (cli.partial) lines.push(tag("p", "Partial: some session logs were skipped or cut short, so these are minimums.", "muted"));
+    if (!cli.all.requests) lines.push(tag("p", cli.partial ? "No requests found in the logs that were read." : "No Gemini CLI requests recorded yet.", "muted"));
     else {
       lines.push(tag("p", geminiUsageLine("Last 24 hours", cli.day)));
       lines.push(tag("p", geminiUsageLine("Last 7 days", cli.week)));
@@ -2429,7 +2440,7 @@ function geminiStatusLines(status) {
   } else if (cli.state === "not-configured") {
     lines.push(tag("p", "Gemini CLI usage not configured on this desk.", "muted"));
   } else {
-    lines.push(tag("p", "Gemini CLI usage could not be read.", "muted"));
+    lines.push(tag("p", "Gemini CLI usage unavailable: the desk could not read the configured CLI home.", "muted"));
   }
   lines.push(tag("p", "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.", "meta"),
     external("Open Google AI Studio", "https://aistudio.google.com/"));
@@ -2469,9 +2480,11 @@ function providerRenderer(target) {
         }
         children.push(tag("p", "Last checked " + new Date(checked).toLocaleString(), "meta"));
       }
-      if (!hasQuota && instances.some(provider => provider.auth?.type === "gemini-api-key"))
-        children.push(tag("p", "T3 Antigravity signs in with a Gemini API key: billed per token, no quota window.", "meta"));
-      else if (!hasQuota && instances.length) children.push(tag("p", "T3 Antigravity reports no Gemini quota.", "muted"));
+      const keySignIn = provider => provider.auth?.status === "authenticated" && provider.auth.type === "gemini-api-key" &&
+        provider.usageLimits?.unavailable?.reason === "unsupported";
+      if (!hasQuota && instances.some(keySignIn))
+        children.push(tag("p", "T3 Antigravity is signed in with a Gemini API key; T3 reports no quota for that sign-in.", "meta"));
+      else if (!hasQuota) children.push(tag("p", "T3 Antigravity reports no Gemini quota.", "muted"));
       box.replaceChildren(...children);
       return;
     }
@@ -2494,10 +2507,10 @@ function providerRenderer(target) {
       const goWindow = (p.usageLimits?.windows || []).some((window) => /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
       return name === "Claude" ? /claude/.test(id) : name === "Codex" ? /codex/.test(id) : /opencode.*go|go.*opencode/.test(id) || (/opencode/.test(id) && goWindow);
     });
-    const accounts = singleAccountProviders(matches);
+    const accounts = name === "Codex" ? singleAccountProviders(matches) : matches;
     for (const provider of accounts) {
       const usage = provider.usageLimits;
-      if (accounts.length > 1 || (provider.displayName || provider.instanceId) !== name)
+      if (name !== "Codex" || accounts.length > 1 || (provider.displayName || provider.instanceId) !== name)
         children.push(tag("strong", provider.displayName || provider.instanceId));
       if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
       children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));

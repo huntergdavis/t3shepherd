@@ -2583,42 +2583,95 @@ test("Gemini shows the live key state and the Gemini CLI's recorded usage", asyn
     assert.match(text, new RegExp("Last 24 hours: " + (224921).toLocaleString() + " tokens · 13 requests"));
     assert.match(text, new RegExp("Last 7 days: " + (1224921).toLocaleString() + " tokens · 40 requests"));
     assert.match(text, /gemini-3\.8-flash: .* tokens · 40 requests \(7 days\)/);
-    assert.match(text, /T3 Antigravity signs in with a Gemini API key: billed per token, no quota window/);
-    assert.doesNotMatch(text, /unavailable|\$\s?\d/);
-    status = { key: { state: "out-of-credit", checkedAt: "2026-11-26T17:00:00Z" }, cli: { state: "error" } };
+    assert.match(text, /T3 Antigravity is signed in with a Gemini API key; T3 reports no quota for that sign-in/);
+    assert.doesNotMatch(text, /unavailable|Partial|billed|\$\s?\d/);
+    status = { key: { state: "out-of-credit", checkedAt: "2026-11-26T17:00:00Z" }, cli: { state: "unavailable" } };
+    // A signed-out API-key instance, or one whose quota read failed, gets no sign-in claim.
+    providers[0].auth = { status: "unauthenticated", type: "gemini-api-key" };
     await view.tick(60_000);
     await settle();
     assert.match(view.text(card), /API key: out of prepaid credit \(Google returned 402\)/);
-    assert.match(view.text(card), /Gemini CLI usage could not be read/);
+    assert.match(view.text(card), /Gemini CLI usage unavailable: the desk could not read the configured CLI home/);
+    assert.match(view.text(card), /T3 Antigravity reports no Gemini quota/);
+    assert.doesNotMatch(view.text(card), /is signed in with a Gemini API key|No Gemini CLI requests recorded yet/);
+    status = { key: { state: "working", checkedAt: "2026-11-26T17:05:00Z" },
+      cli: { state: "recorded", partial: true, day: usage(0, 30), week: usage(2, 500), all: usage(2, 500), models: [], lastActivityAt: null } };
+    providers[0].auth = { status: "authenticated", type: "gemini-api-key" };
+    providers[0].usageLimits = { checkedAt: "2026-11-26T16:26:16.195Z", windows: [], unavailable: { reason: "probeFailed" } };
+    await view.tick(60_000);
+    await settle();
+    assert.match(view.text(card), /Partial: some session logs were skipped or cut short, so these are minimums/);
+    assert.match(view.text(card), /T3 Antigravity reports no Gemini quota/);
+    assert.doesNotMatch(view.text(card), /is signed in with a Gemini API key/);
+    status = { key: { state: "working" }, cli: { state: "recorded", partial: true, day: usage(0, 30), week: usage(0, 30), all: { ...usage(0, 30), requests: 0 }, models: [] } };
+    await view.tick(60_000);
+    await settle();
+    assert.match(view.text(card), /No requests found in the logs that were read/);
+    assert.doesNotMatch(view.text(card), /No Gemini CLI requests recorded yet/);
   } finally {
     toggle.onclick();
   }
 });
 
-test("Codex instances that share one signed-in account show as a single Codex entry", async t => {
+test("Codex instances proven to be one signed-in account show as a single Codex entry", async t => {
   const usageLimits = { checkedAt: "2026-11-26T16:27:55Z", windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 100 }],
     resetCredits: { availableCount: 1 } };
   const account = { continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true,
     auth: { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" }, usageLimits };
+  const noIdentity = { ...account, auth: { status: "authenticated", type: "chatgpt" } };
   const providers = [
     { instanceId: "pilot-codex-recall", driver: "codex", displayName: "Codex with Sheep Recall", ...account },
     { instanceId: "codex", driver: "codex", displayName: "Codex", ...account },
     { instanceId: "codex-other", driver: "codex", displayName: "Other Codex account", ...account,
       auth: { ...account.auth, email: "second@example.test" } },
+    // Same group and sign-in type but no account identity: no evidence, so both stay.
+    { instanceId: "codex-anon-a", driver: "codex", displayName: "Unidentified A", ...noIdentity },
+    { instanceId: "codex-anon-b", driver: "codex", displayName: "Unidentified B", ...noIdentity },
+    // Grouping is Codex-only: identical Claude entries are left alone.
+    { instanceId: "claudeAgent", driver: "claudeAgent", displayName: "Claude", ...account },
+    { instanceId: "claude-second", driver: "claudeAgent", displayName: "Claude second", ...account },
   ];
   const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
   const toggle = view.elements.get("#providers-toggle");
   toggle.onclick();
   try {
     await view.tick(0);
-    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
-    assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Other Codex account"]);
-    assert.doesNotMatch(view.text(card), /Codex with Sheep Recall/);
-    assert.equal(view.text(card).match(/1 reset credits/g).length, 2);
+    const cards = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")];
+    const names = card => [...card.querySelectorAll("strong")].map(node => node.textContent);
+    assert.deepEqual(names(cards[1]), ["Codex", "Other Codex account", "Unidentified A", "Unidentified B"]);
+    assert.doesNotMatch(view.text(cards[1]), /Codex with Sheep Recall/);
+    assert.equal(view.text(cards[1]).match(/1 reset credits/g).length, 4);
+    assert.deepEqual(names(cards[0]), ["Claude", "Claude second"]);
   } finally {
     toggle.onclick();
   }
 });
+
+for (const [label, builtinUsage] of [["none", undefined],
+  ["an unavailable read", { checkedAt: "2026-11-26T16:27:55Z", windows: [], unavailable: { reason: "probeFailed" } }]]) {
+  test("a grouped Codex account keeps the instance that reports usage when the built-in has " + label, async t => {
+    const auth = { status: "authenticated", type: "chatgpt", email: "owner@example.test", workspaceId: "w1" };
+    const base = { driver: "codex", continuation: { groupKey: "codex:home:/fixture/.codex" }, enabled: true, auth };
+    const reported = { checkedAt: "2026-11-26T16:27:55Z", windows: [{ id: "primary", kind: "weekly", label: "Weekly", usedPercent: 42 }],
+      resetCredits: { availableCount: 3 } };
+    const providers = [
+      { ...base, instanceId: "codex", displayName: "Codex", ...(builtinUsage ? { usageLimits: builtinUsage } : {}) },
+      { ...base, instanceId: "pilot-codex-recall", displayName: "Codex with Sheep Recall", usageLimits: reported },
+    ];
+    const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+    const toggle = view.elements.get("#providers-toggle");
+    toggle.onclick();
+    try {
+      await view.tick(0);
+      const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
+      assert.match(view.text(card), /3 reset credits/);
+      assert.match(view.text(card), /Weekly: 42% used/);
+      assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex with Sheep Recall"]);
+    } finally {
+      toggle.onclick();
+    }
+  });
+}
 
 test("Gemini distinguishes same-name Antigravity quota by instance", async t => {
   const checkedAt = "2026-11-26T00:00:00Z";
