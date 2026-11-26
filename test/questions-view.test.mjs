@@ -2556,6 +2556,33 @@ test("Gemini shows only reported T3 Antigravity Gemini quota and withholds prepa
   }
 });
 
+test("Gemini distinguishes same-name Antigravity quota by instance", async t => {
+  const checkedAt = "2026-11-26T00:00:00Z";
+  const providers = [["antigravity-personal", 0], ["antigravity-work", 75]].map(([instanceId, usedPercent]) => ({
+    instanceId, driver: "antigravity", displayName: "Antigravity", enabled: true, usageLimits: {
+      checkedAt, windows: [{ id: "gemini-weekly", label: "Gemini · Weekly", usedPercent }],
+    },
+  }));
+  const view = await mountShellList(t, "#inbox", undefined, { strip: true, providers });
+  const toggle = view.elements.get("#providers-toggle");
+  toggle.onclick();
+  try {
+    await view.tick(0);
+    const grid = view.elements.get("#desk-providers").children[0];
+    const card = [...grid.querySelectorAll("article")].at(-1);
+    const stamp = "Last checked " + new Date(checkedAt).toLocaleString();
+    assert.deepEqual([...card.children].map(node => node.textContent), [
+      "Gemini", "Prepaid credit balance unavailable.",
+      "T3 Antigravity quota · Antigravity (instance: antigravity-personal)",
+      "Gemini · Weekly: 0% used", stamp,
+      "T3 Antigravity quota · Antigravity (instance: antigravity-work)",
+      "Gemini · Weekly: 75% used", stamp,
+    ]);
+  } finally {
+    toggle.onclick();
+  }
+});
+
 test("Codex balance expires between polls without losing reset credits and windows", async t => {
   const providers = [{ instanceId: "pilot-codex-recall", displayName: "Codex", driver: "codex", usageLimits: {
     checkedAt: "2026-11-20T00:00:00Z", resetCredits: { availableCount: 3 },

@@ -2395,16 +2395,18 @@ function providerRenderer(target) {
     const children = [tag("h3", name)];
     if (name === "Gemini") {
       children.push(tag("p", "Prepaid credit balance unavailable.", "muted"));
-      const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity");
+      const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity" && provider.enabled !== false);
       let hasQuota = false;
       for (const provider of instances) {
         const usage = provider.usageLimits;
         const checked = Date.parse(usage?.checkedAt);
         const windows = (usage?.windows || []).filter(window => /^gemini-/.test(window.id) &&
           Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100);
-        if (provider.enabled === false || usage?.unavailable || !Number.isFinite(checked) || !windows.length) continue;
+        if (usage?.unavailable || !Number.isFinite(checked) || !windows.length) continue;
         hasQuota = true;
-        children.push(tag("p", "T3 Antigravity quota · " + (provider.displayName || provider.instanceId), "meta"));
+        const name = provider.displayName || provider.instanceId;
+        const label = instances.length > 1 ? name + " (instance: " + provider.instanceId + ")" : name;
+        children.push(tag("p", "T3 Antigravity quota · " + label, "meta"));
         for (const window of windows) {
           children.push(tag("p", window.label + ": " + window.usedPercent + "% used" +
             (window.resetsAt ? " · resets " + window.resetsAt : "")));
