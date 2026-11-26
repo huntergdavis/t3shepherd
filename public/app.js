@@ -2450,8 +2450,8 @@ function geminiStatusLines(status) {
     if (cli.partial) lines.push(tag("p", "Partial: some session logs were skipped or cut short, so these are minimums.", "muted"));
     if (!cli.all.requests) lines.push(tag("p", cli.partial ? "No requests found in the logs that were read." : "No Gemini CLI requests recorded yet.", "muted"));
     else {
-      lines.push(tag("p", geminiUsageLine("Last 24 hours", cli.day)));
-      lines.push(tag("p", geminiUsageLine("Last 7 days", cli.week)));
+      lines.push(tag("p", geminiUsageLine("Gemini CLI · Last 24 hours", cli.day)));
+      lines.push(tag("p", geminiUsageLine("Gemini CLI · Last 7 days", cli.week)));
       for (const model of cli.models || [])
         lines.push(tag("p", model.model + ": " + tokenCount(model.total) + " tokens · " + tokenCount(model.requests) + " requests (7 days)", "meta"));
       if (cli.lastActivityAt) lines.push(tag("p", "Last request " + new Date(cli.lastActivityAt).toLocaleString(), "meta"));

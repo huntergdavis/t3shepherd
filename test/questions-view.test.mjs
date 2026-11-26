@@ -2582,8 +2582,8 @@ test("Gemini shows the live key state and the Gemini CLI's recorded usage", asyn
     const text = view.text(card);
     assert.match(text, /API key: working · standard tier · checked /);
     assert.doesNotMatch(text, /Usage recorded by the Gemini CLI on this host/);
-    assert.match(text, new RegExp("Last 24 hours: " + (224921).toLocaleString() + " tokens · 13 requests"));
-    assert.match(text, new RegExp("Last 7 days: " + (1224921).toLocaleString() + " tokens · 40 requests"));
+    assert.match(text, new RegExp("Gemini CLI · Last 24 hours: " + (224921).toLocaleString() + " tokens · 13 requests"));
+    assert.match(text, new RegExp("Gemini CLI · Last 7 days: " + (1224921).toLocaleString() + " tokens · 40 requests"));
     assert.match(text, /gemini-3\.8-flash: .* tokens · 40 requests \(7 days\)/);
     assert.match(text, /T3 Antigravity is signed in with a Gemini API key; T3 reports no quota for that sign-in/);
     assert.doesNotMatch(text, /unavailable|Partial|billed|\$\s?\d/);
@@ -9577,8 +9577,8 @@ test("Gemini orders quota, credits, key state and unheaded CLI usage while keepi
       "Antigravity AI credits: 0",
       "API key: working · standard tier",
     ]);
-    assert.match(lines[5], /^Last 24 hours: 18 tokens · 1 requests/);
-    assert.match(lines[6], /^Last 7 days: 18 tokens · 1 requests/);
+    assert.match(lines[5], /^Gemini CLI · Last 24 hours: 18 tokens · 1 requests/);
+    assert.match(lines[6], /^Gemini CLI · Last 7 days: 18 tokens · 1 requests/);
     assert.match(lines[7], /^gemini-test: 18 tokens · 1 requests/);
     assert.deepEqual(lines.slice(8), ["Open Google AI Studio",
       "Antigravity checked " + new Date(checkedAt).toLocaleString()]);
