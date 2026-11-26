@@ -9534,9 +9534,13 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
   let reads = 0;
   const view = await mountShellList(t, "#inbox", undefined, {
     strip: true,
+    providers: [{ instanceId: "antigravity", driver: "antigravity", enabled: true,
+      auth: { status: "authenticated", type: "oauth-personal" },
+      usageLimits: { checkedAt, windows: [], unavailable: { reason: "unsupported" } } }],
     getAntigravityQuota: () => {
       reads++;
       if (reads === 1) return Response.json({ environmentId: "fixture", usage: { state: "checking" } });
+      if (reads === 5) return Response.json({ error: "Request failed." }, { status: 503 });
       return Response.json({ environmentId: "fixture", usage: { state: "checked",
         quota: { state: "reported", checkedAt, windows: [
           { window: "weekly", remainingFraction: 0.75, resetsAt: "2026-11-30T00:00:00.000Z" },
@@ -9561,7 +9565,8 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
     assert.match(view.text(panel), /Gemini weekly: 25% used · 75% left · resets/);
     assert.match(view.text(panel), /Quota read/);
     assert.match(view.text(panel), /Antigravity AI credits: 0 · read/);
-    assert.match(view.text(panel), /Prepaid (?:credit )?balance/i);
+    assert.match(view.text(panel), /Prepaid balance: Google shows it only in AI Studio/);
+    assert.doesNotMatch(view.text(panel), /Prepaid credit balance unavailable/);
     assert.doesNotMatch(view.text(panel), /T3 Antigravity reports no Gemini quota/);
     await view.tick(60_000);
     assert.match(view.text(panel), /Checking Antigravity quota and AI credits/);
@@ -9569,9 +9574,13 @@ test("Gemini shows signed-in Antigravity quota and AI credits separately from pr
     await view.tick(3_000);
     assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
     assert.doesNotMatch(view.text(panel), /Antigravity AI credits: 0/);
+    await view.tick(60_000);
+    assert.match(view.text(panel), /Antigravity CLI Gemini quota unavailable/);
+    assert.match(view.text(panel), /Antigravity AI credit balance unavailable/);
+    assert.doesNotMatch(view.text(panel), /Checking Antigravity quota|Antigravity CLI · signed-in Google account|Gemini weekly: 25% used/);
   } finally {
     toggle.onclick();
   }
   await view.tick(60_000);
-  assert.equal(reads, 4);
+  assert.equal(reads, 5);
 });

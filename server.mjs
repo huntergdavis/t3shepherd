@@ -257,7 +257,8 @@ const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStor
   confirmOwner: async headers => requireDeskOwner(await deskSession(headers)),
 });
 
-const antigravityQuota = cachedAntigravityQuota({ cwd: dir });
+const antigravityLifetime = new AbortController();
+const antigravityQuota = cachedAntigravityQuota({ cwd: dir, signal: antigravityLifetime.signal });
 
 async function antigravityQuotaRoute(req, res) {
   const { environmentId } = await descriptor();
@@ -794,6 +795,7 @@ server.on("upgrade", (req, socket, head) => {
   proxyUpgrade(req, socket, head, t3);
 });
 server.on("close", () => {
+  antigravityLifetime.abort();
   tmpConsumers.stop();
   playSaveStore?.close();
 });
