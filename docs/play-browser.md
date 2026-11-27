@@ -30,7 +30,7 @@ The new private store is `DESK_DATA/play/jsdos-dos-files.db`. Its key binds the 
 
 ## Controls and save behavior
 
-Use **Focus game** to give the emulator keyboard focus. With game focus, physical arrow keys act as DOS keypad 8, 2, 4 and 6. The native keypad continues to work, and changing focus releases a held direction. With stock classic DOSBox, the codeword assist validates the live BIOS keyboard call and bounded caller chain, selected record and table digest. It sends one plan through ordinary public keyboard input only while the game has focus, and stops on manual intervention, Quick Load, focus loss, or expiry of its 834 guest-tick boot window. An unverified prompt leaves manual entry available.
+Opening Play from its button or checkbox gives the emulator keyboard focus after it loads, if you have kept focus on that control. If you move away, open a bookmark, or the player takes longer to load, use **Focus game** before the prompt expires. With game focus, physical arrow keys act as DOS keypad 8, 2, 4 and 6. The native keypad continues to work, and changing focus releases a held direction. With stock classic DOSBox, the codeword assist validates the live BIOS keyboard call and bounded caller chain, selected record and table digest. It sends one plan through ordinary public keyboard input only while the game has focus, and stops on manual intervention, Quick Load, focus loss, or expiry of its 834 guest-tick boot window. An unverified prompt leaves manual entry available.
 
 **Quick Save** archives the DOS files after you save inside the game. A successful server confirmation means the complete file archive was committed. **Quick Load** checks the selected archive before staging a new DOS session. The current session survives an unreadable archive, failed startup, or a revision change during staging. A successful handoff replaces the old session with the verified DOS files and pinned launch configuration. Open the save or character roster from the game. RAM, CPU state and screen position are outside this format. [Storage semantics](play-quick-save.md)
 
@@ -39,3 +39,5 @@ For owner acceptance on Orion, verify the panel boot and codeword or manual fall
 ## Disposable regression checks
 
 With the verified public runtime staged and `TMPDIR` pointed outside the checkout, run `node scripts/verify-play-http.mjs /absolute/runtime`. It covers the Play routes and policy without actual DOS gameplay. The optional `scripts/verify-play-previews.mjs` exercises the relative script, CSS and image paths of a native-shaped preview in both Workspace and direct T3.
+
+For a real prompt check, run `PLAYWRIGHT=/path/to/playwright/index.mjs node scripts/verify-play-codeword-browser.mjs /absolute/runtime /absolute/private-slot-a.jsdos chromium` (or `webkit`). This uses a disposable paired desk and checks that DOS accepts the answer and reaches Slot A. Keep the bundle and browser scratch outside the checkout.

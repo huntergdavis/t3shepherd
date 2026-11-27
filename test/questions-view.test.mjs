@@ -8980,8 +8980,12 @@ test("the legacy Play bookmark opens the strip panel without requesting or linki
   assert.equal(panel.querySelector("iframe"), null, "closing destroys the game context");
   assert.equal(view.workspace.querySelector("iframe"), workspace);
   const checkbox = view.elements.get("#play-check");
+  document.hasFocus = () => true;
+  checkbox.focus = () => assert.fail("scripted activation must not claim gameplay focus");
   checkbox.checked = true;
-  checkbox.onchange();
+  checkbox.onchange?.({ isTrusted: true });
+  assert.equal(panel.hidden, true, "a browser-generated change cannot authorize Play");
+  checkbox.onclick({ isTrusted: false });
   assert.equal(panel.hidden, false);
   assert.notEqual(panel.querySelector("iframe"), play);
   environmentId = "different";
