@@ -45,3 +45,31 @@ test("compact Host starts at 60 seconds, cancels hidden refreshes, and fences st
   t.mock.timers.tick(120_000);
   assert.equal(reads.length, 2);
 });
+
+test("a superseded observation requests one prompt replacement without overlapping reads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const reads = [], published = [];
+  let polling;
+  polling = createHostRefresh({
+    visible: () => true,
+    read: signal => new Promise(resolve => reads.push({ signal, resolve })),
+    publish: item => {
+      if (item === "superseded") {
+        polling.request();
+        polling.request();
+      } else published.push(item);
+    },
+    failed: assert.fail,
+  });
+  polling.visibilityChanged();
+  t.mock.timers.tick(0);
+  assert.equal(reads.length, 1);
+  reads[0].resolve("superseded");
+  await Promise.resolve();
+  t.mock.timers.tick(0);
+  assert.equal(reads.length, 2);
+  reads[1].resolve("current");
+  await Promise.resolve();
+  assert.deepEqual(published, ["current"]);
+  polling.stop();
+});

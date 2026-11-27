@@ -169,14 +169,21 @@ function setCompactHost(next) {
           return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
         },
         publish(config) {
-          if (authority < verifiedDeskRead) return;
+          if (authority < verifiedDeskRead) {
+            configPoll.request();
+            return;
+          }
           if (config?.environment?.environmentId !== environmentId) return verifyPanelEnvironment();
           compactProviderConfig = config;
           compactProviderRenderer?.config(config);
           renderCompactProviders();
         },
         failed(error) {
-          if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
+          if (authority < verifiedDeskRead) {
+            configPoll.request();
+            return;
+          }
+          if (handleDeskAccessLoss(error)) return;
           compactProviderConfig = undefined;
           compactProviderRenderer?.config(null);
           renderCompactProviders();
@@ -2409,7 +2416,10 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
       return api("/desk/api/" + path, undefined, signal);
     },
     publish(result) {
-      if (authority < verifiedDeskRead) return;
+      if (authority < verifiedDeskRead) {
+        poll.request();
+        return;
+      }
       if (result?.environmentId !== environmentId) {
         verifyPanelEnvironment();
         return;
@@ -2429,7 +2439,11 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
       }
     },
     failed(error) {
-      if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
+      if (authority < verifiedDeskRead) {
+        poll.request();
+        return;
+      }
+      if (handleDeskAccessLoss(error)) return;
       if (antigravity) {
         checkingAntigravity = false;
         return publish({ state: "unavailable" });
