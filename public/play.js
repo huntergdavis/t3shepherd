@@ -176,7 +176,16 @@ function beginAssist(worker) {
         resolve();
       };
     }),
-    onPrompt: () => { assist.textContent = "Codeword prompt found. Checking live input…"; },
+    onPrompt() {
+      if (gameFocused()) {
+        assist.textContent = "Codeword prompt found. Checking live input…";
+      } else {
+        assist.textContent = "Codeword prompt found. Use Focus game to enter it.";
+        game.addEventListener("focus", () => {
+          if (!disarmed) assist.textContent = "Codeword prompt found. Checking live input…";
+        }, {once:true, signal:messages.signal});
+      }
+    },
     onStop(outcome) {
       disarmed = true;
       messages.abort();

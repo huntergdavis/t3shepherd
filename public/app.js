@@ -189,7 +189,35 @@ narrowStrip?.addEventListener("change", event => {
   }
 });
 
-function setPanel(key, open, hasFreshBootstrap = false) {
+let cancelPlayFocus;
+
+function focusOpenedPlay(frame, opener) {
+  if (!document.hasFocus() || document.hidden) return;
+  // WebKit does not necessarily focus a button when it is clicked.
+  opener.focus({preventScroll:true});
+  const controller = new AbortController();
+  const {signal} = controller;
+  const cancel = () => { clearTimeout(timeout); controller.abort(); };
+  const timeout = setTimeout(cancel, 10_000);
+  const options = {capture:true, signal};
+  document.addEventListener("focusin", event => { if (event.target !== opener) cancel(); }, options);
+  document.addEventListener("pointerdown", cancel, options);
+  document.addEventListener("keydown", cancel, options);
+  document.addEventListener("visibilitychange", cancel, options);
+  window.addEventListener("blur", cancel, options);
+  frame.addEventListener("load", () => {
+    cancel();
+    if (!frame.isConnected || document.activeElement !== opener || !document.hasFocus() || document.hidden) return;
+    const shell = frame.contentDocument;
+    if (shell?.location.pathname !== "/desk/play/") return;
+    const engine = shell.querySelector("#players > iframe:not(.staged-player)")?.contentDocument;
+    if (engine?.location.pathname === "/desk/play/engine.html")
+      engine.getElementById("game")?.focus({preventScroll:true});
+  }, {once:true, signal});
+  return cancel;
+}
+
+function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
   const { panel, button, checkbox } = stripPanels.get(key);
   if (!panel) return;
   if (!open && panel.contains(document.activeElement)) {
@@ -202,7 +230,11 @@ function setPanel(key, open, hasFreshBootstrap = false) {
   button.setAttribute("aria-expanded", String(open));
   checkbox.checked = open;
   if (key === "play") {
-    if (!open) return panel.replaceChildren();
+    if (!open) {
+      cancelPlayFocus?.();
+      cancelPlayFocus = undefined;
+      return panel.replaceChildren();
+    }
     if (!state?.desk.browserPlay) {
       panel.replaceChildren(tag("p", state?.desk.browserPlayError ??
         "Browser Play is unavailable until its private runtime and game files are configured."));
@@ -211,6 +243,7 @@ function setPanel(key, open, hasFreshBootstrap = false) {
       frame.setAttribute("title", "Pool of Radiance");
       frame.setAttribute("allow", "autoplay; fullscreen");
       frame.src = "/desk/play/";
+      if (playOpener) cancelPlayFocus = focusOpenedPlay(frame, playOpener);
       panel.replaceChildren(frame);
     }
     return;
@@ -262,8 +295,10 @@ function setPanel(key, open, hasFreshBootstrap = false) {
   if (key === "projects") syncEmbeddedShell();
 }
 for (const [key, { button, checkbox }] of stripPanels) {
-  if (button) button.onclick = () => setPanel(key, !openPanels.has(key));
-  if (checkbox) checkbox.onchange = () => setPanel(key, checkbox.checked);
+  if (button) button.onclick = event => setPanel(key, !openPanels.has(key), false,
+    key === "play" && event?.isTrusted ? button : undefined);
+  if (checkbox) checkbox.onchange = event => setPanel(key, checkbox.checked, false,
+    key === "play" && event?.isTrusted ? checkbox : undefined);
 }
 function stopEmbeddedShellUpdates() {
   stopEmbeddedShell?.();
