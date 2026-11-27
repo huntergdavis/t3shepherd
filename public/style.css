@@ -457,10 +457,16 @@ main > #workspace:not([hidden]) {
 /* A dragged divider gives the panels the space the user selected. */
 main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures:has(> .desk-panel:not([hidden])):not(:has(> #desk-play:not([hidden]) > iframe)) {
   display: grid;
-  grid-auto-rows: minmax(6rem, 1fr);
-  flex: 1 0 auto;
-  block-size: auto;
+  grid-auto-rows: minmax(0, 1fr);
+  flex: 1 1 0;
+  min-height: min(6rem, 20dvh);
+  block-size: 0;
   max-block-size: none;
+}
+main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"]:has(> #desk-disclosures > .desk-panel:not([hidden])):not(:has(> #desk-disclosures > #desk-play:not([hidden]) > iframe)) > #content:not([hidden]) {
+  flex: 0 1 auto;
+  min-height: min(3rem, 10dvh);
+  max-height: 25%;
 }
 main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe) > .desk-panel:not(#desk-play) {
   flex: 1 0 var(--desk-context-band);
