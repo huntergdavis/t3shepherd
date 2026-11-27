@@ -297,8 +297,13 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
 for (const [key, { button, checkbox }] of stripPanels) {
   if (button) button.onclick = event => setPanel(key, !openPanels.has(key), false,
     key === "play" && event?.isTrusted ? button : undefined);
-  if (checkbox) checkbox.onchange = event => setPanel(key, checkbox.checked, false,
-    key === "play" && event?.isTrusted ? checkbox : undefined);
+  if (checkbox && key === "play") {
+    // Scripted checkbox activation can produce a trusted change event.
+    checkbox.onclick = event => setPanel(key, checkbox.checked, false,
+      event?.isTrusted ? checkbox : undefined);
+  } else if (checkbox) {
+    checkbox.onchange = () => setPanel(key, checkbox.checked);
+  }
 }
 function stopEmbeddedShellUpdates() {
   stopEmbeddedShell?.();
