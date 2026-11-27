@@ -33,8 +33,13 @@ const content = document.querySelector("#content"),
   hostDetailMetrics = document.querySelector("#host-detail-metrics"),
   hostToggle = document.querySelector("#host-toggle");
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
-let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderExpiry;
+let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderExpiry, compactProviderRenderer;
 const compactProviderNode = document.querySelector("#compact-provider-usage");
+compactProviderNode?.addEventListener("keydown", event => {
+  if (event.key !== "Home" && event.key !== "End") return;
+  event.preventDefault();
+  compactProviderNode.scrollLeft = event.key === "Home" ? 0 : compactProviderNode.scrollWidth;
+});
 function renderCompactProviders() {
   clearTimeout(compactProviderExpiry);
   if (!compactProviderNode) return;
@@ -167,11 +172,13 @@ function setCompactHost(next) {
           if (authority < verifiedDeskRead) return;
           if (config?.environment?.environmentId !== environmentId) return verifyPanelEnvironment();
           compactProviderConfig = config;
+          compactProviderRenderer?.config(config);
           renderCompactProviders();
         },
         failed(error) {
           if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
           compactProviderConfig = undefined;
+          compactProviderRenderer?.config(null);
           renderCompactProviders();
         },
       });
@@ -179,10 +186,12 @@ function setCompactHost(next) {
         configPoll,
         createProviderUsageRefresh(compactHostVisible, environmentId, "opencode-go-usage", next => {
           compactProviderGo = next;
+          compactProviderRenderer?.go(next);
           renderCompactProviders();
         }),
         createProviderUsageRefresh(compactHostVisible, environmentId, "antigravity-quota", next => {
           compactProviderGemini = next;
+          compactProviderRenderer?.antigravity(next);
           renderCompactProviders();
         }),
       ];
@@ -200,7 +209,7 @@ const deskDivider = document.querySelector("#desk-resize");
 if (deskDivider) installDeskResize(deskDivider, document.querySelector("#desk-upper"), workspacePanel);
 const panelsToggle = document.querySelector("#panels-toggle");
 const panelsPopover = document.querySelector("#panels-popover");
-const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
+const narrowStrip = globalThis.matchMedia?.("(max-width: 850px)");
 const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
@@ -311,6 +320,16 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
     const read = key === "providers" ? providerRenderer(panel) : null;
     let authority;
     if (key === "projects") embeddedProjects = projects(selectedStripProject, panel);
+    if (read && compactProviderNode) {
+      compactProviderRenderer = read;
+      read.config(compactProviderConfig);
+      read.go(compactProviderGo);
+      read.antigravity(compactProviderGemini);
+      for (const [path, publish] of providerUsageReads(read)) {
+        if (path === "opencode-go-usage" || path === "antigravity-quota") continue;
+        stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
+      }
+    } else {
     stripRefresh.set(key, createHostRefresh({
       visible,
       read: async signal => {
@@ -337,6 +356,7 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
     }));
     if (read) for (const [path, publish] of providerUsageReads(read))
       stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
+    }
   }
   if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status", "antigravity-quota"])
     stripRefresh.get(path)?.visibilityChanged();
@@ -365,6 +385,7 @@ function stopEmbeddedShellUpdates() {
   embeddedShellNeedsWork = false;
 }
 function resetStripPanels(clear = false) {
+  compactProviderRenderer = undefined;
   embeddedProjects?.suspend();
   embeddedProjects = null;
   stopEmbeddedShellUpdates();

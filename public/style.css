@@ -481,7 +481,7 @@ main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"]
 main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe) > .desk-panel:not(#desk-play) {
   flex: 1 0 var(--desk-context-band);
 }
-@media (max-width: 540px) {
+@media (max-width: 850px) {
   #desk-strip { font-size: .73rem; column-gap: .25rem; }
   #desk-strip .strip-controls { display: none; }
   #panels-toggle { display: inline-block; margin-inline-start: auto; }

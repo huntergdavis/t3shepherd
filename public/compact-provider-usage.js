@@ -14,17 +14,29 @@ function isCurrent(window, now) {
 function providerWindow(config, driver, kind, now) {
   const providers = (config?.providers || []).filter(provider =>
     provider.enabled !== false && provider.driver === (driver === "claude" ? "claudeAgent" : driver));
-  const windows = providers.flatMap(provider => provider.usageLimits?.unavailable ? [] :
-    (provider.usageLimits?.windows || []).filter(window =>
-      (kind === "5h" ? window.windowDurationMins === 300 : window.kind === kind) && isCurrent(window, now)));
-  return percent(windows.map(window => window.usedPercent));
+  if (!providers.length) return "—";
+  const values = [];
+  for (const provider of providers) {
+    if (!provider.usageLimits || provider.usageLimits.unavailable) return "—";
+    const windows = (provider.usageLimits.windows || []).filter(window => {
+      if (window.modelIds?.length || window.providerIds?.length) return false;
+      if (driver === "claude" && window.id !== (kind === "5h" ? "five_hour" : "seven_day")) return false;
+      const duration = kind === "5h" ? 300 : 10080;
+      if (window.windowDurationMins != null && window.windowDurationMins !== duration) return false;
+      return (kind === "5h" ? window.windowDurationMins === 300 || (driver === "claude" && window.id === "five_hour")
+        : window.kind === kind) && isCurrent(window, now);
+    });
+    if (!windows.length) return "—";
+    values.push(...windows.map(window => window.usedPercent));
+  }
+  return percent(values);
 }
 
 export function compactProviderUsage(config, go, antigravity, now = Date.now()) {
   const goValue = kind => percent(go?.windows?.[kind] && isCurrent(go.windows[kind], now) ? [go.windows[kind].usedPercent] : []);
   const geminiValue = kind => {
     const quota = antigravity?.quota;
-    const windows = quota?.state === "reported" ? (quota.windows || []).filter(window => window.window === kind && isCurrent(window, now)) : [];
+    const windows = !antigravity?.refreshing && quota?.state === "reported" ? (quota.windows || []).filter(window => window.window === kind && isCurrent(window, now)) : [];
     return percent(windows.map(window => Number.isFinite(window.remainingFraction) ? 100 * (1 - window.remainingFraction) : NaN));
   };
   return [
