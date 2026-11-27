@@ -1,3 +1,4 @@
+import { compactProviderUsage, nextProviderReset } from "./compact-provider-usage.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
 import { installDeskResize } from "./desk-resize.js";
 import { describeHostMonitor } from "./host-monitor.js";
@@ -32,6 +33,24 @@ const content = document.querySelector("#content"),
   hostDetailMetrics = document.querySelector("#host-detail-metrics"),
   hostToggle = document.querySelector("#host-toggle");
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
+let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderExpiry, compactProviderRenderer;
+const compactProviderNode = document.querySelector("#compact-provider-usage");
+compactProviderNode?.addEventListener("keydown", event => {
+  if (event.key !== "Home" && event.key !== "End") return;
+  event.preventDefault();
+  compactProviderNode.scrollLeft = event.key === "Home" ? 0 : compactProviderNode.scrollWidth;
+});
+function renderCompactProviders() {
+  clearTimeout(compactProviderExpiry);
+  if (!compactProviderNode) return;
+  const now = Date.now();
+  compactProviderNode.textContent = compactProviderUsage(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
+  const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
+  if (reset !== null && compactHostVisible()) {
+    compactProviderExpiry = setTimeout(renderCompactProviders, Math.min(reset - now, 2_147_483_647));
+    compactProviderExpiry?.unref?.();
+  }
+}
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
   .map(key => [key, document.querySelector("#metric-" + key)]));
 const compactHostVisible = () => pageActive && document.visibilityState !== "hidden" && strip && !strip.hidden;
@@ -110,6 +129,10 @@ function setCompactHost(next) {
   strip.hidden = !environmentId;
   if (!environmentId || environmentId !== compactHostEnvironment) {
     compactHostRefresh?.stop();
+    for (const poll of compactProviderPolls) poll.stop();
+    compactProviderPolls = [];
+    compactProviderConfig = compactProviderGo = compactProviderGemini = undefined;
+    renderCompactProviders();
     compactHostRefresh = null;
     compactHostEnvironment = environmentId;
     hostDetails.hidden = true;
@@ -137,6 +160,50 @@ function setCompactHost(next) {
       },
     });
     compactHostRefresh.start();
+    if (compactProviderNode) {
+      let authority;
+      const configPoll = createHostRefresh({
+        visible: compactHostVisible,
+        read(signal) {
+          authority = ++deskReadOrder;
+          return rpc("server.getConfig", {}, undefined, undefined, undefined, signal);
+        },
+        publish(config) {
+          if (authority < verifiedDeskRead) {
+            configPoll.request();
+            return;
+          }
+          if (config?.environment?.environmentId !== environmentId) return verifyPanelEnvironment();
+          compactProviderConfig = config;
+          compactProviderRenderer?.config(config);
+          renderCompactProviders();
+        },
+        failed(error) {
+          if (authority < verifiedDeskRead) {
+            configPoll.request();
+            return;
+          }
+          if (handleDeskAccessLoss(error)) return;
+          compactProviderConfig = undefined;
+          compactProviderRenderer?.config(null);
+          renderCompactProviders();
+        },
+      });
+      compactProviderPolls = [
+        configPoll,
+        createProviderUsageRefresh(compactHostVisible, environmentId, "opencode-go-usage", next => {
+          compactProviderGo = next;
+          compactProviderRenderer?.go(next);
+          renderCompactProviders();
+        }),
+        createProviderUsageRefresh(compactHostVisible, environmentId, "antigravity-quota", next => {
+          compactProviderGemini = next;
+          compactProviderRenderer?.antigravity(next);
+          renderCompactProviders();
+        }),
+      ];
+      for (const poll of compactProviderPolls) poll.visibilityChanged();
+    }
   }
 }
 const stripPanels = new Map(["host", "providers", "projects", "play"].map(key => [key, {
@@ -149,7 +216,7 @@ const deskDivider = document.querySelector("#desk-resize");
 if (deskDivider) installDeskResize(deskDivider, document.querySelector("#desk-upper"), workspacePanel);
 const panelsToggle = document.querySelector("#panels-toggle");
 const panelsPopover = document.querySelector("#panels-popover");
-const narrowStrip = globalThis.matchMedia?.("(max-width: 540px)");
+const narrowStrip = globalThis.matchMedia?.("(max-width: 850px)");
 const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
@@ -260,6 +327,16 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
     const read = key === "providers" ? providerRenderer(panel) : null;
     let authority;
     if (key === "projects") embeddedProjects = projects(selectedStripProject, panel);
+    if (read && compactProviderNode) {
+      compactProviderRenderer = read;
+      read.config(compactProviderConfig);
+      read.go(compactProviderGo);
+      read.antigravity(compactProviderGemini);
+      for (const [path, publish] of providerUsageReads(read)) {
+        if (path === "opencode-go-usage" || path === "antigravity-quota") continue;
+        stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
+      }
+    } else {
     stripRefresh.set(key, createHostRefresh({
       visible,
       read: async signal => {
@@ -286,6 +363,7 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
     }));
     if (read) for (const [path, publish] of providerUsageReads(read))
       stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
+    }
   }
   if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status", "antigravity-quota"])
     stripRefresh.get(path)?.visibilityChanged();
@@ -314,6 +392,7 @@ function stopEmbeddedShellUpdates() {
   embeddedShellNeedsWork = false;
 }
 function resetStripPanels(clear = false) {
+  compactProviderRenderer = undefined;
   embeddedProjects?.suspend();
   embeddedProjects = null;
   stopEmbeddedShellUpdates();
@@ -367,6 +446,8 @@ function syncEmbeddedShell() {
 }
 function syncStripVisibility() {
   compactHostRefresh?.visibilityChanged();
+  renderCompactProviders();
+  for (const poll of compactProviderPolls) poll.visibilityChanged();
   for (const poll of legacyUsageRefresh) poll.visibilityChanged();
   for (const poll of stripRefresh.values()) poll.visibilityChanged();
   if (!compactHostVisible()) embeddedProjects?.suspend();
@@ -2335,7 +2416,10 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
       return api("/desk/api/" + path, undefined, signal);
     },
     publish(result) {
-      if (authority < verifiedDeskRead) return;
+      if (authority < verifiedDeskRead) {
+        poll.request();
+        return;
+      }
       if (result?.environmentId !== environmentId) {
         verifyPanelEnvironment();
         return;
@@ -2355,7 +2439,11 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
       }
     },
     failed(error) {
-      if (authority < verifiedDeskRead || handleDeskAccessLoss(error)) return;
+      if (authority < verifiedDeskRead) {
+        poll.request();
+        return;
+      }
+      if (handleDeskAccessLoss(error)) return;
       if (antigravity) {
         checkingAntigravity = false;
         return publish({ state: "unavailable" });
