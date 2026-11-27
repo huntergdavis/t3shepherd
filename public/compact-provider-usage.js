@@ -5,27 +5,42 @@ function percent(values) {
   return Number(valid[0].toFixed(2)) + "%";
 }
 
-function providerWindow(config, driver, kind) {
+function isCurrent(window, now) {
+  if (window.resetsAt == null) return true;
+  const reset = Date.parse(window.resetsAt);
+  return Number.isFinite(reset) && reset > now;
+}
+
+function providerWindow(config, driver, kind, now) {
   const providers = (config?.providers || []).filter(provider =>
-    provider.enabled !== false && [provider.driver, provider.instanceId, provider.displayName]
-      .some(value => typeof value === "string" && value.toLowerCase().includes(driver)));
+    provider.enabled !== false && provider.driver === (driver === "claude" ? "claudeAgent" : driver));
   const windows = providers.flatMap(provider => provider.usageLimits?.unavailable ? [] :
     (provider.usageLimits?.windows || []).filter(window =>
-      kind === "5h" ? window.windowDurationMins === 300 : window.kind === kind));
+      (kind === "5h" ? window.windowDurationMins === 300 : window.kind === kind) && isCurrent(window, now)));
   return percent(windows.map(window => window.usedPercent));
 }
 
-export function compactProviderUsage(config, go, antigravity) {
-  const goValue = kind => percent(go?.windows?.[kind] ? [go.windows[kind].usedPercent] : []);
+export function compactProviderUsage(config, go, antigravity, now = Date.now()) {
+  const goValue = kind => percent(go?.windows?.[kind] && isCurrent(go.windows[kind], now) ? [go.windows[kind].usedPercent] : []);
   const geminiValue = kind => {
     const quota = antigravity?.quota;
-    const windows = quota?.state === "reported" ? (quota.windows || []).filter(window => window.window === kind) : [];
+    const windows = quota?.state === "reported" ? (quota.windows || []).filter(window => window.window === kind && isCurrent(window, now)) : [];
     return percent(windows.map(window => Number.isFinite(window.remainingFraction) ? 100 * (1 - window.remainingFraction) : NaN));
   };
   return [
-    `Codex 5h ${providerWindow(config, "codex", "5h")} wk ${providerWindow(config, "codex", "weekly")}`,
-    `Claude 5h ${providerWindow(config, "claude", "5h")} wk ${providerWindow(config, "claude", "weekly")}`,
+    `Codex 5h ${providerWindow(config, "codex", "5h", now)} wk ${providerWindow(config, "codex", "weekly", now)}`,
+    `Claude 5h ${providerWindow(config, "claude", "5h", now)} wk ${providerWindow(config, "claude", "weekly", now)}`,
     `Go 5h ${goValue("rolling")} wk ${goValue("weekly")} mo ${goValue("monthly")}`,
     `Gemini 5h ${geminiValue("5h")} wk ${geminiValue("weekly")}`,
   ].join(" | ");
+}
+
+export function nextProviderReset(config, go, antigravity, now = Date.now()) {
+  const windows = [
+    ...(config?.providers || []).flatMap(provider => provider.usageLimits?.windows || []),
+    ...Object.values(go?.windows || {}),
+    ...(antigravity?.quota?.windows || []),
+  ];
+  const future = windows.map(window => Date.parse(window?.resetsAt)).filter(time => Number.isFinite(time) && time > now);
+  return future.length ? Math.min(...future) : null;
 }

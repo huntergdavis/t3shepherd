@@ -1,4 +1,4 @@
-import { compactProviderUsage } from "./compact-provider-usage.js";
+import { compactProviderUsage, nextProviderReset } from "./compact-provider-usage.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
 import { installDeskResize } from "./desk-resize.js";
 import { describeHostMonitor } from "./host-monitor.js";
@@ -33,10 +33,18 @@ const content = document.querySelector("#content"),
   hostDetailMetrics = document.querySelector("#host-detail-metrics"),
   hostToggle = document.querySelector("#host-toggle");
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
-let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini;
+let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderExpiry;
 const compactProviderNode = document.querySelector("#compact-provider-usage");
 function renderCompactProviders() {
-  if (compactProviderNode) compactProviderNode.textContent = compactProviderUsage(compactProviderConfig, compactProviderGo, compactProviderGemini);
+  clearTimeout(compactProviderExpiry);
+  if (!compactProviderNode) return;
+  const now = Date.now();
+  compactProviderNode.textContent = compactProviderUsage(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
+  const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
+  if (reset !== null && compactHostVisible()) {
+    compactProviderExpiry = setTimeout(renderCompactProviders, Math.min(reset - now, 2_147_483_647));
+    compactProviderExpiry?.unref?.();
+  }
 }
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
   .map(key => [key, document.querySelector("#metric-" + key)]));
@@ -410,6 +418,7 @@ function syncEmbeddedShell() {
 }
 function syncStripVisibility() {
   compactHostRefresh?.visibilityChanged();
+  renderCompactProviders();
   for (const poll of compactProviderPolls) poll.visibilityChanged();
   for (const poll of legacyUsageRefresh) poll.visibilityChanged();
   for (const poll of stripRefresh.values()) poll.visibilityChanged();

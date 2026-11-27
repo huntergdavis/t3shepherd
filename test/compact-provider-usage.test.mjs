@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compactProviderUsage } from "../public/compact-provider-usage.js";
+import { compactProviderUsage, nextProviderReset } from "../public/compact-provider-usage.js";
 
 test("summarizes reported provider windows without inventing missing values", () => {
   const config = { providers: [
@@ -8,7 +8,7 @@ test("summarizes reported provider windows without inventing missing values", ()
       { windowDurationMins: 300, usedPercent: 20 },
       { kind: "weekly", usedPercent: 35 },
     ] } },
-    { driver: "claude", usageLimits: { windows: [{ kind: "weekly", usedPercent: 25 }] } },
+    { driver: "claudeAgent", usageLimits: { windows: [{ kind: "weekly", usedPercent: 25 }] } },
   ] };
   const go = { windows: { rolling: { usedPercent: 15 }, weekly: { usedPercent: 30 }, monthly: { usedPercent: 40 } } };
   const gemini = { quota: { state: "reported", windows: [
@@ -26,4 +26,22 @@ test("conflicting accounts, invalid values and unavailable quota are not present
   const output = compactProviderUsage(config, { windows: { weekly: { usedPercent: 101 } } },
     { quota: { state: "unavailable", windows: [{ window: "weekly", remainingFraction: 0.5 }] } });
   assert.equal(output, "Codex 5h — wk — | Claude 5h — wk — | Go 5h — wk — mo — | Gemini 5h — wk —");
+});
+
+test("only authoritative drivers contribute and expired windows disappear at their reset", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const reset = "2026-01-01T00:00:05Z";
+  const config = { providers: [
+    { driver: "pi", displayName: "Claude toolbox", usageLimits: { windows: [{ kind: "weekly", usedPercent: 97 }] } },
+    { driver: "claudeAgent", enabled: false, usageLimits: { windows: [{ kind: "weekly", usedPercent: 23 }] } },
+    { driver: "codex", usageLimits: { windows: [{ kind: "weekly", usedPercent: 33, resetsAt: reset }] } },
+  ] };
+  const go = { windows: {
+    rolling: { usedPercent: 33, resetsAt: "2020-01-01T00:00:00Z" },
+    weekly: { usedPercent: 44, resetsAt: reset },
+  } };
+  assert.match(compactProviderUsage(config, go, null, now), /^Codex 5h — wk 33% \| Claude 5h — wk — \| Go 5h — wk 44%/);
+  assert.equal(nextProviderReset(config, go, null, now), Date.parse(reset));
+  assert.match(compactProviderUsage(config, go, null, Date.parse(reset)), /^Codex 5h — wk — \| Claude 5h — wk — \| Go 5h — wk —/);
+  assert.equal(nextProviderReset(config, go, null, Date.parse(reset)), null);
 });

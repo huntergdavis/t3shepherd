@@ -394,10 +394,11 @@ main > #workspace:not([hidden]) {
 #desk-strip {
   position: relative;
   column-gap: .4rem;
+  flex-direction: row;
   flex-wrap: nowrap;
 }
 #compact-provider-usage {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
   overflow-x: auto;
   white-space: nowrap;
