@@ -455,13 +455,15 @@ main > #workspace:not([hidden]) {
   overflow-wrap: anywhere;
 }
 /* A dragged divider gives the panels the space the user selected. */
-main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures,
-main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe) {
+main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures:has(> .desk-panel:not([hidden])):not(:has(> #desk-play:not([hidden]) > iframe)) {
   display: grid;
-  grid-auto-rows: minmax(0, 1fr);
-  flex: 1 1 0;
-  block-size: 0;
+  grid-auto-rows: minmax(6rem, 1fr);
+  flex: 1 0 auto;
+  block-size: auto;
   max-block-size: none;
+}
+main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures:has(> #desk-play:not([hidden]) > iframe) > .desk-panel:not(#desk-play) {
+  flex: 1 0 var(--desk-context-band);
 }
 @media (max-width: 540px) {
   #desk-strip { font-size: .73rem; column-gap: .25rem; }
