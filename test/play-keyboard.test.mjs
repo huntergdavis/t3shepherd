@@ -3,137 +3,112 @@ import test from "node:test";
 import { installGameKeyboard } from "../public/play-keyboard.js";
 
 function fixture(t) {
-  const handlers = new Map(), gameHandlers = new Map(), input = [];
-  function target() {
-    return { dispatchEvent(event) { input.push(event); } };
-  }
-
-  const canvas = target(), parent = target(), control = target(), outside = target();
+  const windowEvents = new Map(), documentEvents = new Map(), gameEvents = new Map(), input = [];
+  const canvas = {}, control = {}, outside = {};
   const game = {
-    contains: node => [canvas, parent, control].includes(node),
-    addEventListener: (type, handler) => gameHandlers.set(type, handler),
+    querySelector: () => canvas,
+    addEventListener: (type, handler) => gameEvents.set(type, handler),
   };
-  const globals = {
-    window: { addEventListener: (type, handler) => handlers.set(type, handler) },
-    KeyboardEvent: class { constructor(type, init) { Object.assign(this, { type, ...init }); } },
-  };
-  for (const [name, value] of Object.entries(globals)) {
+  for (const [name, events] of [["window", windowEvents], ["document", documentEvents]]) {
     const prior = Object.getOwnPropertyDescriptor(globalThis, name);
-    Object.defineProperty(globalThis, name, { value, configurable: true });
+    Object.defineProperty(globalThis, name, {
+      value: {addEventListener: (type, handler) => events.set(type, handler)}, configurable: true,
+    });
     t.after(() => prior ? Object.defineProperty(globalThis, name, prior) : delete globalThis[name]);
   }
-  const emulator = { canvas, elements: { parent } };
   let active = true;
-  installGameKeyboard(game, () => emulator, () => active);
-
+  const release = installGameKeyboard(game, () => ({sendKeyEvent: (...args) => input.push(args)}), () => active);
   function key(type, code, options = {}) {
     const event = {
-      type, code, key: code, location: 0, isTrusted: true, target: parent,
+      type, code, location: 0, isTrusted: true, target: game,
       preventDefault() { this.prevented = true; },
       stopImmediatePropagation() { this.stopped = true; },
+      stopPropagation() { this.stopped = true; },
       ...options,
     };
-    handlers.get(type)(event);
+    windowEvents.get(type)(event);
     return event;
   }
-  return { input, key, handlers, gameHandlers, canvas, parent, control, outside, pause: () => { active = false; } };
+  return {input, key, release, windowEvents, documentEvents, gameEvents, canvas, control, outside,
+    pause: () => { active = false; },
+  };
 }
 
-function shape({ type, key, code, keyCode, which, location, repeat }) {
-  return [type, key, code, keyCode, which, location, repeat];
-}
-
-test("focused physical arrows emit keypad identity, matching keyup and repeat", t => {
+test("physical arrows produce held DOS keypad codes and one matching release", t => {
   const f = fixture(t);
-  for (const [arrow, digit, legacy] of [
-    ["ArrowUp", "8", 104], ["ArrowDown", "2", 98], ["ArrowLeft", "4", 100], ["ArrowRight", "6", 102],
-  ]) {
-    for (const [type, repeat] of [["keydown", false], ["keydown", true], ["keyup", false]]) {
-      const event = f.key(type, arrow, { repeat, target: f.canvas });
-      assert.equal(event.prevented, true);
-      assert.equal(event.stopped, true);
-      assert.deepEqual(shape(f.input.pop()), [type, digit, "Numpad" + digit, legacy, legacy, 3, repeat]);
-    }
+  for (const [arrow, code] of [["ArrowUp",328], ["ArrowDown",322], ["ArrowLeft",324], ["ArrowRight",326]]) {
+    assert.ok(f.key("keydown", arrow, {target: f.canvas}).prevented);
+    assert.ok(f.key("keydown", arrow, {target: f.canvas, repeat: true}).prevented);
+    assert.ok(f.key("keyup", arrow).prevented);
+    assert.deepEqual(f.input.splice(0), [[code,true], [code,false]]);
   }
 });
 
-test("physical numpad, synthetic events, and arrows on controls or outside Play pass through", t => {
+test("outside and synthetic arrows are untouched and controls keep their defaults", t => {
   const f = fixture(t);
-  for (const options of [
-    { code: "Numpad8", key: "ArrowUp", keyCode: 38, location: 3 },
-    { target: f.control },
-    { target: f.outside },
-    { isTrusted: false },
-  ]) {
-    const code = options.code ?? "ArrowUp";
-    for (const type of ["keydown", "keyup"]) assert.equal(f.key(type, code, options).prevented, undefined);
+  for (const options of [{target:f.control}, {target:f.outside}, {isTrusted:false}]) {
+    for (const type of ["keydown", "keyup"]) {
+      const event = f.key(type, "ArrowUp", options);
+      assert.equal(event.prevented, undefined);
+      if (options.target) {
+        f.documentEvents.get(type)(event);
+        assert.equal(event.prevented, undefined);
+        assert.equal(event.stopped, true);
+      }
+    }
   }
   assert.deepEqual(f.input, []);
 });
 
-test("focus loss releases the translated key once and uses the original keypad location", t => {
-  const f = fixture(t);
-  f.key("keydown", "ArrowLeft");
-  f.gameHandlers.get("focusout")({ relatedTarget: f.outside });
-  f.handlers.get("blur")();
-  assert.deepEqual(f.input.map(shape), [
-    ["keydown", "4", "Numpad4", 100, 100, 3, false],
-    ["keyup", "4", "Numpad4", 100, 100, 3, false],
-  ]);
-});
-
-test("a keyup still uses its original mapping after the emulator pauses", t => {
+test("original mapping survives pause until keyup", t => {
   const f = fixture(t);
   f.key("keydown", "ArrowRight");
   f.pause();
   f.key("keyup", "ArrowRight");
   assert.equal(f.key("keydown", "ArrowUp").prevented, undefined);
-  assert.deepEqual(f.input.map(event => [event.type, event.code]), [
-    ["keydown", "Numpad6"], ["keyup", "Numpad6"],
-  ]);
+  assert.deepEqual(f.input, [[326,true], [326,false]]);
 });
 
-test("a keypad key remains held until both physical sources are released", t => {
+test("physical keypad and its arrow share a held key without duplicate downs or early releases", t => {
   const f = fixture(t);
-  const pad = { key: "8", location: 3, keyCode: 104 };
-  for (const first of ["ArrowUp", "Numpad8"]) {
-    f.key("keydown", "ArrowUp");
-    assert.equal(f.key("keydown", "Numpad8", pad).prevented, undefined);
-    assert.equal(f.key("keyup", first, first === "Numpad8" ? pad : {}).prevented, true);
-    assert.deepEqual(f.input.map(event => event.type), ["keydown"]);
-    const last = first === "ArrowUp" ? "Numpad8" : "ArrowUp";
-    const release = f.key("keyup", last, last === "Numpad8" ? pad : {});
-    assert.equal(Boolean(release.prevented), last === "ArrowUp");
-    assert.equal(f.input.filter(event => event.type === "keyup").length, Number(last === "ArrowUp"));
-    f.input.length = 0;
-  }
-  f.key("keydown", "ArrowUp");
+  const pad = {location:3};
   f.key("keydown", "Numpad8", pad);
-  f.handlers.get("blur")();
-  assert.deepEqual(f.input.map(event => [event.type, event.code]), [
-    ["keydown", "Numpad8"], ["keyup", "Numpad8"],
-  ]);
+  f.key("keydown", "ArrowUp");
+  f.key("keyup", "Numpad8", pad);
+  assert.deepEqual(f.input, [[328,true]]);
+  f.key("keyup", "ArrowUp");
+  assert.deepEqual(f.input, [[328,true], [328,false]]);
 });
 
-test("moving from gameplay to a descendant slider releases the keypad and passes native repeats", t => {
+test("moving focus to a slider releases the shared key once and its repeat stays native", t => {
   const f = fixture(t);
   f.key("keydown", "ArrowLeft");
-  f.key("keydown", "Numpad4", { key: "4", keyCode: 100, location: 3 });
-  f.gameHandlers.get("focusout")({ target: f.parent, relatedTarget: f.canvas });
-  assert.deepEqual(f.input.map(event => event.type), ["keydown"]);
-  f.gameHandlers.get("focusout")({ target: f.canvas, relatedTarget: f.control });
-  assert.deepEqual(f.input.map(event => [event.type, event.code]), [
-    ["keydown", "Numpad4"], ["keyup", "Numpad4"],
-  ]);
-  for (const [type, repeat] of [["keydown", true], ["keyup", false]]) {
-    const event = f.key(type, "ArrowLeft", { target: f.control, repeat });
+  f.key("keydown", "Numpad4", {location:3});
+  f.gameEvents.get("focusout")({relatedTarget:f.canvas});
+  assert.deepEqual(f.input, [[324,true]]);
+  f.gameEvents.get("focusout")({relatedTarget:f.control});
+  f.windowEvents.get("blur")();
+  f.release();
+  assert.deepEqual(f.input, [[324,true], [324,false]]);
+  assert.equal(f.key("keydown", "ArrowLeft", {target:f.control, repeat:true}).prevented, undefined);
+});
+
+test("held native letter and modifier are released on same-document control focus", t => {
+  const f = fixture(t);
+  const native = [];
+  window.dispatchEvent = event => native.push([event.type, event.code, event.keyCode, event.location]);
+  const original = globalThis.KeyboardEvent;
+  globalThis.KeyboardEvent = class { constructor(type, init) { Object.assign(this, {type, ...init}); } };
+  t.after(() => { globalThis.KeyboardEvent = original; });
+  assert.equal(f.key("keydown", "KeyA", {key:"a",keyCode:65}).prevented, undefined);
+  assert.equal(f.key("keydown", "ShiftLeft", {key:"Shift",keyCode:16,location:1}).prevented, undefined);
+  f.gameEvents.get("focusout")({relatedTarget:f.control});
+  assert.deepEqual(native, [["keyup","KeyA",65,0],["keyup","ShiftLeft",16,1]]);
+  for (const code of ["KeyA", "ShiftLeft"]) {
+    const event = f.key("keyup", code, {target:f.control});
+    f.documentEvents.get("keyup")(event);
     assert.equal(event.prevented, undefined);
-    assert.equal(event.stopped, undefined);
-    // The slider can use the event before its bubble reaches the game wrapper.
-    f.gameHandlers.get(type)(event);
-    assert.equal(event.prevented, undefined);
-    assert.equal(event.stopped, true);
   }
-  f.handlers.get("blur")();
-  assert.equal(f.input.length, 2);
+  f.windowEvents.get("blur")();
+  assert.equal(native.length, 2);
 });

@@ -19,7 +19,7 @@ import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/nativ
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
 import { approvalsRole, isApprovalsRole } from "./public/team-roles.js";
 import { createPlayStatus } from "./play-status.mjs";
-import { openPlaySaveStore, playSaveRoute } from "./lib/play-save.mjs";
+import { openDosFileSaveStore, playSaveRoute } from "./lib/play-save.mjs";
 import { createPlayRuntime } from "./lib/play-runtime.mjs";
 import { createHostMonitor } from "./lib/host-monitor.mjs";
 import { createTmpConsumers } from "./lib/tmp-consumers.mjs";
@@ -237,9 +237,19 @@ function requireDeskOwner(session) {
 }
 
 const playSaveIdentity = process.env.DESK_PLAY_SAVE_ID;
+const playEnvironment = process.env.DESK_PLAY_ENVIRONMENT_ID?.trim();
+const playScope = async expected => {
+  if ((await descriptor()).environmentId !== expected)
+    fail(503, "T3 environment changed during the Play request. Reload the desk.");
+};
 let playRuntime, playSaveStore, playSetupError;
 try {
-  if (playSaveIdentity) playSaveStore = openPlaySaveStore(dir, playSaveIdentity);
+  if (playSaveIdentity) {
+    if (!playEnvironment) throw new Error("Play environment not configured.");
+    if (!/^[0-9a-f]{64}$/.test(playSaveIdentity)) throw new Error("Play save identity is invalid.");
+    const slot = createHash("sha256").update(JSON.stringify([playEnvironment, playSaveIdentity])).digest("hex");
+    playSaveStore = openDosFileSaveStore(dir, slot);
+  }
 } catch {
   playSetupError = "Play quick-save storage is unavailable. Ask the desk operator to check its private directory.";
   console.error(playSetupError);
@@ -254,7 +264,11 @@ try {
   console.error(playSetupError);
 }
 const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStore, origins,
-  confirmOwner: async headers => requireDeskOwner(await deskSession(headers)),
+  confirmOwner: async headers => {
+    await playScope(playEnvironment);
+    requireDeskOwner(await deskSession(headers));
+    await playScope(playEnvironment);
+  },
 });
 
 const antigravityLifetime = new AbortController();
@@ -287,6 +301,8 @@ async function api(req, res, route) {
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const balanceRead = route === "codex-credit-balance" && req.method === "GET";
   const geminiRead = route === "gemini-status" && req.method === "GET";
+  const playRead = route === "play/save" || route.startsWith("play/runtime/");
+  if (playRead && playEnvironment) await playScope(playEnvironment);
   // Account reads bind the environment before authenticating, so the owner verdict is for it.
   const balanceEnvironment = balanceRead || geminiRead ? (await descriptor()).environmentId : undefined;
   const session = await deskSession(sessionHeaders);
@@ -294,6 +310,7 @@ async function api(req, res, route) {
     return json(res, { paired: false });
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   requireDeskOwner(session);
+  if (playRead && playEnvironment) await playScope(playEnvironment);
   if (route === "play/save") return await playSave(req, res, sessionHeaders);
   if (route.startsWith("play/runtime/")) {
     if (!playRuntime?.(req, res, route.slice("play/runtime/".length))) fail(404, "Browser Play is unavailable.");
@@ -336,7 +353,6 @@ async function api(req, res, route) {
   if (["status", "bootstrap"].includes(route) && req.method === "GET") {
     const desk = {
       roles: [],
-      ...(playRuntime ? { browserPlay: true } : {}),
       ...(playSetupError ? { browserPlayError: playSetupError } : {}),
       host: {
         name: os.hostname(),
@@ -378,6 +394,7 @@ async function api(req, res, route) {
       if (observeEnvironment(observation, environment.environmentId) === null)
         fail(503, "T3 environment changed during bootstrap.");
     }
+    if (playRuntime && environment.environmentId === playEnvironment) desk.browserPlay = true;
     desk.roles = activeBindings.all(environment.environmentId).map(({ approvalAuthority, ...binding }) =>
       approvalAuthority === 1 ? { ...binding, approvalAuthority } : binding);
     desk.roleHistory = pastBindings.all(environment.environmentId);
