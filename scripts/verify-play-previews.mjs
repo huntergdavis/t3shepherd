@@ -79,7 +79,7 @@ try {
       PATH: process.env.PATH, PORT: String(port), DESK_DATA: work, T3_URL: "http://127.0.0.1:" + upstreamPort,
       ...(enabled ? {
         DESK_PLAY_RUNTIME_DIR: data, DESK_PLAY_MEDIA: mediaPath,
-        DESK_PLAY_SAVE_ID: saveId,
+        DESK_PLAY_SAVE_ID: saveId, DESK_PLAY_ENVIRONMENT_ID: env.environmentId,
       } : {}),
     } });
     try {
@@ -143,7 +143,8 @@ try {
         await context.close();
       }
       if (enabled) {
-        assert.equal(play.headers.get("document-isolation-policy"), "isolate-and-require-corp");
+        for (const name of ["document-isolation-policy", "cross-origin-opener-policy", "cross-origin-embedder-policy"])
+          assert.equal(play.headers.get(name), null);
         assert.equal(play.headers.get("cross-origin-embedder-policy"), "require-corp");
         assert.equal(play.headers.get("cross-origin-opener-policy"), "same-origin");
         assert.equal(play.headers.get("cross-origin-resource-policy"), "same-origin");

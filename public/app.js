@@ -209,7 +209,7 @@ function setPanel(key, open, hasFreshBootstrap = false) {
     } else if (!panel.querySelector("iframe")) {
       const frame = tag("iframe");
       frame.setAttribute("title", "Pool of Radiance");
-      frame.setAttribute("allow", "cross-origin-isolated; autoplay; fullscreen");
+      frame.setAttribute("allow", "autoplay; fullscreen");
       frame.src = "/desk/play/";
       panel.replaceChildren(frame);
     }

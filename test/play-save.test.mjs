@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
-import { openPlaySaveStore, playSaveLimit } from "../lib/play-save.mjs";
+import { openDosFileSaveStore, openPlaySaveStore, playSaveLimit } from "../lib/play-save.mjs";
 import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 
 const identity = "a".repeat(64);
@@ -67,6 +67,19 @@ test("a symbolic link cannot stand in for the private save database", t => {
   assert.throws(() => openPlaySaveStore(directory, identity), { code: "ELOOP" });
 });
 
+test("js-dos writes cannot replace legacy emulator snapshots even with the same slot key", t => {
+  const dir = scratch(t);
+  const legacy = openPlaySaveStore(dir, identity);
+  const dos = openDosFileSaveStore(dir, identity);
+  t.after(legacy.close);
+  t.after(dos.close);
+  const oldVersion = legacy.save(null, snapshot);
+  assert.equal(dos.metadata(), undefined);
+  assert.ok(dos.save(null, replacement));
+  assert.equal(legacy.metadata().revision, oldVersion);
+  assert.deepEqual(Buffer.from(legacy.load().snapshot), snapshot);
+});
+
 async function listen(server) {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -74,11 +87,16 @@ async function listen(server) {
 }
 
 test("paired owners share confirmed saves while unauthorized, stale, oversized and interrupted writes leave them intact", async t => {
-  let revokedReads = 0;
+  let revokedReads = 0, environment = "fixture";
   const upstream = http.createServer((req, res) => {
+    if (req.url === "/.well-known/t3/environment") {
+      res.setHeader("content-type", "application/json");
+      return res.end(JSON.stringify({environmentId: environment}));
+    }
     assert.equal(req.url, "/api/auth/session");
     const session = req.headers.cookie;
-    const permitted = ["owner-a", "owner-b"].includes(session) ||
+    if (session === "swap") environment = "other";
+    const permitted = ["owner-a", "owner-b", "swap"].includes(session) ||
       (session === "revoked" && ++revokedReads === 1);
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify({ authenticated: Boolean(session), permissions: permitted ? ["access:write"] : [] }));
@@ -91,7 +109,7 @@ test("paired owners share confirmed saves while unauthorized, stale, oversized a
   const origin = "http://127.0.0.1:" + port;
   const child = spawn(process.execPath, ["server.mjs"], { env: {
     ...process.env, PORT: String(port), DESK_DATA: directory, DESK_ORIGINS: "", DESK_PLAY_URL: "",
-    DESK_PLAY_SAVE_ID: identity, T3_URL: "http://127.0.0.1:" + upstreamPort,
+    DESK_PLAY_SAVE_ID: identity, DESK_PLAY_ENVIRONMENT_ID: "fixture", T3_URL: "http://127.0.0.1:" + upstreamPort,
   }, stdio: "ignore" });
   const exited = once(child, "exit");
   try {
@@ -113,6 +131,9 @@ test("paired owners share confirmed saves while unauthorized, stale, oversized a
     }
     assert.equal((await read("")).status, 401);
     assert.equal((await read("reader")).status, 403);
+    assert.equal((await read("swap")).status, 503, "the environment is verified again after owner authorization");
+    assert.equal((await read("owner-a")).status, 503, "the configured slot belongs to the original environment");
+    environment = "fixture";
     assert.equal((await read("owner-a", "HEAD")).status, 404);
     assert.equal((await write("*", snapshot, { origin: "https://outside.invalid" })).status, 403);
     assert.equal((await write(null, snapshot)).status, 428);
@@ -187,7 +208,7 @@ test("an unsafe quick-save directory disables Play while leaving the desk and ow
   const origin = "http://127.0.0.1:" + port;
   const child = spawn(process.execPath, ["server.mjs"], { env: {
     ...process.env, PORT: String(port), DESK_DATA: directory, DESK_ORIGINS: "", DESK_PLAY_URL: "",
-    DESK_PLAY_SAVE_ID: identity, T3_URL: "http://127.0.0.1:" + upstreamPort,
+    DESK_PLAY_SAVE_ID: identity, DESK_PLAY_ENVIRONMENT_ID: "fixture", T3_URL: "http://127.0.0.1:" + upstreamPort,
   }, stdio: "ignore" });
   const exited = once(child, "exit");
   try {

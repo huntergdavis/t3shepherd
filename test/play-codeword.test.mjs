@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { armCodewordAssist, readCodewordState } from "../public/play-codeword.js";
+import { armCodewordAssist } from "../public/play-codeword.js";
+import { readCodewordState } from "../lib/play-worker.mjs";
 
 test("only the live BIOS return and unique unit frame can use the table", () => {
-  const heap = new Uint8Array(128 * 1024 * 1024);
+  const heap = new Uint8Array(24 * 1024 * 1024);
   const data = new DataView(heap.buffer);
   const word = (at, value) => data.setUint16(at, value, true);
   const dword = (at, value) => data.setUint32(at, value, true);
-  const base = 0x200000, seg = 1452464, reg = 1452272;
+  const base = 0x200000, seg = 21592360, reg = 21592168;
   const ds = 0x1700, ss = 0x2000, caller = 0x1264, resident = 0x0f2d, unit = 0x3000;
   const stack = base + ss * 16, pointer = base + ds * 16;
-  dword(1452672, base);
+  dword(488096, base);
   word(base + 0x58, 0x1100);
   word(base + 0x5a, 0xf000);
   heap.set([0xfb, 0xfe, 0x38], base + 0xf1100);
@@ -87,7 +88,7 @@ function fixture(options = {}) {
   const keys = [], table = new Uint8Array(512);
   table.set([65, 66, 67, 68, 69, 70], 3);
   const stop = armCodewordAssist({
-    read: () => { reads++; return { ticks, prompt: { head, table, occurrence, index: 0 } }; },
+    read: () => { reads++; return { state: { ticks, prompt: { head, table, occurrence, index: 0 } } }; },
     press: key => { keys.push(key); },
     canPress: () => true, matches: async () => true, windowTicks: 100,
     schedule: run => { next = run; return run; }, cancel: () => { next = undefined; },
@@ -106,7 +107,7 @@ test("one confirmed plan types six letters and Return, then schedules and reads 
   await f.step();
   assert.deepEqual(f.keys, [65], "does not resend while the BIOS head has not advanced");
   for (let i = 0; i < 6; i++) { f.advance(); await f.step(); }
-  assert.deepEqual(f.keys, [65, 66, 67, 68, 69, 70, 13]);
+  assert.deepEqual(f.keys, [65, 66, 67, 68, 69, 70, 257]);
   const reads = f.readCount();
   f.advance();
   await f.step();
@@ -154,73 +155,32 @@ test("the real pinned digest rejects synthetic records even with a stable prompt
   assert.deepEqual(f.keys, []);
 });
 
-for (const manual of [false, true]) test(manual
-  ? "a trusted physical arrow disarms before Play delivers the remapped keypad event"
-  : "invoking Quick Load disarms before an unsuccessful save read starts", async t => {
-  const elements = new Map();
-  const element = selector => {
-    if (!elements.has(selector)) elements.set(selector, {
-      handlers: {},
-      addEventListener(type, handler) { this.handlers[type] = handler; },
-      focus() {},
-    });
-    return elements.get(selector);
-  };
-  element('meta[name="play-identity"]').content = "fixture";
-  const timers = new Map(), requests = [], listeners = {}, dispatched = [];
-  let timer = 0, reads = 0;
-  const game = element("#game");
-  game.contains = target => target === game;
-  game.dispatchEvent = event => dispatched.push([event.code, timers.size]);
-  const emulator = {
-    gameManager: { Module: { get HEAPU8() { reads++; } } },
-    elements: { parent: game }, canvas: game,
-    isPopupOpen: () => false, settingsMenu: { style: { display: "none" } },
-  };
-  const globals = {
-    window: {
-      EJS_emulator: emulator,
-      addEventListener(type, callback) { (listeners[type] ??= []).push(callback); },
-    },
-    KeyboardEvent: class { constructor(type, init) { Object.assign(this, { type, ...init }); } },
-    document: { querySelector: element, createElement: () => ({}), head: { append() {} }, addEventListener() {} },
-    location: { href: "http://localhost/desk/play/" },
-    performance: { getEntriesByName: () => [{}] },
-    crossOriginIsolated: true,
-    setTimeout: callback => { timers.set(++timer, callback); return timer; },
-    clearTimeout: handle => timers.delete(handle),
-    fetch: async (_url, options) => {
-      requests.push({ method: options.method ?? "GET", scheduled: timers.size });
-      return { status: 404 };
-    },
-  };
-  for (const [key, value] of Object.entries(globals)) {
-    const original = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
-    t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
-  }
-  await import("../public/play.js?manual=" + manual);
-  await window.EJS_onGameStart();
-  assert.equal(timers.size, 1);
-  const callback = [...timers.values()][0];
-  if (manual) {
-    const keydown = { type: "keydown", code: "ArrowUp", location: 0, target: game,
-      preventDefault() {}, stopImmediatePropagation() {} };
-    for (const callback of listeners.keydown) callback({ ...keydown, isTrusted: false });
-    assert.equal(timers.size, 1);
-    assert.deepEqual(dispatched, []);
-    for (const callback of listeners.keydown) callback({ ...keydown, isTrusted: true });
-    assert.deepEqual(dispatched, [["Numpad8", 0]]);
-    assert.deepEqual(requests, [{ method: "HEAD", scheduled: 1 }]);
-  } else {
-    element("#load").handlers.click();
-    assert.deepEqual(requests, [{ method: "HEAD", scheduled: 1 }, { method: "GET", scheduled: 0 }]);
-  }
-  await callback();
-  assert.equal(reads, 0);
-  assert.equal(timers.size, 0);
-  await new Promise(resolve => setImmediate(resolve));
-  if (!manual) assert.equal(element("#status").textContent, "No quick save is available.");
-  await window.EJS_onGameStart();
-  assert.equal(timers.size, 0, "a repeated start event cannot rearm the same frame");
+test("a prior synchronous sample cannot authorize typing without a fresh exact match", async () => {
+  const table = new Uint8Array(512);
+  table.set([65, 66, 67, 68, 69, 70], 3);
+  const prompt = {head: 30, table, index: 0, occurrence: "fixture"};
+  const f = fixture({read: () => ({state: {ticks: 1, prompt: null}, capture: {ticks: 1, prompt}})});
+  for (let i = 0; i < 10; i++) await f.step();
+  assert.deepEqual(f.keys, []);
+  f.stop();
+  assert.equal(f.pending(), undefined);
+});
+
+test("a cancellation during a worker reply or press does not schedule more reads", async () => {
+  const reply = Promise.withResolvers();
+  const f = fixture({read: () => reply.promise});
+  const step = f.step();
+  f.stop();
+  reply.resolve({state: {ticks: 1, prompt: null}});
+  await step;
+  assert.equal(f.pending(), undefined);
+  assert.deepEqual(f.keys, []);
+  const pressed = Promise.withResolvers();
+  const sending = fixture({press: () => pressed.promise});
+  await sending.step(); await sending.step();
+  const key = sending.step();
+  sending.stop();
+  pressed.resolve();
+  await key;
+  assert.equal(sending.pending(), undefined);
 });

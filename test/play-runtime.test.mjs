@@ -18,7 +18,7 @@ test("private media must match the runtime identity and verified runtime files",
   const media = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0xff]);
   writeFileSync(mediaPath, media, { mode: 0o600 });
   mkdirSync(dataDirectory);
-  writeFileSync(join(dataDirectory, "loader.js"), "wrong loader");
+  writeFileSync(join(dataDirectory, "emulators.js"), "wrong loader");
   const config = { mediaPath, dataDirectory, saveIdentity: playRuntimeIdentity(media) };
   assert.throws(() => createPlayRuntime({ ...config, saveIdentity: "0".repeat(64) }), /does not match/);
   assert.throws(() => createPlayRuntime(config), /asset digest mismatch/);

@@ -20,7 +20,8 @@ const files = { game: join(scratch, "synthetic.dosz") };
 const upstream = http.createServer((req, res) => {
   const cookie = req.headers.cookie;
   res.setHeader("content-type", "application/json");
-  res.end(JSON.stringify({ authenticated: Boolean(cookie), permissions: cookie === "owner" ? ["access:write"] : [] }));
+  res.end(JSON.stringify(req.url === "/.well-known/t3/environment" ? {environmentId: "fixture"} :
+    {authenticated: Boolean(cookie), permissions: cookie === "owner" ? ["access:write"] : []}));
 });
 async function listen(server) {
   server.listen(0, "127.0.0.1");
@@ -38,7 +39,7 @@ try {
   child = spawn(process.execPath, ["server.mjs"], { cwd: source, stdio: "ignore", env: {
     ...process.env, PORT: String(port), DESK_DATA: scratch, DESK_ORIGINS: "", DESK_PLAY_URL: "",
     T3_URL: "http://127.0.0.1:" + upstreamPort, DESK_PLAY_SAVE_ID: playRuntimeIdentity(media),
-    DESK_PLAY_RUNTIME_DIR: data, DESK_PLAY_MEDIA: files.game,
+    DESK_PLAY_ENVIRONMENT_ID: "fixture", DESK_PLAY_RUNTIME_DIR: data, DESK_PLAY_MEDIA: files.game,
   } });
   exited = once(child, "exit");
   async function request(path, cookie, method = "GET") {
@@ -54,7 +55,7 @@ try {
     assert.equal(desk.headers.get(name), null, name);
   await desk.text();
   const owner = path => request(path, "owner");
-  for (const path of ["/desk/play/", "/desk/play/game.dosz", "/desk/play/play-codeword.js", "/desk/play/data/loader.js"]) {
+  for (const path of ["/desk/play/", "/desk/play/game.jsdos", "/desk/play/play-codeword.js", "/desk/play/vendor/wdosbox.wasm"]) {
     assert.equal((await request(path, "")).status, 401);
     assert.equal((await request(path, "reader")).status, 403);
     const get = await owner(path), head = await request(path, "owner", "HEAD");
@@ -64,33 +65,25 @@ try {
     assert.equal((await head.arrayBuffer()).byteLength, 0);
     assert.equal(get.headers.get("cache-control"), "no-store");
     assert.equal(get.headers.get("cross-origin-resource-policy"), "same-origin");
-    assert.equal(get.headers.get("cross-origin-opener-policy"), "same-origin");
-    assert.equal(get.headers.get("cross-origin-embedder-policy"), "require-corp");
-    const isolation = path === "/desk/play/" ? "isolate-and-require-corp" : null;
-    assert.equal(get.headers.get("document-isolation-policy"), isolation);
-    assert.equal(head.headers.get("document-isolation-policy"), isolation);
+    for (const name of ["cross-origin-opener-policy", "cross-origin-embedder-policy", "document-isolation-policy"]) {
+      assert.equal(get.headers.get(name), null, name);
+      assert.equal(head.headers.get(name), null, name);
+    }
+    if (path.endsWith(".wasm")) assert.equal(get.headers.get("content-type"), "application/wasm");
     assert.equal((await get.arrayBuffer()).byteLength, Number(get.headers.get("content-length")));
   }
   const html = await owner("/desk/play/");
   assert.match(html.headers.get("content-security-policy"), /frame-ancestors 'self'/);
-  assert.doesNotMatch(html.headers.get("content-security-policy"), /'unsafe-eval'/);
+  assert.match(html.headers.get("content-security-policy"), /script-src 'self' blob: 'unsafe-eval'/);
+  assert.doesNotMatch(desk.headers.get("content-security-policy"), /'unsafe-eval'/);
   await html.text();
-  for (const suffix of ["zip", "7z"]) {
-    const worker = await owner("/desk/play/data/compression/extract" + suffix + ".js");
-    assert.equal(worker.status, 200);
-    assert.match(worker.headers.get("content-security-policy"), /'unsafe-eval'/);
-    assert.match(worker.headers.get("content-security-policy"), /default-src 'none'/);
-    await worker.text();
-  }
-  const frontend = await (await owner("/desk/play/data/emulator.min.js")).text();
-  assert.ok(frontend.includes("/desk/play/data/version.json"));
-  assert.ok(!frontend.includes("https://cdn.emulatorjs.org/stable/data/version.json"));
-  assert.ok(frontend.includes('t==="7z"?"extract7z.js":t==="zip"?"extractzip.js":null'));
-  assert.ok(frontend.includes("Unsupported Play archive type."));
+  const worker = await (await owner("/desk/play/vendor/wdosbox.js")).text();
+  assert.match(worker, /desk-play-sample/);
+  assert.match(worker, /desk-play-stop/);
   assert.equal((await owner("/desk/play/codewheel.png")).status, 404);
   assert.equal((await owner("/desk/play/data/compression/libunrar.js")).status, 404);
   assert.equal((await request("/desk/play/", "owner", "POST")).status, 404);
-  console.log("Enabled HTTP Play: auth, GET/HEAD, no-store, isolation, pinned rewrite and unsupported routes passed");
+  console.log("Enabled HTTP Play: auth, GET/HEAD, no-store, nonisolated headers, pinned worker patch and unsupported routes passed");
 } finally {
   if (child) { child.kill(); await exited; }
   await new Promise(resolve => upstream.close(resolve));

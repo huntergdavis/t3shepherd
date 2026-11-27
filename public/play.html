@@ -5,17 +5,21 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="play-identity" content="__PLAY_IDENTITY__">
   <title>Play · Pool of Radiance</title>
+  <link rel="stylesheet" href="./vendor/js-dos.css">
   <link rel="stylesheet" href="./play.css">
 </head>
 <body>
   <header>
     <button id="save" disabled>Quick Save</button>
     <button id="load" disabled>Quick Load</button>
+    <p id="assist" role="status"></p>
     <p id="status" role="status">Loading Play…</p>
   </header>
   <main>
     <div id="game" tabindex="0" aria-label="DOS emulator"></div>
   </main>
+  <script src="./vendor/emulators.js" defer></script>
+  <script src="./vendor/js-dos.js" defer></script>
   <script type="module" src="./play.js"></script>
 </body>
 </html>
