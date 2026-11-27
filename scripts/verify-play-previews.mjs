@@ -145,8 +145,6 @@ try {
       if (enabled) {
         for (const name of ["document-isolation-policy", "cross-origin-opener-policy", "cross-origin-embedder-policy"])
           assert.equal(play.headers.get(name), null);
-        assert.equal(play.headers.get("cross-origin-embedder-policy"), "require-corp");
-        assert.equal(play.headers.get("cross-origin-opener-policy"), "same-origin");
         assert.equal(play.headers.get("cross-origin-resource-policy"), "same-origin");
       }
     } finally {
