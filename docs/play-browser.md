@@ -2,7 +2,7 @@
 
 Open **Play** from the desk strip or the narrow **Panels** menu. Play mounts a private iframe inside the upper desk region. Old `#play` bookmarks open that panel. Closing it ends the game. Save in the game and use **Quick Save** before closing.
 
-Play runs classic DOSBox in a js-dos worker. It needs neither cross-origin isolation nor SharedArrayBuffer. Workspace, preview, and direct T3 routes keep their own policies. Play is available to owner sessions in the provisioned T3 environment. Its frame uses a local-only CSP. The pinned frontend compiles WASM in the frame before transferring it to the classic worker. Playwright WebKit 26.6 rejected that compilation under `wasm-unsafe-eval` alone, so the Play frame permits `unsafe-eval`. The desk shell, Workspace and T3 responses receive no policy change.
+Play runs classic DOSBox in a js-dos worker. It needs neither cross-origin isolation nor SharedArrayBuffer. Workspace, preview, and direct T3 routes keep their own policies. Play is available to owner sessions in the provisioned T3 environment. Its frames use a local-only CSP. The pinned frontend compiles WASM in the frame before transferring it to the classic worker. Playwright WebKit 26.6 rejected that compilation under `wasm-unsafe-eval` alone, so only the engine document permits `unsafe-eval`. The desk shell, Workspace and T3 responses receive no policy change.
 
 ## Provisioning and rollback
 
@@ -30,9 +30,9 @@ The new private store is `DESK_DATA/play/jsdos-dos-files.db`. Its key binds the 
 
 ## Controls and save behavior
 
-With game focus, physical arrow keys act as DOS keypad 8, 2, 4 and 6. The native keypad continues to work, and changing focus releases a held direction. With stock classic DOSBox, the codeword assist validates the live BIOS keyboard call and bounded caller chain, selected record and table digest. It sends one plan through ordinary public keyboard input and stops on manual intervention, Quick Load, window loss, or expiry of its 834 guest-tick boot window. An unverified prompt leaves manual entry available.
+Use **Focus game** to give the emulator keyboard focus. With game focus, physical arrow keys act as DOS keypad 8, 2, 4 and 6. The native keypad continues to work, and changing focus releases a held direction. With stock classic DOSBox, the codeword assist validates the live BIOS keyboard call and bounded caller chain, selected record and table digest. It sends one plan through ordinary public keyboard input only while the game has focus, and stops on manual intervention, Quick Load, focus loss, or expiry of its 834 guest-tick boot window. An unverified prompt leaves manual entry available.
 
-**Quick Save** archives the DOS files after you save inside the game. A successful server confirmation means the complete file archive was committed. **Quick Load** starts a new DOS session with the saved files and the pinned base configuration. Open the save or character roster from the game. RAM, CPU state and screen position are outside this format. [Storage semantics](play-quick-save.md)
+**Quick Save** archives the DOS files after you save inside the game. A successful server confirmation means the complete file archive was committed. **Quick Load** checks the selected archive before staging a new DOS session. The current session survives an unreadable archive, failed startup, or a revision change during staging. A successful handoff replaces the old session with the verified DOS files and pinned launch configuration. Open the save or character roster from the game. RAM, CPU state and screen position are outside this format. [Storage semantics](play-quick-save.md)
 
 For owner acceptance on Orion, verify the panel boot and codeword or manual fallback, character creation and native roster reselection, all four movement directions, plus save and reload using a disposable in-game save. Confirm the same committed save from another signed-in owner browser and check that a lost upload cannot destroy it. Keep actual media, saves and screenshots out of shared artifacts.
 

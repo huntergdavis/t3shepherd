@@ -92,3 +92,23 @@ test("moving focus to a slider releases the shared key once and its repeat stays
   assert.deepEqual(f.input, [[324,true], [324,false]]);
   assert.equal(f.key("keydown", "ArrowLeft", {target:f.control, repeat:true}).prevented, undefined);
 });
+
+test("held native letter and modifier are released on same-document control focus", t => {
+  const f = fixture(t);
+  const native = [];
+  window.dispatchEvent = event => native.push([event.type, event.code, event.keyCode, event.location]);
+  const original = globalThis.KeyboardEvent;
+  globalThis.KeyboardEvent = class { constructor(type, init) { Object.assign(this, {type, ...init}); } };
+  t.after(() => { globalThis.KeyboardEvent = original; });
+  assert.equal(f.key("keydown", "KeyA", {key:"a",keyCode:65}).prevented, undefined);
+  assert.equal(f.key("keydown", "ShiftLeft", {key:"Shift",keyCode:16,location:1}).prevented, undefined);
+  f.gameEvents.get("focusout")({relatedTarget:f.control});
+  assert.deepEqual(native, [["keyup","KeyA",65,0],["keyup","ShiftLeft",16,1]]);
+  for (const code of ["KeyA", "ShiftLeft"]) {
+    const event = f.key("keyup", code, {target:f.control});
+    f.documentEvents.get("keyup")(event);
+    assert.equal(event.prevented, undefined);
+  }
+  f.windowEvents.get("blur")();
+  assert.equal(native.length, 2);
+});

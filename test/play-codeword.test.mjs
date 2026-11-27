@@ -184,3 +184,21 @@ test("a cancellation during a worker reply or press does not schedule more reads
   await key;
   assert.equal(sending.pending(), undefined);
 });
+
+test("an unfocused game and focus lost while sampling cannot issue a key", async () => {
+  let focused = false;
+  const f = fixture({canPress: () => focused});
+  for (let i = 0; i < 5; i++) await f.step();
+  assert.deepEqual(f.keys, []);
+  focused = true;
+  await f.step();
+  assert.deepEqual(f.keys, [65]);
+  f.advance();
+  focused = false;
+  await f.step();
+  assert.deepEqual(f.keys, [65]);
+  f.stop();
+  focused = true;
+  await f.step();
+  assert.deepEqual(f.keys, [65]);
+});

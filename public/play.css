@@ -8,3 +8,7 @@ main { display: grid; place-items: center; background: #000; }
 :focus-visible { outline: 2px solid #9bd6ff; outline-offset: 2px; }
 #game .save-buttons { display: none; }
 .play-engine { width: 100%; height: 100%; }
+html:has(.play-shell), .play-shell, #players { width: 100%; height: 100%; }
+#players { position: relative; }
+#players > iframe { display: block; width: 100%; height: 100%; border: 0; }
+#players > .staged-player { position: absolute; inset: 0; visibility: hidden; pointer-events: none; }

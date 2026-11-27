@@ -1,5 +1,6 @@
 import { armCodewordAssist } from "./play-codeword.js";
-import { installGameKeyboard } from "./play-keyboard.js";
+import { installGameKeyboard, isGameTarget } from "./play-keyboard.js";
+import { readQuickLoad } from "./play-restore.js";
 
 const identity = document.querySelector('meta[name="play-identity"]').content;
 const save = document.querySelector("#save");
@@ -19,10 +20,9 @@ function deadline(promise, message) {
 const headers = { "X-Play-Identity": identity };
 const zip = bytes => bytes instanceof Uint8Array && bytes[0] === 0x50 && bytes[1] === 0x4b &&
   bytes[2] === 0x03 && bytes[3] === 0x04;
-const address = new URL(location.href);
-const restoreRevision = address.searchParams.get("restore");
-let version, client, config, busy = false, booting = false, restoreWorker;
-let disarmed = document.hidden || restoreRevision !== null, stopAssist = () => {}, releaseAssistKey = () => {};
+let version, client, config, busy = false, booting = false, restoreWorker, port, pendingLoad;
+let disarmed = document.hidden, stopAssist = () => {}, releaseAssistKey = () => {};
+const gameFocused = () => document.hasFocus() && isGameTarget(game, document.activeElement);
 
 const focusGame = () => game.focus({ preventScroll: true });
 function controls() {
@@ -35,7 +35,13 @@ function disarm() {
   stopAssist();
   releaseAssistKey();
 }
-window.addEventListener("keydown", event => { if (event.isTrusted) disarm(); }, true);
+document.querySelector("#focus").addEventListener("click", focusGame);
+window.addEventListener("keydown", event => {
+  if (event.isTrusted && isGameTarget(game, event.target)) disarm();
+}, true);
+game.addEventListener("focusout", event => {
+  if (isGameTarget(game, event.target) && !isGameTarget(game, event.relatedTarget)) disarm();
+});
 game.addEventListener("pointerdown", event => {
   if (!event.isTrusted || event.target !== game.querySelector("canvas")) return;
   disarm();
@@ -102,18 +108,17 @@ load.addEventListener("click", () => {
   disarm();
   void operation(async () => {
     status.textContent = "Fetching quick save…";
-    const response = await request({method: "HEAD"});
-    if (response.status === 404) {
+    const selected = await readQuickLoad(request, validArchive);
+    if (!selected) {
       version = null;
       throw new Error("No quick save is available.");
     }
-    const etag = response.headers.get("etag");
-    if (!response.ok || !etag) throw new Error("Could not read the quick save.");
-    // A fresh Play document also resets the pinned vendor's singleton state.
-    // Transfer just the exact revision, never game data, through navigation.
-    const target = new URL(location.href);
-    target.searchParams.set("restore", etag);
-    location.replace(target);
+    const {revision, archive} = selected;
+    status.textContent = "Opening the verified save…";
+    await new Promise((_, reject) => {
+      pendingLoad = reject;
+      port.postMessage({type:"stage", identity, revision, archive}, [archive.buffer]);
+    });
   });
 });
 
@@ -160,7 +165,7 @@ function beginAssist(worker) {
       };
       worker.postMessage({ name: "desk-play-sample", id });
     }),
-    canPress: () => !busy && !document.hidden && !disarmed,
+    canPress: () => !busy && !document.hidden && !disarmed && gameFocused(),
     press: key => new Promise(resolve => {
       client.sendKeyEvent(key, true);
       const timer = setTimeout(() => releaseAssistKey(), 32);
@@ -185,7 +190,8 @@ function beginAssist(worker) {
   stopAssist = stop;
 }
 
-function start(archive, restored, restoreError) {
+function start(archive, revision) {
+  const restored = revision !== undefined;
   let worker;
   booting = true;
   controls();
@@ -207,41 +213,69 @@ function start(archive, restored, restoreError) {
       restoreWorker();
       beginAssist(worker);
       controls();
-      status.textContent = restoreError ?? (restored ? "DOS restarted with saved files. Open your save in the game." :
-        version === undefined ? "Playing. Quick-save storage is unavailable." : "Playing.");
-      if (document.hasFocus()) focusGame();
+      status.textContent = restored ? "DOS restarted with saved files. Open your save in the game." :
+        version === undefined ? "Playing. Quick-save storage is unavailable." : "Playing.";
+      if (restored) {
+        void request({method:"HEAD"}).then(response => {
+          if (!response.ok || response.headers.get("etag") !== revision) throw new Error();
+          port.postMessage({type:"restore-ready", identity, revision});
+        }).catch(() => port.postMessage({type:"restore-failed", identity}));
+      }
     },
   });
   player.setNoCloud(true);
 }
 
-async function setup() {
-  if (restoreRevision !== null) {
-    address.searchParams.delete("restore");
-    history.replaceState(null, "", address);
-  } else {
+async function setup(restore) {
+  if (!restore) {
     try { await versionOnStart(); } catch { /* Keep manual Play available. */ }
   }
-  const response = await fetch("./game.jsdos", { cache: "no-store" });
+  const response = await fetch("./game.jsdos", { cache: "no-store", signal: AbortSignal.timeout(20_000) });
   if (!response.ok) throw new Error();
   const media = new Uint8Array(await response.arrayBuffer());
   window.emulators.pathPrefix = new URL("./vendor/", location.href).href;
   config = await window.emulators.bundleConfig(media);
   if (!config?.dosboxConf) throw new Error();
-  if (restoreRevision === null) return start(media, false);
-  try {
-    const response = await request();
-    const etag = response.headers.get("etag");
-    if (!response.ok || etag !== restoreRevision) throw new Error();
-    const archive = new Uint8Array(await response.arrayBuffer());
-    if (!await validArchive(archive)) throw new Error();
-    version = etag;
-    start(archive, true);
-  } catch {
-    start(media, false, "Could not load that revision. DOS started with the original files.");
+  if (restore) {
+    if (!await validArchive(restore.archive)) throw new Error();
+    version = restore.revision;
+    start(restore.archive, version);
+  } else {
+    start(media);
   }
 }
-setup().catch(() => {
-  restoreWorker?.();
-  status.textContent = "Could not start Play with the configured DOS bundle.";
-});
+function boot(restore) {
+  void setup(restore).catch(() => {
+    restoreWorker?.();
+    status.textContent = "Could not start Play with the configured DOS bundle.";
+    if (restore) port.postMessage({type:"restore-failed", identity});
+  });
+}
+
+function connect(event) {
+  if (event.source !== window.parent || event.origin !== location.origin ||
+      event.data?.type !== "desk-play-connect" || event.data.identity !== identity || !event.ports[0]) return;
+  window.removeEventListener("message", connect);
+  port = event.ports[0];
+  const restoring = event.data.restore === true;
+  if (restoring) disarm();
+  let restorePending = restoring;
+  port.onmessage = ({data}) => {
+    if (data?.identity !== identity) return;
+    if (data.type === "restore" && restorePending) {
+      restorePending = false;
+      boot(data);
+    } else if (data.type === "activated" && restoring) {
+      focusGame();
+    } else if (data.type === "stage-failed" && pendingLoad) {
+      const reject = pendingLoad;
+      pendingLoad = undefined;
+      reject(new Error("Quick Load failed. Your running game was kept."));
+    }
+  };
+  port.postMessage({type:"connected", identity});
+  if (!restoring) boot();
+}
+
+window.addEventListener("message", connect);
+window.addEventListener("pagehide", () => port?.close());

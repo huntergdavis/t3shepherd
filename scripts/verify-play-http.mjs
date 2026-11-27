@@ -55,7 +55,7 @@ try {
     assert.equal(desk.headers.get(name), null, name);
   await desk.text();
   const owner = path => request(path, "owner");
-  for (const path of ["/desk/play/", "/desk/play/game.jsdos", "/desk/play/play-codeword.js", "/desk/play/vendor/wdosbox.wasm"]) {
+  for (const path of ["/desk/play/", "/desk/play/engine.html", "/desk/play/game.jsdos", "/desk/play/play-codeword.js", "/desk/play/vendor/wdosbox.wasm"]) {
     assert.equal((await request(path, "")).status, 401);
     assert.equal((await request(path, "reader")).status, 403);
     const get = await owner(path), head = await request(path, "owner", "HEAD");
@@ -74,7 +74,10 @@ try {
   }
   const html = await owner("/desk/play/");
   assert.match(html.headers.get("content-security-policy"), /frame-ancestors 'self'/);
-  assert.match(html.headers.get("content-security-policy"), /script-src 'self' blob: 'unsafe-eval'/);
+  assert.doesNotMatch(html.headers.get("content-security-policy"), /'unsafe-eval'/);
+  const engine = await owner("/desk/play/engine.html");
+  assert.match(engine.headers.get("content-security-policy"), /script-src 'self' blob: 'unsafe-eval'/);
+  await engine.text();
   assert.doesNotMatch(desk.headers.get("content-security-policy"), /'unsafe-eval'/);
   await html.text();
   const worker = await (await owner("/desk/play/vendor/wdosbox.js")).text();
