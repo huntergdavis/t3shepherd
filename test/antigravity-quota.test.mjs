@@ -23,7 +23,8 @@ const args = process.argv.slice(2);
 const variant = readFileSync(join(process.env.HOME, 'variant'), 'utf8');
 appendFileSync(join(process.env.HOME, 'calls'), JSON.stringify(args) + '\\n');
 if (args.length === 1 && args[0] === '--version') {
-  console.log(variant === 'unknown' ? '2.0.0' : '1.5.18');
+  console.log(variant === 'unknown' ? '2.0.0' :
+    ['1.5.19', '1.5.20'].includes(variant) ? variant : '1.5.18');
   process.exit();
 }
 const name = args[1]?.slice(1);
@@ -89,6 +90,18 @@ function processExited(pid) {
     if (error.code !== "ESRCH") throw error;
     return true;
   }
+}
+
+for (const version of ["1.5.19", "1.5.20"]) {
+  test(`Antigravity ${version} reports both Gemini windows and credits`, async t => {
+    const f = await fixture(t);
+    await f.variant(version);
+    const read = cachedAntigravityQuota(f);
+    const result = await settled(read);
+    assert.equal(result.state, "checked");
+    assert.deepEqual(result.quota.windows.map(window => window.window), ["weekly", "5h"]);
+    assert.equal(result.aiCredits.balance, 71);
+  });
 }
 
 test("Antigravity starts both commands in parallel and serves cached data during single-flight refresh", async t => {
