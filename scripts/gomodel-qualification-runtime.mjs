@@ -1,0 +1,78 @@
+import { spawn } from "node:child_process";
+import { rm } from "node:fs/promises";
+import { Agent as HttpAgent, request as httpRequest } from "node:http";
+import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
+import { setTimeout as pause } from "node:timers/promises";
+
+export async function readFixtureJson(stream) {
+  let total = 0;
+  const parts = [];
+  for await (const chunk of stream) {
+    total += chunk.length;
+    if (total > 65_536) throw new Error("body limit");
+    parts.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(parts).toString());
+}
+
+export function requestLoopbackJson(url, { method = "GET", headers, body, ca } = {}) {
+  const target = new URL(url);
+  if (target.hostname !== "127.0.0.1" || !target.port || target.username || target.password ||
+      !["http:", "https:"].includes(target.protocol)) {
+    throw new Error("Fixture transport requires an explicit IPv4 loopback port");
+  }
+  const tls = target.protocol === "https:";
+  // Explicit agents never use Node's environment-configured global agent.
+  const agent = tls ? new HttpsAgent({ ca, minVersion: "TLSv1.2" }) : new HttpAgent();
+  return new Promise((resolve, reject) => {
+    const req = (tls ? httpsRequest : httpRequest)(target, {
+      method, headers, agent, signal: AbortSignal.timeout(3200),
+    }, async res => {
+      try { resolve({ status: res.statusCode, body: await readFixtureJson(res) }); }
+      catch (error) { reject(error); }
+    });
+    req.on("error", reject);
+    req.end(body === undefined ? undefined : JSON.stringify(body));
+  }).finally(() => agent.destroy());
+}
+
+export function startQualification(args, options) {
+  // PID 1 teardown kills and reaps any descendants, even if they change
+  // groups. A separate host process group covers the launcher and init.
+  return spawn("/usr/bin/unshare", ["--map-root-user", "--net", "--pid", "--kill-child", ...args], {
+    ...options, detached: true,
+  });
+}
+
+function groupMissing(id) {
+  try { process.kill(-id, 0); return false; }
+  catch (error) {
+    if (error.code === "ESRCH") return true;
+    throw error;
+  }
+}
+
+async function waitForExit(child, ms) {
+  const deadline = performance.now() + ms;
+  do {
+    if ((child.exitCode !== null || child.signalCode !== null) && groupMissing(child.pid)) return true;
+    if (performance.now() >= deadline) return false;
+    await pause(25);
+  } while (true);
+}
+
+export async function stopQualification(child, { graceMs = 2500, forceMs = 2500 } = {}) {
+  if (!child.pid) throw new Error("Cannot confirm qualification launcher identity");
+  if (child.connected) child.disconnect();
+  if (await waitForExit(child, graceMs)) return false;
+  try { process.kill(-child.pid, "SIGKILL"); }
+  catch (error) { if (error.code !== "ESRCH") throw error; }
+  if (!await waitForExit(child, forceMs)) throw new Error("Qualification process-tree exit could not be confirmed");
+  return true;
+}
+
+export async function qualifyThenRemoveScratch(run, exercise) {
+  const result = await exercise();
+  await rm(run, { recursive: true, force: true });
+  return result;
+}
