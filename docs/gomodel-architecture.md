@@ -1,0 +1,60 @@
+# GoModel attribution and decision contract
+
+This contract is shared by the gateway and shim, provider wrappers, Desk ROI, and the native decision engine. Phase 0 adds pure helpers in `lib/gomodel-contract.mjs`. It makes no service or provider changes. [Phase 0 issue](https://github.com/huntergdavis/t3shepherd/issues/196) · [Refactor epic](https://github.com/huntergdavis/t3shepherd/issues/210)
+
+## Routing and authority
+
+Stock T3 stays untouched. The project will neither fork T3 nor contribute changes upstream. Compatible T3 traffic from `claudeAgent`, `codex`, `pilot-pi` and `opencode-go` will route through the shim and GoModel, with a bypass for each provider cutover. Antigravity (`agy`) continues to connect directly and its quota appears separately in Desk ROI.
+
+For shared Codex, the initial resolver correlates provider requests with a read-only T3 `statev2.sqlite` view. A known project with multiple plausible lanes uses role `shared`. When the project is unknown, use the unattributed path and include a role only if it is known. Attribution is reporting metadata. It supplies no authenticated caller, owner identity, or approval authority. The broker keeps its own identity, request-scope and decision checks.
+
+## Loopback origins
+
+| Override | Default |
+| --- | --- |
+| `GOMODEL_URL` | `http://127.0.0.1:8080` |
+| `SHIM_URL` | `http://127.0.0.1:3775` |
+
+Pass an explicit environment object to `resolveGoModelUrls(env)`. Omitted variables use the defaults. Overrides require distinct `http://` origins on literal `127.0.0.1` or `[::1]` with an explicit decimal port from 1 to 65535 and no leading zero. An optional trailing slash is removed. Empty values, DNS aliases, credentials, other schemes, whitespace, paths, queries and fragments fail validation. The helper does not read environment or bind listeners. Deployment must bind listeners to loopback and recheck port availability.
+
+## Paths and headers
+
+Slug components must contain 1–64 ASCII characters, begin with a letter or digit and use only letters, digits, dots, underscores or hyphens. Input is lowercased. Whitespace, delimiters, `..`, invalid types and empty values are rejected. Use an omitted field for absence.
+
+| Input to `buildUserPath` | Canonical path |
+| --- | --- |
+| Project and explicit role | `/projects/<project>/roles/<role>` |
+| Known project, ambiguous shared Codex lane | `/projects/<project>/roles/shared` |
+| Role only | `/unattributed/roles/<role>` |
+| Neither project nor role | `/unattributed` |
+| Service only | `/system/<service>` |
+
+Project attribution requires a role value supplied by the caller. A service cannot be combined with project or role. `buildLabels` emits the present dimensions `project`, `role`, `provider`, `vmodel`, and `feature` as `key:value`. Only canonical virtual aliases may contain a slash. `serializeLabels` validates labels, deduplicates identical normalized pairs and rejects competing values for a dimension. `buildAttributionHeaders` emits the path and adds the comma-separated tagging header when labels exist.
+
+GoModel defaults to `X-GoModel-User-Path` for the effective path. The tagging header name is configurable. This contract selects `X-GoModel-Labels`, so the gateway must configure exactly that name with comma separation and upstream stripping. The shim should emit its validated attribution instead of forwarding inbound claims. [GoModel user path](https://github.com/ENTERPILOT/GoModel/blob/096cd3f1133657c143f47a27c7252eeb9434f81f/docs/features/user-path.mdx#L36-L52) · [GoModel tagging rules](https://github.com/ENTERPILOT/GoModel/blob/096cd3f1133657c143f47a27c7252eeb9434f81f/docs/features/labelling.mdx#L141-L195)
+
+```yaml
+tagging:
+  headers:
+    - header: X-GoModel-Labels
+      delimiter: ","
+      do_not_pass: true
+```
+
+For shim-backed inference keys, omit `user_path` when provisioning with a globally scoped gateway credential and set `dashboard_access: false`. A scoped provisioner defaults an omitted path to its scope root. The pinned GoModel source preserves the difference between the empty path and `/`. Any nonempty key path, including explicit `/`, overwrites the request path header. Both can have global access scope, but only an actually unbound key leaves the shim's attribution header effective. A dedicated key can instead intentionally bind to `/system/decision-router`. [Key provisioning scope](https://github.com/ENTERPILOT/GoModel/blob/096cd3f1133657c143f47a27c7252eeb9434f81f/internal/admin/scope.go#L60-L79) · [Path normalization](https://github.com/ENTERPILOT/GoModel/blob/096cd3f1133657c143f47a27c7252eeb9434f81f/internal/core/user_path.go#L35-L66) · [Key path overwrite](https://github.com/ENTERPILOT/GoModel/blob/096cd3f1133657c143f47a27c7252eeb9434f81f/internal/server/auth.go#L393-L419)
+
+## Virtual models and decisions
+
+Canonical aliases are `shepherd/coord`, `shepherd/worker`, `shepherd/reviewer`, and `shepherd/decision`. Keep upstream targets in gateway configuration. The planned `shepherd/decision` route uses `POST /v1/decisions` and the `jev` provider instance `opencode-decisions` at `https://opencode.ai/zen/go`, using the existing OpenCode Go `go-plus` subscription. The primary target is `gpt-6-luna-decision` with `jev-1.14` and `gemini-decision-1` as failovers. GoModel translates Decisions requests for `jev` to System One. The reported direct OpenCode Go probes returned HTTP 200 and zero incremental cash charge, with roughly $0.000015 list-equivalent cost per call. Those observations neither establish general pricing nor verify routing through a configured gateway. [GoModel Decisions API](https://github.com/ENTERPILOT/GoModel/blob/096cd3f1133657c143f47a27c7252eeb9434f81f/docs/advanced/decisions-api.mdx#L8-L24) · [Probe context in epic #210](https://github.com/huntergdavis/t3shepherd/issues/210)
+
+The native t3shepherd decision flow uses the Laya pattern. Run deterministic rules first, consult calibrated decisions for unresolved cases, gate recommendations on confidence, then record outcomes and candidate rule improvements. Decisions are advisory. They do not grant approvals, bypass explicit denials, or promote rules automatically.
+
+## Billing buckets
+
+| Bucket | What it measures |
+| --- | --- |
+| `cash_api` | Metered pay-as-you-go API spend |
+| `subscription_equiv` | Estimated list-equivalent value for ChatGPT Codex, Claude OAuth and OpenCode Go |
+| `direct_quota` | Direct Antigravity quota, outside GoModel metering |
+
+Report cash spend and subscription-equivalent estimates separately. Keep direct quota in its native units.
