@@ -38,7 +38,8 @@ function fixture(t) {
       UNIQUE(thread_id, ordinal)
     );
     CREATE TABLE orchestration_v2_projection_provider_threads (
-      provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT
+      provider_thread_id TEXT PRIMARY KEY, thread_id TEXT, provider_instance_id TEXT, provider_session_id TEXT,
+      driver TEXT
     );
   `);
   // Purposefully omit approval_authority. The attribution query requires no such column.
@@ -48,30 +49,30 @@ function fixture(t) {
     state.prepare("INSERT INTO projection_projects VALUES (?, 'Editable title', ?, NULL, NULL)").run(id, root);
   }
   function addRun(thread, {
-    id = "run-" + thread, ordinal = 1, provider = "codex", instance = provider, providerThread = "pt-" + thread,
+    id = "run-" + thread, ordinal = 1, instance = "codex", providerThread = "pt-" + thread,
     status = "running", completed = null,
   } = {}) {
     state.prepare(`INSERT INTO orchestration_v2_projection_runs VALUES
       (?, ?, ?, ?, ?, ?, ?, '2026-12-01T00:00:00Z', ?)`).run(
-      id, thread, ordinal, status, provider, instance, providerThread, completed,
+      id, thread, ordinal, status, instance, instance, providerThread, completed,
     );
   }
   function bind(thread, role, { environment = env, projectId = project, until = null } = {}) {
     registry.prepare("INSERT INTO bindings VALUES (?, ?, ?, ?, ?)").run(environment, projectId, role, thread, until);
   }
   function addThread(thread, {
-    projectId = project, role, path, provider = "codex", instance = provider, providerThread = "pt-" + thread,
+    projectId = project, role, path, driver = "codex", instance = driver, providerThread = "pt-" + thread,
     session = "session-" + thread, status = "running",
   } = {}) {
     state.prepare(`INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)`).run(
-      thread, projectId, provider, providerThread, instance, JSON.stringify({ worktreePath: path }),
+      thread, projectId, instance, providerThread, instance, JSON.stringify({ worktreePath: path }),
     );
     if (providerThread) {
-      state.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?)").run(
-        providerThread, thread, instance, session,
+      state.prepare("INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, ?, ?, ?, ?)").run(
+        providerThread, thread, instance, session, driver,
       );
     }
-    if (status) addRun(thread, { provider, instance, providerThread, status });
+    if (status) addRun(thread, { instance, providerThread, status });
     if (role) bind(thread, role, { projectId });
   }
   const resolver = options => createT3AttributionResolver({
@@ -125,6 +126,45 @@ test("provider thread, session and run correlate by exact IDs and agree on the s
   ]) assert.deepEqual(resolve({ cwd, ...input }), miss, JSON.stringify(input));
 });
 
+test("native instance aliases match driver hints for exact and ambiguous cwd attribution", t => {
+  const f = fixture(t);
+  f.addThread("writer", { role: "Writer", instance: "codex_work" });
+  const resolve = f.resolver();
+  for (const input of [
+    { threadId: "writer" }, { providerThreadId: "pt-writer" }, { sessionId: "session-writer" },
+    { runId: "run-writer" }, { cwd },
+  ]) {
+    for (const hints of [
+      { provider: "codex" }, { providerInstanceId: "codex_work" },
+      { provider: "codex", providerInstanceId: "codex_work" },
+    ]) assert.deepEqual(resolve({ ...input, ...hints }), attribution("writer"));
+  }
+  f.addThread("reviewer", { role: "Reviewer" });
+  assert.deepEqual(resolve({ cwd, provider: "codex" }), attribution("shared"));
+  assert.deepEqual(resolve({ cwd, provider: "codex", providerInstanceId: "codex_work" }), attribution("writer"));
+  assert.deepEqual(resolve({ threadId: "writer", provider: "codex_work" }), miss);
+  assert.deepEqual(resolve({ threadId: "writer", provider: "codex", providerInstanceId: "codex" }), miss);
+});
+
+test("missing driver evidence cannot prove a match or break a tie", t => {
+  const f = fixture(t);
+  f.addThread("writer", { role: "Writer", instance: "codex_work", driver: null, session: "common" });
+  const resolve = f.resolver();
+  assert.deepEqual(resolve({ cwd, provider: "codex" }), attribution("unassigned"));
+  assert.deepEqual(resolve({ threadId: "writer", provider: "codex" }), miss);
+  assert.deepEqual(resolve({ threadId: "writer", providerInstanceId: "codex_work" }), attribution("writer"));
+
+  f.addThread("reviewer", { role: "Reviewer", session: "common" });
+  assert.deepEqual(resolve({ cwd, provider: "codex" }), attribution("shared"));
+  assert.deepEqual(resolve({ sessionId: "common", provider: "codex" }), attribution("shared"));
+  f.state.exec("UPDATE orchestration_v2_projection_provider_threads SET driver = 'claudeAgent' WHERE thread_id = 'writer'");
+  assert.deepEqual(resolve({ cwd, provider: "codex" }), attribution("reviewer"));
+  assert.deepEqual(resolve({ providerThreadId: "pt-writer", provider: "codex" }), miss);
+  f.state.exec("UPDATE orchestration_v2_projection_provider_threads SET provider_instance_id = 'codex', driver = 'codex' WHERE thread_id = 'writer'");
+  assert.deepEqual(resolve({ providerThreadId: "pt-writer", provider: "codex" }), miss);
+  assert.deepEqual(resolve({ cwd, provider: "codex" }), attribution("shared"));
+});
+
 test("stale, inactive, archived and provider-switched records cannot resolve a live run", t => {
   const f = fixture(t);
   f.addThread("writer", { role: "Writer" });
@@ -158,7 +198,7 @@ test("cwd identifies the longest component ancestor and a running lane at that l
   const f = fixture(t);
   f.addThread("root", { role: "Coordinator" });
   f.addThread("writer", { role: "Writer", path: worktree });
-  f.addThread("reviewer", { role: "Reviewer", path: worktree, provider: "claudeAgent" });
+  f.addThread("reviewer", { role: "Reviewer", path: worktree, driver: "claudeAgent" });
   f.addProject("nested", cwd + "/nested");
   f.addThread("nested-writer", { projectId: "nested", role: "Writer" });
   const resolve = f.resolver();
