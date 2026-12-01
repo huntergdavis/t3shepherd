@@ -1,0 +1,112 @@
+// One pull at a time per stream keeps the inherited IPC bounded by the
+// downstream reader. Neither HTTP listener can name arbitrary IPC operations.
+export function createQualificationPeer(channel, dispatch, openStream) {
+  let sequence = 0;
+  const pending = new Map();
+  const streams = new Map();
+
+  const send = message => { if (channel.connected) channel.send(message, () => {}); };
+  channel.on("disconnect", () => {
+    for (const controller of streams.values()) controller.abort();
+    for (const finish of pending.values()) finish(undefined);
+  });
+
+  async function invoke(op, input) {
+    if (op === "stream-open") {
+      if (streams.size >= 8 || streams.has(input.id)) throw new Error();
+      const controller = new AbortController();
+      streams.set(input.id, controller);
+      try {
+        const stream = await openStream(input.op, input.input, controller.signal);
+        controller.iterator = stream.body[Symbol.asyncIterator]();
+        return { type: stream.type };
+      } catch (error) {
+        streams.delete(input.id);
+        throw error;
+      }
+    }
+    if (op === "stream-next") {
+      const controller = streams.get(input.id);
+      if (!controller?.iterator) throw new Error();
+      try {
+        const next = await controller.iterator.next();
+        if (next.done) {
+          streams.delete(input.id);
+          return { done: true };
+        }
+        return { chunk: Buffer.from(next.value).toString("base64") };
+      } catch (error) {
+        streams.delete(input.id);
+        controller.abort();
+        throw error;
+      }
+    }
+    if (op === "stream-close") {
+      const controller = streams.get(input.id);
+      streams.delete(input.id);
+      controller?.abort();
+      await controller?.iterator?.return?.();
+      return { done: true };
+    }
+    return dispatch(op, input);
+  }
+
+  channel.on("message", async message => {
+    if (message.type === "reply") {
+      pending.get(message.id)?.(message.result);
+      return;
+    }
+    if (message.type !== "call") return;
+    let result;
+    try { result = await invoke(message.op, message.input); }
+    catch { result = { status: 502, body: null }; }
+    send({ type: "reply", id: message.id, result });
+  });
+
+  function call(op, input) {
+    return new Promise((resolve, reject) => {
+      const id = ++sequence;
+      const finish = result => {
+        pending.delete(id);
+        clearTimeout(timer);
+        if (result === undefined) reject(new Error("Private relay unavailable"));
+        else resolve(result);
+      };
+      const timer = setTimeout(() => finish(undefined), 5000);
+      pending.set(id, finish);
+      send({ type: "call", id, op, input });
+    });
+  }
+
+  async function stream(op, input, signal) {
+    signal.throwIfAborted();
+    const id = ++sequence;
+    const close = () => { void call("stream-close", { id }).catch(() => {}); };
+    signal.addEventListener("abort", close, { once: true });
+    try {
+      const result = await call("stream-open", { id, op, input });
+      signal.throwIfAborted();
+      if (result.type !== "text/event-stream") throw new Error("Private stream unavailable");
+      async function* body() {
+        try {
+          while (!signal.aborted) {
+            const next = await call("stream-next", { id });
+            if (next.done) return;
+            if (typeof next.chunk !== "string") throw new Error("Private stream unavailable");
+            yield Buffer.from(next.chunk, "base64");
+          }
+          signal.throwIfAborted();
+        } finally {
+          signal.removeEventListener("abort", close);
+          close();
+        }
+      }
+      return { type: result.type, body: body() };
+    } catch (error) {
+      signal.removeEventListener("abort", close);
+      close();
+      throw error;
+    }
+  }
+  return { call, stream };
+}

@@ -15,25 +15,28 @@ export async function readFixtureJson(stream) {
   return JSON.parse(Buffer.concat(parts).toString());
 }
 
-export function requestLoopbackJson(url, { method = "GET", headers, body, ca } = {}) {
+export function openLoopback(url, { method = "GET", headers, body, ca, signal } = {}) {
   const target = new URL(url);
   if (target.hostname !== "127.0.0.1" || !target.port || target.username || target.password ||
       !["http:", "https:"].includes(target.protocol)) {
     throw new Error("Fixture transport requires an explicit IPv4 loopback port");
   }
   const tls = target.protocol === "https:";
-  // Explicit agents never use Node's environment-configured global agent.
   const agent = tls ? new HttpsAgent({ ca, minVersion: "TLSv1.2" }) : new HttpAgent();
   return new Promise((resolve, reject) => {
-    const req = (tls ? httpsRequest : httpRequest)(target, {
-      method, headers, agent, signal: AbortSignal.timeout(3200),
-    }, async res => {
-      try { resolve({ status: res.statusCode, body: await readFixtureJson(res) }); }
-      catch (error) { reject(error); }
+    const req = (tls ? httpsRequest : httpRequest)(target, { method, headers, agent, signal }, res => {
+      res.once("close", () => agent.destroy());
+      resolve(res);
     });
-    req.on("error", reject);
+    req.setTimeout(3200, () => req.destroy(new Error("Fixture loopback stalled")));
+    req.once("error", error => { agent.destroy(); reject(error); });
     req.end(body === undefined ? undefined : JSON.stringify(body));
-  }).finally(() => agent.destroy());
+  });
+}
+
+export async function requestLoopbackJson(url, options) {
+  const response = await openLoopback(url, { ...options, signal: AbortSignal.timeout(3200) });
+  return { status: response.statusCode, body: await readFixtureJson(response) };
 }
 
 export function startQualification(args, options) {
