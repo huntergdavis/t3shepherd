@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -28,12 +28,12 @@ test("DNS validates every result and selects only one checked IPv4 or IPv6 addre
   assert.throws(() => selectDialAddress([]), /unavailable/);
 });
 
-async function fixture(t, ip) {
+async function fixture(t, ip, name = "fixture-upstream.invalid") {
   const dir = await mkdtemp(join(tmpdir(), "gomodel-tls-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const keyPath = join(dir, "key"), certPath = join(dir, "cert");
   execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-    "-nodes", "-days", "1", "-subj", "/CN=Synthetic", "-addext", "subjectAltName=DNS:fixture-upstream.invalid",
+    "-nodes", "-days", "1", "-subj", "/CN=Synthetic", "-addext", "subjectAltName=DNS:" + name,
     "-keyout", keyPath, "-out", certPath], { stdio: "ignore" });
   const cert = await readFile(certPath), key = await readFile(keyPath);
   const calls = [];
@@ -86,4 +86,95 @@ test("explicit IPv6 fixture dials IPv6 while verifying the fixed TLS name", asyn
   const open = createFixtureEgress({ ca: endpoint.cert, port: endpoint.port, credential, family: 6 });
   assert.equal(await consume(await open("POST", chatRoute, {})), '{"ok":true}');
   assert.equal(endpoint.calls[0].ip, "::1");
+});
+
+const relayModule = new URL("../lib/gomodel-egress-relay.mjs", import.meta.url).href;
+
+async function isolated(source, env = {}) {
+  const child = spawn(process.execPath, ["--input-type=module", "--eval", source], {
+    env: { PATH: process.env.PATH, ...env },
+    signal: AbortSignal.timeout(15_000),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", part => { stdout += part; });
+  child.stderr.on("data", part => { stderr += part; });
+  const [code] = await once(child, "close");
+  assert.equal(code, 0, stderr);
+  return JSON.parse(stdout);
+}
+
+test("relay rejects an untrusted CA and a trusted wrong hostname under ambient TLS override", async t => {
+  const trusted = await fixture(t, "127.0.0.1");
+  const other = await fixture(t, "127.0.0.1");
+  const wrongName = await fixture(t, "127.0.0.1", "wrong-name.invalid");
+  const cases = [
+    { port: trusted.port, ca: trusted.cert },
+    { port: other.port, ca: trusted.cert },
+    { port: wrongName.port, ca: wrongName.cert },
+  ].map(({ ca, ...entry }) => ({ ...entry, ca: ca.toString("base64") }));
+  const result = await isolated(`
+    import assert from "node:assert/strict";
+    import { chatRoute, createFixtureEgress } from ${JSON.stringify(relayModule)};
+    assert.equal(process.env.NODE_TLS_REJECT_UNAUTHORIZED, "0");
+    const results = [];
+    for (const { port, ca } of ${JSON.stringify(cases)}) {
+      const open = createFixtureEgress({ port, ca: Buffer.from(ca, "base64"), credential: ${JSON.stringify(credential)} });
+      try {
+        const response = await open("POST", chatRoute, {});
+        for await (const _ of response.body) {}
+        results.push("accepted");
+      } catch { results.push("rejected"); }
+    }
+    console.log(JSON.stringify(results));
+  `, { NODE_TLS_REJECT_UNAUTHORIZED: "0" });
+  assert.deepEqual(result, ["accepted", "rejected", "rejected"]);
+  assert.equal(trusted.calls.length, 1);
+  assert.deepEqual(other.calls, []);
+  assert.deepEqual(wrongName.calls, []);
+});
+
+test("fixed OpenAI origin resolves once and dials only the validated address", async () => {
+  const result = await isolated(`
+    import assert from "node:assert/strict";
+    import { createRequire, syncBuiltinESMExports } from "node:module";
+    const require = createRequire(import.meta.url);
+    let answers, lookups = 0;
+    const dials = [];
+    require("node:dns/promises").lookup = async (host, options) => {
+      assert.equal(host, "api.openai.com");
+      assert.deepEqual(options, { all: true, order: "verbatim" });
+      lookups++;
+      return answers;
+    };
+    require("node:tls").connect = options => {
+      dials.push({ host: options.host, family: options.family, port: options.port, servername: options.servername,
+        fallback: options.autoSelectFamily, verified: options.rejectUnauthorized });
+      throw new Error("synthetic terminal dial failure");
+    };
+    syncBuiltinESMExports();
+    const { chatRoute, createOpenAiEgress } = await import(${JSON.stringify(relayModule)});
+    const open = createOpenAiEgress(${JSON.stringify(credential)});
+    const ipv4 = { address: "8.8.8.8", family: 4 };
+    const ipv6 = { address: "2606:4700:4700::1111", family: 6 };
+    for (const { set, expected } of [
+      { set: [ipv4, ipv6], expected: ipv4 },
+      { set: [ipv6, ipv4], expected: ipv6 },
+      { set: [{ address: "::1", family: 6 }] },
+      { set: [ipv4, { address: "127.0.0.1", family: 4 }] },
+      { set: [{ address: "10.0.0.1", family: 4 }, ipv6] },
+      { set: [] },
+    ]) {
+      answers = set;
+      const before = dials.length, priorLookups = lookups;
+      await assert.rejects(open("POST", chatRoute, {}), /unavailable/);
+      assert.equal(lookups, priorLookups + 1);
+      assert.deepEqual(dials.slice(before), expected ? [{
+        host: expected.address, family: expected.family, port: 443, servername: "api.openai.com",
+        fallback: false, verified: true,
+      }] : []);
+    }
+    console.log(JSON.stringify({ lookups, dials: dials.length }));
+  `);
+  assert.deepEqual(result, { lookups: 6, dials: 2 });
 });
