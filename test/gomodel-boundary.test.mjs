@@ -75,7 +75,7 @@ test("inference rejects caller model, tag metadata, unsupported shapes and large
     { ...chat, model: "openai/other-model" },
     { ...chat, metadata: { tags: ["role:owner"] } },
     { ...chat, messages: [{ ...chat.messages[0], name: "spoofed-actor" }] },
-    { ...chat, stream: true },
+    { ...chat, stream: "true" },
     { ...chat, messages: [{ role: "tool", content: "fixture" }] },
     { ...chat, messages: [{ role: "user", content: "a".repeat(65_536) }] },
   ]) {
@@ -218,10 +218,47 @@ test("environment proxy receives no traffic from direct qualification transport"
   assert.equal(proxyHits, 0);
   const result = JSON.parse(stdout);
   if (binary) {
-    assert.equal(result.syntheticHttpsEgress, true);
-    assert.equal(result.processTreeExitConfirmed, true);
+    for (const field of ["syntheticHttpsEgress", "processTreeExitConfirmed", "placeholderAuthVerified",
+      "incrementalStream", "clientAbortClosedUpstream", "idleStallClosedUpstream", "redirectRejected",
+      "credentialEchoAndErrorsRejected", "streamCredentialEchoRejected", "persistedCredentialAbsent"]) {
+      assert.equal(result[field], true, field);
+    }
   } else {
     assert.deepEqual(result, { status: 200, body: { direct: true } });
   }
   t.diagnostic("Local proxy saw zero HTTP requests and zero CONNECTs");
+});
+
+test("Chat Completions streams frames as they arrive and retains trusted attribution", async t => {
+  const { promise: firstRead, resolve } = Promise.withResolvers();
+  const first = 'data: {"delta":"first"}\n\n';
+  const last = "data: [DONE]\n\n";
+  const handler = createGoModelBoundary({
+    inferenceToken, deskToken, model, attribution, deskProject: "fixture-alpha",
+    async infer({ headers, body }) {
+      assert.equal(body.stream, true);
+      assert.equal(headers["X-GoModel-User-Path"], scope + "/roles/worker");
+      async function* frames() {
+        yield first;
+        await firstRead;
+        yield last;
+      }
+      return { type: "text/event-stream", body: frames() };
+    },
+    readUsage() {},
+  });
+  const server = createServer(handler);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { resolve(); server.closeAllConnections(); server.close(); });
+  const response = await fetch("http://127.0.0.1:" + server.address().port + "/v1/chat/completions", {
+    method: "POST", headers: { ...spoof, Authorization: "Bearer " + inferenceToken, "Content-Type": "application/json" },
+    body: JSON.stringify({ ...chat, stream: true }), signal: AbortSignal.timeout(3200),
+  });
+  assert.equal(response.headers.get("content-type"), "text/event-stream");
+  const reader = response.body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), first);
+  resolve();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), last);
+  assert.equal((await reader.read()).done, true);
 });

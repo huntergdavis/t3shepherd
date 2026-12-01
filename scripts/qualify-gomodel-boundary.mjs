@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { readFile, readlink, realpath, mkdtemp, writeFile } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
+import { readFile, readdir, readlink, open, realpath, mkdtemp, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { connect } from "node:net";
@@ -11,9 +12,11 @@ import { isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
 import { buildAttributionHeaders } from "../lib/gomodel-contract.mjs";
+import { chatRoute, createFixtureEgress } from "../lib/gomodel-egress-relay.mjs";
+import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { createGoModelBoundary } from "../lib/gomodel-boundary.mjs";
 import {
-  qualifyThenRemoveScratch, readFixtureJson, requestLoopbackJson, startQualification, stopQualification,
+  openLoopback, qualifyThenRemoveScratch, readFixtureJson, requestLoopbackJson, startQualification, stopQualification,
 } from "./gomodel-qualification-runtime.mjs";
 
 const checkout = fileURLToPath(new URL("../", import.meta.url));
@@ -26,32 +29,12 @@ const alphaScope = "/projects/fixture-alpha";
 const betaScope = "/projects/fixture-beta";
 process.umask(0o077);
 
-function ipc(send, events, dispatch) {
-  let id = 0;
-  const pending = new Map();
-  events.on("message", async message => {
-    if (message.type === "reply") {
-      const resolver = pending.get(message.id);
-      if (resolver) { pending.delete(message.id); resolver(message.result); }
-      return;
-    }
-    if (message.type !== "call") return;
-    let result;
-    try { result = await dispatch(message.op, message.input); }
-    catch { result = { status:502, body:null }; }
-    send({ type:"reply", id:message.id, result });
-  });
-  return (op,input) => new Promise((resolve,reject) => {
-    const callId = ++id;
-    const timer = setTimeout(() => { pending.delete(callId); reject(new Error("private relay timed out")); }, 5000);
-    pending.set(callId,result => { clearTimeout(timer); resolve(result); });
-    send({type:"call",id:callId,op,input});
-  });
-}
-
 async function listen(handler, tls) {
   const dispatch = (req,res) => {
-    void Promise.resolve(handler(req,res)).catch(() => answer(res,502,{error:"fixture request failed"}));
+    void Promise.resolve().then(() => handler(req,res)).catch(() => {
+      if (res.headersSent || res.destroyed) res.destroy();
+      else answer(res,502,{error:"fixture request failed"});
+    });
   };
   const server = tls ? createHttpsServer(tls,dispatch) : createServer(dispatch);
   server.listen(0, "127.0.0.1");
@@ -75,12 +58,6 @@ function call(origin,path,{method="GET",token,headers,body}={}) {
   });
 }
 
-function callFixtureHttps(origin, cert, token, body) {
-  return requestLoopbackJson(origin+"/fixture-provider/chat",{
-    method:"POST", ca:cert, headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"}, body,
-  });
-}
-
 async function retry(fn) {
   for (let i=0; i<60; i++) {
     try { const result = await fn(); if (result) return result; } catch {}
@@ -94,9 +71,10 @@ async function inner(run, binary, providerKey, master) {
   assert.equal(process.pid,1,"PID namespace init required");
   execFileSync("/usr/bin/ip",["link","set","lo","up"]);
   let gmUrl, inference, reader;
-  const relay = ipc(message => process.send(message),process,async (op,input) => {
+  const relay = createQualificationPeer(process, async (op,input) => {
     if (op === "infer") return infer(input.body,input.headers);
     if (op === "seed-beta") return infer(input,buildAttributionHeaders(alternate));
+    if (op === "placeholder-observed") return placeholderAuthObserved;
     if (op === "reader-usage") return call(gmUrl,"/v1/usage",{token:reader});
     if (op === "reader-admin-control") return call(gmUrl,"/admin/usage/summary",{token:reader});
     if (op === "operator-labels") return call(gmUrl,"/admin/usage/labels?user_path="+encodeURIComponent(alphaScope),{token:master});
@@ -104,6 +82,17 @@ async function inner(run, binary, providerKey, master) {
     if (op === "inference-usage-control") return call(gmUrl,"/v1/usage",{token:inference,headers:input});
     if (op === "inference-admin-control") return call(gmUrl,"/admin/usage/summary",{token:inference});
     return {status:404,body:null};
+  }, async (op,input,signal) => {
+    if (op !== "infer") throw new Error("Unexpected private stream");
+    const response = await openLoopback(gmUrl+chatRoute,{
+      method:"POST",signal,headers:{...input.headers,Authorization:"Bearer "+inference,"Content-Type":"application/json"},
+      body:input.body,
+    });
+    if (response.statusCode !== 200 || response.headers["content-type"]?.split(";")[0] !== "text/event-stream") {
+      response.destroy();
+      throw new Error("Gateway stream unavailable");
+    }
+    return {type:"text/event-stream",body:response};
   });
 
   function infer(body, headers) {
@@ -112,14 +101,32 @@ async function inner(run, binary, providerKey, master) {
       body,
     });
   }
+  let placeholderAuthObserved = false;
   const egress = await listen(async (req,res) => {
-    if (req.url === "/v1/models" && req.method === "GET" && req.headers.authorization === "Bearer "+providerKey) {
-      return answer(res,200,{object:"list",data:[{id:model,object:"model",created:1,owned_by:"fixture"}]});
+    if (req.method !== "POST" || req.url !== chatRoute ||
+        req.headersDistinct.authorization?.length !== 1 || req.headers.authorization !== "Bearer "+providerKey ||
+        req.headers["content-type"]?.split(";")[0] !== "application/json" ||
+        req.headers["x-gomodel-user-path"] || req.headers["x-gomodel-labels"]) {
+      return answer(res,403,{error:"egress denied"});
     }
-    if (req.url !== "/v1/chat/completions" || req.method !== "POST" ||
-        req.headers.authorization !== "Bearer "+providerKey) return answer(res,403,{error:"egress denied"});
-    const result = await relay("upstream",await readFixtureJson(req));
-    answer(res,result.status,result.body);
+    placeholderAuthObserved = true;
+    const body = await readFixtureJson(req);
+    if (body.stream) {
+      const abort = new AbortController();
+      const cancel = () => { if (!res.writableFinished) abort.abort(); };
+      res.once("close",cancel);
+      try {
+        const result = await relay.stream("upstream",body,abort.signal);
+        res.writeHead(200,{"Content-Type":result.type});
+        await pipeline(result.body,res,{signal:abort.signal});
+      } finally {
+        res.off("close",cancel);
+        abort.abort();
+      }
+    } else {
+      const result = await relay.call("upstream",body);
+      answer(res,result.status,result.body);
+    }
   });
   const held = await listen((_req,res) => answer(res,503,{}));
   const port = held.port;
@@ -128,7 +135,7 @@ async function inner(run, binary, providerKey, master) {
   const config = {
     server:{port:String(port),master_key:"${GOMODEL_MASTER_KEY}",auth_verify_enabled:true,user_path_header:"X-GoModel-User-Path",
       realtime_enabled:false,enable_passthrough_routes:false},
-    offline:true,
+    offline:true, resilience:{retry:{max_retries:0},circuit_breaker:{enabled:false}},
     storage:{type:"sqlite",sqlite:{path:join(run,"gomodel.sqlite")}},
     logging:{log_headers:false,log_bodies:false},
     usage:{enabled:true,flush_interval:1}, budgets:{enabled:true},
@@ -136,11 +143,13 @@ async function inner(run, binary, providerKey, master) {
     providers:{openai:{type:"openai",base_url:egress.url+"/v1",api_key:"${OPENAI_API_KEY}",models:[model],models_mode:"allowlist"}},
   };
   await writeFile(join(run,"config.yaml"),JSON.stringify(config),{mode:0o600});
+  const log = await open(join(run,"gateway.log"),"w",0o600);
   const child = spawn(binary,[],{
     cwd:run,env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,GOMODEL_OFFLINE:"true",
-      GOMODEL_MASTER_KEY:master,OPENAI_API_KEY:providerKey},
-    stdio:["ignore","ignore","ignore"],
+      GOMODEL_MASTER_KEY:master,OPENAI_API_KEY:providerKey,LOG_LEVEL:"debug"},
+    stdio:["ignore",log.fd,log.fd],
   });
+  await log.close();
   let stop = false;
   async function cleanup() {
     if (stop) return;
@@ -218,31 +227,73 @@ async function host(binaryArg) {
 async function exercise(run,binary) {
   const certPath = join(run,"provider.crt"), keyPath = join(run,"provider.key");
   execFileSync("/usr/bin/openssl",["req","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:prime256v1",
-    "-nodes","-days","1","-subj","/CN=GoModel synthetic fixture","-addext","subjectAltName=IP:127.0.0.1",
+    "-nodes","-days","1","-subj","/CN=GoModel synthetic fixture","-addext","subjectAltName=DNS:fixture-upstream.invalid",
     "-keyout",keyPath,"-out",certPath],{stdio:"ignore"});
   const cert = await readFile(certPath), key = await readFile(keyPath);
-  const master = makeToken(), providerKey = makeToken(), inferenceToken = makeToken(), deskToken = makeToken();
-  let upstreamCalls = 0, tlsObserved = false;
+  const master = makeToken(), providerKey = makeToken(), placeholder = makeToken();
+  const inferenceToken = makeToken(), deskToken = makeToken();
+  let upstreamCalls = 0, tlsObserved = false, redirectHits = 0;
+  const startedStreams = new Set(), closedStreams = new Set();
+  let idleTimeouts = 0;
+  const {promise:releaseStream,resolve:release} = Promise.withResolvers();
+  const {promise:releaseEcho,resolve:releaseReflectedFrame} = Promise.withResolvers();
   const upstream = await listen(async (req,res) => {
-    if (req.method !== "POST" || req.url !== "/fixture-provider/chat" ||
+    if (req.url === "/redirect-target") redirectHits++;
+    if (req.method !== "POST" || req.url !== chatRoute ||
         req.headers.authorization !== allowedHeader(providerKey)) return answer(res,403,{error:"denied"});
     tlsObserved = req.socket.encrypted && Boolean(req.socket.getProtocol());
     const body = await readFixtureJson(req);
     assert.equal(body.model,model);
     assert.ok(!req.headers["x-gomodel-user-path"] && !req.headers["x-gomodel-labels"]);
+    const scenario = body.messages[0].content;
+    if (scenario === "redirect") {
+      res.writeHead(302,{Location:"/redirect-target"}).end(providerKey);
+      return;
+    }
+    if (scenario === "error") return answer(res,500,{error:providerKey});
+    if (scenario === "echo") return answer(res,200,{choices:[{message:{content:providerKey}}]});
+    if (body.stream) {
+      startedStreams.add(scenario);
+      const event = (content, finish_reason = null) => "data: "+JSON.stringify({
+        object:"chat.completion.chunk",id:"fixture-stream",created:1,model,
+        choices:[{index:0,delta:{content},finish_reason}],
+      })+"\n\n";
+      res.once("close",() => closedStreams.add(scenario));
+      res.writeHead(200,{"Content-Type":"text/event-stream"});
+      res.write(event("first-fixture-token"));
+      if (scenario === "stream-ok") {
+        await releaseStream;
+        res.end(event("second-fixture-token","stop")+"data: [DONE]\n\n");
+      } else if (scenario === "stream-echo") {
+        await releaseEcho;
+        const echoed = event(providerKey,"stop");
+        const split = echoed.indexOf(providerKey) + 7;
+        res.write(echoed.slice(0,split));
+        res.end(echoed.slice(split));
+      }
+      return;
+    }
     upstreamCalls++;
     answer(res,200,{object:"chat.completion",id:"fixture-completion",created:1,model,
       choices:[{index:0,message:{role:"assistant",content:"synthetic answer"},finish_reason:"stop"}],
       usage:{prompt_tokens:7,completion_tokens:3,total_tokens:10}});
   },{cert,key,minVersion:"TLSv1.2"});
   const child = startQualification([process.execPath,script,"inner",run,binary],{
-    env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,FIXTURE_MASTER:master,FIXTURE_PROVIDER:providerKey},
+    env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,FIXTURE_MASTER:master,FIXTURE_PROVIDER:placeholder},
     stdio:["ignore","ignore","pipe","ipc"],
   });
-  const privateCall = ipc(message => child.send(message),child,async (op,input) => {
+  const egress = createFixtureEgress({port:upstream.port,credential:providerKey,ca:cert,idleMs:1800,onIdle:() => idleTimeouts++});
+  const peer = createQualificationPeer(child, async (op,input) => {
     if (op !== "upstream") return {status:403,body:null};
-    return callFixtureHttps(upstream.url,cert,providerKey,input);
+    const result = await egress("POST",chatRoute,input);
+    let raw = "";
+    for await (const chunk of result.body) raw += chunk;
+    return {status:200,body:JSON.parse(raw)};
+  }, (op,input,signal) => {
+    if (op !== "upstream") throw new Error("Unexpected egress stream");
+    return egress("POST",chatRoute,input,signal);
   });
+  const privateCall = peer.call;
   const ready = new Promise((resolve,reject) => {
     child.on("message",message => {
       if (message.type === "ready") resolve(message);
@@ -252,16 +303,16 @@ async function exercise(run,binary) {
     child.once("error",reject);
   });
   child.stderr.resume();
-  let front, evidence, forcedTeardown;
+  let front, evidence, forcedTeardown, stage = 'startup';
   try {
     const ns = await Promise.race([ready,pause(13000,undefined,{ref:false}).then(() => {throw new Error("namespace startup timeout");})]);
     assert.notEqual(await readlink("/proc/self/ns/net"),ns.namespace,"separate network namespaces");
-    await assert.rejects(callFixtureHttps(upstream.url,undefined,providerKey,completion),
+    await assert.rejects(requestLoopbackJson(upstream.url+chatRoute,{method:"POST",body:completion}),
       error => error.code === "DEPTH_ZERO_SELF_SIGNED_CERT", "unknown synthetic certificate must be rejected");
     assert.equal(upstreamCalls,0);
     front = await listen(createGoModelBoundary({
       inferenceToken, deskToken, attribution:target, deskProject:target.project, model:completion.model,
-      infer: input => privateCall("infer",input),
+      infer: (input,signal) => input.body.stream ? peer.stream("infer",input,signal) : privateCall("infer",input),
       readUsage: () => privateCall("reader-usage"),
     }));
     const addresses = new Set(["127.0.0.1","::1", ...Object.entries(networkInterfaces()).flatMap(([name,addresses]) =>
@@ -318,6 +369,61 @@ async function exercise(run,binary) {
     assert.equal(stockDefault.status,200);
     assert.equal(stockDefault.body.user_path,"/");
     assert.equal(stockDefault.body.usage.total_requests,3);
+    assert.equal(await privateCall("placeholder-observed"),true,"actual outbound placeholder/header contract");
+    stage = "error and redirect controls";
+    for (const scenario of ["redirect","error","echo"]) {
+      const result = await call(front.url,chatRoute,{method:"POST",token:inferenceToken,
+        body:{...completion,messages:[{role:"user",content:scenario}]}});
+      assert.equal(result.status,502);
+      assert.ok(!JSON.stringify(result).includes(providerKey));
+    }
+    assert.equal(redirectHits,0);
+    async function streamCase(scenario) {
+      const response = await openLoopback(front.url+chatRoute,{
+        method:"POST",headers:{Authorization:allowedHeader(inferenceToken),"Content-Type":"application/json"},
+        body:{...completion,stream:true,messages:[{role:"user",content:scenario}]},
+      });
+      assert.equal(response.statusCode,200,scenario);
+      const it = response[Symbol.asyncIterator]();
+      const first = await it.next();
+      assert.match(first.value.toString(),/first-fixture-token/);
+      assert.ok(!first.value.toString().includes(providerKey));
+      return {response,it};
+    }
+    stage = "incremental first frame";
+    const complete = await streamCase("stream-ok");
+    stage = "incremental tail";
+    release(); // Upstream cannot send the tail until the client has seen the first frame.
+    let tail = "";
+    for (let next = await complete.it.next(); !next.done; next = await complete.it.next()) tail += next.value;
+    assert.match(tail,/second-fixture-token/);
+    assert.match(tail,/\[DONE\]/);
+    assert.ok(!tail.includes(providerKey));
+    stage = "upstream idle stall";
+    const idleBefore = idleTimeouts;
+    const stalled = await streamCase("stream-stall");
+    async function readTail(it) {
+      let rest = "";
+      for (let next = await it.next(); !next.done; next = await it.next()) rest += next.value;
+      return rest;
+    }
+    const stallTail = await readTail(stalled.it);
+    assert.match(stallTail,/stream_incomplete/);
+    assert.ok(!stallTail.includes(providerKey));
+    await retry(() => closedStreams.has("stream-stall"));
+    assert.equal(idleTimeouts,idleBefore+1,"relay idle timer fired");
+    stage = "client abort";
+    const abortIdleBefore = idleTimeouts;
+    const aborted = await streamCase("stream-abort");
+    aborted.response.destroy();
+    await retry(() => closedStreams.has("stream-abort"));
+    assert.equal(idleTimeouts,abortIdleBefore,"client abort closed provider before idle deadline");
+    stage = "stream credential echo";
+    const echoed = await streamCase("stream-echo");
+    releaseReflectedFrame();
+    const echoTail = await readTail(echoed.it);
+    assert.match(echoTail,/stream_incomplete/);
+    assert.ok(!echoTail.includes(providerKey));
     // Check the exact limitation of an operator-owned unprivileged namespace.
     // No backend request is made here. This tests namespace authority only.
     const joinCheck = spawnSync("/usr/bin/nsenter",["--target",String(ns.pid),"--user","--net","--","readlink","/proc/self/ns/net"],{timeout:2500,encoding:"utf8"});
@@ -332,7 +438,11 @@ async function exercise(run,binary) {
       deskScope:alpha.body.scope,deskRequests:alpha.body.requests,otherProjectRequests:beta.body.usage.total_requests,
       inferredLabels:labelNames,stockUnboundUsageCallerScope:stockChoice.body.user_path,stockUnboundUsageDefaultScope:"/",
       stockReadKeyAdminStatus:403,sameUidJoin,joinResult,serviceStartedInDisposableNamespace:true,
+      placeholderAuthVerified:true,redirectRejected:true,credentialEchoAndErrorsRejected:true,streamCredentialEchoRejected:true,
+      incrementalStream:true,clientAbortClosedUpstream:true,idleStallClosedUpstream:true,
     };
+  } catch (error) {
+    throw new Error(stage + ": " + error.message + " (started: " + [...startedStreams].join(",") + "; closed: " + [...closedStreams].join(",") + "; idle: " + idleTimeouts + ")");
   } finally {
     for (const listener of [front,upstream]) {
       listener?.server.closeAllConnections();
@@ -340,7 +450,15 @@ async function exercise(run,binary) {
     }
     forcedTeardown = await stopQualification(child);
   }
-  return { ...evidence, processTreeExitConfirmed:true, forcedTeardown };
+  // After the confirmed stop, include SQLite/WAL and other gateway files
+  // in the custody check. The relay credential was never in the child's env.
+  for (const entry of await readdir(run,{recursive:true,withFileTypes:true})) {
+    if (entry.isFile()) {
+      const bytes = await readFile(join(entry.parentPath,entry.name));
+      assert.ok(!bytes.includes(providerKey),"relay credential in persisted fixture state");
+    }
+  }
+  return { ...evidence, processTreeExitConfirmed:true, forcedTeardown, persistedCredentialAbsent:true };
 }
 
 if (process.argv[2] === "inner") {
