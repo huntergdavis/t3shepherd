@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { readFile, readlink, realpath, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFile, readlink, realpath, mkdtemp, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
+import { createServer as createHttpsServer } from "node:https";
 import { connect } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
@@ -12,6 +12,9 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
 import { buildAttributionHeaders } from "../lib/gomodel-contract.mjs";
 import { createGoModelBoundary } from "../lib/gomodel-boundary.mjs";
+import {
+  qualifyThenRemoveScratch, readFixtureJson, requestLoopbackJson, startQualification, stopQualification,
+} from "./gomodel-qualification-runtime.mjs";
 
 const checkout = fileURLToPath(new URL("../", import.meta.url));
 const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c";
@@ -21,7 +24,6 @@ const target = { project:"fixture-alpha",role:"worker",provider:"openai",vmodel:
 const alternate = { ...target,project:"fixture-beta" };
 const alphaScope = "/projects/fixture-alpha";
 const betaScope = "/projects/fixture-beta";
-const maxBytes = 65_536;
 process.umask(0o077);
 
 function ipc(send, events, dispatch) {
@@ -63,44 +65,19 @@ function answer(res,status,body) {
   res.end(JSON.stringify(body));
 }
 
-async function json(stream) {
-  if (stream === null) return null;
-  let total = 0;
-  const parts = [];
-  for await (const chunk of stream) {
-    total += chunk.length;
-    if (total > maxBytes) throw new Error("body limit");
-    parts.push(Buffer.from(chunk));
-  }
-  return JSON.parse(Buffer.concat(parts).toString());
-}
-
-async function call(origin,path,{method="GET",token,headers,body}={}) {
-  const response = await fetch(origin+path,{
+function call(origin,path,{method="GET",token,headers,body}={}) {
+  return requestLoopbackJson(origin+path,{
     method, headers:{
       ...(token && {Authorization:"Bearer "+token}),
       ...(body !== undefined && {"Content-Type":"application/json"}),
       ...headers,
-    },
-    body:body === undefined ? undefined : JSON.stringify(body),
-    signal:AbortSignal.timeout(3200),redirect:"error",
+    }, body,
   });
-  return { status:response.status,body:await json(response.body) };
 }
 
-// Trust only the one certificate generated for this synthetic upstream.
 function callFixtureHttps(origin, cert, token, body) {
-  return new Promise((resolve,reject) => {
-    const request = httpsRequest(origin+"/fixture-provider/chat",{
-      method:"POST", agent:false, ca:cert, minVersion:"TLSv1.2",
-      signal:AbortSignal.timeout(3200),
-      headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"},
-    }, async response => {
-      try { resolve({status:response.statusCode,body:await json(response)}); }
-      catch (error) { reject(error); }
-    });
-    request.on("error",reject);
-    request.end(JSON.stringify(body));
+  return requestLoopbackJson(origin+"/fixture-provider/chat",{
+    method:"POST", ca:cert, headers:{Authorization:"Bearer "+token,"Content-Type":"application/json"}, body,
   });
 }
 
@@ -114,6 +91,7 @@ async function retry(fn) {
 
 async function inner(run, binary, providerKey, master) {
   assert.equal(typeof process.send,"function","private IPC required");
+  assert.equal(process.pid,1,"PID namespace init required");
   execFileSync("/usr/bin/ip",["link","set","lo","up"]);
   let gmUrl, inference, reader;
   const relay = ipc(message => process.send(message),process,async (op,input) => {
@@ -140,7 +118,7 @@ async function inner(run, binary, providerKey, master) {
     }
     if (req.url !== "/v1/chat/completions" || req.method !== "POST" ||
         req.headers.authorization !== "Bearer "+providerKey) return answer(res,403,{error:"egress denied"});
-    const result = await relay("upstream",await json(req));
+    const result = await relay("upstream",await readFixtureJson(req));
     answer(res,result.status,result.body);
   });
   const held = await listen((_req,res) => answer(res,503,{}));
@@ -169,11 +147,14 @@ async function inner(run, binary, providerKey, master) {
     stop = true;
     egress.server.closeAllConnections();
     egress.server.close();
-    if (child.exitCode === null) {
+    if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child,"exit");
       child.kill();
       await Promise.race([exited,pause(1800)]);
-      if (child.exitCode === null) child.kill("SIGKILL");
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
     }
     if (process.connected) process.disconnect();
   }
@@ -193,7 +174,7 @@ async function inner(run, binary, providerKey, master) {
     assert.equal(usageKey.body.user_path,alphaScope);
     inference = issued.body.value;
     reader = usageKey.body.value;
-    process.send({type:"ready",port,egressPort:egress.port,namespace:await readlink("/proc/self/ns/net"),pid:process.pid});
+    process.send({type:"ready",port,egressPort:egress.port,namespace:await readlink("/proc/self/ns/net"),pid:Number(await readlink("/proc/self"))});
   } catch (error) {
     process.send({type:"failed",stage:error.message});
     await cleanup();
@@ -225,8 +206,13 @@ async function host(binaryArg) {
   const binary = await realpath(binaryArg);
   assert.equal(createHash("sha256").update(await readFile(binary)).digest("hex"),binarySha,"pinned release binary hash");
   const run = await mkdtemp(join(scratch,"gomodel-qualify-"));
-  try { await exercise(run,binary); }
-  finally { await rm(run,{recursive:true,force:true}); }
+  try {
+    const evidence = await qualifyThenRemoveScratch(run,() => exercise(run,binary));
+    console.log(JSON.stringify(evidence,null,2));
+  } catch (error) {
+    console.error(JSON.stringify({failure:error.message,scratchRetained:run}));
+    process.exitCode=1;
+  }
 }
 
 async function exercise(run,binary) {
@@ -241,7 +227,7 @@ async function exercise(run,binary) {
     if (req.method !== "POST" || req.url !== "/fixture-provider/chat" ||
         req.headers.authorization !== allowedHeader(providerKey)) return answer(res,403,{error:"denied"});
     tlsObserved = req.socket.encrypted && Boolean(req.socket.getProtocol());
-    const body = await json(req);
+    const body = await readFixtureJson(req);
     assert.equal(body.model,model);
     assert.ok(!req.headers["x-gomodel-user-path"] && !req.headers["x-gomodel-labels"]);
     upstreamCalls++;
@@ -249,7 +235,7 @@ async function exercise(run,binary) {
       choices:[{index:0,message:{role:"assistant",content:"synthetic answer"},finish_reason:"stop"}],
       usage:{prompt_tokens:7,completion_tokens:3,total_tokens:10}});
   },{cert,key,minVersion:"TLSv1.2"});
-  const child = spawn("/usr/bin/unshare",["--map-root-user","--net","--kill-child",process.execPath,script,"inner",run,binary],{
+  const child = startQualification([process.execPath,script,"inner",run,binary],{
     env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,FIXTURE_MASTER:master,FIXTURE_PROVIDER:providerKey},
     stdio:["ignore","ignore","pipe","ipc"],
   });
@@ -257,17 +243,16 @@ async function exercise(run,binary) {
     if (op !== "upstream") return {status:403,body:null};
     return callFixtureHttps(upstream.url,cert,providerKey,input);
   });
-  const exits = once(child,"exit");
   const ready = new Promise((resolve,reject) => {
     child.on("message",message => {
       if (message.type === "ready") resolve(message);
       if (message.type === "failed") reject(new Error(message.stage));
     });
     child.once("exit",() => reject(new Error("namespace process exited during setup")));
+    child.once("error",reject);
   });
-  let stderrClass = false;
-  child.stderr.on("data",() => { stderrClass = true; });
-  let front;
+  child.stderr.resume();
+  let front, evidence, forcedTeardown;
   try {
     const ns = await Promise.race([ready,pause(13000,undefined,{ref:false}).then(() => {throw new Error("namespace startup timeout");})]);
     assert.notEqual(await readlink("/proc/self/ns/net"),ns.namespace,"separate network namespaces");
@@ -341,25 +326,21 @@ async function exercise(run,binary) {
     // boundary for a same-UID caller with other local capabilities.
     const joinResult = sameUidJoin ? "joined" : /permission denied|operation not permitted/i.test(joinCheck.stderr)
       ? "kernel denied" : joinCheck.error?.code ?? "unavailable";
-    console.log(JSON.stringify({
+    evidence = {
       distinctNamespace:true,hostAddressesChecked:addresses.size,hostTcpBackendReachable:false,hostTcpPrivateEgressReachable:false,
       publicIngress:"127.0.0.1",disallowedRequests:denied.length,fixtureUpstreamCalls:upstreamCalls,syntheticHttpsEgress:tlsObserved,untrustedFixtureCertificateRejected:true,
       deskScope:alpha.body.scope,deskRequests:alpha.body.requests,otherProjectRequests:beta.body.usage.total_requests,
       inferredLabels:labelNames,stockUnboundUsageCallerScope:stockChoice.body.user_path,stockUnboundUsageDefaultScope:"/",
       stockReadKeyAdminStatus:403,sameUidJoin,joinResult,serviceStartedInDisposableNamespace:true,
-    },null,2));
-  } catch (error) {
-    console.error(JSON.stringify({failure:error.message,namespaceStderrObserved:stderrClass}));
-    process.exitCode=1;
+    };
   } finally {
     for (const listener of [front,upstream]) {
       listener?.server.closeAllConnections();
       listener?.server.close();
     }
-    if (child.connected) child.disconnect();
-    await Promise.race([exits,pause(2500)]);
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    forcedTeardown = await stopQualification(child);
   }
+  return { ...evidence, processTreeExitConfirmed:true, forcedTeardown };
 }
 
 if (process.argv[2] === "inner") {

@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { lstat, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { createGoModelBoundary } from "../lib/gomodel-boundary.mjs";
+import { qualifyThenRemoveScratch, startQualification, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 
 const inferenceToken = "synthetic-inference-token";
 const deskToken = "synthetic-desk-reader-token";
@@ -123,4 +129,99 @@ test("a shared frontend credential or missing trusted scope fails at constructio
   assert.throws(() => createGoModelBoundary({ ...config, deskToken: inferenceToken }), /Distinct/);
   assert.throws(() => createGoModelBoundary({ ...config, attribution: { role: "worker" } }), /Explicit/);
   assert.throws(() => createGoModelBoundary({ ...config, deskProject: "../fixture" }), /slug/);
+});
+
+test("forced PID-namespace teardown reaps a stand-in in a separate process group", async t => {
+  if (process.platform !== "linux") return t.skip("requires Linux PID namespaces");
+  const probe = spawnSync("/usr/bin/unshare", ["--map-root-user", "--net", "--pid", "--kill-child", "/usr/bin/true"],
+    { encoding: "utf8", timeout: 3000 });
+  if (probe.error?.code === "ENOENT" || /Operation not permitted|Permission denied/.test(probe.stderr ?? "")) {
+    return t.skip("unprivileged Linux namespaces unavailable");
+  }
+  assert.equal(probe.status, 0);
+  const descendant = 'read -r host_pid rest < /proc/self/stat; printf "%s\\n" "$host_pid"; exec /usr/bin/sleep 300';
+  const worker = 'test "$$" = 1 || exit 2; /usr/bin/setsid /bin/sh -c "$1" & wait';
+  const launcher = startQualification(["/bin/sh", "-c", worker, "stand-in", descendant],
+    { stdio: ["ignore", "pipe", "ignore"] });
+  const exited = once(launcher, "exit");
+  try {
+    const [buffer] = await Promise.race([
+      once(launcher.stdout, "data", { signal: AbortSignal.timeout(10000) }),
+      exited.then(() => { throw new Error("stand-in exited before readiness"); }),
+    ]);
+    const pid = buffer.toString().trim();
+    assert.match(pid, /^[1-9][0-9]*$/);
+    await lstat("/proc/" + pid);
+    assert.equal(await stopQualification(launcher, { graceMs: 30, forceMs: 2500 }), true);
+    assert.equal(launcher.signalCode, "SIGKILL");
+    await assert.rejects(lstat("/proc/" + pid), { code: "ENOENT" });
+  } finally {
+    // Emergency cleanup applies only to this test's private namespace group.
+    if (launcher.exitCode === null && launcher.signalCode === null) {
+      await stopQualification(launcher, { graceMs: 0, forceMs: 2500 });
+    }
+  }
+});
+
+test("unconfirmed teardown retains scratch and withholds successful evidence", async t => {
+  const run = await mkdtemp(join(tmpdir(), "gomodel-teardown-test-"));
+  t.after(() => rm(run, { recursive: true, force: true }));
+  await assert.rejects(qualifyThenRemoveScratch(run, async () => {
+    throw new Error("Qualification process-tree exit could not be confirmed");
+  }), /exit could not be confirmed/);
+  assert.equal((await lstat(run)).isDirectory(), true);
+  assert.deepEqual(await qualifyThenRemoveScratch(run, async () => ({ processTreeExitConfirmed: true })),
+    { processTreeExitConfirmed: true });
+  await assert.rejects(lstat(run), { code: "ENOENT" });
+});
+
+test("environment proxy receives no traffic from direct qualification transport", async t => {
+  if (!process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) return t.skip("Node lacks --use-env-proxy");
+  let proxyHits = 0;
+  const proxy = createServer((_req, res) => { proxyHits++; res.writeHead(502).end(); });
+  proxy.on("connect", (_req, socket) => {
+    proxyHits++;
+    socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+  });
+  const target = createServer((_req, res) => res.end('{"direct":true}'));
+  for (const server of [proxy, target]) {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+  }
+  const proxyUrl = "http://127.0.0.1:" + proxy.address().port;
+  const fixtureUrl = "http://127.0.0.1:" + target.address().port;
+  const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
+  const directModule = new URL("../scripts/gomodel-qualification-runtime.mjs", import.meta.url);
+  const args = binary ? [fileURLToPath(new URL("../scripts/qualify-gomodel-boundary.mjs", import.meta.url)), binary] :
+    ["--input-type=module", "--eval",
+      `import {requestLoopbackJson} from ${JSON.stringify(directModule.href)};
+      console.log(JSON.stringify(await requestLoopbackJson(${JSON.stringify(fixtureUrl)})));`];
+  async function runWithProxy(args) {
+    const child = spawn(process.execPath, ["--use-env-proxy", ...args], {
+      env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: "" },
+      stdio: ["ignore", "pipe", "pipe"], signal: AbortSignal.timeout(30_000),
+    });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", part => { stdout += part; });
+    child.stderr.on("data", part => { stderr += part; });
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, stderr);
+    return stdout;
+  }
+  // Verify that Node actually consults the local proxy under these settings.
+  await runWithProxy(["--input-type=module", "--eval",
+    `await fetch(${JSON.stringify(fixtureUrl)}, {signal: AbortSignal.timeout(3200)}).catch(() => {});`]);
+  assert.ok(proxyHits > 0, "the environment-configured global client must hit the disposable proxy");
+  proxyHits = 0;
+  const stdout = await runWithProxy(args);
+  assert.equal(proxyHits, 0);
+  const result = JSON.parse(stdout);
+  if (binary) {
+    assert.equal(result.syntheticHttpsEgress, true);
+    assert.equal(result.processTreeExitConfirmed, true);
+  } else {
+    assert.deepEqual(result, { status: 200, body: { direct: true } });
+  }
+  t.diagnostic("Local proxy saw zero HTTP requests and zero CONNECTs");
 });

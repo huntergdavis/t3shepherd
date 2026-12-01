@@ -4,7 +4,7 @@ The boundary in this PR is a disposable proof on [#197](https://github.com/hunte
 
 ## Reproduce
 
-Use Linux amd64, Node 22.13 or newer, util-linux `unshare` and `nsenter`, iproute2 `ip`, and OpenSSL. All were already present on the qualified host. The host must allow unprivileged user and network namespaces and the worker must be able to bring its own namespace loopback up. The runner fails if namespace setup fails. Bubblewrap can create a namespace on the reference host, but using it for this contract requires requalifying inherited IPC. A host without working isolation needs a separately approved equivalent. No host firewall rules, Docker networking, daemon, or privileges are required.
+Use Linux amd64, Node 22.13 or newer, util-linux `unshare` and `nsenter`, iproute2 `ip`, and OpenSSL. All were already present on the qualified host. The host must allow unprivileged user, network and PID namespaces and the worker must be able to bring its own namespace loopback up. The runner fails if namespace setup fails. Bubblewrap can create a namespace on the reference host, but using it for this contract requires requalifying inherited IPC. A host without working isolation needs a separately approved equivalent. No host firewall rules, Docker networking, daemon, or privileges are required.
 
 Put the release and scratch files outside the checkout. Use the official GoModel v0.2.8 Linux amd64 tarball. Its SHA-256 is `038606b704e1d58a9cdd46e73eae03b9eeafb21742282c5c673addf75d1d2a5c` and the executable SHA-256 is `2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c`. The executable reports build commit `4909e5239872917d189a6d91762583077c223cdb`. Verify the archive before extracting `gomodel` to scratch. The runner also verifies the binary digest before executing it. [Pinned release](https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.8)
 
@@ -13,7 +13,9 @@ TMPDIR=/absolute/external/scratch/tmp node --test --test-concurrency=2 test/gomo
 TMPDIR=/absolute/external/scratch/tmp node scripts/qualify-gomodel-boundary.mjs /absolute/external/scratch/gomodel
 ```
 
-The runner reports assertions and counts without tokens, then shuts down the disposable processes and removes its temporary configuration and database.
+The runner puts GoModel under a PID namespace init and starts the launcher in a private host process group. On forced shutdown it signals the group. The kernel ends and reaps the PID namespace descendants, including descendants in separate groups. The runner confirms launcher exit and process-group disappearance before removing scratch or reporting success. A failed qualification retains its scratch path. Unconfirmed teardown exits with an error.
+
+The runner uses explicit HTTP and HTTPS agents on its loopback connections. The focused proxy regression uses a disposable proxy with a positive control from Node's environment-proxy client. On Node versions supporting `--use-env-proxy`, set `GOMODEL_QUALIFICATION_BINARY` to the same absolute pinned executable path when running the focused suite to exercise the complete qualification under that proxy. Without the binary, the regression exercises the same direct transport against a loopback stub.
 
 ## Network and credential boundaries
 
