@@ -1,0 +1,76 @@
+# Example for GoModel v0.2.8 (4909e5239872917d189a6d91762583077c223cdb).
+# JSON mapping syntax is a YAML subset and lets the Node fixture parse it.
+# Owner provisions config.yaml and env under ~/.config/t3shepard/gomodel
+# with mode 0600, and the SQLite parent under ~/.local/share/t3shepard/gomodel
+# with mode 0700. Require a nonempty master key and provisioned provider keys.
+# Omit conflicting env overrides, especially PORT, STORAGE_TYPE,
+# SQLITE_PATH, USER_PATH_HEADER, TAGGING_HEADER_* and MASTER_KEY_DISABLED.
+# Source: https://github.com/ENTERPILOT/GoModel/blob/v0.2.8/config/config.example.yaml
+#
+# Activation is blocked: the release binds ":8080", including non-loopback
+# addresses. PORT and a loopback client URL cannot constrain the listener.
+# Never start this template until loopback access and provider egress are verified.
+#
+# Extend virtual_models with owner-selected targets after routing parity.
+# Templates: {"source":"shepherd/coord","target":"<provider>/<model>"}
+#            {"source":"shepherd/worker","target":"<provider>/<model>"}
+#            {"source":"shepherd/reviewer","target":"<provider>/<model>"}
+# Optional provider templates: openai {type: openai, api_key: "${OPENAI_API_KEY}"}
+# and ollama {type: ollama, base_url: "http://127.0.0.1:11434/v1"}.
+# Gemini is explicit here for the Gemini-only pilot-pi bootstrap scope.
+#
+# Subscription-only providers use billable:false. Anthropic defaults to
+# billable for a Console key; set billable:false only for a verified OAuth
+# subscription instance. Keep list-equivalent pricing separate from cash.
+# For missing catalog rates, use models[].metadata.pricing (currency,
+# input_per_mtok, output_per_mtok) or the admin model-pricing-overrides API.
+# A top-level pricing_overrides field is not the v0.2.8 schema.
+# Direct OpenCode Go probe costs are observations, not configured prices.
+# https://github.com/ENTERPILOT/GoModel/blob/v0.2.8/internal/admin/routes.go#L105-L107
+#
+# The Desk reader is held: dashboard_access:true with user_path:/ grants
+# global admin writes. Use a separately authorized read-only boundary.
+{
+  "server": {
+    "port": "8080",
+    "master_key": "${GOMODEL_MASTER_KEY}",
+    "user_path_header": "X-GoModel-User-Path",
+    "auth_verify_enabled": true,
+    "enable_passthrough_routes": true,
+    "enabled_passthrough_providers": ["anthropic"],
+    "realtime_enabled": false,
+    "pid_file": "${HOME}/.local/share/t3shepard/gomodel/gomodel.pid"
+  },
+  "storage": {
+    "type": "sqlite",
+    "sqlite": {"path": "${HOME}/.local/share/t3shepard/gomodel/gomodel.sqlite"}
+  },
+  "logging": {"log_headers": false, "log_bodies": false},
+  "usage": {"enabled": true},
+  "budgets": {"enabled": true},
+  "tagging": {"headers": [{"header": "X-GoModel-Labels", "delimiter": ",", "do_not_pass": true}]},
+  "providers": {
+    "opencode-decisions": {
+      "type": "jev",
+      "base_url": "https://opencode.ai/zen/go",
+      "api_key": "${OPENCODE_GO_API_KEY}",
+      "models": ["gpt-6-luna-decision", "jev-1.14", "gemini-decision-1"],
+      "models_mode": "allowlist",
+      "billable": false
+    },
+    "opencode-go": {"type": "opencode_go", "api_key": "${OPENCODE_GO_API_KEY}", "billable": false},
+    "anthropic": {"type": "anthropic", "api_key": "${ANTHROPIC_API_KEY}"},
+    "chatgpt": {"type": "chatgpt", "api_key": "${CHATGPT_API_KEY}", "billable": false},
+    "gemini": {"type": "gemini", "api_key": "${GEMINI_API_KEY}"}
+  },
+  "virtual_models": [{
+    "source": "shepherd/decision",
+    "strategy": "failover",
+    "session_affinity": false,
+    "targets": [
+      {"model": "opencode-decisions/gpt-6-luna-decision"},
+      {"model": "opencode-decisions/jev-1.14"},
+      {"model": "opencode-decisions/gemini-decision-1"}
+    ]
+  }]
+}

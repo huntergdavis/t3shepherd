@@ -1,0 +1,19 @@
+# Held template for GoModel v0.2.8. Its CLI binds a wildcard address and does
+# not consume socket-activation descriptors. Both guards below deliberately
+# prevent activation until an approved loopback-only ingress design exists.
+[Unit]
+Description=t3shepherd GoModel gateway (activation blocked)
+RefuseManualStart=yes
+AssertPathExists=!/
+
+[Service]
+Type=exec
+Slice=app.slice
+WorkingDirectory=%h/.config/t3shepard/gomodel
+EnvironmentFile=%h/.config/t3shepard/gomodel/env
+Environment=PORT=8080
+UMask=0077
+NoNewPrivileges=yes
+ExecStart=%h/.local/bin/gomodel
+Restart=on-failure
+RestartSec=5
