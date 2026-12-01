@@ -1,0 +1,33 @@
+# Disposable GoModel boundary qualification
+
+The boundary in this PR is a disposable proof on [#197](https://github.com/huntergdavis/t3shepherd/issues/197). The production service and bootstrap CLI remain disabled. The qualification runner starts an unmodified GoModel v0.2.8 in a private Linux network namespace with temporary SQLite and synthetic credentials. It launches no production service and uses no T3 session or provider account.
+
+## Reproduce
+
+Use Linux amd64, Node 22.13 or newer, util-linux `unshare` and `nsenter`, iproute2 `ip`, and OpenSSL. All were already present on the qualified host. The host must allow unprivileged user and network namespaces and the worker must be able to bring its own namespace loopback up. The runner fails if namespace setup fails. Bubblewrap can create a namespace on the reference host, but using it for this contract requires requalifying inherited IPC. A host without working isolation needs a separately approved equivalent. No host firewall rules, Docker networking, daemon, or privileges are required.
+
+Put the release and scratch files outside the checkout. Use the official GoModel v0.2.8 Linux amd64 tarball. Its SHA-256 is `038606b704e1d58a9cdd46e73eae03b9eeafb21742282c5c673addf75d1d2a5c` and the executable SHA-256 is `2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c`. The executable reports build commit `4909e5239872917d189a6d91762583077c223cdb`. Verify the archive before extracting `gomodel` to scratch. The runner also verifies the binary digest before executing it. [Pinned release](https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.8)
+
+```sh
+TMPDIR=/absolute/external/scratch/tmp node --test --test-concurrency=2 test/gomodel-boundary.test.mjs
+TMPDIR=/absolute/external/scratch/tmp node scripts/qualify-gomodel-boundary.mjs /absolute/external/scratch/gomodel
+```
+
+The runner reports assertions and counts without tokens, then shuts down the disposable processes and removes its temporary configuration and database.
+
+## Network and credential boundaries
+
+The host only listens on a temporary port at `127.0.0.1`. GoModel's wildcard backend and its provider adapter listen inside the private network namespace. The frontend and worker use inherited IPC. There is no backend host TCP listener or published filesystem socket. The probe checks every enumerated host address, including both loopbacks, against the backend and private adapter ports. It also checks that the public frontend cannot be reached on the other host addresses.
+
+| Frontend role | Allowed request | Private authority |
+| --- | --- | --- |
+| Inference | Exact `POST /v1/chat/completions` | One configured model and trusted project/role/provider/virtual-model headers |
+| Desk | Exact `GET /usage` | Dashboard-disabled gateway credential bound to the one configured project |
+
+The frontend tokens are distinct from each other and from the private gateway credentials. The runner keeps the synthetic master credential on its operator side. The Desk route uses its own bound managed key and returns only the verified scope and request count. The private key is never given to the Desk client. The frontend enforces read-only use, since the gateway's dashboard flag does not make a key an HTTP read-only credential. Path, query, header and method variations cannot select a different downstream operation or user path. The inference route reconstructs attribution headers from the configured identity and accepts only the configured model and text messages. Caller-supplied tag metadata is rejected. Streaming, tool calling, discovery, arbitrary provider routing, and live T3 attribution resolution are outside this proof.
+
+The synthetic provider listens on a host loopback HTTPS port. The host relay verifies the fixture's generated certificate with a per-request trust anchor. The HTTPS fixture rejects a call using default trust and accepts the explicitly trusted calls. This verifies TLS from the host relay to the synthetic upstream, plus the private HTTP and IPC hops that precede it. Direct GoModel HTTPS, third-party egress, DNS policies, and real provider parity remain unverified.
+
+The real gateway control shows that an unbound inference key can read `/v1/usage` at a caller-selected project or root. Dashboard denial alone leaves that route available. The allowlist denies usage and admin routes to inference clients, and the bound Desk key receives 403 from the gateway's admin endpoint. [GoModel usage scope resolution](https://github.com/ENTERPILOT/GoModel/blob/4909e5239872917d189a6d91762583077c223cdb/internal/server/usage_status_handler.go#L173-L191)
+
+The same-UID `nsenter` check is observational. Even when the kernel denies that join, this proof does not isolate credentials or processes from arbitrary same-UID code or privileged operators. Production needs credential custody suitable for the actual lane identities and a separately qualified egress and route policy before activation. The inert foundation decision remains in force.
