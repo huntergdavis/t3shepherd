@@ -104,7 +104,7 @@ for (const version of ["1.5.19", "1.5.20", "1.5.21", "1.5.25"]) {
   });
 }
 
-for (const version of ["1.5.17", "1.6.0", "2.0.0"]) {
+for (const version of ["1.5.17", "1.5.018", "1.5.99999999999999999999", "1.6.0", "2.0.0"]) {
   test(`Antigravity rejects unqualified version ${version} without running slash commands`, async t => {
     const f = await fixture(t);
     await f.variant(version);
