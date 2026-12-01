@@ -1,14 +1,15 @@
-// Issue inference keys only, under one private home and with exclusive admin
+// Staged key issuance for fixtures, under one private home and with exclusive admin
 // provisioning. GoModel v0.2.8 permits duplicate names and returns the token
 // once. A durable intent prevents replay across uncertain POSTs or crashes.
 // After interruption, reconcile any orphan with the owner before touching a
 // pending marker. Never infer that no key was issued from a missing list row.
 // https://github.com/ENTERPILOT/GoModel/blob/v0.2.8/internal/admin/handler_authkeys.go
-import { constants, readSync } from "node:fs";
+import { constants, readSync, realpathSync } from "node:fs";
 import { link, lstat, mkdir, mkdtemp, open, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import { request } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { buildLabels, resolveGoModelUrls, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 
 const specs = [
@@ -246,13 +247,28 @@ async function bootstrap(call, master, dir) {
   }
 }
 
-try {
-  process.umask(0o077);
-  const master = readMasterKey(process.argv.slice(2), process.env);
-  const { gomodelUrl } = resolveGoModelUrls(process.env);
-  await bootstrap(gateway(gomodelUrl), master, await keyDirectory());
-  console.log("GoModel inference keys verified. Desk reader issuance is held.");
-} catch (error) {
-  console.error(error instanceof Refusal ? error.message : "GoModel bootstrap refused due to invalid configuration or local storage.");
+// Exercised by disposable fixtures. The production CLI never calls this.
+export async function runStagedBootstrap(args, env) {
+  try {
+    process.umask(0o077);
+    const master = readMasterKey(args, env);
+    const { gomodelUrl } = resolveGoModelUrls(env);
+    await bootstrap(gateway(gomodelUrl), master, await keyDirectory());
+    console.log("GoModel inference keys verified. Desk reader issuance is held.");
+  } catch (error) {
+    console.error(error instanceof Refusal ? error.message : "GoModel bootstrap refused due to invalid configuration or local storage.");
+    process.exitCode = 1;
+  }
+}
+
+function invokedDirectly() {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+}
+
+if (invokedDirectly()) {
+  // v0.2.8 accepts unbound inference keys on /v1/usage. Dashboard denial
+  // leaves that route open to a caller-selected user_path, including root.
+  console.error("GoModel key issuance is disabled until gateway access boundaries are qualified.");
   process.exitCode = 1;
 }

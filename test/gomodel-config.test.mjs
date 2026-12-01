@@ -8,7 +8,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { GOMODEL_URL, TAGGING_HEADER, USER_PATH_HEADER, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 
-const bootstrap = new URL("../scripts/gomodel-bootstrap-keys.mjs", import.meta.url).pathname;
+const bootstrap = new URL("../scripts/gomodel-bootstrap-keys.mjs", import.meta.url);
+const stagedFixture = `import { runStagedBootstrap } from ${JSON.stringify(bootstrap.href)};
+await runStagedBootstrap(process.argv.slice(1), process.env);`;
 const install = new URL("../scripts/gomodel-install.sh", import.meta.url).pathname;
 const master = "synthetic-private-master";
 const diagnostic = "synthetic-private-diagnostic";
@@ -28,6 +30,10 @@ async function scratch(t) {
 function launched(exec, args, env, fdValue) {
   const child = spawn(exec, args, { env: { PATH: process.env.PATH, ...env },
     stdio: ["ignore", "pipe", "pipe", ...(fdValue === undefined ? [] : ["pipe"])] });
+  // A held CLI may exit without reading the synthetic credential on FD 3.
+  child.stdio[3]?.on("error", error => {
+    if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
+  });
   child.stdio[3]?.end(fdValue);
   let output = "";
   child.stdout.on("data", chunk => { output += chunk; });
@@ -72,9 +78,13 @@ async function gateway(t, onPost) {
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); server.close(); });
   const url = "http://127.0.0.1:" + server.address().port;
-  const run = (home, fd = false, extra = {}) => launched(process.execPath, fd ? [bootstrap, "--master-key-fd=3"] : [bootstrap],
-    { HOME: home, GOMODEL_URL: url, ...(fd ? {} : { GOMODEL_MASTER_KEY: master }), ...extra }, fd ? master + "\n" : undefined);
-  return { rows, posts, requests, run };
+  const launch = (entry, home, fd, extra) => launched(process.execPath,
+    [...entry, ...(fd ? ["--master-key-fd=3"] : [])],
+    { HOME: home, GOMODEL_URL: url, ...(fd ? {} : { GOMODEL_MASTER_KEY: master }), ...extra },
+    fd ? master + "\n" : undefined);
+  const run = (home, fd = false, extra = {}) => launch(["--input-type=module", "--eval", stagedFixture, "--"], home, fd, extra);
+  const cli = (home, fd = false) => launch([bootstrap.pathname], home, fd);
+  return { rows, posts, requests, run, cli };
 }
 
 function redacted(result) {
@@ -113,6 +123,19 @@ test("release configuration follows the merged contract and prevents unsafe serv
     assert.ok(service.split("\n").includes(setting));
   }
   assert.doesNotMatch(service, /^\[Install\]/m);
+});
+
+test("normal bootstrap CLI refuses issuance without contacting the gateway or writing a key directory", async t => {
+  const { home } = await scratch(t);
+  const fixture = await gateway(t);
+  for (const fd of [false, true]) {
+    const result = await fixture.cli(home, fd);
+    assert.equal(result.status, 1);
+    assert.match(result.output, /key issuance is disabled/);
+    redacted(result);
+  }
+  assert.deepEqual(fixture.requests, []);
+  assert.deepEqual(await readdir(home), []);
 });
 
 test("bootstrap verifies distinct scoped inference keys, mode 0600 and idempotent FD retry", async t => {

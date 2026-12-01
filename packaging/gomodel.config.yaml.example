@@ -30,6 +30,9 @@
 #
 # The Desk reader is held: dashboard_access:true with user_path:/ grants
 # global admin writes. Use a separately authorized read-only boundary.
+# The bootstrap CLI is disabled too: dashboard-disabled unbound keys can
+# still read /v1/usage, using a caller-selected path or root. Qualify the
+# inference and Desk read boundaries before enabling issuance.
 {
   "server": {
     "port": "8080",
