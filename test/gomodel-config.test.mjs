@@ -1,0 +1,275 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { GOMODEL_URL, TAGGING_HEADER, USER_PATH_HEADER, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+
+const bootstrap = new URL("../scripts/gomodel-bootstrap-keys.mjs", import.meta.url);
+const stagedFixture = `import { runStagedBootstrap } from ${JSON.stringify(bootstrap.href)};
+await runStagedBootstrap(process.argv.slice(1), process.env);`;
+const install = new URL("../scripts/gomodel-install.sh", import.meta.url).pathname;
+const master = "synthetic-private-master";
+const diagnostic = "synthetic-private-diagnostic";
+const modelsByName = {
+  "claude-agent": ["anthropic/"],
+  codex: ["chatgpt/"],
+  "pilot-pi": ["gemini/"],
+  "decision-router": ["shepherd/decision"],
+};
+
+async function scratch(t) {
+  const home = await mkdtemp(join(tmpdir(), "gomodel-fixture-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  return { home, keys: join(home, ".config", "t3shepard", "gomodel", "keys") };
+}
+
+function launched(exec, args, env, fdValue) {
+  const child = spawn(exec, args, { env: { PATH: process.env.PATH, ...env },
+    stdio: ["ignore", "pipe", "pipe", ...(fdValue === undefined ? [] : ["pipe"])] });
+  // A held CLI may exit without reading the synthetic credential on FD 3.
+  child.stdio[3]?.on("error", error => {
+    if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
+  });
+  child.stdio[3]?.end(fdValue);
+  let output = "";
+  child.stdout.on("data", chunk => { output += chunk; });
+  child.stderr.on("data", chunk => { output += chunk; });
+  return once(child, "close").then(([status]) => ({ status, output }));
+}
+
+async function gateway(t, onPost) {
+  const rows = new Map();
+  const posts = [];
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    const path = req.url;
+    const token = req.headers.authorization?.slice(7);
+    requests.push({ path, token });
+    const json = (status, body) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (path === "/v1/auth/verify") {
+      if (token === master) return json(200, { valid: true, method: "master_key" });
+      const row = rows.get(token);
+      return row ? json(200, { valid: true, method: "api_key", key_id: row.id, user_path: row.user_path }) :
+        json(401, { error: diagnostic });
+    }
+    if (token !== master || path !== "/admin/auth-keys") return json(403, { error: diagnostic });
+    if (req.method === "GET") return json(200, [...rows.values()]);
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const data = JSON.parse(body);
+    posts.push(data);
+    // Match v0.2.8: disabled dashboard and unset user_path are omitted on read;
+    // the id is exposed by auth/verify and the plaintext only by the POST.
+    const { dashboard_access, ...scope } = data;
+    const row = { ...scope, active: true, enabled: true, id: "id-" + posts.length };
+    const value = "sk_gom_fixture_" + posts.length;
+    if (onPost && await onPost({ res, json, rows, row, value, data })) return;
+    rows.set(value, row);
+    json(201, { ...row, value });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = "http://127.0.0.1:" + server.address().port;
+  const launch = (entry, home, fd, extra) => launched(process.execPath,
+    [...entry, ...(fd ? ["--master-key-fd=3"] : [])],
+    { HOME: home, GOMODEL_URL: url, ...(fd ? {} : { GOMODEL_MASTER_KEY: master }), ...extra },
+    fd ? master + "\n" : undefined);
+  const run = (home, fd = false, extra = {}) => launch(["--input-type=module", "--eval", stagedFixture, "--"], home, fd, extra);
+  const cli = (home, fd = false) => launch([bootstrap.pathname], home, fd);
+  return { rows, posts, requests, run, cli };
+}
+
+function redacted(result) {
+  assert.doesNotMatch(result.output, /synthetic-private|sk_gom_fixture_|\{"|id-\d/);
+}
+
+test("release configuration follows the merged contract and prevents unsafe service activation", async () => {
+  const config = JSON.parse((await readFile(new URL("../packaging/gomodel.config.yaml.example", import.meta.url), "utf8"))
+    .split("\n").filter(line => !line.startsWith("#")).join("\n"));
+  assert.equal(config.server.port, new URL(GOMODEL_URL).port);
+  assert.equal(config.server.master_key, "${GOMODEL_MASTER_KEY}");
+  assert.equal(config.server.user_path_header, USER_PATH_HEADER);
+  assert.equal(config.server.auth_verify_enabled, true);
+  assert.equal(config.server.enable_passthrough_routes, true);
+  assert.deepEqual(config.server.enabled_passthrough_providers, ["anthropic"]);
+  assert.equal(config.server.realtime_enabled, false);
+  assert.equal(config.storage.type, "sqlite");
+  assert.equal(config.storage.sqlite.path, "${HOME}/.local/share/t3shepard/gomodel/gomodel.sqlite");
+  assert.deepEqual(config.logging, { log_headers: false, log_bodies: false });
+  assert.equal(config.usage.enabled, true);
+  assert.equal(config.budgets.enabled, true);
+  assert.deepEqual(config.tagging.headers, [{ header: TAGGING_HEADER, delimiter: ",", do_not_pass: true }]);
+  assert.equal(config.providers["opencode-decisions"].base_url, "https://opencode.ai/zen/go");
+  assert.equal(config.providers["opencode-decisions"].type, "jev");
+  assert.equal(config.providers["opencode-decisions"].models_mode, "allowlist");
+  assert.equal(config.providers["opencode-go"].type, "opencode_go");
+  assert.equal(config.providers["opencode-go"].billable, false);
+  assert.equal(config.providers["opencode-decisions"].billable, false);
+  assert.equal(config.providers.chatgpt.billable, false);
+  assert.deepEqual(config.virtual_models, [{ source: VIRTUAL_MODELS.decision, strategy: "failover",
+    session_affinity: false, targets: ["gpt-6-luna-decision", "jev-1.14", "gemini-decision-1"]
+      .map(name => ({ model: "opencode-decisions/" + name })) }]);
+  const service = await readFile(new URL("../packaging/t3shepherd-gomodel.service", import.meta.url), "utf8");
+  for (const setting of ["RefuseManualStart=yes", "AssertPathExists=!/", "UMask=0077", "NoNewPrivileges=yes",
+    "Restart=on-failure", "RestartSec=5", "EnvironmentFile=%h/.config/t3shepard/gomodel/env"]) {
+    assert.ok(service.split("\n").includes(setting));
+  }
+  assert.doesNotMatch(service, /^\[Install\]/m);
+});
+
+test("normal bootstrap CLI refuses issuance without contacting the gateway or writing a key directory", async t => {
+  const { home } = await scratch(t);
+  const fixture = await gateway(t);
+  for (const fd of [false, true]) {
+    const result = await fixture.cli(home, fd);
+    assert.equal(result.status, 1);
+    assert.match(result.output, /key issuance is disabled/);
+    redacted(result);
+  }
+  assert.deepEqual(fixture.requests, []);
+  assert.deepEqual(await readdir(home), []);
+});
+
+test("bootstrap verifies distinct scoped inference keys, mode 0600 and idempotent FD retry", async t => {
+  const { home, keys } = await scratch(t);
+  const fixture = await gateway(t);
+  const first = await fixture.run(home);
+  assert.equal(first.status, 0);
+  redacted(first);
+  assert.deepEqual(fixture.posts.map(({ name }) => name), Object.keys(modelsByName));
+  for (const [index, body] of fixture.posts.entries()) {
+    assert.equal(Object.hasOwn(body, "user_path"), false);
+    assert.equal(body.dashboard_access, false);
+    assert.equal(body.passthrough_access, body.name === "claude-agent");
+    assert.deepEqual(body.allowed_models, modelsByName[body.name]);
+    const path = join(keys, body.name + ".key");
+    assert.equal((await stat(path)).mode & 0o777, 0o600);
+    assert.equal(await readFile(path, "utf8"), "sk_gom_fixture_" + (index + 1) + "\n");
+  }
+  assert.deepEqual(fixture.posts.map(body => body.labels),
+    [["provider:claudeagent"], ["provider:codex"], ["provider:pilot-pi"], undefined]);
+  assert.equal((await stat(keys)).mode & 0o777, 0o700);
+  assert.equal((await readdir(keys)).length, 4);
+  // Model interruption after the token is stored but before intent cleanup.
+  const pending = join(keys, ".codex.pending");
+  await writeFile(pending, "GoModel key issuance pending\n", { mode: 0o600 });
+  const retry = await fixture.run(home, true);
+  assert.equal(retry.status, 0);
+  assert.equal(fixture.posts.length, 4);
+  assert.equal((await readdir(keys)).length, 4);
+  redacted(retry);
+});
+
+test("a concurrent bootstrap cannot mint another key", async t => {
+  const { home } = await scratch(t);
+  const { promise: entered, resolve: signalPost } = Promise.withResolvers();
+  const { promise: held, resolve: releasePost } = Promise.withResolvers();
+  const fixture = await gateway(t, async () => { signalPost(); await held; });
+  const first = fixture.run(home);
+  await entered;
+  try {
+    const conflicting = await fixture.run(home);
+    assert.equal(conflicting.status, 1);
+    assert.match(conflicting.output, /bootstrap lock/);
+    assert.equal(fixture.posts.length, 1);
+  } finally { releasePost(); }
+  assert.equal((await first).status, 0);
+  assert.equal(fixture.posts.length, 4);
+});
+
+test("uncertain post stays pending and never resends, even without a visible row", async t => {
+  for (const committed of [false, true]) {
+    const { home, keys } = await scratch(t);
+    const fixture = await gateway(t, ({ res, rows, row, value, data }) => {
+      if (data.name !== "codex") return false;
+      if (committed) rows.set(value, row);
+      res.destroy();
+      return true;
+    });
+    const first = await fixture.run(home);
+    const retry = await fixture.run(home);
+    assert.equal(first.status, 1);
+    assert.equal(retry.status, 1);
+    assert.match(retry.output, /pending issuance/);
+    redacted(first);
+    redacted(retry);
+    assert.equal(fixture.posts.length, 2);
+    assert.deepEqual((await readdir(keys)).sort(), [".codex.pending", "claude-agent.key"]);
+    assert.equal((await stat(join(keys, ".codex.pending"))).mode & 0o777, 0o600);
+  }
+});
+
+test("existing scope conflicts and unsafe files fail before any new POST", async t => {
+  const { home, keys } = await scratch(t);
+  const fixture = await gateway(t);
+  await mkdir(keys, { recursive: true, mode: 0o700 });
+  await chmod(join(keys, ".."), 0o700);
+  const unsafe = join(keys, "pilot-pi.key");
+  await symlink(join(home, "nonexistent"), unsafe);
+  assert.equal((await fixture.run(home)).status, 1);
+  assert.equal(fixture.posts.length, 0);
+  await rm(unsafe);
+  fixture.rows.set("foreign", { name: "desk-reader", dashboard_access: true });
+  assert.match((await fixture.run(home)).output, /Unexpected Desk reader/);
+  fixture.rows.clear();
+  fixture.rows.set("foreign", { name: "codex", user_path: "/" });
+  assert.equal((await fixture.run(home)).status, 1);
+  assert.equal(fixture.posts.length, 0);
+});
+
+test("local key must match the returned identity and cannot adopt an explicit root path", async t => {
+  const { home, keys } = await scratch(t);
+  const fixture = await gateway(t);
+  assert.equal((await fixture.run(home)).status, 0);
+  const path = join(keys, "codex.key");
+  await writeFile(path, "sk_gom_fixture_1\n");
+  assert.match((await fixture.run(home)).output, /identity verification/);
+  await writeFile(path, "sk_gom_fixture_2\n");
+  fixture.rows.get("sk_gom_fixture_2").user_path = "/";
+  assert.match((await fixture.run(home)).output, /conflicts with the configured scope/);
+  assert.equal(fixture.posts.length, 4);
+});
+
+test("bootstrap refuses invalid origin and suppresses upstream diagnostics", async t => {
+  const { home } = await scratch(t);
+  const fixture = await gateway(t, ({ json }) => {
+    json(400, { error: diagnostic, echo: master });
+    return true;
+  });
+  const rejected = await fixture.run(home, false, { GOMODEL_URL: "http://localhost:8080" });
+  assert.equal(rejected.status, 1);
+  assert.equal(fixture.requests.length, 0);
+  redacted(rejected);
+  const remote = await fixture.run(home);
+  assert.equal(remote.status, 1);
+  redacted(remote);
+  assert.equal(fixture.posts.length, 1);
+});
+
+test("offline installer rejects a bad archive and never replaces an existing executable", async t => {
+  if (process.platform !== "linux" || !["x64", "arm64"].includes(process.arch)) return t.skip("Linux release installer");
+  const { home } = await scratch(t);
+  const archive = join(home, "fixture.tar.gz");
+  await writeFile(archive, "invalid");
+  await truncate(archive, process.arch === "x64" ? 19_956_298 : 18_123_024);
+  const run = () => launched("bash", [install, "--archive", archive], { HOME: home });
+  const bad = await run();
+  assert.equal(bad.status, 1);
+  assert.match(bad.output, /archive hash mismatch/);
+  const bin = join(home, ".local", "bin");
+  assert.deepEqual(await readdir(bin), []);
+  const existing = join(bin, "gomodel");
+  await writeFile(existing, "unrelated existing executable", { mode: 0o700 });
+  const conflict = await run();
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.output, /incompatible GoModel executable/);
+  assert.equal(await readFile(existing, "utf8"), "unrelated existing executable");
+});
