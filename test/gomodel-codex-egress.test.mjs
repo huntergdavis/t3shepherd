@@ -27,7 +27,8 @@ const bearer = account => [
   Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url"),
   randomBytes(32).toString("base64url"),
 ].join(".");
-const sse = (type, fields) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...fields }) + "\n\n";
+const sse = (type, fields) => "event: " + type + "\r\ndata: " +
+  JSON.stringify({ type, ...fields }).replace('"type":', '"type": ') + "\r\n\r\n";
 
 async function certificate(dir, name) {
   const crt = join(dir, name + ".crt"), key = join(dir, name + ".key");
@@ -99,6 +100,53 @@ test("Codex fixture relay pins its TLS destination, sends the bearer-bound accou
       let data = "";
       for await (const part of result.body) data += part;
       assert.equal(data === "data: [DONE]\n\n" && valid && calls === 1, true, "exact trusted HTTPS request");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("Codex relay emits only canonical SSE and rejects ambiguous input before publishing a frame", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-sse-"));
+  await qualifyThenRemoveScratch(dir, async () => {
+    const tls = await certificate(dir, hostname);
+    const credential = bearer(relayAccount);
+    const formatted = ': heartbeat\r\n\r\nevent: response.completed\r\n' +
+      'data:{ "type" : "response.completed", "text": "café", "count":9007199254740993 }\r\n\r\ndata:[DONE]\r\n\r\n';
+    const invalid = new Map([
+      ["repeated data", 'data: {"ok":true}\ndata: {"ok":false}\n\n'],
+      ["repeated event", 'event: first\nevent: second\ndata: {}\n\n'],
+      ["indented field", ' data: {"ok":true}\n\n'],
+      ["mismatched event", 'event: first\ndata: {"type":"second"}\n\n'],
+      ["unsupported field", 'id: next\ndata: {}\n\n'],
+      ["bare carriage return", 'event: message\rdata: {}\n\n'],
+      ["incomplete delimiter", 'data: {}\n'],
+      ["duplicate JSON key", 'data: {"ready":true,"ready":false}\n\n'],
+      ["non-object data", 'data: ["ready"]\n\n'],
+      ["malformed JSON", 'data: {"ready":}\n\n'],
+      ["unpaired surrogate", 'data: {"label":"\\ud800"}\n\n'],
+      ["malformed UTF-8", Buffer.concat([Buffer.from('data: {"label":"'), Buffer.from([0xff]), Buffer.from('"}\n\n')])],
+    ]);
+    const server = await listen(tls, async (req, res) => {
+      const { input } = await readFixtureJson(req);
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).end(invalid.get(input) ?? formatted);
+    });
+    try {
+      const relay = createFixtureCodexEgress({ port: server.address().port, ca: tls.cert, credential });
+      const stream = input => relay("POST", wirePath, { body: { model, input, stream: true, store: false } });
+      let data = "";
+      for await (const chunk of (await stream("formatted")).body) data += chunk;
+      assert.equal(data, ':\n\nevent: response.completed\n' +
+        'data: {"type":"response.completed","text":"café","count":9007199254740993}\n\ndata: [DONE]\n\n');
+      for (const label of invalid.keys()) {
+        await t.test(label, async () => {
+          let received = 0;
+          await assert.rejects(async () => {
+            for await (const _ of (await stream(label)).body) received++;
+          }, { message: "Provider relay unavailable" });
+          assert.equal(received, 0);
+        });
+      }
     } finally {
       await close(server);
     }
@@ -232,7 +280,7 @@ async function qualify(dir, binary) {
     assert.ok(answer.body?.status === "completed" && answer.body?.output?.[0]?.content?.[0]?.text === "synthetic answer" &&
       answer.body?.usage?.total_tokens === 10, "native collapse uses completed envelope and output item");
     const incremental = await stream("incremental", AbortSignal.timeout(9000), gates.incremental.resolve);
-    assert.ok(incremental.includes("first-fixture-delta") && incremental.includes('"type":"response.completed"') &&
+    assert.ok(!incremental.includes("\r") && incremental.includes("first-fixture-delta") && incremental.includes('"type":"response.completed"') &&
       incremental.match(/data: \[DONE\]/g)?.length === 1, "incremental native SSE with one synthesized DONE");
 
     for (const scenario of ["http-error", "redirect", "wrong-type", "oversized-frame", "over-budget", "truncated"]) {
