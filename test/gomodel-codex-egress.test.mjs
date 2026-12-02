@@ -1,0 +1,280 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { createReadStream } from "node:fs";
+import { mkdtemp, readFile, readdir, readlink } from "node:fs/promises";
+import { createServer } from "node:https";
+import { tmpdir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { setImmediate as immediate, setTimeout as pause } from "node:timers/promises";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { codexResponsesPath, createFixtureCodexEgress } from "../lib/gomodel-egress-relay.mjs";
+import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
+import {
+  qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
+} from "../scripts/gomodel-qualification-runtime.mjs";
+
+const hostname = "fixture-upstream.invalid";
+const wirePath = "/backend-api/codex/responses";
+const model = "fixture-model";
+const relayAccount = "fixture-relay-account";
+const synthetic = () => randomBytes(32).toString("hex");
+const bearer = account => [
+  Buffer.from('{"alg":"RS256"}').toString("base64url"),
+  Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url"),
+  randomBytes(32).toString("base64url"),
+].join(".");
+const sse = (type, fields) => "event: " + type + "\ndata: " + JSON.stringify({ type, ...fields }) + "\n\n";
+
+async function certificate(dir, name) {
+  const crt = join(dir, name + ".crt"), key = join(dir, name + ".key");
+  execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-days", "1", "-subj", "/CN=" + name, "-addext", "subjectAltName=DNS:" + name,
+    "-keyout", key, "-out", crt], { stdio: "ignore" });
+  return { cert: await readFile(crt), key: await readFile(key) };
+}
+
+async function listen(tls, handler) {
+  const server = createServer({ ...tls, minVersion: "TLSv1.2" }, (req, res) => {
+    void handler(req, res).catch(() => res.destroy());
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+}
+
+async function close(server) {
+  await new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  });
+}
+
+function upstreamHeadersMatch(req, credential) {
+  const { authorization, "chatgpt-account-id": account, "content-type": type } = req.headersDistinct;
+  return req.method === "POST" && req.url === wirePath &&
+    req.socket.encrypted === true && req.socket.servername === hostname &&
+    authorization?.length === 1 && authorization[0] === "Bearer " + credential &&
+    account?.length === 1 && account[0] === relayAccount && type?.length === 1 && type[0] === "application/json";
+}
+
+test("Codex fixture relay pins its TLS destination, sends the bearer-bound account and rejects alternate requests", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-relay-"));
+  await qualifyThenRemoveScratch(dir, async () => {
+    const tls = await certificate(dir, hostname);
+    const untrusted = await certificate(dir, "other-fixture.invalid");
+    const credential = bearer(relayAccount);
+    const body = { model, input: [], stream: true, store: false };
+    let calls = 0;
+    let valid = false;
+    const server = await listen(tls, async (req, res) => {
+      calls++;
+      valid = upstreamHeadersMatch(req, credential) && req.headers["session-id"] === "fixture-session" &&
+        isDeepStrictEqual(await readFixtureJson(req), body);
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).end("data: [DONE]\n\n");
+    });
+    try {
+      const port = server.address().port;
+      const options = { port, credential, ca: tls.cert };
+      assert.throws(() => createFixtureCodexEgress({ ...options, credential: bearer(undefined) }), /unavailable/);
+      const relay = createFixtureCodexEgress(options);
+      const input = { body, sessionId: "fixture-session" };
+      for (const [method, path, request] of [
+        ["GET", wirePath, input], ["POST", wirePath + "?query", input],
+        ["POST", "https://other-fixture.invalid" + wirePath, input],
+        ["POST", wirePath, { ...input, sessionId: "invalid\r\nHeader: value" }],
+        ["POST", wirePath, { ...input, body: { ...body, stream: false } }],
+        ["POST", wirePath, { ...input, body: { ...body, store: true } }],
+        ["POST", wirePath, { ...input, body: { ...body, input: "x".repeat(65536) } }],
+      ]) {
+        await assert.rejects(relay(method, path, request), /unavailable/);
+      }
+      await assert.rejects(createFixtureCodexEgress({ ...options, ca: untrusted.cert })("POST", wirePath, input),
+        /unavailable/);
+      assert.equal(calls, 0);
+      const result = await relay("POST", wirePath, input);
+      let data = "";
+      for await (const part of result.body) data += part;
+      assert.equal(data === "data: [DONE]\n\n" && valid && calls === 1, true, "exact trusted HTTPS request");
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
+test("pinned GoModel ChatGPT Responses through the private adapter and fixed HTTPS relay",
+  { skip: !binary, timeout: 50_000 }, async t => {
+    assert.equal(isAbsolute(binary), true);
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(binary)) hash.update(chunk);
+    assert.equal(hash.digest("hex"), "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c");
+    const dir = await mkdtemp(join(tmpdir(), "codex-egress-"));
+    try {
+      await qualifyThenRemoveScratch(dir, () => qualify(dir, binary));
+    } catch (error) {
+      t.diagnostic("Private synthetic fixture retained at " + dir);
+      throw error;
+    }
+  });
+
+async function qualify(dir, binary) {
+  const tls = await certificate(dir, hostname);
+  const master = synthetic(), placeholder = bearer("fixture-placeholder-account"), credential = bearer(relayAccount);
+  const escapedBearer = credential.replaceAll(".", "\\u002e");
+  const scopedSession = "scoped-" + createHash("sha256").update("/projects/fixture-codex\0fixture-session")
+    .digest("hex").slice(0, 32);
+  const secrets = [master, placeholder, credential, escapedBearer];
+  const redacted = value => secrets.every(secret => !value.includes(secret));
+  const response = { id: "resp_fixture", object: "response", status: "in_progress", model, output: [] };
+  const created = sse("response.created", { response });
+  const deltaEvent = delta => sse("response.output_text.delta", { delta, item_id: "msg_fixture", output_index: 0, content_index: 0 });
+  const delta = deltaEvent("first-fixture-delta");
+  const item = { id: "msg_fixture", type: "message", role: "assistant", status: "completed",
+    content: [{ type: "output_text", text: "synthetic answer", annotations: [] }] };
+  const complete = sse("response.output_item.done", { output_index: 0, item }) +
+    sse("response.completed", { response: { ...response, status: "completed",
+      usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } } });
+  const gates = { incremental: Promise.withResolvers(), echo: Promise.withResolvers() };
+  const closed = { cancel: Promise.withResolvers(), idle: Promise.withResolvers() };
+  const scenarios = ["buffered", "incremental", "http-error", "redirect", "wrong-type",
+    "oversized-frame", "over-budget", "truncated", "echo", "cancel", "idle"];
+  const calls = [];
+  let badRequests = 0, echoed = false, idleTimeouts = 0;
+  const upstream = await listen(tls, async (req, res) => {
+    const body = await readFixtureJson(req);
+    const scenario = body?.input?.[0]?.content?.[0]?.text;
+    const withSession = scenario === "buffered";
+    const expected = {
+      model, instructions: "Synthetic instructions.", stream: true, store: false,
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: scenario }] }],
+      ...(withSession && { prompt_cache_key: "fixture-cache" }),
+    };
+    if (!scenarios.includes(scenario) || !upstreamHeadersMatch(req, credential) || !isDeepStrictEqual(body, expected) ||
+        req.headers["session-id"] !== (withSession ? scopedSession : undefined) ||
+        req.headers["idempotency-key"] || !redacted(JSON.stringify(body))) {
+      badRequests++;
+      res.writeHead(403).end();
+      return;
+    }
+    calls.push(scenario);
+    if (scenario === "http-error") return res.writeHead(429, { "X-Reflected": credential }).end(credential);
+    if (scenario === "redirect") return res.writeHead(307, { Location: "/redirect-target" }).end(credential);
+    if (scenario === "wrong-type") {
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ error: credential }));
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    if (scenario === "oversized-frame") return res.end(created + deltaEvent("x".repeat(65536)) + complete);
+    if (scenario === "over-budget") return res.end(created + deltaEvent("x".repeat(60 * 1024)).repeat(18) + complete);
+    if (scenario === "truncated") return res.end(created + delta);
+    if (closed[scenario]) {
+      res.once("close", closed[scenario].resolve);
+      return res.write(created + delta);
+    }
+    if (gates[scenario]) {
+      res.write(created + delta);
+      await gates[scenario].promise;
+    }
+    if (scenario === "echo") {
+      const reflected = deltaEvent(credential).replace(credential, escapedBearer);
+      const split = reflected.indexOf(escapedBearer) + 12;
+      res.write(reflected.slice(0, split));
+      await immediate();
+      echoed = true;
+      return res.end(reflected.slice(split) + complete);
+    }
+    return res.end((scenario === "buffered" ? created : "") + complete);
+  });
+
+  let child, exercised = false;
+  try {
+    const relay = createFixtureCodexEgress({
+      port: upstream.address().port, credential, ca: tls.cert, idleMs: 2200, onIdle: () => idleTimeouts++,
+    });
+    const worker = fileURLToPath(new URL("./fixtures/gomodel-codex-egress-worker.mjs", import.meta.url));
+    child = startQualification(["--fork", process.execPath, worker, dir, binary], {
+      env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, FIXTURE_MASTER: master, FIXTURE_PLACEHOLDER: placeholder },
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    const ended = once(child, "exit");
+    const peer = createQualificationPeer(child, () => ({ status: 403, body: null }), (op, input, signal) => {
+      if (op !== "codex-upstream") throw new Error("Invalid fixture operation");
+      return relay("POST", codexResponsesPath, input, signal);
+    });
+    const [ready] = await Promise.race([
+      once(child, "message", { signal: AbortSignal.timeout(18_000) }), ended,
+    ]);
+    assert.equal(ready?.type, "ready", "private GoModel startup: " + (ready?.phase ?? "launcher"));
+    assert.notEqual(ready.namespace, await readlink("/proc/self/ns/net"), "private network namespace");
+
+    async function buffered(scenario) {
+      const result = await peer.call("responses", scenario);
+      assert.equal(redacted(JSON.stringify(result)), true, "buffered reply credential separation");
+      return result;
+    }
+
+    async function stream(scenario, signal, onDelta) {
+      const result = await peer.stream("responses", scenario, signal);
+      let body = "";
+      for await (const chunk of result.body) {
+        body += chunk;
+        if (body.includes("first-fixture-delta")) onDelta?.();
+      }
+      assert.equal(redacted(body), true, "stream reply credential separation");
+      return body;
+    }
+
+    const answer = await buffered("buffered");
+    assert.equal(answer.status, 200, "native buffered Responses");
+    assert.ok(answer.body?.status === "completed" && answer.body?.output?.[0]?.content?.[0]?.text === "synthetic answer" &&
+      answer.body?.usage?.total_tokens === 10, "native collapse uses completed envelope and output item");
+    const incremental = await stream("incremental", AbortSignal.timeout(9000), gates.incremental.resolve);
+    assert.ok(incremental.includes("first-fixture-delta") && incremental.includes('"type":"response.completed"') &&
+      incremental.match(/data: \[DONE\]/g)?.length === 1, "incremental native SSE with one synthesized DONE");
+
+    for (const scenario of ["http-error", "redirect", "wrong-type", "oversized-frame", "over-budget", "truncated"]) {
+      const before = calls.length;
+      const result = await buffered(scenario);
+      assert.ok(result.status >= 400 && result.body?.error, "native rejected " + scenario);
+      assert.equal(calls.length, before + 1, "no redirect or replay for " + scenario);
+    }
+
+    const echo = await stream("echo", AbortSignal.timeout(9000), gates.echo.resolve);
+    assert.ok(echoed && echo.includes("first-fixture-delta") && echo.includes("stream_incomplete") &&
+      !echo.includes("response.completed"), "reflected bearer withheld before native stream completion");
+
+    const controller = new AbortController();
+    await assert.rejects(stream("cancel", controller.signal, () => controller.abort()), { name: "AbortError" });
+    const waitForClose = (scenario) => Promise.race([
+      closed[scenario].promise,
+      pause(6000, undefined, { ref: false }).then(() => { throw new Error("HTTPS stream did not close"); }),
+    ]);
+    await waitForClose("cancel");
+    assert.equal(idleTimeouts, 0, "caller cancellation reached HTTPS before the idle timer");
+    const idle = await stream("idle", AbortSignal.timeout(9000));
+    await waitForClose("idle");
+    assert.ok(idle.includes("stream_incomplete") && idleTimeouts === 1, "idle timeout closes a stalled stream");
+    assert.equal(badRequests, 0, "native requests matched the fixed TLS method, path, headers and body");
+    assert.deepEqual(calls, scenarios);
+    exercised = true;
+  } finally {
+    for (const gate of Object.values(gates)) gate.resolve();
+    await close(upstream);
+    if (child?.pid) {
+      const forced = await stopQualification(child, { graceMs: 6000 });
+      if (exercised) {
+        assert.equal(forced, false, "clean namespace teardown");
+        assert.equal(child.exitCode, 0, "private GoModel exited cleanly");
+      }
+    }
+  }
+  for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) {
+      const bytes = await readFile(join(entry.parentPath, entry.name));
+      assert.equal(redacted(bytes), true, "fixture files and gateway logs contain no raw credentials");
+    }
+  }
+}
