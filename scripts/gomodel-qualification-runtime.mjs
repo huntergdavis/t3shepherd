@@ -8,9 +8,9 @@ export async function readFixtureJson(stream) {
   let total = 0;
   const parts = [];
   for await (const chunk of stream) {
-    total += chunk.length;
+    total += Buffer.byteLength(chunk);
     if (total > 65_536) throw new Error("body limit");
-    parts.push(chunk);
+    parts.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
   }
   return JSON.parse(Buffer.concat(parts).toString());
 }

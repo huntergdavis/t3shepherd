@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import { chmod, open, readFile, readdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { createServer as createHttpsServer } from "node:https";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Readable } from "node:stream";
-import { requestLoopbackJson } from "../scripts/gomodel-qualification-runtime.mjs";
+import { readFixtureJson, requestLoopbackJson } from "../scripts/gomodel-qualification-runtime.mjs";
+import { createFixtureEgress, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { loadProductionCredentials, privateServiceAcl, runDisposableSmoke, startProduction } from "../scripts/gomodel-production.mjs";
 
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
@@ -37,28 +39,45 @@ test("production credentials are explicit, distinct and private", async t => {
   await assert.rejects(loadProductionCredentials(dir));
 });
 
-test("pinned private gateway boots, reuses scoped keys, and exposes only approved loopback operations",
+test("bounded JSON reader counts UTF-8 bytes and accepts text and byte chunks", async () => {
+  assert.deepEqual(await readFixtureJson(Readable.from(['{"name":"', Buffer.from("café"), '"}'])), { name: "café" });
+  const atLimit = "é".repeat(32_767);
+  assert.equal(await readFixtureJson(Readable.from([JSON.stringify(atLimit)])), atLimit);
+  await assert.rejects(readFixtureJson(Readable.from([JSON.stringify(atLimit + "é")])), /^Error: body limit$/);
+  await assert.rejects(readFixtureJson(Readable.from(["{broken"])), SyntaxError);
+});
+
+test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped usage",
   { skip: !binary, timeout: 45_000 }, async t => {
     const state = await scratch(t);
-    let requests = 0;
-    const bootstrap = (project = "fixture-alpha") => startProduction({
-      binary, state, port: 0, credentials: { master, decision, desk, project },
-      async upstream(method, path, body) {
-        requests++;
-        assert.equal(method, "POST");
-        assert.equal(path, "/v1/systemone");
-        assert.deepEqual(body, { model: "gpt-6-luna-decision", state: "Fixture input.",
-          questions: { urgent: { type: "noul", instructions: "Is this urgent?" } } });
-        return { body: Readable.from([Buffer.from(JSON.stringify({
+    const tls = await scratch(t);
+    const certPath = join(tls, "cert"), keyPath = join(tls, "key");
+    execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+      "-nodes", "-days", "1", "-subj", "/CN=Synthetic", "-addext", "subjectAltName=DNS:fixture-upstream.invalid",
+      "-keyout", keyPath, "-out", certPath], { stdio: "ignore" });
+    const cert = await readFile(certPath), key = await readFile(keyPath);
+    const requests = [];
+    const server = createHttpsServer({ cert, key }, async (req, res) => {
+      try {
+        requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization,
+          body: await readFixtureJson(req) });
+        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
           model: "gpt-6-luna-decision", usage: { input_tokens: 2, output_tokens: 1 },
           answers: { urgent: { type: "noul", noul: 0.75 } },
-        }))]) };
-      },
+        }));
+      } catch { res.writeHead(500).end(); }
+    });
+    server.listen(0, "127.0.0.1");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    await once(server, "listening");
+    const upstream = createFixtureEgress({ systemOne: true, ca: cert, port: server.address().port, credential: provider });
+    const bootstrap = (project = "fixture-alpha") => startProduction({
+      binary, state, port: 0, credentials: { master, decision, desk, project }, upstream,
     });
     const first = await bootstrap();
     try {
       const origin = "http://127.0.0.1:" + first.port;
-      const body = { model: "shepherd/decision", input: "Fixture input.",
+      const body = { model: "shepherd/decision", input: "Fixture café.",
         questions: [{ name: "urgent", type: "predicate", instructions: "Is this urgent?" }] };
       const call = (path, token, payload) => requestLoopbackJson(origin + path, {
         method: payload ? "POST" : "GET", headers: { Authorization: "Bearer " + token,
@@ -68,11 +87,13 @@ test("pinned private gateway boots, reuses scoped keys, and exposes only approve
       assert.equal((await call("/v1/usage", decision)).status, 403);
       assert.equal((await call("/v1/chat/completions", decision, body)).status, 403);
       assert.equal((await call("/v1/decisions", desk, body)).status, 403);
-      assert.equal(requests, 0);
+      assert.equal(requests.length, 0);
       const result = await call("/v1/decisions", decision, body);
       assert.equal(result.status, 200);
       assert.deepEqual(result.body.answers, [{ name: "urgent", type: "predicate", probability: 0.75 }]);
-      assert.equal(requests, 1);
+      assert.deepEqual(requests, [{ method: "POST", path: systemOneUpstreamPath, authorization: "Bearer " + provider,
+        body: { model: "gpt-6-luna-decision", state: "Fixture café.",
+          questions: { urgent: { type: "noul", instructions: "Is this urgent?" } } } }]);
 
     } finally {
       assert.equal(await first.stop(), true);
@@ -89,7 +110,7 @@ test("pinned private gateway boots, reuses scoped keys, and exposes only approve
     }
     assert.ok((await readFile(keyFile, "utf8")) === before);
     await assert.rejects(bootstrap("fixture-beta"));
-    assert.equal(requests, 1);
+    assert.equal(requests.length, 1);
   });
 
 test("systemd credential group-class bit permits only the named service reader", async t => {
@@ -157,6 +178,7 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
     const nativeRuntime = `
       import { createServer } from "node:http";
       import { once } from "node:events";
+import { createServer as createHttpsServer } from "node:https";
       export * from ${JSON.stringify(runtimeUrl)};
       import { openLoopback as open } from ${JSON.stringify(runtimeUrl)};
       export async function openLoopback(url, options) {
