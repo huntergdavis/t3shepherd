@@ -12,6 +12,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
   });
 
   async function invoke(op, input) {
+    if (openStream === false) return dispatch(op, input);
     if (op === "stream-open") {
       if (streams.size >= 8 || streams.has(input.id)) throw new Error();
       const controller = new AbortController();

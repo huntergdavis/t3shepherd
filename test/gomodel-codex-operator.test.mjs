@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  codexQualificationSettings, createCodexOperatorUpdate, providerCredentialPath,
+  codexAcknowledgementFilename, codexQualificationSettings, createCodexOperatorUpdate, providerCredentialPath,
 } from "../lib/gomodel-codex-operator.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
-import { startQualification, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
+import { qualifyThenRemoveScratch, startQualification, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 
 const config = { name: "fixture-codex", model: "fixture-model" };
 const settings = codexQualificationSettings(config);
@@ -23,14 +23,23 @@ const token = (exp, suffix = "") => [
 const hint = value => value.slice(0, 5) + "*".repeat(11) + value.slice(-3) + "#1";
 const row = value => ({ ...settings, api_keys: [hint(value)], managed: false });
 
-test("operator declines invalid inputs and destination drift before mutation", async () => {
+async function binding(t) {
+  const acknowledgementDir = await mkdtemp(join(tmpdir(), "codex-ack-"));
+  t.after(() => rm(acknowledgementDir, { recursive: true }));
+  return { acknowledgementDir, gateway: randomUUID(), state: randomUUID(), epoch: randomUUID() };
+}
+
+const credentialDigest = value => createHash("sha256").update(value).digest("hex");
+const operation = "rotate-codex";
+
+test("operator declines invalid inputs and destination drift before mutation", async t => {
   let reads = 0;
   let writes = 0;
   let rows;
   let now = 5_000;
   let clockAfterRead = now;
   const dispatch = createCodexOperatorUpdate({
-    config, now: () => now,
+    ...await binding(t), config, now: () => now,
     async request(method) {
       if (method === "PUT") writes++;
       if (method === "GET") reads++;
@@ -60,39 +69,128 @@ test("operator declines invalid inputs and destination drift before mutation", a
   assert.equal(writes, 0);
 });
 
-test("native save results are bounded and ambiguous or failed writes are unconfirmed", async () => {
-  const valid = token(10, "rotation-a");
-  const previous = token(10, "rotation-b");
+test("only a continuous confirmed save and the full digest permit skipping", async t => {
+  const ids = await binding(t);
+  const first = token(10);
+  const lastDot = first.lastIndexOf(".");
+  const middle = first[lastDot + 1] === "a" ? "b" : "a";
+  const collision = first.slice(0, lastDot + 1) + middle + first.slice(lastDot + 2);
+  assert.equal(hint(first) === hint(collision), true);
+  const file = join(ids.acknowledgementDir, codexAcknowledgementFilename);
+  const savedInto = async options => {
+    const dispatch = createCodexOperatorUpdate({ ...ids, config, now: () => 5000, request, ...options });
+    return dispatch(operation, { token: collision });
+  };
   let writes = 0;
-  const dispatch = createCodexOperatorUpdate({
-    config, now: () => 5_000,
-    async request(method, path, body) {
-      if (path !== providerCredentialPath) throw new Error("unexpected_path");
-      if (method === "GET") return { status: 200, body: [row(previous)] };
-      writes++;
-      const correct = JSON.stringify(body) === JSON.stringify({ ...settings, api_keys: [valid] });
-      if (!correct || writes === 1) throw new Error(valid);
-      if (writes === 2) return { status: 204 };
-      if (writes === 3) return { status: 200, body: row(previous) };
-      return { status: 200, body: row(valid) };
-    },
-  });
-  for (let i = 0; i < 3; i++) {
-    assert.deepEqual(await dispatch("rotate-codex", { token: valid }), { status: 502, result: "save_unconfirmed" });
+  let listed = row(first);
+  async function request(method, path, body) {
+    if (method === "GET") return { status: 200, body: [listed] };
+    writes++;
+    const journal = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(journal.status, "pending");
+    assert.equal(journal.digest === credentialDigest(body.api_keys[0]), true);
+    listed = row(body.api_keys[0]);
+    return { status: 200, body: listed };
   }
-  assert.deepEqual(await dispatch("rotate-codex", { token: valid }), { status: 200, result: "saved" });
+
+  const dispatch = createCodexOperatorUpdate({ ...ids, config, now: () => 5000, request });
+  assert.equal((await dispatch(operation, { token: first })).result, "saved");
+  assert.equal((await dispatch(operation, { token: first })).result, "unchanged");
+  assert.equal(writes, 1);
+  assert.equal((await dispatch(operation, { token: collision })).result, "saved");
+  assert.equal(writes, 2);
+  const receipt = await readFile(file, "utf8");
+  const saved = JSON.parse(receipt);
+  assert.equal(saved.status, "saved");
+  assert.equal(saved.digest === credentialDigest(collision), true);
+  assert.equal(receipt.includes(collision), false);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal((await savedInto({ gateway: randomUUID() })).result, "reconciliation_required");
+  assert.equal((await savedInto({ state: randomUUID() })).result, "reconciliation_required");
+  assert.equal((await savedInto({ config: { ...config, name: "different-row" } })).result, "reconciliation_required");
+  assert.equal((await savedInto({ config: { ...config, model: "different-model" } })).result, "reconciliation_required");
+  assert.equal(writes, 2);
+
+  // An operator-only restart loses the continuous ownership proof. A fenced
+  // backend restart must also re-save even with a prior matching receipt.
+  assert.equal((await savedInto({})).result, "saved");
+  assert.equal(writes, 3);
+  listed = row(first); // Model a restored credential with an identical native mask.
+  assert.equal((await savedInto({ epoch: randomUUID() })).result, "saved");
+  assert.equal(writes, 4);
+  await writeFile(file, "{invalid", { mode: 0o600 });
+  assert.equal((await savedInto({ epoch: randomUUID() })).result, "save_unconfirmed");
   assert.equal(writes, 4);
 });
 
-test("operator serializes the native list and save for the configured row", async () => {
+test("rejected, interrupted and inconsistent saves leave a fence across operator restarts", async t => {
+  const valid = token(10, "rotation-a");
+  const previous = token(10, "rotation-b");
+  const accepted = { status: 200, body: row(valid) };
+  const failures = [
+    ["rejected", () => ({ status: 400 })],
+    ["interrupted after commit", () => { throw new Error(valid); }],
+    ["missing readback", () => ({ status: 204 })],
+    ["bad acknowledgement", () => ({ status: 200, body: row(previous) })],
+    ["inconsistent list after save", () => accepted],
+  ];
+  for (const [label, reply] of failures) await t.test(label, async t => {
+    const ids = await binding(t);
+    let writes = 0;
+    let listed = row(previous);
+    const request = async (method, path, body) => {
+      if (method === "GET") return { status: 200, body: [listed] };
+      writes++;
+      if (path !== providerCredentialPath || body.api_keys[0] !== valid) throw new Error("unexpected_write");
+      if (writes === 1) {
+        if (label === "interrupted after commit") listed = row(valid);
+        return reply();
+      }
+      listed = row(valid);
+      return accepted;
+    };
+    const open = epoch => createCodexOperatorUpdate({ ...ids, epoch, config, now: () => 5000, request });
+    const dispatch = open(ids.epoch);
+    assert.deepEqual(await dispatch(operation, { token: valid }), { status: 502, result: "save_unconfirmed" });
+    assert.equal((await dispatch(operation, { token: valid })).result, "reconciliation_required");
+    assert.equal((await open(ids.epoch)(operation, { token: previous })).result, "reconciliation_required");
+    assert.equal(writes, 1);
+    assert.equal((await open(randomUUID())(operation, { token: valid })).result, "saved");
+    assert.equal(writes, 2);
+  });
+});
+
+test("an unsafe receipt destination cannot authorize a write or a skip", async t => {
+  const ids = await binding(t);
+  const valid = token(10);
+  const file = join(ids.acknowledgementDir, codexAcknowledgementFilename);
+  let writes = 0;
+  const dispatch = createCodexOperatorUpdate({
+    ...ids, config, now: () => 5000,
+    async request(method) {
+      if (method === "PUT") writes++;
+      return { status: 200, body: method === "PUT" ? row(valid) : [row(valid)] };
+    },
+  });
+  await chmod(ids.acknowledgementDir, 0o755);
+  assert.equal((await dispatch(operation, { token: valid })).result, "save_unconfirmed");
+  assert.equal(writes, 0);
+  await chmod(ids.acknowledgementDir, 0o700);
+  assert.equal((await dispatch(operation, { token: valid })).result, "saved");
+  await chmod(file, 0o644);
+  assert.equal((await dispatch(operation, { token: valid })).result, "save_unconfirmed");
+  assert.equal(writes, 1);
+});
+
+test("operator serializes the native list and save for the configured row", async t => {
   const valid = token(10, "rotation-a");
   const next = token(10, "rotation-b");
   const listing = Promise.withResolvers();
   let writes = 0;
   const dispatch = createCodexOperatorUpdate({
-    config, now: () => 5_000,
+    ...await binding(t), config, now: () => 5_000,
     async request(method) {
-      if (method === "GET") return listing.promise;
+      if (method === "GET") return writes ? { status: 200, body: [row(valid)] } : listing.promise;
       writes++;
       return { status: 200, body: row(valid) };
     },
@@ -109,7 +207,7 @@ test("operator serializes the native list and save for the configured row", asyn
 });
 
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
-test("pinned GoModel saves a synthetic rotation over private IPC and preserves other rows",
+test("pinned GoModel reconciles restart and restored SQLite, and rotates only over private IPC",
   { skip: !binary, timeout: 45_000 }, async () => {
     assert.equal(isAbsolute(binary), true);
     const hash = createHash("sha256");
@@ -117,7 +215,6 @@ test("pinned GoModel saves a synthetic rotation over private IPC and preserves o
     assert.equal(hash.digest("hex"), "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c");
     const state = await mkdtemp(join(tmpdir(), "codex-operator-"));
     let child;
-    let exercised = false;
     try {
       await writeFile(join(state, "destination.json"), JSON.stringify(config), { flag: "wx", mode: 0o600 });
       const worker = fileURLToPath(new URL("./fixtures/gomodel-codex-operator-worker.mjs", import.meta.url));
@@ -125,6 +222,7 @@ test("pinned GoModel saves a synthetic rotation over private IPC and preserves o
         env: { PATH: "/usr/bin:/bin" }, stdio: ["ignore", "ignore", "ignore", "ipc"],
       });
       const exited = once(child, "exit");
+      void exited.catch(() => {});
       const ready = await Promise.race([
         once(child, "message", { signal: AbortSignal.timeout(20_000) }), exited,
       ]);
@@ -138,28 +236,39 @@ test("pinned GoModel saves a synthetic rotation over private IPC and preserves o
         assert.equal(isDeepReply(reply, expected), true, "unexpected private reply");
       };
       await call("admin-request", { token: first }, "denied");
+      for (const operation of ["stream-open", "stream-next", "stream-close"]) {
+        await call(operation, { id: 1 }, "denied");
+      }
       await call("rotate-codex", { token: first, name: "other-fixture" }, "denied");
       await call("rotate-codex", { token: first, models: ["other-model"] }, "denied");
       await call("rotate-codex", { token: "invalid" }, "invalid_token");
       await call("rotate-codex", { token: token(now - 1) }, "expired_token");
       await call("rotate-codex", { token: first }, "saved");
+      await call("rotate-codex", { token: first }, "unchanged");
       await call("rotate-codex", { token: second }, "saved");
-      exercised = true;
     } finally {
-      if (child?.pid) {
-        const forced = await stopQualification(child, { graceMs: 6000 });
-        await rm(state, { recursive: true });
-        if (exercised) {
-          assert.equal(forced, false, "private fixture required forced teardown");
-          assert.equal(child.exitCode, 0, "private fixture shutdown or redaction check failed");
-        }
-      } else {
-        await rm(state, { recursive: true });
-      }
+      await qualifyThenRemoveScratch(state, async () => {
+        if (!child?.pid) return;
+        const forced = await stopQualification(child, { graceMs: 6000 }).catch(() => {
+          throw new Error("private fixture process-tree exit unconfirmed; retained " + state);
+        });
+        assert.equal(forced, false, "private fixture required forced teardown; retained " + state);
+        assert.equal(child.exitCode, 0, "private fixture shutdown or redaction failed; retained " + state);
+      });
     }
   });
 
 function isDeepReply(reply, result) {
-  const statuses = { denied: 403, invalid_token: 400, expired_token: 400, saved: 200 };
+  const statuses = { denied: 403, invalid_token: 400, expired_token: 400, saved: 200, unchanged: 200 };
   return reply?.status === statuses[result] && reply.result === result && Object.keys(reply).length === 2;
 }
+
+test("fixture cleanup retains private state if termination cannot be confirmed", async t => {
+  const run = await mkdtemp(join(tmpdir(), "codex-retention-"));
+  t.after(() => rm(run, { recursive: true, force: true }));
+  const error = new Error("Qualification process-tree exit could not be confirmed");
+  await assert.rejects(qualifyThenRemoveScratch(run, async () => { throw error; }), error);
+  assert.equal((await stat(run)).isDirectory(), true);
+  await qualifyThenRemoveScratch(run, async () => {});
+  await assert.rejects(stat(run), { code: "ENOENT" });
+});
