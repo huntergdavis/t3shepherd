@@ -46,6 +46,18 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
       res.writeHead(302, { Location: "/somewhere-else" }).end(credential);
       return;
     }
+    if (scenario === "rate_limit") {
+      res.writeHead(429, { "Content-Type": "text/plain" }).end(credential);
+      return;
+    }
+    if (scenario === "bad_type") {
+      res.writeHead(200, { "Content-Type": "text/plain" }).end(credential);
+      return;
+    }
+    if (scenario === "bad_json") {
+      res.writeHead(200, { "Content-Type": "application/json" }).end("{broken");
+      return;
+    }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(scenario === "echo" ? JSON.stringify({ output: credential }) : '{"ok":true}');
   });
@@ -172,7 +184,9 @@ test("each fixed origin resolves once and dials only the validated address", asy
       ]) {
         answers = set;
         const before = dials.length, priorLookups = lookups;
-        await assert.rejects(open("POST", route, {}), /unavailable/);
+        let phase;
+        await assert.rejects(open("POST", route, {}, undefined, next => { phase = next; }), /unavailable/);
+        assert.equal(phase, expected ? "transport" : "before_connection");
         assert.equal(lookups, priorLookups + 1);
         assert.deepEqual(dials.slice(before), expected ? [{
           host: expected.address, family: expected.family, port: 443, servername: hostname,
@@ -196,4 +210,26 @@ test("System One relay permits one buffered path and maps it to the OpenCode Go 
   assert.deepEqual(calls, []);
   assert.equal(await consume(await open("POST", systemOneRoute, {})), '{"ok":true}');
   assert.deepEqual(calls, [{ path: systemOneUpstreamPath, authorization: "Bearer " + credential, ip: "127.0.0.1" }]);
+});
+
+test("System One reports only bounded phase and observed numeric status", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const open = createFixtureEgress({ ca: cert, port, credential, systemOne: true });
+  for (const [scenario, expectedPhase, expectedStatus] of [
+    ["rate_limit", "http_status", 429],
+    ["bad_type", "response_headers", 200],
+    ["bad_json", "response_body", 200],
+    ["echo", "response_body", 200],
+    ["ok", "body_validated", 200],
+  ]) {
+    let phase, status;
+    const attempt = async () => consume(await open("POST", systemOneRoute, { scenario }, undefined, (next, code) => {
+      phase = next;
+      if (code !== undefined) status = code;
+    }));
+    if (scenario === "ok") assert.equal(await attempt(), '{"ok":true}');
+    else await assert.rejects(attempt(), /^Error: Provider relay unavailable$/);
+    assert.deepEqual({ phase, status }, { phase: expectedPhase, status: expectedStatus });
+  }
+  assert.equal(calls.length, 5);
 });

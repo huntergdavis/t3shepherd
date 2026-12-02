@@ -137,12 +137,17 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       export const systemOneUpstreamPath = "/zen/go/v1/systemone";
       export function createSystemOneEgress(credential) {
         if (credential !== ${JSON.stringify(provider)}) throw Error("incorrect FD");
-        return async (method, path, body) => {
+        return async (method, path, body, _signal, observe) => {
           if (method !== "POST" || path !== systemOneRoute || body.model !== "gpt-6-luna-decision") throw Error("incorrect route");
           await appendFile(${JSON.stringify(marker)}, "call\\n");
-          if (process.env.FIXTURE_UPSTREAM_REFUSES) throw Error("synthetic refusal");
+          if (process.env.FIXTURE_UPSTREAM_REFUSES === "status") {
+            observe("http_status", 429);
+            throw Error("synthetic refusal");
+          }
+          observe("http_status", 200);
+          observe("body_validated");
           return { body: Readable.from([Buffer.from(JSON.stringify({ model: body.model,
-            answers: { color: { type: "noul", noul: 0.8 } } }))]) };
+            answers: process.env.FIXTURE_UPSTREAM_REFUSES === "shape" ? {} : { color: { type: "noul", noul: 0.8 } } }))]) };
         };
       }`;
     const runtimeUrl = new URL("../scripts/gomodel-qualification-runtime.mjs", import.meta.url).href;
@@ -165,11 +170,11 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       JSON.stringify("data:text/javascript," + encodeURIComponent(loader)) + ");";
     // Only the smoke parent's provider adapter import is replaced. The
     // production worker, boundary, and pinned GoModel run as-is.
-    const run = async (path, { scratchPath = state, refuse = false, unconfirmed = false } = {}) => {
+    const run = async (path, { scratchPath = state, refuse, unconfirmed = false } = {}) => {
       const fd = await open(credential);
       const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload),
         script, "--smoke-fd3", path, scratchPath], { stdio: ["ignore", "pipe", "pipe", fd.fd],
-        env: { PATH: "/usr/bin:/bin", ...(refuse && { FIXTURE_UPSTREAM_REFUSES: "1" }),
+        env: { PATH: "/usr/bin:/bin", ...(refuse && { FIXTURE_UPSTREAM_REFUSES: refuse }),
           ...(unconfirmed && { FIXTURE_UNCONFIRMED_TEARDOWN: "1" }) } });
       await fd.close();
       let stdout = "", stderr = "";
@@ -181,7 +186,7 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       return { status, stdout, stderr };
     };
     const failedReceipt = phase => JSON.stringify({ path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision",
-      phase, relay: "not_invoked", status: null, accepted: null, teardown: "not_started" }) + "\n";
+      phase, relay: "not_invoked", upstreamPhase: null, upstreamStatus: null, status: null, accepted: null, teardown: "not_started" }) + "\n";
     const blocked = { status: 1, stdout: failedReceipt("gateway_startup"),
       stderr: "GoModel startup or shutdown refused; inspect provisioning and private issuance intent.\n" };
     assert.deepEqual(await run("relative"), { ...blocked, stdout: failedReceipt("arguments") });
@@ -198,16 +203,23 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       { ...blocked, stdout: failedReceipt("scratch_allocation") });
     assert.ok(!(await readdir(dir)).includes("calls"));
     if (!binary) return;
-    const evidence = (status, accepted, phase = "complete", teardown = "graceful") => JSON.stringify({
-      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", phase, relay: "invoked",
+    const evidence = (status, accepted, phase = "complete", teardown = "graceful", upstreamPhase = "body_validated", upstreamStatus = 200) => JSON.stringify({
+      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", phase, relay: "invoked", upstreamPhase, upstreamStatus,
       status, accepted, teardown,
     }) + "\n";
     assert.deepEqual(await run(binary), { status: 0, stdout: evidence(200, true), stderr: "" });
     assert.equal(await readFile(marker, "utf8"), "call\n");
-    assert.deepEqual(await run(binary, { refuse: true }), { status: 1, stdout: evidence(502, false), stderr: "" });
+    assert.deepEqual(await run(binary, { refuse: "status" }), {
+      status: 1, stdout: evidence(502, false, "complete", "graceful", "http_status", 429), stderr: "",
+    });
     assert.equal(await readFile(marker, "utf8"), "call\ncall\n");
+    // Valid upstream JSON can still translate to a native refusal.
+    assert.deepEqual(await run(binary, { refuse: "shape" }), {
+      status: 1, stdout: evidence(502, false), stderr: "",
+    });
+    assert.equal(await readFile(marker, "utf8"), "call\ncall\ncall\n");
     assert.deepEqual(await run(binary, { unconfirmed: true }), {
       ...blocked, stdout: evidence(200, true, "shutdown", "unconfirmed"),
     });
-    assert.equal(await readFile(marker, "utf8"), "call\ncall\ncall\n");
+    assert.equal(await readFile(marker, "utf8"), "call\ncall\ncall\ncall\n");
   });
