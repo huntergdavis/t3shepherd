@@ -121,7 +121,7 @@ test("disposable smoke keeps its state if teardown fails", async t => {
 });
 
 test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans pinned and refused runs",
-  { skip: !binary || process.getuid() === 0, timeout: 40_000 }, async t => {
+  { skip: process.getuid() === 0, timeout: 55_000 }, async t => {
     const dir = await scratch(t);
     const state = await mkdtemp(join(dir, "state-"));
     const credential = join(dir, "credential");
@@ -145,42 +145,69 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
             answers: { color: { type: "noul", noul: 0.8 } } }))]) };
         };
       }`;
+    const runtimeUrl = new URL("../scripts/gomodel-qualification-runtime.mjs", import.meta.url).href;
+    const runtime = `
+      export * from ${JSON.stringify(runtimeUrl)};
+      import { stopQualification as stop } from ${JSON.stringify(runtimeUrl)};
+      export async function stopQualification(...args) {
+        await stop(...args);
+        throw Error("fixture: teardown confirmation unavailable");
+      }`;
     const loader = `export async function resolve(specifier, context, next) {
       if (specifier === "../lib/gomodel-egress-relay.mjs" && context.parentURL.endsWith("/gomodel-production.mjs"))
         return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(relay))}, shortCircuit: true };
+      if (specifier === "./gomodel-qualification-runtime.mjs" && context.parentURL.endsWith("/gomodel-production.mjs") &&
+          process.env.FIXTURE_UNCONFIRMED_TEARDOWN)
+        return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(runtime))}, shortCircuit: true };
       return next(specifier, context);
     }`;
     const preload = 'import { register } from "node:module"; register(' +
       JSON.stringify("data:text/javascript," + encodeURIComponent(loader)) + ");";
     // Only the smoke parent's provider adapter import is replaced. The
     // production worker, boundary, and pinned GoModel run as-is.
-    const run = async (path, refuse = false) => {
+    const run = async (path, { scratchPath = state, refuse = false, unconfirmed = false } = {}) => {
       const fd = await open(credential);
       const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload),
-        script, "--smoke-fd3", path, state], { stdio: ["ignore", "pipe", "pipe", fd.fd],
-        env: { PATH: "/usr/bin:/bin", ...(refuse && { FIXTURE_UPSTREAM_REFUSES: "1" }) } });
+        script, "--smoke-fd3", path, scratchPath], { stdio: ["ignore", "pipe", "pipe", fd.fd],
+        env: { PATH: "/usr/bin:/bin", ...(refuse && { FIXTURE_UPSTREAM_REFUSES: "1" }),
+          ...(unconfirmed && { FIXTURE_UNCONFIRMED_TEARDOWN: "1" }) } });
       await fd.close();
       let stdout = "", stderr = "";
       child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
       child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
       const [status] = await once(child, "close");
-      assert.deepEqual(await readdir(state), []);
-      assert.ok(!(stdout + stderr).includes(provider));
+      assert.equal((await readdir(state)).length, unconfirmed ? 1 : 0);
+      for (const value of [provider, dir, script]) assert.ok(!(stdout + stderr).includes(value));
       return { status, stdout, stderr };
     };
-    const blocked = { status: 1, stdout: "",
+    const failedReceipt = phase => JSON.stringify({ path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision",
+      phase, relay: "not_invoked", status: null, accepted: null, teardown: "not_started" }) + "\n";
+    const blocked = { status: 1, stdout: failedReceipt("gateway_startup"),
       stderr: "GoModel startup or shutdown refused; inspect provisioning and private issuance intent.\n" };
+    assert.deepEqual(await run("relative"), { ...blocked, stdout: failedReceipt("arguments") });
     assert.deepEqual(await run(wrongBinary), blocked);
     assert.ok(!(await readdir(dir)).includes("calls"));
     await chmod(credential, 0o640);
-    assert.deepEqual(await run(binary), blocked);
+    assert.deepEqual(await run(wrongBinary), { ...blocked, stdout: failedReceipt("fd_read") });
     assert.ok(!(await readdir(dir)).includes("calls"));
     await chmod(credential, 0o600);
-    const evidence = (status, accepted) => JSON.stringify({
-      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", status, accepted, teardown: true,
+    await writeFile(credential, "invalid synthetic bearer\n");
+    assert.deepEqual(await run(wrongBinary), { ...blocked, stdout: failedReceipt("bearer_validation") });
+    await writeFile(credential, provider + "\n");
+    assert.deepEqual(await run(wrongBinary, { scratchPath: join(dir, "missing") }),
+      { ...blocked, stdout: failedReceipt("scratch_allocation") });
+    assert.ok(!(await readdir(dir)).includes("calls"));
+    if (!binary) return;
+    const evidence = (status, accepted, phase = "complete", teardown = "graceful") => JSON.stringify({
+      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", phase, relay: "invoked",
+      status, accepted, teardown,
     }) + "\n";
     assert.deepEqual(await run(binary), { status: 0, stdout: evidence(200, true), stderr: "" });
     assert.equal(await readFile(marker, "utf8"), "call\n");
-    assert.deepEqual(await run(binary, true), { status: 1, stdout: evidence(502, false), stderr: "" });
+    assert.deepEqual(await run(binary, { refuse: true }), { status: 1, stdout: evidence(502, false), stderr: "" });
     assert.equal(await readFile(marker, "utf8"), "call\ncall\n");
+    assert.deepEqual(await run(binary, { unconfirmed: true }), {
+      ...blocked, stdout: evidence(200, true, "shutdown", "unconfirmed"),
+    });
+    assert.equal(await readFile(marker, "utf8"), "call\ncall\ncall\n");
   });

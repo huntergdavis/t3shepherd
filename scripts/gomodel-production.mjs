@@ -167,7 +167,7 @@ async function runWorker(state, binary, project) {
   process.send({ type: "ready" });
 }
 
-export async function startProduction({ binary, state, credentials, port = publicPort, upstream }) {
+export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {} }) {
   const root = await realpath(state);
   const stateInfo = await stat(root);
   if (!stateInfo.isDirectory() || stateInfo.uid !== process.getuid() || (stateInfo.mode & 0o7777) !== 0o700) throw failure();
@@ -188,7 +188,9 @@ export async function startProduction({ binary, state, credentials, port = publi
       try {
         const forced = await stopQualification(privateWorker, { graceMs });
         graceful = !forced && privateWorker.exitCode === 0;
+        onTeardown(graceful ? "graceful" : "confirmed_nongraceful");
       } catch {
+        onTeardown("unconfirmed");
         throw new UnconfirmedTeardown("GoModel namespace exit unconfirmed");
       }
     }
@@ -222,17 +224,20 @@ export async function startProduction({ binary, state, credentials, port = publi
   }
 }
 
-function smokeUpstream() {
-  let contents;
+function smokeUpstream(outcome) {
+  let contents, upstream;
   try {
     const meta = fstatSync(3);
     if (!meta.isFile() || meta.nlink !== 1 || meta.size < 1 || meta.size > 257 || (meta.mode & 0o7077) !== 0) throw failure();
     contents = Buffer.alloc(meta.size);
     if (readSync(3, contents, 0, contents.length, 0) !== contents.length) throw failure();
-    return createSystemOneEgress(contents.toString().replace(/\n$/, ""));
+    outcome.phase = "bearer_validation";
+    upstream = createSystemOneEgress(contents.toString().replace(/\n$/, ""));
+    return upstream;
   } finally {
     contents?.fill(0);
-    closeSync(3);
+    try { closeSync(3); }
+    catch { if (upstream) { outcome.phase = "fd_close"; throw failure(); } }
   }
 }
 
@@ -257,24 +262,46 @@ export async function runDisposableSmoke(scratch, start, exercise) {
 }
 
 async function smoke(binary, scratch) {
-  if (!isAbsolute(binary) || !isAbsolute(scratch) || process.getuid() === 0) throw failure();
-  const upstream = smokeUpstream();
-  const token = () => randomBytes(32).toString("hex");
-  const credentials = { master: token(), desk: token(), decision: token(), project: "isolated-smoke" };
-  const status = await runDisposableSmoke(scratch,
-    state => startProduction({ binary, state, credentials, port: 0, upstream }), async service => {
-    const response = await openLoopback("http://127.0.0.1:" + service.port + decisionsRoute, {
-      method: "POST", idleMs: 40_000, signal: AbortSignal.timeout(42_000),
-      headers: { Authorization: "Bearer " + credentials.decision, "Content-Type": "application/json" },
-      body: { model: VIRTUAL_MODELS.decision, input: "The sky is blue.",
-        questions: [{ name: "color", type: "predicate", instructions: "Does the sentence say the sky is blue?" }] },
+  const outcome = {
+    path: systemOneUpstreamPath, model: target, phase: "arguments",
+    relay: "not_invoked", status: null, accepted: null, teardown: "not_started",
+  };
+  try {
+    if (process.argv.length !== 5 || typeof binary !== "string" || typeof scratch !== "string" ||
+        !isAbsolute(binary) || !isAbsolute(scratch) || process.getuid() === 0) throw failure();
+    outcome.phase = "fd_read";
+    const openUpstream = smokeUpstream(outcome);
+    const upstream = async (...args) => {
+      // Entering the HTTPS relay does not establish a dial or provider receipt.
+      if (outcome.relay === "invoked") throw failure();
+      outcome.relay = "invoked";
+      return openUpstream(...args);
+    };
+    const token = () => randomBytes(32).toString("hex");
+    const credentials = { master: token(), desk: token(), decision: token(), project: "isolated-smoke" };
+    outcome.phase = "scratch_allocation";
+    await runDisposableSmoke(scratch, state => {
+      outcome.phase = "gateway_startup";
+      return startProduction({ binary, state, credentials, port: 0, upstream,
+        onTeardown: value => { outcome.teardown = value; } });
+    }, async service => {
+      outcome.phase = "request";
+      const response = await openLoopback("http://127.0.0.1:" + service.port + decisionsRoute, {
+        method: "POST", idleMs: 40_000, signal: AbortSignal.timeout(42_000),
+        headers: { Authorization: "Bearer " + credentials.decision, "Content-Type": "application/json" },
+        body: { model: VIRTUAL_MODELS.decision, input: "The sky is blue.",
+          questions: [{ name: "color", type: "predicate", instructions: "Does the sentence say the sky is blue?" }] },
+      });
+      outcome.status = response.statusCode;
+      await readFixtureJson(response);
+      outcome.accepted = outcome.status === 200;
+      outcome.phase = "shutdown";
     });
-    await readFixtureJson(response);
-    return response.statusCode;
-  });
-  const accepted = status === 200;
-  console.log(JSON.stringify({ path: systemOneUpstreamPath, model: target, status, accepted, teardown: true }));
-  if (!accepted) process.exitCode = 1;
+    outcome.phase = "complete";
+  } finally {
+    console.log(JSON.stringify(outcome));
+  }
+  if (!outcome.accepted) process.exitCode = 1;
 }
 
 async function main() {
@@ -284,7 +311,7 @@ async function main() {
     catch { process.exit(1); } // PID 1 exit also tears down the backend.
     return;
   }
-  if (process.argv[2] === "--smoke-fd3" && process.argv.length === 5) return smoke(...process.argv.slice(3));
+  if (process.argv[2] === "--smoke-fd3") return smoke(...process.argv.slice(3));
   if (process.argv.length !== 3 || process.argv[2] !== "--serve") throw failure();
   const credentials = await loadProductionCredentials(process.env.CREDENTIALS_DIRECTORY);
   const binary = "/opt/t3shepherd-gomodel/gomodel";
