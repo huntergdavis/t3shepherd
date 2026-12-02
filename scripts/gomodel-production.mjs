@@ -100,12 +100,17 @@ function acceptsSystemOne(body) {
     question.type === "noul" && typeof question.instructions === "string" && !!question.instructions.trim();
 }
 
-async function gateway(path, token, { body, headers } = {}, timeout = 3000) {
+function observedHttpStatus(status) {
+  return Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
+}
+
+async function gateway(path, token, { body, headers } = {}, timeout = 3000, onHeaders) {
   const response = await openLoopback(GOMODEL_URL + path, {
     method: body ? "POST" : "GET", headers: { ...headers, Authorization: "Bearer " + token,
       ...(body && { "Content-Type": "application/json" }) }, body,
     idleMs: timeout, signal: AbortSignal.timeout(timeout),
   });
+  onHeaders?.(response.statusCode);
   return { status: response.statusCode, body: await readFixtureJson(response) };
 }
 
@@ -115,13 +120,36 @@ async function runWorker(state, binary, project) {
   if (!key.test(master)) throw failure();
   const placeholder = randomBytes(32).toString("hex");
   execFileSync("/usr/bin/ip", ["link", "set", "lo", "up"], { stdio: "ignore" });
-  let keys;
-  const peer = createQualificationPeer(process, (operation, input) => {
+  let keys, smoke;
+  const peer = createQualificationPeer(process, async (operation, input) => {
+    if (keys && operation === "smoke-decide" && !smoke) {
+      // The observer exists only for the isolated, one-shot operator request.
+      smoke = { adapterPhase: null, adapterStatus: null, nativePhase: "no_headers", nativeStatus: null };
+      let result;
+      try {
+        result = await gateway(decisionsRoute, keys.decision, input, 36_000, status => {
+          smoke.nativeStatus = observedHttpStatus(status);
+          smoke.nativePhase = "body_unreadable";
+        });
+        smoke.nativePhase = "body_decoded";
+      } catch {
+        // Match the private IPC failure result used by ordinary decisions.
+        result = { status: 502, body: null };
+      }
+      return { ...result, observation: smoke };
+    }
     if (keys && operation === "decide") return gateway(decisionsRoute, keys.decision, input, 36_000);
     if (keys && operation === "usage") return gateway("/v1/usage", keys.desk);
     return { status: 403, body: null };
   }, undefined, 38_000);
   const adapter = createServer({ requestTimeout: 10_000 }, (req, res) => {
+    if (smoke) {
+      smoke.adapterPhase = "entered";
+      res.once("finish", () => {
+        smoke.adapterPhase = "response_finished";
+        smoke.adapterStatus = observedHttpStatus(res.statusCode);
+      });
+    }
     void (async () => {
       if (req.method !== "POST" || req.url !== systemOneRoute ||
           req.headersDistinct.authorization?.length !== 1 || req.headers.authorization !== "Bearer " + placeholder ||
@@ -167,7 +195,7 @@ async function runWorker(state, binary, project) {
   process.send({ type: "ready" });
 }
 
-export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {} }) {
+export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {}, smokeOutcome }) {
   const root = await realpath(state);
   const stateInfo = await stat(root);
   if (!stateInfo.isDirectory() || stateInfo.uid !== process.getuid() || (stateInfo.mode & 0o7777) !== 0o700) throw failure();
@@ -214,7 +242,26 @@ export async function startProduction({ binary, state, credentials, port = publi
     handler = createGoModelBoundary({
       attribution: { project: credentials.project }, deskProject: credentials.project, deskToken: credentials.desk,
       readUsage: () => peer.call("usage"),
-      decision: { token: credentials.decision, invoke: input => peer.call("decide", input) },
+      decision: { token: credentials.decision,
+        invoke: async input => {
+          const result = await peer.call(smokeOutcome ? "smoke-decide" : "decide", input);
+          const observation = result.observation;
+          if (smokeOutcome && observation) {
+            const { adapterPhase, adapterStatus, nativePhase, nativeStatus } = observation;
+            smokeOutcome.adapterPhase = ["entered", "response_finished"].includes(adapterPhase) ? adapterPhase : null;
+            smokeOutcome.adapterStatus = observedHttpStatus(adapterStatus);
+            smokeOutcome.nativePhase = ["no_headers", "body_unreadable", "body_decoded"].includes(nativePhase) ? nativePhase : null;
+            smokeOutcome.nativeStatus = observedHttpStatus(nativeStatus);
+          }
+          return result;
+        },
+        ...(smokeOutcome && { observe: phase => {
+          if (phase !== "gateway_non_200") smokeOutcome.decisionResult = phase;
+          else if (smokeOutcome.nativeStatus === null) smokeOutcome.decisionResult = "native_status_unavailable";
+          else if (smokeOutcome.nativeStatus === 200) smokeOutcome.decisionResult = "native_body_unreadable";
+          else smokeOutcome.decisionResult = "native_non_200";
+        } }),
+      },
     });
     void exited.then(() => { handler = undefined; });
     return { port: selectedPort, stop, exited };
@@ -265,6 +312,7 @@ async function smoke(binary, scratch) {
   const outcome = {
     path: systemOneUpstreamPath, model: target, phase: "arguments",
     relay: "not_invoked", upstreamPhase: null, upstreamStatus: null,
+    adapterPhase: null, adapterStatus: null, nativePhase: null, nativeStatus: null, decisionResult: null,
     status: null, accepted: null, teardown: "not_started",
   };
   try {
@@ -278,7 +326,7 @@ async function smoke(binary, scratch) {
       outcome.relay = "invoked";
       return openUpstream(...args, (phase, status) => {
         outcome.upstreamPhase = phase;
-        if (Number.isInteger(status) && status >= 100 && status <= 599) outcome.upstreamStatus = status;
+        if (observedHttpStatus(status) !== null) outcome.upstreamStatus = status;
       });
     };
     const token = () => randomBytes(32).toString("hex");
@@ -286,7 +334,7 @@ async function smoke(binary, scratch) {
     outcome.phase = "scratch_allocation";
     await runDisposableSmoke(scratch, state => {
       outcome.phase = "gateway_startup";
-      return startProduction({ binary, state, credentials, port: 0, upstream,
+      return startProduction({ binary, state, credentials, port: 0, upstream, smokeOutcome: outcome,
         onTeardown: value => { outcome.teardown = value; } });
     }, async service => {
       outcome.phase = "request";

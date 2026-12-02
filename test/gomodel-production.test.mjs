@@ -121,7 +121,7 @@ test("disposable smoke keeps its state if teardown fails", async t => {
 });
 
 test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans pinned and refused runs",
-  { skip: process.getuid() === 0, timeout: 55_000 }, async t => {
+  { skip: process.getuid() === 0, timeout: 90_000 }, async t => {
     const dir = await scratch(t);
     const state = await mkdtemp(join(dir, "state-"));
     const credential = join(dir, "credential");
@@ -146,36 +146,73 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
           }
           observe("http_status", 200);
           observe("body_validated");
-          return { body: Readable.from([Buffer.from(JSON.stringify({ model: body.model,
-            answers: process.env.FIXTURE_UPSTREAM_REFUSES === "shape" ? {} : { color: { type: "noul", noul: 0.8 } } }))]) };
+          const scenario = process.env.FIXTURE_UPSTREAM_REFUSES;
+          return { body: Readable.from([Buffer.from(JSON.stringify({
+            model: scenario === "decode" ? 42 : body.model,
+            answers: scenario === "shape" ? {} : { color: { type: "noul", noul: scenario === "range" ? 2 : 0.8 } },
+          }))]) };
         };
       }`;
     const runtimeUrl = new URL("../scripts/gomodel-qualification-runtime.mjs", import.meta.url).href;
+    const nativeRuntime = `
+      import { createServer } from "node:http";
+      import { once } from "node:events";
+      export * from ${JSON.stringify(runtimeUrl)};
+      import { openLoopback as open } from ${JSON.stringify(runtimeUrl)};
+      export async function openLoopback(url, options) {
+        if (!url.endsWith("/v1/decisions") || options.body?.input !== "The sky is blue.") return open(url, options);
+        const server = createServer((req, res) => {
+          if (process.env.FIXTURE_NATIVE_FAULT === "no_headers") req.socket.destroy();
+          else res.writeHead(200, { "Content-Type": "application/json" }).end("{broken");
+        });
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        try {
+          return await open("http://127.0.0.1:" + server.address().port + "/v1/decisions", options);
+        } finally {
+          server.close();
+        }
+      }`;
+    const nativeLoader = `export async function resolve(specifier, context, next) {
+      if (specifier === "./gomodel-qualification-runtime.mjs" && context.parentURL.endsWith("/gomodel-production.mjs"))
+        return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(nativeRuntime))}, shortCircuit: true };
+      return next(specifier, context);
+    }`;
+    const nativePreload = 'import { register } from "node:module"; register(' +
+      JSON.stringify("data:text/javascript," + encodeURIComponent(nativeLoader)) + ");";
     const runtime = `
       export * from ${JSON.stringify(runtimeUrl)};
-      import { stopQualification as stop } from ${JSON.stringify(runtimeUrl)};
+      import { startQualification as start, stopQualification as stop } from ${JSON.stringify(runtimeUrl)};
+      export function startQualification(args, options) {
+        const nativeFault = process.env.FIXTURE_NATIVE_FAULT;
+        if (!nativeFault) return start(args, options);
+        return start([...args.slice(0, 2), "--import", ${JSON.stringify("data:text/javascript," + encodeURIComponent(nativePreload))},
+          ...args.slice(2)], { ...options, env: { ...options.env, FIXTURE_NATIVE_FAULT: nativeFault } });
+      }
       export async function stopQualification(...args) {
-        await stop(...args);
-        throw Error("fixture: teardown confirmation unavailable");
+        const forced = await stop(...args);
+        if (process.env.FIXTURE_UNCONFIRMED_TEARDOWN) throw Error("fixture: teardown confirmation unavailable");
+        return forced;
       }`;
     const loader = `export async function resolve(specifier, context, next) {
       if (specifier === "../lib/gomodel-egress-relay.mjs" && context.parentURL.endsWith("/gomodel-production.mjs"))
         return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(relay))}, shortCircuit: true };
       if (specifier === "./gomodel-qualification-runtime.mjs" && context.parentURL.endsWith("/gomodel-production.mjs") &&
-          process.env.FIXTURE_UNCONFIRMED_TEARDOWN)
+          (process.env.FIXTURE_UNCONFIRMED_TEARDOWN || process.env.FIXTURE_NATIVE_FAULT))
         return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(runtime))}, shortCircuit: true };
       return next(specifier, context);
     }`;
     const preload = 'import { register } from "node:module"; register(' +
       JSON.stringify("data:text/javascript," + encodeURIComponent(loader)) + ");";
-    // Only the smoke parent's provider adapter import is replaced. The
-    // production worker, boundary, and pinned GoModel run as-is.
-    const run = async (path, { scratchPath = state, refuse, unconfirmed = false } = {}) => {
+    // The pinned gateway runs as-is. Transport fault fixtures replace only
+    // the smoke worker's one native request with a synthetic loopback response.
+    const run = async (path, { scratchPath = state, refuse, nativeFault, unconfirmed = false } = {}) => {
       const fd = await open(credential);
       const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload),
         script, "--smoke-fd3", path, scratchPath], { stdio: ["ignore", "pipe", "pipe", fd.fd],
         env: { PATH: "/usr/bin:/bin", ...(refuse && { FIXTURE_UPSTREAM_REFUSES: refuse }),
-          ...(unconfirmed && { FIXTURE_UNCONFIRMED_TEARDOWN: "1" }) } });
+          ...(unconfirmed && { FIXTURE_UNCONFIRMED_TEARDOWN: "1" }),
+          ...(nativeFault && { FIXTURE_NATIVE_FAULT: nativeFault }) } });
       await fd.close();
       let stdout = "", stderr = "";
       child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
@@ -186,7 +223,8 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       return { status, stdout, stderr };
     };
     const failedReceipt = phase => JSON.stringify({ path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision",
-      phase, relay: "not_invoked", upstreamPhase: null, upstreamStatus: null, status: null, accepted: null, teardown: "not_started" }) + "\n";
+      phase, relay: "not_invoked", upstreamPhase: null, upstreamStatus: null,
+      adapterPhase: null, adapterStatus: null, nativePhase: null, nativeStatus: null, decisionResult: null, status: null, accepted: null, teardown: "not_started" }) + "\n";
     const blocked = { status: 1, stdout: failedReceipt("gateway_startup"),
       stderr: "GoModel startup or shutdown refused; inspect provisioning and private issuance intent.\n" };
     assert.deepEqual(await run("relative"), { ...blocked, stdout: failedReceipt("arguments") });
@@ -203,23 +241,40 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       { ...blocked, stdout: failedReceipt("scratch_allocation") });
     assert.ok(!(await readdir(dir)).includes("calls"));
     if (!binary) return;
-    const evidence = (status, accepted, phase = "complete", teardown = "graceful", upstreamPhase = "body_validated", upstreamStatus = 200) => JSON.stringify({
-      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", phase, relay: "invoked", upstreamPhase, upstreamStatus,
+    const evidence = ({ status, accepted = status === 200, phase = "complete", teardown = "graceful",
+      upstreamPhase = "body_validated", upstreamStatus = 200, adapterStatus = 200, nativeStatus = 200,
+      decisionResult = "accepted", nativePhase = "body_decoded", relayEntered = true }) => JSON.stringify({
+      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", phase, relay: relayEntered ? "invoked" : "not_invoked",
+      upstreamPhase: relayEntered ? upstreamPhase : null, upstreamStatus: relayEntered ? upstreamStatus : null,
+      adapterPhase: relayEntered ? "response_finished" : null, adapterStatus: relayEntered ? adapterStatus : null,
+      nativePhase, nativeStatus, decisionResult,
       status, accepted, teardown,
     }) + "\n";
-    assert.deepEqual(await run(binary), { status: 0, stdout: evidence(200, true), stderr: "" });
+    assert.deepEqual(await run(binary), { status: 0, stdout: evidence({ status: 200 }), stderr: "" });
     assert.equal(await readFile(marker, "utf8"), "call\n");
     assert.deepEqual(await run(binary, { refuse: "status" }), {
-      status: 1, stdout: evidence(502, false, "complete", "graceful", "http_status", 429), stderr: "",
+      status: 1, stdout: evidence({ status: 502, upstreamPhase: "http_status", upstreamStatus: 429, adapterStatus: 502,
+        nativeStatus: 502, decisionResult: "native_non_200" }), stderr: "",
     });
     assert.equal(await readFile(marker, "utf8"), "call\ncall\n");
-    // Valid upstream JSON can still translate to a native refusal.
-    assert.deepEqual(await run(binary, { refuse: "shape" }), {
-      status: 1, stdout: evidence(502, false), stderr: "",
-    });
-    assert.equal(await readFile(marker, "utf8"), "call\ncall\ncall\n");
+    // The same upstream and local statuses can mask three different native outcomes.
+    for (const [refuse, nativeStatus, decisionResult] of [
+      ["shape", 200, "refusal"], ["decode", 502, "native_non_200"], ["range", 200, "predicate_rejected"],
+    ]) {
+      assert.deepEqual(await run(binary, { refuse }), {
+        status: 1, stdout: evidence({ status: 502, nativeStatus, decisionResult }), stderr: "",
+      });
+    }
+    for (const [nativePhase, nativeStatus, decisionResult] of [
+      ["no_headers", null, "native_status_unavailable"], ["body_unreadable", 200, "native_body_unreadable"],
+    ]) {
+      assert.deepEqual(await run(binary, { nativeFault: nativePhase }), {
+        status: 1, stdout: evidence({ status: 502, nativePhase, nativeStatus, decisionResult, relayEntered: false }),
+        stderr: "",
+      });
+    }
     assert.deepEqual(await run(binary, { unconfirmed: true }), {
-      ...blocked, stdout: evidence(200, true, "shutdown", "unconfirmed"),
+      ...blocked, stdout: evidence({ status: 200, phase: "shutdown", teardown: "unconfirmed" }),
     });
-    assert.equal(await readFile(marker, "utf8"), "call\ncall\ncall\ncall\n");
+    assert.equal(await readFile(marker, "utf8"), "call\n".repeat(6));
   });
