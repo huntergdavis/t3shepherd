@@ -1,0 +1,313 @@
+import { spawn, execFileSync } from "node:child_process";
+import { closeSync, constants, createReadStream, fstatSync, readSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { isAbsolute, join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { createGoModelBoundary, decisionsRoute } from "../lib/gomodel-boundary.mjs";
+import { GOMODEL_URL, normalizeSlug, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { createSystemOneEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
+import { bootstrapDecisionKeys } from "./gomodel-bootstrap-keys.mjs";
+import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
+import { openLoopback, readFixtureJson, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
+
+const script = fileURLToPath(import.meta.url);
+const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c";
+const target = "gpt-6-luna-decision";
+const publicPort = Number(new URL(GOMODEL_URL).port);
+const restrictedEnv = { PATH: "/usr/bin:/bin" };
+const failure = () => new Error("GoModel production guard refused");
+const graceMs = 7000;
+class UnconfirmedTeardown extends Error {}
+const key = /^[A-Za-z0-9_-]{24,128}$/;
+
+function json(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+async function listen(server, port) {
+  server.listen(port, "127.0.0.1");
+  await once(server, "listening");
+  return server.address().port;
+}
+
+// On systemd v259 the named-user ACL changes the mode's group-class mask.
+export function privateServiceAcl(acl, uid) {
+  const expected = new Set(["user::r--", `user:${uid}:r--`, "group::---", "mask::r--", "other::---"]);
+  for (const entry of acl.trim().split("\n")) if (!expected.delete(entry)) return false;
+  return expected.size === 0;
+}
+
+async function readCredential(dir, name) {
+  const file = await open(join(dir, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const meta = await file.stat();
+    if (!meta.isFile() || meta.nlink !== 1 || meta.size < 1 || meta.size > 257) throw failure();
+    const mode = meta.mode & 0o7777;
+    if (mode !== 0o400 && mode !== 0o600) {
+      if (mode !== 0o440 || meta.uid !== 0) throw failure();
+      // Inspect the opened inode, so a pathname change cannot swap the ACL.
+      const acl = execFileSync("/usr/bin/getfacl", ["-cpn", "--", `/proc/${process.pid}/fd/${file.fd}`], {
+        env: { ...restrictedEnv, LC_ALL: "C" }, encoding: "utf8", timeout: 1000, maxBuffer: 4096,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (!privateServiceAcl(acl, process.getuid())) throw failure();
+    }
+    const value = await file.readFile("utf8");
+    return value.replace(/\n$/, "");
+  } finally {
+    await file.close();
+  }
+}
+
+export async function loadProductionCredentials(dir) {
+  if (!dir || !isAbsolute(dir) || process.getuid() === 0) throw failure();
+  const [provider, master, decision, desk, project, permit] = await Promise.all(
+    ["jev-provider", "gateway-master", "decision-ingress", "desk-ingress", "project", "permit"].map(name => readCredential(dir, name)),
+  );
+  if (permit !== "enable-jev-decisions-v1" || !/^[A-Za-z0-9_-]{24,256}$/.test(provider) ||
+      ![master, decision, desk].every(value => key.test(value)) ||
+      new Set([provider, master, decision, desk]).size !== 4 || normalizeSlug(project) !== project) throw failure();
+  return { provider, master, decision, desk, project };
+}
+
+function config(state, adapter) {
+  return {
+    server: { port: String(publicPort), master_key: "${GOMODEL_MASTER_KEY}", auth_verify_enabled: true,
+      user_path_header: "X-GoModel-User-Path", realtime_enabled: false, enable_passthrough_routes: false },
+    offline: true, resilience: { retry: { max_retries: 0 }, circuit_breaker: { enabled: false } },
+    storage: { type: "sqlite", sqlite: { path: join(state, "gomodel.sqlite") } },
+    logging: { log_headers: false, log_bodies: false }, usage: { enabled: true, flush_interval: 1 },
+    tagging: { headers: [{ header: "X-GoModel-Labels", delimiter: ",", do_not_pass: true }] },
+    providers: { "opencode-decisions": { type: "jev", base_url: adapter, api_key: "${DECISION_API_KEY}",
+      models: [target], models_mode: "allowlist", billable: false } },
+    virtual_models: [{ source: VIRTUAL_MODELS.decision, target: "opencode-decisions/" + target }],
+  };
+}
+
+function acceptsSystemOne(body) {
+  if (!body || Object.keys(body).length !== 3 || body.model !== target ||
+      typeof body.state !== "string" || !body.state.trim() || !body.questions ||
+      typeof body.questions !== "object" || Array.isArray(body.questions)) return false;
+  const entries = Object.entries(body.questions);
+  if (entries.length !== 1) return false;
+  const [[name, question]] = entries;
+  return /^[a-z][a-z0-9_]{0,31}$/.test(name) && question && Object.keys(question).length === 2 &&
+    question.type === "noul" && typeof question.instructions === "string" && !!question.instructions.trim();
+}
+
+async function gateway(path, token, { body, headers } = {}, timeout = 3000) {
+  const response = await openLoopback(GOMODEL_URL + path, {
+    method: body ? "POST" : "GET", headers: { ...headers, Authorization: "Bearer " + token,
+      ...(body && { "Content-Type": "application/json" }) }, body,
+    idleMs: timeout, signal: AbortSignal.timeout(timeout),
+  });
+  return { status: response.statusCode, body: await readFixtureJson(response) };
+}
+
+async function runWorker(state, binary, project) {
+  if (process.pid !== 1 || typeof process.send !== "function" || !process.connected) throw failure();
+  const master = await process.stdin.toArray().then(parts => Buffer.concat(parts).toString());
+  if (!key.test(master)) throw failure();
+  const placeholder = randomBytes(32).toString("hex");
+  execFileSync("/usr/bin/ip", ["link", "set", "lo", "up"], { stdio: "ignore" });
+  let keys;
+  const peer = createQualificationPeer(process, (operation, input) => {
+    if (keys && operation === "decide") return gateway(decisionsRoute, keys.decision, input, 36_000);
+    if (keys && operation === "usage") return gateway("/v1/usage", keys.desk);
+    return { status: 403, body: null };
+  }, undefined, 38_000);
+  const adapter = createServer({ requestTimeout: 10_000 }, (req, res) => {
+    void (async () => {
+      if (req.method !== "POST" || req.url !== systemOneRoute ||
+          req.headersDistinct.authorization?.length !== 1 || req.headers.authorization !== "Bearer " + placeholder ||
+          req.headers["content-type"]?.split(";")[0] !== "application/json" ||
+          req.headers["x-gomodel-user-path"] || req.headers["x-gomodel-labels"]) return json(res, 403, {});
+      const body = await readFixtureJson(req);
+      const result = await peer.call("system-one", body);
+      json(res, result.status, result.body);
+    })().catch(() => { if (!res.headersSent && !res.destroyed) json(res, 502, {}); });
+  });
+  const port = await listen(adapter, 0);
+  const configPath = join(state, "config.yaml");
+  await writeFile(configPath + ".next", JSON.stringify(config(state, "http://127.0.0.1:" + port)), { flag: "wx", mode: 0o600 });
+  await rename(configPath + ".next", configPath);
+  const backend = spawn(binary, [], { cwd: state, stdio: "ignore", env: {
+    ...restrictedEnv, HOME: state, TMPDIR: state, GOMODEL_OFFLINE: "true",
+    GOMODEL_MASTER_KEY: master, DECISION_API_KEY: placeholder,
+  } });
+  backend.on("error", () => process.exit(1));
+  let stopping = false;
+  backend.on("exit", (code, signal) => process.exit(stopping && code === 0 && !signal ? 0 : 1));
+  process.once("disconnect", () => {
+    stopping = true;
+    adapter.close();
+    backend.kill("SIGTERM");
+    // Stay alive until GoModel flushes and exits. The host owns forced teardown.
+  });
+  const deadline = performance.now() + 8000;
+  while (true) {
+    const result = await gateway("/v1/auth/verify", master).catch(() => null);
+    if (result?.status === 200 && result.body?.method === "master_key") break;
+    if (performance.now() >= deadline) throw failure();
+    await pause(100);
+  }
+  keys = await bootstrapDecisionKeys(GOMODEL_URL, master, state, project);
+  const denied = await gateway(decisionsRoute, keys.desk, { body: {
+    model: VIRTUAL_MODELS.decision, input: "Authorization check.",
+    questions: [{ name: "allowed", type: "predicate", instructions: "Is this allowed?" }],
+  } });
+  if (denied.status !== 400 || denied.body?.error?.code !== "model_access_denied" ||
+      (await gateway("/admin/usage/summary", keys.desk)).status !== 403 ||
+      (await gateway("/v1/usage", keys.desk)).body?.user_path !== "/projects/" + project) throw failure();
+  process.send({ type: "ready" });
+}
+
+export async function startProduction({ binary, state, credentials, port = publicPort, upstream }) {
+  const root = await realpath(state);
+  const stateInfo = await stat(root);
+  if (!stateInfo.isDirectory() || stateInfo.uid !== process.getuid() || (stateInfo.mode & 0o7777) !== 0o700) throw failure();
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(binary)) hash.update(chunk);
+  if (hash.digest("hex") !== binarySha) throw failure();
+  let privateWorker, handler, active = 0, stopping;
+  const server = createServer({ requestTimeout: 10_000, headersTimeout: 5000 }, (req, res) => {
+    if (!handler || active >= 8) return json(res, 503, { error: "gateway unavailable" });
+    active++;
+    void handler(req, res).finally(() => active--);
+  });
+  const stop = () => stopping ??= (async () => {
+    const closed = new Promise(resolve => server.close(resolve));
+    server.closeAllConnections();
+    let graceful = true;
+    if (privateWorker?.pid) {
+      try {
+        const forced = await stopQualification(privateWorker, { graceMs });
+        graceful = !forced && privateWorker.exitCode === 0;
+      } catch {
+        throw new UnconfirmedTeardown("GoModel namespace exit unconfirmed");
+      }
+    }
+    await closed;
+    return graceful;
+  })();
+  try {
+    const selectedPort = await listen(server, port);
+    privateWorker = startQualification(["--fork", process.execPath, script, "private-worker", root, binary, credentials.project],
+      { env: restrictedEnv, stdio: ["pipe", "ignore", "ignore", "ipc"] });
+    privateWorker.stdin.on("error", () => {});
+    const exited = once(privateWorker, "exit");
+    const ready = once(privateWorker, "message", { signal: AbortSignal.timeout(45_000) });
+    privateWorker.stdin.end(Buffer.from(credentials.master));
+    const peer = createQualificationPeer(privateWorker, async (operation, body) => {
+      if (!handler || operation !== "system-one" || !acceptsSystemOne(body)) return { status: 403, body: null };
+      const result = await upstream("POST", systemOneRoute, body, AbortSignal.timeout(30_000));
+      return { status: 200, body: await readFixtureJson(result.body) };
+    }, undefined, 38_000);
+    if ((await Promise.race([ready, exited]))[0]?.type !== "ready") throw failure();
+    handler = createGoModelBoundary({
+      attribution: { project: credentials.project }, deskProject: credentials.project, deskToken: credentials.desk,
+      readUsage: () => peer.call("usage"),
+      decision: { token: credentials.decision, invoke: input => peer.call("decide", input) },
+    });
+    void exited.then(() => { handler = undefined; });
+    return { port: selectedPort, stop, exited };
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
+function smokeUpstream() {
+  let contents;
+  try {
+    const meta = fstatSync(3);
+    if (!meta.isFile() || meta.nlink !== 1 || meta.size < 1 || meta.size > 257 || (meta.mode & 0o7077) !== 0) throw failure();
+    contents = Buffer.alloc(meta.size);
+    if (readSync(3, contents, 0, contents.length, 0) !== contents.length) throw failure();
+    return createSystemOneEgress(contents.toString().replace(/\n$/, ""));
+  } finally {
+    contents?.fill(0);
+    closeSync(3);
+  }
+}
+
+export async function runDisposableSmoke(scratch, start, exercise) {
+  const state = await mkdtemp(join(scratch, "jev-smoke-"));
+  let service;
+  let retain = false;
+  try {
+    service = await start(state);
+    return await exercise(service);
+  } catch (error) {
+    retain = error instanceof UnconfirmedTeardown;
+    throw error;
+  } finally {
+    if (!retain) {
+      // An exception from stop means teardown is unconfirmed. Keep the state.
+      const graceful = service ? await service.stop() : true;
+      await rm(state, { recursive: true });
+      if (!graceful) throw failure();
+    }
+  }
+}
+
+async function smoke(binary, scratch) {
+  if (!isAbsolute(binary) || !isAbsolute(scratch) || process.getuid() === 0) throw failure();
+  const upstream = smokeUpstream();
+  const token = () => randomBytes(32).toString("hex");
+  const credentials = { master: token(), desk: token(), decision: token(), project: "isolated-smoke" };
+  const status = await runDisposableSmoke(scratch,
+    state => startProduction({ binary, state, credentials, port: 0, upstream }), async service => {
+    const response = await openLoopback("http://127.0.0.1:" + service.port + decisionsRoute, {
+      method: "POST", idleMs: 40_000, signal: AbortSignal.timeout(42_000),
+      headers: { Authorization: "Bearer " + credentials.decision, "Content-Type": "application/json" },
+      body: { model: VIRTUAL_MODELS.decision, input: "The sky is blue.",
+        questions: [{ name: "color", type: "predicate", instructions: "Does the sentence say the sky is blue?" }] },
+    });
+    await readFixtureJson(response);
+    return response.statusCode;
+  });
+  const accepted = status === 200;
+  console.log(JSON.stringify({ path: systemOneUpstreamPath, model: target, status, accepted, teardown: true }));
+  if (!accepted) process.exitCode = 1;
+}
+
+async function main() {
+  process.umask(0o077);
+  if (process.argv[2] === "private-worker" && process.argv.length === 6) {
+    try { await runWorker(...process.argv.slice(3)); }
+    catch { process.exit(1); } // PID 1 exit also tears down the backend.
+    return;
+  }
+  if (process.argv[2] === "--smoke-fd3" && process.argv.length === 5) return smoke(...process.argv.slice(3));
+  if (process.argv.length !== 3 || process.argv[2] !== "--serve") throw failure();
+  const credentials = await loadProductionCredentials(process.env.CREDENTIALS_DIRECTORY);
+  const binary = "/opt/t3shepherd-gomodel/gomodel";
+  const info = await stat(binary);
+  if (await realpath(binary) !== binary || !info.isFile() || info.uid !== 0 || (info.mode & 0o6022) !== 0) throw failure();
+  const service = await startProduction({ binary,
+    state: "/var/lib/t3shepherd-gomodel", credentials, upstream: createSystemOneEgress(credentials.provider) });
+  console.log("GoModel ready: loopback Decisions and scoped Desk usage");
+  let requested = false;
+  const stop = () => {
+    requested = true;
+    void service.stop().catch(() => { process.exitCode = 1; });
+  };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  await service.exited;
+  if (!await service.stop() || !requested) process.exitCode = 1;
+}
+
+if (process.argv[1] && await realpath(process.argv[1]).catch(() => "") === script) {
+  try { await main(); }
+  catch {
+    console.error("GoModel startup or shutdown refused; inspect provisioning and private issuance intent.");
+    process.exitCode = 1;
+  }
+}

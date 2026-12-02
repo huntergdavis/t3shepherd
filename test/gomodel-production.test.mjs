@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { chmod, open, readFile, readdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { spawn, execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { Readable } from "node:stream";
+import { requestLoopbackJson } from "../scripts/gomodel-qualification-runtime.mjs";
+import { loadProductionCredentials, privateServiceAcl, runDisposableSmoke, startProduction } from "../scripts/gomodel-production.mjs";
+
+const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
+const decision = "synthetic-decision-ingress-token";
+const desk = "synthetic-desk-ingress-token";
+const master = "synthetic-master-key-for-tests";
+const provider = "synthetic-provider-key-for-tests";
+
+async function scratch(t) {
+  const dir = await mkdtemp(join(tmpdir(), "production-boundary-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("production credentials are explicit, distinct and private", async t => {
+  const dir = await scratch(t);
+  const values = { permit: "enable-jev-decisions-v1", project: "fixture-alpha", "jev-provider": provider,
+    "gateway-master": master, "decision-ingress": decision, "desk-ingress": desk };
+  await assert.rejects(loadProductionCredentials(dir));
+  for (const [name, value] of Object.entries(values)) await writeFile(join(dir, name), value + "\n", { mode: 0o600 });
+  if (process.getuid() === 0) return assert.rejects(loadProductionCredentials(dir));
+  assert.deepEqual(await loadProductionCredentials(dir), { provider, master, decision, desk, project: "fixture-alpha" });
+  await chmod(join(dir, "desk-ingress"), 0o640);
+  await assert.rejects(loadProductionCredentials(dir));
+  await chmod(join(dir, "desk-ingress"), 0o600);
+  await writeFile(join(dir, "desk-ingress"), decision);
+  await assert.rejects(loadProductionCredentials(dir));
+});
+
+test("pinned private gateway boots, reuses scoped keys, and exposes only approved loopback operations",
+  { skip: !binary, timeout: 45_000 }, async t => {
+    const state = await scratch(t);
+    let requests = 0;
+    const bootstrap = (project = "fixture-alpha") => startProduction({
+      binary, state, port: 0, credentials: { master, decision, desk, project },
+      async upstream(method, path, body) {
+        requests++;
+        assert.equal(method, "POST");
+        assert.equal(path, "/v1/systemone");
+        assert.deepEqual(body, { model: "gpt-6-luna-decision", state: "Fixture input.",
+          questions: { urgent: { type: "noul", instructions: "Is this urgent?" } } });
+        return { body: Readable.from([Buffer.from(JSON.stringify({
+          model: "gpt-6-luna-decision", usage: { input_tokens: 2, output_tokens: 1 },
+          answers: { urgent: { type: "noul", noul: 0.75 } },
+        }))]) };
+      },
+    });
+    const first = await bootstrap();
+    try {
+      const origin = "http://127.0.0.1:" + first.port;
+      const body = { model: "shepherd/decision", input: "Fixture input.",
+        questions: [{ name: "urgent", type: "predicate", instructions: "Is this urgent?" }] };
+      const call = (path, token, payload) => requestLoopbackJson(origin + path, {
+        method: payload ? "POST" : "GET", headers: { Authorization: "Bearer " + token,
+          "Content-Type": "application/json", "X-GoModel-User-Path": "/projects/other" }, body: payload,
+      });
+      assert.equal((await call("/admin/auth-keys", master)).status, 403);
+      assert.equal((await call("/v1/usage", decision)).status, 403);
+      assert.equal((await call("/v1/chat/completions", decision, body)).status, 403);
+      assert.equal((await call("/v1/decisions", desk, body)).status, 403);
+      assert.equal(requests, 0);
+      const result = await call("/v1/decisions", decision, body);
+      assert.equal(result.status, 200);
+      assert.deepEqual(result.body.answers, [{ name: "urgent", type: "predicate", probability: 0.75 }]);
+      assert.equal(requests, 1);
+
+    } finally {
+      assert.equal(await first.stop(), true);
+    }
+    const keyFile = join(state, "keys", "decision-router.key");
+    const before = await readFile(keyFile, "utf8");
+    const second = await bootstrap();
+    try {
+      const usage = await requestLoopbackJson("http://127.0.0.1:" + second.port + "/usage",
+        { headers: { Authorization: "Bearer " + desk } });
+      assert.deepEqual(usage, { status: 200, body: { scope: "/projects/fixture-alpha", requests: 1 } });
+    } finally {
+      assert.equal(await second.stop(), true);
+    }
+    assert.ok((await readFile(keyFile, "utf8")) === before);
+    await assert.rejects(bootstrap("fixture-beta"));
+    assert.equal(requests, 1);
+  });
+
+test("systemd credential group-class bit permits only the named service reader", async t => {
+  const dir = await scratch(t);
+  const path = join(dir, "credential");
+  const uid = process.getuid() || 1000;
+  await writeFile(path, "synthetic", { mode: 0o400 });
+  const set = spec => execFileSync("/usr/bin/setfacl", ["-m", spec, "--", path]);
+  const file = await open(path);
+  t.after(() => file.close());
+  const acl = () => execFileSync("/usr/bin/getfacl", ["-cpn", "--", `/proc/${process.pid}/fd/${file.fd}`], { encoding: "utf8" });
+  set(`u:${uid}:r--,g::---`);
+  assert.equal((await file.stat()).mode & 0o777, 0o440);
+  assert.equal(privateServiceAcl(acl(), uid), true);
+  assert.equal(privateServiceAcl(acl(), uid + 1), false);
+  set("g::r--");
+  assert.equal((await file.stat()).mode & 0o777, 0o440);
+  assert.equal(privateServiceAcl(acl(), uid), false);
+  set(`g::---,u:${uid + 1}:r--`);
+  assert.equal(privateServiceAcl(acl(), uid), false);
+});
+
+test("disposable smoke keeps its state if teardown fails", async t => {
+  const dir = await scratch(t);
+  await assert.rejects(runDisposableSmoke(dir, async () => ({
+    async stop() { throw new Error("injected unconfirmed exit"); },
+  }), async () => { throw new Error("injected exercise failure"); }), /unconfirmed exit/);
+  assert.equal((await readdir(dir)).length, 1);
+});
+
+test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans pinned and refused runs",
+  { skip: !binary || process.getuid() === 0, timeout: 40_000 }, async t => {
+    const dir = await scratch(t);
+    const state = await mkdtemp(join(dir, "state-"));
+    const credential = join(dir, "credential");
+    const wrongBinary = join(dir, "wrong-binary");
+    const marker = join(dir, "calls");
+    const script = fileURLToPath(new URL("../scripts/gomodel-production.mjs", import.meta.url));
+    await writeFile(credential, provider + "\n", { mode: 0o600 });
+    await writeFile(wrongBinary, "wrong digest");
+    const relay = `
+      import { appendFile } from "node:fs/promises";
+      import { Readable } from "node:stream";
+      export const systemOneRoute = "/v1/systemone";
+      export const systemOneUpstreamPath = "/zen/go/v1/systemone";
+      export function createSystemOneEgress(credential) {
+        if (credential !== ${JSON.stringify(provider)}) throw Error("incorrect FD");
+        return async (method, path, body) => {
+          if (method !== "POST" || path !== systemOneRoute || body.model !== "gpt-6-luna-decision") throw Error("incorrect route");
+          await appendFile(${JSON.stringify(marker)}, "call\\n");
+          if (process.env.FIXTURE_UPSTREAM_REFUSES) throw Error("synthetic refusal");
+          return { body: Readable.from([Buffer.from(JSON.stringify({ model: body.model,
+            answers: { color: { type: "noul", noul: 0.8 } } }))]) };
+        };
+      }`;
+    const loader = `export async function resolve(specifier, context, next) {
+      if (specifier === "../lib/gomodel-egress-relay.mjs" && context.parentURL.endsWith("/gomodel-production.mjs"))
+        return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(relay))}, shortCircuit: true };
+      return next(specifier, context);
+    }`;
+    const preload = 'import { register } from "node:module"; register(' +
+      JSON.stringify("data:text/javascript," + encodeURIComponent(loader)) + ");";
+    // Only the smoke parent's provider adapter import is replaced. The
+    // production worker, boundary, and pinned GoModel run as-is.
+    const run = async (path, refuse = false) => {
+      const fd = await open(credential);
+      const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload),
+        script, "--smoke-fd3", path, state], { stdio: ["ignore", "pipe", "pipe", fd.fd],
+        env: { PATH: "/usr/bin:/bin", ...(refuse && { FIXTURE_UPSTREAM_REFUSES: "1" }) } });
+      await fd.close();
+      let stdout = "", stderr = "";
+      child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
+      child.stderr.setEncoding("utf8").on("data", chunk => stderr += chunk);
+      const [status] = await once(child, "close");
+      assert.deepEqual(await readdir(state), []);
+      assert.ok(!(stdout + stderr).includes(provider));
+      return { status, stdout, stderr };
+    };
+    const blocked = { status: 1, stdout: "",
+      stderr: "GoModel startup or shutdown refused; inspect provisioning and private issuance intent.\n" };
+    assert.deepEqual(await run(wrongBinary), blocked);
+    assert.ok(!(await readdir(dir)).includes("calls"));
+    await chmod(credential, 0o640);
+    assert.deepEqual(await run(binary), blocked);
+    assert.ok(!(await readdir(dir)).includes("calls"));
+    await chmod(credential, 0o600);
+    const evidence = (status, accepted) => JSON.stringify({
+      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", status, accepted, teardown: true,
+    }) + "\n";
+    assert.deepEqual(await run(binary), { status: 0, stdout: evidence(200, true), stderr: "" });
+    assert.equal(await readFile(marker, "utf8"), "call\n");
+    assert.deepEqual(await run(binary, true), { status: 1, stdout: evidence(502, false), stderr: "" });
+    assert.equal(await readFile(marker, "utf8"), "call\ncall\n");
+  });
