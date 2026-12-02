@@ -1,0 +1,9 @@
+[Unit]
+Description=GoModel Codex credential monitor (staged)
+# A reviewed operator-only integration must replace this staged unit.
+ConditionPathExists=!/
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/false
