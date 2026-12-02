@@ -1,0 +1,29 @@
+# System unit. Provision only through the reviewed rollout in docs/gomodel-boundary.md.
+[Unit]
+Description=t3shepherd Jev Decisions and project usage gateway
+After=network-online.target
+Wants=network-online.target
+AssertPathExists=/etc/t3shepherd/gomodel/permit
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=t3shepherd-gomodel
+StateDirectory=t3shepherd-gomodel
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+LoadCredential=permit:/etc/t3shepherd/gomodel/permit
+LoadCredential=project:/etc/t3shepherd/gomodel/project
+LoadCredential=jev-provider:/etc/t3shepherd/gomodel/jev-provider
+LoadCredential=gateway-master:/etc/t3shepherd/gomodel/gateway-master
+LoadCredential=decision-ingress:/etc/t3shepherd/gomodel/decision-ingress
+LoadCredential=desk-ingress:/etc/t3shepherd/gomodel/desk-ingress
+UnsetEnvironment=NODE_OPTIONS NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED HTTP_PROXY HTTPS_PROXY ALL_PROXY
+ExecStart=/usr/bin/node /opt/t3shepherd-gomodel/scripts/gomodel-production.mjs --serve
+KillMode=control-group
+TimeoutStopSec=12

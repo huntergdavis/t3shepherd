@@ -10,7 +10,7 @@ import { request } from "node:http";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildLabels, resolveGoModelUrls, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { buildLabels, normalizeSlug, resolveGoModelUrls, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 
 const specs = [
   { name: "claude-agent", provider: "claudeAgent", models: ["anthropic/"], passthrough: true },
@@ -161,6 +161,7 @@ function descriptor(spec) {
     name: spec.name,
     ...(spec.provider ? { labels: buildLabels({ provider: spec.provider }) } : {}),
     allowed_models: spec.models,
+    ...(spec.userPath && { user_path: spec.userPath }),
     dashboard_access: false,
     passthrough_access: spec.passthrough,
     // An explicit "/" would overwrite the shim's X-GoModel-User-Path.
@@ -174,7 +175,7 @@ function sameList(actual, expected) {
 function checkRow(row, desired) {
   requireCondition(row && typeof row.id === "string" && row.id.length > 0 &&
     row.name === desired.name && row.enabled === true && row.active === true &&
-    (row.user_path === undefined || row.user_path === "") &&
+    (row.user_path || undefined) === desired.user_path &&
     (row.dashboard_access === undefined || row.dashboard_access === false) &&
     row.passthrough_access === desired.passthrough_access &&
     row.expires_at === undefined && row.deactivated_at === undefined &&
@@ -182,20 +183,20 @@ function checkRow(row, desired) {
     sameList(row.allowed_models, desired.allowed_models), "A GoModel managed key conflicts with the configured scope.");
 }
 
-async function verifyManaged(call, value, id) {
+async function verifyManaged(call, value, id, scope) {
   const verified = await call("/v1/auth/verify", value);
   requireCondition(verified?.valid === true && verified.method === "api_key" && verified.key_id === id &&
-    (verified.user_path === undefined || verified.user_path === ""), "Local key failed GoModel identity verification.");
+    (verified.user_path || undefined) === scope, "Local key failed GoModel identity verification.");
 }
 
-async function preflight(dir, call, rows) {
+async function preflight(dir, call, rows, selected) {
   requireCondition(Array.isArray(rows) && rows.every(row => row && typeof row.name === "string"),
     "Malformed GoModel key list.");
   requireCondition(!rows.some(row => row.name.toLowerCase() === "desk-reader") &&
     await readPrivate(join(dir, "desk-reader.key")) === undefined,
   "Unexpected Desk reader key. The pinned gateway cannot grant global read-only dashboard access.");
   const entries = [];
-  for (const spec of specs) {
+  for (const spec of selected) {
     const desired = descriptor(spec);
     const path = join(dir, spec.name + ".key");
     const pending = join(dir, "." + spec.name + ".pending");
@@ -208,7 +209,7 @@ async function preflight(dir, call, rows) {
       const token = local.replace(/\n$/, "");
       requireCondition(local === token + "\n" && isBearer(token), "Invalid local GoModel key file.");
       checkRow(matches[0], desired);
-      await verifyManaged(call, token, matches[0].id);
+      await verifyManaged(call, token, matches[0].id, desired.user_path);
     } else {
       requireCondition(matches.length === 0 && marker === undefined,
         "GoModel key has no verified local token or has a pending issuance. Reconcile it before retrying.");
@@ -218,7 +219,7 @@ async function preflight(dir, call, rows) {
   return entries;
 }
 
-async function bootstrap(call, master, dir) {
+async function bootstrap(call, master, dir, selected = specs) {
   const lock = join(dir, ".bootstrap-lock");
   try { await mkdir(lock, { mode: 0o700 }); }
   catch { throw new Refusal("Cannot acquire GoModel bootstrap lock. Check for an active or interrupted bootstrap."); }
@@ -226,7 +227,12 @@ async function bootstrap(call, master, dir) {
     const identity = await call("/v1/auth/verify", master);
     requireCondition(identity?.valid === true && identity.method === "master_key" && !identity.user_path,
       "A verified gateway master key is required.");
-    const entries = await preflight(dir, call, await call("/admin/auth-keys", master));
+    const rows = await call("/admin/auth-keys", master);
+    if (selected !== specs) {
+      requireCondition(Array.isArray(rows) && rows.every(row => selected.some(spec => spec.name === row?.name)),
+        "Unexpected managed key in the dedicated GoModel database.");
+    }
+    const entries = await preflight(dir, call, rows, selected);
     for (const entry of entries) {
       if (!entry.existing) {
         await writePrivate(entry.pending, intent);
@@ -234,7 +240,7 @@ async function bootstrap(call, master, dir) {
         const issued = await call("/admin/auth-keys", master, entry.desired);
         checkRow(issued, entry.desired);
         requireCondition(isBearer(issued.value), "GoModel did not return a usable token.");
-        await verifyManaged(call, issued.value, issued.id);
+        await verifyManaged(call, issued.value, issued.id, entry.desired.user_path);
         await storeKey(dir, entry.path, issued.value);
       }
       if (!entry.existing || entry.marker !== undefined) {
@@ -245,6 +251,19 @@ async function bootstrap(call, master, dir) {
   } finally {
     await rmdir(lock);
   }
+}
+
+// Runs only inside the private gateway worker. No managed credential leaves it.
+export async function bootstrapDecisionKeys(origin, master, state, project) {
+  const dir = await directory(join(state, "keys"), true);
+  const decision = { name: "decision-router", models: [VIRTUAL_MODELS.decision], passthrough: false };
+  const desk = { name: "project-usage", models: ["desk-usage-only"], passthrough: false,
+    userPath: "/projects/" + normalizeSlug(project) };
+  await bootstrap(gateway(origin), master, dir, [decision, desk]);
+  return {
+    decision: (await readPrivate(join(dir, decision.name + ".key"))).trimEnd(),
+    desk: (await readPrivate(join(dir, desk.name + ".key"))).trimEnd(),
+  };
 }
 
 // Exercised by disposable fixtures. The production CLI never calls this.

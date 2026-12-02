@@ -15,7 +15,7 @@ export async function readFixtureJson(stream) {
   return JSON.parse(Buffer.concat(parts).toString());
 }
 
-export function openLoopback(url, { method = "GET", headers, body, ca, signal } = {}) {
+export function openLoopback(url, { method = "GET", headers, body, ca, signal, idleMs = 3200 } = {}) {
   const target = new URL(url);
   if (target.hostname !== "127.0.0.1" || !target.port || target.username || target.password ||
       !["http:", "https:"].includes(target.protocol)) {
@@ -28,7 +28,7 @@ export function openLoopback(url, { method = "GET", headers, body, ca, signal } 
       res.once("close", () => agent.destroy());
       resolve(res);
     });
-    req.setTimeout(3200, () => req.destroy(new Error("Fixture loopback stalled")));
+    req.setTimeout(idleMs, () => req.destroy(new Error("Fixture loopback stalled")));
     req.once("error", error => { agent.destroy(); reject(error); });
     req.end(body === undefined ? undefined : JSON.stringify(body));
   });

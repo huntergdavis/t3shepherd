@@ -1,6 +1,6 @@
 // One pull at a time per stream keeps the inherited IPC bounded by the
 // downstream reader. Neither HTTP listener can name arbitrary IPC operations.
-export function createQualificationPeer(channel, dispatch, openStream) {
+export function createQualificationPeer(channel, dispatch, openStream, timeoutMs = 5000) {
   let sequence = 0;
   const pending = new Map();
   const streams = new Map();
@@ -72,7 +72,7 @@ export function createQualificationPeer(channel, dispatch, openStream) {
         if (result === undefined) reject(new Error("Private relay unavailable"));
         else resolve(result);
       };
-      const timer = setTimeout(() => finish(undefined), 5000);
+      const timer = setTimeout(() => finish(undefined), timeoutMs);
       pending.set(id, finish);
       send({ type: "call", id, op, input });
     });
