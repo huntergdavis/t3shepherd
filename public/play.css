@@ -1,9 +1,61 @@
 :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #18191d; color: #fff; }
 body { margin: 0; }
-header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .75rem; }
-header p { margin: 0; min-width: 12ch; }
-button, header > a { min-height: 2rem; font: inherit; }
-main { display: grid; place-items: center; background: #000; }
+header { position: relative; z-index: 1; padding: .25rem .5rem; background: #101735; }
+#play-menu {
+  position: relative;
+  width: max-content;
+  font: .875rem ui-monospace, Consolas, monospace;
+  color: #f2f1ff;
+}
+#play-menu > summary {
+  display: flex;
+  align-items: center;
+  gap: .625rem;
+  min-block-size: 1.75rem;
+  padding-inline: .625rem;
+  list-style: none;
+  border: 1px solid #7482c3;
+  background: #202b60;
+  color: #ffe08b;
+  cursor: pointer;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+#play-menu > summary::-webkit-details-marker { display: none; }
+#play-menu > summary::after {
+  content: "";
+  border: .3em solid transparent;
+  border-block-end: 0;
+  border-block-start-color: currentColor;
+}
+#play-menu[open] > summary::after { transform: rotate(180deg); }
+.play-menu-body {
+  position: absolute;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  box-sizing: border-box;
+  inline-size: min(24rem, calc(100vw - 1rem));
+  max-block-size: min(14rem, max(2.5rem, calc(100vh - 4.5rem)));
+  overflow: auto;
+  padding: .625rem;
+  border: 3px double #a5b2f7;
+  background: #202b60;
+  box-shadow: 3px 3px #000;
+}
+.play-menu-actions { display: flex; flex-wrap: wrap; gap: .375rem; }
+.play-menu-actions > button {
+  min-block-size: 1.875rem;
+  padding-inline: .5rem;
+  border: 1px solid #a5b2f7;
+  background: #141c3d;
+  color: inherit;
+  font: inherit;
+}
+.play-menu-actions > button:enabled:hover { color: #ffe08b; background: #26326c; }
+.play-menu-actions > button:disabled { opacity: .55; }
+.play-menu-body > p { margin: .5rem 0 0; }
+.play-menu-body > p:empty { display: none; }
+main { display: grid; place-items: center; isolation: isolate; background: #000; }
 #game { width: min(100%, 960px); height: min(75vh, 720px); min-height: 12rem; position: relative; }
 :focus-visible { outline: 2px solid #9bd6ff; outline-offset: 2px; }
 #game .save-buttons { display: none; }

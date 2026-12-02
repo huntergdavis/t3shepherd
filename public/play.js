@@ -3,6 +3,8 @@ import { installGameKeyboard, isGameTarget } from "./play-keyboard.js";
 import { readQuickLoad } from "./play-restore.js";
 
 const identity = document.querySelector('meta[name="play-identity"]').content;
+const menu = document.querySelector("#play-menu");
+const menuToggle = menu.querySelector("summary");
 const save = document.querySelector("#save");
 const load = document.querySelector("#load");
 const game = document.querySelector("#game");
@@ -24,7 +26,10 @@ let version, client, config, busy = false, booting = false, restoreWorker, port,
 let disarmed = document.hidden, stopAssist = () => {}, releaseAssistKey = () => {};
 const gameFocused = () => document.hasFocus() && isGameTarget(game, document.activeElement);
 
-const focusGame = () => game.focus({ preventScroll: true });
+const focusGame = () => {
+  menu.open = false;
+  game.focus({ preventScroll: true });
+};
 function controls() {
   save.disabled = !client || version === undefined || busy || booting;
   load.disabled = !client || busy || booting;
@@ -35,7 +40,6 @@ function disarm() {
   stopAssist();
   releaseAssistKey();
 }
-document.querySelector("#focus").addEventListener("click", focusGame);
 window.addEventListener("keydown", event => {
   if (event.isTrusted && isGameTarget(game, event.target)) disarm();
 }, true);
@@ -43,13 +47,24 @@ game.addEventListener("focusout", event => {
   if (isGameTarget(game, event.target) && !isGameTarget(game, event.relatedTarget)) disarm();
 });
 game.addEventListener("pointerdown", event => {
-  if (!event.isTrusted || event.target !== game.querySelector("canvas")) return;
-  disarm();
-  focusGame();
+  // Clicking the canvas can be how the player gives the game focus.
+  if (event.isTrusted && isGameTarget(game, event.target)) focusGame();
 });
 window.addEventListener("blur", disarm);
 window.addEventListener("pagehide", () => { disarm(); restoreWorker?.(); });
 document.addEventListener("visibilitychange", () => { if (document.hidden) disarm(); });
+game.addEventListener("focusin", event => {
+  if (isGameTarget(game, event.target)) menu.open = false;
+});
+menuToggle.addEventListener("click", event => {
+  if (event.isTrusted) menuToggle.focus({ preventScroll: true });
+});
+menu.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || !menu.open) return;
+  event.preventDefault();
+  menu.open = false;
+  menuToggle.focus({ preventScroll: true });
+});
 const releaseKeys = installGameKeyboard(game, () => client, () => Boolean(client && !busy && !booting));
 
 async function validArchive(archive) {
@@ -69,13 +84,13 @@ async function operation(work) {
   if (!client || busy || booting) return;
   busy = true;
   releaseKeys();
+  if (menu.open) menuToggle.focus({ preventScroll: true });
   controls();
   try { await work(); }
   catch (error) { status.textContent = error.message || "Play operation failed."; }
   finally {
     busy = false;
     controls();
-    focusGame();
   }
 }
 
@@ -153,6 +168,10 @@ function beginAssist(worker) {
     if (event.data.id === seq) pending?.(event.data);
   }, { capture: true, signal: messages.signal });
   const wallTimer = setTimeout(() => stop("unavailable"), 240_000);
+  const showPrompt = () => {
+    assist.textContent = gameFocused() ? "Codeword prompt found. Checking live input…" :
+      "Codeword prompt found. Click the game to enter it.";
+  };
   assist.textContent = "Watching for the codeword prompt…";
   stop = armCodewordAssist({
     read: () => new Promise(resolve => {
@@ -165,7 +184,7 @@ function beginAssist(worker) {
       };
       worker.postMessage({ name: "desk-play-sample", id });
     }),
-    canPress: () => !busy && !document.hidden && !disarmed && gameFocused(),
+    canPress: () => !busy && !menu.open && !document.hidden && !disarmed && gameFocused(),
     press: key => new Promise(resolve => {
       client.sendKeyEvent(key, true);
       const timer = setTimeout(() => releaseAssistKey(), 32);
@@ -177,14 +196,8 @@ function beginAssist(worker) {
       };
     }),
     onPrompt() {
-      if (gameFocused()) {
-        assist.textContent = "Codeword prompt found. Checking live input…";
-      } else {
-        assist.textContent = "Codeword prompt found. Use Focus game to enter it.";
-        game.addEventListener("focus", () => {
-          if (!disarmed) assist.textContent = "Codeword prompt found. Checking live input…";
-        }, {once:true, signal:messages.signal});
-      }
+      showPrompt();
+      game.addEventListener("focusin", showPrompt, {signal:messages.signal});
     },
     onStop(outcome) {
       disarmed = true;
