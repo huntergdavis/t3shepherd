@@ -224,12 +224,42 @@ test("CLI requires explicit private input and writes an atomic 0600 status with 
   assert.equal((await status()).error, "auth_unreadable");
   await writeFile(source, auth);
   assert.equal(run("--auth-file", source, "--status-dir", join(dir, masterKey)).status, 1);
+
+  const statusParent = join(dir, "selected");
+  const safe = join(statusParent, "safe");
+  const safeAlias = join(dir, "safe-status-link");
+  await mkdir(statusParent, { mode: 0o700 });
+  await mkdir(safe, { mode: 0o700 });
+  await symlink(safe, safeAlias);
+  const selected = statusDir => run("--auth-file", source, "--status-dir", statusDir);
+  assert.equal(selected(safeAlias).status, 0);
+  const safeOutput = join(safe, statusFilename);
+  const safeInfo = await lstat(safeOutput);
+  assert.equal(safeInfo.isFile(), true);
+  assert.equal(safeInfo.mode & 0o777, 0o600);
+  noLeaks(await readFile(safeOutput, "utf8"), token, masterKey);
+  assert.deepEqual(await readdir(safe), [statusFilename]);
+
+  function assertWriteFailure(destination) {
+    const failure = selected(destination);
+    assert.equal(failure.status, 1);
+    assert.equal(failure.stderr, "gomodel-codex-sync: status_write_failed\n");
+  }
   const unwritable = join(dir, "unsafe-status-directory");
+  const unsafeAlias = join(dir, "unsafe-status-link");
   await mkdir(unwritable, { mode: 0o700 });
   await chmod(unwritable, 0o777);
-  const failure = run("--auth-file", source, "--status-dir", unwritable);
-  assert.equal(failure.status, 1);
-  assert.equal(failure.stderr, "gomodel-codex-sync: status_write_failed\n");
+  await symlink(unwritable, unsafeAlias);
+  assertWriteFailure(unwritable);
+  assertWriteFailure(unsafeAlias);
+  assertWriteFailure(source);
   assert.deepEqual(await readdir(unwritable), []);
+
+  // A directory at the status filename makes rename fail after staging.
+  await rm(safeOutput);
+  await mkdir(safeOutput, { mode: 0o700 });
+  assertWriteFailure(safeAlias);
+  assert.equal((await lstat(safeOutput)).isDirectory(), true);
+  assert.deepEqual(await readdir(safe), [statusFilename]);
   assert.equal((await readdir(dir)).some(name => name.startsWith(".gomodel-codex-sync-")), false);
 });

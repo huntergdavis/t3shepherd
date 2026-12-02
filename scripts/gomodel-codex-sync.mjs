@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { mkdtemp, open, rename, rmdir, stat, unlink } from "node:fs/promises";
+import { open, rename, unlink } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { inspectCodexAuth, statusFilename } from "../lib/gomodel-codex-sync.mjs";
@@ -27,26 +28,33 @@ async function readAuth(path) {
 }
 
 async function writeStatus(dir, status) {
-  const info = await stat(dir);
-  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o022) !== 0) {
-    throw new Error("unsafe_status_directory");
-  }
-  const scratch = await mkdtemp(join(dir, ".gomodel-codex-sync-"));
-  const pending = join(scratch, statusFilename);
+  const destination = await open(dir, constants.O_RDONLY | constants.O_DIRECTORY);
   try {
+    const info = await destination.stat();
+    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o022) !== 0) {
+      throw new Error("unsafe_status_directory");
+    }
+
+    // Keep the validated Linux directory open. Every write and cleanup stays
+    // relative to this descriptor even if an ancestor of dir is renamed.
+    const anchor = `/proc/self/fd/${destination.fd}`;
+    const pending = join(anchor, `.gomodel-codex-sync-${randomUUID()}`);
     const file = await open(pending, "wx", 0o600);
     try {
-      await file.writeFile(JSON.stringify(status) + "\n");
-      await file.sync();
-    } finally {
-      await file.close();
+      try {
+        await file.writeFile(JSON.stringify(status) + "\n");
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(pending, join(anchor, statusFilename));
+    } catch (error) {
+      await unlink(pending);
+      throw error;
     }
-    await rename(pending, join(dir, statusFilename));
+    await destination.sync();
   } finally {
-    await unlink(pending).catch(error => {
-      if (error.code !== "ENOENT") throw error;
-    });
-    await rmdir(scratch);
+    await destination.close();
   }
 }
 
