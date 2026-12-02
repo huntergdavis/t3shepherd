@@ -1,0 +1,9 @@
+[Unit]
+Description=Hourly GoModel Codex credential monitor (staged)
+ConditionPathExists=!/
+
+[Timer]
+OnUnitActiveSec=1h
+# Persistent catch-up uses the calendar trigger.
+OnCalendar=hourly
+Persistent=true
