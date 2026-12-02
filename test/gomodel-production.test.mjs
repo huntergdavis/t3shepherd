@@ -121,7 +121,7 @@ test("disposable smoke keeps its state if teardown fails", async t => {
 });
 
 test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans pinned and refused runs",
-  { skip: process.getuid() === 0, timeout: 75_000 }, async t => {
+  { skip: process.getuid() === 0, timeout: 90_000 }, async t => {
     const dir = await scratch(t);
     const state = await mkdtemp(join(dir, "state-"));
     const credential = join(dir, "credential");
@@ -154,31 +154,65 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
         };
       }`;
     const runtimeUrl = new URL("../scripts/gomodel-qualification-runtime.mjs", import.meta.url).href;
+    const nativeRuntime = `
+      import { createServer } from "node:http";
+      import { once } from "node:events";
+      export * from ${JSON.stringify(runtimeUrl)};
+      import { openLoopback as open } from ${JSON.stringify(runtimeUrl)};
+      export async function openLoopback(url, options) {
+        if (!url.endsWith("/v1/decisions") || options.body?.input !== "The sky is blue.") return open(url, options);
+        const server = createServer((req, res) => {
+          if (process.env.FIXTURE_NATIVE_FAULT === "no_headers") req.socket.destroy();
+          else res.writeHead(200, { "Content-Type": "application/json" }).end("{broken");
+        });
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        try {
+          return await open("http://127.0.0.1:" + server.address().port + "/v1/decisions", options);
+        } finally {
+          server.close();
+        }
+      }`;
+    const nativeLoader = `export async function resolve(specifier, context, next) {
+      if (specifier === "./gomodel-qualification-runtime.mjs" && context.parentURL.endsWith("/gomodel-production.mjs"))
+        return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(nativeRuntime))}, shortCircuit: true };
+      return next(specifier, context);
+    }`;
+    const nativePreload = 'import { register } from "node:module"; register(' +
+      JSON.stringify("data:text/javascript," + encodeURIComponent(nativeLoader)) + ");";
     const runtime = `
       export * from ${JSON.stringify(runtimeUrl)};
-      import { stopQualification as stop } from ${JSON.stringify(runtimeUrl)};
+      import { startQualification as start, stopQualification as stop } from ${JSON.stringify(runtimeUrl)};
+      export function startQualification(args, options) {
+        const nativeFault = process.env.FIXTURE_NATIVE_FAULT;
+        if (!nativeFault) return start(args, options);
+        return start([...args.slice(0, 2), "--import", ${JSON.stringify("data:text/javascript," + encodeURIComponent(nativePreload))},
+          ...args.slice(2)], { ...options, env: { ...options.env, FIXTURE_NATIVE_FAULT: nativeFault } });
+      }
       export async function stopQualification(...args) {
-        await stop(...args);
-        throw Error("fixture: teardown confirmation unavailable");
+        const forced = await stop(...args);
+        if (process.env.FIXTURE_UNCONFIRMED_TEARDOWN) throw Error("fixture: teardown confirmation unavailable");
+        return forced;
       }`;
     const loader = `export async function resolve(specifier, context, next) {
       if (specifier === "../lib/gomodel-egress-relay.mjs" && context.parentURL.endsWith("/gomodel-production.mjs"))
         return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(relay))}, shortCircuit: true };
       if (specifier === "./gomodel-qualification-runtime.mjs" && context.parentURL.endsWith("/gomodel-production.mjs") &&
-          process.env.FIXTURE_UNCONFIRMED_TEARDOWN)
+          (process.env.FIXTURE_UNCONFIRMED_TEARDOWN || process.env.FIXTURE_NATIVE_FAULT))
         return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(runtime))}, shortCircuit: true };
       return next(specifier, context);
     }`;
     const preload = 'import { register } from "node:module"; register(' +
       JSON.stringify("data:text/javascript," + encodeURIComponent(loader)) + ");";
-    // Only the smoke parent's provider adapter import is replaced. The
-    // production worker, boundary, and pinned GoModel run as-is.
-    const run = async (path, { scratchPath = state, refuse, unconfirmed = false } = {}) => {
+    // The pinned gateway runs as-is. Transport fault fixtures replace only
+    // the smoke worker's one native request with a synthetic loopback response.
+    const run = async (path, { scratchPath = state, refuse, nativeFault, unconfirmed = false } = {}) => {
       const fd = await open(credential);
       const child = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload),
         script, "--smoke-fd3", path, scratchPath], { stdio: ["ignore", "pipe", "pipe", fd.fd],
         env: { PATH: "/usr/bin:/bin", ...(refuse && { FIXTURE_UPSTREAM_REFUSES: refuse }),
-          ...(unconfirmed && { FIXTURE_UNCONFIRMED_TEARDOWN: "1" }) } });
+          ...(unconfirmed && { FIXTURE_UNCONFIRMED_TEARDOWN: "1" }),
+          ...(nativeFault && { FIXTURE_NATIVE_FAULT: nativeFault }) } });
       await fd.close();
       let stdout = "", stderr = "";
       child.stdout.setEncoding("utf8").on("data", chunk => stdout += chunk);
@@ -209,9 +243,11 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
     if (!binary) return;
     const evidence = ({ status, accepted = status === 200, phase = "complete", teardown = "graceful",
       upstreamPhase = "body_validated", upstreamStatus = 200, adapterStatus = 200, nativeStatus = 200,
-      decisionResult = "accepted" }) => JSON.stringify({
-      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", phase, relay: "invoked", upstreamPhase, upstreamStatus,
-      adapterPhase: "response_finished", adapterStatus, nativePhase: "body_decoded", nativeStatus, decisionResult,
+      decisionResult = "accepted", nativePhase = "body_decoded", relayEntered = true }) => JSON.stringify({
+      path: "/zen/go/v1/systemone", model: "gpt-6-luna-decision", phase, relay: relayEntered ? "invoked" : "not_invoked",
+      upstreamPhase: relayEntered ? upstreamPhase : null, upstreamStatus: relayEntered ? upstreamStatus : null,
+      adapterPhase: relayEntered ? "response_finished" : null, adapterStatus: relayEntered ? adapterStatus : null,
+      nativePhase, nativeStatus, decisionResult,
       status, accepted, teardown,
     }) + "\n";
     assert.deepEqual(await run(binary), { status: 0, stdout: evidence({ status: 200 }), stderr: "" });
@@ -227,6 +263,14 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
     ]) {
       assert.deepEqual(await run(binary, { refuse }), {
         status: 1, stdout: evidence({ status: 502, nativeStatus, decisionResult }), stderr: "",
+      });
+    }
+    for (const [nativePhase, nativeStatus, decisionResult] of [
+      ["no_headers", null, "native_status_unavailable"], ["body_unreadable", 200, "native_body_unreadable"],
+    ]) {
+      assert.deepEqual(await run(binary, { nativeFault: nativePhase }), {
+        status: 1, stdout: evidence({ status: 502, nativePhase, nativeStatus, decisionResult, relayEntered: false }),
+        stderr: "",
       });
     }
     assert.deepEqual(await run(binary, { unconfirmed: true }), {

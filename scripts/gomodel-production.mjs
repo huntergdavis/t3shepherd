@@ -255,7 +255,12 @@ export async function startProduction({ binary, state, credentials, port = publi
           }
           return result;
         },
-        ...(smokeOutcome && { observe: phase => { smokeOutcome.decisionResult = phase; } }),
+        ...(smokeOutcome && { observe: phase => {
+          if (phase !== "gateway_non_200") smokeOutcome.decisionResult = phase;
+          else if (smokeOutcome.nativeStatus === null) smokeOutcome.decisionResult = "native_status_unavailable";
+          else if (smokeOutcome.nativeStatus === 200) smokeOutcome.decisionResult = "native_body_unreadable";
+          else smokeOutcome.decisionResult = "native_non_200";
+        } }),
       },
     });
     void exited.then(() => { handler = undefined; });
