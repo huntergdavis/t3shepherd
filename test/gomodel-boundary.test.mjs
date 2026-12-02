@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { createGoModelBoundary } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute } from "../lib/gomodel-boundary.mjs";
 import { qualifyThenRemoveScratch, startQualification, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 
 const inferenceToken = "synthetic-inference-token";
@@ -220,9 +220,12 @@ test("environment proxy receives no traffic from direct qualification transport"
   if (binary) {
     for (const field of ["syntheticHttpsEgress", "processTreeExitConfirmed", "placeholderAuthVerified",
       "incrementalStream", "clientAbortClosedUpstream", "idleStallClosedUpstream", "redirectRejected",
-      "credentialEchoAndErrorsRejected", "streamCredentialEchoRejected", "persistedCredentialAbsent"]) {
+      "credentialEchoAndErrorsRejected", "streamCredentialEchoRejected", "persistedCredentialAbsent",
+      "decisionKeyCrossUseDenied", "decisionUpstreamFailureSanitized"]) {
       assert.equal(result[field], true, field);
     }
+    assert.equal(result.decisionSystemOnePath, "/zen/go/v1/systemone");
+    assert.equal(result.decisionPredicateProbability, 0.75);
   } else {
     assert.deepEqual(result, { status: 200, body: { direct: true } });
   }
@@ -261,4 +264,44 @@ test("Chat Completions streams frames as they arrive and retains trusted attribu
   resolve();
   assert.equal(Buffer.from((await reader.read()).value).toString(), last);
   assert.equal((await reader.read()).done, true);
+});
+
+test("Decisions allows only the distinct token and one text predicate under trusted scope", async t => {
+  const token = "synthetic-decision-router-token";
+  const body = { model: "shepherd/decision", input: "Synthetic ticket.",
+    questions: [{ name: "urgent", type: "predicate", instructions: "Is this urgent?" }] };
+  const answer = { name: "urgent", type: "predicate", probability: 0.75 };
+  const seen = [];
+  const { call } = await fixture(t, {
+    decision: {
+      token,
+      async invoke(input) {
+        seen.push(input);
+        return { status: 200, body: { answers: [answer] } };
+      },
+    },
+  });
+  const post = (path, credential, payload) => call(path, credential, { method: "POST", headers: spoof, body: payload });
+  for (const wrong of [inferenceToken, deskToken]) {
+    assert.equal((await post(decisionsRoute, wrong, body)).status, 403);
+  }
+  for (const path of ["/v1/systemone", "/v1/chat/completions", decisionsRoute + "?x=1", "/admin/auth-keys"]) {
+    assert.equal((await post(path, token, body)).status, 403);
+  }
+  assert.equal((await call("/usage", token)).status, 403);
+  for (const invalid of [
+    { ...body, model: "opencode-decisions/gpt-6-luna-decision" },
+    { ...body, input: [{ type: "input_image" }] },
+    { ...body, stream: true },
+    { ...body, metadata: { tags: ["role:owner"] } },
+    { ...body, questions: [{ ...body.questions[0], type: "choice" }] },
+  ]) assert.equal((await post(decisionsRoute, token, invalid)).status, 400);
+  assert.deepEqual(seen, []);
+  assert.deepEqual(await post(decisionsRoute, token, body), { status: 200, body: { answers: [answer] } });
+  assert.deepEqual(seen, [{
+    body, headers: {
+      "X-GoModel-User-Path": scope + "/roles/decision-router",
+      "X-GoModel-Labels": "project:fixture-alpha,role:decision-router,provider:opencode-decisions,vmodel:shepherd/decision",
+    },
+  }]);
 });
