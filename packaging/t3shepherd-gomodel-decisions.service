@@ -25,5 +25,5 @@ LoadCredential=decision-ingress:/etc/t3shepherd/gomodel/decision-ingress
 LoadCredential=desk-ingress:/etc/t3shepherd/gomodel/desk-ingress
 UnsetEnvironment=NODE_OPTIONS NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED HTTP_PROXY HTTPS_PROXY ALL_PROXY
 ExecStart=/usr/bin/node /opt/t3shepherd-gomodel/scripts/gomodel-production.mjs --serve
-KillMode=control-group
+KillMode=mixed
 TimeoutStopSec=12

@@ -1,5 +1,5 @@
 import { spawn, execFileSync } from "node:child_process";
-import { constants, createReadStream, fstatSync, readSync } from "node:fs";
+import { closeSync, constants, createReadStream, fstatSync, readSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, open, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
@@ -20,6 +20,8 @@ const target = "gpt-6-luna-decision";
 const publicPort = Number(new URL(GOMODEL_URL).port);
 const restrictedEnv = { PATH: "/usr/bin:/bin" };
 const failure = () => new Error("GoModel production guard refused");
+const graceMs = 7000;
+class UnconfirmedTeardown extends Error {}
 const key = /^[A-Za-z0-9_-]{24,128}$/;
 
 function json(res, status, body) {
@@ -33,11 +35,28 @@ async function listen(server, port) {
   return server.address().port;
 }
 
+// On systemd v259 the named-user ACL changes the mode's group-class mask.
+export function privateServiceAcl(acl, uid) {
+  const expected = new Set(["user::r--", `user:${uid}:r--`, "group::---", "mask::r--", "other::---"]);
+  for (const entry of acl.trim().split("\n")) if (!expected.delete(entry)) return false;
+  return expected.size === 0;
+}
+
 async function readCredential(dir, name) {
   const file = await open(join(dir, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const meta = await file.stat();
-    if (!meta.isFile() || meta.size < 1 || meta.size > 257 || (meta.mode & 0o077) !== 0) throw failure();
+    if (!meta.isFile() || meta.nlink !== 1 || meta.size < 1 || meta.size > 257) throw failure();
+    const mode = meta.mode & 0o7777;
+    if (mode !== 0o400 && mode !== 0o600) {
+      if (mode !== 0o440 || meta.uid !== 0) throw failure();
+      // Inspect the opened inode, so a pathname change cannot swap the ACL.
+      const acl = execFileSync("/usr/bin/getfacl", ["-cpn", "--", `/proc/${process.pid}/fd/${file.fd}`], {
+        env: { ...restrictedEnv, LC_ALL: "C" }, encoding: "utf8", timeout: 1000, maxBuffer: 4096,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      if (!privateServiceAcl(acl, process.getuid())) throw failure();
+    }
     const value = await file.readFile("utf8");
     return value.replace(/\n$/, "");
   } finally {
@@ -122,8 +141,14 @@ async function runWorker(state, binary, project) {
     GOMODEL_MASTER_KEY: master, DECISION_API_KEY: placeholder,
   } });
   backend.on("error", () => process.exit(1));
-  backend.on("exit", () => process.exit(1));
-  process.once("disconnect", () => process.exit(0));
+  let stopping = false;
+  backend.on("exit", (code, signal) => process.exit(stopping && code === 0 && !signal ? 0 : 1));
+  process.once("disconnect", () => {
+    stopping = true;
+    adapter.close();
+    backend.kill("SIGTERM");
+    // Stay alive until GoModel flushes and exits. The host owns forced teardown.
+  });
   const deadline = performance.now() + 8000;
   while (true) {
     const result = await gateway("/v1/auth/verify", master).catch(() => null);
@@ -158,8 +183,17 @@ export async function startProduction({ binary, state, credentials, port = publi
   const stop = () => stopping ??= (async () => {
     const closed = new Promise(resolve => server.close(resolve));
     server.closeAllConnections();
-    if (privateWorker) await stopQualification(privateWorker);
+    let graceful = true;
+    if (privateWorker?.pid) {
+      try {
+        const forced = await stopQualification(privateWorker, { graceMs });
+        graceful = !forced && privateWorker.exitCode === 0;
+      } catch {
+        throw new UnconfirmedTeardown("GoModel namespace exit unconfirmed");
+      }
+    }
     await closed;
+    return graceful;
   })();
   try {
     const selectedPort = await listen(server, port);
@@ -188,33 +222,57 @@ export async function startProduction({ binary, state, credentials, port = publi
   }
 }
 
+function smokeUpstream() {
+  let contents;
+  try {
+    const meta = fstatSync(3);
+    if (!meta.isFile() || meta.nlink !== 1 || meta.size < 1 || meta.size > 257 || (meta.mode & 0o7077) !== 0) throw failure();
+    contents = Buffer.alloc(meta.size);
+    if (readSync(3, contents, 0, contents.length, 0) !== contents.length) throw failure();
+    return createSystemOneEgress(contents.toString().replace(/\n$/, ""));
+  } finally {
+    contents?.fill(0);
+    closeSync(3);
+  }
+}
+
+export async function runDisposableSmoke(scratch, start, exercise) {
+  const state = await mkdtemp(join(scratch, "jev-smoke-"));
+  let service;
+  let retain = false;
+  try {
+    service = await start(state);
+    return await exercise(service);
+  } catch (error) {
+    retain = error instanceof UnconfirmedTeardown;
+    throw error;
+  } finally {
+    if (!retain) {
+      // An exception from stop means teardown is unconfirmed. Keep the state.
+      const graceful = service ? await service.stop() : true;
+      await rm(state, { recursive: true });
+      if (!graceful) throw failure();
+    }
+  }
+}
+
 async function smoke(binary, scratch) {
   if (!isAbsolute(binary) || !isAbsolute(scratch) || process.getuid() === 0) throw failure();
-  const meta = fstatSync(3);
-  if (!meta.isFile() || meta.nlink !== 1 || meta.size < 1 || meta.size > 257 || (meta.mode & 0o077) !== 0) throw failure();
-  const contents = Buffer.alloc(meta.size);
-  if (readSync(3, contents, 0, contents.length, 0) !== contents.length) throw failure();
-  const upstream = createSystemOneEgress(contents.toString().replace(/\n$/, ""));
-  contents.fill(0);
-  const state = await mkdtemp(join(scratch, "jev-smoke-"));
+  const upstream = smokeUpstream();
   const token = () => randomBytes(32).toString("hex");
   const credentials = { master: token(), desk: token(), decision: token(), project: "isolated-smoke" };
-  const service = await startProduction({ binary, state, credentials, port: 0, upstream });
-  let status, accepted;
-  try {
+  const status = await runDisposableSmoke(scratch,
+    state => startProduction({ binary, state, credentials, port: 0, upstream }), async service => {
     const response = await openLoopback("http://127.0.0.1:" + service.port + decisionsRoute, {
       method: "POST", idleMs: 40_000, signal: AbortSignal.timeout(42_000),
       headers: { Authorization: "Bearer " + credentials.decision, "Content-Type": "application/json" },
       body: { model: VIRTUAL_MODELS.decision, input: "The sky is blue.",
         questions: [{ name: "color", type: "predicate", instructions: "Does the sentence say the sky is blue?" }] },
     });
-    status = response.statusCode;
     await readFixtureJson(response);
-    accepted = status === 200;
-  } finally {
-    await service.stop();
-    await rm(state, { recursive: true });
-  }
+    return response.statusCode;
+  });
+  const accepted = status === 200;
   console.log(JSON.stringify({ path: systemOneUpstreamPath, model: target, status, accepted, teardown: true }));
   if (!accepted) process.exitCode = 1;
 }
@@ -243,8 +301,7 @@ async function main() {
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   await service.exited;
-  await service.stop();
-  if (!requested) process.exitCode = 1;
+  if (!await service.stop() || !requested) process.exitCode = 1;
 }
 
 if (process.argv[1] && await realpath(process.argv[1]).catch(() => "") === script) {
