@@ -1,12 +1,12 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import {
-  codexQualificationSettings, createCodexOperatorUpdate, providerCredentialPath,
+  codexAcknowledgementFilename, codexQualificationSettings, createCodexOperatorUpdate, providerCredentialPath,
 } from "../../lib/gomodel-codex-operator.mjs";
 import { createQualificationPeer } from "../../scripts/gomodel-qualification-ipc.mjs";
 import { requestLoopbackJson } from "../../scripts/gomodel-qualification-runtime.mjs";
@@ -36,6 +36,19 @@ async function qualify(state, binary) {
   const first = synthetic();
   const otherKey = synthetic();
   const secrets = new Set([master, encryption, first, otherKey]);
+  const digests = new Set();
+  const rememberToken = token => {
+    secrets.add(token);
+    digests.add(createHash("sha256").update(token).digest("hex"));
+  };
+  const database = join(state, "fixture.sqlite");
+  const backup = join(state, "fixture-backup.sqlite");
+  const acknowledgementDir = join(state, "operator");
+  await mkdir(acknowledgementDir, { mode: 0o700 });
+  // The namespace supervisor owns the transport, backend and state. These
+  // fixture identities never come from IPC or GoModel's masked readback.
+  const gateway = randomUUID();
+  const stateId = randomUUID();
   await writeFile(join(state, "config.yaml"), JSON.stringify({
     server: {
       port: new URL(origin).port, master_key: "${GOMODEL_MASTER_KEY}", auth_verify_enabled: true,
@@ -43,7 +56,7 @@ async function qualify(state, binary) {
     },
     admin: { endpoints_enabled: true, ui_enabled: false },
     offline: true,
-    storage: { type: "sqlite", sqlite: { path: join(state, "fixture.sqlite") } },
+    storage: { type: "sqlite", sqlite: { path: database } },
     logging: { enabled: false, log_bodies: false, log_headers: false },
   }), { flag: "wx", mode: 0o600 });
 
@@ -51,27 +64,32 @@ async function qualify(state, binary) {
     method, body, headers: { Authorization: "Bearer " + master, "Content-Type": "application/json" },
   });
   const stopped = once(process, "disconnect");
-  const backend = spawn(binary, [], {
-    cwd: state, stdio: ["ignore", "pipe", "pipe"],
-    env: {
-      PATH: "/usr/bin:/bin", HOME: state, TMPDIR: state,
-      GOMODEL_MASTER_KEY: master, GOMODEL_ENCRYPTION_KEY: encryption, GOMODEL_OFFLINE: "true",
-    },
-  });
-  const exited = once(backend, "close").catch(() => [null]);
-  const logs = new Map();
+  const logs = [];
+  let dropSaveReply = false;
   let logSize = 0;
-  for (const output of [backend.stdout, backend.stderr]) {
-    const chunks = [];
-    logs.set(output, chunks);
-    output.on("data", chunk => {
-      logSize += chunk.length;
-      if (logSize <= 256 * 1024) chunks.push(chunk);
-    });
-  }
+  let backend;
+  let exited;
+  let dispatch;
 
-  try {
+  async function start() {
     phase = "startup";
+    requireFixture(!backend);
+    backend = spawn(binary, [], {
+      cwd: state, stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        PATH: "/usr/bin:/bin", HOME: state, TMPDIR: state,
+        GOMODEL_MASTER_KEY: master, GOMODEL_ENCRYPTION_KEY: encryption, GOMODEL_OFFLINE: "true",
+      },
+    });
+    exited = once(backend, "close").catch(() => [null]);
+    for (const output of [backend.stdout, backend.stderr]) {
+      const chunks = [];
+      logs.push(chunks);
+      output.on("data", chunk => {
+        logSize += chunk.length;
+        if (logSize <= 256 * 1024) chunks.push(chunk);
+      });
+    }
     const deadline = performance.now() + 12_000;
     while (true) {
       const ready = await request("GET", "/v1/auth/verify").catch(() => null);
@@ -79,59 +97,123 @@ async function qualify(state, binary) {
       requireFixture(backend.exitCode === null && !backend.signalCode && process.connected && performance.now() < deadline);
       await pause(80);
     }
+    dispatch = createCodexOperatorUpdate({
+      config, acknowledgementDir, gateway, state: stateId, epoch: randomUUID(),
+      async request(method, path, body) {
+        const reply = await request(method, path, body);
+        if (method === "PUT" && dropSaveReply) {
+          dropSaveReply = false;
+          requireFixture(reply.status === 200);
+          throw new Error("simulated lost save reply");
+        }
+        return reply;
+      },
+    });
+  }
+
+  async function stop() {
+    if (!backend) return;
+    backend.kill("SIGTERM");
+    const [code, signal] = await exited;
+    backend = undefined;
+    requireFixture(code === 0 && !signal);
+    const files = await readdir(state);
+    requireFixture(!["-wal", "-shm", "-journal"].some(suffix => files.includes("fixture.sqlite" + suffix)));
+  }
+
+  const readRows = async () => {
+    const response = await request("GET", providerCredentialPath);
+    requireFixture(response.status === 200 && Array.isArray(response.body) && response.body.length === 2);
+    return response.body;
+  };
+
+  try {
+    await start();
     phase = "seed";
     for (const [settings, key] of [[target, first], [other, otherKey]]) {
       const seeded = await request("PUT", providerCredentialPath, { ...settings, api_keys: [key] });
       requireFixture(seeded.status === 200);
     }
-    const readRows = async () => {
-      const response = await request("GET", providerCredentialPath);
-      requireFixture(response.status === 200 && Array.isArray(response.body) && response.body.length === 2);
-      return response.body;
-    };
+    await stop();
+    await copyFile(database, backup);
+    await start();
     const baseline = await readRows();
     const originalOther = baseline.find(row => row.name === other.name);
     requireFixture(originalOther?.enabled === false && originalOther?.billable === true);
     let lastTarget = baseline.find(row => row.name === target.name);
     requireFixture(lastTarget?.enabled === false);
 
+    const makeToken = () => [
+      Buffer.from('{"alg":"RS256"}').toString("base64url"),
+      Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url"),
+      randomBytes(24).toString("base64url"),
+    ].join(".");
+    const internalToken = makeToken();
+    rememberToken(internalToken);
+    const rotate = () => dispatch("rotate-codex", { token: internalToken });
+    const verifyRotation = async () => {
+      requireFixture((await rotate()).result === "saved");
+      requireFixture((await rotate()).result === "unchanged");
+    };
+    phase = "first-save";
+    await verifyRotation();
+    await stop();
+    await start();
+    phase = "restart";
+    await verifyRotation();
+    phase = "interrupted-save";
+    const interruptedToken = makeToken();
+    rememberToken(interruptedToken);
+    dropSaveReply = true;
+    requireFixture((await dispatch("rotate-codex", { token: interruptedToken })).result === "save_unconfirmed");
+    requireFixture(!dropSaveReply);
+    requireFixture((await rotate()).result === "reconciliation_required");
+    await stop();
+    await copyFile(backup, database);
+    await start();
+    phase = "restored-state";
+    requireFixture((await readRows()).find(row => row.name === target.name)?.api_keys[0] === lastTarget.api_keys[0]);
+    await verifyRotation();
+    lastTarget = (await readRows()).find(row => row.name === target.name);
+
     phase = "ipc";
-    const dispatch = createCodexOperatorUpdate({ config, request });
     createQualificationPeer(process, async (operation, input) => {
-      if (typeof input?.token === "string" && input.token.length <= 16_384) secrets.add(input.token);
+      if (typeof input?.token === "string" && input.token.length <= 16_384) rememberToken(input.token);
       const result = await dispatch(operation, input);
       const rows = await readRows();
       requireFixture(isDeepStrictEqual(rows.find(row => row.name === other.name), originalOther));
       const current = rows.find(row => row.name === target.name);
       if (result.result === "saved") {
-        requireFixture(current.api_keys[0] !== lastTarget.api_keys[0] &&
-          isDeepStrictEqual(target, Object.fromEntries(
-            Object.keys(target).map(key => [key, current[key]]),
-          )));
+        requireFixture(isDeepStrictEqual(target, Object.fromEntries(
+          Object.keys(target).map(key => [key, current[key]]),
+        )));
       } else {
         requireFixture(isDeepStrictEqual(current, lastTarget));
       }
       lastTarget = current;
       return result;
-    });
+    }, false);
     process.send({ type: "ready" });
     requireFixture(await Promise.race([stopped.then(() => true), exited.then(() => false)]));
   } finally {
-    backend.kill("SIGTERM");
-    const [code, signal] = await exited;
-    requireFixture(code === 0 && !signal);
+    await stop();
   }
 
   phase = "redaction";
   requireFixture(logSize <= 256 * 1024);
-  const check = bytes => {
+  const check = (bytes, acknowledgement = false) => {
     for (const secret of secrets) {
       if (secret.length >= 24) requireFixture(!bytes.includes(secret));
     }
+    if (!acknowledgement) {
+      for (const digest of digests) requireFixture(!bytes.includes(digest));
+    }
   };
-  for (const chunks of logs.values()) check(Buffer.concat(chunks));
+  for (const chunks of logs) check(Buffer.concat(chunks));
   for (const entry of await readdir(state, { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) check(await readFile(join(entry.parentPath, entry.name)));
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    check(await readFile(path), path === join(acknowledgementDir, codexAcknowledgementFilename));
   }
 }
 
