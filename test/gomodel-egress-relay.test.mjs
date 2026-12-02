@@ -6,7 +6,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { chatRoute, createFixtureEgress, selectDialAddress } from "../lib/gomodel-egress-relay.mjs";
+import { chatRoute, createFixtureEgress, selectDialAddress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 
 const credential = "synthetic-egress-provider-secret";
 const address = (value, family) => ({ address: value, family });
@@ -134,15 +134,15 @@ test("relay rejects an untrusted CA and a trusted wrong hostname under ambient T
   assert.deepEqual(wrongName.calls, []);
 });
 
-test("fixed OpenAI origin resolves once and dials only the validated address", async () => {
+test("each fixed origin resolves once and dials only the validated address", async () => {
   const result = await isolated(`
     import assert from "node:assert/strict";
     import { createRequire, syncBuiltinESMExports } from "node:module";
     const require = createRequire(import.meta.url);
-    let answers, lookups = 0;
+    let answers, hostname, lookups = 0;
     const dials = [];
     require("node:dns/promises").lookup = async (host, options) => {
-      assert.equal(host, "api.openai.com");
+      assert.equal(host, hostname);
       assert.deepEqual(options, { all: true, order: "verbatim" });
       lookups++;
       return answers;
@@ -153,28 +153,47 @@ test("fixed OpenAI origin resolves once and dials only the validated address", a
       throw new Error("synthetic terminal dial failure");
     };
     syncBuiltinESMExports();
-    const { chatRoute, createOpenAiEgress } = await import(${JSON.stringify(relayModule)});
-    const open = createOpenAiEgress(${JSON.stringify(credential)});
+    const { chatRoute, createOpenAiEgress, systemOneRoute, createSystemOneEgress } = await import(${JSON.stringify(relayModule)});
     const ipv4 = { address: "8.8.8.8", family: 4 };
     const ipv6 = { address: "2606:4700:4700::1111", family: 6 };
-    for (const { set, expected } of [
-      { set: [ipv4, ipv6], expected: ipv4 },
-      { set: [ipv6, ipv4], expected: ipv6 },
-      { set: [{ address: "::1", family: 6 }] },
-      { set: [ipv4, { address: "127.0.0.1", family: 4 }] },
-      { set: [{ address: "10.0.0.1", family: 4 }, ipv6] },
-      { set: [] },
+    for (const [host, route, create] of [
+      ["api.openai.com", chatRoute, createOpenAiEgress],
+      ["opencode.ai", systemOneRoute, createSystemOneEgress],
     ]) {
-      answers = set;
-      const before = dials.length, priorLookups = lookups;
-      await assert.rejects(open("POST", chatRoute, {}), /unavailable/);
-      assert.equal(lookups, priorLookups + 1);
-      assert.deepEqual(dials.slice(before), expected ? [{
-        host: expected.address, family: expected.family, port: 443, servername: "api.openai.com",
-        fallback: false, verified: true,
-      }] : []);
+      hostname = host;
+      const open = create(${JSON.stringify(credential)});
+      for (const { set, expected } of [
+        { set: [ipv4, ipv6], expected: ipv4 },
+        { set: [ipv6, ipv4], expected: ipv6 },
+        { set: [{ address: "::1", family: 6 }] },
+        { set: [ipv4, { address: "127.0.0.1", family: 4 }] },
+        { set: [{ address: "10.0.0.1", family: 4 }, ipv6] },
+        { set: [] },
+      ]) {
+        answers = set;
+        const before = dials.length, priorLookups = lookups;
+        await assert.rejects(open("POST", route, {}), /unavailable/);
+        assert.equal(lookups, priorLookups + 1);
+        assert.deepEqual(dials.slice(before), expected ? [{
+          host: expected.address, family: expected.family, port: 443, servername: hostname,
+          fallback: false, verified: true,
+        }] : []);
+      }
     }
     console.log(JSON.stringify({ lookups, dials: dials.length }));
   `);
-  assert.deepEqual(result, { lookups: 6, dials: 2 });
+  assert.deepEqual(result, { lookups: 12, dials: 4 });
+});
+
+test("System One relay permits one buffered path and maps it to the OpenCode Go prefix", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const open = createFixtureEgress({ ca: cert, port, credential, systemOne: true });
+  for (const route of [chatRoute, "/v1/decisions", systemOneUpstreamPath, systemOneRoute + "/permute",
+    systemOneRoute + "?scope=/"]) {
+    await assert.rejects(open("POST", route, {}), /unavailable/);
+  }
+  await assert.rejects(open("POST", systemOneRoute, { stream: false }), /unavailable/);
+  assert.deepEqual(calls, []);
+  assert.equal(await consume(await open("POST", systemOneRoute, {})), '{"ok":true}');
+  assert.deepEqual(calls, [{ path: systemOneUpstreamPath, authorization: "Bearer " + credential, ip: "127.0.0.1" }]);
 });

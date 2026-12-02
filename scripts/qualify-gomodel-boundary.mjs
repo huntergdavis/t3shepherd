@@ -11,10 +11,10 @@ import { networkInterfaces, tmpdir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
-import { buildAttributionHeaders } from "../lib/gomodel-contract.mjs";
-import { chatRoute, createFixtureEgress } from "../lib/gomodel-egress-relay.mjs";
+import { buildAttributionHeaders, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { chatRoute, createFixtureEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
-import { createGoModelBoundary } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute } from "../lib/gomodel-boundary.mjs";
 import {
   openLoopback, qualifyThenRemoveScratch, readFixtureJson, requestLoopbackJson, startQualification, stopQualification,
 } from "./gomodel-qualification-runtime.mjs";
@@ -23,6 +23,9 @@ const checkout = fileURLToPath(new URL("../", import.meta.url));
 const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c";
 const script = fileURLToPath(import.meta.url);
 const model = "fixture-model";
+const decisionModel = "gpt-6-luna-decision";
+const decisionBody = {model:VIRTUAL_MODELS.decision,input:"Synthetic ticket.",
+  questions:[{name:"urgent",type:"predicate",instructions:"Is this urgent?"}]};
 const target = { project:"fixture-alpha",role:"worker",provider:"openai",vmodel:"shepherd/worker" };
 const alternate = { ...target,project:"fixture-beta" };
 const alphaScope = "/projects/fixture-alpha";
@@ -66,12 +69,23 @@ async function retry(fn) {
   throw new Error("fixture condition timed out");
 }
 
-async function inner(run, binary, providerKey, master) {
+async function inner(run, binary, providerKey, decisionPlaceholder, master) {
   assert.equal(typeof process.send,"function","private IPC required");
   assert.equal(process.pid,1,"PID namespace init required");
   execFileSync("/usr/bin/ip",["link","set","lo","up"]);
-  let gmUrl, inference, reader;
+  let gmUrl, inference, reader, decider;
   const relay = createQualificationPeer(process, async (op,input) => {
+    if (op === "decide") return call(gmUrl,decisionsRoute,{method:"POST",token:decider,...input});
+    if (op === "decision-labels") return call(gmUrl,"/admin/usage/labels?user_path="+
+      encodeURIComponent(alphaScope+"/roles/decision-router"),{token:master});
+    if (op === "decision-observed") return decisionAuthObserved;
+    if (op === "decision-key-controls") {
+      const chatKeyDecision = await call(gmUrl,decisionsRoute,{method:"POST",token:inference,body:decisionBody});
+      const decisionKeyChat = await call(gmUrl,chatRoute,{method:"POST",token:decider,body:completion});
+      const decisionKeyAdmin = await call(gmUrl,"/admin/usage/summary",{token:decider});
+      return [chatKeyDecision,decisionKeyChat].every(result =>
+        result.status === 400 && result.body?.error?.code === "model_access_denied") && decisionKeyAdmin.status === 403;
+    }
     if (op === "infer") return infer(input.body,input.headers);
     if (op === "seed-beta") return infer(input,buildAttributionHeaders(alternate));
     if (op === "placeholder-observed") return placeholderAuthObserved;
@@ -101,16 +115,24 @@ async function inner(run, binary, providerKey, master) {
       body,
     });
   }
-  let placeholderAuthObserved = false;
+  let placeholderAuthObserved = false, decisionAuthObserved = false;
   const egress = await listen(async (req,res) => {
-    if (req.method !== "POST" || req.url !== chatRoute ||
-        req.headersDistinct.authorization?.length !== 1 || req.headers.authorization !== "Bearer "+providerKey ||
+    const systemOne = req.url === systemOneRoute;
+    if (req.method !== "POST" || (!systemOne && req.url !== chatRoute) ||
+        req.headersDistinct.authorization?.length !== 1 ||
+        req.headers.authorization !== "Bearer "+(systemOne ? decisionPlaceholder : providerKey) ||
         req.headers["content-type"]?.split(";")[0] !== "application/json" ||
         req.headers["x-gomodel-user-path"] || req.headers["x-gomodel-labels"]) {
       return answer(res,403,{error:"egress denied"});
     }
-    placeholderAuthObserved = true;
     const body = await readFixtureJson(req);
+    if (systemOne) {
+      if (body.stream !== undefined) return answer(res,403,{error:"egress denied"});
+      decisionAuthObserved = true;
+      const result = await relay.call("system-one",body);
+      return answer(res,result.status,result.body);
+    }
+    placeholderAuthObserved = true;
     if (body.stream) {
       const abort = new AbortController();
       const cancel = () => { if (!res.writableFinished) abort.abort(); };
@@ -140,13 +162,18 @@ async function inner(run, binary, providerKey, master) {
     logging:{log_headers:false,log_bodies:false},
     usage:{enabled:true,flush_interval:1}, budgets:{enabled:true},
     tagging:{headers:[{header:"X-GoModel-Labels",delimiter:",",do_not_pass:true}]},
-    providers:{openai:{type:"openai",base_url:egress.url+"/v1",api_key:"${OPENAI_API_KEY}",models:[model],models_mode:"allowlist"}},
+    providers:{
+      openai:{type:"openai",base_url:egress.url+"/v1",api_key:"${OPENAI_API_KEY}",models:[model],models_mode:"allowlist"},
+      "opencode-decisions":{type:"jev",base_url:egress.url,api_key:"${DECISION_API_KEY}",
+        models:[decisionModel],models_mode:"allowlist"},
+    },
+    virtual_models:[{source:VIRTUAL_MODELS.decision,target:"opencode-decisions/"+decisionModel}],
   };
   await writeFile(join(run,"config.yaml"),JSON.stringify(config),{mode:0o600});
   const log = await open(join(run,"gateway.log"),"w",0o600);
   const child = spawn(binary,[],{
     cwd:run,env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,GOMODEL_OFFLINE:"true",
-      GOMODEL_MASTER_KEY:master,OPENAI_API_KEY:providerKey,LOG_LEVEL:"debug"},
+      GOMODEL_MASTER_KEY:master,OPENAI_API_KEY:providerKey,DECISION_API_KEY:decisionPlaceholder,LOG_LEVEL:"debug"},
     stdio:["ignore",log.fd,log.fd],
   });
   await log.close();
@@ -181,6 +208,15 @@ async function inner(run, binary, providerKey, master) {
     assert.equal(usageKey.status,201,"synthetic usage issue");
     assert.equal(issued.body.user_path,undefined);
     assert.equal(usageKey.body.user_path,alphaScope);
+    const decisionKey = await call(gmUrl,"/admin/auth-keys",{method:"POST",token:master,body:{
+      name:"fixture-decision",allowed_models:[VIRTUAL_MODELS.decision],dashboard_access:false,passthrough_access:false,
+    }});
+    assert.equal(decisionKey.status,201,"synthetic decision issue");
+    assert.deepEqual(decisionKey.body.allowed_models,[VIRTUAL_MODELS.decision]);
+    assert.equal(decisionKey.body.user_path,undefined);
+    assert.notEqual(decisionKey.body.dashboard_access,true);
+    assert.equal(decisionKey.body.passthrough_access,false);
+    decider = decisionKey.body.value;
     inference = issued.body.value;
     reader = usageKey.body.value;
     process.send({type:"ready",port,egressPort:egress.port,namespace:await readlink("/proc/self/ns/net"),pid:Number(await readlink("/proc/self"))});
@@ -231,13 +267,25 @@ async function exercise(run,binary) {
     "-keyout",keyPath,"-out",certPath],{stdio:"ignore"});
   const cert = await readFile(certPath), key = await readFile(keyPath);
   const master = makeToken(), providerKey = makeToken(), placeholder = makeToken();
-  const inferenceToken = makeToken(), deskToken = makeToken();
+  const inferenceToken = makeToken(), deskToken = makeToken(), decisionToken = makeToken();
+  const decisionCredential = makeToken(), decisionPlaceholder = makeToken();
+  const decisionCalls = [];
   let upstreamCalls = 0, tlsObserved = false, redirectHits = 0;
   const startedStreams = new Set(), closedStreams = new Set();
   let idleTimeouts = 0;
   const {promise:releaseStream,resolve:release} = Promise.withResolvers();
   const {promise:releaseEcho,resolve:releaseReflectedFrame} = Promise.withResolvers();
   const upstream = await listen(async (req,res) => {
+    if (req.url === systemOneUpstreamPath && req.method === "POST" &&
+        req.headers.authorization === allowedHeader(decisionCredential)) {
+      assert.equal(req.headers["x-gomodel-user-path"],undefined);
+      assert.equal(req.headers["x-gomodel-labels"],undefined);
+      const body = await readFixtureJson(req);
+      decisionCalls.push(body);
+      if (body.state === "Synthetic upstream failure.") return answer(res,500,{error:decisionCredential});
+      return answer(res,200,{model:decisionModel,answers:{urgent:{type:"noul",noul:0.75}},
+        usage:{input_tokens:9,output_tokens:3}});
+    }
     if (req.url === "/redirect-target") redirectHits++;
     if (req.method !== "POST" || req.url !== chatRoute ||
         req.headers.authorization !== allowedHeader(providerKey)) return answer(res,403,{error:"denied"});
@@ -279,13 +327,14 @@ async function exercise(run,binary) {
       usage:{prompt_tokens:7,completion_tokens:3,total_tokens:10}});
   },{cert,key,minVersion:"TLSv1.2"});
   const child = startQualification([process.execPath,script,"inner",run,binary],{
-    env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,FIXTURE_MASTER:master,FIXTURE_PROVIDER:placeholder},
+    env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,FIXTURE_MASTER:master,FIXTURE_PROVIDER:placeholder,FIXTURE_DECISION_PROVIDER:decisionPlaceholder},
     stdio:["ignore","ignore","pipe","ipc"],
   });
   const egress = createFixtureEgress({port:upstream.port,credential:providerKey,ca:cert,idleMs:1800,onIdle:() => idleTimeouts++});
+  const decisionEgress = createFixtureEgress({port:upstream.port,credential:decisionCredential,ca:cert,systemOne:true});
   const peer = createQualificationPeer(child, async (op,input) => {
-    if (op !== "upstream") return {status:403,body:null};
-    const result = await egress("POST",chatRoute,input);
+    if (op !== "upstream" && op !== "system-one") return {status:403,body:null};
+    const result = op === "system-one" ? await decisionEgress("POST",systemOneRoute,input) : await egress("POST",chatRoute,input);
     let raw = "";
     for await (const chunk of result.body) raw += chunk;
     return {status:200,body:JSON.parse(raw)};
@@ -314,6 +363,7 @@ async function exercise(run,binary) {
       inferenceToken, deskToken, attribution:target, deskProject:target.project, model:completion.model,
       infer: (input,signal) => input.body.stream ? peer.stream("infer",input,signal) : privateCall("infer",input),
       readUsage: () => privateCall("reader-usage"),
+      decision:{token:decisionToken,invoke:input => privateCall("decide",input)},
     }));
     const addresses = new Set(["127.0.0.1","::1", ...Object.entries(networkInterfaces()).flatMap(([name,addresses]) =>
       addresses.filter(address => !address.internal).map(address =>
@@ -424,6 +474,37 @@ async function exercise(run,binary) {
     const echoTail = await readTail(echoed.it);
     assert.match(echoTail,/stream_incomplete/);
     assert.ok(!echoTail.includes(providerKey));
+    stage = "native decision route";
+    for (const [path,token] of [
+      [decisionsRoute,deskToken],[decisionsRoute,inferenceToken],[chatRoute,decisionToken],
+      [systemOneRoute,decisionToken],["/v1/usage",decisionToken],["/usage",decisionToken],
+      ["/admin/auth-keys",decisionToken],[decisionsRoute+"?scope=/",decisionToken],
+    ]) {
+      assert.equal((await call(front.url,path,{method:path.includes("usage") ? "GET" : "POST",
+        token,headers:spoof})).status,403,path);
+    }
+    assert.equal(await privateCall("decision-key-controls"),true,"managed key model and admin restrictions");
+    assert.equal(decisionCalls.length,0);
+    const requestDecision = body => call(front.url,decisionsRoute,{method:"POST",token:decisionToken,headers:spoof,body});
+    const decision = await requestDecision(decisionBody);
+    assert.equal(decision.status,200);
+    assert.deepEqual(decisionCalls[0],{model:decisionModel,state:decisionBody.input,
+      questions:{urgent:{type:"noul",instructions:"Is this urgent?"}}});
+    assert.equal(decision.body.model,decisionModel);
+    assert.deepEqual(decision.body.answers,[{name:"urgent",type:"predicate",probability:0.75}]);
+    assert.equal(decision.body.usage.total_tokens,12);
+    assert.equal(await privateCall("decision-observed"),true);
+    const decisionLabels = await retry(async () => {
+      const result = await privateCall("decision-labels");
+      return result.body?.length && result.body.map(row => row.label).sort();
+    });
+    assert.deepEqual(decisionLabels,["project:fixture-alpha","provider:opencode-decisions","role:decision-router","vmodel:shepherd/decision"]);
+    assert.ok(!JSON.stringify(decision).includes(decisionCredential));
+    const refused = await requestDecision({...decisionBody,input:"Synthetic upstream failure."});
+    assert.equal(refused.status,502);
+    assert.deepEqual(refused.body,{error:"decision unavailable"});
+    assert.ok(!JSON.stringify(refused).includes(decisionCredential));
+    assert.equal(decisionCalls.length,2);
     // Check the exact limitation of an operator-owned unprivileged namespace.
     // No backend request is made here. This tests namespace authority only.
     const joinCheck = spawnSync("/usr/bin/nsenter",["--target",String(ns.pid),"--user","--net","--","readlink","/proc/self/ns/net"],{timeout:2500,encoding:"utf8"});
@@ -439,6 +520,8 @@ async function exercise(run,binary) {
       inferredLabels:labelNames,stockUnboundUsageCallerScope:stockChoice.body.user_path,stockUnboundUsageDefaultScope:"/",
       stockReadKeyAdminStatus:403,sameUidJoin,joinResult,serviceStartedInDisposableNamespace:true,
       placeholderAuthVerified:true,redirectRejected:true,credentialEchoAndErrorsRejected:true,streamCredentialEchoRejected:true,
+      decisionSystemOnePath:systemOneUpstreamPath,decisionModel:decision.body.model,decisionPredicateProbability:decision.body.answers[0].probability,
+      decisionScopedLabels:decisionLabels,decisionKeyCrossUseDenied:true,decisionUpstreamFailureSanitized:true,
       incrementalStream:true,clientAbortClosedUpstream:true,idleStallClosedUpstream:true,
     };
   } catch (error) {
@@ -455,14 +538,14 @@ async function exercise(run,binary) {
   for (const entry of await readdir(run,{recursive:true,withFileTypes:true})) {
     if (entry.isFile()) {
       const bytes = await readFile(join(entry.parentPath,entry.name));
-      assert.ok(!bytes.includes(providerKey),"relay credential in persisted fixture state");
+      assert.ok(!bytes.includes(providerKey) && !bytes.includes(decisionCredential),"relay credential in persisted fixture state");
     }
   }
   return { ...evidence, processTreeExitConfirmed:true, forcedTeardown, persistedCredentialAbsent:true };
 }
 
 if (process.argv[2] === "inner") {
-  await inner(process.argv[3],process.argv[4],process.env.FIXTURE_PROVIDER,process.env.FIXTURE_MASTER);
+  await inner(process.argv[3],process.argv[4],process.env.FIXTURE_PROVIDER,process.env.FIXTURE_DECISION_PROVIDER,process.env.FIXTURE_MASTER);
 } else {
   await host(process.argv[2]);
 }
