@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, readdir, readlink } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, readlink, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -11,7 +11,8 @@ import { setImmediate as immediate, setTimeout as pause } from "node:timers/prom
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { codexResponsesPath, createFixtureCodexEgress } from "../lib/gomodel-egress-relay.mjs";
+import { createFixtureCodexEgress } from "../lib/gomodel-egress-relay.mjs";
+import { createFixtureCodexRelaySlot, relayAcknowledgementFilename } from "../lib/gomodel-codex-relay-slot.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import {
   qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
@@ -21,10 +22,12 @@ const hostname = "fixture-upstream.invalid";
 const wirePath = "/backend-api/codex/responses";
 const model = "fixture-model";
 const relayAccount = "fixture-relay-account";
+const rotatedAccount = "fixture-rotated-account";
+const config = { name: "fixture-codex", model };
 const synthetic = () => randomBytes(32).toString("hex");
-const bearer = account => [
+const bearer = (account, exp = Math.floor(Date.now() / 1000) + 3600) => [
   Buffer.from('{"alg":"RS256"}').toString("base64url"),
-  Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url"),
+  Buffer.from(JSON.stringify({ exp, "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url"),
   randomBytes(32).toString("base64url"),
 ].join(".");
 const sse = (type, fields) => "event: " + type + "\r\ndata: " +
@@ -54,12 +57,12 @@ async function close(server) {
   });
 }
 
-function upstreamHeadersMatch(req, credential) {
+function upstreamHeadersMatch(req, credential, expectedAccount = relayAccount) {
   const { authorization, "chatgpt-account-id": account, "content-type": type } = req.headersDistinct;
   return req.method === "POST" && req.url === wirePath &&
     req.socket.encrypted === true && req.socket.servername === hostname &&
     authorization?.length === 1 && authorization[0] === "Bearer " + credential &&
-    account?.length === 1 && account[0] === relayAccount && type?.length === 1 && type[0] === "application/json";
+    account?.length === 1 && account[0] === expectedAccount && type?.length === 1 && type[0] === "application/json";
 }
 
 test("Codex fixture relay pins its TLS destination, sends the bearer-bound account and rejects alternate requests", async () => {
@@ -153,6 +156,138 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
   });
 });
 
+test("private relay slot fences concurrent owners, interrupted saves and stale restart scopes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-relay-slot-"));
+  await qualifyThenRemoveScratch(dir, async () => {
+    const tls = await certificate(dir, hostname);
+    const first = bearer(relayAccount), second = bearer(rotatedAccount);
+    const journal = join(dir, relayAcknowledgementFilename);
+    const digest = value => createHash("sha256").update(value).digest("hex");
+    const wire = [];
+    const held = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const server = await listen(tls, async (req, res) => {
+      const generation = upstreamHeadersMatch(req, first, relayAccount) ? 1 :
+        upstreamHeadersMatch(req, second, rotatedAccount) ? 2 : 0;
+      wire.push(generation);
+      const { input } = await readFixtureJson(req);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (input === "held") {
+        res.flushHeaders();
+        held.resolve();
+        await release.promise;
+      }
+      res.end("data: [DONE]\n\n");
+    });
+
+    let failOnClockCheck = 0;
+    const options = {
+      config, acknowledgementDir: dir, relay: randomUUID(), state: randomUUID(),
+      port: server.address().port, ca: tls.cert, idleMs: 8000,
+      now() {
+        if (failOnClockCheck && --failOnClockCheck === 0) throw new Error("synthetic interruption");
+        return 5_000;
+      },
+    };
+    const body = { model, stream: true, store: false };
+    const noSlot = { message: "Relay slot unavailable" };
+    const check = (reply, status, result) => assert.equal(
+      isDeepStrictEqual(reply, { status, result }), true, "sanitized rotation result " + result,
+    );
+    let slot, oldStream;
+    try {
+      slot = await createFixtureCodexRelaySlot(options);
+      const firstScope = slot.scope;
+      await assert.rejects(createFixtureCodexRelaySlot(options), noSlot);
+      await assert.rejects(slot.forward({ body }), noSlot);
+      for (const wrong of [
+        { ...firstScope, destination: { ...firstScope.destination, model: "other-model" } },
+        { ...firstScope, destination: { ...firstScope.destination, origin: "https://other-fixture.invalid" } },
+        { ...firstScope, relay: randomUUID() }, { ...firstScope, state: randomUUID() },
+        { ...firstScope, epoch: randomUUID() },
+      ]) {
+        check(await slot.rotate(wrong, first), 403, "denied");
+      }
+      check(await slot.rotate(firstScope, "not-a-jwt"), 400, "invalid_token");
+      check(await slot.rotate(firstScope, bearer(undefined)), 400, "invalid_token");
+      check(await slot.rotate(firstScope, bearer(relayAccount, 4)), 400, "expired_token");
+      await assert.rejects(stat(journal), { code: "ENOENT" });
+
+      const applying = slot.rotate(firstScope, first);
+      check(await slot.rotate(firstScope, second), 409, "update_in_progress");
+      await assert.rejects(slot.forward({ body }), noSlot);
+      check(await applying, 200, "applied");
+      check(await slot.rotate(firstScope, first), 200, "unchanged");
+      const raw = await readFile(journal, "utf8");
+      assert.equal(!raw.includes(first) && !raw.includes(relayAccount), true, "private journal carries no bearer or account");
+      assert.equal(JSON.parse(raw).digest === digest(first), true);
+      assert.equal((await stat(journal)).mode & 0o777, 0o600);
+      await assert.rejects(slot.forward({ body: { ...body, model: "other-model" } }), noSlot);
+
+      const opened = slot.forward({ body: { ...body, input: "held" } });
+      await held.promise;
+      oldStream = await opened;
+      await assert.rejects(slot.close(), noSlot);
+      check(await slot.rotate(firstScope, second), 200, "applied");
+      const latest = await slot.forward({ body });
+      for await (const _ of latest.body) {}
+      await latest.closed;
+      release.resolve();
+      for await (const _ of oldStream.body) {}
+      await oldStream.closed;
+      assert.deepEqual(wire, [1, 2], "each request uses the same bearer and claim snapshot");
+
+      failOnClockCheck = 3; // Interrupt after the pending record is synced.
+      check(await slot.rotate(firstScope, first), 502, "save_unconfirmed");
+      assert.equal(JSON.parse(await readFile(journal, "utf8")).status, "pending");
+      check(await slot.rotate(firstScope, first), 409, "reconciliation_required");
+      await assert.rejects(slot.forward({ body }), noSlot);
+      await slot.close();
+
+      check(await slot.rotate(firstScope, first), 403, "denied");
+      await assert.rejects(slot.forward({ body }), noSlot);
+
+      const restoredDir = join(dir, "restored");
+      await mkdir(restoredDir, { mode: 0o700 });
+      await copyFile(journal, join(restoredDir, relayAcknowledgementFilename));
+      const restored = await createFixtureCodexRelaySlot({ ...options, acknowledgementDir: restoredDir });
+      try {
+        check(await restored.rotate(restored.scope, first), 409, "reconciliation_required");
+      } finally {
+        await restored.close();
+      }
+
+      for (const replacement of [{ state: randomUUID() }, { config: { ...config, model: "other-model" } }]) {
+        const mismatched = await createFixtureCodexRelaySlot({ ...options, ...replacement });
+        try {
+          check(await mismatched.rotate(mismatched.scope, first), 409, "reconciliation_required");
+        } finally {
+          await mismatched.close();
+        }
+      }
+      slot = await createFixtureCodexRelaySlot(options);
+      check(await slot.rotate(firstScope, first), 403, "denied");
+      await assert.rejects(slot.forward({ body }), noSlot);
+      check(await slot.rotate(slot.scope, first), 200, "applied");
+      const applied = JSON.parse(await readFile(journal, "utf8"));
+      assert.equal(applied.digest === digest(first) && applied.epoch === slot.scope.epoch, true);
+      await slot.close();
+      slot = await createFixtureCodexRelaySlot(options);
+      await assert.rejects(slot.forward({ body }), noSlot);
+      check(await slot.rotate(slot.scope, first), 200, "applied");
+      await slot.close();
+      await writeFile(join(dir, ".codex-relay-owner"), "", { flag: "wx", mode: 0o600 });
+      await assert.rejects(createFixtureCodexRelaySlot(options), noSlot);
+    } finally {
+      release.resolve();
+      oldStream?.cancel();
+      await oldStream?.closed;
+      await close(server);
+      await slot?.close();
+    }
+  });
+});
+
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
 test("pinned GoModel ChatGPT Responses through the private adapter and fixed HTTPS relay",
   { skip: !binary, timeout: 50_000 }, async t => {
@@ -172,11 +307,14 @@ test("pinned GoModel ChatGPT Responses through the private adapter and fixed HTT
 async function qualify(dir, binary) {
   const tls = await certificate(dir, hostname);
   const master = synthetic(), placeholder = bearer("fixture-placeholder-account"), credential = bearer(relayAccount);
-  const escapedBearer = credential.replaceAll(".", "\\u002e");
+  const rotated = bearer(rotatedAccount);
+  const escapedBearer = rotated.replaceAll(".", "\\u002e");
   const scopedSession = "scoped-" + createHash("sha256").update("/projects/fixture-codex\0fixture-session")
     .digest("hex").slice(0, 32);
-  const secrets = [master, placeholder, credential, escapedBearer];
-  const redacted = value => secrets.every(secret => !value.includes(secret));
+  const secrets = [master, placeholder, credential, rotated, escapedBearer, relayAccount, rotatedAccount];
+  const digests = [credential, rotated].map(token => createHash("sha256").update(token).digest("hex"));
+  const redacted = (value, privateJournal = false) =>
+    secrets.every(secret => !value.includes(secret)) && (privateJournal || digests.every(digest => !value.includes(digest)));
   const response = { id: "resp_fixture", object: "response", status: "in_progress", model, output: [] };
   const created = sse("response.created", { response });
   const deltaEvent = delta => sse("response.output_text.delta", { delta, item_id: "msg_fixture", output_index: 0, content_index: 0 });
@@ -201,7 +339,9 @@ async function qualify(dir, binary) {
       input: [{ type: "message", role: "user", content: [{ type: "input_text", text: scenario }] }],
       ...(withSession && { prompt_cache_key: "fixture-cache" }),
     };
-    if (!scenarios.includes(scenario) || !upstreamHeadersMatch(req, credential) || !isDeepStrictEqual(body, expected) ||
+    const key = withSession ? credential : rotated;
+    const account = withSession ? relayAccount : rotatedAccount;
+    if (!scenarios.includes(scenario) || !upstreamHeadersMatch(req, key, account) || !isDeepStrictEqual(body, expected) ||
         req.headers["session-id"] !== (withSession ? scopedSession : undefined) ||
         req.headers["idempotency-key"] || !redacted(JSON.stringify(body))) {
       badRequests++;
@@ -209,10 +349,10 @@ async function qualify(dir, binary) {
       return;
     }
     calls.push(scenario);
-    if (scenario === "http-error") return res.writeHead(429, { "X-Reflected": credential }).end(credential);
-    if (scenario === "redirect") return res.writeHead(307, { Location: "/redirect-target" }).end(credential);
+    if (scenario === "http-error") return res.writeHead(429, { "X-Reflected": key }).end(key);
+    if (scenario === "redirect") return res.writeHead(307, { Location: "/redirect-target" }).end(key);
     if (scenario === "wrong-type") {
-      return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ error: credential }));
+      return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ error: key }));
     }
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     if (scenario === "oversized-frame") return res.end(created + deltaEvent("x".repeat(65536)) + complete);
@@ -227,7 +367,7 @@ async function qualify(dir, binary) {
       await gates[scenario].promise;
     }
     if (scenario === "echo") {
-      const reflected = deltaEvent(credential).replace(credential, escapedBearer);
+      const reflected = deltaEvent(key).replace(key, escapedBearer);
       const split = reflected.indexOf(escapedBearer) + 12;
       res.write(reflected.slice(0, split));
       await immediate();
@@ -237,11 +377,16 @@ async function qualify(dir, binary) {
     return res.end((scenario === "buffered" ? created : "") + complete);
   });
 
-  let child, exercised = false;
+  let child, slot, exercised = false;
   try {
-    const relay = createFixtureCodexEgress({
-      port: upstream.address().port, credential, ca: tls.cert, idleMs: 2200, onIdle: () => idleTimeouts++,
+    const acknowledgementDir = join(dir, "relay-operator");
+    await mkdir(acknowledgementDir, { mode: 0o700 });
+    slot = await createFixtureCodexRelaySlot({
+      config, acknowledgementDir, relay: randomUUID(), state: randomUUID(),
+      port: upstream.address().port, ca: tls.cert, idleMs: 2200, onIdle: () => idleTimeouts++,
     });
+    assert.equal(isDeepStrictEqual(await slot.rotate(slot.scope, credential),
+      { status: 200, result: "applied" }), true, "first relay snapshot");
     const worker = fileURLToPath(new URL("./fixtures/gomodel-codex-egress-worker.mjs", import.meta.url));
     child = startQualification(["--fork", process.execPath, worker, dir, binary], {
       env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, FIXTURE_MASTER: master, FIXTURE_PLACEHOLDER: placeholder },
@@ -250,7 +395,7 @@ async function qualify(dir, binary) {
     const ended = once(child, "exit");
     const peer = createQualificationPeer(child, () => ({ status: 403, body: null }), (op, input, signal) => {
       if (op !== "codex-upstream") throw new Error("Invalid fixture operation");
-      return relay("POST", codexResponsesPath, input, signal);
+      return slot.forward(input, signal);
     });
     const [ready] = await Promise.race([
       once(child, "message", { signal: AbortSignal.timeout(18_000) }), ended,
@@ -279,6 +424,8 @@ async function qualify(dir, binary) {
     assert.equal(answer.status, 200, "native buffered Responses");
     assert.ok(answer.body?.status === "completed" && answer.body?.output?.[0]?.content?.[0]?.text === "synthetic answer" &&
       answer.body?.usage?.total_tokens === 10, "native collapse uses completed envelope and output item");
+    assert.equal(isDeepStrictEqual(await slot.rotate(slot.scope, rotated),
+      { status: 200, result: "applied" }), true, "rotated relay snapshot");
     const incremental = await stream("incremental", AbortSignal.timeout(9000), gates.incremental.resolve);
     assert.ok(!incremental.includes("\r") && incremental.includes("first-fixture-delta") && incremental.includes('"type":"response.completed"') &&
       incremental.match(/data: \[DONE\]/g)?.length === 1, "incremental native SSE with one synthesized DONE");
@@ -318,11 +465,13 @@ async function qualify(dir, binary) {
         assert.equal(child.exitCode, 0, "private GoModel exited cleanly");
       }
     }
+    await slot?.close();
   }
   for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
     if (entry.isFile()) {
       const bytes = await readFile(join(entry.parentPath, entry.name));
-      assert.equal(redacted(bytes), true, "fixture files and gateway logs contain no raw credentials");
+      assert.equal(redacted(bytes, entry.name === relayAcknowledgementFilename), true,
+        "fixture files and gateway logs contain no raw credentials or misplaced digests");
     }
   }
 }
