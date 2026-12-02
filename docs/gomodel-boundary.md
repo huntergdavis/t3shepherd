@@ -72,3 +72,6 @@ The approved smoke command takes the assigned private regular file on FD 3 and p
 ```sh
 node scripts/gomodel-production.mjs --smoke-fd3 "$pinned_binary" "$private_scratch" 3< "$assigned_provider_file"
 ```
+
+
+The smoke receipt's upstream phase is the last observed relay stage. Before connection covers the fixed request and resolution checks. Transport means the relay entered its connection/HTTPS request path without observing final response headers. It does not establish that a connection or request reached the provider. An upstream status is recorded only when the relay observes it on response headers. HTTP status and response-headers stages distinguish a non-200 response from a 200 with a rejected content type. Response body covers interrupted, oversized, invalid or disallowed JSON. Body validated means the relay checked the JSON. GoModel still has to translate the answer and the local frontend still has to accept the predicate. Local HTTP status, acceptance and teardown are separate. A null upstream field means that observation was unavailable. The receipt does not report provider bodies, addresses or billing.

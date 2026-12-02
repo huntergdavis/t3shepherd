@@ -264,7 +264,8 @@ export async function runDisposableSmoke(scratch, start, exercise) {
 async function smoke(binary, scratch) {
   const outcome = {
     path: systemOneUpstreamPath, model: target, phase: "arguments",
-    relay: "not_invoked", status: null, accepted: null, teardown: "not_started",
+    relay: "not_invoked", upstreamPhase: null, upstreamStatus: null,
+    status: null, accepted: null, teardown: "not_started",
   };
   try {
     if (process.argv.length !== 5 || typeof binary !== "string" || typeof scratch !== "string" ||
@@ -275,7 +276,10 @@ async function smoke(binary, scratch) {
       // Entering the HTTPS relay does not establish a dial or provider receipt.
       if (outcome.relay === "invoked") throw failure();
       outcome.relay = "invoked";
-      return openUpstream(...args);
+      return openUpstream(...args, (phase, status) => {
+        outcome.upstreamPhase = phase;
+        if (Number.isInteger(status) && status >= 100 && status <= 599) outcome.upstreamStatus = status;
+      });
     };
     const token = () => randomBytes(32).toString("hex");
     const credentials = { master: token(), desk: token(), decision: token(), project: "isolated-smoke" };
