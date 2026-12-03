@@ -1,5 +1,6 @@
 import { compactProviderUsage, nextProviderReset } from "./compact-provider-usage.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
+import { mountRoiPanel } from "./roi-panel.js";
 import { installDeskResize } from "./desk-resize.js";
 import { describeHostMonitor } from "./host-monitor.js";
 import {
@@ -206,7 +207,7 @@ function setCompactHost(next) {
     }
   }
 }
-const stripPanels = new Map(["host", "providers", "projects", "play"].map(key => [key, {
+const stripPanels = new Map(["host", "providers", "roi", "projects", "play"].map(key => [key, {
   panel: document.querySelector("#desk-" + key),
   button: document.querySelector("#" + key + "-toggle"),
   checkbox: document.querySelector("#" + key + "-check"),
@@ -221,6 +222,7 @@ const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
 const legacyUsageRefresh = [];
+let selectedRoiDays = 1;
 let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
 let embeddedProjectsSequence, embeddedShellProbe, embeddedShellNeedsWork = false;
 
@@ -319,6 +321,12 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
     if (open) renderCompactHost(compactHostSample);
     return;
   }
+  if (key === "roi") {
+    if (open && state && !stripRefresh.has(key))
+      stripRefresh.set(key, createRoiRefresh(panel, state.env.environmentId));
+    stripRefresh.get(key)?.visibilityChanged();
+    return;
+  }
   if (open && state && !populatedPanels.has(key)) {
     populatedPanels.add(key);
     const environmentId = state.env.environmentId, generation = version;
@@ -397,7 +405,10 @@ function resetStripPanels(clear = false) {
   embeddedProjects = null;
   stopEmbeddedShellUpdates();
   closePanelPicker();
-  if (clear) openPanels.clear();
+  if (clear) {
+    openPanels.clear();
+    selectedRoiDays = 1;
+  }
   for (const poll of stripRefresh.values()) poll.stop();
   stripRefresh.clear();
   populatedPanels.clear();
@@ -2400,6 +2411,44 @@ function startStatusPolling(generation, view, update = () => {}) {
 }
 function providerUsageReads(render) {
   return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex], ["gemini-status", render.gemini], ["antigravity-quota", render.antigravity]];
+}
+
+function createRoiRefresh(panel, environmentId) {
+  const generation = version;
+  const visible = () => compactHostVisible() && !panel.hidden && generation === version;
+  let authority;
+  const view = mountRoiPanel(panel, selectedRoiDays, days => {
+    if (generation !== version || days === selectedRoiDays) return;
+    selectedRoiDays = days;
+    view.loading();
+    poll.cancel();
+    poll.request();
+  });
+  const poll = createHostRefresh({
+    visible,
+    read(signal) {
+      authority = ++deskReadOrder;
+      return api("/desk/api/roi?days=" + selectedRoiDays, undefined, signal);
+    },
+    publish(report) {
+      if (authority < verifiedDeskRead) return poll.request();
+      if (report?.environmentId === environmentId) return view.publish(report, selectedRoiDays);
+      view.unavailable();
+      if (typeof report?.environmentId === "string" && report.environmentId) verifyPanelEnvironment();
+    },
+    failed(error) {
+      if (authority < verifiedDeskRead) return poll.request();
+      view.unavailable();
+      handleDeskAccessLoss(error);
+    },
+  });
+  return {
+    stop: poll.stop,
+    visibilityChanged() {
+      if (!visible()) view.loading();
+      poll.visibilityChanged();
+    },
+  };
 }
 
 function createProviderUsageRefresh(visible, environmentId, path, publish) {
