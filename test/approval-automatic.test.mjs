@@ -3,7 +3,9 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settle } from "node:timers/promises";
 import test from "node:test";
 import { approvalDigest, createApprovalActivityPoller } from "../lib/approval-activity.mjs";
+import { buildApprovalExceptionAdvisory } from "../lib/approval-exception-advisory.mjs";
 import { startApprovalShellWatcher } from "../lib/approval-shell-watcher.mjs";
+import { createWakeTriage } from "../lib/decisions/wake-triage.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { matchApproval } from "../public/native-approval.js";
@@ -532,6 +534,41 @@ test("reserved roles, self-approval, a decline-only card and over-budget IDs are
     ["auto-self-approval", "auto-owner-reserved", "auto-owner-reserved", "auto-accept-not-offered", "auto-request-id-out-of-budget"]);
   assert.ok(rows.every(row => row.attempt === null && row.sequence === null && row.decision === null));
   assert.match(JSON.parse(rows.at(-1).target)[3].sha256, /^[0-9a-f]{64}$/);
+});
+
+test("unavailable and slow synthetic Decisions leave routine approvals and exceptions unchanged", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(t);
+  const [worker, coordinator, reserved] = lanes.slice(1, 4).map(lane => hint(lane));
+  for (const thread of [worker, coordinator, reserved]) f.responses.set(thread.id, projection(thread));
+  const poller = f.createPoller();
+  const env = { T3SHEPHERD_DECISION_WAKE_TRIAGE: "1" };
+  const sample = { status: "quiet" };
+
+  assert.equal((await createWakeTriage({ env })(sample)).reason, "client-unavailable");
+  assert.deepEqual(await poller.check([worker]), { recorded: 1, unavailable: 0 });
+
+  let slowSignal;
+  const inFlight = createWakeTriage({ env, requestDecision(_, signal) {
+    slowSignal = signal;
+    return new Promise(() => {});
+  } })(sample);
+  assert.deepEqual(await poller.check([coordinator, reserved]), { recorded: 1, unavailable: 0 });
+  assert.equal(slowSignal.aborted, false);
+
+  const rows = f.db.prepare("SELECT * FROM prototype_approval_audit ORDER BY id").all();
+  assert.deepEqual(rows.map(row => row.outcome), [
+    "claimed", "dispatching", "dispatch-recorded", "claimed", "dispatching", "dispatch-recorded", "auto-owner-reserved",
+  ]);
+  assert.equal(buildApprovalExceptionAdvisory(rows[2], { pending: true }), null);
+  assert.equal(buildApprovalExceptionAdvisory(rows[5], { pending: true }), null);
+  assert.equal(buildApprovalExceptionAdvisory(rows[6], { pending: true }).recommendedAction, "inspect_owner_reservation");
+
+  t.mock.timers.tick(500);
+  assert.equal((await inFlight).reason, "timeout");
+  assert.deepEqual(f.db.prepare("SELECT * FROM prototype_approval_audit ORDER BY id").all(), rows);
+  assert.deepEqual(f.frames.map(({ threadId, decision }) => [threadId, decision]),
+    [[worker.id, "accept"], [coordinator.id, "accept"]]);
 });
 
 for (const condition of ["withdrawn choice", "different environment", "revoked actor", "previous denial", "native denial", "cleared hint"]) {
