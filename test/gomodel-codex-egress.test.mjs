@@ -511,9 +511,14 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assert.equal((await request(canary.route, canaryRequest(), { headers: { Authorization: "Bearer wrong" } })).status, 403);
         assert.equal((await request(canary.route, { ...canaryRequest(), model })).status, 400);
         assert.equal((await request(canary.route, { ...canaryRequest(), input: "arbitrary" })).status, 400);
+        const prior = { type: "message", role: "user", content: [{ type: "input_text", text: "Previous turn" }] };
+        assert.equal((await request(canary.route, { ...canaryRequest(), input: [prior, ...canaryRequest().input] })).status, 400);
         assert.equal(calls, 0, "refused requests cannot reach the fixture");
         const body = canaryRequest();
         body.input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: "must stay local" }] });
+        body.input.splice(1, 0, {
+          ...prior, content: [{ type: "input_text", text: "<environment_context>\nmust stay local\n</environment_context>\n" }],
+        });
         body.instructions = "must stay local";
         body.tools = [{ type: "function", name: "private_tool" }];
         const response = await request(canary.route, body);
