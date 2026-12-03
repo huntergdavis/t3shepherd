@@ -1,6 +1,6 @@
 # GoModel provider cutover and rollback
 
-This slice rehearses configuration and rollback with disposable data. The fixture computes in-memory changes and starts no processes or network connections. Its snapshot shape combines a T3-style `providerInstances` map with synthetic launch arguments, environment variables, and Pi model settings. Keep the proposed output in the fixture. [#204](https://github.com/huntergdavis/t3shepherd/issues/204) · [#210](https://github.com/huntergdavis/t3shepherd/issues/210)
+The configuration rehearsal uses in-memory snapshots. Claude and Codex use synthetic launch arguments and environment data. Pilot Pi uses the native provider instance envelope and a separate disposable Pi profile. [#204](https://github.com/huntergdavis/t3shepherd/issues/204) · [#210](https://github.com/huntergdavis/t3shepherd/issues/210)
 
 ## Offline rehearsal
 
@@ -12,17 +12,47 @@ TMPDIR="$(cd ../tmp && pwd -P)" node --test --test-concurrency=2 test/gomodel-pr
 ```
 
 1. Prepare a plan from a direct fixture snapshot for one provider. Apply it twice with the same plan. The second apply is a no-op. Check the selected entry and compare all other entries and defaults to the baseline.
-2. With the plan still staged, select a launch with `T3SHEPHERD_BYPASS_GOMODEL=1`. Compare the returned entry, including argv, environment, and Pi model settings, to the original. Bypass selects the saved baseline without editing the staged snapshot.
+2. With the plan still staged, pass `T3SHEPHERD_BYPASS_GOMODEL=1` to the fixture selector. Compare the returned entry, including launch arguments and environment, to the original. The selector returns the saved direct entry without editing the staged snapshot.
 3. Restore the selected entry using the same plan. Check the baseline again, including a later unrelated settings edit. Restoration is idempotent and refuses to overwrite a divergent selected entry. Recover its original direct launch from the retained plan and reconcile the entry before restoring.
 
 | Provider | Intended configuration from the fixture |
 | --- | --- |
-| `pilot-pi` | Add one `gomodel` custom provider with `openai-models-list` discovery and the attributed `/attr/p/<project>/r/<role>/prov/pi/v1` base. Keep existing Pi providers and model defaults. |
+| `pilot-pi` | Stage a disposable agent directory on the selected instance. Gateway routing remains blocked at the pinned releases. |
 | `claudeAgent` | Resolve the CWD lane and use `/attr/p/<project>/r/<role>/prov/claudeagent` as `ANTHROPIC_BASE_URL`. The launcher supplies the shim bearer as `ANTHROPIC_AUTH_TOKEN`. The pinned shim forwards exact `POST /v1/messages` under that base to gateway `/p/anthropic/v1/messages`, using a separate scoped gateway bearer for `claude-agent.key`. |
 | `codex` | Select `model_provider=gomodel` with the `/shared/prov/codex/v1` base and the Responses wire API. Resolve the scoped `codex.key` via a launch-only environment reference. Preserve the existing `sheep-recall` and `t3shepard-team` MCP arguments. |
 | Antigravity (`agy`) | Keep the existing direct launch and native quota. Use Gemini through `pilot-pi` when gateway routing for Gemini is qualified. |
 
-The credential fields in the fixture are references. The Claude case follows the existing synthetic listener's separate bearer contract. The Codex case follows the existing shared Responses path. Pi discovery is a candidate shape. Confirm the selected Pi build's discovery format and the shim's Pi route before its first canary. [Claude fixture](../test/gomodel-claude-wrapper.test.mjs) · [Shared Codex fixture](../test/gomodel-attribution-shim.test.mjs) · [Pi model configuration](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md) · [Discovery mode reference](https://github.com/can1357/oh-my-pi/blob/main/docs/models.md) · [Codex provider configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
+The Claude and Codex credential fields are references. The Claude case follows the existing synthetic listener's separate bearer contract. The Codex case follows the existing shared Responses path. [Claude fixture](../test/gomodel-claude-wrapper.test.mjs) · [Shared Codex fixture](../test/gomodel-attribution-shim.test.mjs) · [Codex provider configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
+
+## Pilot Pi qualification
+
+**Launch configuration.** T3 nightly `v0.1.11-nightly.20261117.4851` at `b387e3a179d7495321019363c5ba11e847834cd0` takes `binaryPath` and the `launchArgs` string from `providerInstances["pilot-pi"].config` and environment rows from the instance's top-level `environment`. The probe and session adapter forward the instance environment to Pi. T3 rejects `--no-session` in user launch arguments and requires `--model` when `--provider` is specified. [T3 release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.11-nightly.20261117.4851) · [Instance schema](https://github.com/pingdotgg/t3code/blob/b387e3a179d7495321019363c5ba11e847834cd0/packages/contracts/src/providerInstance.ts#L66-L83) · [Pi settings](https://github.com/pingdotgg/t3code/blob/b387e3a179d7495321019363c5ba11e847834cd0/packages/provider-pi/src/settings.ts#L11-L37) · [Launch argument validation](https://github.com/pingdotgg/t3code/blob/b387e3a179d7495321019363c5ba11e847834cd0/packages/provider-pi/src/server/mcpInjection.ts#L15-L33) · [Provider and model pairing](https://github.com/pingdotgg/t3code/blob/b387e3a179d7495321019363c5ba11e847834cd0/packages/provider-pi/src/server/mcpInjection.ts#L103-L159) · [Session environment](https://github.com/pingdotgg/t3code/blob/b387e3a179d7495321019363c5ba11e847834cd0/packages/provider-pi/src/server/adapter.ts#L4359-L4369)
+
+Stage one `{ name: "PI_CODING_AGENT_DIR", value: "/absolute/disposable/profile", sensitive: false }` row on `pilot-pi`. Pi resolves `models.json` and the rest of its profile under that directory. Keep independent direct and staged fixture directories with the same model defaults. The plan preserves the binary, launch arguments, other environment rows, server and project defaults, and the other provider instances, including Antigravity's direct entry. Bypass selects the saved direct entry. Restoring the plan also restores the absence of a prior override. The environment flag is interpreted by the fixture selector. Live launcher integration remains open. [Pi agent directory](https://github.com/earendil-works/pi/blob/4a080252f06caf63a525d7873c5d94d3c23887e0/packages/coding-agent/src/config.ts#L604-L634) · [Provider plan tests](../test/gomodel-provider-config.test.mjs)
+
+**Discovery.** On stock Pi `v1.4.0` at `4a080252f06caf63a525d7873c5d94d3c23887e0`, the candidate from #244 adds zero GoModel models. `openai-models-list` comes from Oh My Pi's `models.yml` contract. Stock Pi's custom provider in `models.json` builds its catalog from the registered provider's models and explicit `models` entries. [#244](https://github.com/huntergdavis/t3shepherd/pull/244) · [Oh My Pi discovery schema](https://github.com/can1357/oh-my-pi/blob/eca5412f3231843dda153273dd894bb385117167/docs/models.md#L346-L350) · [Stock Pi schema](https://github.com/earendil-works/pi/blob/4a080252f06caf63a525d7873c5d94d3c23887e0/packages/coding-agent/src/core/model-config.ts#L89-L124) · [Model composition](https://github.com/earendil-works/pi/blob/4a080252f06caf63a525d7873c5d94d3c23887e0/packages/coding-agent/src/core/provider-composer.ts#L302-L343)
+
+T3 starts its status probe with `--mode rpc`, `--no-session` and `--offline` and sends `get_state` and `get_available_models`. The disposable Pi RPC probe returned the staged marker and the direct model with and without `--offline`, with zero requests to the reachable mock catalog. The explicit-model control exposed both mock IDs under `gomodel/`. Bypass and restore returned the original inventory and default. [Probe launch](https://github.com/pingdotgg/t3code/blob/b387e3a179d7495321019363c5ba11e847834cd0/packages/provider-pi/src/server/status.ts#L140-L198) · [RPC launch arguments](https://github.com/pingdotgg/t3code/blob/b387e3a179d7495321019363c5ba11e847834cd0/packages/provider-pi/src/server/mcpInjection.ts#L274-L286) · [Stock Pi RPC](https://github.com/earendil-works/pi/blob/4a080252f06caf63a525d7873c5d94d3c23887e0/packages/coding-agent/src/modes/rpc/rpc-mode.ts#L488-L491)
+
+**Shim wiring.** On t3shepherd main `5a6bf0f4ecf4d51e57d77f4414de7913a24aa6c0`, the shim accepts a single configured Claude or Codex POST route per listener. The disposable listener rejects both `GET /attr/p/example/r/writer/prov/pi/v1/models` and `POST /attr/p/example/r/writer/prov/pi/v1/chat/completions` with HTTP 400 and no upstream request. The current Pi bootstrap key specifies the `gemini/` prefix with passthrough disabled. The routing fixture rejects generating a Pilot Pi gateway plan until the catalog and shim path are qualified. [Shim paths](../lib/gomodel-attribution-shim.mjs) · [Bootstrap scope](../scripts/gomodel-bootstrap-keys.mjs)
+
+### Reproduce the native Pi probe
+
+Save the Pi 1.4.0 package archive at `../upstream/pi-coding-agent-1.4.0.tgz` next to the checkout or exact-head archive. The Linux probe runs Pi RPC and fresh loopback listeners in a private network namespace with synthetic credentials and a disposable home. T3 launch behavior is traced from source. [Pi package archive](https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz)
+
+```sh
+set -eu
+mkdir -p ../tmp
+pi_fixture=$(mktemp -d ../upstream/pi-dist.XXXXXX)
+printf '%s  %s\n' d155c16ef6fa00960fbf58b2911536e80b05f33700e0b14fbd08967ede0c7428 \
+  ../upstream/pi-coding-agent-1.4.0.tgz | sha256sum -c -
+tar -xzf ../upstream/pi-coding-agent-1.4.0.tgz -C "$pi_fixture" --strip-components=1
+env -i PATH=/usr/bin:/bin TMPDIR="$(realpath ../tmp)" PI_FIXTURE_PACKAGE="$(realpath "$pi_fixture")" \
+  unshare --user --map-root-user --net sh -eu -c '
+    ip link set lo up
+    exec node --test --test-concurrency=2 test/fixtures/gomodel-pi-discovery.mjs
+  '
+```
 
 ## Live gates and canary order
 
@@ -30,7 +60,7 @@ Keep #204 open for the live [#199 credential and relay gate](https://github.com/
 
 Advance only after the current canary and its bypass check pass.
 
-1. **Pilot Pi test thread.** Check `GET /models` under the attributed `/v1` base with an empty catalog cache, then route an owner-selected model through the shim. Verify the approved inference aliases under `shepherd/` and `opencode-go` models before default use. `shepherd/decision` uses the Decisions API. Check metadata against the canary's project and role.
+1. **Pilot Pi test thread.** The stock catalog integration, the scoped shim routes, and the launcher bypass need evidence before this canary. Once qualified and authorized, check the catalog from an empty cache, then route an owner-selected model through the shim. Verify the approved inference aliases under `shepherd/` and `opencode-go` models under the canary's scoped credentials. `shepherd/decision` uses the Decisions API. Check metadata against the canary's project and role.
 2. **Claude test thread.** Send two equivalent cacheable Messages turns. Record cache creation and read input tokens and cache hit percentage using read tokens divided by all input tokens. Verify creation on the first turn and reuse on the second, plus the lane's attribution and distinct shim and gateway credentials.
 3. **Codex test thread.** Qualify an isolated app-server launch. Verify incremental Responses SSE, clean completion and usage, both MCP flags, and read-only correlation with the expected project and role or the documented shared or unattributed fallback. Confirm the OAuth bearer and account stay in the operator-owned relay.
 4. **Default change.** After the three receipts and the rollback checks, use a separate owner-authorized change to select the qualified default. Keep Antigravity direct.

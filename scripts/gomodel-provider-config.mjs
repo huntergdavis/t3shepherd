@@ -1,7 +1,9 @@
+import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeSlug, resolveGoModelUrls } from "../lib/gomodel-contract.mjs";
 
-const drivers = { "pilot-pi": "pi", claudeAgent: "claudeAgent", codex: "codex" };
+const pilotPi = "pilot-pi";
+const piAgentDir = "PI_CODING_AGENT_DIR";
 const claudeShimRef = "${T3SHEPHERD_CLAUDE_SHIM_TOKEN}";
 
 function isRecord(value) {
@@ -15,26 +17,6 @@ function selectedInstance(snapshot, provider) {
 
 function attributedBase(shimUrl, project, role, driver) {
   return `${shimUrl}/attr/p/${normalizeSlug(project)}/r/${normalizeSlug(role)}/prov/${normalizeSlug(driver)}`;
-}
-
-function routedPiModels(models = {}, baseUrl) {
-  if (!isRecord(models) || (models.providers !== undefined && !isRecord(models.providers))) {
-    throw new TypeError("Expected a Pi models fixture with a provider map");
-  }
-  const providers = models.providers ?? {};
-  if (Object.hasOwn(providers, "gomodel")) throw new TypeError("The Pi fixture already owns a gomodel provider");
-  return {
-    ...models,
-    providers: {
-      ...providers,
-      gomodel: {
-        baseUrl,
-        api: "openai-completions",
-        apiKey: "$T3SHEPHERD_PI_SHIM_TOKEN",
-        discovery: { type: "openai-models-list" },
-      },
-    },
-  };
 }
 
 function routedClaudeEnv(directEnv, baseUrl) {
@@ -73,14 +55,16 @@ function routedCodexArgs(directArgs, baseUrl) {
   ];
 }
 
-// A provider fixture contains a launch { argv, env } and, for Pi, optional
-// modelsConfig. These are in-memory inputs from a disposable direct baseline.
+// Claude and Codex consume a synthetic launch { argv, env } from a disposable direct baseline.
 export function planProviderConfig(snapshot, provider, { shimUrl, project, role } = {}) {
-  if (typeof provider !== "string" || !Object.hasOwn(drivers, provider)) {
+  if (provider === pilotPi) {
+    throw new TypeError("Pilot Pi gateway discovery and routing are unqualified");
+  }
+  if (provider !== "claudeAgent" && provider !== "codex") {
     throw new TypeError("Provider cannot be staged in the routing fixture");
   }
   const instance = selectedInstance(snapshot, provider);
-  if (instance?.driver !== drivers[provider] || !isRecord(instance.launch) ||
+  if (instance?.driver !== provider || !isRecord(instance.launch) ||
       !Array.isArray(instance.launch.argv) || instance.launch.argv.some(arg => typeof arg !== "string") ||
       !isRecord(instance.launch.env)) {
     throw new TypeError("Expected a matching provider instance and direct launch fixture");
@@ -91,9 +75,6 @@ export function planProviderConfig(snapshot, provider, { shimUrl, project, role 
   const routed = structuredClone(direct);
 
   switch (provider) {
-    case "pilot-pi":
-      routed.modelsConfig = routedPiModels(direct.modelsConfig, attributedBase(shim, project, role, "pi") + "/v1");
-      break;
     case "claudeAgent":
       routed.launch.env = routedClaudeEnv(direct.launch.env, attributedBase(shim, project, role, "claudeAgent"));
       break;
@@ -101,7 +82,38 @@ export function planProviderConfig(snapshot, provider, { shimUrl, project, role 
       routed.launch.argv = routedCodexArgs(direct.launch.argv, shim + "/shared/prov/codex/v1");
       break;
   }
+  return providerPlan(provider, direct, routed);
+}
 
+// The caller prepares a disposable Pi profile separately. T3 passes this
+// directory override to Pi using the selected provider instance's environment.
+export function planPilotPiProfile(snapshot, stagedAgentDir) {
+  const direct = structuredClone(selectedInstance(snapshot, pilotPi));
+  if (direct?.driver !== "pi" || (direct.environment !== undefined && !Array.isArray(direct.environment))) {
+    throw new TypeError("Expected a Pilot Pi fixture with a provider instance environment");
+  }
+  if (typeof stagedAgentDir !== "string" || !isAbsolute(stagedAgentDir)) {
+    throw new TypeError("Expected an absolute staged Pi profile directory");
+  }
+  const environment = direct.environment ?? [];
+  const matches = environment.filter(variable => variable?.name === piAgentDir);
+  const [previous] = matches;
+  if (matches.length > 1 || (previous &&
+      (typeof previous.value !== "string" || previous.secret !== undefined || previous.valueRedacted === true))) {
+    throw new TypeError("Expected at most one plain Pi profile directory setting");
+  }
+  if (previous && isAbsolute(previous.value) && resolve(previous.value) === resolve(stagedAgentDir)) {
+    throw new TypeError("Expected a different staged Pi profile directory");
+  }
+  const variable = { ...previous, name: piAgentDir, value: stagedAgentDir, sensitive: previous?.sensitive ?? false };
+  const staged = {
+    ...direct,
+    environment: previous ? environment.map(entry => entry === previous ? variable : entry) : [...environment, variable],
+  };
+  return providerPlan(pilotPi, direct, staged);
+}
+
+function providerPlan(provider, direct, staged) {
   function replace(currentSnapshot, expected, replacement) {
     const current = selectedInstance(currentSnapshot, provider);
     if (isDeepStrictEqual(current, replacement)) return currentSnapshot;
@@ -113,10 +125,10 @@ export function planProviderConfig(snapshot, provider, { shimUrl, project, role 
   }
 
   return {
-    apply(current) { return replace(current, direct, routed); },
-    restore(current) { return replace(current, routed, direct); },
+    apply(current) { return replace(current, direct, staged); },
+    restore(current) { return replace(current, staged, direct); },
     select(env = {}) {
-      return structuredClone(env.T3SHEPHERD_BYPASS_GOMODEL === "1" ? direct : routed);
+      return structuredClone(env.T3SHEPHERD_BYPASS_GOMODEL === "1" ? direct : staged);
     },
   };
 }

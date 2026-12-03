@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { networkInterfaces } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { createInterface } from "node:readline";
+import { test } from "node:test";
+import { startGoModelAttributionShim } from "../../lib/gomodel-attribution-shim.mjs";
+import { planPilotPiProfile } from "../../scripts/gomodel-provider-config.mjs";
+
+const candidatePath = "/attr/p/example/r/writer/prov/pi/v1";
+const advertisedIds = ["shepherd/worker", "opencode-go/fixture-model"];
+const directUrl = "https://pi-direct.fixture.invalid/v1";
+const directIds = ["fixture-direct/baseline-model"];
+const stagedIds = [...directIds, "fixture-direct/staged-marker"];
+const commands = ["get_state", "get_available_models"];
+const launchArgs = ["--no-extensions", "--no-tools"];
+const shimToken = "fixture-shim-bearer";
+const settings = { defaultProvider: "fixture-direct", defaultModel: "baseline-model" };
+const settingsJson = JSON.stringify(settings);
+
+function inventory(instance, home, cwd, offline) {
+  const env = {
+    PATH: "/usr/bin:/bin",
+    HOME: home,
+    XDG_CACHE_HOME: join(home, "cache"),
+    XDG_CONFIG_HOME: join(home, "config"),
+    XDG_DATA_HOME: join(home, "data"),
+    TMPDIR: home,
+    ...Object.fromEntries(instance.environment.map(({ name, value }) => [name, value])),
+  };
+  assert.equal(instance.config.launchArgs, launchArgs.join(" "));
+  const args = ["--mode", "rpc", "--no-session", ...launchArgs];
+  if (offline) args.push("--offline");
+
+  return new Promise((resolve, reject) => {
+    const replies = new Map();
+    const child = execFile(process.execPath, [instance.config.binaryPath, ...args], {
+      cwd, env, timeout: 15000,
+    }, error => {
+      if (error) return reject(error);
+      resolve(replies);
+    });
+    createInterface({ input: child.stdout }).on("line", line => {
+      try {
+        const row = JSON.parse(line);
+        if (row.type === "response" && commands.includes(row.id)) {
+          assert.equal(row.success, true);
+          replies.set(row.id, row.data);
+          if (replies.size === commands.length) child.stdin.end();
+        }
+      } catch (error) {
+        child.kill();
+        reject(error);
+      }
+    });
+    child.stdin.on("error", reject);
+    for (const type of commands) child.stdin.write(JSON.stringify({ type, id: type }) + "\n");
+  });
+}
+
+test("the Pi 1.4.0 RPC catalog ignores the proposed discovery block", { timeout: 90000 }, async t => {
+  const { PI_FIXTURE_PACKAGE, TMPDIR } = process.env;
+  assert.ok(isAbsolute(PI_FIXTURE_PACKAGE ?? "") && isAbsolute(TMPDIR ?? ""), "Set the fixture package and TMPDIR");
+  assert.deepEqual(Object.keys(networkInterfaces()), ["lo"], "Run in the disposable loopback-only namespace");
+  const pkg = JSON.parse(await readFile(join(PI_FIXTURE_PACKAGE, "package.json"), "utf8"));
+  assert.equal(pkg.name, "@earendil-works/pi-coding-agent");
+  assert.equal(pkg.version, "1.4.0");
+  assert.equal(pkg.bin.pi, "dist/bundle/cli.js");
+  const home = await mkdtemp(join(TMPDIR, "pi-discovery-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = join(home, "empty-project");
+  await mkdir(cwd);
+
+  const requests = [];
+  const catalog = { object: "list", data: advertisedIds.map(id => ({ id, object: "model" })) };
+  const server = createServer((req, res) => {
+    requests.push(`${req.method} ${req.url}`);
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(catalog));
+  }).listen(0, "127.0.0.1");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const baseUrl = origin + candidatePath;
+  const control = await fetch(baseUrl + "/models");
+  assert.equal(control.status, 200);
+  assert.deepEqual(await control.json(), catalog);
+
+  const directModels = {
+    "fixture-direct": {
+      baseUrl: directUrl, api: "openai-completions", apiKey: "fixture-key", models: [{ id: settings.defaultModel }],
+    },
+  };
+  const stagedModels = {
+    "fixture-direct": { ...directModels["fixture-direct"], models: [{ id: settings.defaultModel }, { id: "staged-marker" }] },
+  };
+  const candidate = {
+    baseUrl, api: "openai-completions", apiKey: "$T3SHEPHERD_PI_SHIM_TOKEN",
+    discovery: { type: "openai-models-list" },
+  };
+  async function profile(name, providers) {
+    const dir = join(home, name);
+    await mkdir(dir);
+    await writeFile(join(dir, "settings.json"), settingsJson);
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers }));
+    return dir;
+  }
+  const directDir = await profile("direct", directModels);
+  const stagedDir = await profile("staged", { ...stagedModels, gomodel: candidate });
+  const explicitDir = await profile("explicit-control", {
+    ...stagedModels, gomodel: { ...candidate, models: advertisedIds.map(id => ({ id })) },
+  });
+
+  const baseline = {
+    providerInstances: {
+      "pilot-pi": {
+        driver: "pi",
+        config: { binaryPath: join(PI_FIXTURE_PACKAGE, pkg.bin.pi), launchArgs: launchArgs.join(" ") },
+        environment: [
+          { name: "PI_CODING_AGENT_DIR", value: directDir, sensitive: false },
+          { name: "T3SHEPHERD_PI_SHIM_TOKEN", value: shimToken, sensitive: true },
+        ],
+      },
+    },
+  };
+  const plan = planPilotPiProfile(baseline, stagedDir);
+  const staged = plan.apply(baseline);
+  const bypass = plan.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" });
+  const restored = plan.restore(staged);
+  for (const [name, instance, offline, expected] of [
+    ["staged status probe", staged.providerInstances["pilot-pi"], true, stagedIds],
+    ["staged without --offline", staged.providerInstances["pilot-pi"], false, stagedIds],
+    ["bypass", bypass, true, directIds],
+    ["restored", restored.providerInstances["pilot-pi"], true, directIds],
+    ["explicit models control", planPilotPiProfile(baseline, explicitDir).select(), true,
+      [...stagedIds, ...advertisedIds.map(id => `gomodel/${id}`)].sort()],
+  ]) {
+    const replies = await inventory(instance, home, cwd, offline);
+    assert.equal(replies.size, commands.length, name);
+    const state = replies.get("get_state");
+    assert.equal(state.model.provider, settings.defaultProvider, name);
+    assert.equal(state.model.id, settings.defaultModel, name);
+    assert.equal(state.model.baseUrl, directUrl, name);
+    const models = replies.get("get_available_models").models.map(({ provider, id }) => `${provider}/${id}`).sort();
+    assert.deepEqual(models, expected, name);
+    t.diagnostic(`${name} returned ${models.join(", ")}`);
+  }
+  assert.equal(await readFile(join(directDir, "settings.json"), "utf8"), settingsJson);
+  assert.equal(await readFile(join(stagedDir, "settings.json"), "utf8"), settingsJson);
+  assert.deepEqual(JSON.parse(await readFile(join(directDir, "models.json"), "utf8")), { providers: directModels });
+  assert.deepEqual(JSON.parse(await readFile(join(stagedDir, "models.json"), "utf8")), {
+    providers: { ...stagedModels, gomodel: candidate },
+  });
+
+  const shim = await startGoModelAttributionShim({ gomodelUrl: origin });
+  t.after(shim.close);
+  const headers = { authorization: `Bearer ${shimToken}` };
+  const models = await fetch(shim.url + candidatePath + "/models", { headers });
+  const chat = await fetch(shim.url + candidatePath + "/chat/completions", { method: "POST", headers, body: "{}" });
+  assert.equal(models.status, 400);
+  assert.equal(chat.status, 400);
+  assert.deepEqual(requests, [`GET ${candidatePath}/models`], "Only the explicit HTTP control reached the mock");
+  t.diagnostic("Pi and the shim sent zero requests to the mock. The shim rejected both candidate paths with 400.");
+});
