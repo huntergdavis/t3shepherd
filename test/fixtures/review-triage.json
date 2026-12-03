@@ -1,0 +1,22 @@
+{
+  "confirmedBug": {
+    "kind": "changed_behavior_bug",
+    "evidence": { "kind": "failing_test", "ref": "test/synthetic-counter.test.mjs:18", "verified": true }
+  },
+  "uncoveredMainPath": {
+    "kind": "untested_main_changed_path",
+    "evidence": { "kind": "main_path_coverage_gap", "ref": "lib/synthetic-counter.mjs:31", "verified": true }
+  },
+  "nonblockingData": {
+    "kind": "data",
+    "evidence": { "kind": "nonblocking_observation", "ref": "docs/synthetic-data-impact.md:22", "verified": true }
+  },
+  "ancillaryCoverage": {
+    "kind": "coverage_only",
+    "evidence": { "kind": "ancillary_coverage_gap", "ref": "test/synthetic-counter.test.mjs:48", "verified": true }
+  },
+  "unverifiedSecurity": {
+    "kind": "security_flaw",
+    "evidence": { "kind": "defect_trace", "ref": "lib/synthetic-counter.mjs:51", "verified": false }
+  }
+}
