@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { chmod, copyFile, mkdir, mkdtemp, open, readFile, readdir, readlink, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, link, mkdir, mkdtemp, open, readFile, readdir, readlink, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -12,10 +12,14 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createFixtureCodexEgress } from "../lib/gomodel-egress-relay.mjs";
-import { createFixtureCodexRelaySlot, relayAcknowledgementFilename } from "../lib/gomodel-codex-relay-slot.mjs";
+import { canaryRequest, codexCanary as canary, observeCanaryStream } from "../lib/gomodel-codex-canary.mjs";
+import {
+  createCodexCanaryRelaySlot, createFixtureCodexRelaySlot, relayAcknowledgementFilename,
+} from "../lib/gomodel-codex-relay-slot.mjs";
 import { createFixtureCodexRelaySync, statusFilename } from "../lib/gomodel-codex-sync.mjs";
 import { codexFixture, codexFixtureBearer as bearer, codexFixtureEvents } from "../scripts/gomodel-codex-qualification-fixture.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
+import { runCodexCanary } from "../scripts/gomodel-codex-canary.mjs";
 import {
   qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
 } from "../scripts/gomodel-qualification-runtime.mjs";
@@ -415,6 +419,145 @@ test("one-shot monitor refuses bad input and fences a lost apply acknowledgement
 });
 
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
+
+test("canary slot binds the fixed public origin and requires an owned private auth file before local apply", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "canary-protected-"));
+  await qualifyThenRemoveScratch(dir, async () => {
+    const authFile = join(dir, "auth.json"), copy = join(dir, "hard-link.json");
+    const auth = bearer(relayAccount);
+    await writeSyntheticAuth(authFile, auth);
+    const slot = await createCodexCanaryRelaySlot({
+      config: { name: canary.provider, model: canary.model }, acknowledgementDir: dir,
+      relay: randomUUID(), state: randomUUID(), authFile,
+    });
+    try {
+      assert.equal(slot.scope.destination.origin, "https://chatgpt.com");
+      assert.equal(slot.scope.destination.path, wirePath);
+      assert.equal(slot.scope.destination.trustSha256.length, 64);
+      assert.equal(slot.rotate, undefined);
+      await assert.rejects(slot.forward({ body: canaryRequest() }), /Relay slot unavailable/);
+      await chmod(authFile, 0o640);
+      assert.equal((await slot.sync()).error, "auth_unreadable");
+      await chmod(authFile, 0o400);
+      await link(authFile, copy);
+      assert.equal((await slot.sync()).error, "auth_unreadable");
+      await unlink(copy);
+      const applied = await slot.sync();
+      assert.ok(applied.lastSyncedAt && applied.status === "expiring_soon");
+      // No upstream connection. The wrong model fails before the public relay is entered.
+      await assert.rejects(slot.forward({ body: { ...canaryRequest(), model } }), /Relay slot unavailable/);
+    } finally {
+      await slot.close();
+    }
+  });
+});
+
+test("canary receipt rejects missing, duplicate or premature terminals and validates usage before publishing completion", async () => {
+  const { created, delta, complete } = codexFixtureEvents(undefined, canary.model);
+  const done = "data: [DONE]\n\n";
+  for (const reply of [created + complete + done, created + delta + complete, delta + complete + done + done,
+    delta + done, delta + complete.replace('"total_tokens":10', '"total_tokens":11') + done]) {
+    const receipt = { firstDeltaMs: null, doneEvents: 0, cleanEof: false };
+    let published = "";
+    await assert.rejects(async () => {
+      for await (const chunk of observeCanaryStream([Buffer.from(reply)], receipt, performance.now())) published += chunk;
+    }, /Codex canary refused/);
+    assert.ok(!published.includes("response.completed") && !published.includes(done) && !receipt.cleanEof);
+  }
+});
+
+test("isolated canary admits only one sanitized Codex POST, streams through pinned GoModel and reconciles usage",
+  { skip: !binary, timeout: 35_000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "codex-canary-"));
+    await qualifyThenRemoveScratch(dir, async () => {
+      const credential = bearer(relayAccount);
+      const authFile = join(dir, "synthetic-auth.json");
+      await writeSyntheticAuth(authFile, credential);
+      const { created, delta, complete } = codexFixtureEvents(sse, canary.model);
+      const tail = Promise.withResolvers();
+      let calls = 0, exactWire = false;
+      const tls = await certificate(dir, hostname);
+      const upstream = await listen(tls, async (req, res) => {
+        calls++;
+        exactWire = upstreamHeadersMatch(req, credential) && !req.headers["session-id"] &&
+          isDeepStrictEqual(await readFixtureJson(req), canaryRequest());
+        res.writeHead(200, { "Content-Type": "text/event-stream" }).write(created + delta);
+        await tail.promise;
+        res.end(complete);
+      });
+      const ready = Promise.withResolvers(), abort = new AbortController();
+      const run = runCodexCanary({
+        state: dir, binary, authFile, deadline: Date.now() + 25_000, signal: abort.signal, onReady: ready.resolve,
+        openSlot: opts => createFixtureCodexRelaySlot({
+          ...opts, port: upstream.address().port, ca: tls.cert, idleMs: 4500,
+          monitor: { authFile, statusDir: opts.acknowledgementDir, protectedSource: true },
+        }),
+      });
+      let key;
+      try {
+        const started = await Promise.race([ready.promise, run]);
+        if (!started.port) {
+          t.diagnostic(JSON.stringify(started));
+          throw new Error("Canary did not start");
+        }
+        const { port } = started;
+        const origin = "http://127.0.0.1:" + port;
+        key = (await readFile(join(dir, "ingress.key"), "utf8")).trim();
+        const headers = { "Content-Type": "application/json", Authorization: "Bearer " + key };
+        const request = (path = canary.route, body = canaryRequest(), custom = {}) => fetch(origin + path,
+          { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(8000), ...custom });
+        assert.equal((await request(canary.route + "?extra")).status, 404);
+        assert.equal((await request(wirePath)).status, 404);
+        assert.equal((await request(canary.route, canaryRequest(), { headers: { Authorization: "Bearer wrong" } })).status, 403);
+        assert.equal((await request(canary.route, { ...canaryRequest(), model })).status, 400);
+        assert.equal((await request(canary.route, { ...canaryRequest(), input: "arbitrary" })).status, 400);
+        assert.equal(calls, 0, "refused requests cannot reach the fixture");
+        const body = canaryRequest();
+        body.input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: "must stay local" }] });
+        body.instructions = "must stay local";
+        body.tools = [{ type: "function", name: "private_tool" }];
+        const response = await request(canary.route, body);
+        if (response.status !== 200) assert.fail(JSON.stringify(await run));
+        let text = "", firstDelta = false;
+        for await (const chunk of response.body) {
+          text += Buffer.from(chunk).toString();
+          if (!firstDelta && text.includes("first-fixture-delta")) {
+            firstDelta = true;
+            assert.ok(!text.includes("response.completed"));
+            assert.equal((await request()).status, 409, "a second valid concurrent request is denied");
+            tail.resolve();
+          }
+        }
+        assert.ok(firstDelta && text.includes("response.completed") && text.match(/data: \[DONE\]/g)?.length === 1);
+        assert.ok(exactWire && calls === 1);
+        const outcome = await run;
+        assert.equal(outcome.result, "pass", JSON.stringify(outcome));
+        assert.equal(outcome.admitted, 1);
+        assert.equal(outcome.attempts, 1);
+        assert.deepEqual(outcome.nativeUsage, { requests: 1, input_tokens: 7, output_tokens: 3, total_tokens: 10 });
+        await assert.rejects(stat(join(dir, "ingress.key")), { code: "ENOENT" });
+        await assert.rejects(stat(join(dir, "relay", ".codex-relay-owner")), { code: "ENOENT" });
+        assert.equal(outcome.workerExit, "clean");
+        await assert.rejects(request(), TypeError);
+        const files = await readdir(dir, { recursive: true, withFileTypes: true });
+        const digest = createHash("sha256").update(credential).digest("hex");
+        const redacted = (bytes, privateJournal = false) =>
+          [credential, relayAccount, key].every(secret => !bytes.includes(secret)) &&
+          (privateJournal || !bytes.includes(digest));
+        assert.equal(redacted(text) && redacted(JSON.stringify(outcome)), true);
+        for (const file of files.filter(item => item.isFile() && item.name !== "synthetic-auth.json")) {
+          assert.equal(redacted(await readFile(join(file.parentPath, file.name)),
+            file.name === relayAcknowledgementFilename), true, "canary files omit protected material");
+        }
+      } finally {
+        tail.resolve();
+        abort.abort();
+        await run;
+        await close(upstream);
+      }
+    });
+  });
+
 test("pinned GoModel ChatGPT Responses through the private adapter and fixed HTTPS relay",
   { skip: !binary, timeout: 50_000 }, async t => {
     assert.equal(isAbsolute(binary), true);
