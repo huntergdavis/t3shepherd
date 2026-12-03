@@ -9,10 +9,10 @@ export const codexFixture = Object.freeze({
   placeholderAccount: "fixture-placeholder-account", route: "/v1/responses",
 });
 
-export function codexFixtureProvider(baseUrl) {
+export function codexFixtureProvider(baseUrl, allowedModel = model) {
   return {
     type: "chatgpt", api_key: "${CHATGPT_API_KEY}", base_url: baseUrl,
-    models: [model], models_mode: "allowlist", billable: false, session_sticky_keys: false,
+    models: [allowedModel], models_mode: "allowlist", billable: false, session_sticky_keys: false,
   };
 }
 
@@ -24,7 +24,7 @@ export function codexFixtureBearer(account, exp = Math.floor(Date.now() / 1000) 
   ].join(".");
 }
 
-export async function readCodexFixtureRequest(req, placeholder) {
+export async function readCodexFixtureRequest(req, placeholder, allowedModel = model) {
   const { authorization, "content-type": type, "chatgpt-account-id": account, "session-id": session } = req.headersDistinct;
   if (req.method !== "POST" || req.url !== codexResponsesPath ||
       authorization?.length !== 1 || authorization[0] !== "Bearer " + placeholder ||
@@ -32,7 +32,7 @@ export async function readCodexFixtureRequest(req, placeholder) {
       account?.length !== 1 || account[0] !== codexFixture.placeholderAccount ||
       (session && session.length !== 1)) return null;
   const body = await readFixtureJson(req);
-  if (body?.model !== model || body.stream !== true || body.store !== false) return null;
+  if (body?.model !== allowedModel || body.stream !== true || body.store !== false) return null;
   return { body, sessionId: session?.[0] };
 }
 
@@ -40,8 +40,8 @@ export const codexFixtureUsage = Object.freeze({ input_tokens: 7, output_tokens:
 
 const canonicalEvent = (type, fields) => `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`;
 
-export function codexFixtureEvents(event = canonicalEvent) {
-  const response = { id: "resp_fixture", object: "response", status: "in_progress", model, output: [] };
+export function codexFixtureEvents(event = canonicalEvent, modelId = model) {
+  const response = { id: "resp_fixture", object: "response", status: "in_progress", model: modelId, output: [] };
   const deltaEvent = delta => event("response.output_text.delta",
     { delta, item_id: "msg_fixture", output_index: 0, content_index: 0 });
   const item = { id: "msg_fixture", type: "message", role: "assistant", status: "completed",
