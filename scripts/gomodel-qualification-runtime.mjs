@@ -4,7 +4,9 @@ import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { setTimeout as pause } from "node:timers/promises";
 
-export async function readFixtureJson(stream, maxBytes = 65_536) {
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+export async function readFixtureJson(stream, maxBytes = 65_536, { fatalUtf8 = false } = {}) {
   let total = 0;
   const parts = [];
   for await (const chunk of stream) {
@@ -12,7 +14,8 @@ export async function readFixtureJson(stream, maxBytes = 65_536) {
     if (total > maxBytes) throw new Error("body limit");
     parts.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
   }
-  return JSON.parse(Buffer.concat(parts).toString());
+  const bytes = Buffer.concat(parts);
+  return JSON.parse(fatalUtf8 ? strictUtf8.decode(bytes) : bytes.toString());
 }
 
 export function openLoopback(url, { method = "GET", headers, body, ca, signal, idleMs = 3200 } = {}) {
