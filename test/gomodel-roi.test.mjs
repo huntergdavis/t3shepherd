@@ -105,6 +105,10 @@ test("real Desk route verifies owner and environment around scoped ingress reads
     assert.ok(i < 60 && child.exitCode === null, "fixture Desk must start");
     await delay(40);
   }
+  const asset = await fetch(origin + "/desk/roi-panel.js", { signal: AbortSignal.timeout(5000) });
+  assert.equal(asset.status, 200);
+  assert.equal(asset.headers.get("content-type"), "text/javascript");
+  assert.match(await asset.text(), /export function mountRoiPanel/);
   const read = async (query, cookie = "session=owner", method = "GET") => {
     const post = method === "POST";
     const response = await fetch(origin + "/desk/api/roi" + query, { method, signal: AbortSignal.timeout(7000),

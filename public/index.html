@@ -27,6 +27,7 @@
       <div class="strip-controls" aria-label="Desk panels">
         <button type="button" id="host-toggle" aria-expanded="false" aria-controls="desk-host">Host details</button>
         <button type="button" id="providers-toggle" aria-expanded="false" aria-controls="desk-providers">Providers</button>
+        <button type="button" id="roi-toggle" aria-expanded="false" aria-controls="desk-roi">Cost &amp; ROI</button>
         <button type="button" id="projects-toggle" aria-expanded="false" aria-controls="desk-projects">Projects</button>
         <button type="button" id="play-toggle" aria-expanded="false" aria-controls="desk-play">Play</button>
       </div>
@@ -35,6 +36,7 @@
         <legend>Visible panels</legend>
         <label><input id="host-check" type="checkbox" aria-controls="desk-host"> Host details</label>
         <label><input id="providers-check" type="checkbox" aria-controls="desk-providers"> Providers</label>
+        <label><input id="roi-check" type="checkbox" aria-controls="desk-roi"> Cost &amp; ROI</label>
         <label><input id="projects-check" type="checkbox" aria-controls="desk-projects"> Projects</label>
         <label><input id="play-check" type="checkbox" aria-controls="desk-play"> Play</label>
       </fieldset>
@@ -46,6 +48,7 @@
             <div id="host-detail-metrics"></div>
           </section>
           <section id="desk-providers" class="desk-panel" aria-label="Providers" hidden></section>
+          <section id="desk-roi" class="desk-panel" aria-label="Cost &amp; ROI" hidden></section>
           <section id="desk-projects" class="desk-panel" aria-label="Projects" hidden></section>
           <section id="desk-play" class="desk-panel" aria-label="Play" hidden></section>
         </div>
