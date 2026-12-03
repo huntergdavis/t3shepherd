@@ -4,12 +4,12 @@ import { Agent as HttpAgent, request as httpRequest } from "node:http";
 import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import { setTimeout as pause } from "node:timers/promises";
 
-export async function readFixtureJson(stream) {
+export async function readFixtureJson(stream, maxBytes = 65_536) {
   let total = 0;
   const parts = [];
   for await (const chunk of stream) {
     total += Buffer.byteLength(chunk);
-    if (total > 65_536) throw new Error("body limit");
+    if (total > maxBytes) throw new Error("body limit");
     parts.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
   }
   return JSON.parse(Buffer.concat(parts).toString());

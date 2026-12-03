@@ -513,14 +513,17 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assert.equal((await request(canary.route, { ...canaryRequest(), input: "arbitrary" })).status, 400);
         const prior = { type: "message", role: "user", content: [{ type: "input_text", text: "Previous turn" }] };
         assert.equal((await request(canary.route, { ...canaryRequest(), input: [prior, ...canaryRequest().input] })).status, 400);
+        const oversized = { ...canaryRequest(), instructions: "x".repeat(128 * 1024) };
+        assert.equal((await request(canary.route, oversized)).status, 400);
         assert.equal(calls, 0, "refused requests cannot reach the fixture");
         const body = canaryRequest();
         body.input.unshift({ type: "message", role: "developer", content: [{ type: "input_text", text: "must stay local" }] });
         body.input.splice(1, 0, {
           ...prior, content: [{ type: "input_text", text: "<environment_context>\nmust stay local\n</environment_context>\n" }],
         });
-        body.instructions = "must stay local";
+        body.instructions = "must stay local".repeat(5_000);
         body.tools = [{ type: "function", name: "private_tool" }];
+        assert.ok(Buffer.byteLength(JSON.stringify(body)) > 65_536);
         const response = await request(canary.route, body);
         if (response.status !== 200) assert.fail(JSON.stringify(await run));
         let text = "", firstDelta = false;

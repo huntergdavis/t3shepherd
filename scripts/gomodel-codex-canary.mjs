@@ -24,6 +24,7 @@ const worker = fileURLToPath(new URL("./gomodel-codex-canary-worker.mjs", import
 const env = { PATH: "/usr/bin:/bin" };
 const destination = "POST " + chatgptCodexOrigin + codexResponsesPath;
 const streamType = "text/event-stream";
+const maxCanaryIngressBytes = 128 * 1024;
 const privateFile = { flag: "wx", mode: 0o600 };
 const isHttpStatus = code => Number.isInteger(code) && code >= 100 && code <= 599;
 
@@ -131,13 +132,14 @@ export async function runCodexCanary({
       if (receipt.admitted !== 0) return status(res, 409);
       if (req.headersDistinct["content-type"]?.length !== 1 ||
           req.headers["content-type"]?.split(";")[0] !== "application/json") return status(res, 415);
+      if (Number(req.headers["content-length"]) > maxCanaryIngressBytes) return status(res, 400);
       const disconnected = new AbortController();
       res.once("close", () => { if (!res.writableFinished) disconnected.abort(); });
       let body;
       try {
         body = await readFixtureJson(addAbortSignal(
           AbortSignal.any([lifetime, disconnected.signal, AbortSignal.timeout(5000)]), req,
-        ));
+        ), maxCanaryIngressBytes);
       } catch { return status(res, 400); }
       if (!matchesCanaryTurn(body)) return status(res, 400);
       // Body reads can overlap. Recheck and spend the admission synchronously before IPC.
