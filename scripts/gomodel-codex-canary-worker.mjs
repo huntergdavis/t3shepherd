@@ -17,6 +17,7 @@ import { openLoopback, requestLoopbackJson } from "./gomodel-qualification-runti
 
 const origin = "http://127.0.0.1:18080";
 const synthetic = () => randomBytes(32).toString("hex");
+const httpOutcomes = { 200: "http_200", 403: "http_403", 502: "http_502" };
 
 async function run(state, binary) {
   if (process.pid !== 1 || !process.connected) throw canaryRefused();
@@ -29,7 +30,7 @@ async function run(state, binary) {
   const placeholder = codexFixtureBearer(codexFixture.placeholderAccount);
   const headers = key => ({ Authorization: "Bearer " + key, "Content-Type": "application/json" });
   const call = (path, key, method, body) => requestLoopbackJson(origin + path, { method, headers: headers(key), body });
-  const observed = { status: null, adapterCalls: 0, adapterMatches: 0 };
+  const observed = { status: null, adapterCalls: 0, adapterMatches: 0, adapterOutcome: "not_observed" };
   let key;
   async function placeholderOnly() {
     const { status, body } = await call(providerCredentialPath, master);
@@ -54,8 +55,14 @@ async function run(state, binary) {
     return { type: "text/event-stream", body: response };
   }, 22_000);
   const adapter = createServer({ headersTimeout: 5000, requestTimeout: 8000 }, (req, res) => {
+    if (++observed.adapterCalls === 1) {
+      // writeHead can buffer headers, so record how the response actually ends.
+      res.once("finish", () => { observed.adapterOutcome = httpOutcomes[res.statusCode] ?? "not_observed"; });
+      res.once("close", () => {
+        if (observed.adapterOutcome === "not_observed") observed.adapterOutcome = "transport_close";
+      });
+    }
     void (async () => {
-      observed.adapterCalls++;
       const request = await readCodexFixtureRequest(req, placeholder, canary.model);
       if (!request) return res.writeHead(403).end();
       observed.adapterMatches++;
