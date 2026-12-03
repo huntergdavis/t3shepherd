@@ -9,6 +9,7 @@ import { createWakeTriage } from "../lib/decisions/wake-triage.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { matchApproval } from "../public/native-approval.js";
+import { createApprovalExceptionInspection } from "./fixtures/approval-exception-inspection.mjs";
 
 const environmentId = "automatic-fixture";
 const approverThreadId = "approver";
@@ -569,6 +570,208 @@ test("unavailable and slow synthetic Decisions leave routine approvals and excep
   assert.deepEqual(f.db.prepare("SELECT * FROM prototype_approval_audit ORDER BY id").all(), rows);
   assert.deepEqual(f.frames.map(({ threadId, decision }) => [threadId, decision]),
     [[worker.id, "accept"], [coordinator.id, "accept"]]);
+});
+
+function exceptionPredicate(type = "predicate", probability = 0.95) {
+  return {
+    status: 200,
+    body: {
+      answers: [{ name: "show_exception_for_inspection", type, probability, decision: "accept" }],
+      decisionId: "untrusted fixture response identifier",
+      command: { type: "runtime-request.respond", decision: "decline" },
+    },
+  };
+}
+
+function inspectionFixture(f, { enabled = true, reply = () => exceptionPredicate() } = {}) {
+  const requests = [], pendingReads = [];
+  const inspect = createApprovalExceptionInspection({
+    enabled, environmentId,
+    readProjection(id, threadId) {
+      assert.equal(id, environmentId);
+      pendingReads.push(threadId);
+      return f.responses.get(threadId);
+    },
+    requestDecision: reply && ((request, signal) => {
+      requests.push({ request, signal });
+      return reply();
+    }),
+  });
+  return { inspect, requests, pendingReads };
+}
+
+function approvalBaseline(f) {
+  return structuredClone({
+    rows: f.db.prepare("SELECT * FROM prototype_approval_audit ORDER BY id").all(),
+    frames: f.frames,
+    cards: f.responses,
+    reads: f.reads,
+    nativeReads: f.nativeReads.map(({ id }) => id),
+  });
+}
+
+test("routine worker and Coordinator approvals never enter exception inspection", async t => {
+  const f = fixture(t);
+  const threads = lanes.slice(1, 3).map(lane => hint(lane));
+  for (const thread of threads) f.responses.set(thread.id, projection(thread));
+  assert.deepEqual(await f.createPoller().check(threads), { recorded: 2, unavailable: 0 });
+  const baseline = approvalBaseline(f);
+  const { inspect, requests, pendingReads } = inspectionFixture(f);
+  assert.deepEqual(await inspect(baseline.rows), []);
+  assert.deepEqual(pendingReads, []);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(baseline.frames.map(({ threadId, decision }) => [threadId, decision]),
+    [["worker", "accept"], ["coordinator", "accept"]]);
+  assert.deepEqual(approvalBaseline(f), baseline);
+});
+
+test("only recognized pending exceptions produce sanitized inspection advice", async t => {
+  const f = fixture(t);
+  const declineOnly = { ...lanes[1], thread: "decline-only" };
+  const oversized = { ...lanes[1], thread: "oversized" };
+  f.roles.push(declineOnly, oversized);
+  const worker = hint(lanes[1]);
+  const exceptions = [hint(lanes[0]), hint(lanes[3]), hint(declineOnly), hint(oversized, "🧪".repeat(4097))];
+  for (const thread of [worker, ...exceptions]) {
+    const card = projection(thread, thread.id === declineOnly.thread ? [{ decision: "decline" }] : undefined);
+    card.turnItems[0].prompt = "private synthetic card text";
+    f.responses.set(thread.id, card);
+  }
+  assert.deepEqual(await f.createPoller().check([worker, ...exceptions]), { recorded: 1, unavailable: 0 });
+  const baseline = approvalBaseline(f);
+  const routineOutcomes = ["claimed", "dispatching", "dispatch-recorded"];
+  const expected = [
+    ["auto-self-approval", "inspect_independent_authority", 1],
+    ["auto-owner-reserved", "inspect_owner_reservation", 1],
+    ["auto-accept-not-offered", "inspect_offered_choices", 0.5],
+    ["auto-request-id-out-of-budget", "inspect_request_id_budget", 0.5],
+  ];
+  assert.deepEqual(baseline.rows.map(row => row.outcome), [...routineOutcomes, ...expected.map(([outcome]) => outcome)]);
+  const { inspect, requests, pendingReads } = inspectionFixture(f);
+  const advice = await inspect(baseline.rows);
+  assert.deepEqual(advice, expected.map(([, recommendedAction, riskScore], index) => ({
+    workflow: "approval_exception", advisory: true, recommendedAction, riskScore, confidence: 1,
+    decisionId: "approval-exception:" + baseline.rows[routineOutcomes.length + index].id,
+  })));
+  assert.deepEqual(pendingReads, [...exceptions, ...exceptions].map(({ id }) => id));
+  assert.deepEqual(requests.map(({ request }) => request.body.input), expected.map(([outcome]) => outcome));
+  for (const { request } of requests) {
+    assert.equal(request.path, "/v1/decisions");
+    assert.deepEqual(request.body.questions, [{
+      name: "show_exception_for_inspection", type: "predicate",
+      instructions: "Should the synthetic exception category be shown for human inspection?",
+    }]);
+  }
+  assert.deepEqual(baseline.frames.map(({ threadId, decision }) => [threadId, decision]), [["worker", "accept"]]);
+  assert.deepEqual(approvalBaseline(f), baseline);
+});
+
+test("inspection skips unknown or malformed rows and stale or ambiguous pending targets", async t => {
+  const f = fixture(t);
+  const reserved = hint(lanes[3]);
+  const current = projection(reserved);
+  f.responses.set(reserved.id, current);
+  await f.createPoller().check([reserved]);
+  const [row] = approvalBaseline(f).rows;
+  const { inspect, requests, pendingReads } = inspectionFixture(f);
+  assert.deepEqual(await inspect([
+    { ...row, outcome: "auto-unknown" },
+    { ...row, attempt: "fixture-attempt" },
+    { ...row, target: "malformed" },
+    { ...row, target: JSON.stringify(["other-environment", reserved.projectId, reserved.id, "request"]) },
+  ]), []);
+  assert.deepEqual(pendingReads, []);
+
+  for (const change of [
+    view => { view.thread.projectId = "other-project"; },
+    view => { view.thread.id = "other-thread"; },
+    view => { view.runtimeRequests[0].id = "replacement-request"; },
+    view => { view.runtimeRequests[0].status = "resolved"; },
+    view => { view.runtimeRequests[0].decision = "decline"; },
+    view => { view.runtimeRequests.push(view.runtimeRequests[0]); },
+    view => { view.turnItems[0].status = "completed"; },
+    view => { view.turnItems.push(view.turnItems[0]); },
+  ]) {
+    const changed = structuredClone(current);
+    change(changed);
+    f.responses.set(reserved.id, changed);
+    assert.deepEqual(await inspect([row]), []);
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(f.frames, []);
+  assert.deepEqual(approvalBaseline(f).rows, [row]);
+});
+
+for (const [mode, options, calls] of [
+  ["disabled", { enabled: "true" }, 0],
+  ["no injected predicate", { reply: null }, 0],
+  ["offline", { reply: () => ({ status: 503 }) }, 1],
+  ["refused", { reply: () => exceptionPredicate("refusal") }, 1],
+  ["negative", { reply: () => exceptionPredicate("predicate", 0.05) }, 1],
+  ["low confidence", { reply: () => exceptionPredicate("predicate", 0.7) }, 1],
+]) test(`exception inspection leaves the broker baseline intact (${mode})`, async t => {
+  const f = fixture(t);
+  const [worker, reserved] = [lanes[1], lanes[3]].map(lane => hint(lane));
+  for (const thread of [worker, reserved]) f.responses.set(thread.id, projection(thread));
+  assert.deepEqual(await f.createPoller().check([worker, reserved]), { recorded: 1, unavailable: 0 });
+  const baseline = approvalBaseline(f);
+  const { inspect, requests, pendingReads } = inspectionFixture(f, options);
+  assert.deepEqual(await inspect(baseline.rows), []);
+  assert.equal(requests.length, calls);
+  assert.deepEqual(pendingReads, calls ? [reserved.id] : []);
+  assert.deepEqual(approvalBaseline(f), baseline);
+});
+
+test("a slow exception predicate leaves routine dispatch free and discards a late answer", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = fixture(t);
+  const [worker, reserved] = [lanes[1], lanes[3]].map(lane => hint(lane));
+  for (const thread of [worker, reserved]) f.responses.set(thread.id, projection(thread));
+  const poller = f.createPoller();
+  assert.deepEqual(await poller.check([reserved]), { recorded: 0, unavailable: 0 });
+  const delayed = Promise.withResolvers();
+  const { inspect, requests, pendingReads } = inspectionFixture(f, { reply: () => delayed.promise });
+  const flight = inspect(approvalBaseline(f).rows);
+  assert.equal(requests.length, 1);
+  const [{ signal }] = requests;
+  assert.deepEqual(await poller.check([worker]), { recorded: 1, unavailable: 0 });
+  const baseline = approvalBaseline(f);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(baseline.rows.map(row => row.outcome),
+    ["auto-owner-reserved", "claimed", "dispatching", "dispatch-recorded"]);
+  assert.deepEqual(baseline.frames.map(({ threadId, decision }) => [threadId, decision]), [[worker.id, "accept"]]);
+  t.mock.timers.tick(500);
+  const advice = await flight;
+  assert.equal(signal.aborted, true);
+  delayed.resolve(exceptionPredicate());
+  await settle();
+  assert.deepEqual(advice, []);
+  assert.deepEqual(pendingReads, [reserved.id]);
+  assert.deepEqual(approvalBaseline(f), baseline);
+});
+
+test("inspection drops resolved and revised cards before returning the batch", async t => {
+  const f = fixture(t);
+  const threads = [lanes[0], lanes[3], lanes[4]].map(lane => hint(lane));
+  const cards = threads.map(thread => projection(thread));
+  for (const card of cards) f.responses.set(card.thread.id, card);
+  assert.deepEqual(await f.createPoller().check(threads), { recorded: 0, unavailable: 0 });
+  const delayed = Promise.withResolvers();
+  const { inspect, requests, pendingReads } = inspectionFixture(f, {
+    reply: () => requests.length === threads.length ? delayed.promise : exceptionPredicate(),
+  });
+  const flight = inspect(approvalBaseline(f).rows);
+  await settle();
+  assert.equal(requests.length, threads.length);
+  cards[0].runtimeRequests[0].status = "resolved";
+  cards[1].turnItems[0].updatedAt = "2026-11-23T12:00:01Z";
+  const baseline = approvalBaseline(f);
+  delayed.resolve(exceptionPredicate());
+  assert.deepEqual((await flight).map(({ decisionId }) => decisionId),
+    ["approval-exception:" + baseline.rows[2].id]);
+  assert.deepEqual(pendingReads, [...threads, ...threads].map(({ id }) => id));
+  assert.deepEqual(approvalBaseline(f), baseline);
+  assert.deepEqual(f.frames, []);
 });
 
 for (const condition of ["withdrawn choice", "different environment", "revoked actor", "previous denial", "native denial", "cleared hint"]) {
