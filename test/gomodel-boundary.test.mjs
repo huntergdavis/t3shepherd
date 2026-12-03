@@ -307,17 +307,27 @@ test("unconfirmed teardown retains scratch and withholds successful evidence", a
 
 test("environment proxy receives no traffic from direct qualification transport", async t => {
   if (!process.allowedNodeEnvironmentFlags.has("--use-env-proxy")) return t.skip("Node lacks --use-env-proxy");
-  let proxyHits = 0;
-  const proxy = createServer((_req, res) => { proxyHits++; res.writeHead(502).end(); });
+  const probeDeadlineMs = 30_000;
+  const proxyHits = { requests: 0, connects: 0 };
+  const proxy = createServer((_req, res) => { proxyHits.requests++; res.writeHead(502).end(); });
   proxy.on("connect", (_req, socket) => {
-    proxyHits++;
+    proxyHits.connects++;
     socket.end("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   });
   const target = createServer((_req, res) => res.end('{"direct":true}'));
   for (const server of [proxy, target]) {
+    const sockets = new Set();
+    server.on("connection", socket => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    });
+    t.after(() => new Promise(resolve => {
+      server.close(() => resolve());
+      // Also close sockets taken over by the CONNECT handler.
+      for (const socket of sockets) socket.destroy();
+    }));
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    t.after(() => { server.closeAllConnections(); server.close(); });
   }
   const proxyUrl = "http://127.0.0.1:" + proxy.address().port;
   const fixtureUrl = "http://127.0.0.1:" + target.address().port;
@@ -327,25 +337,40 @@ test("environment proxy receives no traffic from direct qualification transport"
     ["--input-type=module", "--eval",
       `import {requestLoopbackJson} from ${JSON.stringify(directModule.href)};
       console.log(JSON.stringify(await requestLoopbackJson(${JSON.stringify(fixtureUrl)})));`];
-  async function runWithProxy(args) {
+  async function runWithProxy(label, args, deadlineMs = probeDeadlineMs) {
     const child = spawn(process.execPath, ["--use-env-proxy", ...args], {
       env: { PATH: process.env.PATH, TMPDIR: tmpdir(), HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, NO_PROXY: "" },
-      stdio: ["ignore", "pipe", "pipe"], signal: AbortSignal.timeout(30_000),
+      stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "", stderr = "";
     child.stdout.on("data", part => { stdout += part; });
     child.stderr.on("data", part => { stderr += part; });
-    const [code] = await once(child, "close");
-    assert.equal(code, 0, stderr);
-    return stdout;
+    let timedOut = false, force;
+    const deadline = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      // Allow the qualification runner to confirm namespace exit and report its phase.
+      force = setTimeout(() => child.kill("SIGKILL"), 10_000);
+    }, deadlineMs);
+    try {
+      const [code, signal] = await once(child, "close");
+      const outcome = timedOut ? `exceeded its ${deadlineMs} ms deadline` : `exited with ${signal ?? code}`;
+      assert.ok(!timedOut && code === 0, `${label} ${outcome}\n${stderr.trim()}`.trimEnd());
+      return stdout;
+    } finally {
+      clearTimeout(deadline);
+      clearTimeout(force);
+    }
   }
   // Verify that Node actually consults the local proxy under these settings.
-  await runWithProxy(["--input-type=module", "--eval",
+  await runWithProxy("Node proxy control", ["--input-type=module", "--eval",
     `await fetch(${JSON.stringify(fixtureUrl)}, {signal: AbortSignal.timeout(3200)}).catch(() => {});`]);
-  assert.ok(proxyHits > 0, "the environment-configured global client must hit the disposable proxy");
-  proxyHits = 0;
-  const stdout = await runWithProxy(args);
-  assert.equal(proxyHits, 0);
+  assert.ok(proxyHits.requests + proxyHits.connects > 0, "the environment-configured global client must hit the disposable proxy");
+  proxyHits.requests = proxyHits.connects = 0;
+  // The binary-backed path includes namespace startup, usage storage, stream checks and teardown.
+  const stdout = await runWithProxy(binary ? "pinned GoModel qualification" : "direct loopback probe", args,
+    binary ? 60_000 : probeDeadlineMs);
+  assert.deepEqual(proxyHits, { requests: 0, connects: 0 }, "direct qualification must bypass the disposable proxy");
   const result = JSON.parse(stdout);
   if (binary) {
     for (const field of ["syntheticHttpsEgress", "processTreeExitConfirmed", "placeholderAuthVerified",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { writeSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { readFile, readdir, readlink, open, realpath, mkdtemp, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -189,7 +190,7 @@ async function inner(run, binary, providerKey, decisionPlaceholder, master) {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child,"exit");
       child.kill();
-      await Promise.race([exited,pause(1800)]);
+      await Promise.race([exited,pause(1800,undefined,{ref:false})]);
       if (child.exitCode === null && child.signalCode === null) {
         child.kill("SIGKILL");
         await exited;
@@ -199,6 +200,7 @@ async function inner(run, binary, providerKey, decisionPlaceholder, master) {
   }
   process.on("disconnect",() => void cleanup());
   process.on("SIGTERM",() => void cleanup());
+  if (!process.connected) return cleanup();
   try {
     await retry(async () => (await call(gmUrl,"/v1/auth/verify",{token:master})).body?.method === "master_key");
     const issued = await call(gmUrl,"/admin/auth-keys",{method:"POST",token:master,body:{
@@ -329,35 +331,59 @@ async function exercise(run,binary) {
       choices:[{index:0,message:{role:"assistant",content:"synthetic answer"},finish_reason:"stop"}],
       usage:{prompt_tokens:7,completion_tokens:3,total_tokens:10}});
   },{cert,key,minVersion:"TLSv1.2"});
-  const child = startQualification([process.execPath,script,"inner",run,binary],{
-    env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,FIXTURE_MASTER:master,FIXTURE_PROVIDER:placeholder,FIXTURE_DECISION_PROVIDER:decisionPlaceholder},
-    stdio:["ignore","ignore","pipe","ipc"],
-  });
-  const egress = createFixtureEgress({port:upstream.port,credential:providerKey,ca:cert,idleMs:1800,onIdle:() => idleTimeouts++});
-  const decisionEgress = createFixtureEgress({port:upstream.port,credential:decisionCredential,ca:cert,systemOne:true});
-  const peer = createQualificationPeer(child, async (op,input) => {
-    if (op !== "upstream" && op !== "system-one") return {status:403,body:null};
-    const result = op === "system-one" ? await decisionEgress("POST",systemOneRoute,input) : await egress("POST",chatRoute,input);
-    let raw = "";
-    for await (const chunk of result.body) raw += chunk;
-    return {status:200,body:JSON.parse(raw)};
-  }, (op,input,signal) => {
-    if (op !== "upstream") throw new Error("Unexpected egress stream");
-    return egress("POST",chatRoute,input,signal);
-  });
-  const privateCall = peer.call;
-  const ready = new Promise((resolve,reject) => {
-    child.on("message",message => {
-      if (message.type === "ready") resolve(message);
-      if (message.type === "failed") reject(new Error(message.stage));
-    });
-    child.once("exit",() => reject(new Error("namespace process exited during setup")));
-    child.once("error",reject);
-  });
-  child.stderr.resume();
-  let front, evidence, forcedTeardown, stage = 'startup';
+  let child, front, evidence, forcedTeardown, stopping, stage = "namespace startup";
+  function stop() {
+    if (!stopping) {
+      for (const listener of [front,upstream]) {
+        listener?.server.close();
+        listener?.server.closeAllConnections();
+      }
+      stopping = child?.pid ? stopQualification(child) : Promise.resolve(false);
+    }
+    return stopping;
+  }
+  async function terminate() {
+    const phase = stage;
+    let outcome;
+    try {
+      await stop();
+      outcome = "namespace exit confirmed";
+    } catch (error) {
+      outcome = error.message;
+    }
+    writeSync(2,JSON.stringify({failure:phase+": interrupted; "+outcome,scratchRetained:run})+"\n");
+    process.exit(1);
+  }
+  process.once("SIGTERM",terminate);
   try {
+    child = startQualification([process.execPath,script,"inner",run,binary],{
+      env:{PATH:"/usr/bin:/bin",HOME:run,TMPDIR:run,FIXTURE_MASTER:master,FIXTURE_PROVIDER:placeholder,FIXTURE_DECISION_PROVIDER:decisionPlaceholder},
+      stdio:["ignore","ignore","pipe","ipc"],
+    });
+    const egress = createFixtureEgress({port:upstream.port,credential:providerKey,ca:cert,idleMs:1800,onIdle:() => idleTimeouts++});
+    const decisionEgress = createFixtureEgress({port:upstream.port,credential:decisionCredential,ca:cert,systemOne:true});
+    const peer = createQualificationPeer(child, async (op,input) => {
+      if (op !== "upstream" && op !== "system-one") return {status:403,body:null};
+      const result = op === "system-one" ? await decisionEgress("POST",systemOneRoute,input) : await egress("POST",chatRoute,input);
+      let raw = "";
+      for await (const chunk of result.body) raw += chunk;
+      return {status:200,body:JSON.parse(raw)};
+    }, (op,input,signal) => {
+      if (op !== "upstream") throw new Error("Unexpected egress stream");
+      return egress("POST",chatRoute,input,signal);
+    });
+    const privateCall = peer.call;
+    const ready = new Promise((resolve,reject) => {
+      child.on("message",message => {
+        if (message.type === "ready") resolve(message);
+        if (message.type === "failed") reject(new Error(message.stage));
+      });
+      child.once("exit",() => reject(new Error("namespace process exited during setup")));
+      child.once("error",reject);
+    });
+    child.stderr.resume();
     const ns = await Promise.race([ready,pause(13000,undefined,{ref:false}).then(() => {throw new Error("namespace startup timeout");})]);
+    stage = "loopback ingress and scoped usage";
     assert.notEqual(await readlink("/proc/self/ns/net"),ns.namespace,"separate network namespaces");
     await assert.rejects(requestLoopbackJson(upstream.url+chatRoute,{method:"POST",body:completion}),
       error => error.code === "DEPTH_ZERO_SELF_SIGNED_CERT", "unknown synthetic certificate must be rejected");
@@ -555,11 +581,12 @@ async function exercise(run,binary) {
   } catch (error) {
     throw new Error(stage + ": " + error.message + " (started: " + [...startedStreams].join(",") + "; closed: " + [...closedStreams].join(",") + "; idle: " + idleTimeouts + ")");
   } finally {
-    for (const listener of [front,upstream]) {
-      listener?.server.closeAllConnections();
-      listener?.server.close();
+    stage = "namespace teardown";
+    try {
+      forcedTeardown = await stop();
+    } finally {
+      process.removeListener("SIGTERM",terminate);
     }
-    forcedTeardown = await stopQualification(child);
   }
   // After the confirmed stop, include SQLite/WAL and other gateway files
   // in the custody check. The relay credential was never in the child's env.
