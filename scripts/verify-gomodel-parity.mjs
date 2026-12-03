@@ -10,6 +10,10 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { codexBasePath } from "../lib/gomodel-egress-relay.mjs";
+import {
+  codexFixture, codexFixtureBearer, codexFixtureEvents, codexFixtureProvider, codexFixtureUsage, readCodexFixtureRequest,
+} from "./gomodel-codex-qualification-fixture.mjs";
 import {
   openLoopback, qualifyThenRemoveScratch, readFixtureJson, requestLoopbackJson, startQualification, stopQualification,
 } from "./gomodel-qualification-runtime.mjs";
@@ -36,6 +40,10 @@ const bufferedUsage = {
   read: { input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 48 },
 };
 const checks = ["create", "read", "stream"];
+const codexRequest = {
+  model: codexFixture.selectedModel, input: "incremental", instructions: "Synthetic instructions.", stream: true, store: false,
+};
+const usageFile = "fixture.sqlite";
 
 function fixtureRequest(check) {
   return {
@@ -70,7 +78,28 @@ const lastFrames = Buffer.from(
   event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } }) +
   event("message_stop"),
 );
-const transcript = Buffer.concat([firstFrames, lastFrames]);
+const codexEvents = codexFixtureEvents();
+const codexFirstFrames = Buffer.from(codexEvents.created + codexEvents.delta);
+// Match the completed envelope, its wire usage and exactly one terminal marker.
+const codexFinalFrames = Buffer.from(codexEvents.complete + "data: [DONE]\n\n");
+
+async function listenFixture(serve) {
+  const server = createServer((req, res) => {
+    void serve(req, res).catch(() => {
+      if (res.headersSent || res.destroyed) res.destroy();
+      else res.writeHead(502).end();
+    });
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    origin: `http://127.0.0.1:${server.address().port}`,
+    close() {
+      const closed = new Promise(resolve => server.close(resolve));
+      server.closeAllConnections();
+      return closed;
+    },
+  };
+}
 
 export async function createAnthropicParityFixture() {
   const calls = [];
@@ -102,25 +131,15 @@ export async function createAnthropicParityFixture() {
     if (!res.destroyed) res.end(lastFrames);
   }
 
-  const server = createServer((req, res) => {
-    void serve(req, res).catch(() => {
-      if (res.headersSent || res.destroyed) res.destroy();
-      else res.writeHead(502).end();
-    });
-  }).listen(0, "127.0.0.1");
-  await once(server, "listening");
+  const fixture = await listenFixture(serve);
   return {
-    direct: { origin: `http://127.0.0.1:${server.address().port}`, headers: { "x-api-key": providerKey } },
+    direct: { origin: fixture.origin, headers: { "x-api-key": providerKey } },
     calls,
     releaseTail() {
       assert.ok(finishStream, "the provider must still be waiting to finish the stream");
       finishStream();
     },
-    close() {
-      const closed = new Promise(resolve => server.close(resolve));
-      server.closeAllConnections();
-      return closed;
-    },
+    close: fixture.close,
   };
 }
 
@@ -134,7 +153,8 @@ function cacheTokens(usage) {
   return tokens;
 }
 
-async function checkedStream(response, releaseTail) {
+async function checkedTranscript(response, first, last, releaseTail) {
+  const transcript = Buffer.concat([first, last]);
   let size = 0;
   let released = false;
   const chunks = [];
@@ -142,15 +162,20 @@ async function checkedStream(response, releaseTail) {
     size += chunk.length;
     assert.ok(size <= transcript.length);
     chunks.push(chunk);
-    if (!released && size >= firstFrames.length) {
-      assert.equal(size, firstFrames.length, "completion must still be withheld");
-      assert.ok(Buffer.concat(chunks, size).equals(firstFrames));
+    if (!released && size >= first.length) {
+      assert.equal(size, first.length, "completion must still be withheld");
+      assert.ok(Buffer.concat(chunks, size).equals(first));
       releaseTail();
       released = true;
     }
   }
   const actual = Buffer.concat(chunks, size);
-  assert.ok(released && actual.equals(transcript), "the full Anthropic SSE transcript must survive");
+  assert.ok(response.complete && released && actual.equals(transcript), "the full SSE transcript must survive");
+  return actual;
+}
+
+async function checkedStream(response, releaseTail) {
+  const actual = await checkedTranscript(response, firstFrames, lastFrames, releaseTail);
   // The first frame is the verified message_start event, which carries the cache fields.
   const start = JSON.parse(actual.toString("utf8").split("\n", 2)[1].slice("data: ".length));
   return { ...cacheTokens(start.message.usage), delta_before_completion: true };
@@ -189,6 +214,81 @@ export async function compareAnthropicParity(fixture, gateway) {
   return { status: "pass", checks: evidence };
 }
 
+async function createCodexParityFixture(placeholder) {
+  let finishStream;
+  let calls = 0;
+  const fixture = await listenFixture(async (req, res) => {
+    calls++;
+    assert.equal(calls, 1);
+    const request = await readCodexFixtureRequest(req, placeholder);
+    assert.equal(request?.sessionId, undefined);
+    assert.deepEqual(request?.body, {
+      model: codexFixture.model, instructions: codexRequest.instructions, stream: true, store: false,
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: codexRequest.input }] }],
+    });
+    const tail = Promise.withResolvers();
+    finishStream = tail.resolve;
+    res.once("close", tail.resolve);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(codexFirstFrames);
+    await tail.promise;
+    finishStream = undefined;
+    // The pinned gateway supplies the final [DONE] after upstream EOF.
+    if (!res.destroyed) res.end(codexEvents.complete);
+  });
+  return {
+    ...fixture,
+    get calls() { return calls; },
+    releaseTail() {
+      assert.ok(finishStream, "the provider must still be waiting to finish the stream");
+      finishStream();
+    },
+  };
+}
+
+export async function compareCodexParity(fixture, gateway) {
+  try {
+    const response = await openLoopback(gateway.origin + codexFixture.route, {
+      method: "POST", headers: gateway.headers, body: codexRequest, signal: AbortSignal.timeout(4000),
+    });
+    try {
+      assert.equal(response.statusCode, 200);
+      assert.equal(response.headers["content-type"]?.split(";", 1)[0], "text/event-stream");
+      await checkedTranscript(response, codexFirstFrames, codexFinalFrames, fixture.releaseTail);
+      assert.equal(fixture.calls, 1);
+      return { status: "pass", stream: { delta_before_completion: true, done_events: 1, response_usage: codexFixtureUsage } };
+    } finally {
+      response.destroy();
+    }
+  } catch {
+    return { status: "fail", leg: "gateway", check: "codex-stream" };
+  }
+}
+
+export async function checkCodexUsage(state) {
+  try {
+    // A fresh store receives one Responses call. Read after graceful shutdown
+    // flushes usage, and validate scope/model on the stored row itself.
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(state, usageFile), { readOnly: true });
+    try {
+      const rows = db.prepare(`
+        SELECT user_path, provider_name, model, input_tokens, output_tokens, total_tokens
+        FROM usage WHERE endpoint = ? LIMIT 2
+      `).all(codexFixture.route);
+      assert.equal(rows.length, 1);
+      const usage = { ...rows[0] };
+      assert.deepEqual(usage, { user_path: codexFixture.userPath, provider_name: codexFixture.provider,
+        model: codexFixture.model, ...codexFixtureUsage });
+      return { status: "pass", usage: { requests: rows.length, ...usage } };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return { status: "fail", leg: "gateway", check: "codex-usage" };
+  }
+}
+
 async function exerciseInNamespace(state, binary) {
   assert.ok(process.pid === 1 && process.connected);
   const ip = (...args) => execFileSync("/usr/bin/ip", args, { encoding: "utf8", timeout: 2000 });
@@ -197,26 +297,32 @@ async function exerciseInNamespace(state, binary) {
   ip("link", "set", "lo", "up");
   process.umask(0o077);
 
-  const fixture = await createAnthropicParityFixture();
   const port = "18080";
   const origin = "http://127.0.0.1:" + port;
-  let backend, exited;
+  const placeholder = codexFixtureBearer(codexFixture.placeholderAccount);
+  const anthropic = await createAnthropicParityFixture();
+  let codex, backend, exited, anthropicResult, codexResult;
   try {
+    codex = await createCodexParityFixture(placeholder);
     await writeFile(join(state, "config.yaml"), JSON.stringify({
       server: { port, master_key: "${GOMODEL_MASTER_KEY}", auth_verify_enabled: true,
         enable_passthrough_routes: true, enabled_passthrough_providers: ["anthropic"], realtime_enabled: false },
       admin: { endpoints_enabled: true, ui_enabled: false },
       offline: true, resilience: { retry: { max_retries: 0 }, circuit_breaker: { enabled: false } },
       logging: { enabled: false, log_headers: false, log_bodies: false },
+      session: { enabled: true, auto_detect: false, builtin_rules: true },
       usage: { enabled: true },
-      storage: { type: "sqlite", sqlite: { path: join(state, "fixture.sqlite") } },
-      providers: { anthropic: { type: "anthropic", base_url: fixture.direct.origin + "/v1",
-        api_key: "${ANTHROPIC_API_KEY}", models: [model], models_mode: "allowlist", billable: false } },
+      storage: { type: "sqlite", sqlite: { path: join(state, usageFile) } },
+      providers: {
+        anthropic: { type: "anthropic", base_url: anthropic.direct.origin + "/v1",
+          api_key: "${ANTHROPIC_API_KEY}", models: [model], models_mode: "allowlist", billable: false },
+        [codexFixture.provider]: codexFixtureProvider(codex.origin + codexBasePath),
+      },
     }), { flag: "wx", mode: 0o600 });
     backend = spawn(binary, [], {
       cwd: state, stdio: "ignore",
       env: { PATH: "/usr/bin:/bin", HOME: state, TMPDIR: state, GOMODEL_OFFLINE: "true",
-        GOMODEL_MASTER_KEY: master, ANTHROPIC_API_KEY: providerKey },
+        GOMODEL_MASTER_KEY: master, ANTHROPIC_API_KEY: providerKey, CHATGPT_API_KEY: placeholder },
     });
     exited = once(backend, "close").catch(() => [null]);
     const admin = { authorization: "Bearer " + master, "content-type": "application/json" };
@@ -234,15 +340,34 @@ async function exerciseInNamespace(state, binary) {
       },
     });
     assert.ok(issued.status === 201 && typeof issued.body?.value === "string");
-    return await compareAnthropicParity(fixture, { origin, headers: { authorization: "Bearer " + issued.body.value } });
+    anthropicResult = await compareAnthropicParity(anthropic, { origin, headers: { authorization: "Bearer " + issued.body.value } });
+    if (anthropicResult.status !== "pass") return anthropicResult;
+
+    const codexKey = await requestLoopbackJson(origin + "/admin/auth-keys", {
+      headers: admin, method: "POST", body: {
+        name: "fixture-codex-inference", allowed_models: [codexFixture.selectedModel], user_path: codexFixture.userPath,
+        dashboard_access: false, passthrough_access: false,
+      },
+    });
+    assert.ok(codexKey.status === 201 && typeof codexKey.body?.value === "string");
+    codexResult = await compareCodexParity(codex, { origin, headers: {
+      "content-type": "application/json", authorization: "Bearer " + codexKey.body.value,
+    } });
+    if (codexResult.status !== "pass") return codexResult;
   } finally {
-    await fixture.close();
-    if (backend) {
-      backend.kill("SIGTERM");
-      const [code, signal] = await exited;
-      assert.ok(code === 0 && !signal, "clean GoModel teardown");
+    try {
+      await Promise.all([anthropic.close(), codex?.close()]);
+    } finally {
+      if (backend) {
+        backend.kill("SIGTERM");
+        const [code, signal] = await exited;
+        assert.ok(code === 0 && !signal, "clean GoModel teardown");
+      }
     }
   }
+  const native = await checkCodexUsage(state);
+  if (native.status !== "pass") return native;
+  return { status: "pass", checks: { ...anthropicResult.checks, codex: { ...codexResult.stream, native_usage: native.usage } } };
 }
 
 export async function collectParityResult(state, child, signal = AbortSignal.timeout(25_000)) {
@@ -286,7 +411,7 @@ if (process.argv[1] === script) {
     const result = mode === "--synthetic" && process.argv.length === 3
       ? await runSynthetic(process.env.GOMODEL_QUALIFICATION_BINARY ?? "").catch(() => ({ status: "fail", check: "fixture-runtime" }))
       : { status: "fail", check: "synthetic-mode-required" };
-    console.log(JSON.stringify({ scope: "synthetic-anthropic-passthrough", ...result }));
+    console.log(JSON.stringify({ scope: "synthetic-gomodel-parity", ...result }));
     process.exitCode = result.status === "pass" ? 0 : 1;
   }
 }

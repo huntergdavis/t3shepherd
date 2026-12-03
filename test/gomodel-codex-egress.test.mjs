@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createFixtureCodexEgress } from "../lib/gomodel-egress-relay.mjs";
 import { createFixtureCodexRelaySlot, relayAcknowledgementFilename } from "../lib/gomodel-codex-relay-slot.mjs";
 import { createFixtureCodexRelaySync, statusFilename } from "../lib/gomodel-codex-sync.mjs";
+import { codexFixture, codexFixtureBearer as bearer, codexFixtureEvents } from "../scripts/gomodel-codex-qualification-fixture.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import {
   qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
@@ -21,16 +22,11 @@ import {
 
 const hostname = "fixture-upstream.invalid";
 const wirePath = "/backend-api/codex/responses";
-const model = "fixture-model";
+const { model, provider, userPath, placeholderAccount } = codexFixture;
 const relayAccount = "fixture-relay-account";
 const rotatedAccount = "fixture-rotated-account";
-const config = { name: "fixture-codex", model };
+const config = { name: provider, model };
 const synthetic = () => randomBytes(32).toString("hex");
-const bearer = (account, exp = Math.floor(Date.now() / 1000) + 3600) => [
-  Buffer.from('{"alg":"RS256"}').toString("base64url"),
-  Buffer.from(JSON.stringify({ exp, "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url"),
-  randomBytes(32).toString("base64url"),
-].join(".");
 const sse = (type, fields) => "event: " + type + "\r\ndata: " +
   JSON.stringify({ type, ...fields }).replace('"type":', '"type": ') + "\r\n\r\n";
 
@@ -436,24 +432,16 @@ test("pinned GoModel ChatGPT Responses through the private adapter and fixed HTT
 
 async function qualify(dir, binary) {
   const tls = await certificate(dir, hostname);
-  const master = synthetic(), placeholder = bearer("fixture-placeholder-account"), credential = bearer(relayAccount);
+  const master = synthetic(), placeholder = bearer(placeholderAccount), credential = bearer(relayAccount);
   const rotated = bearer(rotatedAccount);
   const escapedBearer = rotated.replaceAll(".", "\\u002e");
-  const scopedSession = "scoped-" + createHash("sha256").update("/projects/fixture-codex\0fixture-session")
+  const scopedSession = "scoped-" + createHash("sha256").update(userPath + "\0fixture-session")
     .digest("hex").slice(0, 32);
   const secrets = [master, placeholder, credential, rotated, escapedBearer, relayAccount, rotatedAccount];
   const digests = [credential, rotated].map(token => createHash("sha256").update(token).digest("hex"));
   const redacted = (value, privateJournal = false) =>
     secrets.every(secret => !value.includes(secret)) && (privateJournal || digests.every(digest => !value.includes(digest)));
-  const response = { id: "resp_fixture", object: "response", status: "in_progress", model, output: [] };
-  const created = sse("response.created", { response });
-  const deltaEvent = delta => sse("response.output_text.delta", { delta, item_id: "msg_fixture", output_index: 0, content_index: 0 });
-  const delta = deltaEvent("first-fixture-delta");
-  const item = { id: "msg_fixture", type: "message", role: "assistant", status: "completed",
-    content: [{ type: "output_text", text: "synthetic answer", annotations: [] }] };
-  const complete = sse("response.output_item.done", { output_index: 0, item }) +
-    sse("response.completed", { response: { ...response, status: "completed",
-      usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } } });
+  const { created, deltaEvent, delta, complete } = codexFixtureEvents(sse);
   const gates = { incremental: Promise.withResolvers(), echo: Promise.withResolvers() };
   const closed = { cancel: Promise.withResolvers(), idle: Promise.withResolvers() };
   const scenarios = ["buffered", "incremental", "after-rotation", "http-error", "redirect", "wrong-type",

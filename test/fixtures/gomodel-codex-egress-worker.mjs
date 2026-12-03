@@ -6,15 +6,13 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as pause } from "node:timers/promises";
-import { codexBasePath, codexResponsesPath } from "../../lib/gomodel-egress-relay.mjs";
+import { codexBasePath } from "../../lib/gomodel-egress-relay.mjs";
+import { codexFixture, codexFixtureProvider, readCodexFixtureRequest } from "../../scripts/gomodel-codex-qualification-fixture.mjs";
 import { createQualificationPeer } from "../../scripts/gomodel-qualification-ipc.mjs";
-import { openLoopback, readFixtureJson, requestLoopbackJson } from "../../scripts/gomodel-qualification-runtime.mjs";
+import { openLoopback, requestLoopbackJson } from "../../scripts/gomodel-qualification-runtime.mjs";
 
-const provider = "fixture-codex";
-const model = "fixture-model";
-const selectedModel = provider + "/" + model;
+const { provider, model, selectedModel, route: responsesRoute, userPath } = codexFixture;
 const gateway = "http://127.0.0.1:18080";
-const responsesRoute = "/v1/responses";
 const placeholder = process.env.FIXTURE_PLACEHOLDER;
 const master = process.env.FIXTURE_MASTER;
 const failure = () => new Error("fixture request failed");
@@ -80,18 +78,12 @@ async function qualify(state, binary) {
     });
   });
   async function adapt(req, res) {
-    const { authorization, "content-type": type, "chatgpt-account-id": account, "session-id": session } = req.headersDistinct;
-    if (req.method !== "POST" || req.url !== codexResponsesPath ||
-        authorization?.length !== 1 || authorization[0] !== "Bearer " + placeholder ||
-        type?.length !== 1 || type[0] !== "application/json" ||
-        account?.length !== 1 || account[0] !== "fixture-placeholder-account" ||
-        (session && session.length !== 1)) return errorResponse(res, 403);
-    const body = await readFixtureJson(req);
-    if (body?.model !== model || body.stream !== true || body.store !== false) return errorResponse(res, 403);
+    const request = await readCodexFixtureRequest(req, placeholder);
+    if (!request) return errorResponse(res, 403);
     const controller = new AbortController();
     res.once("close", () => { if (!res.writableFinished) controller.abort(); });
     try {
-      const stream = await peer.stream("codex-upstream", { body, sessionId: session?.[0] }, controller.signal);
+      const stream = await peer.stream("codex-upstream", request, controller.signal);
       res.writeHead(200, { "Content-Type": stream.type });
       await pipeline(stream.body, res, { signal: controller.signal });
     } finally {
@@ -115,12 +107,7 @@ async function qualify(state, binary) {
       storage: { type: "sqlite", sqlite: { path: join(state, "fixture.sqlite") } },
       logging: { enabled: false, log_bodies: false, log_headers: false },
       session: { enabled: true, auto_detect: false, builtin_rules: true },
-      providers: {
-        [provider]: {
-          type: "chatgpt", api_key: "${CHATGPT_API_KEY}", base_url: adapterBase,
-          models: [model], models_mode: "allowlist", billable: false, session_sticky_keys: false,
-        },
-      },
+      providers: { [provider]: codexFixtureProvider(adapterBase) },
     }), { flag: "wx", mode: 0o600 });
 
     phase = "gateway-startup";
@@ -153,7 +140,7 @@ async function qualify(state, binary) {
     requireFixture(list.status === 200 && list.body.length === 1 && row?.name === provider &&
       row.type === "chatgpt" && row.managed === true && row.enabled === true && !row.api_keys);
     const key = await call("/admin/auth-keys", master, "POST", {
-      name: "fixture-codex-inference", allowed_models: [selectedModel], user_path: "/projects/fixture-codex",
+      name: "fixture-codex-inference", allowed_models: [selectedModel], user_path: userPath,
       dashboard_access: false, passthrough_access: false,
     });
     requireFixture(key.status === 201 && typeof key.body?.value === "string" &&
