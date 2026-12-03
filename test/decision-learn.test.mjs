@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { exportDecisionOutcomes, summarizeDecisionCalibration } from "../lib/decision-learn.mjs";
+import { exportDecisionOutcomes, summarizeDecisionCalibration, summarizeDecisionRuleCandidate } from "../lib/decision-learn.mjs";
 import { queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
 
 const scope = { project: "fixture-private-project", workflow: "fixture-private-workflow" };
@@ -70,6 +70,20 @@ test("exports only allowlisted evidence from completed synthetic SQLite outcomes
   const { bins, ...model } = summary.gomodel;
   assert.deepEqual(model, insufficient(1));
   assert.deepEqual(bins.map(bin => bin.sample_count), [0, 0, 1, 0]);
+
+  const candidate = summarizeDecisionRuleCandidate(rows, { ...scope, action: input.decision.action });
+  assert.deepEqual(candidate, {
+    schema_version: 1,
+    review_only: true,
+    status: "insufficient-data",
+    minimum_sample_count: 10,
+    minimum_support_rate: 0.95,
+    sample_count: 2,
+    support_count: 1,
+    conflict_count: 1,
+    source_counts: { rule: 1, gomodel: 1, fallback: 0 },
+    support_rate: null,
+  });
 });
 
 test("skips missing, partial and malformed outcomes and malformed projected fields", () => {
@@ -226,4 +240,111 @@ test("rejects malformed or unredacted JSONL with fixed error messages", () => {
   assert.throws(() => summarizeDecisionCalibration(validLine.trimEnd()), {
     name: "TypeError", message: "Expected LF-terminated decision outcome JSONL",
   });
+});
+
+function supportingRows(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    ...completed, id: index + 1, source: "gomodel", confidence: 0.9, outcome_ok: 1,
+  }));
+}
+
+const candidateScope = { ...scope, action: completed.chosen_action };
+
+test("refuses empty and sparse rule candidate evidence and admits 10 complete agreements for review", () => {
+  const empty = summarizeDecisionRuleCandidate([], candidateScope);
+  assert.equal(empty.status, "insufficient-data");
+  assert.equal(empty.sample_count, 0);
+  assert.equal(empty.support_count, 0);
+  assert.equal(empty.conflict_count, 0);
+  assert.equal(empty.support_rate, null);
+
+  const rows = supportingRows(10);
+  const partial = { ...rows[9], outcome_at: null };
+  const malformed = { ...rows[9], id: 11, outcome_ok: true };
+  const sparse = summarizeDecisionRuleCandidate([...rows.slice(0, 9), partial, malformed], candidateScope);
+  assert.equal(sparse.status, "insufficient-data");
+  assert.equal(sparse.sample_count, 9);
+  assert.equal(sparse.support_count, 9);
+  assert.equal(sparse.conflict_count, 0);
+  assert.equal(sparse.support_rate, null);
+
+  const eligible = summarizeDecisionRuleCandidate(rows, candidateScope);
+  assert.equal(eligible.status, "eligible-for-human-review");
+  assert.equal(eligible.review_only, true);
+  assert.equal(eligible.sample_count, 10);
+  assert.equal(eligible.support_count, 10);
+  assert.equal(eligible.conflict_count, 0);
+  assert.equal(eligible.support_rate, 1);
+});
+
+test("keeps failures, action disagreements and successful alternate actions as candidate conflicts", () => {
+  const rows = supportingRows(10);
+  const other = "fixture-private-alternate";
+  rows.push(
+    { ...completed, id: 11 },
+    { ...completed, id: 12, source: "rule", confidence: 1, outcome_ok: 1, outcome_action: other },
+    { ...completed, id: 13, outcome_ok: 1, chosen_action: other, outcome_action: other },
+  );
+  const summary = summarizeDecisionRuleCandidate(rows, candidateScope);
+  assert.equal(summary.status, "below-support-threshold");
+  assert.equal(summary.sample_count, 13);
+  assert.equal(summary.support_count, 10);
+  assert.equal(summary.conflict_count, 3);
+  assert.equal(summary.support_rate, 10 / 13);
+  assert.deepEqual(summary.source_counts, { rule: 1, gomodel: 10, fallback: 2 });
+
+  const alternate = summarizeDecisionRuleCandidate(rows, { ...scope, action: other });
+  assert.equal(alternate.support_count, 1);
+  assert.equal(alternate.conflict_count, 12);
+});
+
+test("uses an inclusive 95 percent candidate support threshold without rounding up", () => {
+  const rows = [...supportingRows(19), { ...completed, id: 20 }];
+  const exact = summarizeDecisionRuleCandidate(rows, candidateScope);
+  assert.equal(exact.status, "eligible-for-human-review");
+  assert.equal(exact.support_count, 19);
+  assert.equal(exact.conflict_count, 1);
+  assert.equal(exact.support_rate, 0.95);
+
+  const below = summarizeDecisionRuleCandidate(rows.slice(1), candidateScope);
+  assert.equal(below.status, "below-support-threshold");
+  assert.equal(below.support_rate, 18 / 19);
+});
+
+test("counts the full bounded candidate fixture and emits only deterministic aggregate evidence", () => {
+  const rows = supportingRows(256);
+  rows[0] = Object.freeze({
+    ...rows[0], outcome_ok: 0,
+    get state_text() { assert.fail("the candidate summary read private state"); },
+    get questions_json() { assert.fail("the candidate summary read private questions"); },
+    toJSON() { assert.fail("the candidate summary serialized a fixture row"); },
+    outcome_notes: "fixture-private-notes",
+    state_sha256: "fixture-private-hash",
+    subject_ref: "fixture-private-subject",
+  });
+  Object.freeze(rows);
+  const summary = summarizeDecisionRuleCandidate(rows, candidateScope);
+  assert.equal(summary.sample_count, 256);
+  assert.equal(summary.support_count, 255);
+  assert.equal(summary.conflict_count, 1);
+  assert.equal(summary.support_rate, 255 / 256);
+  const evidence = JSON.stringify(summary);
+  assert.equal(evidence, JSON.stringify(summarizeDecisionRuleCandidate(rows.toReversed(), candidateScope)));
+  assert.ok(!evidence.includes("fixture-private"));
+});
+
+test("rejects oversized candidate fixtures, duplicate IDs and invalid scope without echoing evidence", () => {
+  for (const rows of [null, "fixture-private.sqlite", Array(257)]) {
+    assert.throws(() => summarizeDecisionRuleCandidate(rows, candidateScope), {
+      name: "TypeError", message: "Expected an array of at most 256 decision fixture rows",
+    });
+  }
+  assert.throws(() => summarizeDecisionRuleCandidate([completed, { ...completed, outcome_ok: 1 }], candidateScope), {
+    name: "TypeError", message: "Duplicate decision outcome export row ID",
+  });
+  for (const field of ["project", "workflow", "action"]) {
+    assert.throws(() => summarizeDecisionRuleCandidate([completed], { ...candidateScope, [field]: "fixture private" }), {
+      name: "TypeError", message: "Expected a 1–64 character attribution slug",
+    });
+  }
 });
