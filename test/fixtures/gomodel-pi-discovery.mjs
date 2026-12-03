@@ -21,7 +21,7 @@ const shimToken = "fixture-shim-bearer";
 const settings = { defaultProvider: "fixture-direct", defaultModel: "baseline-model" };
 const settingsJson = JSON.stringify(settings);
 
-function inventory(instance, home, cwd, offline) {
+function inventory(instance, home, cwd, offline, selectionSucceeds) {
   const env = {
     PATH: "/usr/bin:/bin",
     HOME: home,
@@ -35,6 +35,17 @@ function inventory(instance, home, cwd, offline) {
   const args = ["--mode", "rpc", "--no-session", ...launchArgs];
   if (offline) args.push("--offline");
 
+  const sequence = commands.map(type => ({ message: { type, id: type }, success: true }));
+  if (selectionSucceeds !== undefined) {
+    sequence.push(
+      {
+        message: { id: "set_model", type: "set_model", provider: "gomodel", modelId: advertisedIds[0] },
+        success: selectionSucceeds,
+      },
+      { message: { id: "after_selection", type: "get_state" }, success: true },
+    );
+  }
+
   return new Promise((resolve, reject) => {
     const replies = new Map();
     const child = execFile(process.execPath, [instance.config.binaryPath, ...args], {
@@ -43,13 +54,19 @@ function inventory(instance, home, cwd, offline) {
       if (error) return reject(error);
       resolve(replies);
     });
+    function sendNext() {
+      const next = sequence[replies.size];
+      if (next) child.stdin.write(JSON.stringify(next.message) + "\n");
+      else child.stdin.end();
+    }
     createInterface({ input: child.stdout }).on("line", line => {
       try {
         const row = JSON.parse(line);
-        if (row.type === "response" && commands.includes(row.id)) {
-          assert.equal(row.success, true);
+        const next = sequence[replies.size];
+        if (row.type === "response" && next && row.id === next.message.id) {
+          assert.equal(row.success, next.success, row.id);
           replies.set(row.id, row.data);
-          if (replies.size === commands.length) child.stdin.end();
+          sendNext();
         }
       } catch (error) {
         child.kill();
@@ -57,7 +74,7 @@ function inventory(instance, home, cwd, offline) {
       }
     });
     child.stdin.on("error", reject);
-    for (const type of commands) child.stdin.write(JSON.stringify({ type, id: type }) + "\n");
+    sendNext();
   });
 }
 
@@ -129,22 +146,28 @@ test("the Pi 1.4.0 RPC catalog ignores the proposed discovery block", { timeout:
   const staged = plan.apply(baseline);
   const bypass = plan.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" });
   const restored = plan.restore(staged);
-  for (const [name, instance, offline, expected] of [
+  for (const [name, instance, offline, expected, selectionSucceeds] of [
     ["staged status probe", staged.providerInstances["pilot-pi"], true, stagedIds],
     ["staged without --offline", staged.providerInstances["pilot-pi"], false, stagedIds],
-    ["bypass", bypass, true, directIds],
-    ["restored", restored.providerInstances["pilot-pi"], true, directIds],
+    ["bypass", bypass, true, directIds, false],
+    ["restored", restored.providerInstances["pilot-pi"], true, directIds, false],
     ["explicit models control", planPilotPiProfile(baseline, explicitDir).select(), true,
-      [...stagedIds, ...advertisedIds.map(id => `gomodel/${id}`)].sort()],
+      [...stagedIds, ...advertisedIds.map(id => `gomodel/${id}`)].sort(), true],
   ]) {
-    const replies = await inventory(instance, home, cwd, offline);
-    assert.equal(replies.size, commands.length, name);
+    const replies = await inventory(instance, home, cwd, offline, selectionSucceeds);
+    assert.equal(replies.size, commands.length + (selectionSucceeds === undefined ? 0 : 2), name);
     const state = replies.get("get_state");
     assert.equal(state.model.provider, settings.defaultProvider, name);
     assert.equal(state.model.id, settings.defaultModel, name);
     assert.equal(state.model.baseUrl, directUrl, name);
     const models = replies.get("get_available_models").models.map(({ provider, id }) => `${provider}/${id}`).sort();
     assert.deepEqual(models, expected, name);
+    if (selectionSucceeds !== undefined) {
+      const { model } = replies.get("after_selection");
+      assert.deepEqual([model.provider, model.id], selectionSucceeds
+        ? ["gomodel", advertisedIds[0]] : [settings.defaultProvider, settings.defaultModel], name);
+      t.diagnostic(`${name} ${selectionSucceeds ? "accepted" : "refused"} the explicit gateway selection`);
+    }
     t.diagnostic(`${name} returned ${models.join(", ")}`);
   }
   assert.equal(await readFile(join(directDir, "settings.json"), "utf8"), settingsJson);
@@ -153,6 +176,7 @@ test("the Pi 1.4.0 RPC catalog ignores the proposed discovery block", { timeout:
   assert.deepEqual(JSON.parse(await readFile(join(stagedDir, "models.json"), "utf8")), {
     providers: { ...stagedModels, gomodel: candidate },
   });
+  assert.equal(await readFile(join(explicitDir, "settings.json"), "utf8"), settingsJson);
 
   const shim = await startGoModelAttributionShim({ gomodelUrl: origin });
   t.after(shim.close);
