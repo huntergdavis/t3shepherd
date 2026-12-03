@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  exportDecisionOutcomes, projectDecisionCalibrationEvidence, summarizeDecisionCalibration, summarizeDecisionRuleCandidate,
+  exportDecisionOutcomes, projectDecisionCalibrationEvidence, projectKevOutcomeFixtures, summarizeDecisionCalibration,
+  summarizeDecisionRuleCandidate,
 } from "../lib/decision-learn.mjs";
 import { queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
 
@@ -20,6 +21,7 @@ const completed = {
   outcome_at: "2026-01-02T03:04:05.006Z",
 };
 const validLine = '{"schema_version":1,"source":"fallback","confidence":0,"outcome_ok":false,"action_matches_outcome":true}\n';
+const kevRevision = "6b719c3c3f367295f6ef336f4f751cf5ff970abc";
 const decode = jsonl => jsonl.trimEnd().split("\n").map(line => JSON.parse(line));
 const insufficient = sampleCount => ({
   sample_count: sampleCount,
@@ -145,6 +147,72 @@ test("rejects invalid scope, limits, unbounded input and duplicate eligible IDs"
   }
   assert.throws(() => exportDecisionOutcomes([completed, { ...completed, outcome_ok: 1 }], scope),
     /Duplicate decision outcome export row ID/);
+});
+
+test("projects redacted synthetic outcomes into two independent Kev boolean labels", () => {
+  const cases = [
+    ["rule", 1, true, true],
+    ["gomodel", 0.8, true, false],
+    ["fallback", 0, false, true],
+    ["gomodel", 0.2, false, false],
+  ];
+  const rows = cases.map(([source, confidence, success, agreement], index) => ({
+    ...completed,
+    id: cases.length - index,
+    source,
+    confidence,
+    outcome_ok: Number(success),
+    outcome_action: agreement ? completed.chosen_action : "fixture-private-other-choice",
+    state_text: "fixture-private-state",
+    questions_json: "fixture-private-questions",
+    outcome_notes: "fixture-private-notes",
+  }));
+  const jsonl = projectKevOutcomeFixtures(exportDecisionOutcomes(rows, scope), kevRevision);
+  assert.ok(jsonl.endsWith("\n"));
+  assert.equal(jsonl.split("\n").length, cases.length + 1);
+  assert.ok(!jsonl.includes("fixture-private"));
+  assert.deepEqual(decode(jsonl), cases.map(([source, confidence, success, agreement]) => ({
+    state: { source, confidence },
+    questions: {
+      outcome_ok: {
+        type: "noul",
+        instructions: "Did the decision have a successful recorded outcome?",
+        label: success,
+      },
+      action_matches_outcome: {
+        type: "noul",
+        instructions: "Did the chosen action match the recorded outcome action?",
+        label: agreement,
+      },
+    },
+  })));
+});
+
+test("requires the pinned Kev source revision and exact redacted version 1 records", () => {
+  for (const revision of [undefined, "main", "kev-1.0", kevRevision.slice(0, 7), "fixture-private-revision"]) {
+    assert.throws(() => projectKevOutcomeFixtures(validLine, revision), {
+      name: "TypeError", message: "Unsupported Kev training schema revision",
+    });
+  }
+  const invalidLines = [
+    validLine.replace('"schema_version":1', '"schema_version":2'),
+    validLine.replace('}\n', ',"state":"fixture-private-state"}\n'),
+    validLine.replace('"source":"fallback"', '"source":"fixture-private-source","source":"fallback"'),
+    validLine.replace('"outcome_ok":false', '"outcome_ok":0'),
+  ];
+  for (const line of invalidLines) {
+    assert.throws(() => projectKevOutcomeFixtures(validLine + line, kevRevision), {
+      name: "TypeError", message: "Invalid version 1 redacted decision outcome record",
+    });
+  }
+});
+
+test("bounds the Kev fixture export and refuses an empty training file", () => {
+  assert.equal(decode(projectKevOutcomeFixtures(validLine.repeat(100), kevRevision)).length, 100);
+  assert.throws(() => projectKevOutcomeFixtures(validLine.repeat(101), kevRevision), /at most 100 redacted/);
+  assert.throws(() => projectKevOutcomeFixtures("界".repeat(6_000), kevRevision), /at most 16 KiB/);
+  assert.throws(() => projectKevOutcomeFixtures(validLine.trimEnd(), kevRevision), /LF-terminated/);
+  assert.throws(() => projectKevOutcomeFixtures("", kevRevision), /at least one decision outcome/);
 });
 
 test("scores action agreement and Brier error using only GoModel confidence", () => {
