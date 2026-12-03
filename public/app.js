@@ -677,7 +677,7 @@ function publishScopedIssueEvidence(cache, queue, startedEvidence) {
 const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
-const roleRenderers = new Set();
+const legacyAgentRenderers = new Set();
 let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
 // Only a verified bootstrap supersedes Host or Providers reads issued before it.
@@ -763,7 +763,7 @@ function commitBoundaryRead(candidate) {
   // Projects can consume an update without redrawing the Inbox.
   if (projects) embeddedProjectsSequence = candidate.next.sequence;
   embeddedProjects?.reconcile();
-  if (rolesChanged) for (const render of roleRenderers) render();
+  if (rolesChanged) for (const render of legacyAgentRenderers) render();
   verifiedDeskRead = Math.max(verifiedDeskRead, candidate.ticket.order);
   boundaryVerified = true;
   // A scoped render can be the first verified consumer of a replacement
@@ -1024,13 +1024,14 @@ function laneChangeNote(t) {
   seenLanes.set(t.id, { current, note });
   return note;
 }
-function laneLine(t, { role = true } = {}) {
+function laneLine(t, { role = true, roleLabel } = {}) {
   const line = tag("p", "", "lane");
   const options = laneOptions(t);
   const first = options.length ? options[0].id + "=" + options[0].value : "";
-  if (role && address(t)) line.append(tag("strong", address(t)));
+  const label = role ? roleLabel ?? address(t) : "";
+  if (label) line.append(tag("strong", label));
   const rest = [laneAgent(t), t.modelSelection?.model, first, t.runtimeMode].filter(Boolean);
-  if (rest.length) line.append(tag("span", (role && address(t) ? " · " : "") + rest.join(" · "), "meta"));
+  if (rest.length) line.append(tag("span", (label ? " · " : "") + rest.join(" · "), "meta"));
   if (options.length) line.setAttribute("title", "Options: " + options.map((o) => o.id + "=" + o.value).join(" "));
   const changed = laneChangeNote(t);
   if (changed) line.append(tag("small", changed, "meta"));
@@ -2343,12 +2344,6 @@ function accordion(key, title, open = false) {
   });
   return d;
 }
-function modelDescription(thread) {
-  const m = thread?.modelSelection || {};
-  const option = Array.isArray(m.options) ? m.options.find((o) => o.id === "effort" || o.id === "reasoningEffort")?.value : m.options?.effort;
-  return [...new Set([m.provider, m.providerInstanceId, thread?.providerInstanceId, m.model, m.modelId, thread?.model, m.reasoningEffort, m.effort, option]
-    .filter((x) => typeof x === "string" && x))].join(" · ") || "Model details unavailable";
-}
 function bytes(value) {
   if (!Number.isFinite(value)) return "unavailable";
   if (value < 1024) return value + " B";
@@ -2805,6 +2800,21 @@ function isUnsettled(thread) {
   return thread.settledOverride !== "settled" && thread.settled !== true && !thread.settledAt;
 }
 
+const busyAgentStatuses = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+// The latest run may be queued or finished while another run is still active.
+const projectAgentStatus = thread => thread.activityRunStatus ?? thread.status;
+const isTopLevelProjectThread = ({ lineage, delegatedFrom }) => delegatedFrom == null &&
+  lineage?.parentThreadId == null && lineage?.relationshipToParent == null && lineage?.sideChat !== true;
+function isOneOffReview(title) {
+  // T3 has no review purpose field on a top-level shell. Match explicit review titles for unbound threads.
+  return /^(?:(?:one[- ]off|independent|delta|whole[- ]change|exact[- ]head)\s+)+review(?:er)?\b/i.test(title) ||
+    /^review\s+(?:of\s+)?(?:(?:pr|pull request)\s*#?|#)\s*\d+\b/i.test(title) ||
+    /^(?:(?:pr|pull request)\s*#?|#)\s*\d+\b.*\breview(?:er)?(?:\s+(?:[a-z]|\d+))?(?:\s+\([^)]+\))?$/i.test(title);
+}
+const projectRoleLabel = binding => registeredApprover(binding)
+  ? (binding.role.toLowerCase() === "vp" ? "VP · Approvals · all projects" : "Approvals · all projects")
+  : binding.role;
+
 function projects(selected, target = content) {
   const embedded = target !== content;
   const generation = version, environmentId = state.env.environmentId;
@@ -2838,7 +2848,6 @@ function projects(selected, target = content) {
   const records = new Map();
   const visible = () => !embedded || (group.open && !target.hidden && compactHostVisible() && generation === version);
   function mountProject(p) {
-    let ts = state.threads.filter(t => t.projectId === p.id && isUnsettled(t));
     const project = accordion("project:" + p.id, p.title, p.id === selected);
     if (embedded && p.id === selected) project.open = true;
     group.append(project);
@@ -2888,93 +2897,104 @@ function projects(selected, target = content) {
     }
     project.addEventListener("toggle", loadProject);
     backlog.addEventListener("toggle", loadProject);
-    const threadSummary = tag("p", "", "meta");
-    agents.append(threadSummary);
-    const roleRows = tag("div");
-    agents.append(roleRows);
-    const roleNodes = new Map();
-    function renderRoleRows() {
-      const active = document.activeElement;
-      const hadFocus = active && roleRows.contains(active);
-      const projectThreads = new Map(state.rawThreads.filter(thread => thread.projectId === p.id)
-        .map(thread => [thread.id, thread]));
-      const occurrences = new Map();
-      reconcileItems(roleRows, roleNodes, state.desk.roles.filter(r => {
-        const thread = projectThreads.get(r.thread);
-        return r.project === p.id && (!thread || !thread.archivedAt && isUnsettled(thread));
-      }), r => {
-        const identity = JSON.stringify([r.role.toLowerCase(), r.thread, registeredApprover(r)]);
-        const occurrence = (occurrences.get(identity) ?? 0) + 1;
-        occurrences.set(identity, occurrence);
-        return JSON.stringify([identity, occurrence]);
-      }, (r, existing) => {
-        const thread = projectThreads.get(r.thread);
-        const roleName = registeredApprover(r) ? (r.role.toLowerCase() === "vp" ? "VP · Approvals · all projects" : "Approvals · all projects") : r.role;
-        const title = thread?.title || "Previous thread";
-        const model = modelDescription(thread);
-        if (existing) {
-          for (const [index, text] of [roleName, title, model].entries())
-            if (existing.children[index].textContent !== text) existing.children[index].textContent = text;
-          return existing;
-        }
-        return row(
-          tag("strong", roleName),
-          link(title, h("workspace", r.thread)),
-          tag("small", model, "meta"),
-          ...(registeredApprover(r) ? [action("Revoke Approvals", async () => {
-            const environmentId = state.env.environmentId, epoch = nextBoundaryRead;
-            const current = () => generation === version && state?.env.environmentId === environmentId &&
-              epoch === nextBoundaryRead && boundaryVerified && boundaryReads === 0 && target.contains(roleRows) &&
-              state.desk.roles.some(binding => registeredApprover(binding) && binding.project === r.project && binding.thread === r.thread);
-            if (!current()) return;
-            try {
-              await api("/desk/api/role/revoke-approvals", { expectedEnvironmentId: environmentId, project: r.project, thread: r.thread });
-              if (current()) await refresh();
-            } catch (error) {
-              if (current()) throw error;
-            }
-          })] : []),
-        );
-      });
-      if (hadFocus && !roleRows.contains(active)) agents.querySelector("summary")?.focus?.();
-    }
-    renderRoleRows();
-    roleRenderers.add(renderRoleRows);
+    const threadSummary = tag("p", "", "meta"), missingRoles = tag("div"), missingRoleNodes = new Map();
     const threadRows = tag("div"), threadNodes = new Map();
-    agents.append(threadRows);
-    function renderThreads() {
-      threadSummary.textContent = ts.length + " threads · " + ts.filter(t => t.activeRunId).length + " running";
-      reconcileItems(threadRows, threadNodes, ts, t => t.id, (t, existing) => {
-        if (!existing) {
-          existing = tag("div");
-          existing.append(row(link(t.title, h("workspace", t.id)), tag("small", t.status, "meta"), laneLink(t)), laneLine(t), tag("div"));
-          existing.threadWorkRows = new Map();
+    const history = tag("details"), historySummary = tag("summary"), historyRows = tag("div"), historyNodes = new Map();
+    history.open = false;
+    history.append(historySummary, historyRows);
+    agents.append(threadSummary, missingRoles, threadRows, history);
+    function revokeApprovals(binding) {
+      const { project, thread } = binding;
+      const button = action("Revoke Approvals", async () => {
+        const epoch = nextBoundaryRead;
+        const current = () => generation === version && state?.env.environmentId === environmentId &&
+          epoch === nextBoundaryRead && boundaryVerified && boundaryReads === 0 && target.contains(button) &&
+          (!history.contains(button) || history.open) &&
+          state.desk.roles.some(r => registeredApprover(r) && r.project === project && r.thread === thread);
+        if (!current()) return;
+        try {
+          await api("/desk/api/role/revoke-approvals", { expectedEnvironmentId: environmentId, project, thread });
+          if (current()) await refresh();
+        } catch (error) {
+          if (current()) throw error;
         }
-        const [heading, lane, work] = existing.children;
-        const [workspaceLink, status] = heading.children;
-        if (workspaceLink.textContent !== t.title) workspaceLink.textContent = t.title;
-        if (status.textContent !== t.status) status.textContent = t.status;
-        // Rebuild only when the identity text changed, so focus and selection survive snapshots.
-        const nextLane = laneLine(t);
-        if (lane.outerHTML !== nextLane.outerHTML) lane.replaceWith(nextLane);
-        const linked = [...(t.issues || []), ...(t.pullRequests || [])].flatMap(item => {
-          const url = item.url || item.pullRequest?.url;
-          return url ? [{ url, label: item.displayKey || item.title || url }] : [];
-        });
-        const occurrences = new Map();
-        reconcileItems(work, existing.threadWorkRows, linked, ({ url }) => {
-          const occurrence = (occurrences.get(url) ?? 0) + 1;
-          occurrences.set(url, occurrence);
-          return JSON.stringify([url, occurrence]);
-        }, ({ url, label }, current) => {
-          if (!current) return row(external(label, url));
-          if (current.children[0].textContent !== label) current.children[0].textContent = label;
-          return current;
-        });
-        return existing;
       });
+      return button;
     }
-    renderThreads();
+    function renderThread(t, existing, bindings) {
+      const statusText = projectAgentStatus(t);
+      const lane = laneLine(t, { roleLabel: bindings.map(projectRoleLabel).join(", ") });
+      if (!existing) {
+        existing = tag("div");
+        existing.append(row(link(t.title, h("workspace", t.id)), tag("small", statusText, "meta"), laneLink(t)), lane, tag("div"));
+        existing.threadWorkRows = new Map();
+      }
+      const [heading, priorLane, work] = existing.children;
+      const [workspaceLink, status, , revoke] = heading.children;
+      if (workspaceLink.textContent !== t.title) workspaceLink.textContent = t.title;
+      if (status.textContent !== statusText) status.textContent = statusText;
+      const approver = bindings.find(registeredApprover);
+      if (approver && !revoke) heading.append(revokeApprovals(approver));
+      if (!approver) revoke?.remove();
+      if (priorLane.outerHTML !== lane.outerHTML) priorLane.replaceWith(lane);
+      const linked = [...(t.issues || []), ...(t.pullRequests || [])].flatMap(item => {
+        const url = item.url || item.pullRequest?.url;
+        return url ? [{ url, label: item.displayKey || item.title || url }] : [];
+      });
+      const occurrences = new Map();
+      reconcileItems(work, existing.threadWorkRows, linked, ({ url }) => {
+        const occurrence = (occurrences.get(url) ?? 0) + 1;
+        occurrences.set(url, occurrence);
+        return JSON.stringify([url, occurrence]);
+      }, ({ url, label }, current) => {
+        if (!current) return row(external(label, url));
+        if (current.children[0].textContent !== label) current.children[0].textContent = label;
+        return current;
+      });
+      return existing;
+    }
+    function renderAgents() {
+      const active = document.activeElement;
+      const hadFocus = active && agents.contains(active);
+      const rows = new Map(state.threads.filter(t => t.projectId === p.id).map(t => [t.id, t]));
+      const roles = new Map(), missing = [];
+      for (const binding of state.desk.roles) {
+        if (binding.project !== p.id) continue;
+        const thread = state.rawThreads.find(t => t.id === binding.thread);
+        if (!thread) missing.push(binding);
+        else if (rows.has(thread.id) && !thread.archivedAt && thread.projectId === p.id && isUnsettled(thread)) {
+          if (!roles.has(thread.id)) roles.set(thread.id, []);
+          roles.get(thread.id).push(binding);
+        }
+      }
+      reconcileItems(missingRoles, missingRoleNodes, missing,
+        r => JSON.stringify([r.role, r.thread, registeredApprover(r)]), (r, existing) => existing || row(
+          tag("strong", projectRoleLabel(r)), link("Previous thread", h("workspace", r.thread)),
+          tag("small", "Model details unavailable", "meta"), ...(registeredApprover(r) ? [revokeApprovals(r)] : []),
+        ));
+      const current = [], historical = [];
+      for (const t of rows.values()) {
+        const live = isUnsettled(t) && (roles.has(t.id) || (
+          isTopLevelProjectThread(t) && busyAgentStatuses.has(projectAgentStatus(t)) && !isOneOffReview(t.title)
+        ));
+        (live ? current : historical).push(t);
+      }
+      const running = current.filter(t => projectAgentStatus(t) === "running").length;
+      const queued = current.filter(t => projectAgentStatus(t) === "queued").length;
+      threadSummary.textContent = current.length + " threads · " + running + " running" + (queued ? " · " + queued + " queued" : "");
+      historySummary.textContent = "Show historical agents (" + historical.length + ")";
+      history.hidden = !historical.length;
+      if (history.hidden) history.open = false;
+      const render = (t, existing) => renderThread(t, existing, roles.get(t.id) || []);
+      reconcileItems(threadRows, threadNodes, current, t => t.id, render);
+      reconcileItems(historyRows, historyNodes, history.open ? historical : [], t => t.id, render);
+      if (hadFocus && !agents.contains(active)) (history.open ? historySummary : agents.querySelector("summary"))?.focus?.();
+    }
+    history.addEventListener("toggle", () => {
+      if (generation === version && state?.env.environmentId === environmentId && target.contains(history)) renderAgents();
+    });
+    renderAgents();
+    if (!embedded) legacyAgentRenderers.add(renderAgents);
     const counts = tag("p", state.env.capabilities.issues ? "Loading issue totals…" : "Open and closed issue totals unavailable.", "meta");
     const work = tag("section");
     const lists = tag("div");
@@ -3091,13 +3111,11 @@ function projects(selected, target = content) {
           renderWork([], false);
           void loadProject();
         }
-        ts = state.threads.filter(t => t.projectId === p.id && isUnsettled(t));
         const summary = project.querySelector("summary");
         if (summary.textContent !== p.title) summary.textContent = p.title;
         updateDisk();
         updateRepositoryLinks();
-        renderThreads();
-        renderRoleRows();
+        renderAgents();
       },
       async reload(signal) {
         if (!backlogVisible() || signal.aborted) return;
@@ -3109,7 +3127,7 @@ function projects(selected, target = content) {
       dispose() {
         suspend();
         usageNodes.get(usageRoot)?.delete(usage);
-        roleRenderers.delete(renderRoleRows);
+        legacyAgentRenderers.delete(renderAgents);
         project.remove();
       },
     };
@@ -3764,7 +3782,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
       projectWorkCache.clear();
       projectQuestionCache.clear();
       questionRevalidators.clear();
-      roleRenderers.clear();
+      legacyAgentRenderers.clear();
       navBar(view);
       if (ownerAccessRequired) {
         content.replaceChildren(tag("h1", "Owner desk access required"),
@@ -3832,7 +3850,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     boundaryVerified = true;
     validatedRenderGeneration = generation;
     questionRevalidators.clear();
-    roleRenderers.clear();
+    legacyAgentRenderers.clear();
     if (directTicket) { endBoundaryRead(directTicket, next); directTicket = null; }
     navBar(view);
     if (view === "workspace" || strip) workspace(view === "workspace" ? id : undefined, view === "workspace");
