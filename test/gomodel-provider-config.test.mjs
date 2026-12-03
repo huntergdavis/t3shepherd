@@ -114,7 +114,8 @@ test("pre-spawn Pi bypass prepares the saved settings, environment and thread mo
   const baseline = structuredClone(example);
   const directModelSelection = { instanceId: pilotPi, model: "direct/saved", options: { thinking: "low" } };
   const shimToken = "fixture-ingress";
-  const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedPiDir, shimToken, directModelSelection });
+  const directEnv = { PI_CODING_AGENT_DIR: "/fixture/host-direct" };
+  const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedPiDir, shimToken, directModelSelection, directEnv });
   const staged = plan.apply(baseline);
   assert.equal(plan.apply(staged), staged);
   const instance = staged.providerInstances[pilotPi];
@@ -131,7 +132,7 @@ test("pre-spawn Pi bypass prepares the saved settings, environment and thread mo
   const launch = plan.prepareBypass(staged, env);
   assert.deepEqual(launch, {
     settings: { ...baseline, threadTitleInstructions: staged.threadTitleInstructions },
-    env: { T3SHEPHERD_BYPASS_GOMODEL: "1", FIXTURE_SETTING: "keep" },
+    env: { ...directEnv, T3SHEPHERD_BYPASS_GOMODEL: "1", FIXTURE_SETTING: "keep" },
     modelSelection: expectedModel,
   });
   assert.equal(env.T3SHEPHERD_PI_SHIM_TOKEN, shimToken);
@@ -141,10 +142,31 @@ test("pre-spawn Pi bypass prepares the saved settings, environment and thread mo
   assert.deepEqual(plan.prepareBypass(launch.settings, env).modelSelection, expectedModel);
 });
 
+test("pre-spawn Pi bypass restores the captured host profile when the instance inherits it", () => {
+  const baseline = structuredClone(example);
+  delete baseline.providerInstances[pilotPi].environment;
+  const inheritedDir = "/fixture/direct-private";
+  const directEnv = { HOME: "/fixture/home", PI_CODING_AGENT_DIR: inheritedDir };
+  const directModelSelection = { instanceId: pilotPi, model: "direct/saved" };
+  const options = { stagedAgentDir: stagedPiDir, shimToken: "fixture-ingress", directModelSelection, directEnv };
+  const plan = planPilotPiLaunch(baseline, options);
+  const absent = planPilotPiLaunch(baseline, { ...options, directEnv: { HOME: directEnv.HOME } });
+  directEnv.PI_CODING_AGENT_DIR = stagedPiDir;
+  const flag = { HOME: directEnv.HOME, T3SHEPHERD_BYPASS_GOMODEL: "1" };
+  const stagedEnv = { ...flag, PI_CODING_AGENT_DIR: stagedPiDir, T3SHEPHERD_PI_SHIM_TOKEN: "fixture-ingress" };
+
+  assert.deepEqual(plan.prepareBypass(plan.apply(baseline), stagedEnv), {
+    settings: baseline, env: { ...flag, PI_CODING_AGENT_DIR: inheritedDir }, modelSelection: directModelSelection,
+  });
+  assert.deepEqual(absent.prepareBypass(absent.apply(baseline), stagedEnv), {
+    settings: baseline, env: flag, modelSelection: directModelSelection,
+  });
+});
+
 test("pre-spawn Pi bypass requires an explicit flag and a clean saved baseline", () => {
   const baseline = structuredClone(example);
   delete baseline.providerInstances[pilotPi].environment;
-  const options = { stagedAgentDir: stagedPiDir, shimToken: "fixture-ingress",
+  const options = { stagedAgentDir: stagedPiDir, shimToken: "fixture-ingress", directEnv: {},
     directModelSelection: { instanceId: pilotPi, model: "default" } };
   const plan = planPilotPiLaunch(baseline, options);
   const staged = plan.apply(baseline);
@@ -162,6 +184,9 @@ test("pre-spawn Pi bypass requires an explicit flag and a clean saved baseline",
     assert.throws(() => planPilotPiLaunch(baseline, { ...options, directModelSelection }), /saved direct Pilot Pi model/);
   }
   assert.throws(() => planPilotPiLaunch(baseline, { ...options, shimToken: "" }), /fixture ingress token/);
+  assert.throws(() => planPilotPiLaunch(baseline, { ...options, directEnv: undefined }), /saved direct Pi launch environment/);
+  assert.throws(() => planPilotPiLaunch(baseline, { ...options, directEnv: { PI_CODING_AGENT_DIR: stagedPiDir + "/" } }),
+    /different staged Pi profile/);
   baseline.providerInstances[pilotPi].environment = [{ name: "T3SHEPHERD_PI_SHIM_TOKEN", value: "leftover" }];
   assert.throws(() => planPilotPiLaunch(baseline, options), /without shim ingress/);
 });
