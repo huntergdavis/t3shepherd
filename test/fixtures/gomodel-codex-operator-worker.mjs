@@ -7,7 +7,8 @@ import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
-  codexAcknowledgementFilename, codexQualificationSettings, createCodexOperatorUpdate, providerCredentialPath,
+  codexAcknowledgementFilename, codexQualificationSettings, codexRotationDenial,
+  createCodexOperatorUpdate, providerCredentialPath,
 } from "../../lib/gomodel-codex-operator.mjs";
 import { createQualificationPeer } from "../../scripts/gomodel-qualification-ipc.mjs";
 import { requestLoopbackJson } from "../../scripts/gomodel-qualification-runtime.mjs";
@@ -42,12 +43,10 @@ export function attachRotationFixture(channel, { dispatch, readRows, target, ori
   }
 
   createQualificationPeer(channel, (operation, input) => {
-    if (typeof input?.token === "string" && input.token.length <= 16_384) rememberToken(input.token);
-    if (active) {
-      // Unsupported operations can be refused without touching the backend.
-      if (operation !== "rotate-codex") return dispatch(operation, input);
-      return { status: 409, result: "update_in_progress" };
-    }
+    const denial = codexRotationDenial(operation, input);
+    if (denial) return denial;
+    if (typeof input.token === "string" && input.token.length <= 16_384) rememberToken(input.token);
+    if (active) return { status: 409, result: "update_in_progress" };
     // Keep both snapshots and the operation in one request's exclusive turn.
     active = verify(operation, input).finally(() => { active = undefined; });
     return active;
