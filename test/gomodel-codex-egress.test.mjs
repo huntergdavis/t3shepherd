@@ -129,9 +129,17 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
     const credential = bearer(relayAccount);
     const formatted = ': heartbeat\r\n\r\nevent: response.completed\r\n' +
       'data:{ "type" : "response.completed", "text": "café", "count":9007199254740993 }\r\n\r\ndata:[DONE]\r\n\r\n';
+    const acceptedTypes = new Map([
+      ["formatted media type", "Text/Event-Stream ; charset=utf-8"],
+      ["quoted parameters", ' \tText/Event-Stream \t; CHARSET="UTF-8"; note="a,b; \\"quoted\\"" ; \t'],
+    ]);
     const refusedTypes = new Map([
+      ["missing content type", null],
       ["non-SSE media type", "application/json"],
       ["multiple content types", ["text/event-stream", "text/event-stream"]],
+      ["combined media types", "text/event-stream; charset=utf-8, application/json"],
+      ["combined media types after a quoted parameter", 'text/event-stream; charset="utf-8", application/json'],
+      ["incomplete quoted parameter", 'text/event-stream; charset="utf-8'],
     ]);
     const invalid = new Map([
       ["repeated data", 'data: {"ok":true}\ndata: {"ok":false}\n\n'],
@@ -149,9 +157,9 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
     ]);
     const server = await listen(tls, async (req, res) => {
       const { input } = await readFixtureJson(req);
-      const type = input === "formatted" ? "Text/Event-Stream ; charset=utf-8" :
-        refusedTypes.get(input) ?? "text/event-stream";
-      res.writeHead(200, { "Content-Type": type }).end(invalid.get(input) ?? formatted);
+      const type = acceptedTypes.get(input) ?? refusedTypes.get(input);
+      const headers = type === null ? {} : { "Content-Type": type ?? "text/event-stream" };
+      res.writeHead(200, headers).end(invalid.get(input) ?? formatted);
     });
     try {
       const relay = createFixtureCodexEgress({ port: server.address().port, ca: tls.cert, credential });
@@ -161,11 +169,17 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
         return relay("POST", wirePath, { body: { model, input, stream: true, store: false } }, undefined,
           (phase, value) => { if (phase === "first_frame") firstFrame.push(value); });
       };
-      let data = "";
-      for await (const chunk of (await stream("formatted")).body) data += chunk;
-      assert.equal(data, ':\n\nevent: response.completed\n' +
-        'data: {"type":"response.completed","text":"café","count":9007199254740993}\n\ndata: [DONE]\n\n');
-      assert.deepEqual(firstFrame, ["accepted"]);
+      for (const label of acceptedTypes.keys()) {
+        await t.test(label, async () => {
+          const result = await stream(label);
+          assert.equal(result.type, "text/event-stream");
+          let data = "";
+          for await (const chunk of result.body) data += chunk;
+          assert.equal(data, ':\n\nevent: response.completed\n' +
+            'data: {"type":"response.completed","text":"café","count":9007199254740993}\n\ndata: [DONE]\n\n');
+          assert.deepEqual(firstFrame, ["accepted"]);
+        });
+      }
       for (const label of refusedTypes.keys()) {
         await t.test(label, async () => {
           await assert.rejects(stream(label), { message: "Provider relay unavailable" });
