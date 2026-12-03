@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planPilotPiProfile, planProviderConfig } from "../scripts/gomodel-provider-config.mjs";
+import { planPilotPiLaunch, planPilotPiProfile, planProviderConfig } from "../scripts/gomodel-provider-config.mjs";
 
 const routing = { shimUrl: "http://127.0.0.1:43775/", project: "Example", role: "Writer" };
 const pilotPi = "pilot-pi";
@@ -108,6 +108,87 @@ test("Pi restores an originally absent profile override and an absent environmen
   assert.deepEqual(withoutEnvironment.select().environment, [{ ...piDirSetting, value: stagedPiDir }]);
   assert.deepEqual(withoutEnvironment.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" }), direct);
   assert.deepEqual(withoutEnvironment.restore(withoutEnvironment.apply(baseline)), baseline);
+});
+
+test("pre-spawn Pi bypass prepares the saved settings, environment and thread model together", () => {
+  const baseline = structuredClone(example);
+  const directModelSelection = { instanceId: pilotPi, model: "direct/saved", options: { thinking: "low" } };
+  const shimToken = "fixture-ingress";
+  const directEnv = { PI_CODING_AGENT_DIR: "/fixture/host-direct" };
+  const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedPiDir, shimToken, directModelSelection, directEnv });
+  const staged = plan.apply(baseline);
+  assert.equal(plan.apply(staged), staged);
+  const instance = staged.providerInstances[pilotPi];
+  assert.deepEqual(instance.config, baseline.providerInstances[pilotPi].config);
+  assert.deepEqual(instance.environment.at(-1), { name: "T3SHEPHERD_PI_SHIM_TOKEN", value: shimToken, sensitive: true });
+  staged.threadTitleInstructions = "Later unrelated edit";
+  const stagedBeforeBypass = structuredClone(staged);
+  const env = {
+    T3SHEPHERD_BYPASS_GOMODEL: "1", T3SHEPHERD_PI_SHIM_TOKEN: shimToken,
+    PI_CODING_AGENT_DIR: stagedPiDir, FIXTURE_SETTING: "keep",
+  };
+  const expectedModel = structuredClone(directModelSelection);
+  directModelSelection.model = "gomodel/shepherd/worker";
+  const launch = plan.prepareBypass(staged, env);
+  assert.deepEqual(launch, {
+    settings: { ...baseline, threadTitleInstructions: staged.threadTitleInstructions },
+    env: { ...directEnv, T3SHEPHERD_BYPASS_GOMODEL: "1", FIXTURE_SETTING: "keep" },
+    modelSelection: expectedModel,
+  });
+  assert.equal(env.T3SHEPHERD_PI_SHIM_TOKEN, shimToken);
+  assert.deepEqual(staged, stagedBeforeBypass);
+  assert.deepEqual(plan.restore(staged), launch.settings);
+  launch.modelSelection.options.thinking = "high";
+  assert.deepEqual(plan.prepareBypass(launch.settings, env).modelSelection, expectedModel);
+});
+
+test("pre-spawn Pi bypass restores the captured host profile when the instance inherits it", () => {
+  const baseline = structuredClone(example);
+  delete baseline.providerInstances[pilotPi].environment;
+  const inheritedDir = "/fixture/direct-private";
+  const directEnv = { HOME: "/fixture/home", PI_CODING_AGENT_DIR: inheritedDir };
+  const directModelSelection = { instanceId: pilotPi, model: "direct/saved" };
+  const options = { stagedAgentDir: stagedPiDir, shimToken: "fixture-ingress", directModelSelection, directEnv };
+  const plan = planPilotPiLaunch(baseline, options);
+  const absent = planPilotPiLaunch(baseline, { ...options, directEnv: { HOME: directEnv.HOME } });
+  directEnv.PI_CODING_AGENT_DIR = stagedPiDir;
+  const flag = { HOME: directEnv.HOME, T3SHEPHERD_BYPASS_GOMODEL: "1" };
+  const stagedEnv = { ...flag, PI_CODING_AGENT_DIR: stagedPiDir, T3SHEPHERD_PI_SHIM_TOKEN: "fixture-ingress" };
+
+  assert.deepEqual(plan.prepareBypass(plan.apply(baseline), stagedEnv), {
+    settings: baseline, env: { ...flag, PI_CODING_AGENT_DIR: inheritedDir }, modelSelection: directModelSelection,
+  });
+  assert.deepEqual(absent.prepareBypass(absent.apply(baseline), stagedEnv), {
+    settings: baseline, env: flag, modelSelection: directModelSelection,
+  });
+});
+
+test("pre-spawn Pi bypass requires an explicit flag and a clean saved baseline", () => {
+  const baseline = structuredClone(example);
+  delete baseline.providerInstances[pilotPi].environment;
+  const options = { stagedAgentDir: stagedPiDir, shimToken: "fixture-ingress", directEnv: {},
+    directModelSelection: { instanceId: pilotPi, model: "default" } };
+  const plan = planPilotPiLaunch(baseline, options);
+  const staged = plan.apply(baseline);
+  const bypassEnv = { T3SHEPHERD_BYPASS_GOMODEL: "1" };
+  assert.throws(() => plan.prepareBypass(staged), /explicit Pilot Pi bypass/);
+  assert.throws(() => plan.prepareBypass(staged, { T3SHEPHERD_BYPASS_GOMODEL: "true" }), /explicit Pilot Pi bypass/);
+  assert.deepEqual(plan.prepareBypass(staged, bypassEnv), { settings: baseline, env: bypassEnv,
+    modelSelection: options.directModelSelection });
+  staged.providerInstances[pilotPi].config.launchArgs = "--thinking high";
+  assert.throws(() => plan.prepareBypass(staged, bypassEnv), /changed since/);
+
+  for (const directModelSelection of [
+    undefined, { instanceId: "another-pi", model: "default" }, { instanceId: pilotPi, model: "gomodel/shepherd/worker" },
+  ]) {
+    assert.throws(() => planPilotPiLaunch(baseline, { ...options, directModelSelection }), /saved direct Pilot Pi model/);
+  }
+  assert.throws(() => planPilotPiLaunch(baseline, { ...options, shimToken: "" }), /fixture ingress token/);
+  assert.throws(() => planPilotPiLaunch(baseline, { ...options, directEnv: undefined }), /saved direct Pi launch environment/);
+  assert.throws(() => planPilotPiLaunch(baseline, { ...options, directEnv: { PI_CODING_AGENT_DIR: stagedPiDir + "/" } }),
+    /different staged Pi profile/);
+  baseline.providerInstances[pilotPi].environment = [{ name: "T3SHEPHERD_PI_SHIM_TOKEN", value: "leftover" }];
+  assert.throws(() => planPilotPiLaunch(baseline, options), /without shim ingress/);
 });
 
 test("Claude renders the pinned Messages base and a shim reference while preserving argv", () => {

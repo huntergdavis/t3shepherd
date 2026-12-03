@@ -1,9 +1,12 @@
 import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { isBearerToken } from "../lib/gomodel-claude-route.mjs";
 import { normalizeSlug, resolveGoModelUrls } from "../lib/gomodel-contract.mjs";
 
 const pilotPi = "pilot-pi";
 const piAgentDir = "PI_CODING_AGENT_DIR";
+const piShimToken = "T3SHEPHERD_PI_SHIM_TOKEN";
+const bypassFlag = "T3SHEPHERD_BYPASS_GOMODEL";
 const claudeShimRef = "${T3SHEPHERD_CLAUDE_SHIM_TOKEN}";
 
 function isRecord(value) {
@@ -113,6 +116,51 @@ export function planPilotPiProfile(snapshot, stagedAgentDir) {
   return providerPlan(pilotPi, direct, staged);
 }
 
+// Prepare the settings, environment and thread model for a fresh disposable T3 launch.
+export function planPilotPiLaunch(snapshot, { stagedAgentDir, shimToken, directModelSelection, directEnv } = {}) {
+  const staged = planPilotPiProfile(snapshot, stagedAgentDir).select();
+  const direct = structuredClone(selectedInstance(snapshot, pilotPi));
+  if (!isRecord(directEnv)) throw new TypeError("Expected the saved direct Pi launch environment");
+  const directAgentDir = directEnv[piAgentDir];
+  if (directAgentDir !== undefined && typeof directAgentDir !== "string") {
+    throw new TypeError("Expected a plain inherited Pi profile directory");
+  }
+  if (directAgentDir && isAbsolute(directAgentDir) && resolve(directAgentDir) === resolve(stagedAgentDir)) {
+    throw new TypeError("Expected a different staged Pi profile directory from the inherited direct directory");
+  }
+  if (direct.environment?.some(row => row?.name === piShimToken)) {
+    throw new TypeError("Expected a saved direct Pi entry without shim ingress");
+  }
+  if (!isBearerToken(shimToken)) {
+    throw new TypeError("Expected a staged Pi fixture ingress token");
+  }
+  const { instanceId, model } = directModelSelection ?? {};
+  if (instanceId !== pilotPi || typeof model !== "string" || !model || model.trim() !== model ||
+      /^gomodel(?:\/|$)/iu.test(model)) {
+    throw new TypeError("Expected the saved direct Pilot Pi model selection");
+  }
+  const savedModel = structuredClone(directModelSelection);
+  staged.environment.push({ name: piShimToken, value: shimToken, sensitive: true });
+  const plan = providerPlan(pilotPi, direct, staged);
+
+  return {
+    apply: plan.apply,
+    restore: plan.restore,
+    prepareBypass(current, env) {
+      if (env?.[bypassFlag] !== "1") throw new TypeError("Expected explicit Pilot Pi bypass");
+      const launchEnv = { ...env };
+      delete launchEnv[piShimToken];
+      if (directAgentDir === undefined) delete launchEnv[piAgentDir];
+      else launchEnv[piAgentDir] = directAgentDir;
+      return {
+        settings: plan.restore(current),
+        env: launchEnv,
+        modelSelection: structuredClone(savedModel),
+      };
+    },
+  };
+}
+
 function providerPlan(provider, direct, staged) {
   function replace(currentSnapshot, expected, replacement) {
     const current = selectedInstance(currentSnapshot, provider);
@@ -128,7 +176,7 @@ function providerPlan(provider, direct, staged) {
     apply(current) { return replace(current, direct, staged); },
     restore(current) { return replace(current, staged, direct); },
     select(env = {}) {
-      return structuredClone(env.T3SHEPHERD_BYPASS_GOMODEL === "1" ? direct : staged);
+      return structuredClone(env[bypassFlag] === "1" ? direct : staged);
     },
   };
 }
