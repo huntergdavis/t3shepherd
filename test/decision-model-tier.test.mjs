@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
 import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
 
 const questionName = "needs_strong_reviewer";
@@ -115,6 +119,87 @@ test("propagates the predicate deadline and returns the safe recommendation", { 
   });
   assert.deepEqual(await recommend(ambiguous), fallback("timeout"));
   assert.equal(signal.aborted, true);
+});
+
+test("a local decision ID binds advice to a separately supplied synthetic outcome", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "model-tier-ledger-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  const ledgerPath = join(directory, "decisions.sqlite");
+  const project = "synthetic-model-tier";
+  const readRows = () => queryDecisions(ledgerPath, { project, workflow: "model_tier" }).map(row => ({ ...row }));
+  const token = "ghp_fixture_model_tier_0123456789";
+  const upstreamId = "untrusted-fixture-decision-id";
+  const plannedPath = `lib/${token}.mjs`;
+  const requested = [];
+  const recommend = createModelTierRouter(({ body }) => {
+    requested.push(body.input);
+    const reply = predicate(body.input === plannedPath ? 0.9 : 0.6);
+    reply.body.decisionId = upstreamId;
+    reply.body.usage = { input_tokens: 7, output_tokens: 3 };
+    return reply;
+  }, { recordAdvice: entry => recordDecision(ledgerPath, { ...entry, project }) });
+
+  const rule = await recommend(["docs/security.md"]);
+  assert.deepEqual(requested, []);
+  const synthetic = await recommend([plannedPath]);
+  const lowConfidence = await recommend(ambiguous);
+  assert.deepEqual(requested, [plannedPath, ambiguous.join("\n")]);
+
+  const before = readRows();
+  assert.equal(before.length, 3);
+  const [fallbackRow, syntheticRow, ruleRow] = before;
+  assert.deepEqual(rule, {
+    workflow: "model_tier", ...deep, needs_strong_reviewer: true, source: "rule",
+    confidence: 1, reason: null, ruleId: "sensitive-path", decisionId: ruleRow.id,
+  });
+  assert.deepEqual(synthetic, {
+    workflow: "model_tier", ...deep, needs_strong_reviewer: true, source: "synthetic",
+    confidence: 0.9, reason: null, ruleId: null, decisionId: syntheticRow.id,
+  });
+  assert.deepEqual(lowConfidence, { ...fallback("low-confidence", 0.6), decisionId: fallbackRow.id });
+  assert.equal(ruleRow.rule_id, "sensitive-path");
+  assert.equal(ruleRow.chosen_action, rule.tier);
+  assert.equal(fallbackRow.chosen_action, lowConfidence.tier);
+  assert.equal(fallbackRow.reason, "low-confidence");
+  assert.equal(syntheticRow.chosen_action, synthetic.tier);
+  assert.equal(syntheticRow.source, "gomodel");
+  assert.deepEqual(JSON.parse(syntheticRow.answers_json), [{ name: questionName, type: "predicate", probability: 0.9 }]);
+  assert.deepEqual([syntheticRow.input_tokens, syntheticRow.output_tokens, syntheticRow.cost_usd], [7, 3, null]);
+  assert.equal(syntheticRow.state_text, "lib/[redacted].mjs");
+  for (const row of before) {
+    assert.deepEqual([row.outcome_action, row.outcome_ok, row.outcome_notes, row.outcome_at], [null, null, null, null]);
+  }
+
+  const noteTail = "x".repeat(1_024);
+  const outcome = { action: "round_1_hold", ok: false, notes: `Synthetic HOLD ${token} ${noteTail}` };
+  assert.equal(recordOutcome(ledgerPath, fallbackRow.id + 1, outcome), false);
+  assert.equal(recordOutcome(ledgerPath, synthetic.decisionId, outcome), true);
+  const after = readRows();
+  const observed = after[1];
+  assert.deepEqual(after, [fallbackRow, {
+    ...syntheticRow,
+    outcome_action: outcome.action,
+    outcome_ok: 0,
+    outcome_notes: `Synthetic HOLD [redacted] ${noteTail}`.slice(0, 1_024),
+    outcome_at: observed.outcome_at,
+  }, ruleRow]);
+  assert.ok(Number.isFinite(Date.parse(observed.outcome_at)));
+  assert.equal(recordOutcome(ledgerPath, synthetic.decisionId, { action: "round_1_merge", ok: true }), false);
+  assert.deepEqual(readRows(), after);
+  assert.equal(statSync(ledgerPath).mode & 0o777, 0o600);
+  const bytes = readFileSync(ledgerPath);
+  for (const marker of [token, upstreamId]) assert.equal(bytes.includes(marker), false);
+});
+
+test("a failed fixture recorder keeps the offline fallback and hides private errors", async () => {
+  for (const recordAdvice of [
+    () => { throw new Error("synthetic private path"); },
+    () => "untrusted-id",
+    () => 0,
+  ]) {
+    const recommend = createModelTierRouter(undefined, { recordAdvice });
+    assert.deepEqual(await recommend(ambiguous), { ...fallback("client-unavailable"), ledger_status: "unavailable" });
+  }
 });
 
 test("CLI emits one JSON recommendation in offline mode", () => {
