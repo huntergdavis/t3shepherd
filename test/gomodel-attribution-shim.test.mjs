@@ -356,6 +356,56 @@ test("the gateway can deny an incomplete upload without waiting for the caller t
   assert.equal(await closed.promise, false);
 });
 
+test("a successful SSE frame reaches the client while the upload is open", timeout, async t => {
+  const prefix = '{"input":"synthetic';
+  const suffix = ' upload","stream":true}';
+  const frame = 'data: {"type":"response.output_text.delta","delta":"fixture"}\n\n';
+  const completion = 'data: {"type":"response.completed"}\n\n';
+  let upload;
+  let received = "";
+  const shim = await fixture(t, (req, res) => {
+    upload = req;
+    req.setEncoding("utf8");
+    req.on("error", () => {});
+    req.on("data", chunk => {
+      received += chunk;
+      if (received.length >= prefix.length && !res.headersSent) {
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(frame);
+      }
+    });
+    req.once("end", () => res.end(completion));
+  });
+
+  const { req, reply } = open(shim.url, { headers: { "content-type": "application/json" } });
+  t.after(() => { req.destroy(); });
+  req.write(prefix);
+  const response = await reply;
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers["content-type"], "text/event-stream");
+  response.setEncoding("utf8");
+  const stream = response[Symbol.asyncIterator]();
+  let firstFrame = "";
+  while (firstFrame.length < frame.length) {
+    const { done, value } = await stream.next();
+    assert.equal(done, false, "SSE ended before the first frame");
+    firstFrame += value;
+  }
+  assert.equal(firstFrame, frame);
+  assert.equal(req.writableEnded, false);
+  assert.equal(req.destroyed, false);
+  assert.equal(upload.complete, false);
+  assert.equal(received, prefix);
+  assert.equal(response.complete, false);
+
+  // Receipt of the first frame releases the upload tail and then the response completion.
+  req.end(suffix);
+  assert.equal(await text(stream), completion);
+  assert.equal(received, prefix + suffix);
+  assert.equal(upload.complete, true);
+  assert.equal(response.complete, true);
+});
+
 for (const mode of ["client disconnect", "shim shutdown"]) {
   test(`${mode} cancels the gateway response after streaming has begun`, timeout, async t => {
     const closed = Promise.withResolvers();
