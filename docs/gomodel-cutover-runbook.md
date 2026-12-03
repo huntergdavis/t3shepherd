@@ -17,7 +17,7 @@ TMPDIR="$(cd ../tmp && pwd -P)" node --test --test-concurrency=2 test/gomodel-pr
 
 | Provider | Intended configuration from the fixture |
 | --- | --- |
-| `pilot-pi` | Stage a disposable agent directory on the selected instance. Gateway routing remains blocked at the pinned releases. |
+| `pilot-pi` | Stage a disposable agent directory on the selected instance. The scoped Chat Completions route passed in a loopback fixture. Live launcher and private gateway qualification remain open. |
 | `claudeAgent` | Resolve the CWD lane and use `/attr/p/<project>/r/<role>/prov/claudeagent` as `ANTHROPIC_BASE_URL`. The launcher supplies the shim bearer as `ANTHROPIC_AUTH_TOKEN`. The pinned shim forwards exact `POST /v1/messages` under that base to gateway `/p/anthropic/v1/messages`, using a separate scoped gateway bearer for `claude-agent.key`. |
 | `codex` | Select `model_provider=gomodel` with the `/shared/prov/codex/v1` base and the Responses wire API. Resolve the scoped `codex.key` via a launch-only environment reference. Preserve the existing `sheep-recall` and `t3shepard-team` MCP arguments. |
 | Antigravity (`agy`) | Keep the existing direct launch and native quota. Use Gemini through `pilot-pi` when gateway routing for Gemini is qualified. |
@@ -60,6 +60,63 @@ env -i PATH=/usr/bin:/bin TMPDIR="$(realpath ../tmp)" PI_FIXTURE_PACKAGE="$(real
   '
 ```
 
+### Pilot Pi preflight and rollback evidence
+
+Stock Pi RPC verified model selection and restoration in [#274](https://github.com/huntergdavis/t3shepherd/pull/274).
+The scoped shim passed with stock GoModel and a synthetic upstream in [#276](https://github.com/huntergdavis/t3shepherd/pull/276).
+The service deployed in [#197](https://github.com/huntergdavis/t3shepherd/issues/197) exposes Decisions and scoped
+Desk usage. [#201](https://github.com/huntergdavis/t3shepherd/issues/201) tracks the launcher and private Chat
+Completions route needed for the live Pilot Pi stage.
+
+Review the approved scope, pinned source and sanitized operator records during read-only preflight. Use the
+following checks to record evidence from a future authorized canary. Retain secret-bearing baselines and
+credentials under operator custody.
+
+1. **Scope and launch baseline.** Record the owner authorization, operator, expiry, approved model and target
+   route, and the request budget for routed turns, denial probes and direct smokes in scope. Record the exact
+   t3shepherd commit, T3, Pi and GoModel versions and artifact digests, and the canary thread, environment,
+   working directory, project, role and `pilot-pi` instance. Save that instance's direct binary, launch
+   arguments, environment, profile override or its absence, and thread model or inherited `default`. Record
+   a baseline for the other entries and defaults. Include any temporary settings or credential changes and
+   their reversal in the authorized scope.
+2. **Credential custody and route.** Confirm a single registered Pilot Pi lane and the qualified pre-spawn
+   launcher. Record the staged `PI_CODING_AGENT_DIR` and launch-only ingress bearer reference. Keep the distinct
+   gateway bearer private to the shim and operator, with the backend reachable over the private loopback hop.
+   Its managed key allows the same exact IDs as the shim and staged catalog, has dashboard and passthrough
+   access disabled, and has no bound `user_path` so the shim stamps take effect. The `gemini/` bootstrap scope
+   denied both fixture IDs. Record the evidence for the private route and key policy before any turn. For
+   authorized denial probes, record the status and zero additional upstream attempts for a wrong bearer, lane
+   or model and for disallowed catalog, Responses, usage and admin endpoints.
+   [Credential boundary](gomodel-boundary.md#network-and-credential-boundaries) · [Attribution contract](gomodel-architecture.md)
+3. **Advertised model and routed turn.** Read `get_available_models` and `get_state` from a fresh canary
+   inventory. Record the explicit `gomodel/<id>` selection and zero HTTP catalog requests. Confirm `set_model`
+   with `provider: "gomodel"` and the exact `modelId` before sending a turn. Match the request's `model` to the
+   approved ID at `POST /attr/p/<project>/r/<role>/prov/pi/v1/chat/completions` and verify its configured
+   upstream target through GoModel `POST /v1/chat/completions`. Record attempt counts, HTTP 200 with
+   `text/event-stream`, a delta before completion, one `[DONE]`, clean EOF, completion ID and reported usage.
+   `shepherd/decision` uses the Decisions API.
+4. **Native accounting.** After GoModel flushes, use an operator-approved read-only view of the native `usage`
+   rows. Match each completed turn to one successful row by the gateway `request_id` or the observed
+   completion ID in `provider_id`. Verify `endpoint` is `/v1/chat/completions`, `provider_name` and `model`
+   match the approved mapping, `user_path` is `/projects/<project>/roles/<role>`, and `labels` includes
+   `project:<project>`, `role:<role>` and `provider:pi`. Compare native `input_tokens`, `output_tokens` and
+   `total_tokens` with wire `prompt_tokens`, `completion_tokens` and `total_tokens`. Record missing or ambiguous
+   evidence explicitly.
+   [Pinned native usage schema](https://github.com/ENTERPILOT/GoModel/blob/4909e5239872917d189a6d91762583077c223cdb/internal/usage/store_sql.go#L45-L83)
+5. **Bypass and restore.** End or drain the routed canary. With `T3SHEPHERD_BYPASS_GOMODEL=1` evaluated before
+   spawn, verify a fresh Pi launch uses the saved direct entry and thread model, including `default` if inherited.
+   Read back the direct inventory and active model and confirm the launch-only ingress bearer is absent.
+   Restore the saved instance entry, including the original profile override or its absence, and repeat the
+   direct readback after restore. Reconcile a divergent entry before restoring. For each authorized direct smoke,
+   confirm direct completion and a zero increase in shim requests and private gateway attempts while the shim
+   remains observable. Compare the other provider entries and project and server defaults to the baseline,
+   including Antigravity's direct entry.
+6. **Teardown.** Record the first failure if one occurs. Verify the canary Pi and all pilot-owned shim, relay
+   and disposable gateway processes exit and their temporary listeners close. Record the exit results and
+   confirm no descendants remain in the canary's process group or service cgroup. Record the approved
+   disposition of the temporary profile and credential access. Retain private evidence if teardown is unconfirmed.
+   Publish only the sanitized receipt, without prompts, raw environments, credentials or response bodies.
+
 ## Claude cache canary evidence
 
 The synthetic parity verifier checks exact Messages routes, protocol headers and JSON content against a loopback provider. The direct and gateway responses preserve buffered cache creation and read counts and an incremental SSE transcript with cache reads. After the pinned GoModel v0.2.8 exits, the verifier matches three native rows to the three gateway responses by provider message ID and checks the endpoint, project and role scope, provider, model and labels. The fixture reports 24 base input, 9 output and 33 total tokens, with positive cache counts in separate metadata. A reported wire zero can be absent in native metadata. These fixture values establish transport and accounting behavior. Live cache use and billing still require live evidence. [Parity verifier](../scripts/verify-gomodel-parity.mjs) · [Claude wrapper tests](../test/gomodel-claude-wrapper.test.mjs)
@@ -77,7 +134,7 @@ Keep #204 open for the live [#199 credential and relay gate](https://github.com/
 
 Advance only after the current canary and its bypass check pass.
 
-1. **Pilot Pi test thread.** Qualify the exact Chat Completions shim route, its scoped gateway authorization, and the launcher bypass before this canary. Once qualified and authorized, check the explicit catalog from an empty cache, then route an owner-selected model through the shim. Verify the approved inference aliases under `shepherd/` and `opencode-go` models under the canary's scoped credentials. `shepherd/decision` uses the Decisions API. Check metadata against the canary's project and role.
+1. **Pilot Pi test thread.** Qualify the exact Chat Completions shim route, its scoped gateway authorization, and the launcher bypass before this canary. Once qualified and authorized, check the explicit catalog from an empty cache, then route an owner-selected model through the shim. Verify the approved inference aliases under `shepherd/` and `opencode-go` models under the canary's scoped credentials. Record the [Pilot Pi preflight and rollback evidence](#pilot-pi-preflight-and-rollback-evidence).
 2. **Claude test thread.** After the live gates and stage-specific authorization, run the bounded create and reuse pair and record the [Claude cache canary evidence](#claude-cache-canary-evidence) using distinct shim and gateway credentials.
 3. **Codex test thread.** Qualify an isolated app-server launch. Verify incremental Responses SSE, clean completion and usage, both MCP flags, and read-only correlation with the expected project and role or the documented shared or unattributed fallback. Confirm the OAuth bearer and account stay in the operator-owned relay. The [#199 one-shot canary](gomodel-codex-canary-runbook.md) has its own operator scope, expiry and restore procedure.
 4. **Default change.** After the three receipts and the rollback checks, use a separate owner-authorized change to select the qualified default. Keep Antigravity direct.
