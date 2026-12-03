@@ -83,7 +83,6 @@ const HOST_AGE_RECHECK_MS = 15_000;
 const hostMonitorBlocks = new Map();
 let hostMonitorAgeTimer = null;
 let auditRun = null; // the Questions audit's current read (see questionsAuditView)
-let decisionsRun = null; // the Decisions view's current read (see decisionsView)
 function fillHostMonitorBlock(block, monitor, receivedAt, receivedWall) {
   const cards = [];
   for (const item of describeHostMonitor(monitor, { receivedAt, now: monotonicNow(), receivedWall, nowWall: Date.now() })) {
@@ -894,7 +893,7 @@ function countLabel(project) {
 }
 const viewLabels = {
   inbox: "Inbox", questions: "Questions", projects: "Projects",
-  workspace: "Workspace", memory: "Memory", play: "Play", "questions-audit": "Questions audit", decisions: "Decisions",
+  workspace: "Workspace", memory: "Memory", play: "Play", "questions-audit": "Questions audit",
 };
 // Questions is retired as an owner surface (docs/decisions/2026-11-23-retire-questions-view.md): no tab and no
 // badge. The #questions route stays for audit, reached from the "Questions audit" link beside Memory.
@@ -1031,7 +1030,7 @@ function navBar(view) {
     ...views.map((key) => {
       const a = link(viewLabels[key], h(key));
       // Inbox, Memory and the Questions audit are sub-views of Projects, so Projects stays marked.
-      if ((view === "inbox" || view === "memory" || view === "questions" || view === "questions-audit" || view === "decisions" ? "projects" : view) === key) a.setAttribute("aria-current", "page");
+      if ((view === "inbox" || view === "memory" || view === "questions" || view === "questions-audit" ? "projects" : view) === key) a.setAttribute("aria-current", "page");
       return a;
     }),
   );
@@ -2303,7 +2302,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   c.append(threadLink);
 }
 function globalProjectLinks() {
-  return [link("Memory — all projects", h("memory")), link("Questions audit", h("questions-audit")), link("Decisions", h("decisions")), link("All threads", h("inbox"))];
+  return [link("Memory — all projects", h("memory")), link("Questions audit", h("questions-audit")), link("All threads", h("inbox"))];
 }
 
 // Preserve accordion choices while live shell snapshots redraw the page.
@@ -3622,67 +3621,6 @@ async function questionsAuditView(generation) {
   );
 }
 
-// Read-only, standalone, like Memory: the decision records committed in the git repository of each project the owner has
-// opted in (#76). The server reads them from git's committed tree; this view only shows what it is sent. Projects that
-// are not opted in appear by name only. There is no control here that writes a record, commits one, or opts a project in.
-async function decisionsView(generation) {
-  decisionsRun?.abort();
-  const run = decisionsRun = new AbortController();
-  const targetState = state;
-  const note = tag("p", "Read-only. Decision records committed to a project's own git repository under docs/decisions, for the projects you have opted in. "
-    + "Only committed records are shown (HEAD of the project's checkout): records that exist only on disk are not. Projects that are not opted in are not read.", "meta");
-  const status = tag("p", "Reading decision records…", "meta");
-  const list = tag("div");
-  content.append(note, status, list, row(action("Reload decisions", () => { refresh(); })));
-  const data = await api("/desk/api/decisions", undefined, run.signal);
-  if (generation !== version || state !== targetState || run.signal.aborted) return;
-  const when = (date) => date || "date unknown";
-  const optedIn = data.projects.filter((p) => p.optedIn);
-  status.textContent = optedIn.length + " of " + data.projects.length + " projects opted in"
-    + (data.optInError ? " · the opt-in file could not be used, so no project is opted in: " + data.optInError : "");
-  const sections = data.projects.map((project) => {
-    const section = tag("section");
-    section.dataset.decisionsProject = project.id;
-    section.append(tag("h2", project.title));
-    if (!project.optedIn) {
-      section.append(tag("p", "Not opted in. Its decision records, if any, are not read.", "muted"));
-      return section;
-    }
-    const messages = {
-      "no-decisions": "Opted in, but there is no committed docs/decisions folder in the checkout.",
-      "no-commits": "Opted in, but the repository has no commits yet.",
-      "not-a-repository": "Opted in, but the project's folder is not the top of a git repository, so nothing was read.",
-      unreadable: "Opted in, but the repository could not be read.",
-    };
-    if (project.status !== "ok") {
-      section.append(tag("p", messages[project.status] || messages.unreadable, "muted"));
-      return section;
-    }
-    section.append(tag("p", project.records.length + " committed record" + (project.records.length === 1 ? "" : "s")
-      + " · read at commit " + project.commit
-      + (project.truncated ? " · only the newest " + project.records.length + " are shown" : "")
-      + (project.skipped ? " · " + project.skipped + " file" + (project.skipped === 1 ? "" : "s") + " skipped (not a regular, correctly named, small record)" : ""), "meta"));
-    for (const record of project.records) {
-      const item = tag("article", "", "metric-card");
-      item.dataset.decisionState = record.state;
-      item.append(
-        tag("h3", record.title),
-        tag("p", when(record.date) + " · " + record.state + " · " + record.file, "meta"),
-        // Whole and as written: line breaks, blank lines and indentation survive (textContent, pre-wrap in CSS).
-        // The exact bounded text of the record, in its original order: escaped (textContent) and pre-wrapped by CSS, never
-        // parsed, re-flowed or clipped.
-        tag("pre", record.raw, "decision-raw"),
-      );
-      section.append(item);
-    }
-    return section;
-  });
-  list.replaceChildren(
-    ...sections,
-    ...(data.unknownOptIns.length ? [tag("p", "Opted in but not found among this environment's projects: " + data.unknownOptIns.join(", "), "muted")] : []),
-  );
-}
-
 async function memoryView(id, generation) {
   const { results } = memorySearch(content);
   if (id && !id.startsWith("page-")) {
@@ -3923,6 +3861,7 @@ function scheduleShellRefresh(delay = 500) {
 }
 
 async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
+  if (location.hash === "#decisions") history.replaceState(history.state, "", h("projects"));
   const [view, id] = scope();
   const visibilityManaged = Boolean(strip) || usesLegacyShell(view);
   if (snapshot === undefined && visibilityManaged && document.visibilityState === "hidden") {
@@ -3938,7 +3877,6 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
   cancelNativeCount();
   const generation = ++version;
   auditRun?.abort(); // a new render ends the audit read that belonged to the old one, sockets included
-  decisionsRun?.abort();
   for (const poll of legacyUsageRefresh.splice(0)) poll.stop();
   if (snapshot === undefined) pendingDirectGeneration = generation;
   let directTicket = snapshot === undefined ? beginBoundaryRead(controller?.signal) : null;
@@ -4123,10 +4061,9 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     else if (view === "workspace") return;
     else if (view === "memory") await memoryView(id, generation);
     else if (view === "questions-audit") return await questionsAuditView(generation);
-    else if (view === "decisions") return await decisionsView(generation);
     else if (view === "play") content.append(tag("p", "Open Play from the desk strip."));
     else inbox();
-    if (view !== "workspace" && view !== "memory" && view !== "questions-audit" && view !== "decisions") {
+    if (view !== "workspace" && view !== "memory" && view !== "questions-audit") {
       const button = action("Refresh", async () => {
         const ticket = beginBoundaryRead();
         let snapshot;

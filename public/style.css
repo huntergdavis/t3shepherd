@@ -514,6 +514,3 @@ main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"]
   #panels-popover { display: block; }
   .desk-panel :is(.actions, .row) > * { min-width: 0; max-width: 100%; }
 }
-
-/* Decision records are shown verbatim: the exact text, with its line breaks, blank lines, tabs and indentation. */
-.decision-raw { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
