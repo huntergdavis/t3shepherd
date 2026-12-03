@@ -2974,8 +2974,9 @@ function projects(selected, target = content) {
         ));
       const current = [], historical = [];
       for (const t of rows.values()) {
-        const live = isUnsettled(t) && isTopLevelProjectThread(t) &&
-          (roles.has(t.id) || (busyAgentStatuses.has(projectAgentStatus(t)) && !isOneOffReview(t.title)));
+        const live = isUnsettled(t) && (roles.has(t.id) || (
+          isTopLevelProjectThread(t) && busyAgentStatuses.has(projectAgentStatus(t)) && !isOneOffReview(t.title)
+        ));
         (live ? current : historical).push(t);
       }
       const running = current.filter(t => projectAgentStatus(t) === "running").length;

@@ -2890,6 +2890,25 @@ test("Projects shows registered, running and queued agents and opens the remaini
   assert.equal(view.sockets.length, connections);
 });
 
+for (const [kind, fields] of [
+  ["fork", { lineage: { parentThreadId: "worker", relationshipToParent: "fork", rootThreadId: "worker" } }],
+  ["delegated thread", { delegatedFrom: { environmentId: "remote-env", threadId: "parent", title: "Remote parent" } }],
+]) {
+  test(`Projects keeps an idle registered ${kind} in the default Agents roster`, async t => {
+    const view = await mountShellList(t, "#projects/project", undefined, {
+      roles: [{ project: "project", thread: "registered", role: "Writer" }],
+      extraThreads: [agentThread("registered", "Registered work", fields)],
+    });
+    const agents = projectAgents(view.content), history = agents.querySelector("details");
+    assert.equal(history.open, false);
+    assert.deepEqual(agentLinks(agents).map(link => link.href), ["#workspace/registered"]);
+    assert.match(view.text(agents), /Registered work idle Open in T3\s+Writer/);
+    assert.equal(history.querySelector("summary").textContent, "Show historical agents (1)");
+    showAgentHistory(history);
+    assert.deepEqual(agentLinks(history).map(link => link.href), ["#workspace/worker"]);
+  });
+}
+
 test("Projects restores reopened role and running thread rows while keeping the remaining history open", async t => {
   const reopened = agentThread("active", "Restarted work", { status: "completed", settledOverride: "settled", settledAt: createdAt });
   let view;
