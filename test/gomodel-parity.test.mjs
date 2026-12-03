@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { codexFixtureEvents } from "../scripts/gomodel-codex-qualification-fixture.mjs";
 import { openLoopback, readFixtureJson, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 import {
-  checkCodexUsage, checkDecisionUsage, collectParityResult, compareAnthropicParity, compareCodexParity,
+  checkCodexUsage, checkDecisionUsage, checkManagedKeyBoundary, collectParityResult, compareAnthropicParity, compareCodexParity,
   createAnthropicParityFixture,
 } from "../scripts/verify-gomodel-parity.mjs";
 
@@ -51,6 +51,19 @@ const decisions = {
   system_one_path: "/v1/systemone", model: "gpt-6-luna-decision",
   predicate: { name: "urgent", type: "predicate", probability: 0.75 }, response_usage: decisionTokens,
   native_usage: decisionUsage, out_of_range: { native_status: 200, boundary_status: 502 },
+};
+const managedBoundary = {
+  admin_breakdown: { path: "/admin/usage/breakdown", statuses: { anthropic: 403, codex: 403, decisions: 403 } },
+  anthropic_passthrough: { path: "/p/anthropic/v1/messages", statuses: { codex: 403, decisions: 403 } },
+  decision_chat: { path: "/v1/chat/completions", model: "anthropic/fixture-model", status: 400, code: "model_access_denied" },
+};
+const publicBoundary = {
+  decision_token_denials: {
+    "/usage": 403, "/usage?days=1": 403, "/usage?days=7": 403, "/usage?days=30": 403,
+    "/v1/usage": 403, "/admin/usage/breakdown": 403, "/admin/auth-keys": 403,
+  },
+  desk_token_decisions_status: 403,
+  desk_usage: { status: 200, scope: "/projects/fixture-decisions", requests: 1 },
 };
 
 async function mockParity(t, { mutateUsage, bufferStream, dropCompletion } = {}) {
@@ -277,6 +290,57 @@ test("checks Decisions accounting from the native breakdown, including scope and
   }
 });
 
+test("requires native authorization denials and discards private error details", async t => {
+  const keys = {
+    anthropic: { authorization: "Bearer synthetic-anthropic" },
+    codex: { authorization: "Bearer synthetic-codex" },
+    decisions: { authorization: "Bearer synthetic-decisions" },
+  };
+  const routes = [
+    ["GET /admin/usage/breakdown", keys.anthropic.authorization],
+    ["GET /admin/usage/breakdown", keys.codex.authorization],
+    ["GET /admin/usage/breakdown", keys.decisions.authorization],
+    ["POST /p/anthropic/v1/messages", keys.codex.authorization],
+    ["POST /p/anthropic/v1/messages", keys.decisions.authorization],
+    ["POST /v1/chat/completions", keys.decisions.authorization],
+  ];
+  const seen = [];
+  let fault;
+  const server = createServer((req, res) => {
+    req.resume();
+    const route = req.method + " " + req.url.split("?", 1)[0];
+    seen.push([route, req.headers.authorization]);
+    const chat = route === "POST /v1/chat/completions";
+    const currentFault = fault?.route === route && fault.credential === req.headers.authorization ? fault : undefined;
+    const status = currentFault?.status ?? (chat ? 400 : 403);
+    const code = currentFault?.code ?? (chat ? "model_access_denied" : "forbidden");
+    res.writeHead(status, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { code, detail: "synthetic-private-detail" } }));
+  }).listen(0, "127.0.0.1");
+  t.after(() => {
+    const closed = new Promise(resolve => server.close(resolve));
+    server.closeAllConnections();
+    return closed;
+  });
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  assert.deepEqual(await checkManagedKeyBoundary(origin, keys), { status: "pass", evidence: managedBoundary });
+  assert.deepEqual(seen, routes);
+
+  for (const [probe, status, code, check] of [
+    [0, 200, "unexpected-access", "managed-key-admin"],
+    [1, 404, "not-found", "managed-key-admin"],
+    [2, 200, "unexpected-access", "managed-key-admin"],
+    [3, 200, "unexpected-access", "managed-key-passthrough"],
+    [4, 404, "not-found", "managed-key-passthrough"],
+    [5, 400, "bad-request", "managed-decision-model"],
+  ]) {
+    const [route, credential] = routes[probe];
+    fault = { route, credential, status, code };
+    assert.deepEqual(await checkManagedKeyBoundary(origin, keys), { status: "fail", leg: "gateway", check });
+  }
+});
+
 for (const forced of [false, true]) {
   test(`a result deadline removes scratch after confirmed ${forced ? "forced" : "graceful"} exit`,
     { timeout: 12_000 }, async t => {
@@ -343,13 +407,14 @@ test("CLI rejects live mode and requires a pinned executable for synthetic mode"
   assert.deepEqual(cli("--synthetic"), { code: 1, report: { scope, status: "fail", check: "pinned-binary" } });
 });
 
-test("pinned GoModel passes Anthropic, Codex and scoped Decisions parity with teardown",
+test("pinned GoModel passes Anthropic, Codex, Decisions and key boundary parity with teardown",
   { skip: !binary, timeout: 35_000 }, async t => {
   const temp = await mkdtemp(join(tmpdir(), "gomodel-parity-cli-"));
   t.after(() => rm(temp, { recursive: true, force: true }));
   const result = cli("--synthetic", binary, temp);
   assert.deepEqual(result, { code: 0, report: { scope, status: "pass", checks: {
     ...pass.checks, codex: { ...codexStream, native_usage: codexUsage }, decisions,
+    key_boundary: { managed: managedBoundary, public_fixture: publicBoundary },
   } } });
   assert.deepEqual(await readdir(temp), []);
   t.diagnostic(JSON.stringify(result.report));
