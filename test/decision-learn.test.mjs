@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { exportDecisionOutcomes, summarizeDecisionCalibration, summarizeDecisionRuleCandidate } from "../lib/decision-learn.mjs";
+import {
+  exportDecisionOutcomes, projectDecisionCalibrationEvidence, summarizeDecisionCalibration, summarizeDecisionRuleCandidate,
+} from "../lib/decision-learn.mjs";
 import { queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
 
 const scope = { project: "fixture-private-project", workflow: "fixture-private-workflow" };
@@ -347,4 +349,146 @@ test("rejects oversized candidate fixtures, duplicate IDs and invalid scope with
       name: "TypeError", message: "Expected a 1–64 character attribution slug",
     });
   }
+});
+
+const calendarDates = { startDate: "2024-02-27", endDate: "2024-03-04" };
+const calendarScope = { ...scope, ...calendarDates };
+const usageReport = {
+  status: "ok",
+  errors: [],
+  scope: "/projects/" + scope.project,
+  window: { days: 7, kind: "calendar", timeZone: "UTC", ...calendarDates },
+  totals: {
+    requests: 18, inputTokens: 70, outputTokens: 30, tokens: 100,
+    uncachedInputTokens: 65, cachedInputTokens: 5, cacheWriteInputTokens: 0,
+    providerCost: 2.5, billedCost: 2.75,
+  },
+};
+
+function calendarOutcome(id, fields = {}) {
+  return {
+    ...completed, id,
+    created_at: "2024-02-29T03:00:00.000Z", outcome_at: "2024-02-29T04:00:00.000Z",
+    ...fields,
+  };
+}
+
+test("projects project usage beside bounded workflow calibration for the matching UTC dates", () => {
+  const model = Array.from({ length: 5 }, (_, index) => calendarOutcome(index + 1, {
+    source: "gomodel", confidence: 0.5,
+    outcome_action: index < 3 ? completed.chosen_action : "fixture-private-other-choice",
+    outcome_ok: index % 2,
+  }));
+  model[0].created_at = model[0].outcome_at = "2024-02-27T00:00:00.000Z";
+  model[4].outcome_at = "2024-03-04T23:59:59.999Z";
+  const rows = [
+    ...model,
+    calendarOutcome(6, { source: "rule", confidence: 1, cost_usd: 0 }),
+    {
+      ...calendarOutcome(7),
+      get cost_usd() { assert.fail("the projection read a per-decision cost"); },
+      outcome_notes: "fixture-private-outcome",
+    },
+    calendarOutcome(1, { project: "other-project" }),
+    calendarOutcome(2, { workflow: "other-workflow" }),
+    calendarOutcome(8, { created_at: "2024-02-26T23:59:59.999Z" }),
+    calendarOutcome(9, { outcome_at: "2024-03-05T00:00:00.000Z" }),
+    calendarOutcome(10, { created_at: "2024-03-05T00:00:00.000Z", outcome_at: "2024-03-05T00:00:00.000Z" }),
+    calendarOutcome(11, { outcome_at: "2024-02-29T02:59:59.999Z" }),
+    calendarOutcome(12, { created_at: "2024-02-30T03:00:00.000Z", outcome_at: "2024-03-01T04:00:00.000Z" }),
+    calendarOutcome(13, { created_at: null }),
+    calendarOutcome(14, { outcome_at: null }),
+  ];
+  const { workflow_calibration: calibration, ...context } =
+    projectDecisionCalibrationEvidence(rows, usageReport, calendarScope);
+  assert.deepEqual(context, {
+    schema_version: 1,
+    alignment: "calendar-dates-only",
+    window: usageReport.window,
+    project_usage: { status: "available", totals: { requests: 18, providerCost: 2.5, billedCost: 2.75 } },
+  });
+  assert.equal(calibration.eligible_outcome_count, 7);
+  assert.equal(calibration.sample_count, 7);
+  assert.deepEqual(calibration.source_counts, { rule: 1, gomodel: 5, fallback: 1 });
+  const { bins, ...overall } = calibration.gomodel;
+  assert.deepEqual(overall, {
+    sample_count: 5, status: "descriptive", mean_confidence: 0.5, action_agreement_rate: 0.6, brier_score: 0.25,
+  });
+  assert.deepEqual(bins.map(bin => bin.sample_count), [0, 5, 0, 0]);
+  assert.doesNotMatch(JSON.stringify({ context, calibration }), /fixture-private/);
+});
+
+test("preserves reported zero requests and nullable provider and billed costs independently", () => {
+  const calendar = { ...calendarScope, startDate: "2024-02-04" };
+  for (const [providerCost, billedCost] of [[null, null], [null, 0], [0, null], [0, 0]]) {
+    const report = {
+      ...usageReport,
+      window: { ...usageReport.window, days: 30, startDate: calendar.startDate },
+      totals: { requests: 0, providerCost, billedCost },
+    };
+    const result = projectDecisionCalibrationEvidence([], report, calendar);
+    assert.deepEqual(result.project_usage, { status: "available", totals: { requests: 0, providerCost, billedCost } });
+    assert.equal(result.workflow_calibration.eligible_outcome_count, 0);
+    const { bins, ...overall } = result.workflow_calibration.gomodel;
+    assert.deepEqual(overall, insufficient(0));
+  }
+});
+
+test("withholds unavailable, mismatched and invalid usage while retaining workflow evidence", () => {
+  const day = { ...calendarScope, startDate: "2024-02-29", endDate: "2024-02-29" };
+  const reportForDay = {
+    ...usageReport, window: { days: 1, kind: "calendar", timeZone: "UTC", startDate: day.startDate, endDate: day.endDate },
+  };
+  const rows = [calendarOutcome(1)];
+  assert.equal(projectDecisionCalibrationEvidence(rows, reportForDay, day).project_usage.status, "available");
+  const reports = [
+    [undefined, "unavailable"],
+    [{
+      status: "degraded", errors: ["usage_unavailable"], scope: reportForDay.scope,
+      window: { ...reportForDay.window, startDate: null, endDate: null }, totals: null,
+    }, "unavailable"],
+    [{ ...reportForDay, scope: "/projects/other-project" }, "scope-mismatch"],
+    [{ ...reportForDay, scope: reportForDay.scope + "/roles/decision-router" }, "scope-mismatch"],
+    ...[
+      { timeZone: "America/Los_Angeles" },
+      { kind: "rolling" },
+      { days: 30 },
+      { startDate: "2024-03-01", endDate: "2024-03-01" },
+    ].map(fields => [{ ...reportForDay, window: { ...reportForDay.window, ...fields } }, "window-mismatch"]),
+    [Object.create(null), "invalid-report"],
+    ...[
+      { requests: -1 },
+      { requests: "0" },
+      { providerCost: undefined },
+      { billedCost: Infinity },
+    ].map(fields => [{ ...reportForDay, totals: { ...reportForDay.totals, ...fields } }, "invalid-report"]),
+  ];
+  for (const [report, status] of reports) {
+    const result = projectDecisionCalibrationEvidence(rows, report, day);
+    assert.deepEqual(result.project_usage, { status, totals: null });
+    assert.equal(result.workflow_calibration.eligible_outcome_count, 1);
+    assert.equal(result.workflow_calibration.sample_count, 1);
+  }
+});
+
+test("makes the newest-100 sample cap explicit after counting bounded eligible outcomes", () => {
+  const rows = Array.from({ length: 256 }, (_, index) =>
+    calendarOutcome(index + 1, { source: index >= 156 ? "rule" : "fallback" }));
+  const evidence = projectDecisionCalibrationEvidence(rows, usageReport, calendarScope);
+  const calibration = evidence.workflow_calibration;
+  assert.equal(calibration.eligible_outcome_count, 256);
+  assert.equal(calibration.sample_count, 100);
+  assert.deepEqual(calibration.source_counts, { rule: 100, gomodel: 0, fallback: 0 });
+  assert.deepEqual(projectDecisionCalibrationEvidence(rows.toReversed(), usageReport, calendarScope), evidence);
+  assert.throws(() => projectDecisionCalibrationEvidence([...rows, calendarOutcome(257)], usageReport, calendarScope),
+    /Expected an array of at most 256 decision fixture rows/);
+});
+
+test("rejects ambiguous dates, unsupported calendar lengths and duplicate eligible IDs", () => {
+  for (const startDate of [null, "2024-02-30", "2024-02-28", "2024-03-05", "2024-02-27T00:00:00.000Z"]) {
+    assert.throws(() => projectDecisionCalibrationEvidence([], usageReport, { ...calendarScope, startDate }),
+      /Expected a 1, 7, or 30 day UTC calendar window/);
+  }
+  assert.throws(() => projectDecisionCalibrationEvidence([calendarOutcome(1), calendarOutcome(1)], usageReport, calendarScope),
+    /Duplicate decision outcome export row ID/);
 });
