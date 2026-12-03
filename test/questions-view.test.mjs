@@ -1109,6 +1109,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
   let paired = true;
   const approvalRequests = [];
   const roleAssignments = [];
+  const roleRevocations = [];
   let archived = false, secondCleared = false;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     reads++;
@@ -1150,6 +1151,10 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       if (!payload.ifVacant || !roles.some((r) => r.project === payload.project && r.role.toLowerCase() === payload.role.toLowerCase()))
         roles.push({ project: payload.project, role: payload.role, thread: payload.thread });
       return Response.json({ saved: true });
+    }
+    if (path === "/desk/api/role/revoke-approvals") {
+      roleRevocations.push(JSON.parse(options.body));
+      return Response.json({ revoked: true });
     }
     if (path === "/desk/api/approval") { approvalRequests.push(JSON.parse(options.body)); return Response.json({ sequence: 1 }); }
     if (secondWorker && path === "/api/orchestration/threads/worker2" && thread.pendingRuntimeRequest) {
@@ -1268,6 +1273,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
     sockets,
     approvalRequests,
     roleAssignments,
+    roleRevocations,
     switchEnvironment(id) { environmentId = id; },
     clearSecond() { secondCleared = true; },
     moveProject(id) { project.id = thread.projectId = id; },
@@ -1320,7 +1326,7 @@ for (const { name, pathname, thread, assignments } of [
 }
 
 test("Projects removes archived rows on a shell advance and restores them after reconnect", async (t) => {
-  const view = await mountShellList(t, "#projects");
+  const view = await mountShellList(t, "#projects", undefined, { threadFields: { status: "running" } });
   assert.match(view.text(), /Fixture project.*1 threads/);
   view.advance(2, true);
   view.emit({
@@ -2822,19 +2828,154 @@ test("compact Projects replaces its pending disk reading without a new shell sna
   assert.equal(polls, 2, "closing Projects stops its disk read");
 });
 
-test("Projects shows active agents and their roles without the retired controls", async t => {
-  const settled = { id: "settled", projectId: "project", title: "Finished agent", settledAt: createdAt };
-  const active = { id: "reopened", projectId: "project", title: "Reopened agent", settledAt: createdAt, settledOverride: "active" };
-  const view = await mountShellList(t, "#projects/project", undefined, {
-    roles: [{ project: "project", thread: settled.id, role: "Finished role" },
-      { project: "project", thread: active.id, role: "Writer" }],
-    extraThreads: [settled, active, { ...settled, id: "orphan", projectId: "removed", title: "Finished orphan" }],
+function projectAgents(container, project = "project") {
+  return container.querySelectorAll("details").find(node => node.dataset.dashboardKey === project + ":agents");
+}
+function agentThread(id, title, fields = {}) {
+  return { id, title, projectId: "project", status: "idle", activeRunId: null,
+    lineage: { rootThreadId: id, parentThreadId: null, relationshipToParent: null }, ...fields };
+}
+function showAgentHistory(history, open = true) {
+  history.open = open;
+  history.emit("toggle");
+}
+const agentLinks = node => node.querySelectorAll("a").filter(link => link.href.startsWith("#workspace/"));
+
+test("Projects shows registered, running and queued agents and opens the remaining project history on demand", async t => {
+  // Activity can belong to a different run from the latest status, and queued work may have no active activity.
+  const running = agentThread("running", "PR #41 Add review badges", {
+    status: "completed", activityRunStatus: "running", activeRunId: "active-run", createdBy: "agent", creationSource: "mcp", delegatedFrom: null,
   });
+  const queued = agentThread("queued", "Queued work", { status: "queued", activityRunStatus: null });
+  const historical = [
+    agentThread("finished", "Finished work", { status: "completed" }),
+    agentThread("settled", "Settled work", { status: "completed", settledOverride: "settled", settledAt: createdAt }),
+    agentThread("idle", "Unassigned idle", { status: "idle" }),
+    agentThread("local", "Write the tests", { status: "running", lineage: { parentThreadId: "running", relationshipToParent: "subagent", rootThreadId: "running" } }),
+    agentThread("remote", "Write a report", { status: "queued", delegatedFrom: { environmentId: "remote-env", threadId: "parent", title: "Remote parent" } }),
+    agentThread("fork", "Forked work", { status: "running", lineage: { parentThreadId: "running", relationshipToParent: "fork", rootThreadId: "running" } }),
+    agentThread("side", "Side chat", { status: "running", lineage: { ...running.lineage, sideChat: true } }),
+    agentThread("review-leading", "Review PR #258", { status: "running", creationSource: "web" }),
+    agentThread("review-numbered", "#258 abcdef1 independent whole-change review B", { status: "queued", creationSource: "mcp" }),
+    agentThread("review-purpose", "One-off review of the embedded Desk", { status: "running" }),
+  ];
+  const other = agentThread("other", "Another project thread", { projectId: "second", status: "running" });
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    roles: [{ project: "project", thread: "worker", role: "Writer" },
+      { project: "project", thread: "other", role: "Unmatched role" }],
+    extraProjects: [{ id: "second", title: "Second project" }],
+    extraThreads: [running, queued, ...historical, other],
+    archivedThreads: [agentThread("archived", "Archived work", { archivedAt: createdAt })],
+  });
+  const agents = projectAgents(view.content);
+  const history = agents.querySelector("details");
+  assert.equal(history.open, false);
+  assert.equal(history.querySelector("summary").textContent, "Show historical agents (10)");
+  assert.match(view.text(agents), /3 threads · 1 running · 1 queued/);
+  assert.match(view.text(agents), /Fixture thread idle Open in T3\s+Writer/);
+  assert.match(view.text(agents), /Add review badges running/);
+  assert.match(view.text(agents), /Queued work queued/);
+  assert.deepEqual(agentLinks(agents).map(link => link.href), ["#workspace/worker", "#workspace/running", "#workspace/queued"]);
   const card = view.content.querySelectorAll("details").find(node => node.dataset.dashboardKey === "project:project");
-  const text = view.text(card);
-  assert.match(text, /2 threads · 0 running/);
-  assert.match(text, /Writer.*Reopened agent/);
-  assert.doesNotMatch(text, /Finished (?:agent|role|orphan)|Refresh agent names|Set up missing team roles|Choose a thread|Assign role|Register Approvals|Questions|Memory|all threads|Decisions/);
+  assert.doesNotMatch(view.text(card), /Refresh agent names|Set up missing team roles|Choose a thread|Assign role|Register Approvals|Questions|Memory|all threads|Decisions/);
+  const connections = view.sockets.length;
+  showAgentHistory(history);
+  assert.deepEqual(agentLinks(history).map(link => link.textContent), historical.map(thread => thread.title));
+  assert.ok(history.querySelectorAll("a").some(link => link.href === view.href.origin + workspaceThreadPath("fixture", "remote")));
+  assert.doesNotMatch(view.text(agents), /Another project thread|Unmatched role|Archived work/);
+  assert.match(view.text(agents), /3 threads · 1 running · 1 queued/);
+  showAgentHistory(history, false);
+  assert.deepEqual(agentLinks(history), []);
+  assert.equal(history.querySelector("summary").textContent, "Show historical agents (10)");
+  assert.equal(view.sockets.length, connections);
+});
+
+test("Projects restores reopened role and running thread rows while keeping the remaining history open", async t => {
+  const reopened = agentThread("active", "Restarted work", { status: "completed", settledOverride: "settled", settledAt: createdAt });
+  let view;
+  t.after(() => { if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick(); });
+  view = await mountShellList(t, "#projects/project", undefined, {
+    strip: true,
+    roles: [{ project: "project", thread: "worker", role: "Writer" }],
+    threadFields: { status: "completed", settledAt: createdAt, settledOverride: "settled" },
+    extraThreads: [reopened, agentThread("older", "Older work", { status: "completed" }),
+      agentThread("orphan", "Settled orphan", { projectId: "removed", settledOverride: "settled" })],
+  });
+  await view.tick(0);
+  const panel = view.elements.get("#desk-projects");
+  const agents = projectAgents(panel), history = agents.querySelector("details");
+  assert.deepEqual(agentLinks(agents), []);
+  assert.equal(history.querySelector("summary").textContent, "Show historical agents (3)");
+  assert.doesNotMatch(view.text(panel), /Settled orphan/);
+  showAgentHistory(history);
+  assert.doesNotMatch(view.text(history), /Writer/);
+  assert.equal(agentLinks(history).length, 3);
+
+  view.updateWorker({ title: "Reopened Writer", settledOverride: "active" });
+  Object.assign(reopened, { status: "running", settledOverride: "active" });
+  view.advance(2);
+  view.emit({ kind: "thread.updated", sequence: 2 });
+  await view.tick(500);
+  await view.tick(0);
+  assert.equal(projectAgents(panel), agents);
+  assert.equal(history.open, true);
+  assert.match(view.text(agents), /2 threads · 1 running.*Reopened Writer.*Restarted work/);
+  assert.deepEqual(agentLinks(agents).map(link => link.href), ["#workspace/worker", "#workspace/active", "#workspace/older"]);
+  assert.equal(history.querySelector("summary").textContent, "Show historical agents (1)");
+  assert.deepEqual(agentLinks(history).map(link => link.href), ["#workspace/older"]);
+
+  await reconnectProjectsShell(view, 2);
+  assert.equal(projectAgents(panel), agents);
+  assert.equal(history.open, true);
+  assert.deepEqual(agentLinks(history).map(link => link.href), ["#workspace/older"]);
+});
+
+test("Projects history and role actions stay scoped across a project change and equal-sequence shell reconnect", async t => {
+  const role = { project: "second", thread: "approver", role: "Approvals", approvalAuthority: 1 };
+  const approver = agentThread("approver", "Old approver", { projectId: "second" });
+  const historical = [agentThread("old", "Old second-project history", { projectId: "second", status: "completed" }),
+    agentThread("extra", "Another second-project history", { projectId: "second", status: "completed" })];
+  const extraThreads = [approver, ...historical];
+  let view;
+  t.after(() => { if (view && !view.elements.get("#desk-projects").hidden) view.elements.get("#projects-toggle").onclick(); });
+  view = await mountShellList(t, "#projects/project", undefined, {
+    strip: true, roles: [role], extraProjects: [{ id: "second", title: "Second project" }], extraThreads,
+  });
+  await view.tick(0);
+  const panel = view.elements.get("#desk-projects");
+  const firstHistory = projectAgents(panel).querySelector("details");
+  showAgentHistory(firstHistory);
+  assert.deepEqual(agentLinks(firstHistory).map(link => link.href), ["#workspace/worker"]);
+
+  view.href.hash = "#projects/second";
+  await view.refresh();
+  await view.tick(0);
+  const agents = projectAgents(panel, "second"), history = agents.querySelector("details");
+  assert.equal(history.open, false);
+  assert.equal(history.querySelector("summary").textContent, "Show historical agents (2)");
+  showAgentHistory(history);
+  assert.deepEqual(agentLinks(history).map(link => link.textContent), historical.map(thread => thread.title));
+  const oldRevoke = findControl(agents, "Revoke Approvals");
+
+  view.switchEnvironment("new-environment");
+  view.updateWorker({ title: "New first-project history" });
+  approver.title = "New approver";
+  extraThreads.splice(1, 2, agentThread("old", "New second-project history", { projectId: "second", status: "completed" }));
+  await reconnectProjectsShell(view, 1);
+  const replacement = projectAgents(panel, "second"), replacementHistory = replacement.querySelector("details");
+  assert.notEqual(replacement, agents);
+  assert.equal(replacementHistory.open, false);
+  assert.equal(replacementHistory.querySelector("summary").textContent, "Show historical agents (1)");
+  assert.match(view.text(replacement), /New approver/);
+  assert.doesNotMatch(view.text(panel), /Old approver|Old second-project history|Another second-project history|Fixture thread/);
+  history.emit("toggle");
+  assert.deepEqual(agentLinks(history).map(link => link.textContent), historical.map(thread => thread.title));
+  await oldRevoke.onclick();
+  assert.deepEqual(view.roleRevocations, []);
+  showAgentHistory(replacementHistory);
+  assert.deepEqual(agentLinks(replacementHistory).map(link => link.textContent), ["New second-project history"]);
+  await findControl(replacement, "Revoke Approvals").onclick();
+  assert.deepEqual(view.roleRevocations, [{ expectedEnvironmentId: "new-environment", project: "second", thread: "approver" }]);
 });
 
 test("Backlog renders verified issues while pull requests wait and links the configured tracker", async t => {
@@ -2958,7 +3099,7 @@ test("Host details label the disk figure available, never free", async (t) => {
 test("Projects combines the owner sections in order with Agents, Disk and Backlog", async (t) => {
   const view = await mountShellList(t, "#projects/project");
   const summaries = view.content.querySelectorAll("summary").map((node) => node.textContent);
-  assert.deepEqual(summaries, ["Host", "Providers", "Projects", "Fixture project", "Agents", "Disk", "Backlog"]);
+  assert.deepEqual(summaries, ["Host", "Providers", "Projects", "Fixture project", "Agents", "Show historical agents (1)", "Disk", "Backlog"]);
   assert.match(view.text(), /Open and closed issue totals unavailable/);
   assert.match(view.text(), /Filesystem space unavailable/);
 });
@@ -3904,6 +4045,7 @@ for (const transition of ["reconnect", "bootstrap", "unpair"]) {
     });
     v = await mountShellList(t, "#projects/project", undefined, {
       strip: true,
+      roles: [{ project: "project", thread: "worker", role: "Writer" }],
       getWork(tag, id) {
         const title = (stage === "held" ? "Late A" : stage === "new" ? "Environment B" : "Environment A") +
           (tag === "issues.list" ? " issue" : " PR");
@@ -4991,7 +5133,7 @@ test("Questions leaves a request beyond the desk ID budget to native T3", async 
 });
 
 test("embedded Projects keeps its focused thread link and iframe while reconciling a shell update", async t => {
-  const view = await mountShellList(t, "#workspace", null, { strip: true });
+  const view = await mountShellList(t, "#workspace", null, { strip: true, roles: [{ project: "project", thread: "worker", role: "Writer" }] });
   const projectPanel = view.elements.get("#desk-projects");
   const button = view.elements.get("#projects-toggle");
   const frame = view.workspace.querySelector("iframe");
@@ -5037,6 +5179,7 @@ for (const editor of order.endsWith("fails") ? ["idle"] : ["idle", "focused", "u
     let bootstraps = 0, holdNext = false, failNext = false;
     const v = await mountShellList(t, "#inbox", undefined, {
       strip: true,
+      threadFields: { status: "running" },
       holdBootstrap() {
         bootstraps++;
         if (holdNext) { holdNext = false; return held.promise; }
