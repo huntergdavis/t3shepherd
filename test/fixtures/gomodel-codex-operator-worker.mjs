@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { copyFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
   codexAcknowledgementFilename, codexQualificationSettings, createCodexOperatorUpdate, providerCredentialPath,
@@ -17,6 +18,42 @@ let phase = "namespace";
 const requireFixture = condition => {
   if (!condition) throw new Error("qualification failed");
 };
+
+export function attachRotationFixture(channel, { dispatch, readRows, target, originalOther, rememberToken }) {
+  let active;
+  const findTarget = rows => rows.find(row => row.name === target.name);
+
+  async function verify(operation, input) {
+    const before = findTarget(await readRows());
+    requireFixture(before);
+    const result = await dispatch(operation, input);
+    const rows = await readRows();
+    requireFixture(isDeepStrictEqual(rows.find(row => row.name === originalOther.name), originalOther));
+    const current = findTarget(rows);
+    requireFixture(current);
+    if (result.result === "saved") {
+      const { api_keys, managed, created_at, updated_at, ...settings } = current;
+      const hint = input.token.slice(0, 5) + "*".repeat(11) + input.token.slice(-3) + "#1";
+      requireFixture(managed === false && isDeepStrictEqual(settings, target) && isDeepStrictEqual(api_keys, [hint]));
+    } else if (result.result !== "save_unconfirmed") {
+      requireFixture(isDeepStrictEqual(current, before));
+    }
+    return result;
+  }
+
+  createQualificationPeer(channel, (operation, input) => {
+    if (typeof input?.token === "string" && input.token.length <= 16_384) rememberToken(input.token);
+    if (active) {
+      // Unsupported operations can be refused without touching the backend.
+      if (operation !== "rotate-codex") return dispatch(operation, input);
+      return { status: 409, result: "update_in_progress" };
+    }
+    // Keep both snapshots and the operation in one request's exclusive turn.
+    active = verify(operation, input).finally(() => { active = undefined; });
+    return active;
+  }, false);
+  return () => active;
+}
 
 async function qualify(state, binary) {
   requireFixture(process.pid === 1 && process.connected);
@@ -140,8 +177,8 @@ async function qualify(state, binary) {
     const baseline = await readRows();
     const originalOther = baseline.find(row => row.name === other.name);
     requireFixture(originalOther?.enabled === false && originalOther?.billable === true);
-    let lastTarget = baseline.find(row => row.name === target.name);
-    requireFixture(lastTarget?.enabled === false);
+    const baselineTarget = baseline.find(row => row.name === target.name);
+    requireFixture(baselineTarget?.enabled === false);
 
     const makeToken = () => [
       Buffer.from('{"alg":"RS256"}').toString("base64url"),
@@ -172,29 +209,17 @@ async function qualify(state, binary) {
     await copyFile(backup, database);
     await start();
     phase = "restored-state";
-    requireFixture((await readRows()).find(row => row.name === target.name)?.api_keys[0] === lastTarget.api_keys[0]);
+    requireFixture((await readRows()).find(row => row.name === target.name)?.api_keys[0] === baselineTarget.api_keys[0]);
     await verifyRotation();
-    lastTarget = (await readRows()).find(row => row.name === target.name);
 
     phase = "ipc";
-    createQualificationPeer(process, async (operation, input) => {
-      if (typeof input?.token === "string" && input.token.length <= 16_384) rememberToken(input.token);
-      const result = await dispatch(operation, input);
-      const rows = await readRows();
-      requireFixture(isDeepStrictEqual(rows.find(row => row.name === other.name), originalOther));
-      const current = rows.find(row => row.name === target.name);
-      if (result.result === "saved") {
-        requireFixture(isDeepStrictEqual(target, Object.fromEntries(
-          Object.keys(target).map(key => [key, current[key]]),
-        )));
-      } else {
-        requireFixture(isDeepStrictEqual(current, lastTarget));
-      }
-      lastTarget = current;
-      return result;
-    }, false);
-    process.send({ type: "ready" });
-    requireFixture(await Promise.race([stopped.then(() => true), exited.then(() => false)]));
+    const waitForReadback = attachRotationFixture(process, { dispatch, readRows, target, originalOther, rememberToken });
+    try {
+      process.send({ type: "ready" });
+      requireFixture(await Promise.race([stopped.then(() => true), exited.then(() => false)]));
+    } finally {
+      await waitForReadback();
+    }
   } finally {
     await stop();
   }
@@ -217,7 +242,8 @@ async function qualify(state, binary) {
   }
 }
 
-if (process.pid === 1 && process.connected) {
+const invoked = process.argv[1] === fileURLToPath(import.meta.url);
+if (invoked && process.pid === 1 && process.connected) {
   try {
     await qualify(process.argv[2], process.argv[3]);
   } catch {
@@ -226,6 +252,6 @@ if (process.pid === 1 && process.connected) {
   } finally {
     if (process.connected) process.disconnect();
   }
-} else {
+} else if (invoked) {
   process.exitCode = 1;
 }

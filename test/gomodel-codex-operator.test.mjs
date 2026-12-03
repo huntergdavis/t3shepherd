@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
-import { createReadStream } from "node:fs";
+import { EventEmitter, once } from "node:events";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -12,6 +12,7 @@ import {
 } from "../lib/gomodel-codex-operator.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import { qualifyThenRemoveScratch, startQualification, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
+import { attachRotationFixture } from "./fixtures/gomodel-codex-operator-worker.mjs";
 
 const config = { name: "fixture-codex", model: "fixture-model" };
 const settings = codexQualificationSettings(config);
@@ -123,19 +124,76 @@ test("only a continuous confirmed save and the full digest permit skipping", asy
   assert.equal(writes, 4);
 });
 
+test("expiry while syncing pending leaves the prior acknowledgement and permits another save", async t => {
+  for (const hasPrior of [false, true]) {
+    await t.test(hasPrior ? "after an acknowledged save" : "before the first save", async t => {
+      const ids = await binding(t);
+      const file = join(ids.acknowledgementDir, codexAcknowledgementFilename);
+      const previous = token(20, "previous");
+      const expiring = token(10, "expiring");
+      const fresh = token(20, "fresh");
+      const expiringDigest = credentialDigest(expiring);
+      let listed = row(previous);
+      let writes = 0;
+      let sawPending = false;
+      const dispatch = createCodexOperatorUpdate({
+        ...ids, config,
+        now() {
+          // Advance only when the candidate's pending journal has been installed.
+          if (existsSync(file)) {
+            const record = JSON.parse(readFileSync(file, "utf8"));
+            if (record.status === "pending" && record.digest === expiringDigest) {
+              sawPending = true;
+              return 10_000;
+            }
+          }
+          return 5000;
+        },
+        async request(method, path, body) {
+          if (method === "GET") return { status: 200, body: [listed] };
+          writes++;
+          listed = row(body.api_keys[0]);
+          return { status: 200, body: listed };
+        },
+      });
+      let prior;
+      if (hasPrior) {
+        assert.equal((await dispatch(operation, { token: previous })).result, "saved");
+        prior = await readFile(file, "utf8");
+      }
+
+      assert.deepEqual(await dispatch(operation, { token: expiring }), { status: 400, result: "expired_token" });
+      assert.equal(sawPending, true);
+      assert.equal(writes, hasPrior ? 1 : 0);
+      assert.equal(listed.api_keys[0] === hint(previous), true);
+      if (hasPrior) {
+        assert.equal(await readFile(file, "utf8") === prior, true);
+        assert.equal((await dispatch(operation, { token: previous })).result, "unchanged");
+        assert.equal(writes, 1);
+      } else {
+        await assert.rejects(stat(file), { code: "ENOENT" });
+      }
+      assert.equal((await dispatch(operation, { token: fresh })).result, "saved");
+      assert.equal(writes, hasPrior ? 2 : 1);
+    });
+  }
+});
+
 test("rejected, interrupted and inconsistent saves leave a fence across operator restarts", async t => {
   const valid = token(10, "rotation-a");
-  const previous = token(10, "rotation-b");
+  const previous = token(20, "rotation-b");
   const accepted = { status: 200, body: row(valid) };
   const failures = [
     ["rejected", () => ({ status: 400 })],
-    ["interrupted after commit", () => { throw new Error(valid); }],
+    ["interrupted after commit as the token expires", () => { throw new Error(valid); }],
     ["missing readback", () => ({ status: 204 })],
     ["bad acknowledgement", () => ({ status: 200, body: row(previous) })],
     ["inconsistent list after save", () => accepted],
   ];
   for (const [label, reply] of failures) await t.test(label, async t => {
     const ids = await binding(t);
+    const file = join(ids.acknowledgementDir, codexAcknowledgementFilename);
+    let now = 5000;
     let writes = 0;
     let listed = row(previous);
     const request = async (method, path, body) => {
@@ -143,18 +201,25 @@ test("rejected, interrupted and inconsistent saves leave a fence across operator
       writes++;
       if (path !== providerCredentialPath || body.api_keys[0] !== valid) throw new Error("unexpected_write");
       if (writes === 1) {
-        if (label === "interrupted after commit") listed = row(valid);
+        if (label === "interrupted after commit as the token expires") {
+          listed = row(valid);
+          now = 10_000;
+        }
         return reply();
       }
       listed = row(valid);
       return accepted;
     };
-    const open = epoch => createCodexOperatorUpdate({ ...ids, epoch, config, now: () => 5000, request });
+    const open = epoch => createCodexOperatorUpdate({ ...ids, epoch, config, now: () => now, request });
     const dispatch = open(ids.epoch);
     assert.deepEqual(await dispatch(operation, { token: valid }), { status: 502, result: "save_unconfirmed" });
-    assert.equal((await dispatch(operation, { token: valid })).result, "reconciliation_required");
+    const pending = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(pending.status, "pending");
+    assert.equal(pending.digest === credentialDigest(valid), true);
+    assert.equal((await dispatch(operation, { token: previous })).result, "reconciliation_required");
     assert.equal((await open(ids.epoch)(operation, { token: previous })).result, "reconciliation_required");
     assert.equal(writes, 1);
+    now = 5000;
     assert.equal((await open(randomUUID())(operation, { token: valid })).result, "saved");
     assert.equal(writes, 2);
   });
@@ -204,6 +269,60 @@ test("operator serializes the native list and save for the configured row", asyn
   }
   assert.equal((await pending).result, "saved");
   assert.equal(writes, 1);
+});
+
+test("fixture keeps post-save readback with its IPC request", async () => {
+  const parent = new EventEmitter();
+  const worker = new EventEmitter();
+  parent.connected = worker.connected = true;
+  parent.send = message => queueMicrotask(() => worker.emit("message", message));
+  worker.send = message => queueMicrotask(() => parent.emit("message", message));
+  const peer = createQualificationPeer(parent, () => { throw new Error("unexpected_peer_call"); }, false);
+
+  const first = token(10, "first");
+  const second = token(10, "second");
+  const uncertain = token(10, "uncertain");
+  const originalOther = { ...row(token(10)), name: "other-fixture" };
+  let current = row(token(10));
+  let reads = 0;
+  let writes = 0;
+  const postSaveRead = Promise.withResolvers();
+  const releaseRead = Promise.withResolvers();
+  attachRotationFixture(worker, {
+    target: settings, originalOther, rememberToken() {},
+    async readRows() {
+      if (++reads === 2) {
+        postSaveRead.resolve();
+        await releaseRead.promise;
+      }
+      return [current, originalOther];
+    },
+    async dispatch(op, input) {
+      if (op !== operation) return { status: 403, result: "denied" };
+      writes++;
+      current = row(input.token);
+      if (input.token === uncertain) return { status: 502, result: "save_unconfirmed" };
+      return { status: 200, result: "saved" };
+    },
+  });
+
+  const firstReply = peer.call(operation, { token: first });
+  try {
+    await Promise.race([
+      postSaveRead.promise, firstReply.then(() => assert.fail("reply arrived before post-save readback")),
+    ]);
+    assert.deepEqual(await peer.call(operation, { token: second }), { status: 409, result: "update_in_progress" });
+    assert.deepEqual(await peer.call("admin-request", { token: second }), { status: 403, result: "denied" });
+    assert.equal(writes, 1);
+    assert.equal(reads, 2);
+  } finally {
+    releaseRead.resolve();
+    await firstReply.catch(() => {});
+  }
+  assert.deepEqual(await firstReply, { status: 200, result: "saved" });
+  assert.deepEqual(await peer.call(operation, { token: second }), { status: 200, result: "saved" });
+  assert.deepEqual(await peer.call(operation, { token: uncertain }), { status: 502, result: "save_unconfirmed" });
+  assert.equal(writes, 3);
 });
 
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
