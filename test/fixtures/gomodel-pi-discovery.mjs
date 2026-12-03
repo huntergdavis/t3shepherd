@@ -8,29 +8,21 @@ import { isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { startGoModelAttributionShim } from "../../lib/gomodel-attribution-shim.mjs";
-import { planPilotPiProfile } from "../../scripts/gomodel-provider-config.mjs";
+import { planPilotPiLaunch } from "../../scripts/gomodel-provider-config.mjs";
 
 const candidatePath = "/attr/p/example/r/writer/prov/pi/v1";
 const advertisedIds = ["shepherd/worker", "opencode-go/fixture-model"];
-const directUrl = "https://pi-direct.fixture.invalid/v1";
-const directIds = ["fixture-direct/baseline-model"];
-const stagedIds = [...directIds, "fixture-direct/staged-marker"];
+const savedModel = { instanceId: "pilot-pi", model: "fixture-direct/saved-model" };
+const directIds = ["fixture-direct/baseline-model", savedModel.model];
+const stagedIds = [...directIds, "fixture-direct/staged-marker"].sort();
 const commands = ["get_state", "get_available_models"];
 const launchArgs = ["--no-extensions", "--no-tools"];
 const shimToken = "fixture-shim-bearer";
 const settings = { defaultProvider: "fixture-direct", defaultModel: "baseline-model" };
 const settingsJson = JSON.stringify(settings);
 
-function inventory(instance, home, cwd, offline, selectionSucceeds) {
-  const env = {
-    PATH: "/usr/bin:/bin",
-    HOME: home,
-    XDG_CACHE_HOME: join(home, "cache"),
-    XDG_CONFIG_HOME: join(home, "config"),
-    XDG_DATA_HOME: join(home, "data"),
-    TMPDIR: home,
-    ...Object.fromEntries(instance.environment.map(({ name, value }) => [name, value])),
-  };
+function inventory(instance, env, cwd, offline, selectionSucceeds, directModelSelection) {
+  const launchEnv = { ...env, ...Object.fromEntries(instance.environment.map(({ name, value }) => [name, value])) };
   assert.equal(instance.config.launchArgs, launchArgs.join(" "));
   const args = ["--mode", "rpc", "--no-session", ...launchArgs];
   if (offline) args.push("--offline");
@@ -45,11 +37,18 @@ function inventory(instance, home, cwd, offline, selectionSucceeds) {
       { message: { id: "after_selection", type: "get_state" }, success: true },
     );
   }
+  if (directModelSelection) {
+    const [provider, modelId] = directModelSelection.model.split("/");
+    sequence.push(
+      { message: { id: "set_direct", type: "set_model", provider, modelId }, success: true },
+      { message: { id: "after_direct", type: "get_state" }, success: true },
+    );
+  }
 
   return new Promise((resolve, reject) => {
     const replies = new Map();
     const child = execFile(process.execPath, [instance.config.binaryPath, ...args], {
-      cwd, env, timeout: 15000,
+      cwd, env: launchEnv, timeout: 15000,
     }, error => {
       if (error) return reject(error);
       resolve(replies);
@@ -101,17 +100,20 @@ test("the Pi 1.4.0 RPC catalog ignores the proposed discovery block", { timeout:
   await once(server, "listening");
   const origin = `http://127.0.0.1:${server.address().port}`;
   const baseUrl = origin + candidatePath;
+  const directUrl = origin + "/direct/v1";
   const control = await fetch(baseUrl + "/models");
   assert.equal(control.status, 200);
   assert.deepEqual(await control.json(), catalog);
 
   const directModels = {
     "fixture-direct": {
-      baseUrl: directUrl, api: "openai-completions", apiKey: "fixture-key", models: [{ id: settings.defaultModel }],
+      baseUrl: directUrl, api: "openai-completions", apiKey: "fixture-key",
+      models: directIds.map(slug => ({ id: slug.split("/")[1] })),
     },
   };
   const stagedModels = {
-    "fixture-direct": { ...directModels["fixture-direct"], models: [{ id: settings.defaultModel }, { id: "staged-marker" }] },
+    "fixture-direct": { ...directModels["fixture-direct"],
+      models: [...directModels["fixture-direct"].models, { id: "staged-marker" }] },
   };
   const candidate = {
     baseUrl, api: "openai-completions", apiKey: "$T3SHEPHERD_PI_SHIM_TOKEN",
@@ -135,27 +137,34 @@ test("the Pi 1.4.0 RPC catalog ignores the proposed discovery block", { timeout:
       "pilot-pi": {
         driver: "pi",
         config: { binaryPath: join(PI_FIXTURE_PACKAGE, pkg.bin.pi), launchArgs: launchArgs.join(" ") },
-        environment: [
-          { name: "PI_CODING_AGENT_DIR", value: directDir, sensitive: false },
-          { name: "T3SHEPHERD_PI_SHIM_TOKEN", value: shimToken, sensitive: true },
-        ],
+        environment: [{ name: "PI_CODING_AGENT_DIR", value: directDir, sensitive: false }],
       },
     },
   };
-  const plan = planPilotPiProfile(baseline, stagedDir);
+  const env = {
+    PATH: "/usr/bin:/bin", HOME: home, TMPDIR: home,
+    XDG_CACHE_HOME: join(home, "cache"), XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"),
+  };
+  const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedDir, shimToken, directModelSelection: savedModel });
   const staged = plan.apply(baseline);
-  const bypass = plan.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" });
+  const bypass = plan.prepareBypass(staged, {
+    ...env, T3SHEPHERD_BYPASS_GOMODEL: "1", PI_CODING_AGENT_DIR: stagedDir, T3SHEPHERD_PI_SHIM_TOKEN: shimToken,
+  });
+  const explicit = planPilotPiLaunch(baseline, {
+    stagedAgentDir: explicitDir, shimToken, directModelSelection: savedModel,
+  }).apply(baseline);
   const restored = plan.restore(staged);
-  for (const [name, instance, offline, expected, selectionSucceeds] of [
-    ["staged status probe", staged.providerInstances["pilot-pi"], true, stagedIds],
-    ["staged without --offline", staged.providerInstances["pilot-pi"], false, stagedIds],
+  for (const [name, launch, offline, expected, selectionSucceeds] of [
+    ["staged status probe", { settings: staged, env }, true, stagedIds],
+    ["staged without --offline", { settings: staged, env }, false, stagedIds],
     ["bypass", bypass, true, directIds, false],
-    ["restored", restored.providerInstances["pilot-pi"], true, directIds, false],
-    ["explicit models control", planPilotPiProfile(baseline, explicitDir).select(), true,
+    ["restored", { settings: restored, env }, true, directIds, false],
+    ["explicit models control", { settings: explicit, env }, true,
       [...stagedIds, ...advertisedIds.map(id => `gomodel/${id}`)].sort(), true],
   ]) {
-    const replies = await inventory(instance, home, cwd, offline, selectionSucceeds);
-    assert.equal(replies.size, commands.length + (selectionSucceeds === undefined ? 0 : 2), name);
+    const instance = launch.settings.providerInstances["pilot-pi"];
+    const replies = await inventory(instance, launch.env, cwd, offline, selectionSucceeds, launch.modelSelection);
+    assert.equal(replies.size, commands.length + (selectionSucceeds === undefined ? 0 : 2) + (launch.modelSelection ? 2 : 0), name);
     const state = replies.get("get_state");
     assert.equal(state.model.provider, settings.defaultProvider, name);
     assert.equal(state.model.id, settings.defaultModel, name);
@@ -167,6 +176,11 @@ test("the Pi 1.4.0 RPC catalog ignores the proposed discovery block", { timeout:
       assert.deepEqual([model.provider, model.id], selectionSucceeds
         ? ["gomodel", advertisedIds[0]] : [settings.defaultProvider, settings.defaultModel], name);
       t.diagnostic(`${name} ${selectionSucceeds ? "accepted" : "refused"} the explicit gateway selection`);
+    }
+    if (launch.modelSelection) {
+      const { model } = replies.get("after_direct");
+      assert.equal(`${model.provider}/${model.id}`, savedModel.model);
+      t.diagnostic(`bypass selected ${model.provider}/${model.id}`);
     }
     t.diagnostic(`${name} returned ${models.join(", ")}`);
   }
