@@ -245,6 +245,22 @@ async function exerciseInNamespace(state, binary) {
   }
 }
 
+export async function collectParityResult(state, child, signal = AbortSignal.timeout(25_000)) {
+  return qualifyThenRemoveScratch(state, async () => {
+    const failure = { status: "fail", check: "fixture-runtime" };
+    const [result] = await Promise.race([
+      once(child, "message", { signal }), once(child, "exit").then(() => []),
+    ]).catch(() => [failure]);
+    // An unconfirmed stop rejects and retains state. A confirmed forced stop
+    // still fails the check, but its disposable files can now be removed.
+    if (child.pid) {
+      const forced = await stopQualification(child);
+      if (forced || (result && child.exitCode !== 0)) return failure;
+    }
+    return result ?? { status: "fail", check: "fixture-namespace" };
+  });
+}
+
 async function runSynthetic(binary) {
   try {
     assert.ok(isAbsolute(binary));
@@ -255,23 +271,10 @@ async function runSynthetic(binary) {
     return { status: "fail", check: "pinned-binary" };
   }
   const state = await mkdtemp(join(tmpdir(), "gomodel-parity-"));
-  return qualifyThenRemoveScratch(state, async () => {
-    const child = startQualification(["--fork", process.execPath, script, "--fixture-worker", state, binary], {
-      env: { PATH: "/usr/bin:/bin", HOME: state, TMPDIR: state }, stdio: ["ignore", "ignore", "ignore", "ipc"],
-    });
-    let result;
-    try {
-      [result] = await Promise.race([
-        once(child, "message", { signal: AbortSignal.timeout(25_000) }), once(child, "exit").then(() => []),
-      ]);
-    } finally {
-      if (child.pid) {
-        const forced = await stopQualification(child);
-        assert.ok(!forced && (!result || child.exitCode === 0));
-      }
-    }
-    return result ?? { status: "fail", check: "fixture-namespace" };
+  const child = startQualification(["--fork", process.execPath, script, "--fixture-worker", state, binary], {
+    env: { PATH: "/usr/bin:/bin", HOME: state, TMPDIR: state }, stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
+  return collectParityResult(state, child);
 }
 
 if (process.argv[1] === script) {

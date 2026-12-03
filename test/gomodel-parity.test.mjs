@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { pipeline } from "node:stream/promises";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { openLoopback, readFixtureJson } from "../scripts/gomodel-qualification-runtime.mjs";
-import { compareAnthropicParity, createAnthropicParityFixture } from "../scripts/verify-gomodel-parity.mjs";
+import { openLoopback, readFixtureJson, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
+import { collectParityResult, compareAnthropicParity, createAnthropicParityFixture } from "../scripts/verify-gomodel-parity.mjs";
 
 const pass = {
   status: "pass",
@@ -105,6 +108,34 @@ test("detects a gateway that waits for stream completion before forwarding a del
 test("detects a stream that ends after a delta but before completion", async t => {
   assert.deepEqual(await mockParity(t, { dropCompletion: true }), { status: "fail", leg: "gateway", check: "stream" });
 });
+
+for (const forced of [false, true]) {
+  test(`a result deadline removes scratch after confirmed ${forced ? "forced" : "graceful"} exit`,
+    { timeout: 12_000 }, async t => {
+      const state = await mkdtemp(join(tmpdir(), "gomodel-parity-deadline-"));
+      t.after(() => rm(state, { recursive: true, force: true }));
+      await writeFile(join(state, "config.yaml"), "{}", { mode: 0o600 });
+      const standIn = spawn(process.execPath, ["-e", `
+        setInterval(() => {}, 1000);
+        process.on("disconnect", () => { ${forced ? "" : "process.exit(0);"} });
+        process.send("ready");
+      `], { detached: true, env: {}, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+      try {
+        const [ready] = await once(standIn, "message", { signal: AbortSignal.timeout(5000) });
+        assert.equal(ready, "ready");
+        const signal = AbortSignal.timeout(0);
+        assert.deepEqual(await collectParityResult(state, standIn, signal),
+          { status: "fail", check: "fixture-runtime" });
+        if (forced) assert.equal(standIn.signalCode, "SIGKILL");
+        else assert.equal(standIn.exitCode, 0);
+        await assert.rejects(stat(state), { code: "ENOENT" });
+      } finally {
+        if (standIn.pid && standIn.exitCode === null && standIn.signalCode === null) {
+          await stopQualification(standIn, { graceMs: 0 });
+        }
+      }
+    });
+}
 
 const script = fileURLToPath(new URL("../scripts/verify-gomodel-parity.mjs", import.meta.url));
 const scope = "synthetic-anthropic-passthrough";
