@@ -49,6 +49,22 @@ Canonical aliases are `shepherd/coord`, `shepherd/worker`, `shepherd/reviewer`, 
 
 The native t3shepherd decision flow uses the Laya pattern. Run deterministic rules first, consult calibrated decisions for unresolved cases, gate recommendations on confidence, then record outcomes and candidate rule improvements. Decisions are advisory. They do not grant approvals, bypass explicit denials, or promote rules automatically.
 
+## Offline review-triage evaluation
+
+```sh
+node scripts/evaluate-review-triage.mjs
+```
+
+The command reads the checked-in [synthetic severity corpus](../test/fixtures/review-triage-severity.json), with ceilings of 32 cases and 16 KiB. Each case has a policy label and rationale. Only the finding is passed to the advisory. All citations are fictional. Some cases establish a blocker in the rationale and supply the advisory with incomplete, mismatched, or unverified evidence.
+
+The command emits one aggregate JSON report. It runs each case once with the offline default and once with a scripted 0.99 evidence probability. The output has fixed keys and counts, with source counts showing whether the rules, script, or fallback provided the advice.
+
+- `false_blockers` counts blocker advice on a case labeled follow-up or noise, including advice flagged for human review.
+- `missed_blockers` counts labeled blockers that receive follow-up or noise advice without a human-review flag. `deferred_blockers` counts the same disagreement with the flag set.
+- `human_review` counts all raised flags. `abstentions` counts the flagged cases that lack a rule-backed disposition. A rule-backed blocker at the two-HOLD cap still counts toward human review.
+
+The report is descriptive. Reviewers retain verdict authority and the broker retains its existing gates. The command writes only to stdout on success and uses a local scripted response. [#207](https://github.com/huntergdavis/t3shepherd/issues/207) tracks reviewer integration and real calibration.
+
 ## Billing buckets
 
 | Bucket | What it measures |
