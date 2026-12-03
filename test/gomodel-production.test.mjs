@@ -102,9 +102,23 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
     const before = await readFile(keyFile, "utf8");
     const second = await bootstrap();
     try {
-      const usage = await requestLoopbackJson("http://127.0.0.1:" + second.port + "/usage",
-        { headers: { Authorization: "Bearer " + desk } });
+      const read = (path, token = desk) => requestLoopbackJson("http://127.0.0.1:" + second.port + path,
+        { headers: { Authorization: "Bearer " + token, "X-GoModel-User-Path": "/projects/fixture-beta" } });
+      const usage = await read("/usage");
       assert.deepEqual(usage, { status: 200, body: { scope: "/projects/fixture-alpha", requests: 1 } });
+      assert.equal((await read("/usage?days=7", decision)).status, 403);
+      assert.equal((await read("/v1/usage?days=7")).status, 403);
+      assert.equal((await read("/usage?days=7&cache_mode=all")).status, 403);
+      const weekly = await read("/usage?days=7");
+      assert.equal(weekly.status, 200);
+      const { start_date, end_date } = weekly.body;
+      assert.equal((Date.parse(end_date) - Date.parse(start_date)) / 86_400_000, 6);
+      assert.deepEqual(weekly.body, {
+        scope: "/projects/fixture-alpha", start_date, end_date,
+        total_requests: 1, total_input_tokens: 2, total_output_tokens: 1, total_tokens: 3,
+        uncached_input_tokens: 2, cached_input_tokens: 0, cache_write_input_tokens: 0,
+        total_cost: null, total_billed_cost: null,
+      });
     } finally {
       assert.equal(await second.stop(), true);
     }

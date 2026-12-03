@@ -14,7 +14,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { buildAttributionHeaders, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 import { chatRoute, createFixtureEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
-import { createGoModelBoundary, decisionsRoute } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
 import {
   openLoopback, qualifyThenRemoveScratch, readFixtureJson, requestLoopbackJson, startQualification, stopQualification,
 } from "./gomodel-qualification-runtime.mjs";
@@ -89,7 +89,10 @@ async function inner(run, binary, providerKey, decisionPlaceholder, master) {
     if (op === "infer") return infer(input.body,input.headers);
     if (op === "seed-beta") return infer(input,buildAttributionHeaders(alternate));
     if (op === "placeholder-observed") return placeholderAuthObserved;
-    if (op === "reader-usage") return call(gmUrl,"/v1/usage",{token:reader});
+    if (op === "reader-usage") {
+      const path = nativeUsagePath(input);
+      return path ? call(gmUrl,path,{token:reader}) : {status:403,body:null};
+    }
     if (op === "reader-admin-control") return call(gmUrl,"/admin/usage/summary",{token:reader});
     if (op === "operator-labels") return call(gmUrl,"/admin/usage/labels?user_path="+encodeURIComponent(alphaScope),{token:master});
     if (op === "operator-usage") return call(gmUrl,"/v1/usage",{token:master,headers:{"X-GoModel-User-Path":input}});
@@ -362,7 +365,7 @@ async function exercise(run,binary) {
     front = await listen(createGoModelBoundary({
       inferenceToken, deskToken, attribution:target, deskProject:target.project, model:completion.model,
       infer: (input,signal) => input.body.stream ? peer.stream("infer",input,signal) : privateCall("infer",input),
-      readUsage: () => privateCall("reader-usage"),
+      readUsage: days => privateCall("reader-usage",days),
       decision:{token:decisionToken,invoke:input => privateCall("decide",input)},
     }));
     const addresses = new Set(["127.0.0.1","::1", ...Object.entries(networkInterfaces()).flatMap(([name,addresses]) =>
@@ -374,7 +377,9 @@ async function exercise(run,binary) {
       if (address !== "127.0.0.1") assert.equal(await reachable(address,front.port),false,"front ingress must be IPv4 loopback-only");
     }
     const spoof = {"X-GoModel-User-Path":betaScope,"X-GoModel-Labels":"project:fixture-beta,role:owner"};
+    const seedStarted = new Date().toISOString().slice(0,10);
     const traffic = await call(front.url,"/v1/chat/completions",{method:"POST",token:inferenceToken,headers:spoof,body:completion});
+    const seedFinished = new Date().toISOString().slice(0,10);
     assert.equal(traffic.status,200,"GoModel forwards real request to private egress");
     assert.equal(traffic.body.choices[0].message.content,"synthetic answer");
     for (let i=0;i<2;i++) assert.equal((await privateCall("seed-beta",completion)).status,200);
@@ -385,6 +390,8 @@ async function exercise(run,binary) {
       ["/v1/usage","GET",inferenceToken],["/v1/usage?user_path="+betaScope,"GET",inferenceToken],
       ["/admin/usage/summary","GET",inferenceToken],["/admin/auth-keys","POST",inferenceToken],
       ["/usage","GET",inferenceToken],["/v1/chat/completions","POST",deskToken],
+      ["/usage?days=1","GET",inferenceToken],["/usage?days=7","GET",decisionToken],
+      ["/usage?days=1&user_path="+betaScope,"GET",deskToken],["/usage?days=0","GET",deskToken],
       ["/usage?user_path="+betaScope,"GET",deskToken],["/usage","POST",deskToken],
       ["/v1/usage","GET",deskToken],["/admin/usage/summary","GET",deskToken],["/admin/auth-keys","POST",deskToken],
     ];
@@ -401,7 +408,28 @@ async function exercise(run,binary) {
       return result.body?.requests === 1 && result;
     });
     assert.deepEqual(alpha.body,{scope:alphaScope,requests:1});
-    for (const publicReply of [alpha,traffic]) {
+    const usageWindows = {};
+    for (const days of [1,7,30]) {
+      const startRead = new Date().toISOString().slice(0,10);
+      const result = await call(front.url,`/usage?days=${days}`,{token:deskToken,headers:spoof});
+      const finishRead = new Date().toISOString().slice(0,10);
+      assert.equal(result.status,200);
+      const {end_date, total_requests} = result.body;
+      assert.ok([startRead,finishRead].includes(end_date));
+      const start_date = new Date(Date.parse(end_date) - (days - 1) * 86_400_000).toISOString().slice(0,10);
+      // If the seed itself straddled midnight its storage date can be either day.
+      if (start_date <= seedStarted) assert.equal(total_requests,1);
+      else if (start_date > seedFinished) assert.equal(total_requests,0);
+      else assert.ok(total_requests === 0 || total_requests === 1);
+      assert.deepEqual(result.body,{
+        scope:alphaScope,start_date,end_date,total_requests,
+        total_input_tokens:7*total_requests,total_output_tokens:3*total_requests,total_tokens:10*total_requests,
+        uncached_input_tokens:7*total_requests,cached_input_tokens:0,cache_write_input_tokens:0,
+        total_cost:null,total_billed_cost:null,
+      });
+      usageWindows[days] = result.body;
+    }
+    for (const publicReply of [alpha,traffic,usageWindows]) {
       const serialized = JSON.stringify(publicReply);
       assert.ok(!serialized.includes(master) && !serialized.includes(providerKey));
     }
@@ -516,7 +544,7 @@ async function exercise(run,binary) {
     evidence = {
       distinctNamespace:true,hostAddressesChecked:addresses.size,hostTcpBackendReachable:false,hostTcpPrivateEgressReachable:false,
       publicIngress:"127.0.0.1",disallowedRequests:denied.length,fixtureUpstreamCalls:upstreamCalls,syntheticHttpsEgress:tlsObserved,untrustedFixtureCertificateRejected:true,
-      deskScope:alpha.body.scope,deskRequests:alpha.body.requests,otherProjectRequests:beta.body.usage.total_requests,
+      deskScope:alpha.body.scope,deskRequests:alpha.body.requests,otherProjectRequests:beta.body.usage.total_requests,usageWindows,
       inferredLabels:labelNames,stockUnboundUsageCallerScope:stockChoice.body.user_path,stockUnboundUsageDefaultScope:"/",
       stockReadKeyAdminStatus:403,sameUidJoin,joinResult,serviceStartedInDisposableNamespace:true,
       placeholderAuthVerified:true,redirectRejected:true,credentialEchoAndErrorsRejected:true,streamCredentialEchoRejected:true,
