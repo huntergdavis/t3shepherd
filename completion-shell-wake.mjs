@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { createWakeTriage } from "./lib/decisions/wake-triage.mjs";
 import { t3SocketFailureKind } from "./lib/t3-socket.mjs";
 import { candidateStore } from "./completion-candidates.mjs";
 import { isWorkerRole } from "./public/team-roles.js";
@@ -79,7 +80,8 @@ const messageText = (item, result) => item.event ? eventText(JSON.parse(item.eve
   ...(item.sweep_status ? [] : ["Result message ID " + JSON.stringify(result)]),
 ].join("\n");
 
-export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles, eventSources, log = console.error, now = Date.now }) {
+export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles,
+  eventSources, wakeTriageFixture, log = console.error, now = Date.now }) {
   if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
     throw new Error("Completion wake requires an exact environment and project scope.");
   const store = candidateStore(db);
@@ -180,6 +182,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     return null;
   }
   let lastSequence = null, controller = new AbortController(), flight, retryTimer, sweepFlight, eventFlight, approvalCursor = 0, githubCursor = 0;
+  let pendingTriage = wakeTriageFixture;
 
   function reset() {
     controller.abort();
@@ -483,9 +486,27 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     }
   }
 
+  function inspectCompletion(item, signal) {
+    const fixture = pendingTriage;
+    if (!fixture || fixture.project !== item.project || fixture.source !== item.source || fixture.run !== item.run)
+      return;
+    pendingTriage = null;
+    const status = item.sweep_status ?? "completed";
+    // A caller-supplied synthetic sample is inspected once, outside wake delivery.
+    setImmediate(async () => {
+      if (signal.aborted) return;
+      try {
+        const triage = createWakeTriage(fixture);
+        const advice = await triage({ ...fixture.sample, status });
+        if (advice && !signal.aborted) await fixture.inspect(advice);
+      } catch { /* Fixture failures have no bearing on dispatch or retries. */ }
+    });
+  }
+
   async function examine(item, signal) {
     if (!bound(item, signal) || destination(readRoles(environment), item.project, item.source) !== item.coordinator)
       return count("defer.delivery-scope");
+    inspectCompletion(item, signal);
     let result = getResult.get(item.command_id)?.result_message;
     const recipient = {
       ...projection(item.coordinator),

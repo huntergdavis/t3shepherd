@@ -43,6 +43,7 @@ function fixture(t, db = new DatabaseSync(":memory:")) {
   const wake = (connection = db) => createCompletionWake({
     db: connection, environment, allowedProjects: control.projects ?? new Set([project]),
     eventSources: control.eventSources,
+    wakeTriageFixture: control.wakeTriageFixture,
     now: () => control.now ?? Date.now(),
     readRoles: () => control.readRoles ? control.readRoles() : roles,
     withRoles: (_env, commit) => commit(roles), log: message => logs.push(message),
@@ -89,6 +90,153 @@ test("same-run completion wakes only the registered project Coordinator and send
   assert.match(sent.text, /project-a.*\nLane t3-thread:\/\/v2\/fixture\/worker\nRun ID "run:worker:1"\nResult message ID "assistant-result"/);
   assert.doesNotMatch(sent.text, /Untrusted worker content|different-run|partial/);
   assert.deepEqual(f.rows().map(row => row.status), ["accepted"]);
+});
+
+const incompleteWake = "incomplete_coverage_or_load_stall";
+const predicateName = "actionable_for_coordinator";
+const answer = (type, details) => ({ status: 200, body: { answers: [{ name: predicateName, type, ...details }] } });
+const positiveAnswer = () => answer("predicate", { probability: 0.95 });
+
+function inspectWake(f, {
+  env = { T3SHEPHERD_DECISION_WAKE_TRIAGE: "1" }, targetRun = run, kind = "unconfirmed_delivery",
+  decide = positiveAnswer,
+} = {}) {
+  const advice = [], requests = [];
+  f.control.wakeTriageFixture = {
+    project, source: "worker", run: targetRun, env,
+    sample: {
+      excerpt: { kind, verified: true, text: result.text },
+      load: { state: "ok", stale: false, cpus: 8, load1: 2, load5: 3, load15: 4 },
+      retriesRemaining: 1,
+    },
+    requestDecision(request, signal) {
+      requests.push({ request, signal });
+      return decide();
+    },
+    inspect(value) { advice.push(value); },
+  };
+  return { advice, requests };
+}
+
+function wakeAdvice(classification, source, reason, confidence, actionable = classification !== incompleteWake) {
+  return {
+    workflow: "wake_triage", advisory: true, classification, source, reason, confidence,
+    actionable_for_coordinator: actionable,
+  };
+}
+
+async function completionTrace(t, f, missingResult = false) {
+  const wake = f.wake();
+  t.after(() => { wake.stop(); f.db.close(); });
+  await start(wake);
+  if (missingResult) f.views.get("worker").messages = [];
+  await wake.ingest(update(worker("completed")));
+  const first = { status: f.rows()[0].status, sends: f.sent.length };
+  f.views.get("worker").messages = [result];
+  await wake.recheck();
+  await wake.ingest(update(worker("completed"), 3));
+  return { first, status: f.rows()[0].status, reads: f.reads, sent: f.sent, logs: f.logs };
+}
+
+for (const [kind, classification, reason, missingResult] of [
+  ["deliverable", "complete_deliverable", "verified-deliverable", false],
+  ["coverage_gap", incompleteWake, "coverage-gap", true],
+  ["retryable_read_failure", "needs_retry_bounded", "bounded-read-retry", true],
+  ["authority_blocker", "needs_vp_or_owner", "authority-blocker", false],
+]) {
+  test(`completion wake inspects ${kind} with identical native delivery and recheck`, async t => {
+    const f = fixture(t);
+    const triage = inspectWake(f, { kind });
+    const trace = await completionTrace(t, f, missingResult);
+    const baseline = await completionTrace(t, fixture(t), missingResult);
+    await settle();
+    assert.deepEqual(trace, baseline);
+    assert.deepEqual(trace.first, missingResult ? { status: "pending", sends: 0 } : { status: "accepted", sends: 1 });
+    assert.equal(trace.status, "accepted");
+    assert.equal(trace.sent.length, 1);
+    assert.deepEqual(triage.requests, [], "verified evidence should use the rule before the predicate");
+    assert.deepEqual(triage.advice, [wakeAdvice(classification, "rule", reason, 1)]);
+  });
+}
+
+for (const [name, options, expected] of [
+  ["disabled", { env: {} }, null],
+  ["offline", { decide: () => ({ status: 503 }) }, wakeAdvice(incompleteWake, "fallback", "client-unavailable", 0)],
+  ["refused", { decide: () => answer("refusal", { reason: "Fixture refusal detail" }) },
+    wakeAdvice(incompleteWake, "fallback", "refusal", 0)],
+  ["positive", {}, wakeAdvice(incompleteWake, "synthetic", "synthetic-predicate", 0.95, true)],
+]) {
+  test(`completion wake keeps the ${name} predicate path separate from its notice`, async t => {
+    const f = fixture(t);
+    const triage = inspectWake(f, options);
+    const trace = await completionTrace(t, f);
+    const baseline = await completionTrace(t, fixture(t));
+    await settle();
+    assert.deepEqual(trace, baseline);
+    assert.equal(trace.status, "accepted");
+    assert.equal(trace.sent.length, 1);
+    assert.deepEqual(triage.advice, expected ? [expected] : []);
+    assert.equal(triage.requests.length, expected ? 1 : 0);
+    if (expected) {
+      const [{ request: { body } }] = triage.requests;
+      assert.deepEqual(body.questions.map(({ name, type }) => [name, type]), [[predicateName, "predicate"]]);
+      assert.deepEqual(JSON.parse(body.input), {
+        status: "completed", evidence: "unconfirmed_delivery", load: "below-capacity", retryAvailable: true,
+      });
+    }
+  });
+}
+
+test("a slow wake predicate cannot hold the native recheck and a late answer cannot replace timeout advice", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const delayed = Promise.withResolvers();
+  const f = fixture(t);
+  const triage = inspectWake(f, { decide: () => delayed.promise });
+  const wake = f.wake();
+  t.after(() => { wake.stop(); f.db.close(); });
+  await start(wake);
+  f.views.get("worker").messages = [];
+  await wake.ingest(update(worker("completed")));
+  await settle();
+  assert.deepEqual(f.sent, []);
+  assert.equal(f.rows()[0].status, "pending");
+  assert.equal(triage.requests.length, 1);
+  const [{ signal }] = triage.requests;
+
+  f.views.get("worker").messages = [result];
+  await wake.recheck();
+  assert.equal(f.rows()[0].status, "accepted");
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual(f.reads, ["coordinator", "worker", "coordinator", "worker"]);
+  assert.deepEqual(triage.advice, []);
+  assert.equal(signal.aborted, false);
+
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(signal.aborted, true);
+  delayed.resolve(positiveAnswer());
+  await settle();
+  assert.deepEqual(triage.advice, [wakeAdvice(incompleteWake, "fallback", "timeout", 0)]);
+  assert.equal(triage.requests.length, 1);
+  assert.equal(f.sent.length, 1);
+});
+
+test("a new shell baseline drops in-flight fixture advice without replaying the completion", async t => {
+  const delayed = Promise.withResolvers();
+  const f = fixture(t);
+  const triage = inspectWake(f, { decide: () => delayed.promise });
+  const wake = f.wake();
+  t.after(() => { wake.stop(); f.db.close(); });
+  await start(wake);
+  await wake.ingest(update(worker("completed")));
+  await settle();
+  assert.equal(triage.requests.length, 1);
+  await wake.ingest(snapshot([worker("completed"), coordinator], 3));
+  delayed.resolve(positiveAnswer());
+  await settle();
+  assert.deepEqual(triage.advice, []);
+  assert.equal(triage.requests.length, 1);
+  assert.equal(f.sent.length, 1);
 });
 
 for (const transition of ["initial completed", "gap", "different run", "background wake", "delegated child", "failed"]) {
@@ -643,6 +791,7 @@ test("startup sweep recovers an offline completion and a failed run after the pe
     terminalRun(run), terminalRun("failed-offline", "failed"),
   ];
   f.views.get("worker").messages = [];
+  const triage = inspectWake(f, { targetRun: "failed-offline" });
   const wake = f.wake();
   const stop = new AbortController();
   const task = followCompletionShell({ wake, signal: stop.signal,
@@ -658,6 +807,10 @@ test("startup sweep recovers an offline completion and a failed run after the pe
     assert.match(f.sent[1].text, /Run ID "failed-offline"/);
     assert.equal(f.sent[0].commandId, f.sent[0].messageId);
     assert.ok(f.logs.some(line => /Completion wake sweep .*"candidates":2/.test(line)));
+    await settle();
+    assert.equal(triage.requests.length, 1);
+    assert.equal(JSON.parse(triage.requests[0].request.body.input).status, "failed");
+    assert.deepEqual(triage.advice, [wakeAdvice(incompleteWake, "synthetic", "synthetic-predicate", 0.95, true)]);
   } finally {
     stop.abort();
     await task;
@@ -820,6 +973,7 @@ function events(t, db) {
 
 test("a bound undecided approval wakes only after three minutes with its exact request identity", async t => {
   const f = events(t);
+  const triage = inspectWake(f);
   t.after(() => f.db.close());
   f.projection.runtimeRequests.push(
     { ...f.projection.runtimeRequests[0], id: "previous-decision", createdAt: "2026-11-23T11:55:00Z" },
@@ -838,6 +992,8 @@ test("a bound undecided approval wakes only after three minutes with its exact r
   assert.equal(f.sent[0].threadId, "coordinator");
   assert.match(f.sent[0].text, /Lane t3-thread:\/\/v2\/fixture\/worker\nRequest ID "fixture%253A\/a"/);
   assert.doesNotMatch(f.sent[0].text, /Never put this|owner-denied|previous-decision|user-input/);
+  await settle();
+  assert.deepEqual(triage, { advice: [], requests: [] });
 });
 
 test("a configured PR head change and completed same-head CI produce separate deterministic notices", async t => {
