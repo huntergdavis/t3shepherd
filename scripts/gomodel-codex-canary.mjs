@@ -27,6 +27,8 @@ const streamType = "text/event-stream";
 const maxCanaryIngressBytes = 128 * 1024;
 const privateFile = { flag: "wx", mode: 0o600 };
 const isHttpStatus = code => Number.isInteger(code) && code >= 100 && code <= 599;
+const firstFrameOutcomes = ["accepted", "missing", "refused"];
+const adapterOutcomes = ["http_200", "http_403", "http_502", "transport_close"];
 
 async function verifyInputs(binary, state) {
   if (!isAbsolute(binary) || !isAbsolute(state) || await realpath(state) !== state) throw canaryRefused();
@@ -58,6 +60,7 @@ export async function runCodexCanary({
     event: "codex-canary", result: "startup_failed", destination,
     model: canary.selectedModel, scope: canary.userPath, epoch: null, appliedAt: null,
     isolatedWorker: false, placeholderOnly: false, admitted: 0, attempts: 0, tls: false, upstreamStatus: null,
+    upstreamMedia: "not_checked", upstreamFirstFrame: "not_checked", adapterOutcome: "not_observed",
     ingressStatus: null, gatewayStatus: null, adapterCalls: null, adapterMatches: null,
     firstDeltaMs: null, completedMs: null, doneEvents: 0, cleanEof: false,
     responseUsage: null, nativeUsage: null, workerExit: "not_started", slotClosed: false, ingressRevoked: null,
@@ -89,10 +92,13 @@ export async function runCodexCanary({
       const request = AbortSignal.any([requestSignal, lifetime, AbortSignal.timeout(30_000)]);
       request.throwIfAborted();
       forwarding = true;
-      const pending = slot.forward({ body: canaryRequest() }, request, (phase, code) => {
+      const pending = slot.forward({ body: canaryRequest() }, request, (phase, value) => {
         if (phase === "transport") receipt.attempts++;
         if (phase === "tls_connected") receipt.tls = true;
-        if (phase === "http_status" && isHttpStatus(code)) receipt.upstreamStatus = code;
+        if (phase === "http_status" && isHttpStatus(value)) receipt.upstreamStatus = value;
+        if (phase === "response_headers") receipt.upstreamMedia = "refused";
+        if (phase === "response_body") receipt.upstreamMedia = "accepted";
+        if (phase === "first_frame" && firstFrameOutcomes.includes(value)) receipt.upstreamFirstFrame = value;
       });
       relayDrained = pending.then(stream => stream.closed, () => {});
       return pending;
@@ -180,6 +186,7 @@ export async function runCodexCanary({
     if (receipt.admitted !== 0 && child.connected && !lifetime.aborted) {
       const observed = await peer.call("observed", null, 2000).catch(() => null);
       if (isHttpStatus(observed?.status)) receipt.gatewayStatus = observed.status;
+      if (adapterOutcomes.includes(observed?.adapterOutcome)) receipt.adapterOutcome = observed.adapterOutcome;
       for (const count of ["adapterCalls", "adapterMatches"]) {
         if (Number.isSafeInteger(observed?.[count]) && observed[count] >= 0) receipt[count] = observed[count];
       }

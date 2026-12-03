@@ -21,7 +21,7 @@ import { codexFixture, codexFixtureBearer as bearer, codexFixtureEvents } from "
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import { runCodexCanary } from "../scripts/gomodel-codex-canary.mjs";
 import {
-  qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
+  openLoopback, qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
 } from "../scripts/gomodel-qualification-runtime.mjs";
 
 const hostname = "fixture-upstream.invalid";
@@ -155,14 +155,21 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
     });
     try {
       const relay = createFixtureCodexEgress({ port: server.address().port, ca: tls.cert, credential });
-      const stream = input => relay("POST", wirePath, { body: { model, input, stream: true, store: false } });
+      const firstFrame = [];
+      const stream = input => {
+        firstFrame.length = 0;
+        return relay("POST", wirePath, { body: { model, input, stream: true, store: false } }, undefined,
+          (phase, value) => { if (phase === "first_frame") firstFrame.push(value); });
+      };
       let data = "";
       for await (const chunk of (await stream("formatted")).body) data += chunk;
       assert.equal(data, ':\n\nevent: response.completed\n' +
         'data: {"type":"response.completed","text":"café","count":9007199254740993}\n\ndata: [DONE]\n\n');
+      assert.deepEqual(firstFrame, ["accepted"]);
       for (const label of refusedTypes.keys()) {
         await t.test(label, async () => {
           await assert.rejects(stream(label), { message: "Provider relay unavailable" });
+          assert.deepEqual(firstFrame, []);
         });
       }
       for (const label of invalid.keys()) {
@@ -172,6 +179,7 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
             for await (const _ of (await stream(label)).body) received++;
           }, { message: "Provider relay unavailable" });
           assert.equal(received, 0);
+          assert.deepEqual(firstFrame, ["refused"]);
         });
       }
     } finally {
@@ -511,6 +519,9 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
           t.diagnostic(JSON.stringify(started));
           throw new Error("Canary did not start");
         }
+        assert.equal(started.upstreamMedia, "not_checked");
+        assert.equal(started.upstreamFirstFrame, "not_checked");
+        assert.equal(started.adapterOutcome, "not_observed");
         const { port } = started;
         const origin = "http://127.0.0.1:" + port;
         key = (await readFile(join(dir, "ingress.key"), "utf8")).trim();
@@ -553,6 +564,9 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assert.equal(outcome.result, "pass", JSON.stringify(outcome));
         assert.equal(outcome.admitted, 1);
         assert.equal(outcome.attempts, 1);
+        assert.equal(outcome.upstreamMedia, "accepted");
+        assert.equal(outcome.upstreamFirstFrame, "accepted");
+        assert.equal(outcome.adapterOutcome, "http_200");
         assert.deepEqual(outcome.nativeUsage, { requests: 1, input_tokens: 7, output_tokens: 3, total_tokens: 10 });
         await assert.rejects(stat(join(dir, "ingress.key")), { code: "ENOENT" });
         await assert.rejects(stat(join(dir, "relay", ".codex-relay-owner")), { code: "ENOENT" });
@@ -573,6 +587,79 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         abort.abort();
         await run;
         await close(upstream);
+      }
+    });
+  });
+
+test("canary receipt distinguishes upstream 200 failures that surface as gateway 502",
+  { skip: !binary, timeout: 65_000 }, async t => {
+    const root = await mkdtemp(join(tmpdir(), "codex-canary-diagnostics-"));
+    await qualifyThenRemoveScratch(root, async () => {
+      const tls = await certificate(root, hostname);
+      const credential = bearer(relayAccount);
+      const headerMarker = "fixture-private-header";
+      const bodyMarker = "fixture-private-body";
+      const scenarios = [
+        { name: "wrong media", type: "application/json; hint=" + headerMarker,
+          body: JSON.stringify({ credential, bodyMarker }), media: "refused", first: "not_checked", adapter: "http_502" },
+        { name: "empty stream", body: "", media: "accepted", first: "missing", adapter: "http_200" },
+        { name: "truncated first frame", body: 'data: {"label":"' + bodyMarker + '"}\n',
+          media: "accepted", first: "refused", adapter: "transport_close" },
+        { name: "credential in first frame", body: sse("response.created", { credential, account: relayAccount }),
+          media: "accepted", first: "refused", adapter: "transport_close" },
+        { name: "checked first frame carries an in-band error",
+          body: sse("error", { error: { code: "fixture_error", message: bodyMarker } }),
+          media: "accepted", first: "accepted", adapter: "http_200" },
+      ];
+      for (const { name, type = "text/event-stream", body, media, first, adapter } of scenarios) {
+        await t.test(name, async () => {
+          const state = await mkdtemp(join(root, "case-"));
+          const authFile = join(state, "synthetic-auth.json");
+          await writeSyntheticAuth(authFile, credential);
+          let calls = 0, exactWire = false;
+          const upstream = await listen(tls, async (req, res) => {
+            calls++;
+            exactWire = upstreamHeadersMatch(req, credential) && isDeepStrictEqual(await readFixtureJson(req), canaryRequest());
+            res.writeHead(200, { "Content-Type": type, "X-Fixture-Private": headerMarker }).end(body);
+          });
+          const ready = Promise.withResolvers(), abort = new AbortController();
+          const run = runCodexCanary({
+            state, binary, authFile, deadline: Date.now() + 25_000, signal: abort.signal, onReady: ready.resolve,
+            openSlot: opts => createFixtureCodexRelaySlot({
+              ...opts, port: upstream.address().port, ca: tls.cert, idleMs: 4500,
+              monitor: { authFile, statusDir: opts.acknowledgementDir, protectedSource: true },
+            }),
+          });
+          try {
+            const started = await Promise.race([ready.promise, run]);
+            assert.ok(started.port, "disposable canary started");
+            const key = (await readFile(join(state, "ingress.key"), "utf8")).trim();
+            const reply = await openLoopback("http://127.0.0.1:" + started.port + canary.route, {
+              method: "POST", headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+              body: canaryRequest(), signal: AbortSignal.timeout(8000),
+            });
+            assert.equal(reply.statusCode, 502);
+            for await (const _ of reply) assert.fail("ingress refusal must have an empty body");
+            const outcome = await run;
+            const serialized = JSON.stringify(outcome);
+            assert.ok([headerMarker, bodyMarker, credential, relayAccount, key].every(secret => !serialized.includes(secret)),
+              "receipt omits synthetic headers, payload and credentials");
+            assert.equal(outcome.result, "request_failed");
+            assert.deepEqual([outcome.upstreamStatus, outcome.gatewayStatus, outcome.ingressStatus], [200, 502, 502]);
+            assert.deepEqual([calls, outcome.admitted, outcome.attempts, outcome.adapterCalls, outcome.adapterMatches],
+              [1, 1, 1, 1, 1]);
+            assert.ok(exactWire && outcome.tls && outcome.slotClosed && outcome.ingressRevoked);
+            assert.deepEqual([outcome.doneEvents, outcome.cleanEof, outcome.responseUsage, outcome.nativeUsage],
+              [0, false, null, null]);
+            assert.equal(outcome.workerExit, "clean");
+            assert.deepEqual([outcome.upstreamMedia, outcome.upstreamFirstFrame, outcome.adapterOutcome],
+              [media, first, adapter]);
+          } finally {
+            abort.abort();
+            await run;
+            await close(upstream);
+          }
+        });
       }
     });
   });
