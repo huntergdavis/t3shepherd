@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,7 +14,8 @@ import { fileURLToPath } from "node:url";
 import { codexFixtureEvents } from "../scripts/gomodel-codex-qualification-fixture.mjs";
 import { openLoopback, readFixtureJson, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 import {
-  checkCodexUsage, collectParityResult, compareAnthropicParity, compareCodexParity, createAnthropicParityFixture,
+  checkCodexUsage, checkDecisionUsage, collectParityResult, compareAnthropicParity, compareCodexParity,
+  createAnthropicParityFixture,
 } from "../scripts/verify-gomodel-parity.mjs";
 
 const pass = {
@@ -39,6 +40,18 @@ const codexStream = { delta_before_completion: true, done_events: 1,
   response_usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } };
 const codexUsage = { requests: 1, user_path: "/projects/fixture-codex", provider_name: "fixture-codex",
   model: "fixture-model", input_tokens: 7, output_tokens: 3, total_tokens: 10 };
+const decisionTokens = { input_tokens: 9, output_tokens: 3, total_tokens: 12 };
+const decisionUsage = {
+  source: "/admin/usage/breakdown", user_path: "/projects/fixture-decisions/roles/decision-router",
+  provider_name: "opencode-decisions", model: "gpt-6-luna-decision",
+  labels: ["project:fixture-decisions", "provider:opencode-decisions", "role:decision-router", "vmodel:shepherd/decision"],
+  requests: 1, ...decisionTokens,
+};
+const decisions = {
+  system_one_path: "/v1/systemone", model: "gpt-6-luna-decision",
+  predicate: { name: "urgent", type: "predicate", probability: 0.75 }, response_usage: decisionTokens,
+  native_usage: decisionUsage, out_of_range: { native_status: 200, boundary_status: 502 },
+};
 
 async function mockParity(t, { mutateUsage, bufferStream, dropCompletion } = {}) {
   const fixture = await createAnthropicParityFixture();
@@ -217,6 +230,53 @@ test("requires exactly one native Codex usage row with the expected scope, model
   }
 });
 
+test("checks Decisions accounting from the native breakdown, including scope and every label", async t => {
+  const dimensions = { row_dimension: "user_path", column_dimension: "label" };
+  const empty = { ...dimensions, rows: [], columns: [], cells: [] };
+  const columns = decisionUsage.labels.toReversed().map(key => ({ key }));
+  const cells = columns.map((_label, column) => ({ row: 0, column, requests: 1, ...decisionTokens }));
+  const breakdown = { ...dimensions, rows: [{ key: decisionUsage.user_path }], columns, cells };
+  let reply = breakdown;
+  const requests = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url);
+    res.writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify(requests.length === 1 ? empty : reply));
+  }).listen(0, "127.0.0.1");
+  t.after(() => {
+    const closed = new Promise(resolve => server.close(resolve));
+    server.closeAllConnections();
+    return closed;
+  });
+  await once(server, "listening");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const headers = { authorization: "Bearer synthetic-admin" };
+  assert.deepEqual(await checkDecisionUsage(origin, headers), { status: "pass", usage: decisionUsage });
+  assert.equal(requests.length, 2, "waits for the buffered usage write");
+  for (const request of requests) {
+    const url = new URL(request, origin);
+    assert.equal(url.pathname, decisionUsage.source);
+    assert.deepEqual(Object.fromEntries(url.searchParams), {
+      rows: "user_path", columns: "label", metric: "requests", cache_mode: "all",
+      endpoint: "/v1/decisions", model: decisionUsage.model, provider: decisionUsage.provider_name,
+    });
+  }
+
+  const [first, ...rest] = cells;
+  for (const [name, invalid] of [
+    ["missing usage", empty],
+    ["spoofed scope", { ...breakdown, rows: [{ key: "/projects/synthetic-hidden-marker" }] }],
+    ["missing label", { ...breakdown, columns: columns.slice(1), cells: cells.slice(0, -1) }],
+    ["duplicate requests", { ...breakdown, cells: [{ ...first, requests: 2 }, ...rest] }],
+    ["duplicate label cell", { ...breakdown, cells: [first, ...rest.slice(1), first] }],
+    ["wrong token total", { ...breakdown, cells: [{ ...first, total_tokens: 11 }, ...rest] }],
+  ]) {
+    reply = invalid;
+    assert.deepEqual(await checkDecisionUsage(origin, headers, 0),
+      { status: "fail", leg: "gateway", check: "decisions-usage" }, name);
+  }
+});
+
 for (const forced of [false, true]) {
   test(`a result deadline removes scratch after confirmed ${forced ? "forced" : "graceful"} exit`,
     { timeout: 12_000 }, async t => {
@@ -268,10 +328,10 @@ const script = fileURLToPath(new URL("../scripts/verify-gomodel-parity.mjs", imp
 const scope = "synthetic-gomodel-parity";
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
 
-function cli(mode, pinnedBinary = "") {
+function cli(mode, pinnedBinary = "", temp = process.env.TMPDIR) {
   const result = spawnSync(process.execPath, [script, mode], {
     encoding: "utf8", timeout: 33_000,
-    env: { TMPDIR: process.env.TMPDIR, GOMODEL_QUALIFICATION_BINARY: pinnedBinary },
+    env: { TMPDIR: temp, GOMODEL_QUALIFICATION_BINARY: pinnedBinary },
   });
   assert.ifError(result.error);
   assert.equal(result.stderr, "");
@@ -283,10 +343,14 @@ test("CLI rejects live mode and requires a pinned executable for synthetic mode"
   assert.deepEqual(cli("--synthetic"), { code: 1, report: { scope, status: "fail", check: "pinned-binary" } });
 });
 
-test("pinned GoModel passes Anthropic passthrough, Codex streaming and native Codex usage", { skip: !binary, timeout: 35_000 }, t => {
-  const result = cli("--synthetic", binary);
+test("pinned GoModel passes Anthropic, Codex and scoped Decisions parity with teardown",
+  { skip: !binary, timeout: 35_000 }, async t => {
+  const temp = await mkdtemp(join(tmpdir(), "gomodel-parity-cli-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const result = cli("--synthetic", binary, temp);
   assert.deepEqual(result, { code: 0, report: { scope, status: "pass", checks: {
-    ...pass.checks, codex: { ...codexStream, native_usage: codexUsage },
+    ...pass.checks, codex: { ...codexStream, native_usage: codexUsage }, decisions,
   } } });
+  assert.deepEqual(await readdir(temp), []);
   t.diagnostic(JSON.stringify(result.report));
 });
