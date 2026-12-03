@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { armCodewordAssist } from "../public/play-codeword.js";
+import { armCodewordAssist, hashCodewordTable } from "../public/play-codeword.js";
 import { readCodewordState } from "../lib/play-worker.mjs";
 
 test("only the live BIOS return and unique unit frame can use the table", () => {
@@ -151,6 +152,53 @@ test("disarm cancels queued and in-flight validation before further RAM reads", 
 test("the real pinned digest rejects synthetic records even with a stable prompt", async () => {
   const f = fixture({ matches: undefined });
   await f.step(); await f.step();
+  assert.equal(f.pending(), undefined);
+  assert.deepEqual(f.keys, []);
+});
+
+test("LAN HTTP can verify the identical SHA-256 profile with no SubtleCrypto", async () => {
+  const bytes = new Uint8Array(514);
+  const table = bytes.subarray(1, -1);
+  for (let i = 0; i < table.length; i++) table[i] = (i * 17 + (i >>> 8)) & 255;
+  const expected = createHash("sha256").update(table).digest("hex");
+  assert.equal(await hashCodewordTable(table), expected);
+  assert.equal(await hashCodewordTable(table, null), expected);
+  table[511] ^= 1;
+  const changed = createHash("sha256").update(table).digest("hex");
+  assert.notEqual(changed, expected);
+  assert.equal(await hashCodewordTable(table, null), changed);
+  await assert.rejects(hashCodewordTable(bytes, null), /Invalid codeword table/);
+});
+
+test("a missed worker sample allows fresh validation until typing starts", async () => {
+  const table = new Uint8Array(512);
+  table.set([65, 66, 67, 68, 69, 70], 3);
+  const prompt = { head: 30, table, index: 0, occurrence: "fixture" };
+  const sample = ticks => ({ state: { ticks, prompt } });
+  const sequence = [sample(0), sample(1), null, sample(3), sample(4), sample(5), null];
+  let validations = 0;
+  const f = fixture({
+    read: () => sequence.shift(),
+    matches: async () => { validations++; return true; },
+  });
+  for (let i = 0; i < 5; i++) await f.step();
+  assert.equal(validations, 2, "the miss invalidates the earlier plan");
+  assert.deepEqual(f.keys, []);
+  await f.step();
+  assert.deepEqual(f.keys, [65]);
+  await f.step();
+  assert.equal(f.pending(), undefined);
+  assert.deepEqual(f.keys, [65]);
+});
+
+test("consecutive worker misses are bounded after receiving live state", async () => {
+  const samples = [{ state: { ticks: 1, prompt: null } }, null, null, null];
+  const f = fixture({ read: () => samples.shift() });
+  for (let i = 0; i < 3; i++) {
+    await f.step();
+    assert.ok(f.pending());
+  }
+  await f.step();
   assert.equal(f.pending(), undefined);
   assert.deepEqual(f.keys, []);
 });
