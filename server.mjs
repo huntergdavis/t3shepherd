@@ -14,6 +14,7 @@ import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
+import { createGoModelRoi, roiDays } from "./lib/gomodel-roi.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
@@ -220,6 +221,7 @@ const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
 const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
+const goModelRoi = createGoModelRoi();
 
 async function deskSession(headers) {
   const auth = await fetch(new URL("/api/auth/session", t3), {
@@ -301,10 +303,11 @@ async function api(req, res, route) {
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const balanceRead = route === "codex-credit-balance" && req.method === "GET";
   const geminiRead = route === "gemini-status" && req.method === "GET";
+  const roiRead = route === "roi" && req.method === "GET";
   const playRead = route === "play/save" || route.startsWith("play/runtime/");
   if (playRead && playEnvironment) await playScope(playEnvironment);
   // Account reads bind the environment before authenticating, so the owner verdict is for it.
-  const balanceEnvironment = balanceRead || geminiRead ? (await descriptor()).environmentId : undefined;
+  const readEnvironment = balanceRead || geminiRead || roiRead ? (await descriptor()).environmentId : undefined;
   const session = await deskSession(sessionHeaders);
   if (!session.authenticated && route === "bootstrap")
     return json(res, { paired: false });
@@ -316,10 +319,10 @@ async function api(req, res, route) {
     if (!playRuntime?.(req, res, route.slice("play/runtime/".length))) fail(404, "Browser Play is unavailable.");
     return;
   }
-  if (balanceRead || geminiRead) {
+  if (balanceRead || geminiRead || roiRead) {
     const checkEnvironment = async () => {
-      if ((await descriptor()).environmentId !== balanceEnvironment)
-        fail(503, "T3 environment changed during the " + (geminiRead ? "Gemini" : "balance") + " read. Retry.");
+      if ((await descriptor()).environmentId !== readEnvironment)
+        fail(503, "T3 environment changed during the " + (roiRead ? "ROI" : geminiRead ? "Gemini" : "balance") + " read. Retry.");
     };
     await checkEnvironment();
     const verifyOwner = async () => {
@@ -327,20 +330,27 @@ async function api(req, res, route) {
       requireDeskOwner(await deskSession(sessionHeaders));
       await checkEnvironment();
     };
+    if (roiRead) {
+      const days = roiDays(req.url);
+      if (days === undefined) fail(400, "Choose days=1, days=7 or days=30 for a UTC calendar window.");
+      const roi = await goModelRoi(days);
+      await verifyOwner();
+      return json(res, { environmentId: readEnvironment, ...roi });
+    }
     if (geminiRead) {
       const usage = await geminiStatus();
       // The read took time: the same owner must still hold access in the same environment.
       await verifyOwner();
       res.setHeader("cache-control", "no-store");
-      return json(res, { environmentId: balanceEnvironment, usage });
+      return json(res, { environmentId: readEnvironment, usage });
     }
     // T3's effective configuration for this owner and environment, including any managed policy.
-    const effectiveConfig = async () => (await t3SocketRequests(t3, sessionHeaders.cookie, balanceEnvironment,
+    const effectiveConfig = async () => (await t3SocketRequests(t3, sessionHeaders.cookie, readEnvironment,
       [{ tag: "server.getConfig", payload: {} }], { timeoutMs: SHELL_READ_TIMEOUT_MS }))[0];
     const usage = ["127.0.0.1", "[::1]"].includes(t3.hostname)
-      ? await codexCreditBalance(balanceEnvironment, verifyOwner, effectiveConfig) : { state: "scope-unverified" };
+      ? await codexCreditBalance(readEnvironment, verifyOwner, effectiveConfig) : { state: "scope-unverified" };
     res.setHeader("cache-control", "no-store");
-    return json(res, { environmentId: balanceEnvironment, usage });
+    return json(res, { environmentId: readEnvironment, usage });
   }
   if (route === "opencode-go-usage" && req.method === "GET") {
     const { environmentId } = await descriptor(true);
