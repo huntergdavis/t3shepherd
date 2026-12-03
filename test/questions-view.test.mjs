@@ -2844,7 +2844,12 @@ test("Backlog renders verified issues while pull requests wait and links the con
   const id = "lookingglass-fixture";
   const issue = { projectId: id, number: 1, title: "Tracked issue", url: "https://github.com/" + repository + "/issues/1" };
   const wrong = { projectId: id, number: 2, title: "Source-only issue", url: "https://github.com/huntergdavis/LookingGlassNX/issues/2" };
-  const page = rows => ({ ...projectWorkPage(id), entries: rows });
+  const page = rows => ({
+    ...projectWorkPage(id),
+    trackers: [{ tracker: "github", host: "github.com", configured: true }],
+    scopes: [{ projectId: id, tracker: "github", host: "github.com", scope: repository }],
+    entries: rows,
+  });
   const view = await mountShellList(t, "#projects/" + id, undefined, {
     extraProjects: [{ id, title: "LookingGlass fixture", backlogRepository: repository,
       repositoryIdentity: { provider: "github", owner: "huntergdavis", name: "LookingGlassNX" } }],
@@ -2863,6 +2868,39 @@ test("Backlog renders verified issues while pull requests wait and links the con
     await settle();
   }
 });
+
+for (const sourceOnly of [true, false]) test(
+  sourceOnly ? "Backlog reports unavailable for an empty source-only scope" : "Backlog honors empty coverage of the configured tracker",
+  async t => {
+    const issues = Promise.withResolvers();
+    t.after(issues.resolve);
+    const id = "lookingglass-fixture";
+    const source = "huntergdavis/LookingGlassNX";
+    const repository = source + "-tracker";
+    const page = {
+      entries: [], errors: [], nextCursors: {},
+      trackers: [{ tracker: "github", host: "github.com", configured: true }],
+      scopes: [{ projectId: id, tracker: "github", scope: sourceOnly ? source : repository }],
+    };
+    const view = await mountShellList(t, "#projects/" + id, undefined, {
+      extraProjects: [{ id, title: "LookingGlass fixture", backlogRepository: repository }],
+      getWork: tag => tag === "issues.list" ? issues.promise : projectWorkPage(id, "Independent PR"),
+      getScopedPage: () => page,
+    });
+    assert.match(view.text(), /Pull requests.*Independent PR/);
+    issues.resolve(page);
+    await settle();
+    assert.match(view.text(), /Pull requests.*Independent PR/);
+    if (sourceOnly) {
+      assert.doesNotMatch(view.text(), /Issues None open|0 open · 0 closed/);
+      assert.match(view.text(), /Issues Issue tracker coverage unavailable/);
+      assert.match(view.text(), /Open and closed issue totals unavailable/);
+    } else {
+      assert.match(view.text(), /Issues None open/);
+      assert.match(view.text(), /0 open · 0 closed/);
+    }
+  },
+);
 
 test("host status updates every same-root card and rejects out-of-order or foreign-environment replies", async (t) => {
   const first = Promise.withResolvers(), second = Promise.withResolvers(), foreign = Promise.withResolvers();

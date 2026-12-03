@@ -189,7 +189,8 @@ export async function projectWork(id, issuesAvailable = true, get = rpc, publish
           state: "open",
           limit: 25,
         });
-        const missingTrackers = issueList && !page.trackers?.length
+        const missingTrackers = issueList && (!page.trackers?.length ||
+          (backlogRepository && !hasBacklogCoverage(page, id, backlogRepository)))
           ? ["Issue tracker coverage unavailable."]
           : tag === "pullRequests.list" && !page.providers?.length
           ? ["Pull request provider coverage unavailable."] : [];
@@ -213,19 +214,31 @@ export async function projectWork(id, issuesAvailable = true, get = rpc, publish
   );
 }
 
-// Count each scoped issue once and reject partial, foreign or looping pages.
+function hasBacklogCoverage(page, projectId, repository) {
+  const github = (page.trackers || []).filter(tracker => tracker.tracker === "github");
+  if (!github.some(tracker => tracker.configured && tracker.host?.toLowerCase() === "github.com")) return false;
+  const expected = repository.toLowerCase();
+  return page.scopes?.some(scope =>
+    scope.projectId === projectId && scope.tracker === "github" &&
+    scope.scope?.toLowerCase() === expected &&
+    (scope.host ? scope.host.toLowerCase() === "github.com" : github.length === 1)
+  ) ?? false;
+}
+
 function matchesBacklog(entry, repository) {
   const prefix = ("https://github.com/" + repository + "/issues/").toLowerCase();
   const url = typeof entry.url === "string" ? entry.url.toLowerCase() : "";
   return url.startsWith(prefix) && /^[1-9]\d*$/.test(url.slice(prefix.length));
 }
 
+// Count each scoped issue once and reject partial, foreign or looping pages.
 export async function projectIssueTotal(projectId, state, get = rpc, backlogRepository) {
   let cursors;
   const issues = new Set(), seen = new Set();
   do {
     const page = await get("issues.list", { projectId, state, limit: 100, ...(cursors ? { cursors } : {}) });
-    if (page.errors?.length || !page.trackers?.length || page.trackers.some((tracker) => !tracker.configured))
+    if (page.errors?.length || !page.trackers?.length || page.trackers.some((tracker) => !tracker.configured) ||
+      (backlogRepository && !hasBacklogCoverage(page, projectId, backlogRepository)))
       throw new Error("Issue totals unavailable");
     for (const entry of page.entries) {
       if (entry.projectId !== projectId || !entry.url || backlogRepository && !matchesBacklog(entry, backlogRepository))
