@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { createServer } from "node:http";
 import { lstat, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { createGoModelBoundary, decisionsRoute } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
+import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import { qualifyThenRemoveScratch, startQualification, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 
 const inferenceToken = "synthetic-inference-token";
@@ -21,6 +22,23 @@ const spoof = {
   "X-GoModel-Labels": "role:owner",
   "X-LiteLLM-Tags": "role:owner",
 };
+const sampleDay = "2024-03-01";
+const sampleTotals = {
+  total_requests: 1, total_input_tokens: 7, total_output_tokens: 3, total_tokens: 10,
+  uncached_input_tokens: 7, cached_input_tokens: 4, cache_write_input_tokens: 2,
+  total_cost: null, total_billed_cost: null,
+};
+
+function nativeUsage(overrides = {}) {
+  return { status: 200, body: {
+    user_path: scope, budgets: ["private budget"], rate_limits: ["private limit"],
+    usage: { ...sampleTotals, start_date: sampleDay, end_date: sampleDay, total_input_cost: null, ...overrides },
+  } };
+}
+
+function setSampleClock(t) {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(sampleDay + "T00:30:00Z") });
+}
 
 async function fixture(t, overrides = {}) {
   const calls = [];
@@ -91,6 +109,10 @@ test("exact method, path and credential allowlist denies gateway, usage and cros
     ["/usage", "GET", inferenceToken],
     ["/usage", "POST", deskToken],
     ["/usage?user_path=/projects/fixture-beta", "GET", deskToken],
+    ["/usage?days=1", "GET", undefined],
+    ["/usage?days=7", "GET", inferenceToken],
+    ["/usage?days=30", "POST", deskToken],
+    ["/v1/usage?days=1", "GET", deskToken],
     ["/v1/usage", "GET", inferenceToken],
     ["/v1/usage", "GET", deskToken],
     ["/admin/usage/summary", "GET", inferenceToken],
@@ -103,7 +125,20 @@ test("exact method, path and credential allowlist denies gateway, usage and cros
   ]) {
     assert.deepEqual(await call(path, token, { method, headers: spoof }), { status: 403, body: { error: "denied" } });
   }
+  for (const query of ["days=0", "days=2", "days=01", "days=%31", "days=+1", "days=1&days=7",
+    "days=1&", "days=1&start_date=2024-03-01", "days=1&end_date=2024-03-01",
+    "days=1&cache_mode=all", "days=1&user_path=/projects/fixture-beta", "Days=1"]) {
+    assert.deepEqual(await call("/usage?" + query, deskToken), { status: 403, body: { error: "denied" } });
+  }
   assert.deepEqual(calls, []);
+});
+
+test("the private usage dispatcher accepts only the window enumeration", () => {
+  assert.equal(nativeUsagePath(), "/v1/usage");
+  for (const days of [1, 7, 30]) assert.equal(nativeUsagePath(days), `/v1/usage?days=${days}`);
+  for (const input of [0, 2, "1", "1&cache_mode=all", null, [1], { days: 1 }]) {
+    assert.equal(nativeUsagePath(input), undefined);
+  }
 });
 
 test("Desk receives only the fixed-scope projection without relaying caller data", async t => {
@@ -112,6 +147,101 @@ test("Desk receives only the fixed-scope projection without relaying caller data
     status: 200, body: { scope, requests: 1 },
   });
   assert.deepEqual(calls, [{ readUsage: [] }]);
+});
+
+test("Desk windows retain exact UTC dates, additive cache counts and nullable costs", async t => {
+  setSampleClock(t);
+  let monotonic = 100;
+  t.mock.method(performance, "now", () => monotonic);
+  const starts = new Map([[1, sampleDay], [7, "2024-02-24"], [30, "2024-02-01"]]);
+  const reads = [];
+  const { call } = await fixture(t, { readUsage: async (...args) => {
+    reads.push(args);
+    const [days] = args;
+    const costs = days === 30 ? { total_cost: 0, total_billed_cost: 0.042 } : {};
+    return nativeUsage({ start_date: starts.get(days), ...costs });
+  } });
+  for (const [days, start_date] of starts) {
+    const path = `/usage?days=${days}`;
+    const costs = days === 30 ? { total_cost: 0, total_billed_cost: 0.042 } : {};
+    const expected = { status: 200, body: { scope, start_date, end_date: sampleDay, ...sampleTotals, ...costs } };
+    assert.deepEqual(await call(path, deskToken, { headers: spoof }), expected);
+    assert.deepEqual(await call(path, deskToken), expected);
+    assert.equal((await call(path, inferenceToken)).status, 403);
+  }
+  assert.deepEqual(reads, [[1], [7], [30]]);
+  monotonic += 30_000;
+  assert.equal((await call("/usage?days=7", deskToken)).status, 200);
+  assert.deepEqual(reads, [[1], [7], [30], [7]]);
+});
+
+test("a late read from yesterday cannot replace or delete today's scoped cache", async t => {
+  setSampleClock(t);
+  t.mock.timers.setTime(Date.parse(sampleDay + "T23:59:59.999Z"));
+  const firstRead = Promise.withResolvers();
+  const firstStarted = Promise.withResolvers();
+  const nextDay = "2024-03-02";
+  let reads = 0;
+  const { call } = await fixture(t, { readUsage: async () => {
+    if (++reads === 1) {
+      firstStarted.resolve();
+      return firstRead.promise;
+    }
+    return nativeUsage({ start_date: nextDay, end_date: nextDay });
+  } });
+  const read = () => call("/usage?days=1", deskToken);
+  const first = read();
+  await firstStarted.promise;
+  t.mock.timers.tick(1);
+  const today = await read();
+  firstRead.resolve(nativeUsage());
+  assert.equal((await first).body.end_date, sampleDay);
+  assert.equal(today.body.end_date, nextDay);
+  assert.deepEqual(await read(), today);
+  assert.equal(reads, 2);
+});
+
+test("missing or malformed native usage is unavailable and a zero window is valid", async t => {
+  setSampleClock(t);
+  let result;
+  const { call } = await fixture(t, { readUsage: async () => result });
+  for (const invalid of [null, { status: 503, body: nativeUsage().body },
+    { status: 200, body: { user_path: scope, usage: null } },
+    { status: 200, body: { ...nativeUsage().body, user_path: "/projects/fixture-beta" } },
+    nativeUsage({ start_date: "2024-02-29" }),
+    nativeUsage({ start_date: "2024-02-29", end_date: "2024-02-29" }),
+    nativeUsage({ end_date: sampleDay + "T00:00:00Z" }),
+    nativeUsage({ total_requests: undefined }), nativeUsage({ total_output_tokens: "3" }),
+    nativeUsage({ cached_input_tokens: -1 }), nativeUsage({ total_tokens: 1e20 }),
+    nativeUsage({ total_cost: undefined }), nativeUsage({ total_billed_cost: "0" }),
+  ]) {
+    result = invalid;
+    assert.deepEqual(await call("/usage?days=1", deskToken), { status: 502, body: { error: "usage unavailable" } });
+  }
+  const zeros = {
+    total_requests: 0, total_input_tokens: 0, total_output_tokens: 0, total_tokens: 0,
+    uncached_input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0,
+  };
+  result = nativeUsage(zeros);
+  assert.deepEqual(await call("/usage?days=1", deskToken), {
+    status: 200, body: { scope, start_date: sampleDay, end_date: sampleDay, ...sampleTotals, ...zeros },
+  });
+});
+
+test("a delayed private usage read fails closed and a late reply cannot satisfy a new request", async t => {
+  setSampleClock(t);
+  const messages = [];
+  const channel = Object.assign(new EventEmitter(), { connected: true, send: message => messages.push(message) });
+  const peer = createQualificationPeer(channel, undefined, undefined, 10_000);
+  const { call } = await fixture(t, { readUsage: days => peer.call("usage", days, 25) });
+  assert.deepEqual(await call("/usage?days=1", deskToken), { status: 502, body: { error: "usage unavailable" } });
+  const [delayed] = messages;
+  assert.deepEqual(delayed, { type: "call", id: 1, op: "usage", input: 1 });
+  channel.emit("message", { type: "reply", id: delayed.id, result: nativeUsage({ total_requests: 42 }) });
+  channel.send = message => queueMicrotask(() => {
+    channel.emit("message", { type: "reply", id: message.id, result: nativeUsage() });
+  });
+  assert.equal((await call("/usage?days=1", deskToken)).body.total_requests, 1);
 });
 
 test("a mismatched backend scope or failure is withheld", async t => {
@@ -289,6 +419,7 @@ test("Decisions allows only the distinct token and one text predicate under trus
     assert.equal((await post(path, token, body)).status, 403);
   }
   assert.equal((await call("/usage", token)).status, 403);
+  assert.equal((await call("/usage?days=30", token)).status, 403);
   for (const invalid of [
     { ...body, model: "opencode-decisions/gpt-6-luna-decision" },
     { ...body, input: [{ type: "input_image" }] },

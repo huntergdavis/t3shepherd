@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { createGoModelBoundary, decisionsRoute } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
 import { GOMODEL_URL, normalizeSlug, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 import { createSystemOneEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { bootstrapDecisionKeys } from "./gomodel-bootstrap-keys.mjs";
@@ -21,6 +21,7 @@ const publicPort = Number(new URL(GOMODEL_URL).port);
 const restrictedEnv = { PATH: "/usr/bin:/bin" };
 const failure = () => new Error("GoModel production guard refused");
 const graceMs = 7000;
+const usageDeadlineMs = 5000;
 class UnconfirmedTeardown extends Error {}
 const key = /^[A-Za-z0-9_-]{24,128}$/;
 
@@ -139,7 +140,10 @@ async function runWorker(state, binary, project) {
       return { ...result, observation: smoke };
     }
     if (keys && operation === "decide") return gateway(decisionsRoute, keys.decision, input, 36_000);
-    if (keys && operation === "usage") return gateway("/v1/usage", keys.desk);
+    if (keys && operation === "usage") {
+      const path = nativeUsagePath(input);
+      if (path) return gateway(path, keys.desk);
+    }
     return { status: 403, body: null };
   }, undefined, 38_000);
   const adapter = createServer({ requestTimeout: 10_000 }, (req, res) => {
@@ -241,7 +245,7 @@ export async function startProduction({ binary, state, credentials, port = publi
     if ((await Promise.race([ready, exited]))[0]?.type !== "ready") throw failure();
     handler = createGoModelBoundary({
       attribution: { project: credentials.project }, deskProject: credentials.project, deskToken: credentials.desk,
-      readUsage: () => peer.call("usage"),
+      readUsage: days => peer.call("usage", days, days === undefined ? undefined : usageDeadlineMs),
       decision: { token: credentials.decision,
         invoke: async input => {
           const result = await peer.call(smokeOutcome ? "smoke-decide" : "decide", input);
