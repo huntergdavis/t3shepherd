@@ -44,7 +44,7 @@ Record the thread's direct model selection with its direct profile. For bypass o
 
 The listener accepts only the attributed Chat Completions POST, derives billing stamps from the registered Pilot Pi lane, and validates a JSON upload of up to 1 MiB against the model list before forwarding. It streams the gateway response and propagates disconnects. Catalog, Responses, usage and admin requests are denied. Supply the ingress bearer only to the staged Pi launch. For bypass, select the saved direct profile and model before spawn. [#201](https://github.com/huntergdavis/t3shepherd/issues/201) tracks live launcher integration and qualification.
 
-**Cold startup gate.** The shim resolves and pins its Pi route before opening the listener. Resolution requires exactly one current running `pilot-pi` lane for the configured work directory, Pi driver and environment-scoped role binding. A registered idle thread resolves to an unassigned role. The routed Pi profile needs the listener's URL before its process starts. The stock T3 rehearsal pinned the route during a disposable direct turn and confirmed a fresh listener could not bind before that turn or after it completed. A cold start still needs a qualified sequence that observes the exact running lane and binds the shim before the first routed Pi request. [Pi route resolution](../lib/gomodel-pi-route.mjs) · [Current-run and registry lookup](../lib/t3-attribution-resolver.mjs) · [Listener startup](../lib/gomodel-attribution-shim.mjs)
+**Cold startup gate.** The shim resolves and pins its Pi route before opening the listener. Resolution requires exactly one current running `pilot-pi` lane for the configured working directory, Pi driver and environment-scoped role binding. In the offline replay, the staged Pi extension advertises the explicit model IDs during discovery and waits at the first inference call. The fixture checks the request against the stock T3 run projection and the registered lane by exact identity and working directory. It opens the existing shim and atomically publishes its scoped loopback URL for that request, thread, run and environment. Pi checks the receipt before starting its stock Chat Completions stream. [Pi route resolution](../lib/gomodel-pi-route.mjs) · [Current-run and registry lookup](../lib/t3-attribution-resolver.mjs) · [Cold-start fixture](../test/fixtures/gomodel-pi-cold-start.mjs)
 
 ### Reproduce the native Pi probe
 
@@ -63,6 +63,49 @@ env -i PATH=/usr/bin:/bin TMPDIR="$(realpath ../tmp)" PI_FIXTURE_PACKAGE="$(real
     exec node --test --test-concurrency=2 test/fixtures/gomodel-pi-discovery.mjs
   '
 ```
+
+### Replay the stock Pi cold start and bypass offline
+
+Use Linux x86-64 with Node 22.19 or later, `unshare`, `ip` and `bwrap`. Put an exact t3shepherd checkout or archive at `/home/hunter/workspace/t3shepherd-scratch/<lane>-<pin>/checkout`. Stage the two stock release archives in the sibling `upstream` directory. Stage Pi's prepared dependency tree at `upstream/node_modules`, including Pi AI 1.4.0. Use the tree from an earlier isolated replay or prepare it in scratch with `npm install --offline --ignore-scripts` from a populated cache. [T3 nightly release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261203.5664) · [Pi package archive](https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz)
+
+```sh
+set -eu
+umask 077
+checkout=$(pwd -P)
+scratch=$(dirname "$checkout")
+upstream="$scratch/upstream"
+pi_package="$upstream/node_modules/@earendil-works/pi-coding-agent"
+test -f "$upstream/node_modules/@earendil-works/pi-ai/package.json"
+mkdir -p "$upstream/t3" "$pi_package" "$scratch-tmp"
+(
+  cd "$upstream"
+  sha256sum -c <<'SUMS'
+2e0bd3d5528544d988bacb176ccd6571477e0b94dd2286ddb2dc88b5a8dd96ec  t3-0.1.14-nightly.20261203.5664-linux-x64.tar.gz
+d155c16ef6fa00960fbf58b2911536e80b05f33700e0b14fbd08967ede0c7428  pi-coding-agent-1.4.0.tgz
+SUMS
+  tar -xzf t3-0.1.14-nightly.20261203.5664-linux-x64.tar.gz --strip-components=1 -C t3
+  tar -xzf pi-coding-agent-1.4.0.tgz --strip-components=1 -C "$pi_package"
+)
+```
+
+From the same checkout, run the focused native fixture under the shared Slot A lock. The sandbox mounts the checkout and stock tools read-only and uses a disposable home and a private loopback network. The replay uses synthetic bearers and a synthetic Chat Completions upstream.
+
+```sh
+flock -w 45 /home/hunter/workspace/t3shepherd-scratch/review258-259-slot-a.lock \
+  env -i PATH=/usr/bin:/bin CHECKOUT="$checkout" UPSTREAM="$upstream" TMPDIR="$scratch-tmp" \
+  unshare --user --map-root-user --net --pid --fork --mount-proc sh -eu -c '
+    ip link set lo up
+    exec bwrap --unshare-ipc --die-with-parent \
+      --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+      --proc /proc --dev /dev --dir /run --dir /etc \
+      --ro-bind "$CHECKOUT" /replay --ro-bind "$UPSTREAM" /stock --bind "$TMPDIR" /scratch \
+      --setenv HOME /scratch --setenv TMPDIR /scratch --setenv PI_FIXTURE_T3 /stock/t3/t3 \
+      --setenv PI_FIXTURE_PACKAGE /stock/node_modules/@earendil-works/pi-coding-agent \
+      --chdir /replay node --test --test-concurrency=2 test/fixtures/gomodel-pi-cold-start.mjs
+  '
+```
+
+Record the t3shepherd SHA, release archive checksums and TAP. The replay checks idle and settled admission refusal, discovery with zero provider requests, one stamped upstream request and a completed first routed turn, and a failed wrong-environment turn with the stale receipt and zero additional requests. A fresh bypass launch starts from the saved inherited profile and completes a direct turn with the saved model while the old shim is still listening. Live launcher integration and qualification remain open. [#201](https://github.com/huntergdavis/t3shepherd/issues/201)
 
 ### Pilot Pi preflight and rollback evidence
 
