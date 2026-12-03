@@ -27,6 +27,9 @@ const streamType = "text/event-stream";
 const maxCanaryIngressBytes = 128 * 1024;
 const privateFile = { flag: "wx", mode: 0o600 };
 const isHttpStatus = code => Number.isInteger(code) && code >= 100 && code <= 599;
+const contentTypeFieldCounts = ["missing", "single", "multiple"];
+const contentTypeBases = ["sse", "other"];
+const contentTypeSyntaxOutcomes = ["valid", "malformed"];
 const firstFrameOutcomes = ["accepted", "missing", "refused"];
 const adapterOutcomes = ["http_200", "http_403", "http_502", "transport_close"];
 
@@ -60,6 +63,8 @@ export async function runCodexCanary({
     event: "codex-canary", result: "startup_failed", destination,
     model: canary.selectedModel, scope: canary.userPath, epoch: null, appliedAt: null,
     isolatedWorker: false, placeholderOnly: false, admitted: 0, attempts: 0, tls: false, upstreamStatus: null,
+    upstreamContentTypeFields: "not_checked", upstreamContentTypeBase: "not_checked",
+    upstreamContentTypeSyntax: "not_checked",
     upstreamMedia: "not_checked", upstreamFirstFrame: "not_checked", adapterOutcome: "not_observed",
     ingressStatus: null, gatewayStatus: null, adapterCalls: null, adapterMatches: null,
     firstDeltaMs: null, completedMs: null, doneEvents: 0, cleanEof: false,
@@ -96,6 +101,9 @@ export async function runCodexCanary({
         if (phase === "transport") receipt.attempts++;
         if (phase === "tls_connected") receipt.tls = true;
         if (phase === "http_status" && isHttpStatus(value)) receipt.upstreamStatus = value;
+        if (phase === "content_type_fields" && contentTypeFieldCounts.includes(value)) receipt.upstreamContentTypeFields = value;
+        if (phase === "content_type_base" && contentTypeBases.includes(value)) receipt.upstreamContentTypeBase = value;
+        if (phase === "content_type_syntax" && contentTypeSyntaxOutcomes.includes(value)) receipt.upstreamContentTypeSyntax = value;
         if (phase === "response_headers") receipt.upstreamMedia = "refused";
         if (phase === "response_body") receipt.upstreamMedia = "accepted";
         if (phase === "first_frame" && firstFrameOutcomes.includes(value)) receipt.upstreamFirstFrame = value;

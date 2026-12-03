@@ -453,6 +453,12 @@ test("one-shot monitor refuses bad input and fences a lost apply acknowledgement
 
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
 
+function assertContentTypeReceipt(receipt, expected) {
+  assert.deepEqual([
+    receipt.upstreamContentTypeFields, receipt.upstreamContentTypeBase, receipt.upstreamContentTypeSyntax,
+  ], expected);
+}
+
 test("canary slot binds the fixed public origin and requires an owned private auth file before local apply", async () => {
   const dir = await mkdtemp(join(tmpdir(), "canary-protected-"));
   await qualifyThenRemoveScratch(dir, async () => {
@@ -534,6 +540,7 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
           throw new Error("Canary did not start");
         }
         assert.equal(started.upstreamMedia, "not_checked");
+        assertContentTypeReceipt(started, ["not_checked", "not_checked", "not_checked"]);
         assert.equal(started.upstreamFirstFrame, "not_checked");
         assert.equal(started.adapterOutcome, "not_observed");
         const { port } = started;
@@ -579,6 +586,7 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assert.equal(outcome.admitted, 1);
         assert.equal(outcome.attempts, 1);
         assert.equal(outcome.upstreamMedia, "accepted");
+        assertContentTypeReceipt(outcome, ["single", "sse", "valid"]);
         assert.equal(outcome.upstreamFirstFrame, "accepted");
         assert.equal(outcome.adapterOutcome, "http_200");
         assert.deepEqual(outcome.nativeUsage, { requests: 1, input_tokens: 7, output_tokens: 3, total_tokens: 10 });
@@ -613,9 +621,20 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
       const credential = bearer(relayAccount);
       const headerMarker = "fixture-private-header";
       const bodyMarker = "fixture-private-body";
+      const refusedBody = JSON.stringify({ credential, account: relayAccount, bodyMarker });
+      const mediaRefusals = [
+        ["missing media field", null, ["missing", "not_checked", "not_checked"]],
+        ["multiple media fields", ["text/event-stream", "application/" + headerMarker],
+          ["multiple", "not_checked", "not_checked"]],
+        ["single non-SSE media", "application/" + headerMarker + "; charset=utf-8", ["single", "other", "valid"]],
+        ["single SSE media with malformed parameters", 'Text/Event-Stream; note="' + headerMarker,
+          ["single", "sse", "malformed"]],
+        ["single malformed base media", headerMarker, ["single", "not_checked", "malformed"]],
+      ].map(([name, type, contentType]) => ({
+        name, type, contentType, body: refusedBody, media: "refused", first: "not_checked", adapter: "http_502",
+      }));
       const scenarios = [
-        { name: "wrong media", type: "application/json; hint=" + headerMarker,
-          body: JSON.stringify({ credential, bodyMarker }), media: "refused", first: "not_checked", adapter: "http_502" },
+        ...mediaRefusals,
         { name: "empty stream", body: "", media: "accepted", first: "missing", adapter: "http_200" },
         { name: "truncated first frame", body: 'data: {"label":"' + bodyMarker + '"}\n',
           media: "accepted", first: "refused", adapter: "transport_close" },
@@ -625,7 +644,8 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
           body: sse("error", { error: { code: "fixture_error", message: bodyMarker } }),
           media: "accepted", first: "accepted", adapter: "http_200" },
       ];
-      for (const { name, type = "text/event-stream", body, media, first, adapter } of scenarios) {
+      for (const { name, type = "text/event-stream", contentType = ["single", "sse", "valid"],
+        body, media, first, adapter } of scenarios) {
         await t.test(name, async () => {
           const state = await mkdtemp(join(root, "case-"));
           const authFile = join(state, "synthetic-auth.json");
@@ -634,7 +654,9 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
           const upstream = await listen(tls, async (req, res) => {
             calls++;
             exactWire = upstreamHeadersMatch(req, credential) && isDeepStrictEqual(await readFixtureJson(req), canaryRequest());
-            res.writeHead(200, { "Content-Type": type, "X-Fixture-Private": headerMarker }).end(body);
+            const headers = { "X-Fixture-Private": headerMarker };
+            if (type !== null) headers["Content-Type"] = type;
+            res.writeHead(200, headers).end(body);
           });
           const ready = Promise.withResolvers(), abort = new AbortController();
           const run = runCodexCanary({
@@ -668,6 +690,7 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
             assert.equal(outcome.workerExit, "clean");
             assert.deepEqual([outcome.upstreamMedia, outcome.upstreamFirstFrame, outcome.adapterOutcome],
               [media, first, adapter]);
+            assertContentTypeReceipt(outcome, contentType);
           } finally {
             abort.abort();
             await run;
