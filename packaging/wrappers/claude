@@ -1,0 +1,50 @@
+#!/usr/bin/env node
+import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { constants } from "node:os";
+import { isAbsolute } from "node:path";
+import { isBearerToken, resolveClaudeRoute } from "../../lib/gomodel-claude-route.mjs";
+import { resolveGoModelUrls } from "../../lib/gomodel-contract.mjs";
+
+async function routedEnvironment(env) {
+  const {
+    SHIM_URL, T3SHEPHERD_CLAUDE_SHIM_TOKEN: token, T3SHEPHERD_CLAUDE_STATE_DB: stateDbPath,
+    T3SHEPHERD_CLAUDE_REGISTRY_DB: registryDbPath, T3SHEPHERD_CLAUDE_ENVIRONMENT_ID: environmentId,
+  } = env;
+  if (!SHIM_URL || !isBearerToken(token)) throw new TypeError("Explicit Claude shim configuration is required");
+  const { shimUrl } = resolveGoModelUrls({ SHIM_URL });
+  const { basePath } = await resolveClaudeRoute({ stateDbPath, registryDbPath, environmentId }, process.cwd());
+
+  const childEnv = { ...env, ANTHROPIC_BASE_URL: shimUrl + basePath, ANTHROPIC_AUTH_TOKEN: token };
+  for (const name of ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "GOMODEL_MASTER_KEY", "T3SHEPHERD_CLAUDE_SHIM_TOKEN"]) {
+    delete childEnv[name];
+  }
+  return childEnv;
+}
+
+function fail() {
+  process.stderr.write("Claude wrapper could not start the configured executable or synthetic shim route.\n");
+  process.exitCode = 1;
+}
+
+try {
+  const binary = process.env.T3SHEPHERD_CLAUDE_BIN ?? "";
+  if (!isAbsolute(binary) || realpathSync(binary) === realpathSync(process.argv[1])) {
+    throw new TypeError("A separate absolute Claude executable is required");
+  }
+  const env = process.env.T3SHEPHERD_BYPASS_GOMODEL === "1" ? process.env : await routedEnvironment(process.env);
+  const child = spawn(binary, process.argv.slice(2), { env, stdio: "inherit" });
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    const forward = () => child.kill(signal);
+    process.on(signal, forward);
+    child.once("exit", () => process.off(signal, forward));
+    child.once("error", () => process.off(signal, forward));
+  }
+  child.once("error", fail);
+  child.once("exit", (code, signal) => {
+    process.exitCode = code ?? 128 + constants.signals[signal];
+    if (signal) process.kill(process.pid, signal);
+  });
+} catch {
+  fail();
+}
