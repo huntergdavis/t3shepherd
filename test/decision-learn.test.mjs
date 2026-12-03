@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   exportDecisionOutcomes, projectDecisionCalibrationEvidence, projectKevOutcomeFixtures, summarizeDecisionCalibration,
   summarizeDecisionRuleCandidate,
@@ -22,6 +24,7 @@ const completed = {
 };
 const validLine = '{"schema_version":1,"source":"fallback","confidence":0,"outcome_ok":false,"action_matches_outcome":true}\n';
 const kevRevision = "6b719c3c3f367295f6ef336f4f751cf5ff970abc";
+const kevCli = fileURLToPath(new URL("../scripts/decision-learn.mjs", import.meta.url));
 const decode = jsonl => jsonl.trimEnd().split("\n").map(line => JSON.parse(line));
 const insufficient = sampleCount => ({
   sample_count: sampleCount,
@@ -213,6 +216,104 @@ test("bounds the Kev fixture export and refuses an empty training file", () => {
   assert.throws(() => projectKevOutcomeFixtures("界".repeat(6_000), kevRevision), /at most 16 KiB/);
   assert.throws(() => projectKevOutcomeFixtures(validLine.trimEnd(), kevRevision), /LF-terminated/);
   assert.throws(() => projectKevOutcomeFixtures("", kevRevision), /at least one decision outcome/);
+});
+
+function kevCliDirectory(t) {
+  const directory = mkdtempSync(join(tmpdir(), "decision-learn-cli-"));
+  t.after(() => rmSync(directory, { force: true, recursive: true }));
+  return directory;
+}
+
+function runKevCli(directory, input, args, nodeArgs = []) {
+  const result = spawnSync(process.execPath, [...nodeArgs, kevCli, "export-kev", ...args], {
+    cwd: directory,
+    input,
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  assert.equal(result.stdout, "");
+  return result;
+}
+
+test("exports 100 bounded redacted lines through the CLI in the pinned Kev format", t => {
+  const directory = kevCliDirectory(t);
+  const input = validLine.repeat(100);
+  const result = runKevCli(directory, input, ["--out", "kev.jsonl"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stderr, "");
+  assert.deepEqual(readdirSync(directory), ["kev.jsonl"]);
+  const path = join(directory, "kev.jsonl");
+  assert.equal(statSync(path).mode & 0o777, 0o600);
+  assert.equal(readFileSync(path, "utf8"), projectKevOutcomeFixtures(input, kevRevision));
+});
+
+test("refuses to select a workflow or ledger through the offline CLI", t => {
+  const directory = kevCliDirectory(t);
+  for (const option of ["--workflow", "--ledger"]) {
+    const result = runKevCli(directory, validLine, [option, "fixture-private", "--out", "kev.jsonl"]);
+    assert.equal(result.status, 2);
+    assert.equal(result.stderr,
+      "Run node scripts/decision-learn.mjs export-kev --out <new-kev.jsonl> < redacted-v1.jsonl\n");
+  }
+  assert.deepEqual(readdirSync(directory), []);
+});
+
+test("refuses noncanonical or oversized stdin without publishing a partial export", t => {
+  const directory = kevCliDirectory(t);
+  const invalidInputs = [
+    ["empty", ""],
+    ["missing final LF", validLine.trimEnd()],
+    ["unredacted second line", validLine + validLine.replace("}\n", ',"state":"fixture-private-state"}\n')],
+    ["UTF-8 BOM", "\uFEFF" + validLine],
+    ["invalid UTF-8", Buffer.concat([Buffer.from(validLine), Buffer.from([0xff, 0x0a])])],
+    ["SQLite header", "SQLite format 3\0"],
+    ["too many records", validLine.repeat(101)],
+    ["too many bytes", validLine + "界".repeat(6_000) + "\n"],
+  ];
+  for (const [description, input] of invalidInputs) {
+    const result = runKevCli(directory, input, ["--out", "kev.jsonl"]);
+    assert.equal(result.status, 1, description);
+    assert.equal(result.stderr, "Expected 1–100 canonical redacted v1 JSONL records on stdin, up to 16 KiB.\n");
+    assert.deepEqual(readdirSync(directory), [], description);
+  }
+});
+
+test("leaves existing outputs and symlinks intact and cleans up a failed publication", t => {
+  const directory = kevCliDirectory(t);
+  const existing = join(directory, "existing.jsonl");
+  const symlink = join(directory, "link.jsonl");
+  writeFileSync(existing, "prior contents");
+  symlinkSync("missing-target.jsonl", symlink);
+
+  for (const output of ["existing.jsonl", "link.jsonl", "missing-parent/kev.jsonl"]) {
+    const result = runKevCli(directory, validLine, ["--out", output]);
+    assert.equal(result.status, 1);
+    assert.equal(result.stderr, "Could not publish the Kev export to a new file.\n");
+  }
+  assert.equal(readFileSync(existing, "utf8"), "prior contents");
+  assert.equal(readlinkSync(symlink), "missing-target.jsonl");
+  assert.deepEqual(readdirSync(directory).sort(), ["existing.jsonl", "link.jsonl"]);
+});
+
+test("removes staged bytes when a Kev file write fails partway through", t => {
+  const directory = kevCliDirectory(t);
+  writeFileSync(join(directory, "fail-write.mjs"), `
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const { writeFile } = fs;
+    fs.writeFile = async (path, contents, options) => {
+      await writeFile(path, contents.slice(0, 10), options);
+      throw new Error("fixture-private-write-error");
+    };
+    syncBuiltinESMExports();
+  `);
+
+  const result = runKevCli(directory, validLine, ["--out", "kev.jsonl"], ["--import", "./fail-write.mjs"]);
+  assert.equal(result.status, 1);
+  assert.equal(result.stderr, "Could not publish the Kev export to a new file.\n");
+  assert.deepEqual(readdirSync(directory), ["fail-write.mjs"]);
 });
 
 test("scores action agreement and Brier error using only GoModel confidence", () => {
