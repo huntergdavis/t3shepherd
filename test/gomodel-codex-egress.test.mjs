@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, readlink, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, open, readFile, readdir, readlink, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createFixtureCodexEgress } from "../lib/gomodel-egress-relay.mjs";
 import { createFixtureCodexRelaySlot, relayAcknowledgementFilename } from "../lib/gomodel-codex-relay-slot.mjs";
+import { createFixtureCodexRelaySync, statusFilename } from "../lib/gomodel-codex-sync.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import {
   qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
@@ -32,6 +33,18 @@ const bearer = (account, exp = Math.floor(Date.now() / 1000) + 3600) => [
 ].join(".");
 const sse = (type, fields) => "event: " + type + "\r\ndata: " +
   JSON.stringify({ type, ...fields }).replace('"type":', '"type": ') + "\r\n\r\n";
+
+function writeSyntheticAuth(path, token) {
+  return writeFile(path, JSON.stringify({ tokens: { access_token: token } }), { mode: 0o600 });
+}
+
+async function checkStatusFile(dir, expected, secrets = []) {
+  const path = join(dir, statusFilename);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  const text = await readFile(path, "utf8");
+  assert.equal(secrets.every(secret => !text.includes(secret)), true, "monitor status omits credential material");
+  assert.equal(isDeepStrictEqual(JSON.parse(text), expected), true, "persisted monitor status");
+}
 
 async function certificate(dir, name) {
   const crt = join(dir, name + ".crt"), key = join(dir, name + ".key");
@@ -288,6 +301,123 @@ test("private relay slot fences concurrent owners, interrupted saves and stale r
   });
 });
 
+test("one-shot monitor refuses bad input and fences a lost apply acknowledgement until a new relay epoch", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-monitor-"));
+  await qualifyThenRemoveScratch(dir, async () => {
+    const tls = await certificate(dir, hostname);
+    const authFile = join(dir, "synthetic-auth.json");
+    const acknowledgementDir = join(dir, "slot");
+    await mkdir(acknowledgementDir, { mode: 0o700 });
+    const monitor = { authFile, statusDir: dir };
+    const journal = join(acknowledgementDir, relayAcknowledgementFilename);
+    const lease = join(acknowledgementDir, ".codex-relay-owner");
+    const first = bearer(relayAccount), second = bearer(rotatedAccount);
+    const secrets = [first, second, relayAccount, rotatedAccount];
+    const secondDigest = createHash("sha256").update(second).digest("hex");
+    const privateMaterial = [...secrets, createHash("sha256").update(first).digest("hex"), secondDigest];
+    const noSlot = { message: "Relay slot unavailable" };
+    const input = { body: { model, input: [], stream: true, store: false } };
+    let clock = Date.now();
+    let calls = 0;
+    const upstream = await listen(tls, async (_req, res) => {
+      calls++;
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).end("data: [DONE]\n\n");
+    });
+    const options = { config, acknowledgementDir, relay: randomUUID(), state: randomUUID(),
+      port: upstream.address().port, ca: tls.cert, now: () => clock };
+    let slot;
+    try {
+      await assert.rejects(createFixtureCodexRelaySlot({ ...options, monitor: { statusDir: dir } }), noSlot);
+      slot = await createFixtureCodexRelaySlot({ ...options, monitor });
+      const deniedStatus = async (status, error) => {
+        assert.equal(status.status, "error");
+        assert.equal(status.error === error && status.lastSyncedAt === null, true, "sanitized refusal");
+        await checkStatusFile(dir, status, privateMaterial);
+      };
+      await deniedStatus(await slot.sync(), "auth_unreadable");
+      await writeFile(authFile, "{" + first, { mode: 0o600 });
+      await deniedStatus(await slot.sync({ force: true }), "invalid_auth");
+      await writeSyntheticAuth(authFile, first);
+      await chmod(authFile, 0o640);
+      await deniedStatus(await slot.sync(), "auth_unreadable");
+      await chmod(authFile, 0o600);
+      await writeSyntheticAuth(authFile, bearer(relayAccount, 1));
+      const expired = await slot.sync({ force: true });
+      assert.equal(expired.status === "expired" && expired.lastSyncedAt === null, true, "expired input refused");
+      await checkStatusFile(dir, expired, privateMaterial);
+      await writeSyntheticAuth(authFile, bearer(undefined));
+      await deniedStatus(await slot.sync(), "invalid_token");
+      await writeSyntheticAuth(authFile, first);
+      await deniedStatus(await slot.sync({ scope: { ...slot.scope, relay: randomUUID() }, force: true }), "denied");
+      await assert.rejects(stat(journal), { code: "ENOENT" });
+      await assert.rejects(slot.forward(input), noSlot);
+      await slot.close();
+
+      slot = await createFixtureCodexRelaySlot(options);
+      const previousScope = slot.scope;
+      let dropReply = false, published = false;
+      // Lose the actual reply after the real slot has committed and published.
+      const faultedSlot = {
+        ...slot,
+        async rotate(...args) {
+          const reply = await slot.rotate(...args);
+          if (!dropReply) return reply;
+          published = isDeepStrictEqual(reply, { status: 200, result: "applied" });
+          throw new Error(second + rotatedAccount);
+        },
+      };
+      const sync = createFixtureCodexRelaySync({ slot: faultedSlot, ...monitor, now: options.now });
+      const firstTime = new Date(clock).toISOString();
+      const confirmed = await sync();
+      assert.equal(confirmed.lastSyncedAt, firstTime);
+      const initialRequest = await slot.forward(input);
+      for await (const _ of initialRequest.body) {}
+      await initialRequest.closed;
+      assert.equal(calls, 1, "confirmed apply admits the request");
+      clock += 1000;
+      await writeSyntheticAuth(authFile, second);
+      dropReply = true;
+      const unconfirmed = await sync();
+      assert.equal(published, true, "the slot applied before the acknowledgement was lost");
+      assert.equal(unconfirmed.status === "error" && unconfirmed.error === "save_unconfirmed" &&
+        unconfirmed.lastSyncedAt === firstTime, true, "unknown outcome does not advance lastSyncedAt");
+      await checkStatusFile(dir, unconfirmed, privateMaterial);
+      const savedText = await readFile(journal, "utf8");
+      assert.equal(secrets.every(secret => !savedText.includes(secret)), true, "journal omits raw credentials");
+      const saved = JSON.parse(savedText);
+      assert.equal(saved.status === "saved" && saved.digest === secondDigest && saved.epoch === previousScope.epoch, true);
+      dropReply = false;
+      const refused = await sync({ force: true });
+      assert.equal(refused.error === "reconciliation_required" && refused.lastSyncedAt === firstTime, true);
+      await checkStatusFile(dir, refused, privateMaterial);
+      await assert.rejects(slot.forward(input), noSlot);
+      await slot.close();
+
+      slot = await createFixtureCodexRelaySlot({ ...options, monitor });
+      await assert.rejects(slot.forward(input), noSlot);
+      await deniedStatus(await slot.sync({ scope: previousScope }), "denied");
+      clock += 1000;
+      const reopened = await slot.sync();
+      assert.equal(reopened.status === "expiring_soon" && reopened.lastSyncedAt === new Date(clock).toISOString(), true);
+      await checkStatusFile(dir, reopened, privateMaterial);
+      const savedAgain = await readFile(journal, "utf8");
+      assert.equal(JSON.parse(savedAgain).epoch === slot.scope.epoch && slot.scope.epoch !== previousScope.epoch, true);
+      await slot.close();
+
+      // Leave the same sentinel as an abruptly exited supervisor.
+      await writeFile(lease, "", { flag: "wx", mode: 0o600 });
+      await assert.rejects(createFixtureCodexRelaySlot({ ...options, monitor }), noSlot);
+      assert.equal((await stat(lease)).isFile(), true);
+      assert.equal(await readFile(journal, "utf8") === savedAgain, true, "abandoned lease leaves journal untouched");
+      await checkStatusFile(dir, reopened, privateMaterial);
+      assert.equal(calls, 1, "the refused requests never reached the loopback upstream");
+    } finally {
+      await close(upstream);
+      await slot?.close();
+    }
+  });
+});
+
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
 test("pinned GoModel ChatGPT Responses through the private adapter and fixed HTTPS relay",
   { skip: !binary, timeout: 50_000 }, async t => {
@@ -326,7 +456,7 @@ async function qualify(dir, binary) {
       usage: { input_tokens: 7, output_tokens: 3, total_tokens: 10 } } });
   const gates = { incremental: Promise.withResolvers(), echo: Promise.withResolvers() };
   const closed = { cancel: Promise.withResolvers(), idle: Promise.withResolvers() };
-  const scenarios = ["buffered", "incremental", "http-error", "redirect", "wrong-type",
+  const scenarios = ["buffered", "incremental", "after-rotation", "http-error", "redirect", "wrong-type",
     "oversized-frame", "over-budget", "truncated", "echo", "cancel", "idle"];
   const calls = [];
   let badRequests = 0, echoed = false, idleTimeouts = 0;
@@ -339,8 +469,9 @@ async function qualify(dir, binary) {
       input: [{ type: "message", role: "user", content: [{ type: "input_text", text: scenario }] }],
       ...(withSession && { prompt_cache_key: "fixture-cache" }),
     };
-    const key = withSession ? credential : rotated;
-    const account = withSession ? relayAccount : rotatedAccount;
+    const beforeRotation = withSession || scenario === "incremental";
+    const key = beforeRotation ? credential : rotated;
+    const account = beforeRotation ? relayAccount : rotatedAccount;
     if (!scenarios.includes(scenario) || !upstreamHeadersMatch(req, key, account) || !isDeepStrictEqual(body, expected) ||
         req.headers["session-id"] !== (withSession ? scopedSession : undefined) ||
         req.headers["idempotency-key"] || !redacted(JSON.stringify(body))) {
@@ -374,22 +505,51 @@ async function qualify(dir, binary) {
       echoed = true;
       return res.end(reflected.slice(split) + complete);
     }
-    return res.end((scenario === "buffered" ? created : "") + complete);
+    return res.end((scenario === "buffered" || scenario === "after-rotation" ? created : "") + complete);
   });
 
+  const acknowledgementDir = join(dir, "relay-operator");
+  const journal = join(acknowledgementDir, relayAcknowledgementFilename);
+  const authFile = join(acknowledgementDir, "synthetic-auth.json");
+  const gatewayDir = join(dir, "gateway");
+  let clock = Date.now();
   let child, slot, exercised = false;
   try {
-    const acknowledgementDir = join(dir, "relay-operator");
     await mkdir(acknowledgementDir, { mode: 0o700 });
+    await mkdir(gatewayDir, { mode: 0o700 });
+    await writeSyntheticAuth(authFile, credential);
     slot = await createFixtureCodexRelaySlot({
       config, acknowledgementDir, relay: randomUUID(), state: randomUUID(),
       port: upstream.address().port, ca: tls.cert, idleMs: 2200, onIdle: () => idleTimeouts++,
+      monitor: { authFile, statusDir: acknowledgementDir }, now: () => clock,
     });
-    assert.equal(isDeepStrictEqual(await slot.rotate(slot.scope, credential),
-      { status: 200, result: "applied" }), true, "first relay snapshot");
+    const applying = slot.sync();
+    await assert.rejects(slot.sync({ force: true }), { message: "Relay slot unavailable" });
+    await assert.rejects(slot.close(), { message: "Relay slot unavailable" });
+    const first = await applying;
+    assert.equal(first.status === "expiring_soon" && first.lastSyncedAt === new Date(clock).toISOString(), true,
+      "first monitor run publishes the relay snapshot");
+    await checkStatusFile(acknowledgementDir, first);
+
+    const saved = await open(journal, "r");
+    try {
+      const { ino } = await saved.stat();
+      clock += 1000;
+      const unchanged = await slot.sync();
+      assert.equal(isDeepStrictEqual(unchanged, first) && (await stat(journal)).ino === ino, true,
+        "same epoch and digest skip the journal write and keep the confirmed time");
+      const forced = await slot.sync({ force: true });
+      assert.equal(forced.status === "expiring_soon" && forced.lastSyncedAt === new Date(clock).toISOString() &&
+        (await stat(journal)).ino !== ino, true, "force commits again and advances the confirmed time");
+      await checkStatusFile(acknowledgementDir, forced);
+    } finally {
+      await saved.close();
+    }
+
     const worker = fileURLToPath(new URL("./fixtures/gomodel-codex-egress-worker.mjs", import.meta.url));
-    child = startQualification(["--fork", process.execPath, worker, dir, binary], {
-      env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, FIXTURE_MASTER: master, FIXTURE_PLACEHOLDER: placeholder },
+    child = startQualification(["--fork", process.execPath, worker, gatewayDir, binary], {
+      env: { PATH: "/usr/bin:/bin", HOME: gatewayDir, TMPDIR: gatewayDir,
+        FIXTURE_MASTER: master, FIXTURE_PLACEHOLDER: placeholder },
       stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
     const ended = once(child, "exit");
@@ -402,6 +562,7 @@ async function qualify(dir, binary) {
     ]);
     assert.equal(ready?.type, "ready", "private GoModel startup: " + (ready?.phase ?? "launcher"));
     assert.notEqual(ready.namespace, await readlink("/proc/self/ns/net"), "private network namespace");
+    assert.equal((await peer.call("rotate-codex", null)).status, 403, "rotation is absent from worker IPC");
 
     async function buffered(scenario) {
       const result = await peer.call("responses", scenario);
@@ -424,11 +585,23 @@ async function qualify(dir, binary) {
     assert.equal(answer.status, 200, "native buffered Responses");
     assert.ok(answer.body?.status === "completed" && answer.body?.output?.[0]?.content?.[0]?.text === "synthetic answer" &&
       answer.body?.usage?.total_tokens === 10, "native collapse uses completed envelope and output item");
-    assert.equal(isDeepStrictEqual(await slot.rotate(slot.scope, rotated),
-      { status: 200, result: "applied" }), true, "rotated relay snapshot");
-    const incremental = await stream("incremental", AbortSignal.timeout(9000), gates.incremental.resolve);
+    const earlyDelta = Promise.withResolvers();
+    const draining = stream("incremental", AbortSignal.timeout(9000), earlyDelta.resolve);
+    await Promise.race([
+      earlyDelta.promise,
+      draining.then(() => { throw new Error("Native stream ended before the held delta"); }),
+    ]);
+    clock += 1000;
+    await writeSyntheticAuth(authFile, rotated);
+    const updated = await slot.sync();
+    assert.equal(updated.status === "expiring_soon" && updated.lastSyncedAt === new Date(clock).toISOString() &&
+      updated.tokenSha256Prefix !== first.tokenSha256Prefix, true, "monitor applies rotation while the old stream is held");
+    await checkStatusFile(acknowledgementDir, updated);
+    assert.equal((await buffered("after-rotation")).status, 200, "new request uses the new pair before the old stream ends");
+    gates.incremental.resolve();
+    const incremental = await draining;
     assert.ok(!incremental.includes("\r") && incremental.includes("first-fixture-delta") && incremental.includes('"type":"response.completed"') &&
-      incremental.match(/data: \[DONE\]/g)?.length === 1, "incremental native SSE with one synthesized DONE");
+      incremental.match(/data: \[DONE\]/g)?.length === 1, "held old request drains with one synthesized DONE");
 
     for (const scenario of ["http-error", "redirect", "wrong-type", "oversized-frame", "over-budget", "truncated"]) {
       const before = calls.length;
@@ -468,10 +641,10 @@ async function qualify(dir, binary) {
     await slot?.close();
   }
   for (const entry of await readdir(dir, { recursive: true, withFileTypes: true })) {
-    if (entry.isFile()) {
-      const bytes = await readFile(join(entry.parentPath, entry.name));
-      assert.equal(redacted(bytes, entry.name === relayAcknowledgementFilename), true,
-        "fixture files and gateway logs contain no raw credentials or misplaced digests");
-    }
+    const path = join(entry.parentPath, entry.name);
+    if (!entry.isFile() || path === authFile) continue;
+    const bytes = await readFile(path);
+    assert.equal(redacted(bytes, path === journal), true,
+      "fixture status, gateway files and logs contain no raw credentials or misplaced digests");
   }
 }
