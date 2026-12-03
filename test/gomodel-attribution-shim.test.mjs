@@ -16,7 +16,16 @@ const userPath = "x-gomodel-user-path";
 const labels = "x-gomodel-labels";
 const unattributed = ["/unattributed/roles/codex", "role:codex,provider:codex"];
 const writer = ["/projects/alpha/roles/writer", "project:alpha,role:writer,provider:codex"];
+const attributionBudgetMs = 25;
 const timeout = { timeout: 8000 };
+
+function controlAttributionTime(t) {
+  // Keep the worker and HTTP I/O real while advancing the deadline only on cue.
+  const clock = { now: 0 };
+  t.mock.method(performance, "now", () => clock.now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  return clock;
+}
 
 function nativeFixture(t) {
   const dir = mkdtempSync(join(tmpdir(), "gomodel-attribution-"));
@@ -92,6 +101,7 @@ async function send(url, options = {}) {
 }
 
 test("streams upload and SSE bytes before either producer finishes, preserving end-to-end headers", timeout, async t => {
+  controlAttributionTime(t);
   const native = nativeFixture(t);
   const firstUpload = Promise.withResolvers();
   const releaseTail = Promise.withResolvers();
@@ -175,6 +185,7 @@ test("streams upload and SSE bytes before either producer finishes, preserving e
 });
 
 test("a proven single project can be shared, while cross-project ambiguity and a locked database fall back", timeout, async t => {
+  controlAttributionTime(t);
   const native = nativeFixture(t);
   const seen = [];
   const shim = await fixture(t, (req, res) => {
@@ -190,11 +201,12 @@ test("a proven single project can be shared, while cross-project ambiguity and a
   } finally {
     native.registry.exec("ROLLBACK");
   }
+  assert.equal((await send(shim.url)).status, 200);
   native.addLane("other", "Writer", "beta");
   assert.equal((await send(shim.url)).status, 200);
+  const shared = ["/projects/alpha/roles/shared", "project:alpha,role:shared,provider:codex"];
   assert.deepEqual(seen, [
-    writer, ["/projects/alpha/roles/shared", "project:alpha,role:shared,provider:codex"],
-    unattributed, unattributed,
+    writer, shared, unattributed, shared, unattributed,
   ]);
 });
 
@@ -219,30 +231,59 @@ test("HTTP hints cannot supply trusted context or stand in for the upstream cred
 });
 
 test("a busy resolver falls back without waiting for its reply or queueing duplicate lookups", timeout, async t => {
+  const clock = controlAttributionTime(t);
   const native = nativeFixture(t);
   const post = Worker.prototype.postMessage;
   const held = Promise.withResolvers();
-  let delay = true;
+  let holdReply = true;
   const intercept = t.mock.method(Worker.prototype, "postMessage", function (message) {
-    if (delay) held.resolve({ worker: this, message });
-    else post.call(this, message);
+    if (holdReply) {
+      held.resolve({ worker: this, message });
+      return;
+    }
+    // The next lookup can still use a reply just inside its own budget.
+    const elapsed = attributionBudgetMs - 1;
+    clock.now += elapsed;
+    t.mock.timers.tick(elapsed);
+    post.call(this, message);
   });
   const shim = await fixture(t, (req, res) => res.end(req.headers[userPath]), native.attribution);
   const first = send(shim.url);
   const { worker, message } = await held.promise;
   const second = send(shim.url);
+  clock.now += attributionBudgetMs;
+  t.mock.timers.tick(attributionBudgetMs);
   assert.deepEqual((await Promise.all([first, second])).map(response => response.body), [
     unattributed[0], unattributed[0],
   ]);
+  assert.equal((await send(shim.url)).body, unattributed[0]);
   assert.equal(intercept.mock.callCount(), 1);
-  delay = false;
+  holdReply = false;
   const late = once(worker, "message");
   post.call(worker, message);
   await late;
   assert.equal((await send(shim.url)).body, writer[0]);
+  assert.equal(intercept.mock.callCount(), 2);
+});
+
+test("a valid resolver reply at the deadline falls back before the timer callback runs", timeout, async t => {
+  const clock = controlAttributionTime(t);
+  const native = nativeFixture(t);
+  const post = Worker.prototype.postMessage;
+  const received = Promise.withResolvers();
+  t.mock.method(Worker.prototype, "postMessage", function (message) {
+    this.once("message", received.resolve);
+    // Advance the monotonic clock while the timeout callback is still pending.
+    clock.now += attributionBudgetMs;
+    post.call(this, message);
+  });
+  const shim = await fixture(t, (req, res) => res.end(req.headers[userPath]), native.attribution);
+  assert.equal((await send(shim.url)).body, unattributed[0]);
+  assert.deepEqual(await received.promise, { project: "alpha", role: "writer", ambiguous: false });
 });
 
 test("shutdown while correlation is pending closes the client before dialing the gateway", timeout, async t => {
+  controlAttributionTime(t);
   const native = nativeFixture(t);
   const pending = Promise.withResolvers();
   t.mock.method(Worker.prototype, "postMessage", () => pending.resolve());
