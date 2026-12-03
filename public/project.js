@@ -174,40 +174,53 @@ export function decisionMessage(text, issue) {
     "Owner decision for " + issue.displayKey + " (" + issue.url + ")\n\n" + text
   );
 }
-export async function projectWork(id, issuesAvailable = true, get = rpc) {
+export async function projectWork(id, issuesAvailable = true, get = rpc, publish = () => {}, backlogRepository) {
   const requests = [
     ...(issuesAvailable ? [["Issues", "issues.list"]] : []),
     ["Pull requests", "pullRequests.list"],
   ];
   return Promise.all(
     requests.map(async ([title, tag]) => {
+      const issueList = tag === "issues.list";
+      let group;
       try {
         const page = await get(tag, {
           projectId: id,
           state: "open",
           limit: 25,
         });
-        const missingTrackers = tag === "issues.list" && !page.trackers?.length
+        const missingTrackers = issueList && !page.trackers?.length
           ? ["Issue tracker coverage unavailable."]
           : tag === "pullRequests.list" && !page.providers?.length
           ? ["Pull request provider coverage unavailable."] : [];
         const unavailable = (page.trackers || page.providers || [])
           .filter((p) => !p.configured)
           .map((p) => p.detail || "Account unavailable.");
-        return {
+        const scoped = page.entries.filter(entry => entry.projectId === id);
+        const entries = issueList && backlogRepository ? scoped.filter(entry => matchesBacklog(entry, backlogRepository)) : scoped;
+        const wrongTracker = entries.length !== scoped.length ? ["T3 reported issues from a different repository. Open GitHub Issues to view this project's tracker."] : [];
+        group = {
           title,
-          entries: page.entries.filter((entry) => entry.projectId === id),
-          errors: [...missingTrackers, ...unavailable, ...page.errors.map((e) => e.message)],
+          entries,
+          errors: [...missingTrackers, ...unavailable, ...wrongTracker, ...(page.errors || []).map((e) => e.message)],
         };
       } catch (e) {
-        return { title, entries: [], errors: [e.message] };
+        group = { title, entries: [], errors: [e.message] };
       }
+      publish(group);
+      return group;
     }),
   );
 }
 
 // Count each scoped issue once and reject partial, foreign or looping pages.
-export async function projectIssueTotal(projectId, state, get = rpc) {
+function matchesBacklog(entry, repository) {
+  const prefix = ("https://github.com/" + repository + "/issues/").toLowerCase();
+  const url = typeof entry.url === "string" ? entry.url.toLowerCase() : "";
+  return url.startsWith(prefix) && /^[1-9]\d*$/.test(url.slice(prefix.length));
+}
+
+export async function projectIssueTotal(projectId, state, get = rpc, backlogRepository) {
   let cursors;
   const issues = new Set(), seen = new Set();
   do {
@@ -215,11 +228,12 @@ export async function projectIssueTotal(projectId, state, get = rpc) {
     if (page.errors?.length || !page.trackers?.length || page.trackers.some((tracker) => !tracker.configured))
       throw new Error("Issue totals unavailable");
     for (const entry of page.entries) {
-      if (entry.projectId !== projectId || !entry.url) throw new Error("Unverified issue in totals");
+      if (entry.projectId !== projectId || !entry.url || backlogRepository && !matchesBacklog(entry, backlogRepository))
+        throw new Error("Unverified issue in totals");
       issues.add(entry.url);
     }
     cursors = page.nextCursors;
-    const key = JSON.stringify(cursors);
+    const key = JSON.stringify(Object.entries(cursors || {}).sort());
     if (cursors && Object.keys(cursors).length && seen.has(key)) throw new Error("Issue pagination did not advance");
     seen.add(key);
   } while (cursors && Object.keys(cursors).length);
