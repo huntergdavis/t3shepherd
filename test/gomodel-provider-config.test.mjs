@@ -1,23 +1,29 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planProviderConfig } from "../scripts/gomodel-provider-config.mjs";
+import { planPilotPiProfile, planProviderConfig } from "../scripts/gomodel-provider-config.mjs";
 
 const routing = { shimUrl: "http://127.0.0.1:43775/", project: "Example", role: "Writer" };
+const pilotPi = "pilot-pi";
+const stagedPiDir = "/fixture/pi-staged";
+const piDirSetting = { name: "PI_CODING_AGENT_DIR", value: "/fixture/pi-direct", sensitive: false };
+const secretReference = { provider: "fixture", reference: "fixture/pi-setting" };
 const mcpArgs = [
   "-c", 'mcp_servers.sheep-recall.command="/fixture/recall mcp"',
   "-c", 'mcp_servers.t3shepard-team.command="/fixture/team-mcp.mjs"',
 ];
 const example = {
-  defaultProvider: "codex",
-  appearance: { theme: "dark" },
+  defaultModelSelection: { instanceId: "codex", model: "fixture-model" },
+  threadTitleInstructions: "Original fixture instructions",
+  projectSettingsOverrides: { example: { defaultModelSelection: { instanceId: pilotPi, model: "direct/fixture-model" } } },
   providerInstances: {
     "pilot-pi": {
-      driver: "pi", displayName: "Pilot Pi", enabled: true,
-      launch: { argv: ["--no-session"], env: { FIXTURE_SETTING: "pi" } },
-      modelsConfig: {
-        $schema: "https://fixture.invalid/models.schema.json",
-        providers: { direct: { baseUrl: "https://pi.fixture.invalid/v1", models: [{ id: "fixture-model" }] } },
-      },
+      driver: "pi", displayName: "Pilot Pi", enabled: true, accentColor: "purple",
+      config: { binaryPath: "/fixture/pi", launchArgs: "--thinking low", customModels: ["direct/fixture-model"] },
+      environment: [
+        { name: "FIXTURE_SETTING", value: "pi", sensitive: false },
+        piDirSetting,
+        { name: "FIXTURE_SECRET", value: "", secret: secretReference, sensitive: true },
+      ],
     },
     claudeAgent: {
       driver: "claudeAgent", enabled: true,
@@ -43,10 +49,12 @@ const example = {
   },
 };
 
-for (const provider of ["pilot-pi", "claudeAgent", "codex"]) {
+for (const provider of [pilotPi, "claudeAgent", "codex"]) {
   test(`${provider} stages one entry, bypasses to the original launch, and restores idempotently`, () => {
     const baseline = structuredClone(example);
-    const plan = planProviderConfig(baseline, provider, routing);
+    const plan = provider === pilotPi
+      ? planPilotPiProfile(baseline, stagedPiDir)
+      : planProviderConfig(baseline, provider, routing);
     const staged = plan.apply(baseline);
     const instance = staged.providerInstances[provider];
     const savedStage = structuredClone(staged);
@@ -69,26 +77,37 @@ for (const provider of ["pilot-pi", "claudeAgent", "codex"]) {
   });
 }
 
-test("Pi adds attributed discovery and leaves direct models and launch settings in place", () => {
-  const pi = planProviderConfig(example, "pilot-pi", routing).select();
-  const direct = example.providerInstances["pilot-pi"];
-  assert.deepEqual(pi.modelsConfig, {
-    ...direct.modelsConfig,
-    providers: {
-      ...direct.modelsConfig.providers,
-      gomodel: {
-        baseUrl: "http://127.0.0.1:43775/attr/p/example/r/writer/prov/pi/v1",
-        api: "openai-completions", apiKey: "$T3SHEPHERD_PI_SHIM_TOKEN",
-        discovery: { type: "openai-models-list" },
-      },
-    },
+test("Pi stages only the profile directory in the native provider instance environment", () => {
+  const plan = planPilotPiProfile(example, stagedPiDir);
+  const direct = example.providerInstances[pilotPi];
+  const staged = plan.apply(example);
+  assert.deepEqual(staged.providerInstances[pilotPi], {
+    ...direct,
+    environment: [
+      direct.environment[0],
+      { ...piDirSetting, value: stagedPiDir },
+      direct.environment[2],
+    ],
   });
-  assert.deepEqual(pi.launch, direct.launch);
+  assert.equal(staged.providerInstances.antigravity, example.providerInstances.antigravity);
+  assert.equal(staged.providerInstances["another-pi"], example.providerInstances["another-pi"]);
+  assert.throws(() => planPilotPiProfile(staged, stagedPiDir + "/"), /different staged Pi profile/);
+  assert.throws(() => planProviderConfig(example, pilotPi, routing), /discovery and routing are unqualified/);
+});
 
-  const withoutModels = structuredClone(example);
-  delete withoutModels.providerInstances["pilot-pi"].modelsConfig;
-  const plan = planProviderConfig(withoutModels, "pilot-pi", routing);
-  assert.deepEqual(plan.restore(plan.apply(withoutModels)), withoutModels);
+test("Pi restores an originally absent profile override and an absent environment", () => {
+  const baseline = structuredClone(example);
+  const direct = baseline.providerInstances[pilotPi];
+  direct.environment = direct.environment.filter(setting => setting.name !== piDirSetting.name);
+  const withOtherVariables = planPilotPiProfile(baseline, stagedPiDir);
+  assert.deepEqual(withOtherVariables.select().environment, [...direct.environment, { ...piDirSetting, value: stagedPiDir }]);
+  assert.deepEqual(withOtherVariables.restore(withOtherVariables.apply(baseline)), baseline);
+
+  delete direct.environment;
+  const withoutEnvironment = planPilotPiProfile(baseline, stagedPiDir);
+  assert.deepEqual(withoutEnvironment.select().environment, [{ ...piDirSetting, value: stagedPiDir }]);
+  assert.deepEqual(withoutEnvironment.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" }), direct);
+  assert.deepEqual(withoutEnvironment.restore(withoutEnvironment.apply(baseline)), baseline);
 });
 
 test("Claude renders the pinned Messages base and a shim reference while preserving argv", () => {
@@ -122,17 +141,37 @@ test("Codex prepends Responses overrides while preserving the MCP and app-server
 });
 
 test("restoring Pi preserves a later Codex stage and unrelated settings edits", () => {
-  const pi = planProviderConfig(example, "pilot-pi", routing);
+  const pi = planPilotPiProfile(example, stagedPiDir);
   const codex = planProviderConfig(example, "codex", routing);
   const staged = codex.apply(pi.apply(example));
-  staged.appearance = { theme: "light" };
+  staged.threadTitleInstructions = "Edited fixture instructions";
+  staged.providerInstances.antigravity = { ...staged.providerInstances.antigravity, displayName: "Direct Antigravity" };
   const restored = pi.restore(staged);
-  assert.deepEqual(restored, { ...codex.apply(example), appearance: { theme: "light" } });
+  assert.deepEqual(restored, {
+    ...staged, providerInstances: { ...staged.providerInstances, [pilotPi]: example.providerInstances[pilotPi] },
+  });
 
-  staged.providerInstances["pilot-pi"].displayName = "Edited after staging";
+  staged.providerInstances[pilotPi].config.launchArgs = "--thinking high";
   assert.throws(() => pi.restore(staged), /changed since/);
-  assert.deepEqual(pi.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" }), example.providerInstances["pilot-pi"]);
+  assert.deepEqual(pi.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" }), example.providerInstances[pilotPi]);
   assert.throws(() => pi.apply({ ...example, providerInstances: {} }), /changed since/);
+});
+
+test("Pi refuses ambiguous, redacted, and non-Pi profile inputs", () => {
+  assert.throws(() => planPilotPiProfile(example, "relative/staged"), /absolute staged Pi profile/);
+  const baseline = structuredClone(example);
+  const pi = baseline.providerInstances[pilotPi];
+  pi.driver = "antigravity";
+  assert.throws(() => planPilotPiProfile(baseline, stagedPiDir), /Pilot Pi fixture/);
+  pi.driver = "pi";
+  for (const environment of [
+    [piDirSetting, piDirSetting],
+    [{ ...piDirSetting, value: "", valueRedacted: true }],
+    [{ ...piDirSetting, value: "", secret: secretReference }],
+  ]) {
+    pi.environment = environment;
+    assert.throws(() => planPilotPiProfile(baseline, stagedPiDir), /one plain Pi profile directory/);
+  }
 });
 
 test("disallows Antigravity, unintended instances, and invalid shim or attribution input", () => {
@@ -141,20 +180,18 @@ test("disallows Antigravity, unintended instances, and invalid shim or attributi
   }
   assert.throws(() => planProviderConfig(example, "codex"), /explicit fixture shim/);
   assert.throws(() => planProviderConfig(example, "codex", { shimUrl: "http://localhost:43775" }), /loopback/);
-  assert.throws(() => planProviderConfig(example, "pilot-pi", { ...routing, role: "../owner" }), /attribution slug/);
+  assert.throws(() => planProviderConfig(example, "claudeAgent", { ...routing, role: "../owner" }), /attribution slug/);
   const wrongDriver = structuredClone(example);
   wrongDriver.providerInstances.codex.driver = "pi";
   assert.throws(() => planProviderConfig(wrongDriver, "codex", routing), /matching provider instance/);
 });
 
 test("refuses to recapture its staged routes or overwrite pre-existing provider overrides", () => {
-  for (const provider of ["pilot-pi", "claudeAgent", "codex"]) {
+  for (const provider of ["claudeAgent", "codex"]) {
     const staged = planProviderConfig(example, provider, routing).apply(example);
     assert.throws(() => planProviderConfig(staged, provider, routing), /already|direct Claude fixture/);
   }
   const baseline = structuredClone(example);
-  baseline.providerInstances["pilot-pi"].modelsConfig.providers.gomodel = { baseUrl: "https://custom.fixture.invalid" };
-  assert.throws(() => planProviderConfig(baseline, "pilot-pi", routing), /already owns/);
   for (const option of [
     ["-c", 'model_provider="openai"'],
     ['--config="model_providers".gomodel.name="Existing"'],
