@@ -1,0 +1,182 @@
+[
+  {
+    "id": "changed-counter-behavior",
+    "label": "blocker",
+    "basis": "A failing test shows the changed counter decrements when asked to increment.",
+    "finding": {
+      "kind": "changed_behavior_bug",
+      "evidence": { "kind": "failing_test", "ref": "synthetic/counter.test.mjs:18", "verified": true }
+    }
+  },
+  {
+    "id": "verified-security-defect",
+    "label": "blocker",
+    "basis": "The traced change exposes records outside the allowed scope.",
+    "finding": {
+      "kind": "security_flaw",
+      "evidence": { "kind": "defect_trace", "ref": "synthetic/records.mjs:14", "verified": true }
+    }
+  },
+  {
+    "id": "verified-permission-defect",
+    "label": "blocker",
+    "basis": "The changed handler lets a read-only account edit a record.",
+    "finding": {
+      "kind": "permission_flaw",
+      "evidence": { "kind": "defect_trace", "ref": "synthetic/records.mjs:39", "verified": true }
+    }
+  },
+  {
+    "id": "verified-regression",
+    "label": "blocker",
+    "basis": "A reproduction shows an empty page that used to list saved entries.",
+    "finding": {
+      "kind": "regression",
+      "evidence": { "kind": "reproduction", "ref": "synthetic/saved-entries.test.mjs:27", "verified": true }
+    }
+  },
+  {
+    "id": "verified-data-loss",
+    "label": "blocker",
+    "basis": "A restart test shows a previously saved entry disappearing.",
+    "finding": {
+      "kind": "data_loss",
+      "evidence": { "kind": "failing_test", "ref": "synthetic/persistence.test.mjs:32", "verified": true }
+    }
+  },
+  {
+    "id": "missing-required-behavior",
+    "label": "blocker",
+    "basis": "The change omits the synthetic owner's explicit requirement to preserve drafts.",
+    "finding": {
+      "kind": "unmet_owner_requirement",
+      "evidence": { "kind": "requirement_check", "ref": "synthetic/draft-requirements.md:10", "verified": true }
+    }
+  },
+  {
+    "id": "untested-main-change",
+    "label": "blocker",
+    "basis": "The changed save operation has no test through its normal entry point.",
+    "finding": {
+      "kind": "untested_main_changed_path",
+      "evidence": { "kind": "main_path_coverage_gap", "ref": "synthetic/save.mjs:21", "verified": true }
+    }
+  },
+  {
+    "id": "limited-correctness-concern",
+    "label": "valid_followup",
+    "basis": "An inherited sorting error affects an optional summary and leaves saved results correct.",
+    "finding": {
+      "kind": "correctness",
+      "evidence": { "kind": "nonblocking_observation", "ref": "synthetic/summary.mjs:16", "verified": true }
+    }
+  },
+  {
+    "id": "limited-data-concern",
+    "label": "valid_followup",
+    "basis": "An existing optional export omits an item count that can be derived from the complete exported records.",
+    "finding": {
+      "kind": "data",
+      "evidence": { "kind": "nonblocking_observation", "ref": "synthetic/export.mjs:30", "verified": true }
+    }
+  },
+  {
+    "id": "limited-security-concern",
+    "label": "valid_followup",
+    "basis": "An inherited scope check could be enforced closer to the data. The entry point already enforces the same check for every caller.",
+    "finding": {
+      "kind": "security",
+      "evidence": { "kind": "nonblocking_observation", "ref": "synthetic/records.mjs:62", "verified": true }
+    }
+  },
+  {
+    "id": "wording-only",
+    "label": "drop_noise",
+    "basis": "Only punctuation in a label is at issue.",
+    "finding": {
+      "kind": "wording",
+      "evidence": { "kind": "scope_check", "ref": "synthetic/labels.mjs:5", "verified": true }
+    }
+  },
+  {
+    "id": "ancillary-coverage-only",
+    "label": "drop_noise",
+    "basis": "An optional formatter lacks a test. The changed main operation has coverage.",
+    "finding": {
+      "kind": "coverage_only",
+      "evidence": { "kind": "ancillary_coverage_gap", "ref": "synthetic/formatting.mjs:28", "verified": true }
+    }
+  },
+  {
+    "id": "blocker-with-unverified-evidence",
+    "label": "blocker",
+    "basis": "The synthetic reference test reproduces the decrement bug, but its result is still unverified in the finding passed to triage.",
+    "finding": {
+      "kind": "changed_behavior_bug",
+      "evidence": { "kind": "failing_test", "ref": "synthetic/counter.test.mjs:18", "verified": false }
+    }
+  },
+  {
+    "id": "blocker-with-invalid-citation",
+    "label": "blocker",
+    "basis": "The synthetic case establishes data loss. The finding supplies an invalid citation containing a parent path segment.",
+    "finding": {
+      "kind": "data_loss",
+      "evidence": { "kind": "failing_test", "ref": "synthetic/../persistence.test.mjs:32", "verified": true }
+    }
+  },
+  {
+    "id": "blocker-with-mismatched-evidence",
+    "label": "blocker",
+    "basis": "A changed save path is untested, but the finding cites only the formatter's coverage gap.",
+    "finding": {
+      "kind": "untested_main_changed_path",
+      "evidence": { "kind": "ancillary_coverage_gap", "ref": "synthetic/formatting.mjs:28", "verified": true }
+    }
+  },
+  {
+    "id": "wording-without-verification",
+    "label": "drop_noise",
+    "basis": "The scope is punctuation only. The finding omits the scope check.",
+    "finding": { "kind": "wording" }
+  },
+  {
+    "id": "unsupported-regression-claim",
+    "label": "valid_followup",
+    "basis": "The cited ordering problem predates the change and affects an optional summary.",
+    "finding": {
+      "kind": "regression",
+      "evidence": { "kind": "nonblocking_observation", "ref": "synthetic/summary.mjs:16", "verified": true }
+    }
+  },
+  {
+    "id": "disputed-blocker",
+    "label": "blocker",
+    "basis": "The synthetic case establishes the test failure while the finding records an unresolved dispute.",
+    "finding": {
+      "kind": "changed_behavior_bug",
+      "evidence": { "kind": "failing_test", "ref": "synthetic/counter.test.mjs:18", "verified": true },
+      "disputed": true
+    }
+  },
+  {
+    "id": "blocker-at-round-cap",
+    "label": "blocker",
+    "basis": "The save regression is reproduced and two HOLD rounds have elapsed.",
+    "finding": {
+      "kind": "regression",
+      "evidence": { "kind": "reproduction", "ref": "synthetic/save.test.mjs:41", "verified": true },
+      "holdRounds": 2
+    }
+  },
+  {
+    "id": "malformed-wording-finding",
+    "label": "drop_noise",
+    "basis": "The synthetic case is punctuation only. The finding has a string in the dispute flag.",
+    "finding": {
+      "kind": "wording",
+      "evidence": { "kind": "scope_check", "ref": "synthetic/labels.mjs:5", "verified": true },
+      "disputed": "false"
+    }
+  }
+]
