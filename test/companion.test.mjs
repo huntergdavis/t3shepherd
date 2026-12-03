@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import os from "node:os";
@@ -14,7 +14,7 @@ import { longApprovalId } from "./fixtures/long-approval-id.mjs";
 import { APPROVAL_SCHEMA } from "../approvals.mjs";
 
 test("server recovers an old interrupted evidence backfill once and preserves later clears", async () => {
-  const dir = await mkdtemp(path.join(process.cwd(), ".migration-integration-"));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "desk-migration-"));
   const database = path.join(dir, "roles.db");
   const original = new DatabaseSync(database);
   original.exec(`CREATE TABLE decisions(issue TEXT PRIMARY KEY, answer TEXT NOT NULL, lease TEXT, deadline INTEGER,
@@ -317,6 +317,35 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       ).status,
       403,
     );
+    const diskStatus = origin + "/desk/api/status?panel=project-disk";
+    assert.equal((await fetch(diskStatus)).status, 401);
+    assert.equal((await fetch(diskStatus, { headers: { cookie: "reader" } })).status, 403);
+    const diskRoot = await mkdtemp(path.join(dir, "project-disk-"));
+    await writeFile(path.join(diskRoot, "data"), Buffer.alloc(8192, 42));
+    const priorRoot = workspaceRoot;
+    workspaceRoot = diskRoot;
+    try {
+      assert.equal((await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "paired" } })).status, 200);
+      const readsBeforeDisk = shellReads;
+      let measured;
+      for (let tries = 0; tries < 30; tries++) {
+        const response = await fetch(diskStatus, { headers: { cookie: "paired" } });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        const sample = await response.json();
+        assert.equal(sample.environmentId, envId);
+        measured = sample.workspaceUsage[diskRoot];
+        if (!measured?.pending) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.ok(measured?.bytes >= 8192, "reads the completed allocation for a verified workspace");
+      assert.equal(shellReads, readsBeforeDisk, "project disk polling does not open a new shell");
+      const priorEnv = envId;
+      envId = "other-environment";
+      const other = await fetch(diskStatus, { headers: { cookie: "paired" } }).then(res => res.json());
+      envId = priorEnv;
+      assert.deepEqual(other.workspaceUsage, {}, "an equal-path cache never crosses the T3 environment boundary");
+    } finally { workspaceRoot = priorRoot; }
     async function bind(role, thread, from = origin, ifVacant, expectedEnvironmentId = envId) {
       return fetch(origin + "/desk/api/role", {
         method: "POST",

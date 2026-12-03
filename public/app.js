@@ -22,7 +22,7 @@ import {
   api, dispatch, nativeQuestions, questionSource, readQuestionAudit, selectAuditThreads, AUDIT_OTHER_THREAD_CAP,
   readDesk, respondToQuestion, rpc, rpcInEnvironment, subscribeShell,
 } from "./t3.js";
-import { approvalsRole, isApprovalTarget, registeredApprover } from "./team-roles.js";
+import { isApprovalTarget, registeredApprover } from "./team-roles.js";
 import { confirmationSequence } from "./confirmation.js";
 import { workspaceRoute, workspaceThreadPath } from "./workspace.js";
 const content = document.querySelector("#content"),
@@ -333,7 +333,28 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
       (key !== "projects" || embeddedProjects?.expanded());
     const read = key === "providers" ? providerRenderer(panel) : null;
     let authority;
-    if (key === "projects") embeddedProjects = projects(selectedStripProject, panel);
+    if (key === "projects") {
+      embeddedProjects = projects(selectedStripProject, panel);
+      let diskAuthority, diskPending = true;
+      stripRefresh.set("project-disk", createHostRefresh({
+        visible,
+        refreshDelay: () => diskPending ? 5000 : 60_000,
+        read(signal) {
+          diskAuthority = ++deskReadOrder;
+          return api("/desk/api/status?panel=project-disk", undefined, signal);
+        },
+        publish(result) {
+          if (diskAuthority < verifiedDeskRead) return;
+          if (result.environmentId !== environmentId) return verifyPanelEnvironment();
+          diskPending = Object.values(result.workspaceUsage ?? {}).some(usage => usage?.pending);
+          embeddedProjects?.updateDiskSizes(result.workspaceUsage);
+        },
+        failed(error) {
+          if (diskAuthority >= verifiedDeskRead && !handleDeskAccessLoss(error))
+            embeddedProjects?.diskReadFailed();
+        },
+      }));
+    }
     if (read && compactProviderNode) {
       compactProviderRenderer = read;
       read.config(compactProviderConfig);
@@ -377,7 +398,10 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
   else poll?.visibilityChanged();
-  if (key === "projects") syncEmbeddedShell();
+  if (key === "projects") {
+    stripRefresh.get("project-disk")?.visibilityChanged();
+    syncEmbeddedShell();
+  }
 }
 for (const [key, { button, checkbox }] of stripPanels) {
   if (button) button.onclick = event => setPanel(key, !openPanels.has(key), false,
@@ -429,7 +453,7 @@ function syncEmbeddedShell() {
     embeddedShellNeedsWork ||= reload;
     if (embeddedShellNeedsWork) {
       stripRefresh.get("projects")?.cancel();
-      embeddedProjects?.suspend({ keepMemorySearch: true });
+      embeddedProjects?.suspend();
     }
     // A full snapshot or rejected ticket can signal a different environment
     // even without a newer sequence. Verify it without discarding useful reads.
@@ -440,7 +464,7 @@ function syncEmbeddedShell() {
       const read = embeddedShellProbe = new AbortController();
       void retryBoundary(read.signal, true).then(changed => {
         if (!changed || read.signal.aborted) return;
-        embeddedProjects?.suspend({ keepMemorySearch: true });
+        embeddedProjects?.suspend();
         return embeddedProjects?.reload(read.signal);
       }).catch(error => {
         if (!read.signal.aborted) feedback(error.message);
@@ -654,7 +678,7 @@ const projectWorkCache = new Map();
 const projectQuestionCache = new Map();
 const questionRevalidators = new Set();
 const roleRenderers = new Set();
-let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null, agentNamesRead = null;
+let boundaryReads = 0, nextBoundaryRead = 0, boundaryCandidate = null;
 let boundaryVerified = false, validatedRenderGeneration = 0;
 // Only a verified bootstrap supersedes Host or Providers reads issued before it.
 let deskReadOrder = 0, verifiedDeskRead = 0;
@@ -2301,10 +2325,6 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
   form.onsubmit = (e) => e.preventDefault();
   c.append(threadLink);
 }
-function globalProjectLinks() {
-  return [link("Memory — all projects", h("memory")), link("Questions audit", h("questions-audit")), link("All threads", h("inbox"))];
-}
-
 // Preserve accordion choices while live shell snapshots redraw the page.
 const dashboardOpen = new Map();
 try {
@@ -2362,8 +2382,8 @@ function historyCard(label, samples, key) {
 }
 function workspaceUsageLabel(usage) {
   if (!usage) return "Project size unavailable.";
-  if (usage.pending) return "Calculating workspace disk use…";
-  return Number.isFinite(usage.bytes) ? bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString() : "Project size unavailable.";
+  if (Number.isFinite(usage.bytes)) return bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString();
+  return usage.pending ? "Calculating workspace disk use…" : "Project size unavailable.";
 }
 function startStatusPolling(generation, view, update = () => {}) {
   if (generation !== version || scope()[0] !== view) return;
@@ -2780,49 +2800,22 @@ function providerRenderer(target) {
   };
 }
 
+function isUnsettled(thread) {
+  if (thread.settledOverride === "active") return true;
+  return thread.settledOverride !== "settled" && thread.settled !== true && !thread.settledAt;
+}
+
 function projects(selected, target = content) {
   const embedded = target !== content;
   const generation = version, environmentId = state.env.environmentId;
   const usageNodes = new Map();
+  let sizes = state.desk.workspaceUsage ?? {};
+  let diskUnavailable = false;
   if (!embedded) legacyProjectPanels(usageNodes);
   const group = accordion("projects", "Projects", true);
   if (embedded && selected) group.open = true;
-  if (!selected || embedded) group.append(row(...globalProjectLinks()));
-  else group.append(link("All projects", h("projects")));
+  if (selected && !embedded) group.append(link("All projects", h("projects")));
   target.append(group);
-  // Agent names: the explicit re-projection lives with Projects, where the lane identity is shown.
-  const identityStatus = tag("p", "", "meta");
-  const showIdentityStatus = () => {
-    identityStatus.textContent = state.desk.identitiesCheckedAt
-      ? "Agent names checked " + state.desk.identitiesCheckedAt.replace("T", " ").slice(0, 19) + " UTC" +
-        (state.desk.identitiesError ? " · " + state.desk.identitiesError : "")
-      : state.desk.identitiesError || "Agent names have not been checked yet.";
-  };
-  showIdentityStatus();
-  const namesButton = action("Refresh agent names", async () => {
-    // One read at a time; it uses the same boundary ticket and generation fences as a shell refresh.
-    if (generation !== version || state?.env.environmentId !== environmentId || !target.contains(namesButton)) return;
-    agentNamesRead?.abort();
-    const read = agentNamesRead = new AbortController();
-    const ticket = beginBoundaryRead(read.signal);
-    let next;
-    try {
-      next = await readDesk({ refreshProviders: true, deferQuestions: true, signal: read.signal });
-      if (!currentBoundaryRead(ticket)) return;
-      if (next && next.env.environmentId === environmentId && shellEditorBusy(namesButton)) {
-        feedback("Agent names refresh paused while you have unsent edits.");
-        return;
-      }
-      await refresh(next, false, ticket);
-    } catch (error) {
-      if (!currentBoundaryRead(ticket) || handleDeskAccessLoss(error)) return;
-      throw error;
-    } finally {
-      endBoundaryRead(ticket, next);
-      if (agentNamesRead === read) agentNamesRead = null;
-    }
-  });
-  group.append(row(identityStatus, namesButton));
   const projectStatus = tag("div");
   group.append(projectStatus);
   const orphanNodes = new Map(), orphanRows = tag("div");
@@ -2832,7 +2825,7 @@ function projects(selected, target = content) {
   projectStatus.append(orphan, emptyProjects);
   function updateProjectStatus(projects) {
     const ids = new Set(projects.map(p => p.id));
-    const unbound = !selected || embedded ? state.threads.filter(t => !ids.has(t.projectId)) : [];
+    const unbound = !selected || embedded ? state.threads.filter(t => isUnsettled(t) && !ids.has(t.projectId)) : [];
     orphan.hidden = !unbound.length;
     orphanCount.textContent = unbound.length + " threads";
     reconcileItems(orphanRows, orphanNodes, unbound, t => t.id, (t, existing) => {
@@ -2845,17 +2838,15 @@ function projects(selected, target = content) {
   const records = new Map();
   const visible = () => !embedded || (group.open && !target.hidden && compactHostVisible() && generation === version);
   function mountProject(p) {
-    let ts = state.threads.filter((t) => t.projectId === p.id);
+    let ts = state.threads.filter(t => t.projectId === p.id && isUnsettled(t));
     const project = accordion("project:" + p.id, p.title, p.id === selected);
     if (embedded && p.id === selected) project.open = true;
     group.append(project);
-    if (!embedded) project.append(row(link("View project questions", h("questions", p.id)), link("Project details", h("projects", p.id))));
+    if (!embedded && !selected) project.append(link("Project details", h("projects", p.id)));
     const agents = accordion(p.id + ":agents", "Agents", true);
     const disk = accordion(p.id + ":disk", "Disk", true);
-    const questions = accordion(p.id + ":questions", "Questions", true);
-    const projectMemory = accordion(p.id + ":memory", "Memory", true);
     const backlog = accordion(p.id + ":backlog", "Backlog", true);
-    project.append(agents, disk, questions, projectMemory, backlog);
+    project.append(agents, disk, backlog);
     const usage = tag("p", workspaceUsageLabel(p.workspaceUsage), "muted");
     const diskPath = tag("p"), diskFree = tag("p", "", "meta");
     disk.append(diskPath, diskFree, usage);
@@ -2877,59 +2868,47 @@ function projects(selected, target = content) {
         ? bytes(p.workspaceDisk.free) + " available of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " +
           new Date(p.workspaceDisk.sampledAt).toLocaleTimeString()
         : "Filesystem space unavailable.";
-      usage.textContent = workspaceUsageLabel(p.workspaceUsage);
+      const sample = sizes[root];
+      const latest = sample && (!p.workspaceUsage || sample.checkedAt >= p.workspaceUsage.checkedAt) ? sample : p.workspaceUsage;
+      usage.textContent = workspaceUsageLabel(diskUnavailable && latest?.pending && !Number.isFinite(latest.bytes) ? null : latest);
     }
     updateDisk();
-    let loaded = false, controller, questionControls, loading;
+    let controller, loading;
     const projectVisible = () => visible() && project.open && target.contains(project);
-    function suspend({ keepMemorySearch = false } = {}) {
+    const backlogVisible = () => projectVisible() && backlog.open;
+    function suspend() {
       controller?.abort();
       controller = null;
-      if (!keepMemorySearch) projectSearch.cancel();
     }
     function loadProject() {
-      if (!projectVisible()) { suspend(); return; }
+      if (!backlogVisible()) { suspend(); return; }
       if (controller) return loading;
       controller = new AbortController();
-      const { signal } = controller;
-      const firstLoad = !loaded;
-      loaded = true;
-      const questionsLoad = firstLoad
-        ? questionView(p.id, generation, questions, embedded ? {
-          visible: projectVisible, signal: () => controller?.signal,
-          register: controls => { questionControls = controls; },
-        } : undefined)
-        : questionControls?.reload(state.threads, signal);
-      return loading = Promise.all([questionsLoad, loadWork(signal)]).catch(error => {
-        if (!signal.aborted && projectVisible()) feedback(error.message);
-      });
+      return loading = loadWork(controller.signal);
     }
     project.addEventListener("toggle", loadProject);
-    const projectAliases = () => [...new Set([p.title, p.workspaceRoot?.split(/[\\/]/).filter(Boolean).at(-1),
-      p.repositoryIdentity?.name].filter(value => typeof value === "string" && value.trim()))];
-    let aliases = projectAliases();
-    const projectSearch = memorySearch(projectMemory, () => aliases,
-      () => projectVisible() && projectMemory.open && pageActive && document.visibilityState !== "hidden");
-    projectMemory.addEventListener("toggle", () => {
-      if (!projectMemory.open) projectSearch.cancel();
-    });
+    backlog.addEventListener("toggle", loadProject);
     const threadSummary = tag("p", "", "meta");
-    agents.append(threadSummary, row(link("Inbox — all threads", h("inbox"))));
+    agents.append(threadSummary);
     const roleRows = tag("div");
     agents.append(roleRows);
     const roleNodes = new Map();
     function renderRoleRows() {
       const active = document.activeElement;
       const hadFocus = active && roleRows.contains(active);
-      const projectThreads = state.threads.filter(thread => thread.projectId === p.id);
+      const projectThreads = new Map(state.rawThreads.filter(thread => thread.projectId === p.id)
+        .map(thread => [thread.id, thread]));
       const occurrences = new Map();
-      reconcileItems(roleRows, roleNodes, state.desk.roles.filter(r => r.project === p.id), r => {
+      reconcileItems(roleRows, roleNodes, state.desk.roles.filter(r => {
+        const thread = projectThreads.get(r.thread);
+        return r.project === p.id && (!thread || !thread.archivedAt && isUnsettled(thread));
+      }), r => {
         const identity = JSON.stringify([r.role.toLowerCase(), r.thread, registeredApprover(r)]);
         const occurrence = (occurrences.get(identity) ?? 0) + 1;
         occurrences.set(identity, occurrence);
         return JSON.stringify([identity, occurrence]);
       }, (r, existing) => {
-        const thread = projectThreads.find(thread => thread.id === r.thread);
+        const thread = projectThreads.get(r.thread);
         const roleName = registeredApprover(r) ? (r.role.toLowerCase() === "vp" ? "VP · Approvals · all projects" : "Approvals · all projects") : r.role;
         const title = thread?.title || "Previous thread";
         const model = modelDescription(thread);
@@ -2942,7 +2921,6 @@ function projects(selected, target = content) {
           tag("strong", roleName),
           link(title, h("workspace", r.thread)),
           tag("small", model, "meta"),
-          ...(selected && r.role.toLowerCase() === "vp" ? globalProjectLinks() : []),
           ...(registeredApprover(r) ? [action("Revoke Approvals", async () => {
             const environmentId = state.env.environmentId, epoch = nextBoundaryRead;
             const current = () => generation === version && state?.env.environmentId === environmentId &&
@@ -2962,157 +2940,6 @@ function projects(selected, target = content) {
     }
     renderRoleRows();
     roleRenderers.add(renderRoleRows);
-    let refreshAssignment;
-    if (ts.length || embedded) {
-      const role = input("Role, e.g. Coordinator");
-      const select = tag("select");
-      const assignmentEnvironment = state.env.environmentId;
-      select.setAttribute("aria-label", "Role thread");
-      function updateOptions() {
-        const current = select.value;
-        const signature = JSON.stringify(ts.map(t => [t.id, t.title]));
-        if (select.dataset.options === signature) return;
-        const initial = select.dataset.options === undefined;
-        select.dataset.options = signature;
-        const placeholder = Object.assign(tag("option", "Choose a thread"), { value: "" });
-        select.replaceChildren(placeholder, ...ts.map(t => Object.assign(tag("option", t.title), { value: t.id })));
-        select.value = ts.some(t => t.id === current) ? current : initial && !embedded ? ts[0]?.id ?? "" : "";
-      }
-      updateOptions();
-      select.dataset.initialValue = select.value;
-      const canAssign = () => projectVisible() && generation === version && state?.env.environmentId === assignmentEnvironment &&
-        boundaryVerified && boundaryReads === 0 && agents.contains(assign) && activeProject(state, p.id) &&
-        Boolean(select.value) && activeProjectThread(state, p.id, select.value);
-      const assignRole = async (roleName, approvalAuthority) => {
-        if (!canAssign()) return;
-        const epoch = nextBoundaryRead;
-        try {
-          await api("/desk/api/role", { project: p.id, role: roleName, thread: select.value, expectedEnvironmentId: assignmentEnvironment, ...(approvalAuthority ? { approvalAuthority } : {}) });
-          if (canAssign() && epoch === nextBoundaryRead) await refresh();
-        } catch (error) {
-          if (canAssign() && epoch === nextBoundaryRead) throw error;
-        }
-      };
-      const assign = action("Assign role", () => assignRole(role.value.trim()));
-      const register = action("Register Approvals for all projects", () => assignRole(approvalsRole, true));
-      const updateAssign = () => {
-        const blocked = !canAssign();
-        for (const button of [assign, register]) {
-          button.dataset.verificationBlocked = String(blocked);
-          button.disabled = blocked || button.dataset.actionPending === "true";
-        }
-      };
-      agents.append(
-        row(
-          role,
-          select,
-          assign,
-          register,
-        ),
-      );
-      updateAssign();
-      select.addEventListener("change", updateAssign);
-      const assignmentValidator = { invalidate: updateAssign, revalidate: updateAssign };
-      questionRevalidators.add(assignmentValidator);
-      refreshAssignment = () => { updateOptions(); updateAssign(); };
-      refreshAssignment.dispose = () => questionRevalidators.delete(assignmentValidator);
-    }
-    const setup = tag("div");
-    agents.append(setup);
-    function roleSetupInputs() {
-      const slots = [
-        "Coordinator",
-        "Researcher",
-        "Writer",
-        "Reviewer 1",
-        "Reviewer 2",
-      ];
-      if (!state.desk.roles.some((r) => r.role.toLowerCase() === "vp"))
-        slots.unshift("VP");
-      const missing = slots.filter(
-        (role) =>
-          !state.desk.roles.some(
-            (r) =>
-              r.project === p.id && r.role.toLowerCase() === role.toLowerCase(),
-          ),
-      );
-      return { missing, modelSelection: p.defaultModelSelection || ts[0]?.modelSelection };
-    }
-    const coordinatorMode = tag("select");
-    coordinatorMode.append(
-      Object.assign(tag("option", "Full access"), { value: "full-access" }),
-      Object.assign(tag("option", "Supervised"), { value: "approval-required" }),
-    );
-    coordinatorMode.value = coordinatorMode.dataset.initialValue = "full-access";
-    const coordinatorPermissions = tag("label", "New Coordinator permissions ");
-    coordinatorPermissions.append(coordinatorMode);
-    const setupRenderedGeneration = generation, setupRenderedEnvironment = state.env.environmentId;
-    const setupButton = action("Set up missing team roles", async () => {
-      if (setupRenderedGeneration !== version || state?.env.environmentId !== setupRenderedEnvironment || !target.contains(setupButton) || !activeProject(state, p.id)) return;
-      const { missing, modelSelection } = roleSetupInputs();
-      if (!missing.length || !modelSelection) return;
-      const newCoordinatorMode = coordinatorMode.value === "full-access" ? "full-access" : "approval-required";
-      const setupGeneration = version, environmentId = state.env.environmentId, epoch = nextBoundaryRead, lifecycle = pageLifecycleEpoch;
-      const requireSetup = () => {
-        if (setupGeneration !== version || state?.env.environmentId !== environmentId || epoch !== nextBoundaryRead || !boundaryVerified || boundaryReads !== 0 || !target.contains(setupButton) || !activeProject(state, p.id))
-          throw new Error("Environment or team setup changed. Review the project and try again.");
-      };
-      try {
-        for (const role of missing) {
-          requireSetup();
-          if (state.desk.roles.some((r) => r.project === p.id && r.role.toLowerCase() === role.toLowerCase())) continue;
-          const seed = await crypto.subtle.digest(
-            "SHA-256",
-            new TextEncoder().encode(p.id + "/" + role),
-          );
-          requireSetup();
-          const id =
-            "team-" +
-            Array.from(new Uint8Array(seed).slice(0, 16), (x) =>
-              x.toString(16).padStart(2, "0"),
-            ).join("");
-          const prior = state.rawThreads.filter((t) => t.id === id);
-          if (prior.length && !activeProjectThread(state, p.id, id)) throw new Error("The existing team thread is ambiguous or inactive.");
-          if (!prior.length)
-            await dispatch({
-              type: "thread.create",
-              commandId: "create-" + id,
-              createdBy: "user",
-              creationSource: "web",
-              threadId: id,
-              projectId: p.id,
-              title: role,
-              modelSelection,
-              runtimeMode: role === "Coordinator" ? newCoordinatorMode : "approval-required",
-              interactionMode: "default",
-              branch: null,
-              worktreePath: null,
-            }, requireSetup, environmentId);
-          requireSetup();
-          await api("/desk/api/role", { project: p.id, role, thread: id, ifVacant: true, expectedEnvironmentId: environmentId });
-          requireSetup();
-        }
-        await refresh();
-      } catch (error) {
-        if (setupGeneration === version && state?.env.environmentId === environmentId && epoch === nextBoundaryRead) throw error;
-        if (setupGeneration === version && state?.env.environmentId === environmentId && lifecycle === pageLifecycleEpoch && target.contains(setupButton))
-          feedback("Team setup paused for verification. Some threads may exist without a role; review and retry.");
-      }
-    });
-    const setupHint = tag("small", "Choose a default project model in T3 to set up the team.");
-    function renderRoleSetup() {
-      const { missing, modelSelection } = roleSetupInputs();
-      coordinatorPermissions.hidden = !missing.includes("Coordinator");
-      const control = !missing.length ? null : modelSelection ? setupButton : setupHint;
-      if (!control) {
-        if (setup.children.length) setup.replaceChildren();
-      } else if (!setup.contains(control)) {
-        if (control === setupButton) setup.replaceChildren(coordinatorPermissions, setupButton);
-        else setup.replaceChildren(setupHint);
-      }
-    }
-    renderRoleSetup();
-    roleRenderers.add(renderRoleSetup);
     const threadRows = tag("div"), threadNodes = new Map();
     agents.append(threadRows);
     function renderThreads() {
@@ -3162,14 +2989,16 @@ function projects(selected, target = content) {
       const repo = p.repositoryIdentity;
       const available = repo?.provider === "github" && Boolean(repo.owner && repo.name);
       repositoryKnowledge.hidden = !available;
-      githubIssues.hidden = !available || Boolean(state.env.capabilities.issues);
+      const repository = p.backlogRepository ?? (available ? repo.owner + "/" + repo.name : null);
+      const github = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? "");
+      githubIssues.hidden = !github;
+      if (github) githubIssues.href = "https://github.com/" + repository + "/issues";
+      else githubIssues.removeAttribute("href");
       if (available) {
         const url = "https://github.com/" + encodeURIComponent(repo.owner) + "/" + encodeURIComponent(repo.name);
         repositoryKnowledge.href = url + "#readme";
-        githubIssues.href = url + "/issues";
       } else {
         repositoryKnowledge.removeAttribute("href");
-        githubIssues.removeAttribute("href");
       }
     }
     updateRepositoryLinks();
@@ -3212,69 +3041,75 @@ function projects(selected, target = content) {
     let workLoad = 0;
     let lastIssuesAvailable = Boolean(state.env.capabilities.issues);
     function loadWork(signal) {
-      const load = ++workLoad, capabilityRevision = issueCapabilityRevision;
-      const current = () => !signal?.aborted && generation === version && projectVisible() &&
-        load === workLoad && capabilityRevision === issueCapabilityRevision;
+      const load = ++workLoad, capabilityRevision = issueCapabilityRevision, repository = p.backlogRepository;
+      const current = () => !signal?.aborted && generation === version && backlogVisible() &&
+        load === workLoad && repository === p.backlogRepository && capabilityRevision === issueCapabilityRevision;
       const issuesAvailable = Boolean(state.env.capabilities.issues);
       if (lastIssuesAvailable !== issuesAvailable) {
         lastIssuesAvailable = issuesAvailable;
         counts.textContent = issuesAvailable ? "Loading issue totals…" : "Open and closed issue totals unavailable.";
       }
       const readWork = rpcInEnvironment(environmentId, signal);
-      if (issuesAvailable) {
-        Promise.all([projectIssueTotal(p.id, "open", readWork), projectIssueTotal(p.id, "closed", readWork)]).then(([open, closed]) => {
-          if (current()) counts.textContent = open + " open · " + closed + " closed";
-        }).catch(() => { if (current()) counts.textContent = "Open and closed issue totals unavailable."; });
-      }
       const previous = (projectWorkCache.get(p.id) || []).filter((group) => issuesAvailable || group.title !== "Issues");
       renderWork(previous, true);
-      return projectWork(p.id, issuesAvailable, readWork).then((groups) => {
+      const results = new Map(previous.map(group => [group.title, group]));
+      const titles = issuesAvailable ? ["Issues", "Pull requests"] : ["Pull requests"];
+      let outstanding = titles.length;
+      const workRead = projectWork(p.id, issuesAvailable, readWork, group => {
         if (!current()) return;
-        const next = groups.map((group) => {
-          if (!group.errors.length) return group;
-          const cached = previous.find((entry) => entry.title === group.title);
-          return { ...group, entries: mergePartialIssues(group.entries, cached?.entries || []) };
-        });
+        const cached = results.get(group.title);
+        const entries = group.errors.length ? mergePartialIssues(group.entries, cached?.entries || []) : group.entries;
+        results.set(group.title, { ...group, entries });
+        const next = titles.map(title => results.get(title)).filter(Boolean);
         projectWorkCache.set(p.id, next);
-        renderWork(next, false);
+        renderWork(next, --outstanding > 0);
+      }, repository);
+      const totalsRead = issuesAvailable && Promise.allSettled([
+        projectIssueTotal(p.id, "open", readWork, repository), projectIssueTotal(p.id, "closed", readWork, repository),
+      ]).then(([open, closed]) => {
+        if (!current()) return;
+        if (open.status === "rejected" && closed.status === "rejected") {
+          counts.textContent = "Open and closed issue totals unavailable.";
+          return;
+        }
+        const openText = open.status === "fulfilled" ? open.value + " open" : "Open total unavailable";
+        const closedText = closed.status === "fulfilled" ? closed.value + " closed" : "Closed total unavailable";
+        counts.textContent = openText + " · " + closedText;
       });
+      return Promise.all([workRead, totalsRead]);
     }
     loadProject();
     return {
-      project, suspend,
+      project, suspend, updateDisk,
       update(next) {
+        const repositoryChanged = p.backlogRepository !== next.backlogRepository;
         p = next;
-        ts = state.threads.filter(t => t.projectId === p.id);
+        if (repositoryChanged) {
+          suspend();
+          projectWorkCache.delete(p.id);
+          counts.textContent = state.env.capabilities.issues ? "Loading issue totals…" : "Open and closed issue totals unavailable.";
+          renderWork([], false);
+          void loadProject();
+        }
+        ts = state.threads.filter(t => t.projectId === p.id && isUnsettled(t));
         const summary = project.querySelector("summary");
         if (summary.textContent !== p.title) summary.textContent = p.title;
         updateDisk();
         updateRepositoryLinks();
-        const nextAliases = projectAliases();
-        if (JSON.stringify(aliases) !== JSON.stringify(nextAliases)) {
-          aliases = nextAliases;
-          projectSearch.cancel();
-          projectSearch.results.replaceChildren();
-        }
         renderThreads();
         renderRoleRows();
-        renderRoleSetup();
-        refreshAssignment?.();
       },
       async reload(signal) {
-        if (!projectVisible() || signal.aborted) return;
+        if (!backlogVisible() || signal.aborted) return;
         if (!controller) return loadProject();
         await loading;
-        if (!projectVisible() || signal.aborted || !controller) return;
-        const combined = AbortSignal.any([signal, controller.signal]);
-        return loading = Promise.all([loadWork(combined), questionControls?.reload(state.threads, combined)]);
+        if (!backlogVisible() || signal.aborted || !controller) return;
+        return loading = loadWork(AbortSignal.any([signal, controller.signal]));
       },
       dispose() {
         suspend();
-        questionControls?.dispose();
         usageNodes.get(usageRoot)?.delete(usage);
-        refreshAssignment?.dispose();
         roleRenderers.delete(renderRoleRows);
-        roleRenderers.delete(renderRoleSetup);
         project.remove();
       },
     };
@@ -3296,18 +3131,28 @@ function projects(selected, target = content) {
     placeOrderedItems(group, [...ids].map(id => records.get(id).project));
   }
   reconcileProjects(state.projects);
-  function suspend(options) { for (const item of records.values()) item.suspend(options); }
+  function suspend() { for (const item of records.values()) item.suspend(); }
   let projectsOpen = group.open;
   if (embedded) group.addEventListener("toggle", () => {
     if (group.open === projectsOpen) return;
     projectsOpen = group.open;
     if (!projectsOpen) suspend();
     stripRefresh.get("projects")?.visibilityChanged();
+    stripRefresh.get("project-disk")?.visibilityChanged();
     syncEmbeddedShell();
   });
   return {
     expanded: () => group.open,
     suspend,
+    updateDiskSizes(next) {
+      sizes = next ?? {};
+      diskUnavailable = false;
+      for (const item of records.values()) item.updateDisk();
+    },
+    diskReadFailed() {
+      diskUnavailable = true;
+      for (const item of records.values()) item.updateDisk();
+    },
     reconcile() {
       reconcileProjects(state.projects);
     },

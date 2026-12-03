@@ -25,6 +25,7 @@ import { createPlayRuntime } from "./lib/play-runtime.mjs";
 import { createHostMonitor } from "./lib/host-monitor.mjs";
 import { createTmpConsumers } from "./lib/tmp-consumers.mjs";
 import { prepareRoleHistory } from "./lib/role-history.mjs";
+import { PROJECTS } from "./lib/project-registry.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -127,7 +128,7 @@ function measureWorkspace(dir) {
   if (typeof dir !== "string" || !path.isAbsolute(dir)) return null;
   const cached = workspaceUsage.get(dir);
   if (cached && (cached.pending || Date.now() - cached.checkedAt < 60000)) return cached;
-  const entry = { pending: true, checkedAt: Date.now() };
+  const entry = { ...cached, pending: true, checkedAt: cached?.checkedAt ?? Date.now() };
   workspaceUsage.set(dir, entry);
   execFile("du", ["-skx", "--", dir], { timeout: 15000, maxBuffer: 4096 }, (error, stdout) => {
     const match = !error && /^(\d+)\s/.exec(stdout);
@@ -303,15 +304,27 @@ async function api(req, res, route) {
   const balanceRead = route === "codex-credit-balance" && req.method === "GET";
   const geminiRead = route === "gemini-status" && req.method === "GET";
   const roiRead = route === "roi" && req.method === "GET";
+  const projectDiskRead = route === "status" && req.method === "GET" &&
+    new URL(req.url, "http://desk").searchParams.get("panel") === "project-disk";
   const playRead = route === "play/save" || route.startsWith("play/runtime/");
   if (playRead && playEnvironment) await playScope(playEnvironment);
   // Account reads bind the environment before authenticating, so the owner verdict is for it.
-  const readEnvironment = balanceRead || geminiRead || roiRead ? (await descriptor()).environmentId : undefined;
+  const readEnvironment = balanceRead || geminiRead || roiRead || projectDiskRead
+    ? (await descriptor()).environmentId : undefined;
   const session = await deskSession(sessionHeaders);
   if (!session.authenticated && route === "bootstrap")
     return json(res, { paired: false });
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   requireDeskOwner(session);
+  if (projectDiskRead) {
+    if ((await descriptor()).environmentId !== readEnvironment)
+      fail(503, "T3 environment changed during the disk read. Retry.");
+    // Roots come only from this environment's verified status or bootstrap.
+    const usage = workspaceUsageEnvironment === readEnvironment
+      ? Object.fromEntries([...workspaceUsage.keys()].map(root => [root, measureWorkspace(root)])) : {};
+    res.setHeader("cache-control", "no-store");
+    return json(res, { environmentId: readEnvironment, workspaceUsage: usage });
+  }
   if (playRead && playEnvironment) await playScope(playEnvironment);
   if (route === "play/save") return await playSave(req, res, sessionHeaders);
   if (route.startsWith("play/runtime/")) {
@@ -419,6 +432,11 @@ async function api(req, res, route) {
       p.workspaceDisk = typeof p.workspaceRoot === "string" && path.isAbsolute(p.workspaceRoot)
         ? filesystemStats(p.workspaceRoot) : null;
       const repo = p.repositoryIdentity;
+      if (repo?.provider === "github" && repo.owner && repo.name) {
+        const source = (repo.owner + "/" + repo.name).toLowerCase();
+        const tracked = Object.values(PROJECTS).find(project => project.sourceRepo?.toLowerCase() === source);
+        if (tracked) p.backlogRepository = tracked.repo;
+      }
       rememberProject.run(
         environment.environmentId,
         p.id,
