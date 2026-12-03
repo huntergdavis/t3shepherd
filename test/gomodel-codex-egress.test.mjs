@@ -129,6 +129,10 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
     const credential = bearer(relayAccount);
     const formatted = ': heartbeat\r\n\r\nevent: response.completed\r\n' +
       'data:{ "type" : "response.completed", "text": "café", "count":9007199254740993 }\r\n\r\ndata:[DONE]\r\n\r\n';
+    const refusedTypes = new Map([
+      ["non-SSE media type", "application/json"],
+      ["multiple content types", ["text/event-stream", "text/event-stream"]],
+    ]);
     const invalid = new Map([
       ["repeated data", 'data: {"ok":true}\ndata: {"ok":false}\n\n'],
       ["repeated event", 'event: first\nevent: second\ndata: {}\n\n'],
@@ -145,7 +149,9 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
     ]);
     const server = await listen(tls, async (req, res) => {
       const { input } = await readFixtureJson(req);
-      res.writeHead(200, { "Content-Type": "text/event-stream" }).end(invalid.get(input) ?? formatted);
+      const type = input === "formatted" ? "Text/Event-Stream ; charset=utf-8" :
+        refusedTypes.get(input) ?? "text/event-stream";
+      res.writeHead(200, { "Content-Type": type }).end(invalid.get(input) ?? formatted);
     });
     try {
       const relay = createFixtureCodexEgress({ port: server.address().port, ca: tls.cert, credential });
@@ -154,6 +160,11 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
       for await (const chunk of (await stream("formatted")).body) data += chunk;
       assert.equal(data, ':\n\nevent: response.completed\n' +
         'data: {"type":"response.completed","text":"café","count":9007199254740993}\n\ndata: [DONE]\n\n');
+      for (const label of refusedTypes.keys()) {
+        await t.test(label, async () => {
+          await assert.rejects(stream(label), { message: "Provider relay unavailable" });
+        });
+      }
       for (const label of invalid.keys()) {
         await t.test(label, async () => {
           let received = 0;
