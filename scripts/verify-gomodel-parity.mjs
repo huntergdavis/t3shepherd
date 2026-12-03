@@ -10,7 +10,9 @@ import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { codexBasePath } from "../lib/gomodel-egress-relay.mjs";
+import { createGoModelBoundary, decisionsRoute } from "../lib/gomodel-boundary.mjs";
+import { TAGGING_HEADER, USER_PATH_HEADER, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { codexBasePath, systemOneRoute } from "../lib/gomodel-egress-relay.mjs";
 import {
   codexFixture, codexFixtureBearer, codexFixtureEvents, codexFixtureProvider, codexFixtureUsage, readCodexFixtureRequest,
 } from "./gomodel-codex-qualification-fixture.mjs";
@@ -43,6 +45,21 @@ const checks = ["create", "read", "stream"];
 const codexRequest = {
   model: codexFixture.selectedModel, input: "incremental", instructions: "Synthetic instructions.", stream: true, store: false,
 };
+const decisionProvider = "opencode-decisions";
+const decisionModel = "gpt-6-luna-decision";
+const decisionProviderKey = "synthetic-jev-placeholder";
+const decisionProject = "fixture-decisions";
+const decisionScope = `/projects/${decisionProject}/roles/decision-router`;
+const decisionLabels = [
+  `project:${decisionProject}`, `provider:${decisionProvider}`, "role:decision-router", `vmodel:${VIRTUAL_MODELS.decision}`,
+];
+const decisionQuestion = { name: "urgent", type: "predicate", instructions: "Is this ticket urgent?" };
+const decisionRequest = { model: VIRTUAL_MODELS.decision, input: "Synthetic urgent ticket.", questions: [decisionQuestion] };
+const outOfRangeInput = "Synthetic out-of-range control.";
+const outOfRangeProbability = 1.25;
+const rejectionMarker = "synthetic-private-upstream-detail";
+const decisionAnswer = { name: "urgent", type: "predicate", probability: 0.75 };
+const decisionTokens = { input_tokens: 9, output_tokens: 3, total_tokens: 12 };
 const usageFile = "fixture.sqlite";
 
 function fixtureRequest(check) {
@@ -289,6 +306,136 @@ export async function checkCodexUsage(state) {
   }
 }
 
+async function createDecisionParityFixture() {
+  let calls = 0;
+  const fixture = await listenFixture(async (req, res) => {
+    const input = [decisionRequest.input, outOfRangeInput][calls++];
+    assert.ok(input);
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, systemOneRoute);
+    assert.deepEqual(req.headersDistinct.authorization, ["Bearer " + decisionProviderKey]);
+    assert.equal(req.headers["content-type"]?.split(";", 1)[0], "application/json");
+    assert.equal(req.headers[USER_PATH_HEADER.toLowerCase()], undefined);
+    assert.equal(req.headers[TAGGING_HEADER.toLowerCase()], undefined);
+    assert.deepEqual(await readFixtureJson(req), {
+      model: decisionModel, state: input,
+      questions: { urgent: { type: "noul", instructions: decisionQuestion.instructions } },
+    });
+
+    const valid = input === decisionRequest.input;
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      model: valid ? decisionModel : rejectionMarker,
+      answers: { urgent: { type: "noul", noul: valid ? decisionAnswer.probability : outOfRangeProbability } },
+      usage: { input_tokens: decisionTokens.input_tokens, output_tokens: decisionTokens.output_tokens },
+    }));
+  });
+  return { ...fixture, get calls() { return calls; } };
+}
+
+export async function checkDecisionUsage(origin, admin, waitMs = 4500) {
+  // Read after the successful call and before the rejection probe. Native
+  // GoModel can account for a response even if the boundary later rejects it.
+  const query = new URLSearchParams({
+    rows: "user_path", columns: "label", metric: "requests", cache_mode: "all",
+    endpoint: decisionsRoute, provider: decisionProvider, model: decisionModel,
+  });
+  const path = "/admin/usage/breakdown";
+  try {
+    const deadline = performance.now() + waitMs;
+    let rows, columns, cells;
+    while (true) {
+      const { status, body } = await requestLoopbackJson(origin + path + "?" + query, { headers: admin });
+      assert.equal(status, 200);
+      assert.equal(body.row_dimension, "user_path");
+      assert.equal(body.column_dimension, "label");
+      ({ rows, columns, cells } = body);
+      if (rows.length || columns.length || cells.length) break;
+      assert.ok(performance.now() < deadline, "usage flush deadline");
+      await pause(80);
+    }
+    assert.deepEqual(rows, [{ key: decisionScope }]);
+    assert.deepEqual(columns.map(({ key }) => key).sort(), decisionLabels);
+    const counts = { requests: 1, ...decisionTokens };
+    // Each label represents the same request. Do not add the cells together.
+    const totals = cells.map(({ row, column, requests, input_tokens, output_tokens, total_tokens }) =>
+      ({ row, column, requests, input_tokens, output_tokens, total_tokens })).sort((a, b) => a.column - b.column);
+    assert.deepEqual(totals, columns.map((_label, column) => ({ row: 0, column, ...counts })));
+    return { status: "pass", usage: { source: path, user_path: decisionScope, provider_name: decisionProvider,
+      model: decisionModel, labels: decisionLabels, ...counts } };
+  } catch {
+    return { status: "fail", leg: "gateway", check: "decisions-usage" };
+  }
+}
+
+async function compareDecisionParity(fixture, origin, admin) {
+  let check = "decisions-key";
+  let boundary;
+  try {
+    const key = await requestLoopbackJson(origin + "/admin/auth-keys", {
+      headers: admin, method: "POST", body: {
+        name: "fixture-decisions-inference", allowed_models: [decisionRequest.model],
+        dashboard_access: false, passthrough_access: false,
+      },
+    });
+    assert.ok(key.status === 201 && typeof key.body?.value === "string" && key.body.value.length);
+    assert.deepEqual(key.body.allowed_models, [decisionRequest.model]);
+
+    const token = "synthetic-parity-decision-ingress";
+    let native, outcome;
+    boundary = await listenFixture(createGoModelBoundary({
+      deskToken: "synthetic-parity-unused-desk", deskProject: decisionProject, attribution: { project: decisionProject },
+      readUsage: async () => ({ status: 403 }),
+      decision: {
+        token,
+        async invoke({ body, headers }) {
+          native = await requestLoopbackJson(origin + decisionsRoute, {
+            method: "POST", body, headers: {
+              ...headers, "content-type": "application/json", authorization: "Bearer " + key.body.value,
+            },
+          });
+          return native;
+        },
+        observe(value) { outcome = value; },
+      },
+    }));
+    const decide = input => requestLoopbackJson(boundary.origin + decisionsRoute, {
+      method: "POST", body: { ...decisionRequest, input }, headers: {
+        "content-type": "application/json", authorization: "Bearer " + token,
+        [USER_PATH_HEADER]: "/projects/fixture-spoof/roles/owner", [TAGGING_HEADER]: "project:fixture-spoof,role:owner",
+      },
+    });
+
+    check = "decisions-predicate";
+    const accepted = await decide(decisionRequest.input);
+    assert.equal(accepted.status, 200);
+    assert.equal(outcome, "accepted");
+    assert.equal(accepted.body.model, decisionModel);
+    assert.deepEqual(accepted.body.answers, [decisionAnswer]);
+    const { input_tokens, output_tokens, total_tokens } = accepted.body.usage;
+    assert.deepEqual({ input_tokens, output_tokens, total_tokens }, decisionTokens);
+    assert.equal(fixture.calls, 1);
+    const accounted = await checkDecisionUsage(origin, admin);
+    if (accounted.status !== "pass") return accounted;
+
+    check = "decisions-rejection";
+    const rejected = await decide(outOfRangeInput);
+    assert.equal(native.status, 200);
+    assert.equal(native.body.model, rejectionMarker);
+    assert.deepEqual(native.body.answers, [{ ...decisionAnswer, probability: outOfRangeProbability }]);
+    assert.equal(outcome, "predicate_rejected");
+    assert.deepEqual(rejected, { status: 502, body: { error: "decision unavailable" } });
+    assert.equal(fixture.calls, 2);
+    return { status: "pass", evidence: {
+      system_one_path: systemOneRoute, model: decisionModel, predicate: decisionAnswer, response_usage: decisionTokens,
+      native_usage: accounted.usage, out_of_range: { native_status: native.status, boundary_status: rejected.status },
+    } };
+  } catch {
+    return { status: "fail", leg: "gateway", check };
+  } finally {
+    await boundary?.close();
+  }
+}
+
 async function exerciseInNamespace(state, binary) {
   assert.ok(process.pid === 1 && process.connected);
   const ip = (...args) => execFileSync("/usr/bin/ip", args, { encoding: "utf8", timeout: 2000 });
@@ -301,28 +448,35 @@ async function exerciseInNamespace(state, binary) {
   const origin = "http://127.0.0.1:" + port;
   const placeholder = codexFixtureBearer(codexFixture.placeholderAccount);
   const anthropic = await createAnthropicParityFixture();
-  let codex, backend, exited, anthropicResult, codexResult;
+  let codex, decisions, backend, exited, anthropicResult, codexResult, decisionResult;
   try {
     codex = await createCodexParityFixture(placeholder);
+    decisions = await createDecisionParityFixture();
     await writeFile(join(state, "config.yaml"), JSON.stringify({
       server: { port, master_key: "${GOMODEL_MASTER_KEY}", auth_verify_enabled: true,
+        user_path_header: USER_PATH_HEADER,
         enable_passthrough_routes: true, enabled_passthrough_providers: ["anthropic"], realtime_enabled: false },
       admin: { endpoints_enabled: true, ui_enabled: false },
       offline: true, resilience: { retry: { max_retries: 0 }, circuit_breaker: { enabled: false } },
       logging: { enabled: false, log_headers: false, log_bodies: false },
       session: { enabled: true, auto_detect: false, builtin_rules: true },
-      usage: { enabled: true },
+      tagging: { headers: [{ header: TAGGING_HEADER, delimiter: ",", do_not_pass: true }] },
+      usage: { enabled: true, flush_interval: 1 },
       storage: { type: "sqlite", sqlite: { path: join(state, usageFile) } },
       providers: {
         anthropic: { type: "anthropic", base_url: anthropic.direct.origin + "/v1",
           api_key: "${ANTHROPIC_API_KEY}", models: [model], models_mode: "allowlist", billable: false },
         [codexFixture.provider]: codexFixtureProvider(codex.origin + codexBasePath),
+        [decisionProvider]: { type: "jev", base_url: decisions.origin, api_key: "${DECISION_API_KEY}",
+          models: [decisionModel], models_mode: "allowlist", billable: false },
       },
+      virtual_models: [{ source: decisionRequest.model, target: decisionProvider + "/" + decisionModel }],
     }), { flag: "wx", mode: 0o600 });
     backend = spawn(binary, [], {
       cwd: state, stdio: "ignore",
       env: { PATH: "/usr/bin:/bin", HOME: state, TMPDIR: state, GOMODEL_OFFLINE: "true",
-        GOMODEL_MASTER_KEY: master, ANTHROPIC_API_KEY: providerKey, CHATGPT_API_KEY: placeholder },
+        GOMODEL_MASTER_KEY: master, ANTHROPIC_API_KEY: providerKey, CHATGPT_API_KEY: placeholder,
+        DECISION_API_KEY: decisionProviderKey },
     });
     exited = once(backend, "close").catch(() => [null]);
     const admin = { authorization: "Bearer " + master, "content-type": "application/json" };
@@ -354,9 +508,11 @@ async function exerciseInNamespace(state, binary) {
       "content-type": "application/json", authorization: "Bearer " + codexKey.body.value,
     } });
     if (codexResult.status !== "pass") return codexResult;
+    decisionResult = await compareDecisionParity(decisions, origin, admin);
+    if (decisionResult.status !== "pass") return decisionResult;
   } finally {
     try {
-      await Promise.all([anthropic.close(), codex?.close()]);
+      await Promise.all([anthropic.close(), codex?.close(), decisions?.close()]);
     } finally {
       if (backend) {
         backend.kill("SIGTERM");
@@ -367,7 +523,9 @@ async function exerciseInNamespace(state, binary) {
   }
   const native = await checkCodexUsage(state);
   if (native.status !== "pass") return native;
-  return { status: "pass", checks: { ...anthropicResult.checks, codex: { ...codexResult.stream, native_usage: native.usage } } };
+  return { status: "pass", checks: {
+    ...anthropicResult.checks, codex: { ...codexResult.stream, native_usage: native.usage }, decisions: decisionResult.evidence,
+  } };
 }
 
 export async function collectParityResult(state, child, signal = AbortSignal.timeout(25_000)) {
