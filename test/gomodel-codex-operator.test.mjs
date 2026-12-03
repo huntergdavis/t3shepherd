@@ -271,14 +271,43 @@ test("operator serializes the native list and save for the configured row", asyn
   assert.equal(writes, 1);
 });
 
-test("fixture keeps post-save readback with its IPC request", async () => {
+function rotationFixturePeers() {
   const parent = new EventEmitter();
   const worker = new EventEmitter();
   parent.connected = worker.connected = true;
   parent.send = message => queueMicrotask(() => worker.emit("message", message));
   worker.send = message => queueMicrotask(() => parent.emit("message", message));
-  const peer = createQualificationPeer(parent, () => { throw new Error("unexpected_peer_call"); }, false);
+  return { worker, peer: createQualificationPeer(parent, () => { throw new Error("unexpected_peer_call"); }, false) };
+}
 
+test("fixture denies out-of-scope IPC when backend readback is unavailable", async t => {
+  const { worker, peer } = rotationFixturePeers();
+  const candidate = token(10);
+  let backendCalls = 0;
+  async function unavailable() {
+    backendCalls++;
+    throw new Error("backend_unavailable");
+  }
+  attachRotationFixture(worker, {
+    target: settings,
+    rememberToken() {},
+    readRows: unavailable,
+    dispatch: createCodexOperatorUpdate({ ...await binding(t), config, request: unavailable }),
+  });
+
+  const denied = { status: 403, result: "denied" };
+  await t.test("unsupported operations", async () => {
+    assert.deepEqual(await peer.call("admin-request", { token: candidate }), denied);
+    assert.deepEqual(await peer.call("stream-open", { id: 1 }), denied);
+  });
+  await t.test("rotation with a caller-selected destination", async () => {
+    assert.deepEqual(await peer.call(operation, { token: candidate, name: "other-fixture" }), denied);
+  });
+  assert.equal(backendCalls, 0);
+});
+
+test("fixture keeps post-save readback with its IPC request", async () => {
+  const { worker, peer } = rotationFixturePeers();
   const first = token(10, "first");
   const second = token(10, "second");
   const uncertain = token(10, "uncertain");
@@ -313,6 +342,8 @@ test("fixture keeps post-save readback with its IPC request", async () => {
     ]);
     assert.deepEqual(await peer.call(operation, { token: second }), { status: 409, result: "update_in_progress" });
     assert.deepEqual(await peer.call("admin-request", { token: second }), { status: 403, result: "denied" });
+    assert.deepEqual(await peer.call(operation, { token: second, name: "other-fixture" }),
+      { status: 403, result: "denied" });
     assert.equal(writes, 1);
     assert.equal(reads, 2);
   } finally {
