@@ -11,7 +11,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createGoModelBoundary, decisionsRoute, nativeUsagePath, usageWindowDays } from "../lib/gomodel-boundary.mjs";
-import { TAGGING_HEADER, USER_PATH_HEADER, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { buildAttributionHeaders, TAGGING_HEADER, USER_PATH_HEADER, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 import { codexBasePath, systemOneRoute } from "../lib/gomodel-egress-relay.mjs";
 import {
   codexFixture, codexFixtureBearer, codexFixtureEvents, codexFixtureProvider, codexFixtureUsage, readCodexFixtureRequest,
@@ -26,6 +26,7 @@ const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861
 const providerPath = "/v1/messages";
 const gatewayPath = "/p/anthropic" + providerPath;
 const model = "fixture-model";
+const anthropicAttribution = buildAttributionHeaders({ project: "fixture-claude", role: "writer", provider: "claudeAgent" });
 const providerKey = "synthetic-anthropic-placeholder";
 const master = "synthetic-parity-master";
 const headers = {
@@ -42,6 +43,8 @@ const bufferedUsage = {
   read: { input_tokens: 8, output_tokens: 3, cache_read_input_tokens: 48 },
 };
 const checks = ["create", "read", "stream"];
+const streamStartUsage = { input_tokens: 9, output_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 48 };
+const streamFinalUsage = { output_tokens: 3 };
 const codexRequest = {
   model: codexFixture.selectedModel, input: "incremental", instructions: "Synthetic instructions.", stream: true, store: false,
 };
@@ -76,12 +79,16 @@ function fixtureRequest(check) {
   };
 }
 
-function message(fields) {
-  return { id: "msg_fixture", type: "message", role: "assistant", model, ...fields };
+function messageId(check) {
+  return "msg_fixture_" + check;
+}
+
+function message(check, fields) {
+  return { id: messageId(check), type: "message", role: "assistant", model, ...fields };
 }
 
 function bufferedReply(check) {
-  return message({ content: [{ type: "text", text: answer }], stop_reason: "end_turn", stop_sequence: null,
+  return message(check, { content: [{ type: "text", text: answer }], stop_reason: "end_turn", stop_sequence: null,
     usage: bufferedUsage[check] });
 }
 
@@ -91,14 +98,14 @@ function event(type, fields = {}) {
 
 // The provider withholds the tail until the client sees this text delta.
 const firstFrames = Buffer.from(
-  event("message_start", { message: message({ content: [], stop_reason: null, stop_sequence: null,
-    usage: { input_tokens: 9, output_tokens: 1, cache_creation_input_tokens: 0 } }) }) +
+  event("message_start", { message: message("stream", { content: [], stop_reason: null, stop_sequence: null,
+    usage: streamStartUsage }) }) +
   event("content_block_start", { index: 0, content_block: { type: "text", text: "" } }) +
   event("content_block_delta", { index: 0, delta: { type: "text_delta", text: answer } }),
 );
 const lastFrames = Buffer.from(
   event("content_block_stop", { index: 0 }) +
-  event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 3 } }) +
+  event("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: streamFinalUsage }) +
   event("message_stop"),
 );
 const codexEvents = codexFixtureEvents();
@@ -238,6 +245,58 @@ export async function compareAnthropicParity(fixture, gateway) {
   }
   if (fixture.calls.join(",") !== [...checks, ...checks].join(",")) return { status: "fail", check: "upstream-calls" };
   return { status: "pass", checks: evidence };
+}
+
+export async function checkAnthropicUsage(state) {
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(join(state, usageFile), { readOnly: true });
+    try {
+      const rows = db.prepare(`
+        SELECT provider_id, user_path, provider_name, model, labels, cache_type, billable,
+               input_tokens, output_tokens, total_tokens,
+               json_extract(raw_data, '$.cache_creation_input_tokens') AS cache_creation_input_tokens,
+               json_extract(raw_data, '$.cache_read_input_tokens') AS cache_read_input_tokens
+        FROM usage WHERE endpoint = ? LIMIT ?
+      `).all(gatewayPath, checks.length + 1);
+      assert.equal(rows.length, checks.length);
+      const byId = new Map(rows.map(({ provider_id, ...fields }) => [provider_id, fields]));
+      const scope = anthropicAttribution[USER_PATH_HEADER];
+      const labels = anthropicAttribution[TAGGING_HEADER].split(",").sort();
+      const turns = {};
+      const totals = { input_tokens: 0, output_tokens: 0, total_tokens: 0 };
+      for (const check of checks) {
+        const row = byId.get(messageId(check));
+        assert.ok(row);
+        const wire = bufferedUsage[check] ?? { ...streamStartUsage, ...streamFinalUsage };
+        const { user_path, provider_name, model: recordedModel, labels: recordedLabels,
+          cache_type, billable, ...counts } = row;
+        assert.equal(user_path, scope);
+        assert.equal(provider_name, "anthropic");
+        assert.equal(recordedModel, model);
+        assert.deepEqual(JSON.parse(recordedLabels).sort(), labels);
+        assert.equal(cache_type, null);
+        assert.equal(billable, 0);
+        // v0.2.8 stores base input and output totals here, with positive
+        // provider cache counts in raw_data. Wire presence is checked separately.
+        assert.deepEqual(counts, {
+          input_tokens: wire.input_tokens,
+          output_tokens: wire.output_tokens,
+          total_tokens: wire.input_tokens + wire.output_tokens,
+          cache_creation_input_tokens: wire.cache_creation_input_tokens || null,
+          cache_read_input_tokens: wire.cache_read_input_tokens || null,
+        });
+        turns[check] = counts;
+        for (const field of Object.keys(totals)) totals[field] += counts[field];
+      }
+      return { status: "pass", usage: { endpoint: gatewayPath, user_path: scope, provider_name: "anthropic", model,
+        labels, requests: rows.length, ...totals, turns } };
+    } finally {
+      db.close();
+    }
+  } catch {
+    return { status: "fail", leg: "gateway", check: "anthropic-usage" };
+  }
 }
 
 async function createCodexParityFixture(placeholder) {
@@ -584,7 +643,7 @@ async function exerciseInNamespace(state, binary) {
         name: "fixture-decisions-inference", allowed_models: [decisionRequest.model],
       }),
     };
-    anthropicResult = await compareAnthropicParity(anthropic, { origin, headers: keys.anthropic });
+    anthropicResult = await compareAnthropicParity(anthropic, { origin, headers: { ...keys.anthropic, ...anthropicAttribution } });
     if (anthropicResult.status !== "pass") return anthropicResult;
 
     codexResult = await compareCodexParity(codex, { origin, headers: {
@@ -610,10 +669,13 @@ async function exerciseInNamespace(state, binary) {
       }
     }
   }
-  const native = await checkCodexUsage(state);
-  if (native.status !== "pass") return native;
+  const anthropicNative = await checkAnthropicUsage(state);
+  if (anthropicNative.status !== "pass") return anthropicNative;
+  const codexNative = await checkCodexUsage(state);
+  if (codexNative.status !== "pass") return codexNative;
   return { status: "pass", checks: {
-    ...anthropicResult.checks, codex: { ...codexResult.stream, native_usage: native.usage }, decisions: decisionResult.evidence,
+    ...anthropicResult.checks, anthropic_native_usage: anthropicNative.usage,
+    codex: { ...codexResult.stream, native_usage: codexNative.usage }, decisions: decisionResult.evidence,
     key_boundary: { managed: managedResult.evidence, public_fixture: decisionResult.access },
   } };
 }

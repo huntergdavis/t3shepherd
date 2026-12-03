@@ -14,8 +14,8 @@ import { fileURLToPath } from "node:url";
 import { codexFixtureEvents } from "../scripts/gomodel-codex-qualification-fixture.mjs";
 import { openLoopback, readFixtureJson, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 import {
-  checkCodexUsage, checkDecisionUsage, checkManagedKeyBoundary, collectParityResult, compareAnthropicParity, compareCodexParity,
-  createAnthropicParityFixture,
+  checkAnthropicUsage, checkCodexUsage, checkDecisionUsage, checkManagedKeyBoundary, collectParityResult,
+  compareAnthropicParity, compareCodexParity, createAnthropicParityFixture,
 } from "../scripts/verify-gomodel-parity.mjs";
 
 const pass = {
@@ -30,9 +30,23 @@ const pass = {
       gateway: { cache_creation_input_tokens: null, cache_read_input_tokens: 48 },
     },
     stream: {
-      direct: { cache_creation_input_tokens: 0, cache_read_input_tokens: null, delta_before_completion: true },
-      gateway: { cache_creation_input_tokens: 0, cache_read_input_tokens: null, delta_before_completion: true },
+      direct: { cache_creation_input_tokens: 0, cache_read_input_tokens: 48, delta_before_completion: true },
+      gateway: { cache_creation_input_tokens: 0, cache_read_input_tokens: 48, delta_before_completion: true },
     },
+  },
+};
+
+const anthropicUsage = {
+  endpoint: "/p/anthropic/v1/messages", user_path: "/projects/fixture-claude/roles/writer",
+  provider_name: "anthropic", model: "fixture-model", labels: ["project:fixture-claude", "provider:claudeagent", "role:writer"],
+  requests: 3, input_tokens: 24, output_tokens: 9, total_tokens: 33,
+  turns: {
+    create: { input_tokens: 7, output_tokens: 3, total_tokens: 10,
+      cache_creation_input_tokens: 48, cache_read_input_tokens: null },
+    read: { input_tokens: 8, output_tokens: 3, total_tokens: 11,
+      cache_creation_input_tokens: null, cache_read_input_tokens: 48 },
+    stream: { input_tokens: 9, output_tokens: 3, total_tokens: 12,
+      cache_creation_input_tokens: null, cache_read_input_tokens: 48 },
   },
 };
 
@@ -143,6 +157,49 @@ test("detects a gateway that waits for stream completion before forwarding a del
 
 test("detects a stream that ends after a delta but before completion", async t => {
   assert.deepEqual(await mockParity(t, { dropCompletion: true }), { status: "fail", leg: "gateway", check: "stream" });
+});
+
+test("requires one non-billable native Anthropic row per gateway response with the expected scope and counts", async t => {
+  const state = await mkdtemp(join(tmpdir(), "gomodel-anthropic-parity-usage-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const db = new DatabaseSync(join(state, "fixture.sqlite"));
+  try {
+    db.exec(`CREATE TABLE usage (
+      provider_id TEXT, user_path TEXT, provider_name TEXT, model TEXT, labels TEXT, cache_type TEXT, billable INTEGER,
+      input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER, raw_data TEXT, endpoint TEXT
+    )`);
+    const insert = db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    for (const [turn, counts] of Object.entries(anthropicUsage.turns).reverse()) {
+      const { input_tokens, output_tokens, total_tokens, ...cacheTokens } = counts;
+      const rawData = Object.fromEntries(Object.entries(cacheTokens).filter(([, count]) => count !== null));
+      insert.run("msg_fixture_" + turn, anthropicUsage.user_path, anthropicUsage.provider_name, anthropicUsage.model,
+        JSON.stringify(anthropicUsage.labels.toReversed()), null, 0, input_tokens, output_tokens, total_tokens,
+        JSON.stringify(rawData), anthropicUsage.endpoint);
+    }
+    assert.deepEqual(await checkAnthropicUsage(state), { status: "pass", usage: anthropicUsage });
+    db.exec("CREATE TEMP TABLE original_usage AS SELECT * FROM usage");
+
+    for (const [name, sql] of [
+      ["missing turn", "DELETE FROM usage WHERE provider_id = 'msg_fixture_create'"],
+      ["duplicate turn", "UPDATE usage SET provider_id = 'msg_fixture_create' WHERE provider_id = 'msg_fixture_read'"],
+      ["extra row", "INSERT INTO usage SELECT * FROM usage WHERE provider_id = 'msg_fixture_create'"],
+      ["wrong endpoint", "UPDATE usage SET endpoint = '/v1/messages' WHERE provider_id = 'msg_fixture_stream'"],
+      ["wrong scope", "UPDATE usage SET user_path = '/projects/synthetic-hidden-marker'"],
+      ["wrong provider", "UPDATE usage SET provider_name = 'other'"],
+      ["wrong model", "UPDATE usage SET model = 'other'"],
+      ["wrong labels", "UPDATE usage SET labels = '[]'"],
+      ["response cache hit", "UPDATE usage SET cache_type = 'exact'"],
+      ["billable row", "UPDATE usage SET billable = 1"],
+      ["wrong total", "UPDATE usage SET total_tokens = 13 WHERE provider_id = 'msg_fixture_stream'"],
+      ["missing cache count", "UPDATE usage SET raw_data = NULL WHERE provider_id = 'msg_fixture_stream'"],
+    ]) {
+      db.exec(sql);
+      assert.deepEqual(await checkAnthropicUsage(state), { status: "fail", leg: "gateway", check: "anthropic-usage" }, name);
+      db.exec("DELETE FROM usage; INSERT INTO usage SELECT * FROM original_usage");
+    }
+  } finally {
+    db.close();
+  }
 });
 
 async function mockCodex(t, { bufferStream = false, mutateTail = tail => tail } = {}) {
@@ -413,7 +470,7 @@ test("pinned GoModel passes Anthropic, Codex, Decisions and key boundary parity 
   t.after(() => rm(temp, { recursive: true, force: true }));
   const result = cli("--synthetic", binary, temp);
   assert.deepEqual(result, { code: 0, report: { scope, status: "pass", checks: {
-    ...pass.checks, codex: { ...codexStream, native_usage: codexUsage }, decisions,
+    ...pass.checks, anthropic_native_usage: anthropicUsage, codex: { ...codexStream, native_usage: codexUsage }, decisions,
     key_boundary: { managed: managedBoundary, public_fixture: publicBoundary },
   } } });
   assert.deepEqual(await readdir(temp), []);
