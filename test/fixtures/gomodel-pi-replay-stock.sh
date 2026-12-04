@@ -26,3 +26,13 @@ e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774  node_modules/@
 2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c  gomodel
 SUMS
 )
+
+remove_pi_replay_work() {
+  local work=$1
+  if [[ -d "$work/stock" ]]; then
+    # Visit parents first so even a partially copied read-only tree can be
+    # traversed and removed. Never follow copied symlinks into the source.
+    find -P "$work/stock" -type d -exec chmod u+rwx -- {} \;
+  fi
+  rm -rf -- "$work"
+}

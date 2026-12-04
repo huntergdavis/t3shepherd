@@ -13,7 +13,7 @@ lane=$(dirname -- "$checkout")
 source "$checkout/test/fixtures/gomodel-pi-replay-stock.sh"
 receipts=$(mktemp -d "$lane/pi-$mode.XXXXXX")
 work=$(mktemp -d "$lane/tmp.XXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+trap 'remove_pi_replay_work "$work"' EXIT
 scratch="$work/runtime"
 mkdir -- "$scratch"
 upstream="$work/stock"

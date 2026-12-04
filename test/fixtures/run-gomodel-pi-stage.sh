@@ -4,6 +4,7 @@ umask 077
 
 checkout=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 lane=$(dirname -- "$checkout")
+source "$checkout/test/fixtures/gomodel-pi-replay-stock.sh"
 receipts=$(mktemp -d "$lane/pi-stage-evidence.XXXXXX")
 work=$(mktemp -d "${TMPDIR:?Use a sibling TMPDIR}/pi-stage.XXXXXX")
 scratch="$work/runtime"
@@ -11,12 +12,11 @@ cleanup() {
   for name in pi-stage-stock-evidence.json gateway-capture.txt gateway-packets.txt stage-error.log fixture-phases.jsonl admission-observed.json process-observed.json; do
     if [[ -f "$scratch/$name" ]]; then cp -- "$scratch/$name" "$receipts/"; fi
   done
-  rm -rf -- "$work"
+  remove_pi_replay_work "$work"
 }
 trap cleanup EXIT
 mkdir -- "$scratch"
 upstream="$work/stock"
-source "$checkout/test/fixtures/gomodel-pi-replay-stock.sh"
 prepare_pi_replay_stock "$lane/upstream" "$upstream" | tee "$receipts/stock-checks.txt"
 printf 'Evidence directory %s\n' "$receipts"
 printf 'root:x:0:0:fixture:/scratch:/bin/sh\n' > "$scratch/passwd"
