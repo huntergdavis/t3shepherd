@@ -67,16 +67,20 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
     send({ type: "reply", id: message.id, result });
   });
 
-  function call(op, input, deadlineMs = timeoutMs) {
+  function call(op, input, deadlineMs = timeoutMs, signal) {
+    signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const id = ++sequence;
       const finish = result => {
         pending.delete(id);
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         if (result === undefined) reject(new Error("Private relay unavailable"));
         else resolve(result);
       };
-      const timer = setTimeout(() => finish(undefined), deadlineMs);
+      const abort = () => finish(undefined);
+      const timer = setTimeout(abort, deadlineMs);
+      signal?.addEventListener("abort", abort, { once: true });
       pending.set(id, finish);
       send({ type: "call", id, op, input });
     });

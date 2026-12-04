@@ -5,6 +5,8 @@ import { hostname, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { createClaudeStageEgress } from "../lib/gomodel-egress-relay.mjs";
+import { createClaudeRuntime, readClaudeCredential } from "./gomodel-claude-runtime.mjs";
 import { runClaudeStage } from "../lib/gomodel-claude-stage.mjs";
 
 const exec = promisify(execFile);
@@ -25,10 +27,17 @@ async function main(args, signal) {
     throw new Error("dirty_launch");
   }
   const root = join(operator.homedir, "workspace", "t3shepherd-scratch", "vp-claude-launches");
+  const runPath = join(root, `run-${approvalId}`);
   return runClaudeStage({
-    root, runPath: join(root, `run-${approvalId}`), approvalId,
+    root, runPath, approvalId,
     operator: operator.username, uid: operator.uid, host: hostname(), release: { revision, tree, pushCi },
-    adapterPath: join(root, "runtime.mjs"), signal,
+    adapterPath: join(root, "site-binding.mjs"), signal,
+    loadAdapter: (bytes, plan) => {
+      if (plan.configuration !== join(runPath, "configuration.json") ||
+          plan.baseline !== join(runPath, "direct.json")) throw new Error("invalid_site");
+      return createClaudeRuntime(bytes, async () =>
+        createClaudeStageEgress(await readClaudeCredential(runPath, plan.custody.provider), plan.lane.model));
+    },
   });
 }
 
