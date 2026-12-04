@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
-import { createDecisionRouter } from "../lib/decision-router.mjs";
+import { createTypedDecisionLedger, queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
+import { createDecisionRouter, createTypedDecisionRouter } from "../lib/decision-router.mjs";
 import { createGoModelBoundary } from "../lib/gomodel-boundary.mjs";
 
 const question = { name: "urgent", type: "predicate", instructions: "Is the synthetic ticket urgent?" };
@@ -325,4 +325,233 @@ test("stops WAL growth while a snapshot pins the log and resumes after release",
   } finally {
     reader.close();
   }
+});
+
+const typedChoiceSpec = {
+  specId: "routing_v1", minConfidence: 0.75, fallbackAction: "defer",
+  question: {
+    name: "routing", type: "choice", instructions: "synthetic-instructions-marker",
+    choices: [{ value: "zeta" }, { value: "alpha", description: "synthetic-description-marker" }, { value: "middle" }],
+  },
+};
+const typedScoreSpec = {
+  ...typedChoiceSpec, specId: "quality_v1", scoreAction: "review_score",
+  question: {
+    name: "quality", type: "score", instructions: "Rate the synthetic result.",
+    levels: [{ label: "low" }, { label: "medium" }, { label: "high" }],
+  },
+};
+const rawChoice = { type: "choice", choice: "alpha", confidence: 0.9, probabilities: { middle: 0, alpha: 0.25, zeta: 0.75 } };
+const rawScore = { type: "score", score: 1.75, confidence: 0.8, probabilities: { 2: 0.75, 0: 0, 1: 0.25 } };
+const sourceReply = (answer, name = "routing") => ({ status: 200, body: { answers: { [name]: answer } } });
+
+test("typed admission opts in with local IDs, a bounded rubric, and positive confidence", async () => {
+  assert.throws(() => createDecisionRouter(typedChoiceSpec, () => {}), /named predicate/);
+  for (const patch of [
+    { specId: "Unversioned ID" }, { minConfidence: 0 }, { maxInputChars: 4097 },
+    { question: { ...typedChoiceSpec.question, choices: [{ value: "alpha" }, { value: "alpha" }] } },
+    { ...typedScoreSpec, scoreAction: undefined },
+  ]) {
+    assert.throws(() => createTypedDecisionRouter({ ...typedChoiceSpec, ...patch }, () => {}), TypeError);
+  }
+  const route = createTypedDecisionRouter({ ...typedChoiceSpec, maxInputChars: 3 }, (request, signal) => {
+    assert.equal(request.path, "/v1/decisions");
+    assert.deepEqual(request.body, { model: "shepherd/decision", input: "ab", questions: [typedChoiceSpec.question] });
+    assert.equal(signal.aborted, false);
+    return sourceReply(rawChoice);
+  });
+  assert.deepEqual(await route("ab😀"), {
+    source: "gomodel", costUsd: null, action: "alpha", confidence: 0.9,
+    typed: { schema_version: 1, spec_id: "routing_v1", type: "choice", choice_id: "alpha" },
+  });
+});
+
+test("typed source validation rejects probability and confidence collisions before translation", async () => {
+  const normalized = {
+    status: 200,
+    body: { answers: [{
+      name: "routing", ...rawChoice, probabilities: ["zeta", "alpha", "middle"]
+        .map(value => ({ value, probability: rawChoice.probabilities[value] })),
+    }] },
+  };
+  const missingConfidence = { ...rawChoice };
+  delete missingConfidence.confidence;
+  const cases = [
+    ["stock-normalized response", normalized],
+    ["omitted zero", sourceReply({ ...rawChoice, probabilities: { alpha: 0.25, zeta: 0.75 } })],
+    ["extra key", sourceReply({ ...rawChoice, probabilities: { ...rawChoice.probabilities, extra: 0 } })],
+    ["wrong mass", sourceReply({ ...rawChoice, probabilities: { ...rawChoice.probabilities, zeta: 0 } })],
+    ["missing confidence", sourceReply(missingConfidence)],
+    ["null confidence", sourceReply({ ...rawChoice, confidence: null })],
+    ["unlisted choice", sourceReply({ ...rawChoice, choice: "synthetic-unlisted-marker" })],
+    ["wrong question", sourceReply(rawChoice, "other")],
+    ["extra answer", { status: 200, body: { answers: { routing: rawChoice, other: rawChoice } } }],
+    ["malformed body", { status: 200, body: null }],
+  ];
+  for (const [description, response] of cases) {
+    const route = createTypedDecisionRouter(typedChoiceSpec, () => response);
+    const decision = await route(input);
+    assert.deepEqual(summary(decision), { ...fallback("invalid-response"), action: "defer" }, description);
+    assert.equal(decision.typed.choice_id, undefined, description);
+  }
+  for (const [response, reason, confidence] of [
+    [sourceReply({ ...rawChoice, confidence: 0 }), "low-confidence", 0],
+    [sourceReply({ ...rawChoice, confidence: 0.74 }), "low-confidence", 0.74],
+    [sourceReply({ type: "refusal", reason: "synthetic-refusal-marker" }), "refusal", 0],
+    [{ status: 503 }, "client-unavailable", 0],
+  ]) {
+    const result = await createTypedDecisionRouter(typedChoiceSpec, () => response)(input);
+    assert.deepEqual(summary(result), { ...fallback(reason, confidence), action: "defer" });
+    assert.equal(result.typed.choice_id, undefined);
+  }
+});
+
+test("typed score retains a fractional result and rejects scores outside its configured rubric", async () => {
+  for (const score of [0, 1.75, 2]) {
+    const route = createTypedDecisionRouter(typedScoreSpec, () =>
+      sourceReply({ ...rawScore, score, confidence: 0.75 }, "quality"));
+    const result = await route(input);
+    assert.equal(result.action, "review_score");
+    assert.equal(result.confidence, 0.75);
+    assert.equal(result.typed.score, score);
+  }
+  for (const score of [-0.01, 2.01, NaN, null]) {
+    const route = createTypedDecisionRouter(typedScoreSpec, () => sourceReply({ ...rawScore, score }, "quality"));
+    assert.equal((await route(input)).reason, "invalid-response");
+  }
+  const wrongIndex = { ...rawScore, probabilities: { 0: 0, 1: 0.25, 3: 0.75 } };
+  const route = createTypedDecisionRouter(typedScoreSpec, () => sourceReply(wrongIndex, "quality"));
+  assert.equal((await route(input)).reason, "invalid-response");
+});
+
+test("typed routing reuses rule short circuit and aborts the source at the deadline", async () => {
+  const ruleRoute = createTypedDecisionRouter({
+    ...typedChoiceSpec, rules: [{ id: "local", action: "defer", matches: () => true }],
+  }, () => assert.fail("rule should short-circuit the source"));
+  assert.equal((await ruleRoute(input)).source, "rule");
+  let signal;
+  const route = createTypedDecisionRouter({ ...typedChoiceSpec, timeoutMs: 10 }, (_, provided) => {
+    signal = provided;
+    return new Promise(() => {});
+  });
+  assert.equal((await route(input)).reason, "timeout");
+  assert.equal(signal.aborted, true);
+});
+
+test("typed ledger records projected outcomes separately from predicate consumers", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "typed-decision-ledger-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "typed.sqlite");
+  const ledger = createTypedDecisionLedger(path);
+  const stateText = "synthetic-input-marker";
+  const subjectRef = "synthetic-subject-marker";
+  const record = decision => ledger.recordDecision({ project: "fixture", workflow: "typed", stateText, subjectRef, decision });
+  const accepted = await createTypedDecisionRouter(typedChoiceSpec, () => sourceReply(rawChoice))(stateText);
+  const scored = await createTypedDecisionRouter(typedScoreSpec, () => sourceReply(rawScore, "quality"))(stateText);
+  const refused = await createTypedDecisionRouter(typedChoiceSpec, () =>
+    sourceReply({ type: "refusal", reason: "synthetic-refusal-marker" }))(stateText);
+  const choiceId = record(accepted);
+  const reader = new DatabaseSync(path, { readOnly: true });
+  try {
+    assert.equal(reader.prepare("PRAGMA journal_mode").get().journal_mode, "wal");
+    assert.equal(reader.prepare("SELECT count(*) AS count FROM decisions").get().count, 1);
+    record(scored);
+    record(refused);
+    const outcome = { action: "alpha", ok: true, notes: "synthetic-notes-marker" };
+    assert.equal(ledger.recordOutcome(choiceId, outcome), true);
+    assert.equal(ledger.recordOutcome(choiceId, { action: "defer", ok: false }), false);
+    const [fallbackRow, scoreRow, choiceRow] = ledger.queryDecisions({ workflow: "typed" });
+    assert.deepEqual(JSON.parse(choiceRow.questions_json), [{ schema_version: 1, spec_id: "routing_v1", type: "choice" }]);
+    assert.deepEqual(JSON.parse(choiceRow.answers_json), [{ choice_id: "alpha" }]);
+    assert.deepEqual(JSON.parse(scoreRow.answers_json), [{ score: 1.75 }]);
+    assert.deepEqual(JSON.parse(fallbackRow.answers_json), []);
+    assert.equal(fallbackRow.reason, "refusal");
+    assert.equal(choiceRow.outcome_ok, 1);
+    assert.equal(choiceRow.outcome_action, "alpha");
+    assert.equal(choiceRow.outcome_notes, "");
+    assert.equal(choiceRow.state_text, "");
+    assert.equal(choiceRow.subject_ref, null);
+    assert.throws(() => queryDecisions(path), /Unrecognized decision ledger database/);
+    assert.throws(() => recordDecision(path, { project: "fixture", workflow: "typed", stateText, decision: accepted }),
+      /Typed decisions require a typed ledger/);
+    const predicatePath = join(dir, "predicate.sqlite");
+    recordDecision(predicatePath, {
+      project: "fixture", workflow: "predicate", stateText,
+      decision: await createDecisionRouter(spec, () => reply(0.9))(input),
+    });
+    assert.throws(() => createTypedDecisionLedger(predicatePath).queryDecisions(), /Unrecognized decision ledger database/);
+    assert.equal(statSync(path).mode & 0o777, 0o600);
+    for (const suffix of ["", "-wal", "-shm"]) {
+      assert.equal(statSync(path + suffix).mode & 0o777, 0o600);
+      assert.doesNotMatch(readFileSync(path + suffix, "utf8"), /synthetic-[a-z]+-marker/);
+    }
+  } finally {
+    reader.close();
+  }
+});
+
+test("typed admission and the ledger share the credential-like identifier guard", async t => {
+  const unsafeChoice = [
+    ...typedChoiceSpec.question.choices, { value: "ghp_example" },
+  ];
+  for (const patch of [
+    { specId: "github_pat_status" },
+    { fallbackAction: "ghp_example" },
+    { question: { ...typedChoiceSpec.question, choices: unsafeChoice } },
+    { ...typedScoreSpec, scoreAction: "ghp_example" },
+    { rules: [{ id: "ghp_example", action: "defer", matches: () => false }] },
+    { rules: [{ id: "safe_rule", action: "ghp_example", matches: () => false }] },
+  ]) {
+    assert.throws(() => createTypedDecisionRouter({ ...typedChoiceSpec, ...patch }, () => {}),
+      /Credential-like decision ledger identifier/);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "typed-labels-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledger = createTypedDecisionLedger(join(dir, "typed.sqlite"));
+  const record = decision => ledger.recordDecision({ project: "fixture", workflow: "typed", decision });
+  const route = createTypedDecisionRouter({
+    ...typedChoiceSpec, rules: [{ id: "Local-Rule", action: "Manual-Review", matches: text => text === "rule" }],
+  }, () => sourceReply(rawChoice));
+  const accepted = await route(input);
+  record(accepted);
+  record(await route("rule"));
+  record(await route(""));
+  assert.throws(() => record({ ...accepted, typed: { ...accepted.typed, spec_id: "github_pat_status" } }),
+    /Credential-like decision ledger identifier/);
+  assert.throws(() => record({ ...accepted, action: "ghp_example", typed: { ...accepted.typed, choice_id: "ghp_example" } }),
+    /Credential-like decision ledger identifier/);
+  assert.deepEqual(ledger.queryDecisions().map(row => [row.chosen_action, row.rule_id]), [
+    ["defer", null], ["manual-review", "local-rule"], ["alpha", null],
+  ]);
+});
+
+test("typed writer accepts only fixed fallback reasons and rejects reasons on other sources", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "typed-reasons-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledger = createTypedDecisionLedger(join(dir, "typed.sqlite"));
+  const record = decision => ledger.recordDecision({ project: "fixture", workflow: "typed", decision });
+  const route = createTypedDecisionRouter(typedChoiceSpec, () =>
+    sourceReply({ type: "refusal", reason: "synthetic-provider-refusal-marker" }));
+  const refused = await route(input);
+  assert.equal(refused.reason, "refusal");
+  for (const reason of [undefined, null, "REFUSAL", "synthetic-provider-refusal-marker"]) {
+    assert.throws(() => record({ ...refused, reason }), /Invalid typed ledger evidence/);
+  }
+  const accepted = await createTypedDecisionRouter(typedChoiceSpec, () => sourceReply(rawChoice))(input);
+  const rule = await createTypedDecisionRouter({
+    ...typedChoiceSpec, rules: [{ id: "local", action: "defer", matches: () => true }],
+  }, () => {})(input);
+  for (const decision of [accepted, rule]) {
+    for (const reason of ["refusal", null]) {
+      assert.throws(() => record({ ...decision, reason }), /Invalid typed ledger evidence/);
+    }
+    record(decision);
+  }
+  for (const reason of ["invalid-input", "rule-error", "timeout", "client-unavailable", "invalid-response", "refusal", "low-confidence"]) {
+    record({ ...refused, reason });
+  }
+  assert.deepEqual(ledger.queryDecisions().map(row => row.reason), [
+    "low-confidence", "refusal", "invalid-response", "client-unavailable", "timeout", "rule-error", "invalid-input", null, null,
+  ]);
 });
