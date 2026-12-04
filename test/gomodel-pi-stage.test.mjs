@@ -98,12 +98,16 @@ test("competing Pi consumers spend once and failed exercise closes its adapter",
 test("incomplete Pi receipts whitelist upstream fields and omit error details", async t => {
   const stage = await fixture(t, undefined, () => ({
     attempted: true, status: 401, fields: "single", base: "other", syntax: "valid", failure: "status",
+    subtype: "private media subtype",
+    json: { shape: "object", keys: { error: true, detail: "private detail", "private header": true },
+      body: "private body" },
     response: "private provider text", path: "/private/credential",
     error: { type: "authentication_error", code: "private response code", param: null, message: "private message" },
   }));
   const receipt = await stage.run();
   assert.deepEqual(receipt.diagnostic, { substage: "denial probes", upstream: {
-    status: 401, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status",
+    status: 401, media: { fields: "single", base: "other", syntax: "valid", subtype: "unavailable" }, failure: "status",
+    json: { shape: "object", keys: { error: true } },
     error: { type: "authentication_error", code: "unknown", param: "unknown" },
   } });
   assert.doesNotMatch(JSON.stringify(receipt), /private|synthetic exercise failure/);
