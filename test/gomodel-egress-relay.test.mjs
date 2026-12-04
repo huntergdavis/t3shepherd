@@ -33,7 +33,7 @@ test("DNS validates every result and selects only one checked IPv4 or IPv6 addre
   assert.throws(() => selectDialAddress([]), /unavailable/);
 });
 
-async function fixture(t, ip, name = "fixture-upstream.invalid") {
+async function fixture(t, ip, name = "fixture-upstream.invalid", captureHeaders = false) {
   const dir = await mkdtemp(join(tmpdir(), "gomodel-tls-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const keyPath = join(dir, "key"), certPath = join(dir, "cert");
@@ -43,7 +43,8 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
   const cert = await readFile(certPath), key = await readFile(keyPath);
   const calls = [];
   const server = createServer({ cert, key }, async (req, res) => {
-    calls.push({ path: req.url, authorization: req.headers.authorization, ip: req.socket.localAddress });
+    calls.push({ path: req.url, authorization: req.headers.authorization, ip: req.socket.localAddress,
+      ...(captureHeaders && { method: req.method, headers: req.headers }) });
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const { scenario } = JSON.parse(Buffer.concat(chunks));
@@ -373,6 +374,45 @@ test("Pi transport withholds provider credential and requires one terminal frame
     await invalid.closed;
   }
   assert.ok(calls.every(call => call.path === "/inference/go/v1/chat/completions" && call.authorization === "Bearer " + credential));
+});
+
+test("Pi egress adds only fixed client attribution and refuses caller headers", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1", undefined, true);
+  const options = { ca: cert, port, credential };
+  const mappedModel = "deepseek-v4.1-flash";
+  const body = { model: mappedModel, messages: [], stream: true, max_tokens: 8, scenario: "pi-error-known" };
+  const signal = AbortSignal.timeout(5000);
+  const gate = createPiStageRelay({
+    plan: { lane: { model: "approved", mappedModel },
+      budget: { uploadBytes: 1024, totalTokens: 2048, outputTokens: 16 } },
+    signal, open: createFixturePiStageEgress(options, mappedModel),
+  });
+  t.after(() => gate.close());
+  gate.grant(JSON.stringify({ ...body, model: "approved" }), { requestId: "request", runId: "run", attemptId: "attempt" });
+  const input = { body: JSON.stringify(body) };
+  await assert.rejects(gate.forward("pi-chat-completions", {
+    ...input, headers: { "x-opencode-client": "different", "x-opencode-session": "synthetic-session" },
+  }, signal), /refused/);
+  assert.equal(calls.length, 0);
+
+  await assert.rejects(gate.forward("pi-chat-completions", input, signal), { message: "Provider relay unavailable" });
+  await assert.rejects(gate.forward("pi-chat-completions", input, signal), /refused/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].method, "POST");
+  assert.equal(calls[0].path, piOpencodePath);
+
+  const standard = createFixtureEgress(options);
+  await assert.rejects(standard("POST", chatRoute, body, signal), { message: "Provider relay unavailable" });
+  assert.equal(calls.length, 2);
+  const standardHeaders = {
+    authorization: "Bearer " + credential,
+    "content-type": "application/json",
+    "content-length": String(Buffer.byteLength(input.body)),
+    host: "fixture-upstream.invalid:" + port,
+    connection: "close",
+  };
+  assert.deepEqual({ ...calls[1].headers }, standardHeaders);
+  assert.deepEqual({ ...calls[0].headers }, { ...standardHeaders, "x-opencode-client": "pi" });
 });
 
 test("Pi reports bounded upstream diagnostics from one synthetic attempt", async t => {
