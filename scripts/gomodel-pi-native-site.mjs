@@ -5,6 +5,7 @@ import { constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
+import { isPiSessionId } from "../lib/gomodel-egress-relay.mjs";
 import { verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
 import { planPilotPiLaunch } from "./gomodel-provider-config.mjs";
 import { startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
@@ -16,14 +17,16 @@ const save = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o6
 const secret = () => randomBytes(32).toString("hex");
 const exact = isDeepStrictEqual;
 const active = row => row.status === "running" && !row.completedAt;
-async function stoppedSettingsFile(path) {
+async function readStableJson(path, { maxBytes = 1024n * 1024n, privateFile = false } = {}) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = await file.stat({ bigint: true });
-    requireSite(before.isFile() && before.size <= 1024n * 1024n);
-    const bytes = await file.readFile();
+    requireSite(before.isFile() && before.size <= maxBytes &&
+      (!privateFile || (before.mode & 0o777n) === 0o600n && before.nlink === 1n && before.uid === BigInt(process.getuid())));
+    const bytes = Buffer.alloc(Number(before.size));
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
     const after = await lstat(path, { bigint: true });
-    requireSite(before.dev === after.dev && before.ino === after.ino &&
+    requireSite(bytesRead === bytes.length && before.dev === after.dev && before.ino === after.ino &&
       before.size === after.size && before.ctimeNs === after.ctimeNs);
     return JSON.parse(bytes);
   } finally { await file.close(); }
@@ -35,6 +38,11 @@ async function portsClosed(origin) {
   try { await fetch(origin, { signal: AbortSignal.timeout(1500) }); }
   catch (error) { if (error.cause?.code === "ECONNREFUSED") return; }
   throw refuse();
+}
+
+export function scopedPiSession(privateBinding, request) {
+  requireSite(exact(privateBinding?.request, request) && isPiSessionId(privateBinding?.sessionId));
+  return privateBinding.sessionId;
 }
 
 export function observePiUsageRows(rows, milestones) {
@@ -122,6 +130,8 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     await mark("prepare");
     const directTemplate = join(stock, "profile-direct");
     const stagedTemplate = join(stock, "profile-staged");
+    const sessionFile = join(stagedProfile, "route-session.json");
+    stop.push(() => rm(sessionFile, { force: true }));
     await cp(stagedTemplate, stagedProfile, { recursive: true, errorOnExist: true, force: false });
     await cp(join(stock, "t3-seed"), base, { recursive: true, errorOnExist: true, force: false });
     const stagedEnv = envFor(work);
@@ -145,7 +155,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const route = { cwd: lane.cwd, stateDbPath, registryDbPath, environmentId: lane.environment,
       enabledModels: [lane.model], shimToken: ingress, gatewayToken: gateway.key };
     const startShim = admission => startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi: { ...route, admit: admission } });
-    await save(join(stagedProfile, "scope.json"), { environmentId: lane.environment, stateDbPath, lane });
+    await save(join(stagedProfile, "scope.json"), { environmentId: lane.environment, stateDbPath, lane, requireOpenCodeSession: true });
     await mark("routed dispatch");
     await turn(native, config.prompt);
     const waiting = previous => until(async () => {
@@ -170,7 +180,8 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       attemptId = attempts[0].id;
       const live = await read(join(stagedProfile, "waiting.json"));
       const ready = await read(join(stagedProfile, "ready.json"));
-      return { lane, requestId: request.requestId, runId: request.runId, attemptId, ready:
+      const sessionId = scopedPiSession(await readStableJson(sessionFile, { maxBytes: 4096n, privateFile: true }), request);
+      return { lane, requestId: request.requestId, runId: request.runId, attemptId, sessionId, ready:
         exact(live, request) && exact(ready, { ...request, baseUrl: shim.piBaseUrl }), baseUrl: shim.piBaseUrl,
         processes: { t3: native.pid, node: request.pid, pi: request.cli, gateway: gateway.pid } };
     }, requestSignal));
@@ -276,7 +287,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
         Number.isSafeInteger(observed.pid) && observed.pid > 0 && observed.pid !== direct.pid);
       await direct.stop();
       requireSite(await closedProcess(direct.pid) && await closedProcess(observed.pid));
-      const stoppedSettings = await stoppedSettingsFile(direct.file);
+      const stoppedSettings = await readStableJson(direct.file);
       verifyStoppedPiSettings(baseline, stoppedSettings);
       requireSite(exact(traffic(), before));
       return { launchVerified: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
