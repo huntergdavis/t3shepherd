@@ -83,10 +83,18 @@ try {
   const worker = await (await owner("/desk/play/vendor/wdosbox.js")).text();
   assert.match(worker, /desk-play-sample/);
   assert.match(worker, /desk-play-stop/);
+  assert.ok(
+    worker.includes("var _emscripten_get_now=()=>{const t=performance.now();self.deskPlayObserve?.(HEAPU8,t);return t};"),
+    "The served worker must sample when DOSBox reads the clock",
+  );
+  assert.ok(
+    worker.includes("self.deskPlayObserve?.(HEAPU8,performance.now());++Module.sleep_count;Module.sleep_started_at=now"),
+    "The served worker must sample before DOSBox sleeps",
+  );
   assert.equal((await owner("/desk/play/codewheel.png")).status, 404);
   assert.equal((await owner("/desk/play/data/compression/libunrar.js")).status, 404);
   assert.equal((await request("/desk/play/", "owner", "POST")).status, 404);
-  console.log("Enabled HTTP Play: auth, GET/HEAD, no-store, nonisolated headers, pinned worker patch and unsupported routes passed");
+  console.log("Enabled HTTP Play: auth, GET/HEAD, no-store, nonisolated headers, both pinned worker hooks and unsupported routes passed");
 } finally {
   if (child) { child.kill(); await exited; }
   await new Promise(resolve => upstream.close(resolve));
