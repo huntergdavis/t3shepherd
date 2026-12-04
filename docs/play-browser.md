@@ -1,8 +1,18 @@
 # Browser Play
 
-Open **Play** from the desk strip or the narrow **Panels** menu. Play mounts a private iframe inside the upper desk region. Old `#play` bookmarks open that panel. Closing it ends the game. Save in the game and use **Quick Save** before closing.
+Open **Play** from the desk strip or the narrow **Panels** menu. Play mounts an iframe inside the upper desk region. Old `#play` bookmarks open that panel. Closing it ends the game. Save in the game and use **Quick Save** before closing.
 
-Play runs classic DOSBox in a js-dos worker. It needs neither cross-origin isolation nor SharedArrayBuffer. Workspace, preview, and direct T3 routes keep their own policies. Play is available to owner sessions in the provisioned T3 environment. Its frames use a local-only CSP. The pinned frontend compiles WASM in the frame before transferring it to the classic worker. Playwright WebKit 26.6 rejected that compilation under `wasm-unsafe-eval` alone, so only the engine document permits `unsafe-eval`. The desk shell, Workspace and T3 responses receive no policy change.
+Play runs classic DOSBox in a js-dos worker. It needs neither cross-origin isolation nor SharedArrayBuffer. Workspace, preview, and direct T3 routes keep their own policies. Play is available to owner sessions in the provisioned T3 environment. The pinned frontend compiles WASM in the frame before transferring it to the classic worker. Playwright WebKit 26.6 rejected that compilation under `wasm-unsafe-eval` alone, so only the engine document permits `unsafe-eval`. The desk shell, Workspace and T3 responses receive no policy change.
+
+## Desk origin and owner session
+
+The Play shell and js-dos engine run in unsandboxed iframes on the Desk origin. The engine can access the embedding documents and make same-origin requests with the paired owner's T3 session. Play uses that session for its runtime, private game bundle, and quick-save reads and conditional writes. The Play CSP's `connect-src 'self' blob:` covers the Desk origin, including status and bootstrap, provider usage, decisions, approvals and activity, role management, configured Sheep Recall, and the T3 proxy. Each operation applies its own checks. Proxied HTTP and WebSocket requests are subject to native T3 authorization.
+
+Desk requires `access:write` and checks the provisioned T3 environment for Play assets and saves. Provisioning verifies vendor hashes and the private bundle's ownership, permissions, and identity. The runtime serves enumerated assets via `GET` and `HEAD` with `no-store`, `nosniff`, and same-origin resource policy. Both Play documents limit framing to same-origin ancestors. Saves check the runtime and media identity. Writes require an allowed Origin, a bounded binary upload, a revision precondition, and a fresh owner and environment check after upload. [Quick-save protocol](play-quick-save.md)
+
+A path-specific CSP could constrain selected requests within the shared Desk origin. Changing only the port separates origins and leaves cookie scope shared by hostname. A separate Play boundary would need a private HTTPS hostname with Play-only routing, its own write-Origin checks, and a dedicated host-only session scoped to the owner and provisioned T3 environment. Embedded Play would need its own session issuance, expiry and revocation, with cookie behavior checked in the embedding browsers.
+
+Serving both Play frames, assets, and the save API together would preserve relative loading and the origin-checked restore channel. The save API would need to carry forward the current save checks, identity and environment binding, and backing store. Desk would need to allow the Play origin in `frame-src`. The shell would need to admit Desk in `frame-ancestors`, and the engine would need to admit both Desk and the Play shell. Desk's keyboard focus handoff would need a message that checks the sender and origin.
 
 ## Provisioning and rollback
 
