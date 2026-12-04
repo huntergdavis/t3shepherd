@@ -77,7 +77,9 @@ function managedChild(executable, args, cwd, env) {
     try {
       child.kill("SIGTERM");
       const result = await closed;
-      requireSite(result.code === 0 || result.signal === "SIGTERM");
+      if (result.code !== 0 && result.signal !== "SIGTERM") {
+        throw Object.assign(reject(), { exitCode: result.code, exitSignal: result.signal });
+      }
     } finally { clearTimeout(timer); }
   })() };
 }
@@ -388,7 +390,7 @@ async function recordFailure(config, phase, error) {
   const line = String(error.stack).split("\n").slice(2)
     .find(frame => frame.includes("data:text/javascript") && !frame.includes("at requireSite "))?.match(/:(\d+):\d+\)?$/)?.[1];
   await appendFile(join(config.tmp, "claude-site-failures.jsonl"),
-    JSON.stringify({ phase, line }) + "\n", { mode: 0o600 }).catch(() => {});
+    JSON.stringify({ phase, line, status: error.status, exitCode: error.exitCode, exitSignal: error.exitSignal }) + "\n", { mode: 0o600 }).catch(() => {});
 }
 
 // The supervisor supplies the only bridge that can reach the provider.
@@ -480,8 +482,11 @@ async function bindSite({ plan, config, signal }) {
       ...headers, authorization: "Bearer " + bridgeBearer,
     }, body, requestSignal(req, res, signal));
     const requestId = response.headers["request-id"];
-    requireSite(response.statusCode === 200 && bounded(requestId, 128) &&
-      response.headers["content-type"]?.split(";")[0] === "text/event-stream");
+    if (response.statusCode !== 200 || !bounded(requestId, 128) ||
+        response.headers["content-type"]?.split(";")[0] !== "text/event-stream") {
+      response.destroy();
+      throw Object.assign(reject(), { status: response.statusCode });
+    }
     Object.assign(observed.wire, { upstreamId: requestId, upstreamPath: req.url });
     res.writeHead(200, { "content-type": "text/event-stream", "request-id": requestId });
     await pipeline(response, res);
@@ -632,23 +637,27 @@ async function bindSite({ plan, config, signal }) {
     startStage: guard("stage-start", async () => {
       gateway = await startGateway(plan, config, loopback(upstream), gatewayProviderKey);
       native = await startT3(plan, config, baseEnv);
-      return { environmentId: lane.environment, project: () => project(),
-        async processes() {
+      return { environmentId: lane.environment, project: guard("projection", () => project()),
+        processes: guard("stage-processes", async () => {
           const claude = await claudeProcess(native, plan);
           return { t3: native.pid, claude: claude.pid, gateway: gateway.pid };
-        },
-        async reserve(body) {
+        }),
+        reserve: guard("reserve", async body => {
           // Reserve the full approved input ceiling plus requested output.
           // Require enough room for the entire serialized body and framing.
           requireSite(Buffer.byteLength(JSON.stringify(body)) + 1024 <= site.inputTokenReserve);
           return site.inputTokenReserve + body.max_tokens;
-        },
+        }),
         exercise: guard("exercise", exercise), cancel: runId => cancel(native, lane.thread, runId),
       };
     }),
     stopStage: guard("stage-stop", async () => {
       return stopping ??= (async () => {
-        await Promise.all([native?.stop(), gateway?.stop(), closeListener(shim), closeListener(upstream)]);
+        const stops = await Promise.allSettled([
+          native && guard("t3-stop", native.stop)(), gateway && guard("gateway-stop", gateway.stop)(),
+          closeListener(shim), closeListener(upstream),
+        ]);
+        requireSite(stops.every(result => result.status === "fulfilled"));
         for (const server of [shim, upstream]) if (server?.listening) throw reject();
       })();
     }),
