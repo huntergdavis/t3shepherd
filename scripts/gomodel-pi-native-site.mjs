@@ -37,6 +37,12 @@ async function portsClosed(origin) {
   throw refuse();
 }
 
+export function observePiUsageRows(rows, milestones) {
+  milestones.usageRowObserved = rows.length > 0;
+  requireSite(rows.length <= 1);
+  return milestones.usageRowObserved;
+}
+
 // The approved stock bundle contains the seed and both profiles. The staged
 // extension emits the same native waiting, delta and completion observations
 // as the stock replay. Saved direct profile files are copied independently.
@@ -216,12 +222,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     requireSite(attemptId && exact(done.request, request) && exact(first.request, request) &&
       first.completionId === done.completionId && first.observedAt < done.observedAt);
     await closeAdmission();
-    await until(() => {
-      const rows = gateway.rows();
-      requireSite(rows.length <= 1);
-      milestones.usageRowObserved = rows.length === 1;
-      return milestones.usageRowObserved;
-    }, "GoModel flushed usage row");
+    await until(() => observePiUsageRows(gateway.rows(), milestones), "GoModel flushed usage row");
 
     const routed = progress();
     progress = () => routed;
