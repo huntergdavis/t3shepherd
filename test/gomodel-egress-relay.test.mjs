@@ -6,7 +6,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { chatRoute, createFixtureClaudeStageEgress, createFixtureEgress, selectDialAddress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
+import { chatRoute, createFixtureClaudeStageEgress, createFixtureEgress, createFixturePiStageEgress, selectDialAddress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 
 import { createClaudeMessagesGate } from "../lib/gomodel-claude-stage.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
@@ -52,6 +52,13 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
       assert.equal(req.headers["anthropic-beta"], "prompt-caching-2024-07-31");
       res.writeHead(200, { "Content-Type": "text/event-stream", "request-id": "req_fixture_claude" });
       res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      return;
+    }
+    if (["pi-clean", "pi-trailing", "pi-missing", "pi-credential"].includes(scenario)) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write("data: " + JSON.stringify({ id: scenario === "pi-credential" ? credential : "completion" }) + "\n\n");
+      if (scenario !== "pi-missing") res.write("data: [DONE]\n\n");
+      res.end(scenario === "pi-trailing" ? "data: {}\n\n" : undefined);
       return;
     }
     if (scenario === "redirect") {
@@ -297,4 +304,22 @@ test("isolated worker IPC can forward only the two admitted Claude attempts", as
   assert.equal(gate.attempts(), 2);
   assert.equal(calls.length, 2);
   assert.deepEqual(approvals.map(({ runId }) => runId), ["native-0", "native-1"]);
+});
+
+test("Pi transport withholds provider credential and requires one terminal frame and clean EOF", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const connect = createFixturePiStageEgress({ ca: cert, port, credential }, "approved");
+  const request = (scenario, model = "approved") =>
+    connect("POST", chatRoute, { model, stream: true, scenario }, AbortSignal.timeout(5000));
+  await assert.rejects(request("pi-clean", "outside"), /unavailable/);
+  assert.deepEqual(calls, []);
+  const clean = await request("pi-clean");
+  assert.equal(await consume(clean), 'data: {"id":"completion"}\n\ndata: [DONE]\n\n');
+  await clean.closed;
+  for (const scenario of ["pi-trailing", "pi-missing", "pi-credential"]) {
+    const invalid = await request(scenario);
+    await assert.rejects(consume(invalid), /unavailable/);
+    await invalid.closed;
+  }
+  assert.ok(calls.every(call => call.path === chatRoute && call.authorization === "Bearer " + credential));
 });
