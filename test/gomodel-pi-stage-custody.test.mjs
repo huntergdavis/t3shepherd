@@ -28,7 +28,7 @@ test("Pi CLI refuses an otherwise valid approval under its checkout before eithe
   await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Synthetic checkout");
   const [revision, tree] = (await git("rev-parse", "HEAD", "HEAD^{tree}")).stdout.trim().split("\n");
 
-  async function run(root) {
+  async function run(root, endpoint = "/inference/go/v1/chat/completions") {
     const runPath = join(root, "run-epoch");
     for (const path of [root, runPath, join(root, "isolate-epoch"), join(root, "tmp-epoch")]) {
       await mkdir(path, { mode: 0o700 });
@@ -47,7 +47,7 @@ test("Pi CLI refuses an otherwise valid approval under its checkout before eithe
     const plan = {
       version: 1, approvalId: "approval", epoch: "epoch", operator: userInfo().username,
       host: hostname(), uid: process.getuid(), release: { revision, tree, pushCi: "123" },
-      transport: { origin: "https://opencode.ai", endpoint: "/zen/go/v1/chat/completions", credential: "synthetic" },
+      transport: { origin: "https://opencode.ai", endpoint, credential: "synthetic" },
       lane: { environment: "synthetic", project: "test", role: "writer", thread: "thread", cwd: root,
         instance: "pilot-pi", provider: "pi", model: "shepherd/worker", mappedProvider: "opencode-go",
         mappedModel: "deepseek-v4.1-flash" },
@@ -71,12 +71,15 @@ test("Pi CLI refuses an otherwise valid approval under its checkout before eithe
 
   const inside = join(checkout, "custody");
   assert.deepEqual(await run(inside), { event: "pi-stage", result: "refused" });
+  const oldTarget = join(sandbox, "old-target");
+  assert.deepEqual(await run(oldTarget, "/zen/go/v1/chat/completions"), { event: "pi-stage", result: "refused" });
   const external = join(sandbox, "checkout-sibling");
   // Synthetic mount inputs are deliberately incomplete. Reaching the later
   // mount check proves the external layout passes custody and approval checks.
   assert.equal((await run(external)).result, "incomplete");
   for (const marker of ["spent-approval-approval", "spent-epoch-epoch"]) {
     await assert.rejects(readFile(join(inside, marker)), { code: "ENOENT" });
+    await assert.rejects(readFile(join(oldTarget, marker)), { code: "ENOENT" });
     await readFile(join(external, marker));
   }
   const alias = join(sandbox, "checkout-alias");

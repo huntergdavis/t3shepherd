@@ -14,11 +14,11 @@ function send(bridge, { endpoint = path, key = bridge.key, body = requestBody, h
 }
 
 test("Pi stage validates the approved provider origin, endpoint and exact model", () => {
-  const target = { origin: "https://opencode.ai", endpoint: "/zen/go/v1/chat/completions", model: "deepseek-v4.1-flash" };
+  const target = { origin: "https://opencode.ai", endpoint: "/inference/go/v1/chat/completions", model: "deepseek-v4.1-flash" };
   assert.doesNotThrow(() => validatePiStageTarget(target));
   for (const change of [
     { origin: "https://api.openai.com" }, { origin: "https://opencode.ai:444" },
-    { endpoint: "/v1/chat/completions" }, { endpoint: target.endpoint + "?other=1" },
+    { endpoint: "/zen/go/v1/chat/completions" }, { endpoint: "/v1/chat/completions" }, { endpoint: target.endpoint + "?other=1" },
     { model: "other-model" }, { model: undefined },
   ]) assert.throws(() => validatePiStageTarget({ ...target, ...change }));
 });
