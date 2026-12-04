@@ -415,3 +415,46 @@ test("Pi reports payload refusal and pre-transport cancellation without dialing 
     });
   }
 });
+
+test("Pi egress uses the approved byte budget without changing other provider caps", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const uploadBytes = 128 * 1024;
+  const options = { ca: cert, port, credential };
+  const open = createFixturePiStageEgress({ ...options, uploadBytes }, "mapped");
+  const payload = { model: "mapped", stream: true, max_tokens: 8, scenario: "pi-clean",
+    messages: [{ role: "user", content: "🐑" }] };
+  const content = payload.messages[0];
+  const baseBytes = Buffer.byteLength(JSON.stringify(payload));
+  const signal = AbortSignal.timeout(5000);
+
+  content.content += "x".repeat(uploadBytes - baseBytes + 1);
+  assert.equal(Buffer.byteLength(JSON.stringify(payload)), uploadBytes + 1);
+  const events = [];
+  await assert.rejects(open("POST", chatRoute, payload, signal, (...event) => events.push(event)), /unavailable/);
+  assert.deepEqual(events, [["before_connection"], ["failure", "payload-limit"]]);
+  assert.deepEqual(calls, []);
+
+  content.content = content.content.slice(0, -1);
+  assert.equal(Buffer.byteLength(JSON.stringify(payload)), uploadBytes);
+  const legacy = createFixtureEgress({ ...options, uploadBytes });
+  await assert.rejects(legacy("POST", chatRoute, payload, signal), /unavailable/);
+  assert.deepEqual(calls, []);
+
+  const plan = { lane: { model: "source", mappedModel: "mapped" },
+    budget: { uploadBytes, totalTokens: 256 * 1024, outputTokens: 16 } };
+  const gate = createPiStageRelay({ plan, signal, open });
+  const wire = JSON.stringify(payload);
+  try {
+    gate.grant(JSON.stringify({ ...payload, model: plan.lane.model }),
+      { requestId: "request", runId: "run", attemptId: "attempt" });
+    const stream = await gate.forward("pi-chat-completions", { body: wire }, signal);
+    assert.equal(await consume(stream), 'data: {"id":"completion"}\n\ndata: [DONE]\n\n');
+    await assert.rejects(gate.forward("pi-chat-completions", { body: wire }, signal));
+    assert.equal(gate.evidence().attempts, 1);
+    assert.equal(gate.evidence().completed, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].path, piOpencodePath);
+  } finally {
+    await gate.close();
+  }
+});
