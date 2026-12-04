@@ -1,3 +1,4 @@
+import { piNativeSubstage } from "../lib/gomodel-pi-diagnostics.mjs";
 import { once } from "node:events";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +14,7 @@ const refuse = () => new Error("pi_stage_runtime_refused");
 // The outer launcher chooses the mount policy and opens the provider transport
 // only after the approval has been spent. No endpoint or credential crosses IPC.
 export function createPiRuntime(bytes, { mounts, openUpstream }) {
-  return async ({ plan, signal, admit, closeAdmission }) => {
+  return async ({ plan, signal, admit, closeAdmission, reportSubstage = () => {} }) => {
     const args = await mounts(plan);
     signal.throwIfAborted();
     const child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
@@ -58,6 +59,10 @@ export function createPiRuntime(bytes, { mounts, openUpstream }) {
       gate = createPiStageRelay({ plan, signal, open: await openUpstream(plan) });
 
       peer = createQualificationPeer(child, async (op, body) => {
+        if (op === "substage" && exerciseStarted && piNativeSubstage(body)) {
+          reportSubstage(body);
+          return true;
+        }
         if (op === "seal") {
           seal();
           await gate.close();
@@ -86,6 +91,7 @@ export function createPiRuntime(bytes, { mounts, openUpstream }) {
           if (!evidence.completed || evidence.attempts !== 1 || observed?.wire?.upstreamAttempts !== evidence.attempts) throw refuse();
           return observed;
         },
+        upstream: gate.upstream,
         close,
       };
     } catch (error) {

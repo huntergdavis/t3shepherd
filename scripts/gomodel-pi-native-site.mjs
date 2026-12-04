@@ -40,7 +40,7 @@ async function portsClosed(origin) {
 // The approved stock bundle contains the seed and both profiles. The staged
 // extension emits the same native waiting, delta and completion observations
 // as the stock replay. Saved direct profile files are copied independently.
-export async function bindNativePi({ plan, signal, admit, closeAdmission, openBridge, startGateway }) {
+export async function bindNativePi({ plan, signal, admit, closeAdmission, openBridge, startGateway, reportSubstage = () => {} }) {
   const { lane } = plan;
   const work = dirname(lane.cwd);
   const stock = join(dirname(work), "stock");
@@ -104,7 +104,12 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
   }, "terminal Pilot Pi turn");
 
   let phase = "prepare";
+  async function mark(next) {
+    phase = next;
+    await reportSubstage(phase);
+  }
   async function exercise() {
+    await mark("prepare");
     const directTemplate = join(stock, "profile-direct");
     const stagedTemplate = join(stock, "profile-staged");
     await cp(stagedTemplate, stagedProfile, { recursive: true, errorOnExist: true, force: false });
@@ -114,12 +119,12 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const launchPlan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedProfile, shimToken: ingress,
       directModelSelection: directSelection, directEnv: savedEnv });
     const staged = launchPlan.apply(baseline);
-    phase = "gateway";
+    await mark("gateway");
     const bridge = await openBridge();
     stop.push(bridge.close);
     const gateway = await startGateway({ bridge, work, gatewayPort: config.gatewayPort, ingress });
     stop.push(gateway.stop);
-    phase = "T3 startup";
+    await mark("T3 startup");
     const native = await start(base, staged, stagedEnv);
     requireSite(native.environmentId === lane.environment && (await projection(native).catch(() => ({ runs: [] }))).runs.length === 0);
     await launch(native, stagedSelection);
@@ -131,7 +136,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       enabledModels: [lane.model], shimToken: ingress, gatewayToken: gateway.key };
     const startShim = admission => startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi: { ...route, admit: admission } });
     await save(join(stagedProfile, "scope.json"), { environmentId: lane.environment, stateDbPath, lane });
-    phase = "routed dispatch";
+    await mark("routed dispatch");
     await turn(native, config.prompt);
     const waiting = previous => until(async () => {
       signal.throwIfAborted();
@@ -140,7 +145,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       });
       return request?.requestId !== previous && request;
     }, "Pilot Pi native readiness");
-    phase = "waiting receipt";
+    await mark("waiting receipt");
     const request = await waiting();
     requireSite(request.threadId === lane.thread && request.environmentId === lane.environment &&
       request.cli === plan.artifacts.pi);
@@ -165,7 +170,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const onShim = ({ request }) => { if (request.socket.localPort === shimPort) shimTraffic++; };
     subscribe("http.server.request.start", onShim);
     stop.push(() => unsubscribe("http.server.request.start", onShim));
-    phase = "denial probes";
+    await mark("denial probes");
     const denials = [];
     const observe = () => [bridge.requests(), gateway.rows().length];
     for (const [target, path, key, model, expected] of [
@@ -181,7 +186,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       requireSite(response.status === expected && exact(observe(), before));
       denials.push({ target, status: response.status, upstreamAdded: 0, rowsAdded: 0 });
     }
-    phase = "routed completion";
+    await mark("routed completion");
     requireSite(gateway.traffic() === 0);
     await save(join(stagedProfile, "ready.json"), { ...request, baseUrl: shim.piBaseUrl });
     await completed(native, request.runId, "completed");
@@ -196,7 +201,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       return rows.length === 1;
     }, "GoModel flushed usage row");
 
-    phase = "wrong-lane control";
+    await mark("wrong-lane control");
     registry.prepare("DELETE FROM bindings").run();
     const beforeWrong = [...observe(), shimTraffic, gateway.traffic()];
     await turn(native, config.prompt);
@@ -252,15 +257,15 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       return { launchVerified: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
     }
 
-    phase = "bypass";
+    await mark("bypass");
     const bypass = await stoppedDirect("bypass");
-    phase = "restore";
+    await mark("restore");
     const restore = await stoppedDirect("restore");
     await shim.close();
     await gateway.stop();
     await bridge.close();
     await Promise.all([portsClosed(shim.url), portsClosed(gateway.origin), portsClosed(bridge.origin)]);
-    phase = "usage join";
+    await mark("usage join");
     const row = gateway.rows();
     requireSite(row.length === 1 && wire.completionId === done.completionId && exact(wire.tokens, done.tokens));
     return { request: { ...request, attemptId }, wire, row: { ...row[0], matches: row.length }, denials, bypass, restore };

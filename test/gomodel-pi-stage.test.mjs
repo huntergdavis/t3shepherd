@@ -8,7 +8,7 @@ import { runPiStage, verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs
 
 const sha = data => createHash("sha256").update(data).digest("hex");
 
-async function fixture(t, edit = () => {}) {
+async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false })) {
   const root = await mkdtemp(join(tmpdir(), "pi-approved-stage-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -49,10 +49,12 @@ async function fixture(t, edit = () => {}) {
   let starts = 0, stops = 0, permits = 0, observations = 0;
   const run = () => runPiStage({
     root, runPath, approvalId, epoch, release, pins, adapterPath, operator: plan.operator, host: plan.host, uid: plan.uid,
-    loadAdapter: async () => async ({ admit }) => {
+    loadAdapter: async () => async ({ admit, reportSubstage }) => {
       starts++;
       return {
         async exercise() {
+          reportSubstage("denial probes");
+          reportSubstage("/private/credential");
           const observe = () => { observations++; };
           const request = value => Buffer.from(JSON.stringify(value));
           const { signal } = new AbortController();
@@ -66,6 +68,7 @@ async function fixture(t, edit = () => {}) {
           ]) if (await admit(body, observe, signal)) permits++;
           throw new Error("synthetic exercise failure");
         },
+        upstream,
         async close() { stops++; return true; },
       };
     },
@@ -80,9 +83,29 @@ test("competing Pi consumers spend once and failed exercise closes its adapter",
   const { value } = results.find(row => row.status === "fulfilled");
   assert.equal(value.result, "incomplete");
   assert.equal(value.cleanup, true);
+  assert.deepEqual(value.diagnostic, {
+    substage: "denial probes",
+    upstream: { status: "not-reached", media: {
+      fields: "not-reached", base: "not-reached", syntax: "not-reached",
+    }, failure: "not-reached" },
+  });
   assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
   await assert.rejects(stage.run(), { code: "EEXIST" });
   await stage.spent();
+});
+
+test("incomplete Pi receipts whitelist upstream fields and omit error details", async t => {
+  const stage = await fixture(t, undefined, () => ({
+    attempted: true, status: 401, fields: "single", base: "other", syntax: "valid", failure: "status",
+    response: "private provider text", path: "/private/credential",
+  }));
+  const receipt = await stage.run();
+  assert.deepEqual(receipt.diagnostic, { substage: "denial probes", upstream: {
+    status: 401, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status",
+  } });
+  assert.doesNotMatch(JSON.stringify(receipt), /private|synthetic exercise failure/);
+  assert.equal(receipt.cleanup, true);
+  await assert.rejects(stage.run(), { code: "EEXIST" });
 });
 
 for (const [label, edit] of [
