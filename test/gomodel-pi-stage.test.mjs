@@ -99,10 +99,12 @@ test("incomplete Pi receipts whitelist upstream fields and omit error details", 
   const stage = await fixture(t, undefined, () => ({
     attempted: true, status: 401, fields: "single", base: "other", syntax: "valid", failure: "status",
     response: "private provider text", path: "/private/credential",
+    error: { type: "authentication_error", code: "private response code", param: null, message: "private message" },
   }));
   const receipt = await stage.run();
   assert.deepEqual(receipt.diagnostic, { substage: "denial probes", upstream: {
     status: 401, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status",
+    error: { type: "authentication_error", code: "unknown", param: "unknown" },
   } });
   assert.doesNotMatch(JSON.stringify(receipt), /private|synthetic exercise failure/);
   assert.equal(receipt.cleanup, true);
