@@ -1,0 +1,251 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
+import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
+import { verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
+import { planPilotPiLaunch } from "./gomodel-provider-config.mjs";
+import { startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
+
+const refuse = () => new Error("pi_native_site_refused");
+const requireSite = check => { if (!check) throw refuse(); };
+const read = async path => JSON.parse(await readFile(path, "utf8"));
+const save = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o600, flag: "wx" });
+const secret = () => randomBytes(32).toString("hex");
+const exact = isDeepStrictEqual;
+const active = row => row.status === "running" && !row.completedAt;
+const closedProcess = pid => stat("/proc/" + pid).then(() => false, error => error.code === "ENOENT");
+
+async function portsClosed(origin) {
+  try { await fetch(origin, { signal: AbortSignal.timeout(1500) }); }
+  catch (error) { if (error.cause?.code === "ECONNREFUSED") return; }
+  throw refuse();
+}
+
+// The approved stock bundle contains the seed and both profiles. The staged
+// extension emits the same native waiting, delta and completion observations
+// as the stock replay. Saved direct profile files are copied independently.
+export async function bindNativePi({ plan, signal, admit, closeAdmission, openBridge, startGateway }) {
+  const { lane } = plan;
+  const work = dirname(lane.cwd);
+  const stock = join(dirname(work), "stock");
+  const config = await read(plan.configuration);
+  const baseline = await read(plan.baseline);
+  const directSelection = config.directSelection;
+  const stagedSelection = { instanceId: lane.instance, model: "gomodel/" + lane.model };
+  requireSite(baseline.providerInstances?.[lane.instance]?.driver === "pi" &&
+    baseline.providerInstances[lane.instance].config?.binaryPath === plan.artifacts.pi);
+  requireSite(/^[a-z0-9][a-z0-9-]*$/.test(lane.project) && /^[a-z0-9][a-z0-9-]*$/.test(lane.role) &&
+    [config.prompt, config.directPrompt].every(text => typeof text === "string" && text.length > 0 && text.length <= 4096) &&
+    Number.isInteger(config.gatewayPort) && config.gatewayPort >= 1024 && config.gatewayPort <= 65535);
+  const stop = [];
+  const ingress = secret();
+  const stagedProfile = join(work, "staged-profile");
+  const base = join(work, "routed");
+  const stateDbPath = join(base, "userdata/statev2.sqlite");
+  const registryDbPath = join(work, "registry.sqlite");
+  let closing;
+  const close = () => closing ??= (async () => {
+    const failures = [];
+    for (const dispose of stop.reverse()) {
+      try { await dispose(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError(failures);
+    return true;
+  })();
+  const envFor = home => ({ PATH: dirname(plan.artifacts.node) + ":/usr/bin:/bin",
+    HOME: home, TMPDIR: home, XDG_RUNTIME_DIR: home, LANG: "C.UTF-8", T3CODE_DISABLE_TELEMETRY: "1",
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" });
+
+  async function start(directory, settings, env) {
+    signal.throwIfAborted();
+    const file = join(directory, "userdata/settings.json");
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    await save(file, settings);
+    const server = await startNativePiT3({ bin: plan.artifacts.t3, base: directory, cwd: lane.cwd, env });
+    stop.push(server.stop);
+    return { ...server, file };
+  }
+
+  async function launch(server, selection) {
+    await server.rpc("projects.mutate", { type: "project.create", commandId: randomUUID(), projectId: lane.project,
+      title: lane.project, workspaceRoot: lane.cwd, defaultModelSelection: directSelection });
+    await server.rpc("orchestration.launchThread", { commandId: randomUUID(), projectId: lane.project,
+      threadId: lane.thread, title: "Pilot Pi stage", generateTitle: false, modelSelection: selection,
+      runtimeMode: "approval-required", interactionMode: "default", workspaceStrategy: { type: "root" } });
+  }
+
+  const projection = server => server.rpc("orchestration.getThreadProjection", { threadId: lane.thread });
+  const turn = (server, text) => server.rpc("orchestration.dispatchCommand", {
+    type: "message.dispatch", commandId: randomUUID(), threadId: lane.thread, messageId: randomUUID(), text,
+    attachments: [], createdBy: "user", creationSource: "server", freshContext: true,
+    dispatchMode: { type: "start_immediately" },
+  });
+  const completed = (server, id, status) => until(async () => {
+    signal.throwIfAborted();
+    const run = (await projection(server)).runs.find(row => row.id === id && row.completedAt);
+    if (run) requireSite(run.status === status);
+    return run;
+  }, "terminal Pilot Pi turn");
+
+  let phase = "prepare";
+  async function exercise() {
+    const directTemplate = join(stock, "profile-direct");
+    const stagedTemplate = join(stock, "profile-staged");
+    await cp(stagedTemplate, stagedProfile, { recursive: true, errorOnExist: true, force: false });
+    await cp(join(stock, "t3-seed"), base, { recursive: true, errorOnExist: true, force: false });
+    const stagedEnv = envFor(work);
+    const savedEnv = { ...stagedEnv, PI_CODING_AGENT_DIR: join(work, "direct-profile") };
+    const launchPlan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedProfile, shimToken: ingress,
+      directModelSelection: directSelection, directEnv: savedEnv });
+    const staged = launchPlan.apply(baseline);
+    phase = "gateway";
+    const bridge = await openBridge();
+    stop.push(bridge.close);
+    const gateway = await startGateway({ bridge, work, gatewayPort: config.gatewayPort, ingress });
+    stop.push(gateway.stop);
+    phase = "T3 startup";
+    const native = await start(base, staged, stagedEnv);
+    requireSite(native.environmentId === lane.environment && (await projection(native).catch(() => ({ runs: [] }))).runs.length === 0);
+    await launch(native, stagedSelection);
+    const registry = new DatabaseSync(registryDbPath);
+    stop.push(() => registry.close());
+    registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
+    registry.prepare("INSERT INTO bindings VALUES (?, ?, ?, ?, NULL)").run(lane.environment, lane.project, lane.role, lane.thread);
+    const route = { cwd: lane.cwd, stateDbPath, registryDbPath, environmentId: lane.environment,
+      enabledModels: [lane.model], shimToken: ingress, gatewayToken: gateway.key };
+    const startShim = admission => startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi: { ...route, admit: admission } });
+    await save(join(stagedProfile, "scope.json"), { environmentId: lane.environment, stateDbPath, lane });
+    phase = "routed dispatch";
+    await turn(native, config.prompt);
+    const waiting = previous => until(async () => {
+      signal.throwIfAborted();
+      const request = await read(join(stagedProfile, "waiting.json")).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      return request?.requestId !== previous && request;
+    }, "Pilot Pi native readiness");
+    phase = "waiting receipt";
+    const request = await waiting();
+    requireSite(request.threadId === lane.thread && request.environmentId === lane.environment &&
+      request.cli === plan.artifacts.pi);
+    let attemptId;
+    let shimTraffic = 0;
+    const shim = await startShim(async (body, requestSignal) => admit(body, async () => {
+      const current = await projection(native);
+      const runs = current.runs.filter(active);
+      const attempts = current.attempts.filter(row => row.runId === request.runId && !row.completedAt);
+      requireSite(runs.length === 1 && runs[0].id === request.runId && exact(runs[0].modelSelection, stagedSelection) &&
+        attempts.length === 1);
+      attemptId = attempts[0].id;
+      const live = await read(join(stagedProfile, "waiting.json"));
+      const ready = await read(join(stagedProfile, "ready.json"));
+      return { lane, requestId: request.requestId, runId: request.runId, attemptId, ready:
+        exact(live, request) && exact(ready, { ...request, baseUrl: shim.piBaseUrl }), baseUrl: shim.piBaseUrl,
+        processes: { t3: native.pid, node: request.pid, pi: request.cli, gateway: gateway.pid } };
+    }, requestSignal));
+    stop.push(shim.close);
+    const { subscribe, unsubscribe } = await import("node:diagnostics_channel");
+    const shimPort = Number(new URL(shim.url).port);
+    const onShim = ({ request }) => { if (request.socket.localPort === shimPort) shimTraffic++; };
+    subscribe("http.server.request.start", onShim);
+    stop.push(() => unsubscribe("http.server.request.start", onShim));
+    phase = "denial probes";
+    const denials = [];
+    const observe = () => [bridge.requests(), gateway.rows().length];
+    for (const [target, path, key, model, expected] of [
+      ["missing-bearer", "/chat/completions", undefined, lane.model, 401],
+      ["wrong-model", "/chat/completions", ingress, "unapproved/model", 403],
+      ["wrong-endpoint", "/responses", ingress, lane.model, 400],
+    ]) {
+      const before = observe();
+      const response = await fetch(shim.piBaseUrl + path, { method: "POST",
+        headers: { "content-type": "application/json", ...(key && { authorization: "Bearer " + key }) },
+        body: JSON.stringify({ model, stream: true }), signal });
+      await response.arrayBuffer();
+      requireSite(response.status === expected && exact(observe(), before));
+      denials.push({ target, status: response.status, upstreamAdded: 0, rowsAdded: 0 });
+    }
+    phase = "routed completion";
+    await save(join(stagedProfile, "ready.json"), { ...request, baseUrl: shim.piBaseUrl });
+    await completed(native, request.runId, "completed");
+    const done = await read(join(stagedProfile, "completion.json"));
+    const first = await read(join(stagedProfile, "first-delta.json"));
+    requireSite(attemptId && exact(done.request, request) && exact(first.request, request) &&
+      first.completionId === done.completionId && first.observedAt < done.observedAt);
+    await closeAdmission();
+
+    phase = "wrong-lane control";
+    registry.prepare("DELETE FROM bindings").run();
+    const beforeWrong = observe();
+    await turn(native, config.prompt);
+    const wrong = await waiting(request.requestId);
+    let denied = false;
+    try {
+      const unexpected = await startShim();
+      await unexpected.close();
+    } catch (error) { denied = /requires one Pilot Pi lane/.test(error.message); }
+    requireSite(denied && wrong.runId !== request.runId);
+    await completed(native, wrong.runId, "failed");
+    requireSite(exact(observe(), beforeWrong));
+    denials.push({ target: "wrong-lane", status: "readiness-refused", upstreamAdded: 0, rowsAdded: 0 });
+    await native.stop();
+    requireSite(await closedProcess(native.pid) && await closedProcess(request.pid));
+    const wire = gateway.wire();
+    const traffic = () => [bridge.requests(), gateway.traffic(), shimTraffic];
+
+    async function stoppedDirect(phase) {
+      const before = traffic();
+      const profile = savedEnv.PI_CODING_AGENT_DIR;
+      if (phase === "bypass") await cp(directTemplate, profile, { recursive: true, force: false, errorOnExist: true });
+      const bypass = phase === "bypass";
+      const prepared = bypass ? launchPlan.prepareBypass(staged, { ...savedEnv, T3SHEPHERD_BYPASS_GOMODEL: "1" }) :
+        { settings: launchPlan.restore(staged), env: savedEnv, modelSelection: directSelection };
+      const direct = await start(join(work, phase), prepared.settings, prepared.env);
+      const evidence = join(profile, "direct-turn.json");
+      await rm(evidence, { force: true });
+      await rm(join(profile, "scope.json"), { force: true });
+      await save(join(profile, "scope.json"), { environmentId: direct.environmentId,
+        stateDbPath: join(work, phase, "userdata/statev2.sqlite"), lane });
+      await launch(direct, prepared.modelSelection);
+      await turn(direct, config.directPrompt);
+      const observed = await until(() => read(evidence).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      }), "saved direct profile observation");
+      await completed(direct, observed.runId, "completed");
+      requireSite(observed.environmentId === direct.environmentId && observed.launch.profile === profile &&
+        observed.launch.cli === plan.artifacts.pi && observed.launch.bypass === bypass &&
+        observed.launch.launchOnlyIngressPresent === false && observed.launch.threadId === lane.thread &&
+        observed.model === directSelection.model.slice(directSelection.model.indexOf("/") + 1));
+      await direct.stop();
+      requireSite(await closedProcess(direct.pid) && await closedProcess(observed.launch.pid));
+      const stoppedSettings = await read(direct.file);
+      verifyStoppedPiSettings(baseline, stoppedSettings);
+      requireSite(exact(traffic(), before));
+      return { completed: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
+    }
+
+    phase = "bypass";
+    const bypass = await stoppedDirect("bypass");
+    phase = "restore";
+    const restore = await stoppedDirect("restore");
+    await shim.close();
+    await gateway.stop();
+    await bridge.close();
+    await Promise.all([portsClosed(shim.url), portsClosed(gateway.origin), portsClosed(bridge.origin)]);
+    phase = "usage join";
+    const row = gateway.rows();
+    requireSite(row.length === 1 && wire.completionId === done.completionId && exact(wire.tokens, done.tokens));
+    return { request: { ...request, attemptId }, wire, row: { ...row[0], matches: row.length }, denials, bypass, restore };
+  }
+  return { close, async exercise() {
+    try { return await exercise(); }
+    catch (error) {
+      const frames = String(error.stack).split("\n").slice(1).filter(line =>
+        /gomodel-pi-native-(?:site|gateway|t3)\.mjs:\d+:\d+/.test(line));
+      await save(join(work, "site-failure.json"), { phase, frames }).catch(() => {});
+      throw error;
+    }
+  } };
+}

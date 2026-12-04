@@ -91,3 +91,13 @@ export async function openPiGatewayBridge({ plan, signal, forward }) {
   return { origin: "http://127.0.0.1:" + server.address().port, key, close,
     requests: () => requests };
 }
+
+export default async function bindPiOperator(input) {
+  const { bindNativePi, startNativePiGateway, plan, signal, forward } = input;
+  if (typeof bindNativePi !== "function" || typeof startNativePiGateway !== "function") throw refuse();
+  return bindNativePi({
+    ...input,
+    openBridge: () => openPiGatewayBridge({ plan, signal, forward }),
+    startGateway: spec => startNativePiGateway({ ...spec, plan }),
+  });
+}

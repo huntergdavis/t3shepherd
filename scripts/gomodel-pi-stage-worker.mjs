@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { networkInterfaces } from "node:os";
+import { bindNativePi } from "./gomodel-pi-native-site.mjs";
+import { startNativePiGateway } from "./gomodel-pi-native-gateway.mjs";
 import { processIdentity } from "../lib/gomodel-stage-supervision.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 
@@ -22,7 +24,7 @@ async function dispatch(op, input) {
   if (createHash("sha256").update(bytes).digest("hex") !== plan.adapterSha256) throw refuse();
   const { default: bind } = await import("data:text/javascript;base64," + binding);
   runtime = await bind({
-    plan, signal: lifetime.signal,
+    plan, signal: lifetime.signal, bindNativePi, startNativePiGateway,
     async admit(body, observe, signal) {
       if (observing || signal.aborted) return false;
       observing = observe;
