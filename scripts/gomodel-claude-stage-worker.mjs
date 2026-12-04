@@ -8,7 +8,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
-import { currentClaudeStageAttempt } from "../lib/gomodel-claude-stage.mjs";
+import { claudeDirectProcessTimeoutMs, currentClaudeStageAttempt } from "../lib/gomodel-claude-stage.mjs";
 import { isBearerToken } from "../lib/gomodel-claude-route.mjs";
 import { fileIdentity, processIdentity } from "../lib/gomodel-stage-supervision.mjs";
 import { createT3AttributionResolver } from "../lib/t3-attribution-resolver.mjs";
@@ -106,7 +106,14 @@ async function run() {
     site = await module.bindWorker({ plan, config, signal: lifetime.signal });
     lifetime.signal.throwIfAborted();
     const origin = await startBridge(site.bridgeBearer);
-    const profile = await site.stagedProfile(origin);
+    let profile = await site.stagedProfile(origin);
+    if (plan.pins.t3Archive) {
+      if (!Array.isArray(profile?.environment)) throw refuse();
+      const environment = profile.environment.filter(row => row.name !== "CLAUDE_CODE_MAX_OUTPUT_TOKENS");
+      environment.push({ name: "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+        value: String(plan.budget.maxOutputPerTurn), sensitive: false });
+      profile = { ...profile, environment };
+    }
     const saved = JSON.parse(baseline);
     const selected = saved.providerInstances?.[plan.lane.instance];
     if (selected?.driver !== "claudeAgent" || profile?.driver !== selected.driver) throw refuse();
@@ -176,7 +183,7 @@ async function run() {
       const direct = await site.startDirect();
       try {
         if (direct.environmentId !== plan.lane.environment ||
-            !await peer.call("direct-process", await direct.processes())) throw refuse();
+            !await peer.call("direct-process", await direct.processes(), claudeDirectProcessTimeoutMs)) throw refuse();
         await direct.verify();
       } finally { await direct.stop(); }
       if (!isDeepStrictEqual(await listProcesses(), baseProcesses)) throw refuse();

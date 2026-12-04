@@ -10,7 +10,7 @@ import { createClaudeRuntime } from "../scripts/gomodel-claude-runtime.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
-async function setup(t, role, { swapProcesses = false, aliasSettings = false } = {}) {
+async function setup(t, role, { swapProcesses = false, aliasSettings = false, nodeExecutable = "/usr/bin/node" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "claude-worker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -37,7 +37,7 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false } =
   const config = JSON.stringify({ ...layout, swapProcesses, registrySha256: sha(await readFile(registry)),
     registryIdentity: await identity(registry), settingsIdentity: await identity(settings) });
   await writeFile(configuration, config, { mode: 0o600 });
-  const node = await realpath("/usr/bin/node");
+  const node = await realpath(nodeExecutable);
   const pin = sha(await readFile(node));
   const pins = { t3: pin, gateway: pin, claude: pin };
   const release = { revision: "revision", tree: "tree", pushCi: "123" };
@@ -101,7 +101,7 @@ test("matching executable bytes cannot substitute a sibling for the Claude desce
 });
 
 test("canonical settings path rejects a symlink to the pinned inode before egress", async t => {
-  const { receipt, attempts } = await setup(t, "Writer", { aliasSettings: true });
+  const { receipt, attempts } = await setup(t, "Writer", { aliasSettings: true, nodeExecutable: process.execPath });
   assert.equal(attempts, 0);
   assert.equal(receipt.result, "incomplete");
   assert.equal(receipt.teardown, null);

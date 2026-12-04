@@ -1,14 +1,17 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { lstat, open, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { copyFile, lstat, mkdir, mkdtemp, open, realpath, rm } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { claudeStageLayout, createClaudeMessagesGate, readClaudeStageExecutable } from "../lib/gomodel-claude-stage.mjs";
+import { promisify } from "node:util";
+import { claudeStageFileDigest, claudeStageLayout, createClaudeMessagesGate, readClaudeStageExecutable } from "../lib/gomodel-claude-stage.mjs";
 import { descendantProcesses, fileIdentity, processIdentity } from "../lib/gomodel-stage-supervision.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
 
+const exec = promisify(execFile);
 const checkout = dirname(dirname(fileURLToPath(import.meta.url)));
 const worker = join(checkout, "scripts/gomodel-claude-stage-worker.mjs");
 const refuse = () => new Error("claude_runtime_refused");
@@ -36,13 +39,37 @@ async function privateFile(path, flags) {
   }
 }
 
+function overlaps(left, right) {
+  return left === right || left.startsWith(right + "/") || right.startsWith(left + "/");
+}
+
+// The archive is the source of sidecar bytes. Mount a fresh tree over the
+// approved executable directory; never expose the operator's installed tree.
+async function prepareT3Bundle(plan, layout, directory, signal) {
+  const destination = dirname(plan.artifacts.t3);
+  if (basename(plan.artifacts.t3) !== "t3" || destination === "/" ||
+      ["/usr", "/bin", "/lib", "/lib64", "/proc", "/dev", checkout, layout.run, layout.base, layout.tmp,
+        plan.artifacts.claude, plan.artifacts.gateway].some(path => overlaps(destination, path))) throw refuse();
+  const archive = join(directory, "t3.tar.gz");
+  const extracted = join(directory, "release");
+  await copyFile(plan.artifacts.t3Archive, archive, constants.COPYFILE_EXCL);
+  if (await claudeStageFileDigest(archive) !== plan.pins.t3Archive) throw refuse();
+  await mkdir(extracted, { mode: 0o700 });
+  await exec("/usr/bin/tar", ["-xzf", archive, "--strip-components=1", "--no-same-owner",
+    "--no-same-permissions", "-C", extracted], {
+    env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, timeout: 45_000, signal,
+  });
+  if (await claudeStageFileDigest(join(extracted, "t3"), { executable: true }) !== plan.pins.t3) throw refuse();
+  return ["--ro-bind", extracted, destination];
+}
+
 // The pinned site module supplies site-specific native launch and accounting
 // handles. This supervisor owns IPC, egress admission, process identity and
 // the disposable settings handle.
 export function createClaudeRuntime(bytes, openUpstream) {
   let child, launcher, peer, proof, gate, plan, config, settings, direct, runSignal, admitTurn;
-  let stopped, stopResult, restorationPid, activeStage, readDirect;
-  let settled = false, baseline, launched = false;
+  let stopped, stopResult, restorationPid, activeStage, readDirect, checkingDirect;
+  let settled = false, baseline, launched = false, bundleDirectory;
   const streams = [];
   const call = (op, input, signal) => peer.call(op, input, 3_600_000, signal);
 
@@ -86,14 +113,21 @@ export function createClaudeRuntime(bytes, openUpstream) {
     baseline = await direct.readFile();
     if (sha(baseline) !== approved.baselineSha256 || !baseline.equals(await settings.readFile())) throw refuse();
     signal.throwIfAborted();
-    const paths = [...new Set([approved.artifacts.t3, approved.artifacts.gateway, approved.artifacts.claude]
+    let bundle = [];
+    if (approved.pins.t3Archive) {
+      bundleDirectory = await mkdtemp(join(run, "stock-t3-"));
+      bundle = await prepareT3Bundle(approved, layout, bundleDirectory, signal);
+    }
+    const paths = [...new Set([...(bundle.length ? [] : [approved.artifacts.t3]),
+      approved.artifacts.gateway, approved.artifacts.claude]
       .filter(path => !path.startsWith("/usr/")))];
     child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
       '/usr/bin/ip link set lo up && exec "$@"', "claude-stage", "/usr/bin/bwrap", "--die-with-parent",
       "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
       "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
       "--proc", "/proc", "--dev", "/dev", "--ro-bind", checkout, checkout,
-      ...paths.flatMap(path => ["--ro-bind", path, path]), "--bind", base, base, "--bind", tmp, tmp,
+      "--bind", base, base, "--bind", tmp, tmp,
+      ...paths.flatMap(path => ["--ro-bind", path, path]), ...bundle,
       "--ro-bind", registry, registry, "--ro-bind", layout.baseline, layout.baseline,
       "--chdir", project, "/usr/bin/node", worker,
     ], {
@@ -112,12 +146,15 @@ export function createClaudeRuntime(bytes, openUpstream) {
     proof = message.proof;
     await processMap({});
     peer = createQualificationPeer(child, async (op, input) => {
-      if (op === "direct-process" && restorationPid === undefined && stopResult?.nativeStopped) {
+      if (op === "direct-process" && !checkingDirect && stopResult?.nativeStopped) {
+        checkingDirect = true;
         const mapped = await processMap(input);
         if (Object.keys(mapped).length !== 2 || !mapped.t3 || !mapped.claude) throw refuse();
-        if (await readClaudeStageExecutable(mapped.t3) !== plan.pins.t3) throw refuse();
+        const [t3Digest] = await Promise.all([
+          readClaudeStageExecutable(mapped.t3), readDirect(mapped.claude),
+        ]);
+        if (t3Digest !== plan.pins.t3) throw refuse();
         restorationPid = mapped.claude;
-        await readDirect(mapped.claude);
         return true;
       }
       throw refuse();
@@ -206,7 +243,8 @@ export function createClaudeRuntime(bytes, openUpstream) {
               await settings.sync();
             }
           } finally {
-            await Promise.all([settings?.close(), direct?.close()]);
+            await Promise.all([settings?.close(), direct?.close(),
+              bundleDirectory && (!launched || exited) ? rm(bundleDirectory, { recursive: true, force: true }) : undefined]);
           }
         }
       }
