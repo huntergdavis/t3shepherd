@@ -54,7 +54,8 @@ async function main(args, signal) {
         mounts: plan => piStageMounts({ plan, runPath }),
         async openUpstream(plan) {
           const credential = await readClaudeCredential(runPath, approved.transport.credential);
-          return createPiStageEgress(credential, { ...approved.transport, model: plan.lane.mappedModel });
+          return createPiStageEgress(credential, { ...approved.transport, model: plan.lane.mappedModel },
+            approved.budget.uploadBytes);
         },
       });
     },

@@ -39,10 +39,10 @@ registerHooks({
       import { readFileSync } from "node:fs";
       import { createFixturePiStageEgress, validatePiStageTarget } from ${JSON.stringify(relay.href)};
       export { validatePiStageTarget };
-      export function createPiStageEgress(credential, target) {
+      export function createPiStageEgress(credential, target, uploadBytes) {
         validatePiStageTarget(target);
         return createFixturePiStageEgress({ credential, port: ${port}, ca: readFileSync(${JSON.stringify(ca)}),
-          idleMs: 20000 }, target.model);
+          idleMs: 20000, uploadBytes }, target.model);
       }`;
     return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
   },
