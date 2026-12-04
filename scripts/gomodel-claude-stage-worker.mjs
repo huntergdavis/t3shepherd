@@ -78,7 +78,11 @@ async function run() {
         const body = await readFixtureJson(req, 2 * 1024 * 1024, { fatalUtf8: true });
         const reply = await peer.stream("claude-messages", {
           path: req.url, body, version: req.headers["anthropic-version"], beta: req.headers["anthropic-beta"],
-        }, signal);
+        }, signal, {
+          // Opening the stream includes native PID mapping and executable
+          // hashing. Keep that budget distinct from individual SSE pulls.
+          openTimeoutMs: 45_000, pullTimeoutMs: 20_000,
+        });
         res.writeHead(200, { "content-type": reply.type, ...(reply.requestId && { "request-id": reply.requestId }) });
         await pipeline(reply.body, res, { signal });
       })().catch(() => {

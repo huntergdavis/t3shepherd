@@ -86,19 +86,19 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
     });
   }
 
-  async function stream(op, input, signal) {
+  async function stream(op, input, signal, { openTimeoutMs = timeoutMs, pullTimeoutMs = timeoutMs } = {}) {
     signal.throwIfAborted();
     const id = ++sequence;
     const close = () => { void call("stream-close", { id }).catch(() => {}); };
     signal.addEventListener("abort", close, { once: true });
     try {
-      const result = await call("stream-open", { id, op, input });
+      const result = await call("stream-open", { id, op, input }, openTimeoutMs, signal);
       signal.throwIfAborted();
       if (result.type !== "text/event-stream") throw new Error("Private stream unavailable");
       async function* body() {
         try {
           while (!signal.aborted) {
-            const next = await call("stream-next", { id });
+            const next = await call("stream-next", { id }, pullTimeoutMs, signal);
             if (next.done) return;
             if (typeof next.chunk !== "string") throw new Error("Private stream unavailable");
             yield Buffer.from(next.chunk, "base64");
