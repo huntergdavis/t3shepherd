@@ -489,3 +489,69 @@ test("typed ledger records projected outcomes separately from predicate consumer
     reader.close();
   }
 });
+
+test("typed admission and the ledger share the credential-like identifier guard", async t => {
+  const unsafeChoice = [
+    ...typedChoiceSpec.question.choices, { value: "ghp_example" },
+  ];
+  for (const patch of [
+    { specId: "github_pat_status" },
+    { fallbackAction: "ghp_example" },
+    { question: { ...typedChoiceSpec.question, choices: unsafeChoice } },
+    { ...typedScoreSpec, scoreAction: "ghp_example" },
+    { rules: [{ id: "ghp_example", action: "defer", matches: () => false }] },
+    { rules: [{ id: "safe_rule", action: "ghp_example", matches: () => false }] },
+  ]) {
+    assert.throws(() => createTypedDecisionRouter({ ...typedChoiceSpec, ...patch }, () => {}),
+      /Credential-like decision ledger identifier/);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "typed-labels-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledger = createTypedDecisionLedger(join(dir, "typed.sqlite"));
+  const record = decision => ledger.recordDecision({ project: "fixture", workflow: "typed", decision });
+  const route = createTypedDecisionRouter({
+    ...typedChoiceSpec, rules: [{ id: "Local-Rule", action: "Manual-Review", matches: text => text === "rule" }],
+  }, () => sourceReply(rawChoice));
+  const accepted = await route(input);
+  record(accepted);
+  record(await route("rule"));
+  record(await route(""));
+  assert.throws(() => record({ ...accepted, typed: { ...accepted.typed, spec_id: "github_pat_status" } }),
+    /Credential-like decision ledger identifier/);
+  assert.throws(() => record({ ...accepted, action: "ghp_example", typed: { ...accepted.typed, choice_id: "ghp_example" } }),
+    /Credential-like decision ledger identifier/);
+  assert.deepEqual(ledger.queryDecisions().map(row => [row.chosen_action, row.rule_id]), [
+    ["defer", null], ["manual-review", "local-rule"], ["alpha", null],
+  ]);
+});
+
+test("typed writer accepts only fixed fallback reasons and rejects reasons on other sources", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "typed-reasons-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledger = createTypedDecisionLedger(join(dir, "typed.sqlite"));
+  const record = decision => ledger.recordDecision({ project: "fixture", workflow: "typed", decision });
+  const route = createTypedDecisionRouter(typedChoiceSpec, () =>
+    sourceReply({ type: "refusal", reason: "synthetic-provider-refusal-marker" }));
+  const refused = await route(input);
+  assert.equal(refused.reason, "refusal");
+  for (const reason of [undefined, null, "REFUSAL", "synthetic-provider-refusal-marker"]) {
+    assert.throws(() => record({ ...refused, reason }), /Invalid typed ledger evidence/);
+  }
+  const accepted = await createTypedDecisionRouter(typedChoiceSpec, () => sourceReply(rawChoice))(input);
+  const rule = await createTypedDecisionRouter({
+    ...typedChoiceSpec, rules: [{ id: "local", action: "defer", matches: () => true }],
+  }, () => {})(input);
+  for (const decision of [accepted, rule]) {
+    for (const reason of ["refusal", null]) {
+      assert.throws(() => record({ ...decision, reason }), /Invalid typed ledger evidence/);
+    }
+    record(decision);
+  }
+  for (const reason of ["invalid-input", "rule-error", "timeout", "client-unavailable", "invalid-response", "refusal", "low-confidence"]) {
+    record({ ...refused, reason });
+  }
+  assert.deepEqual(ledger.queryDecisions().map(row => row.reason), [
+    "low-confidence", "refusal", "invalid-response", "client-unavailable", "timeout", "rule-error", "invalid-input", null, null,
+  ]);
+});
