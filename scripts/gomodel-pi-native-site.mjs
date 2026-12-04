@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { cp, lstat, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
@@ -38,6 +38,21 @@ async function portsClosed(origin) {
   try { await fetch(origin, { signal: AbortSignal.timeout(1500) }); }
   catch (error) { if (error.cause?.code === "ECONNREFUSED") return; }
   throw refuse();
+}
+
+const routeSessionName = "route-session.json";
+const pendingSessionName = /^route-session\.json\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export async function removePiSessionFiles(profile) {
+  const directory = await lstat(profile).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!directory) return;
+  requireSite(directory.isDirectory());
+  const entries = await readdir(profile, { withFileTypes: true });
+  await Promise.all(entries.filter(entry => !entry.isDirectory() &&
+    (entry.name === routeSessionName || (entry.name.length === routeSessionName.length + 37 &&
+      pendingSessionName.test(entry.name)))).map(entry => rm(join(profile, entry.name), { force: true })));
 }
 
 export function scopedPiSession(privateBinding, request) {
@@ -130,9 +145,10 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     await mark("prepare");
     const directTemplate = join(stock, "profile-direct");
     const stagedTemplate = join(stock, "profile-staged");
-    const sessionFile = join(stagedProfile, "route-session.json");
-    stop.push(() => rm(sessionFile, { force: true }));
+    const sessionFile = join(stagedProfile, routeSessionName);
     await cp(stagedTemplate, stagedProfile, { recursive: true, errorOnExist: true, force: false });
+    // Disposers run in reverse order, so the native producer stops before this sweep.
+    stop.push(() => removePiSessionFiles(stagedProfile));
     await cp(join(stock, "t3-seed"), base, { recursive: true, errorOnExist: true, force: false });
     const stagedEnv = envFor(work);
     const savedEnv = { ...stagedEnv, PI_CODING_AGENT_DIR: join(work, "direct-profile") };

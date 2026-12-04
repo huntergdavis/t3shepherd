@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,8 +25,15 @@ export function runningPiRun(stateDbPath, threadId) {
 
 export async function publish(file, value) {
   const pending = file + "." + randomUUID();
-  await writeFile(pending, JSON.stringify(value), { mode: 0o600, flag: "wx" });
-  await rename(pending, file);
+  const handle = await open(pending, "wx", 0o600);
+  try {
+    try { await handle.writeFile(JSON.stringify(value)); }
+    finally { await handle.close(); }
+    await rename(pending, file);
+  } catch (error) {
+    await rm(pending, { force: true });
+    throw error;
+  }
 }
 
 export function receiptUrl(receipt, request) {
