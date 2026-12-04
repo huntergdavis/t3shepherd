@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { runPiStage } from "../lib/gomodel-pi-stage.mjs";
+import { runPiStage, verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
 
 const sha = data => createHash("sha256").update(data).digest("hex");
 
@@ -97,3 +97,42 @@ for (const [label, edit] of [
     assert.deepEqual(stage.counts(), [0, 0, 0, 0]);
   });
 }
+
+const approvedReadback = {
+  projectSettingsOverrides: { example: { defaultModelSelection: { instanceId: "pilot-pi", model: "saved/direct" } } },
+  providerInstances: {
+    "pilot-pi": { driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
+      environment: [{ name: "PI_CODING_AGENT_DIR", value: "/synthetic/direct", sensitive: false }],
+      config: { binaryPath: "/stock/pi", launchArgs: "--offline" } },
+    other: { driver: "pi", displayName: "Other", enabled: false, usageAccess: "denied" },
+  },
+};
+
+test("stopped readback accepts exact stock defaults and reports the observed digest", () => {
+  const stopped = { ...structuredClone(approvedReadback), projectSettingsFolded: true, idleCompaction: "onReturn" };
+  const observedDigest = sha(JSON.stringify(stopped));
+  assert.notEqual(observedDigest, sha(JSON.stringify(approvedReadback)));
+  assert.equal(verifyStoppedPiSettings(approvedReadback, stopped), observedDigest);
+  assert.equal(verifyStoppedPiSettings(approvedReadback, approvedReadback), sha(JSON.stringify(approvedReadback)));
+});
+
+for (const [label, mutate] of [
+  ["disabled Pilot Pi despite its unchanged config", settings => { settings.providerInstances["pilot-pi"].enabled = false; }],
+  ["altered saved environment", settings => { settings.providerInstances["pilot-pi"].environment[0].value = "/synthetic/staged"; }],
+  ["altered launch flags", settings => { settings.providerInstances["pilot-pi"].config.launchArgs = "--other"; }],
+  ["altered other provider", settings => { settings.providerInstances.other.enabled = true; }],
+  ["altered project default", settings => { settings.projectSettingsOverrides.example.defaultModelSelection.model = "other"; }],
+  ["unapproved server default", settings => { settings.defaultModelSelection = { instanceId: "pilot-pi", model: "other" }; }],
+  ["unexpected stock default value", settings => { settings.idleCompaction = "off"; }],
+]) {
+  test("stopped readback rejects " + label, () => {
+    const stopped = structuredClone(approvedReadback);
+    mutate(stopped);
+    assert.throws(() => verifyStoppedPiSettings(approvedReadback, stopped), /pi_stage_refused/);
+  });
+}
+
+test("an explicit approved default value cannot disappear from stopped settings", () => {
+  assert.throws(() => verifyStoppedPiSettings({ ...approvedReadback, projectSettingsFolded: true }, approvedReadback),
+    /pi_stage_refused/);
+});

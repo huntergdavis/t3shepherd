@@ -6,6 +6,7 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import { startFixtureT3 } from "./t3-pi-fixture-server.mjs";
 import { models } from "./gomodel-pi-cold-start-extension.mjs";
+import { piFixtureBaseline } from "./gomodel-pi-cold-start.mjs";
 import { mappedModel } from "./gomodel-pi-replay-gateway.mjs";
 
 assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
@@ -38,10 +39,7 @@ const configuration = join(run, "configuration.json");
 const adapter = join(root, "site-binding.mjs");
 const save = (path, content) => writeFile(path, JSON.stringify(content), { mode: 0o600, flag: "wx" });
 await save(configuration, { profile: "stock-pi-loopback", gatewayPort: Number(process.env.PI_FIXTURE_GATEWAY_PORT) });
-await save(baseline, { providerInstances: { "pilot-pi": {
-  driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
-  config: { binaryPath: pi, launchArgs: '--offline --no-tools --no-context-files --no-skills --thinking "off"' },
-} } });
+await save(baseline, piFixtureBaseline(pi));
 const siteUrl = new URL("./gomodel-pi-stage-site.mjs", import.meta.url).href;
 await writeFile(adapter, `export { default } from ${JSON.stringify(siteUrl)};\n`, { mode: 0o600, flag: "wx" });
 const [revision, tree] = execFileSync("/usr/bin/git", ["rev-parse", "HEAD", "HEAD^{tree}"], { encoding: "utf8" }).trim().split("\n");

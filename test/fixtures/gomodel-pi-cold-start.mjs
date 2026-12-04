@@ -34,6 +34,16 @@ const directMarker = "fixture direct Pi answer";
 const admissionError = /requires one Pilot Pi lane/;
 const launchArgs = '--offline --no-tools --no-context-files --no-skills --thinking "off"';
 const expectedPiFlags = ["--offline", "--no-tools", "--no-context-files", "--no-skills", "--thinking", "off"];
+export function piFixtureBaseline(piBinary) {
+  return {
+    projectSettingsOverrides: { [projectId]: { defaultModelSelection: directSelection } },
+    providerInstances: { [instanceId]: {
+      driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
+      config: { binaryPath: piBinary, launchArgs },
+    } },
+  };
+}
+
 const readJson = async file => JSON.parse(await readFile(file, "utf8"));
 
 if (process.env.NODE_TEST_CONTEXT) test("readiness requires the same request, thread, run, environment and scoped URL", () => {
@@ -200,6 +210,7 @@ export async function runPiReplay(t, stage) {
     readDelta: () => readJson(deltaFile).catch(error => { if (error.code !== "ENOENT") throw error; }),
   });
   const { origin, calls } = upstream;
+  await stage?.mark("private gateway");
   const gateway = await startNativeGateway(cleanup, { binary: gatewayBin, home, port: gatewayPort, egress: origin, ingressKey: shimToken });
   assert.deepEqual(calls, [], "gateway scope controls did not reach the provider");
   const gatewayColdStart = Date.now();
@@ -216,10 +227,7 @@ export async function runPiReplay(t, stage) {
       observePi,
     ],
   });
-  const baseline = { providerInstances: { [instanceId]: {
-    driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
-    config: { binaryPath: piBinary, launchArgs },
-  } } };
+  const baseline = piFixtureBaseline(piBinary);
   if (stage) assert.deepEqual(await readJson(stage.plan.baseline), baseline);
   const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedDir, shimToken, directEnv: env,
     directModelSelection: directSelection });
@@ -235,6 +243,7 @@ export async function runPiReplay(t, stage) {
     cleanup.push(t3.stop);
     return t3;
   }
+  await stage?.mark("routed T3 startup");
   const t3 = await start(base, staged, env);
   const { environmentId } = t3;
   if (stage) assert.equal(environmentId, stage.plan.lane.environment);
@@ -260,6 +269,7 @@ export async function runPiReplay(t, stage) {
     return request?.requestId !== previous?.requestId && request;
   }, "Pi waiting for the current turn");
 
+  await stage?.mark("explicit discovery");
   await assert.rejects(bind, admissionError);
   await until(async () => {
     const { providers } = await t3.rpc("server.getConfig", {});
@@ -270,6 +280,7 @@ export async function runPiReplay(t, stage) {
   assert.deepEqual(calls, []);
   t.diagnostic("Registered idle admission refused. Pi discovered both models before bind with zero provider calls.");
 
+  await stage?.mark("routed readiness");
   const routed = sendTurn(t3);
   const request = await waiting();
   assert.ok(request.requestId);
@@ -383,6 +394,7 @@ export async function runPiReplay(t, stage) {
   const receipt = { ...request, baseUrl: shim.piBaseUrl };
   const gatewayReleased = Date.now();
   await publish(readyFile, receipt);
+  await stage?.mark("routed completion");
   const routedRun = await finish(t3, routed, 1, "completed", routedMarker, routedSelection)
     .catch(error => { throw new AggregateError([...upstream.errors, error], "routed native turn"); });
   assert.equal(routedRun, request.runId);
@@ -413,6 +425,7 @@ export async function runPiReplay(t, stage) {
   t.diagnostic("The first eligible native run completed via one scoped POST. Pi observed text while the synthetic provider held the final SSE.");
 
   registry.prepare("UPDATE bindings SET environment_id = ?").run("wrong-fixture-environment");
+  await stage?.mark("wrong-environment control");
   const refused = sendTurn(t3);
   const second = await waiting(request);
   assert.equal(second.threadId, threadId);
@@ -448,6 +461,7 @@ export async function runPiReplay(t, stage) {
     const startTime = Date.now();
     const before = { shim: inbound.length, gateway: gatewayAttempts.length, upstream: calls.length };
     const directBase = join(home, phase + "-t3");
+    await stage?.mark(phase + " T3 startup");
     const direct = await start(directBase, settings, launchEnv);
     assert.notEqual(direct.environmentId, environmentId);
     await rm(directTurnFile, { force: true });
@@ -462,6 +476,7 @@ export async function runPiReplay(t, stage) {
       return pilot?.installed && ids.includes(directSelection.model) &&
         ids.includes("fixture-direct/profile-default") && !ids.some(id => id.startsWith("gomodel/"));
     }, "stock Pi direct inventory after " + phase);
+    await stage?.mark(phase + " direct turn");
     const runId = await finish(direct, sendTurn(direct), 1, "completed", directMarker, directSelection)
       .catch(error => { throw new AggregateError([...upstream.errors, error], "direct native " + phase); });
     assert.equal(calls.length, before.upstream + 1);
@@ -472,14 +487,17 @@ export async function runPiReplay(t, stage) {
     assert.equal(directTurn.runId, runId);
     assert.equal(directTurn.model, "saved-direct");
     checkLaunch(directTurn.launch, piBinary, directDir, { routed: false, bypass: phase === "bypass" });
+    await stage?.mark(phase + " stopped readback");
     await direct.stop();
     requirePiExit(directTurn.launch.pid);
+    const stoppedSettings = stage && await readJson(join(directBase, "userdata/settings.json"));
     const shimDelta = inbound.length - before.shim;
     const gatewayDelta = gatewayAttempts.length - before.gateway;
     assert.deepEqual([shimDelta, gatewayDelta], [0, 0]);
     directPhases.push({ phase, environmentId: direct.environmentId, runId, selection,
       profile: "saved inherited direct profile", launchFlags: expectedPiFlags,
-      launchOnlyIngressPresent: false, shimDelta, gatewayDelta, startTime, endTime: Date.now() });
+      launchOnlyIngressPresent: false, ...(stage && { stoppedSettings }),
+      shimDelta, gatewayDelta, startTime, endTime: Date.now() });
   }
   assert.notEqual(directPhases[0].environmentId, directPhases[1].environmentId);
   assert.deepEqual(await readJson(waitingFile), second);
@@ -489,6 +507,7 @@ export async function runPiReplay(t, stage) {
   const gatewayMeasuredEnd = Date.now();
   await shim.close();
   const gatewayExit = await gateway.stop();
+  await stage?.mark("native accounting");
   const usage = readUsage(gateway.db, completion);
   await upstream.stop();
   for (const listener of [shim.url, gateway.origin, origin]) await requireClosed(listener);

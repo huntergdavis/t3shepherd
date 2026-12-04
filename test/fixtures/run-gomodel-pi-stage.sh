@@ -7,7 +7,7 @@ lane=$(dirname -- "$checkout")
 scratch=$(mktemp -d "${TMPDIR:?Use a sibling TMPDIR}/pi-stage.XXXXXX")
 receipts=$(mktemp -d "$lane/pi-stage-evidence.XXXXXX")
 cleanup() {
-  for name in pi-stage-stock-evidence.json gateway-capture.txt gateway-packets.txt stage-error.log admission-observed.json process-observed.json; do
+  for name in pi-stage-stock-evidence.json gateway-capture.txt gateway-packets.txt stage-error.log fixture-phases.jsonl admission-observed.json process-observed.json; do
     if [[ -f "$scratch/$name" ]]; then cp -- "$scratch/$name" "$receipts/"; fi
   done
   rm -rf -- "$scratch"
@@ -49,6 +49,9 @@ flock -w 55 -E 75 "$lane/../review258-259-slot-a.lock" \
       --chdir /replay bash -euc "
         node test/fixtures/prepare-gomodel-pi-stage.mjs
         node scripts/gomodel-pi-stage.mjs --approved-stage /scratch/approval synthetic-approval synthetic-epoch 47295451987
+        test -f /scratch/approval/spent-approval-synthetic-approval
+        test -f /scratch/approval/spent-epoch-synthetic-epoch
+        mkdir -p /scratch/synthetic/project
         if node scripts/gomodel-pi-stage.mjs --approved-stage /scratch/approval synthetic-approval synthetic-epoch 47295451987; then
           exit 1
         fi
