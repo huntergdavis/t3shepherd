@@ -1,5 +1,7 @@
 // One pull at a time per stream keeps the inherited IPC bounded by the
 // downstream reader. Neither HTTP listener can name arbitrary IPC operations.
+const requestIdentity = /^[a-zA-Z0-9_-]{1,128}$/;
+
 export function createQualificationPeer(channel, dispatch, openStream, timeoutMs = 5000) {
   let sequence = 0;
   const pending = new Map();
@@ -20,7 +22,8 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
       try {
         const stream = await openStream(input.op, input.input, controller.signal);
         controller.iterator = stream.body[Symbol.asyncIterator]();
-        return { type: stream.type };
+        const requestId = stream.requestId;
+        return { type: stream.type, ...(typeof requestId === "string" && requestIdentity.test(requestId) && { requestId }) };
       } catch (error) {
         streams.delete(input.id);
         throw error;
@@ -64,34 +67,38 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
     send({ type: "reply", id: message.id, result });
   });
 
-  function call(op, input, deadlineMs = timeoutMs) {
+  function call(op, input, deadlineMs = timeoutMs, signal) {
+    signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const id = ++sequence;
       const finish = result => {
         pending.delete(id);
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         if (result === undefined) reject(new Error("Private relay unavailable"));
         else resolve(result);
       };
-      const timer = setTimeout(() => finish(undefined), deadlineMs);
+      const abort = () => finish(undefined);
+      const timer = setTimeout(abort, deadlineMs);
+      signal?.addEventListener("abort", abort, { once: true });
       pending.set(id, finish);
       send({ type: "call", id, op, input });
     });
   }
 
-  async function stream(op, input, signal) {
+  async function stream(op, input, signal, { openTimeoutMs = timeoutMs, pullTimeoutMs = timeoutMs } = {}) {
     signal.throwIfAborted();
     const id = ++sequence;
     const close = () => { void call("stream-close", { id }).catch(() => {}); };
     signal.addEventListener("abort", close, { once: true });
     try {
-      const result = await call("stream-open", { id, op, input });
+      const result = await call("stream-open", { id, op, input }, openTimeoutMs, signal);
       signal.throwIfAborted();
       if (result.type !== "text/event-stream") throw new Error("Private stream unavailable");
       async function* body() {
         try {
           while (!signal.aborted) {
-            const next = await call("stream-next", { id });
+            const next = await call("stream-next", { id }, pullTimeoutMs, signal);
             if (next.done) return;
             if (typeof next.chunk !== "string") throw new Error("Private stream unavailable");
             yield Buffer.from(next.chunk, "base64");
@@ -102,7 +109,9 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
           close();
         }
       }
-      return { type: result.type, body: body() };
+      const requestId = result.requestId;
+      return { type: result.type, body: body(),
+        ...(typeof requestId === "string" && requestIdentity.test(requestId) && { requestId }) };
     } catch (error) {
       signal.removeEventListener("abort", close);
       close();

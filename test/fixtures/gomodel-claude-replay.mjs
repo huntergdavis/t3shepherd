@@ -12,6 +12,7 @@ import { arrayBuffer } from "node:stream/consumers";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../../lib/gomodel-attribution-shim.mjs";
+import { claudeRelease, currentClaudeStageAttempt, readClaudeStageExecutable } from "../../lib/gomodel-claude-stage.mjs";
 import { claudeMessagesPath } from "../../lib/gomodel-claude-route.mjs";
 import { TAGGING_HEADER, USER_PATH_HEADER } from "../../lib/gomodel-contract.mjs";
 import { createT3AttributionResolver } from "../../lib/t3-attribution-resolver.mjs";
@@ -58,9 +59,13 @@ async function activeClaude(cwd) {
   return paths.filter(Boolean);
 }
 
-async function checkLaunch(cwd, profile, url, token) {
+async function checkLaunch(cwd, profile, url, token, readDigest) {
   const processes = await activeClaude(cwd);
   assert.equal(processes.length, 1, "one stock Claude SDK child");
+  if (readDigest) {
+    const pid = Number(processes[0].slice("/proc/".length));
+    assert.equal(await readClaudeStageExecutable(pid), claudeRelease.claude, "stock Claude process SHA-256");
+  }
   const rows = (await readFile(join(processes[0], "environ"), "utf8")).split("\0");
   for (const [name, value] of Object.entries({
     CLAUDE_CONFIG_DIR: profile, ANTHROPIC_BASE_URL: url, ANTHROPIC_AUTH_TOKEN: token,
@@ -120,6 +125,7 @@ test("stock Claude joins staged usage and restores the saved direct instance off
   const calls = new Map();
   const requestOrdinals = { stage: 0, direct: 0 };
   const turns = [];
+  const admittedAttempts = [];
   const ingress = [];
   const gatewayRequests = [];
   let stage, gateway, shim, routeConfig, stageUrl, pendingShim, admissionRunId, upstreamError;
@@ -176,6 +182,16 @@ test("stock Claude joins staged usage and restores the saved direct instance off
       const body = await readFixtureJson(req, 2 * 1024 * 1024);
       assert.equal(body.model, model);
       assert.equal(body.stream, true);
+      if (!direct) {
+        const lane = { cwd, project: projectId, role: "writer", thread: stageThread, instance: selection.instanceId,
+          model, environment: stage.environmentId };
+        const current = currentClaudeStageAttempt({
+          lane, snapshot: await projection(stage, stageThread), environmentId: stage.environmentId,
+          resolve: createT3AttributionResolver({ ...routeConfig, ttlMs: 0 }),
+        });
+        assert.ok(current, "stock Claude exposes the exact active run and attempt before the upstream reply");
+        admittedAttempts.push(current);
+      }
       const ordinal = ++requestOrdinals[phase];
       assert.ok(ordinal <= 2, "one upstream request per turn");
       const messageId = "msg_fixture_" + phase + "_" + ordinal;
@@ -252,7 +268,7 @@ test("stock Claude joins staged usage and restores the saved direct instance off
       }, "stock Claude request " + messageId, 26_000);
       let delta;
       try {
-        await checkLaunch(cwd, profile, url, token);
+        await checkLaunch(cwd, profile, url, token, ordinal === 1);
         delta = await until(async () => {
           const snapshot = await projection(t3, threadId);
           const run = snapshot.runs.find(item => item.ordinal === ordinal);
@@ -325,6 +341,7 @@ test("stock Claude joins staged usage and restores the saved direct instance off
   await assert.rejects(startShim, /requires one attributed lane/);
   await replayPair(stage, stageThread, "stage", stageUrl, shimToken);
   assert.equal(admissionRunId, turns[0].runId);
+  assert.deepEqual(admittedAttempts, turns.map(({ runId, attemptId }) => ({ runId, attemptId })));
   assert.deepEqual(ingress, turns.map(() => ({ method: "POST", path: stagePath + claudeMessagesPath + beta,
     scopedBearer: true, apiKeyAbsent: true, status: 200 })));
   assert.deepEqual(gatewayRequests, turns.map(({ call }) => ({ method: "POST", path: gatewayPath + beta,
