@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile, writeFile } from "node:fs/promises";
+import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -116,10 +116,22 @@ export async function bindWorker({ plan, config }) {
       const saved = JSON.parse(await readFile(join(config.base, "userdata/settings.json"), "utf8"));
       if (saved.providerInstances[lane.instance].syntheticStaged) throw new Error("disposable baseline missing");
       const direct = await startNative();
-      return { environmentId: lane.environment, async processes() { return { t3: direct.t3, claude: direct.claude }; },
+      const events = join(config.tmp, "direct-events");
+      return {
+        environmentId: lane.environment,
+        async processes() {
+          // The parent dispatcher refuses an incomplete process map.
+          return config.refuseDirectProcess ? { t3: direct.t3 } : { t3: direct.t3, claude: direct.claude };
+        },
         async verify() {
+          if (config.refuseDirectProcess) await appendFile(events, "verify\n");
           await writeFile(config.settings, JSON.stringify({ ...saved, nativeDefault: true }));
-        }, stop: direct.stop };
+        },
+        async stop() {
+          await direct.stop();
+          if (config.refuseDirectProcess) await appendFile(events, "stop\n");
+        },
+      };
     },
   };
 }

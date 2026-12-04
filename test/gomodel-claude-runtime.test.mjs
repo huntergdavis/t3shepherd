@@ -10,7 +10,7 @@ import { createClaudeRuntime } from "../scripts/gomodel-claude-runtime.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
-async function setup(t, role, { swapProcesses = false, aliasSettings = false, nodeExecutable = "/usr/bin/node" } = {}) {
+async function setup(t, role, { swapProcesses = false, aliasSettings = false, refuseDirectProcess = false, nodeExecutable = "/usr/bin/node" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "claude-worker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -34,8 +34,9 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, no
     const info = await stat(path);
     return `${info.dev}:${info.ino}`;
   };
-  const config = JSON.stringify({ ...layout, swapProcesses, registrySha256: sha(await readFile(registry)),
-    registryIdentity: await identity(registry), settingsIdentity: await identity(settings) });
+  const settingsIdentity = await identity(settings);
+  const config = JSON.stringify({ ...layout, swapProcesses, refuseDirectProcess, registrySha256: sha(await readFile(registry)),
+    registryIdentity: await identity(registry), settingsIdentity });
   await writeFile(configuration, config, { mode: 0o600 });
   const node = await realpath(nodeExecutable);
   const pin = sha(await readFile(node));
@@ -70,7 +71,9 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, no
     })),
   });
   assert.equal(await readFile(settings, "utf8"), saved);
-  return { receipt, attempts };
+  const directEvents = refuseDirectProcess ? await readFile(join(tmp, "direct-events"), "utf8") : undefined;
+  if (refuseDirectProcess) assert.equal(await identity(settings), settingsIdentity);
+  return { receipt, attempts, directEvents };
 }
 
 const namespaceTest = { timeout: 50_000, skip: process.env.T3SHEPHERD_CLAUDE_WORKER_TEST !== "1" };
@@ -98,6 +101,15 @@ test("matching executable bytes cannot substitute a sibling for the Claude desce
   assert.equal(receipt.result, "incomplete");
   assert.equal(receipt.teardown?.nativeStopped, true);
   assert.equal(receipt.restore?.baselineReadBack, true);
+});
+
+test("dispatcher refusal skips direct verification and still stops the direct process", namespaceTest, async t => {
+  const { receipt, attempts, directEvents } = await setup(t, "Writer", { refuseDirectProcess: true });
+  assert.equal(attempts, 2);
+  assert.equal(receipt.result, "incomplete");
+  assert.equal(receipt.teardown?.processGroupExited, true);
+  assert.equal(receipt.restore, null);
+  assert.equal(directEvents, "stop\n");
 });
 
 test("canonical settings path rejects a symlink to the pinned inode before egress", async t => {

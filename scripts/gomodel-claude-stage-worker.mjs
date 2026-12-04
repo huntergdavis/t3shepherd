@@ -187,7 +187,7 @@ async function run() {
       const direct = await site.startDirect();
       try {
         if (direct.environmentId !== plan.lane.environment ||
-            !await peer.call("direct-process", await direct.processes(), claudeDirectProcessTimeoutMs)) throw refuse();
+            (await peer.call("direct-process", await direct.processes(), claudeDirectProcessTimeoutMs)) !== true) throw refuse();
         await direct.verify();
       } finally { await direct.stop(); }
       if (!isDeepStrictEqual(await listProcesses(), baseProcesses)) throw refuse();
