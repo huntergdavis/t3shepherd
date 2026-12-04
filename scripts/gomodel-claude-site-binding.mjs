@@ -45,6 +45,21 @@ async function until(probe, { timeout = 25_000, signal } = {}) {
   throw reject();
 }
 
+export async function interruptRun(server, threadId, runId) {
+  const project = () => server.rpc("orchestration.getThreadProjection", { threadId });
+  const running = (await project()).runs.filter(active);
+  requireSite(bounded(runId, 128) && running.length === 1 && running[0].id === runId);
+  await server.rpc("orchestration.dispatchCommand", {
+    type: "run.interrupt", commandId: randomUUID(), threadId, runId,
+  });
+  await until(async () => {
+    const { runs } = await project();
+    const exact = runs.find(run => run.id === runId);
+    requireSite(exact && (active(exact) || terminalInterrupt(exact)));
+    return terminalInterrupt(exact) && !runs.some(active);
+  }, { timeout: 9000 });
+}
+
 async function listener(handler) {
   const server = createServer({ headersTimeout: 5000, requestTimeout: 8000 }, (req, res) => {
     void handler(req, res).catch(() => {
@@ -65,21 +80,21 @@ async function closeListener(server) {
   await closed;
 }
 
-function managedChild(executable, args, cwd, env, { t3Shutdown = false } = {}) {
+export function managedChild(executable, args, cwd, env, { t3Shutdown = false } = {}) {
   const child = spawn(executable, args, { cwd, env, stdio: "ignore" });
   const closed = new Promise(resolve => {
     child.once("close", (code, signal) => resolve({ code, signal }));
-    child.once("error", () => resolve({ code: 1 }));
+    child.on("error", () => {});
   });
   let stopping;
   return { child, stop: () => stopping ??= (async () => {
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
     try {
-      const signalled = child.kill("SIGTERM");
+      const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
       const result = await closed;
       // Stock T3 reports 130 for the requested shutdown of its native command.
-      const interrupted = t3Shutdown && signalled && result.code === 130;
-      if (result.code !== 0 && result.signal !== "SIGTERM" && !interrupted) {
+      const expectedExit = result.signal === "SIGTERM" || result.code === 0 || (t3Shutdown && result.code === 130);
+      if (!signalled || !expectedExit) {
         throw Object.assign(reject(), { exitCode: result.code, exitSignal: result.signal });
       }
     } finally { clearTimeout(timer); }
@@ -152,8 +167,8 @@ async function startT3(plan, config, env, token) {
   let ws, stopping;
   const stop = () => stopping ??= (async () => {
     ws?.close();
-    await server.stop();
-    await closedPort(origin);
+    try { await server.stop(); }
+    finally { await closedPort(origin); }
   })();
   try {
     const reported = await until(async () => {
@@ -363,8 +378,11 @@ async function startGateway(plan, config, bridge, apiKey) {
       body.passthrough_access === true && !body.dashboard_access && bounded(body.value, 512));
     return { db, origin, pid: child.pid, key: body.value,
       async stop() {
-        try { await stop(); await closedPort(origin); }
-        finally { await rm(gatewayConfig, { force: true }); }
+        try { await stop(); }
+        finally {
+          try { await closedPort(origin); }
+          finally { await rm(gatewayConfig, { force: true }); }
+        }
       } };
   } catch (error) {
     try { await stop(); }
@@ -453,16 +471,6 @@ async function bindSite({ plan, config, signal }) {
     type: "message.dispatch", commandId: randomUUID(), threadId, messageId: randomUUID(), text,
     attachments: [], createdBy: "user", creationSource: "server", dispatchMode: { type: "start_immediately" },
   }, 12_000);
-  async function cancel(server, threadId, runId) {
-    const projection = await project(server, threadId);
-    const running = projection.runs.filter(active);
-    requireSite(running.length === 1 && running[0].id === runId);
-    await server.rpc("orchestration.dispatchCommand", {
-      type: "run.interrupt", commandId: randomUUID(), threadId, runId,
-    });
-    await until(async () => (await project(server, threadId)).runs.some(run => run.id === runId && terminalInterrupt(run)),
-      { timeout: 9000 });
-  }
 
   async function forwardBridge(req, res, origin) {
     if (trafficViolation || req.method !== "POST" || !messagePath(req.url) || req.headersDistinct["x-api-key"]?.length !== 1 ||
@@ -622,8 +630,16 @@ async function bindSite({ plan, config, signal }) {
     requireSite(joined[0].sessionId === joined[1].sessionId);
     holdThird = true;
     await dispatch(native, lane.thread, "Close the Claude stage without answering this control.");
-    await until(async () => thirdSeen && (await project()).runs.some(active), { timeout: 15_000, signal });
-    return { turns: joined, upstreamAttempts: bridgeRequests, nativeRows: rows.length, denials };
+    const control = await until(async () => {
+      if (!thirdSeen) return;
+      const { runs } = await project();
+      const running = runs.filter(active);
+      const previous = runs.find(run => run.id === joined[1].runId);
+      requireSite(running.length === 1 && previous && running[0].ordinal === previous.ordinal + 1 &&
+        isDeepStrictEqual(running[0].modelSelection, selection) && !joined.some(run => run.runId === running[0].id));
+      return running[0];
+    }, { timeout: 15_000, signal });
+    return { controlRunId: control.id, turns: joined, upstreamAttempts: bridgeRequests, nativeRows: rows.length, denials };
   }
 
   return {
@@ -653,7 +669,7 @@ async function bindSite({ plan, config, signal }) {
           if (bodyBytes + 1024 > site.inputTokenReserve) throw Object.assign(reject(), { bodyBytes });
           return site.inputTokenReserve + body.max_tokens;
         }),
-        exercise: guard("exercise", exercise), cancel: runId => cancel(native, lane.thread, runId),
+        exercise: guard("exercise", exercise), cancel: runId => interruptRun(native, lane.thread, runId),
       };
     }),
     stopStage: guard("stage-stop", async () => {
@@ -684,7 +700,7 @@ async function bindSite({ plan, config, signal }) {
         await Promise.all([direct?.stop(), closeListener(sink)]);
         throw error;
       }
-      let claude;
+      let claude, directRunId;
       return { environmentId: lane.environment,
         async processes() {
           claude = await claudeProcess(direct, plan);
@@ -700,14 +716,13 @@ async function bindSite({ plan, config, signal }) {
           requireSite(entries.every(row => !row.includes(ingressBearer) && !row.includes(bridgeBearer)));
           const view = await project(direct, site.directThread);
           const running = view.runs.filter(active);
-          requireSite(running.length === 1 && isDeepStrictEqual(running[0].modelSelection, selection));
+          requireSite(running.length === 1 && isDeepStrictEqual(running[0].modelSelection, selection) &&
+            bounded(running[0].id, 128));
+          directRunId = running[0].id;
         }),
         async stop() {
           try {
-            const view = await project(direct, site.directThread);
-            const running = view.runs.filter(active);
-            requireSite(running.length <= 1);
-            if (running.length) await cancel(direct, site.directThread, running[0].id);
+            if (directRunId) await interruptRun(direct, site.directThread, directRunId);
           } finally {
             await Promise.all([direct.stop(), closeListener(sink)]);
           }

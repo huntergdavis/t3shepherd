@@ -10,7 +10,7 @@ import { createClaudeRuntime } from "../scripts/gomodel-claude-runtime.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
-async function setup(t, role, { swapProcesses = false, aliasSettings = false, refuseDirectProcess = false, nodeExecutable = "/usr/bin/node" } = {}) {
+async function setup(t, role, { swapProcesses = false, aliasSettings = false, refuseDirectProcess = false, controlStatus, nodeExecutable = "/usr/bin/node" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "claude-worker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -35,7 +35,7 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, re
     return `${info.dev}:${info.ino}`;
   };
   const settingsIdentity = await identity(settings);
-  const config = JSON.stringify({ ...layout, swapProcesses, refuseDirectProcess, registrySha256: sha(await readFile(registry)),
+  const config = JSON.stringify({ ...layout, swapProcesses, refuseDirectProcess, controlStatus, registrySha256: sha(await readFile(registry)),
     registryIdentity: await identity(registry), settingsIdentity });
   await writeFile(configuration, config, { mode: 0o600 });
   const node = await realpath(nodeExecutable);
@@ -73,13 +73,18 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, re
   assert.equal(await readFile(settings, "utf8"), saved);
   const directEvents = refuseDirectProcess ? await readFile(join(tmp, "direct-events"), "utf8") : undefined;
   if (refuseDirectProcess) assert.equal(await identity(settings), settingsIdentity);
-  return { receipt, attempts, directEvents };
+  const stagedEvents = await readFile(join(tmp, "staged-events"), "utf8").catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  assert.equal(await identity(settings), settingsIdentity);
+  return { receipt, attempts, directEvents, stagedEvents };
 }
 
 const namespaceTest = { timeout: 50_000, skip: process.env.T3SHEPHERD_CLAUDE_WORKER_TEST !== "1" };
 test("disposable Claude worker binds exact descendants, routes over IPC, stops and restores", namespaceTest, async t => {
-  const { receipt, attempts } = await setup(t, "Writer");
+  const { receipt, attempts, stagedEvents } = await setup(t, "Writer");
   assert.equal(attempts, 2);
+  assert.equal(stagedEvents, "cancel run-3\nstop\n");
   assert.equal(receipt.result, "qualified");
   assert.equal(receipt.teardown.processGroupExited, true);
   assert.equal(receipt.restore.sameEnvironment, true);
@@ -111,6 +116,16 @@ test("dispatcher refusal skips direct verification and still stops the direct pr
   assert.equal(receipt.restore, null);
   assert.equal(directEvents, "stop\n");
 });
+
+for (const controlStatus of ["completed", "failed"]) {
+  test("held staged control already " + controlStatus + " refuses stop attestation", namespaceTest, async t => {
+    const { receipt, attempts, stagedEvents } = await setup(t, "Writer", { controlStatus });
+    assert.equal(attempts, 2);
+    assert.equal(receipt.result, "incomplete");
+    assert.equal(receipt.teardown, null);
+    assert.equal(stagedEvents, "stop\n");
+  });
+}
 
 test("canonical settings path rejects a symlink to the pinned inode before egress", async t => {
   const { receipt, attempts } = await setup(t, "Writer", { aliasSettings: true, nodeExecutable: process.execPath });

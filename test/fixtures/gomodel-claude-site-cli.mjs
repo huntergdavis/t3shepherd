@@ -142,12 +142,14 @@ async function fixture() {
       .catch(error => { if (error.code !== "ENOENT") throw error; });
     await copyFile(join(layout.tmp, "claude-site-failures.jsonl"), join(evidence, "site-failures.jsonl"))
       .catch(error => { if (error.code !== "ENOENT") throw error; });
+    let runs;
     const state = new DatabaseSync(join(layout.base, "userdata/statev2.sqlite"), { readOnly: true });
     try {
-      await save(join(evidence, "native-runs.json"), state.prepare(`
+      runs = state.prepare(`
         SELECT thread_id AS thread, ordinal, status, completed_at IS NOT NULL AS terminal
         FROM orchestration_v2_projection_runs WHERE thread_id IN (?, ?) ORDER BY thread_id, ordinal
-      `).all(stageThread, directThread));
+      `).all(stageThread, directThread);
+      await save(join(evidence, "native-runs.json"), runs);
     } finally { state.close(); }
     await save(join(evidence, "observations.json"), { hits, failures, head: revision, tree, adapterSha256: plan.adapterSha256 });
     assert.equal(await identity(settings), settingsIdentity);
@@ -161,6 +163,11 @@ async function fixture() {
     assert.equal(hits, 2);
     assert.deepEqual(failures, []);
     assert.equal(receipt.restore.directProcessExited, true);
+    for (const [thread, statuses] of [[stageThread, ["completed", "completed", "interrupted"]],
+      [directThread, ["interrupted"]]]) {
+      assert.deepEqual(runs.filter(run => run.thread === thread).map(run => [run.ordinal, run.status, run.terminal]),
+        statuses.map((status, index) => [index + 1, status, 1]));
+    }
     const again = await exec(process.execPath, command, { env, timeout: 90_000 }).catch(error => error);
     assert.equal(again.code, 1);
     assert.equal(JSON.parse(again.stdout).result, "refused");
