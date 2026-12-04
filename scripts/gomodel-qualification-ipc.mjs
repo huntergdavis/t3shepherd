@@ -1,5 +1,7 @@
 // One pull at a time per stream keeps the inherited IPC bounded by the
 // downstream reader. Neither HTTP listener can name arbitrary IPC operations.
+const requestIdentity = /^[a-zA-Z0-9_-]{1,128}$/;
+
 export function createQualificationPeer(channel, dispatch, openStream, timeoutMs = 5000) {
   let sequence = 0;
   const pending = new Map();
@@ -20,7 +22,8 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
       try {
         const stream = await openStream(input.op, input.input, controller.signal);
         controller.iterator = stream.body[Symbol.asyncIterator]();
-        return { type: stream.type };
+        const requestId = stream.requestId;
+        return { type: stream.type, ...(typeof requestId === "string" && requestIdentity.test(requestId) && { requestId }) };
       } catch (error) {
         streams.delete(input.id);
         throw error;
@@ -102,7 +105,9 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
           close();
         }
       }
-      return { type: result.type, body: body() };
+      const requestId = result.requestId;
+      return { type: result.type, body: body(),
+        ...(typeof requestId === "string" && requestIdentity.test(requestId) && { requestId }) };
     } catch (error) {
       signal.removeEventListener("abort", close);
       close();

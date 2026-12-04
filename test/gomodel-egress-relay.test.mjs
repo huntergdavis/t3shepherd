@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { chatRoute, createFixtureEgress, selectDialAddress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
+import { chatRoute, createFixtureClaudeStageEgress, createFixtureEgress, selectDialAddress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
+
+import { createClaudeMessagesGate } from "../lib/gomodel-claude-stage.mjs";
+import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 
 const credential = "synthetic-egress-provider-secret";
 const address = (value, family) => ({ address: value, family });
@@ -42,6 +45,15 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const { scenario } = JSON.parse(Buffer.concat(chunks));
+    if (scenario === "claude") {
+      assert.equal(req.headers["x-api-key"], credential);
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.headers["anthropic-version"], "2023-06-01");
+      assert.equal(req.headers["anthropic-beta"], "prompt-caching-2024-07-31");
+      res.writeHead(200, { "Content-Type": "text/event-stream", "request-id": "req_fixture_claude" });
+      res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      return;
+    }
     if (scenario === "redirect") {
       res.writeHead(302, { Location: "/somewhere-else" }).end(credential);
       return;
@@ -237,4 +249,52 @@ test("System One reports only bounded phase and observed numeric status", async 
     assert.deepEqual({ phase, status }, { phase: expectedPhase, status: expectedStatus });
   }
   assert.equal(calls.length, 5);
+});
+
+test("Claude relay preserves the literal Messages route and only forwards the selected model", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const model = "claude-sonnet-4-6";
+  const open = createFixtureClaudeStageEgress({ ca: cert, port, credential, model });
+  const request = { version: "2023-06-01", beta: "prompt-caching-2024-07-31",
+    body: { model, stream: true, scenario: "claude" } };
+  await assert.rejects(open("POST", "/v1/messages?beta=false", request));
+  await assert.rejects(open("POST", "/v1/messages?beta=true", { ...request, body: { ...request.body, model: "other" } }));
+  assert.deepEqual(calls, []);
+  for (const path of ["/v1/messages", "/v1/messages?beta=true"]) {
+    const stream = await open("POST", path, request);
+    assert.equal(stream.requestId, "req_fixture_claude");
+    assert.match(await consume(stream), /message_stop/);
+  }
+  assert.deepEqual(calls.map(({ path }) => path), ["/v1/messages", "/v1/messages?beta=true"]);
+});
+
+test("isolated worker IPC can forward only the two admitted Claude attempts", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const model = "claude-sonnet-4-6", approvals = [];
+  const plan = { lane: { model }, budget: { messages: 2, maxOutputPerTurn: 16 } };
+  const gate = createClaudeMessagesGate({
+    plan,
+    open: createFixtureClaudeStageEgress({ ca: cert, port, credential, model }),
+    observeAttempt: async () => ({ runId: "native-" + approvals.length }),
+    admit: async request => { approvals.push(request); return true; },
+  });
+  const parent = new EventEmitter(), worker = new EventEmitter();
+  for (const [source, destination] of [[parent, worker], [worker, parent]]) {
+    source.connected = true;
+    source.send = message => queueMicrotask(() => destination.emit("message", structuredClone(message)));
+  }
+  const signal = new AbortController().signal;
+  createQualificationPeer(parent, () => ({ status: 403 }), gate.forward);
+  const peer = createQualificationPeer(worker, () => ({ status: 403 }));
+  const input = { path: "/v1/messages?beta=true", version: "2023-06-01", beta: "prompt-caching-2024-07-31",
+    runId: "untrusted", body: { model, stream: true, max_tokens: 16, scenario: "claude" } };
+  for (let i = 0; i < 2; i++) {
+    const stream = await peer.stream("claude-messages", input, signal);
+    assert.equal(stream.requestId, "req_fixture_claude");
+    assert.match(await consume(stream), /message_stop/);
+  }
+  await assert.rejects(peer.stream("claude-messages", input, signal));
+  assert.equal(gate.attempts(), 2);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(approvals.map(({ runId }) => runId), ["native-0", "native-1"]);
 });

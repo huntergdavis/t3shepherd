@@ -64,7 +64,7 @@ async function fixture(t) {
         };
         const native = {
           matches: 1, rowId: "row-" + ordinal, messageId: wire.messageId, gatewayId: wire.gatewayId,
-          endpoint: "/v1/messages", provider: "anthropic", scope: lane.scope, model: lane.model,
+          endpoint: "/p/anthropic/v1/messages", provider: "anthropic", scope: lane.scope, model: lane.model,
           baseInput: 7, output: 3, total: 10, create: wire.create || null, read: wire.read || null,
         };
         turns.push({ runId: request.runId, attemptId: request.attemptId, itemId: "item-" + ordinal,
