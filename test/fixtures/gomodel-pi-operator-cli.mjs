@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
-import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { piReleaseDigest } from "../../scripts/gomodel-pi-stage-mounts.mjs";
-import { startNativePiT3, until } from "../../scripts/gomodel-pi-native-t3.mjs";
-import { fixtureUpstreamHost, piOpencodeModel, piOpencodeOrigin, piOpencodePath } from "../../lib/gomodel-egress-relay.mjs";
+import { until } from "../../scripts/gomodel-pi-native-t3.mjs";
+import { fixtureUpstreamHost, piOpencodeModel, piOpencodePath } from "../../lib/gomodel-egress-relay.mjs";
 import { piFixtureBaseline } from "./gomodel-pi-cold-start.mjs";
 
 const checkout = fileURLToPath(new URL("../../", import.meta.url));
@@ -17,46 +14,49 @@ const fixture = fileURLToPath(new URL("./", import.meta.url));
 const scratch = await mkdtemp(join(process.env.TMPDIR, "pi-native-"));
 const root = join(scratch, "approval");
 const run = join(root, "run-synthetic");
-const stock = join(run, "stock");
 const work = join(run, "work");
-const cwd = join(work, "project");
-const seed = join(stock, "t3-seed");
 const upstream = await realpath(process.env.PI_OPERATOR_STOCK);
 const credential = "synthetic-pi-operator-tls-only";
-const sha = bytes => createHash("sha256").update(bytes).digest("hex");
-const hash = async path => sha(await readFile(path));
+import { stageFileDigest } from "../../lib/gomodel-approved-stage.mjs";
 const write = (path, data) => writeFile(path, data, { mode: 0o600, flag: "wx" });
 const json = (path, data) => write(path, JSON.stringify(data));
 let server;
 try {
-  for (const path of [root, run, stock, work, cwd, seed, join(stock, "profile-staged"), join(stock, "profile-direct")]) {
-    await mkdir(path, { mode: 0o700 });
+  await mkdir(root, { mode: 0o700 });
+  const profile = join(scratch, "saved-direct");
+  await mkdir(profile, { mode: 0o700 });
+  await json(join(profile, "settings.json"), { defaultProvider: "fixture-direct", defaultModel: "saved-direct",
+    extensions: [join(fixture, "gomodel-pi-native-direct.mjs")] });
+  const directSettings = join(scratch, "settings.direct.json");
+  await json(directSettings, piFixtureBaseline("/saved/disposable/pi"));
+  const adapter = join(root, "site-binding.mjs");
+  await cp(join(checkout, "scripts/gomodel-pi-site-binding.mjs"), adapter);
+  const [revision, tree] = execFileSync("/usr/bin/git", ["rev-parse", "HEAD", "HEAD^{tree}"],
+    { cwd: checkout, encoding: "utf8" }).trim().split("\n");
+  const spec = join(scratch, "spec.json");
+  const input = {
+    release: { revision, tree, pushCi: "47316175469" }, approvalId: "synthetic", epoch: "synthetic",
+    stock: upstream, nodeSha256: await stageFileDigest(await realpath(process.execPath)),
+    directSettings, directProfile: profile, directSelection: { instanceId: "pilot-pi", model: "fixture-direct/saved-direct" },
+    project: "example", role: "writer", thread: "writer-thread", model: "shepherd/worker", credential: "synthetic",
+    gatewayPort: 21120, prompt: "Reply once.".padEnd(4096, "x"), directPrompt: "Direct smoke.",
+    window: { notBefore: new Date(Date.now() - 1000).toISOString(), deadline: new Date(Date.now() + 480000).toISOString() },
+  };
+  await json(spec, input);
+  assert.ok((await readFile(spec)).length > 4096);
+  function provision(custody = root, inputFile = spec) {
+    return execFileSync(process.execPath, [join(checkout, "scripts/gomodel-pi-provision.mjs"), custody, inputFile],
+      { cwd: checkout, encoding: "utf8" });
   }
-  for (const entry of ["t3", "node_modules", "gomodel"]) {
-    execFileSync("/usr/bin/cp", ["-alL", join(upstream, entry), join(stock, entry)]);
-  }
-  const packageRoot = join(stock, "node_modules/@earendil-works/pi-coding-agent");
-  const pkg = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
-  const pi = await realpath(join(packageRoot, pkg.bin.pi));
-  const artifacts = { t3: join(stock, "t3/t3"), node: await realpath(process.execPath), pi, gateway: join(stock, "gomodel") };
-  const pins = Object.fromEntries(await Promise.all(Object.entries(artifacts).map(async ([role, path]) => [role, await hash(path)])));
-  assert.equal(pins.t3, "8c2326d938f3bb9d13853a2e66a385f78eb556c27e1224d77a994e678efd9095");
-  assert.equal(pins.pi, "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774");
-  assert.equal(pins.gateway, "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c");
-  const te = await startNativePiT3({ bin: artifacts.t3, base: seed, cwd, discoveryTimeout: 120_000,
-    env: { PATH: "/usr/bin:/bin", HOME: seed, TMPDIR: seed, LANG: "C.UTF-8", T3CODE_DISABLE_TELEMETRY: "1" } });
-  await te.stop();
-  const stageExtension = (await readFile(join(fixture, "gomodel-pi-cold-start-extension.mjs"), "utf8"))
-    .replace("process.env.PI_FIXTURE_PACKAGE", JSON.stringify(packageRoot))
-    .replace("process.env.PI_FIXTURE_PENDING_BASE", '"http://127.0.0.1:1/pending/v1"');
-  const stagedSource = join(stock, "staged-extension.mjs");
-  await write(stagedSource, stageExtension);
-  const observer = (await readFile(join(fixture, "gomodel-pi-replay-observer.mjs"), "utf8"))
-    .replace('"./gomodel-pi-cold-start-extension.mjs"', JSON.stringify(stagedSource));
-  await write(join(stock, "observer.mjs"), observer);
-  await json(join(stock, "profile-staged/settings.json"), { extensions: [stagedSource, join(stock, "observer.mjs")] });
-  await json(join(stock, "profile-direct/settings.json"), { defaultProvider: "fixture-direct", defaultModel: "saved-direct",
-    extensions: [join(fixture, "gomodel-pi-native-direct.mjs"), join(stock, "observer.mjs")] });
+  const prepared = JSON.parse(provision());
+  assert.equal(prepared.result, "prepared");
+  const plan = JSON.parse(await readFile(join(run, "launch.json"), "utf8"));
+  assert.deepEqual(plan.release, input.release);
+  assert.equal(JSON.parse(await readFile(plan.configuration, "utf8")).prompt, input.prompt);
+  assert.deepEqual(await readFile(directSettings, "utf8"), JSON.stringify(piFixtureBaseline("/saved/disposable/pi")));
+  await assert.rejects(readFile(join(root, "approval-synthetic.json")), { code: "ENOENT" });
+  assert.throws(provision, error => error.status === 1 && JSON.parse(error.stdout).result === "refused");
+  assert.deepEqual(JSON.parse(await readFile(join(run, "launch.json"), "utf8")), plan);
   const certificate = join(scratch, "cert");
   const key = join(scratch, "key");
   execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -91,30 +91,9 @@ try {
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const baseline = join(run, "baseline.json"), configuration = join(run, "configuration.json");
-  await json(baseline, piFixtureBaseline(pi));
-  await json(configuration, { gatewayPort: 21120, prompt: "Reply once.", directPrompt: "Direct smoke.",
-    directSelection: { instanceId: "pilot-pi", model: "fixture-direct/saved-direct" } });
   await write(join(run, "credential-synthetic"), credential);
-  const adapter = join(root, "site-binding.mjs");
-  await cp(join(checkout, "scripts/gomodel-pi-site-binding.mjs"), adapter);
-  const [revision, tree] = execFileSync("/usr/bin/git", ["rev-parse", "HEAD", "HEAD^{tree}"],
-    { cwd: checkout, encoding: "utf8" }).trim().split("\n");
-  const plan = { version: 1, approvalId: "synthetic", epoch: "synthetic", operator: userInfo().username,
-    host: hostname(), uid: process.getuid(), release: { revision, tree, pushCi: "47316175469" },
-    lane: { environment: te.environmentId, project: "example", role: "writer", thread: "writer-thread", cwd,
-      instance: "pilot-pi", provider: "pi", model: "shepherd/worker", mappedModel: piOpencodeModel, mappedProvider: "opencode-go" },
-    transport: { origin: piOpencodeOrigin, endpoint: piOpencodePath, credential: "synthetic" },
-    artifacts, pins, stockSha256: await piReleaseDigest(stock), configuration, baseline,
-    configurationSha256: await hash(configuration), baselineSha256: await hash(baseline), adapterSha256: await hash(adapter),
-    budget: { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 256, totalTokens: 262144 },
-    denials: ["missing-bearer", "wrong-model", "wrong-endpoint", "wrong-lane"],
-    window: { notBefore: new Date(Date.now() - 1000).toISOString(), deadline: new Date(Date.now() + 360000).toISOString() },
-  };
-  await json(join(run, "launch.json"), plan);
-  const inode = async path => { const { dev, ino } = await stat(path); return dev + ":" + ino; };
-  await json(join(root, "approval-synthetic.json"), { decision: "approved", purpose: "pi-stage", id: "synthetic",
-    epoch: "synthetic", planSha256: sha(JSON.stringify(plan)), custody: await inode(root), run: await inode(run) });
+  await json(join(root, "approval-synthetic.json"), { decision: "approved", purpose: "pi-stage", id: prepared.id,
+    epoch: prepared.epoch, planSha256: prepared.planSha256, custody: prepared.custody, run: prepared.run });
   async function request() {
     const child = spawn(process.execPath, ["--import", join(fixture, "gomodel-pi-operator-cli-hook.mjs"),
       join(checkout, "scripts/gomodel-pi-stage.mjs"), "--approved-stage", root, "synthetic", "synthetic", "47316175469"], {
@@ -133,11 +112,27 @@ try {
   assert.equal(qualified.code, 0);
   assert.equal(qualified.receipt.result, "qualified");
   assert.equal(qualified.receipt.cleanup, true);
+  assert.match(qualified.receipt.qualification.stoppedSettingsSha256.bypass, /^[a-f0-9]{64}$/);
+  assert.equal(qualified.receipt.qualification.stoppedSettingsSha256.restore, qualified.receipt.qualification.stoppedSettingsSha256.bypass);
   const repeat = await request();
   console.log(JSON.stringify({ repeat, calls }));
   assert.equal(repeat.code, 1);
   assert.equal(repeat.receipt.result, "refused");
   assert.deepEqual(calls, [{ method: "POST", path: piOpencodePath }]);
+
+  const oversizedRoot = join(scratch, "oversized");
+  await mkdir(oversizedRoot, { mode: 0o700 });
+  await cp(adapter, join(oversizedRoot, "site-binding.mjs"));
+  const oversizedSpec = join(scratch, "oversized.json");
+  const now = Date.now();
+  await json(oversizedSpec, { ...input, model: "opencode-go/" + "a".repeat(2250),
+    window: { notBefore: new Date(now - 1000).toISOString(), deadline: new Date(now + 480000).toISOString() } });
+  const refused = { event: "pi-provision", result: "refused" };
+  assert.throws(() => provision(oversizedRoot, oversizedSpec),
+    error => error.status === 1 && error.stdout.trim() === JSON.stringify(refused));
+  // The original bug left a launch plan and digest that the launcher could never read.
+  assert.deepEqual(await readdir(oversizedRoot), ["site-binding.mjs"]);
+  console.log(JSON.stringify({ oversized: refused, partialRun: false, spendMarkers: [] }));
 } finally {
   server?.closeAllConnections();
   server?.close();
