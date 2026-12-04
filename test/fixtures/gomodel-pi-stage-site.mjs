@@ -42,7 +42,7 @@ export default async function bindPiReplay(stage) {
     const packet = await verifyPiReplayPackets(scratch, replay);
     const row = replay.usage;
     const phases = replay.directPhases.map((phase, index) => ({
-      completed: true, stopped: true, shimAdded: phase.shimDelta, ingressAbsent: !phase.launchOnlyIngressPresent,
+      launchVerified: true, stopped: true, shimAdded: phase.shimDelta, ingressAbsent: !phase.launchOnlyIngressPresent,
       gatewayPacketsAdded: index === 0 ? packet.bypassPackets : packet.restorePackets,
       stoppedSettings: phase.stoppedSettings,
     }));

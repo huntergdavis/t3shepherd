@@ -25,8 +25,11 @@ try {
   await mkdir(root, { mode: 0o700 });
   const profile = join(scratch, "saved-direct");
   await mkdir(profile, { mode: 0o700 });
-  await json(join(profile, "settings.json"), { defaultProvider: "fixture-direct", defaultModel: "saved-direct",
-    extensions: [join(fixture, "gomodel-pi-native-direct.mjs")] });
+  await json(join(profile, "settings.json"), { defaultProvider: "fixture-direct", defaultModel: "saved-direct" });
+  await json(join(profile, "models.json"), { providers: { "fixture-direct": {
+    baseUrl: "https://192.0.2.1/v1", api: "openai-completions", apiKey: "disposable-placeholder",
+    models: [{ id: "saved-direct", name: "Saved remote model" }],
+  } } });
   const directSettings = join(scratch, "settings.direct.json");
   await json(directSettings, piFixtureBaseline("/saved/disposable/pi"));
   const adapter = join(root, "site-binding.mjs");
