@@ -54,19 +54,30 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
 test("isolated Pi worker pulls one granted stream and seals before rollback", namespaceTest, async () => {
   const original = JSON.stringify({ model: "approved", stream: true, max_tokens: 8, messages: [] });
   const mapped = JSON.stringify({ ...JSON.parse(original), model: "mapped" });
+  const bindingUrl = new URL("../scripts/gomodel-pi-site-binding.mjs", import.meta.url);
   const bytes = Buffer.from(`
     import assert from "node:assert/strict";
-    export default async function ({ signal, admit, forward, closeAdmission }) {
+    import { openPiGatewayBridge } from ${JSON.stringify(bindingUrl.href)};
+    export default async function ({ plan, signal, admit, forward, closeAdmission }) {
+      const bridge = await openPiGatewayBridge({ plan, signal, forward });
       return {
         async exercise() {
           assert.equal(await admit(Buffer.from(${JSON.stringify(original)}), () => ({}), signal), true);
-          const stream = await forward(${JSON.stringify(mapped)}, signal);
-          assert.equal((await Array.fromAsync(stream.body)).map(String).join(""), "synthetic-frame");
+          const request = () => fetch(bridge.origin + "/v1/chat/completions", {
+            method: "POST", body: ${JSON.stringify(mapped)}, signal,
+            headers: { "content-type": "application/json", authorization: "Bearer " + bridge.key },
+          });
+          const stream = await request();
+          assert.equal(stream.status, 200);
+          assert.equal(await stream.text(), "synthetic-frame");
+          const repeat = await request();
+          assert.equal(repeat.status, 403);
+          await repeat.arrayBuffer();
           assert.equal(await closeAdmission(), true);
           await assert.rejects(forward(${JSON.stringify(mapped)}, signal));
           return { wire: { upstreamAttempts: 1 } };
         },
-        async close() { return signal.aborted; },
+        async close() { await bridge.close(); return signal.aborted; },
       };
     }
   `);

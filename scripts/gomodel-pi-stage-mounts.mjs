@@ -27,7 +27,7 @@ export async function piStageMounts({ plan, runPath }) {
   const release = join(runPath, "stock");
   const settings = [plan.configuration, plan.baseline];
   if (plan.lane.cwd !== join(work, "project") ||
-      plan.artifacts.node !== await realpath("/usr/bin/node") ||
+      plan.artifacts.node !== await realpath(process.execPath) ||
       !["t3", "pi", "gateway"].every(role => inside(release, plan.artifacts[role])) ||
       plan.configuration !== join(runPath, "configuration.json") ||
       plan.baseline !== join(runPath, "baseline.json") ||
@@ -40,6 +40,8 @@ export async function piStageMounts({ plan, runPath }) {
   // Start with an empty work tree apart from the designated project directory.
   if ((await readdir(work)).join() !== "project" || (await readdir(plan.lane.cwd)).length ||
       await piReleaseDigest(release) !== plan.stockSha256) throw refuse();
+  const node = plan.artifacts.node;
   return ["--bind", work, work, "--ro-bind", release, release,
+    ...(!inside("/usr", node) && !inside(release, node) ? ["--ro-bind", node, node] : []),
     ...settings.flatMap(path => ["--ro-bind", path, path])];
 }

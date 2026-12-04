@@ -6,7 +6,7 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { chatRoute, createFixtureClaudeStageEgress, createFixtureEgress, createFixturePiStageEgress, selectDialAddress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
+import { chatRoute, createFixtureClaudeStageEgress, createFixtureEgress, createFixturePiStageEgress, selectDialAddress, piOpencodePath, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 
 import { createClaudeMessagesGate } from "../lib/gomodel-claude-stage.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
@@ -321,5 +321,5 @@ test("Pi transport withholds provider credential and requires one terminal frame
     await assert.rejects(consume(invalid), /unavailable/);
     await invalid.closed;
   }
-  assert.ok(calls.every(call => call.path === chatRoute && call.authorization === "Bearer " + credential));
+  assert.ok(calls.every(call => call.path === piOpencodePath && call.authorization === "Bearer " + credential));
 });

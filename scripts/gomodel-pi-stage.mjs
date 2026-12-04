@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
-import { createPiOpenAiStageEgress } from "../lib/gomodel-egress-relay.mjs";
+import { createPiStageEgress, validatePiStageTarget } from "../lib/gomodel-egress-relay.mjs";
 import { createPiRuntime } from "./gomodel-pi-runtime.mjs";
 import { readClaudeCredential } from "./gomodel-claude-runtime.mjs";
 import { piStageMounts } from "./gomodel-pi-stage-mounts.mjs";
@@ -40,9 +40,10 @@ async function main(args, signal) {
         return;
       }
       const transport = approved.transport;
-      if (transport?.origin !== "https://api.openai.com" || transport.endpoint !== "/v1/chat/completions" ||
-          approved.lane.mappedProvider !== "openai" || typeof transport.credential !== "string" ||
+      if (!transport || approved.lane.mappedProvider !== "opencode-go" ||
+          typeof transport.credential !== "string" ||
           Object.keys(transport).length !== 3) throw refuse();
+      validatePiStageTarget({ ...transport, model: approved.lane.mappedModel });
     },
     async loadAdapter(bytes, approved) {
       if (approved.transport === undefined) {
@@ -52,7 +53,7 @@ async function main(args, signal) {
         mounts: plan => piStageMounts({ plan, runPath }),
         async openUpstream(plan) {
           const credential = await readClaudeCredential(runPath, approved.transport.credential);
-          return createPiOpenAiStageEgress(credential, plan.lane.mappedModel);
+          return createPiStageEgress(credential, { ...approved.transport, model: plan.lane.mappedModel });
         },
       });
     },
