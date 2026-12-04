@@ -67,6 +67,26 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
       res.writeHead(200, { "Content-Type": "application/private; invalid=" }).end(credential);
       return;
     }
+    if (scenario?.startsWith("pi-error-")) {
+      const error = { type: "invalid_request_error", code: "unsupported_parameter", param: "max_tokens",
+        message: "private body " + credential };
+      res.writeHead(scenario === "pi-error-server" ? 500 : 400, {
+        "Content-Type": "application/problem+json; charset=utf-8", "X-Private": credential,
+      });
+      if (scenario === "pi-error-drip") {
+        res.write('{"error":');
+        const drip = setInterval(() => res.write(" "), 25);
+        res.once("close", () => clearInterval(drip));
+        return;
+      }
+      if (scenario === "pi-error-malformed") return res.end('{"error":' + credential);
+      if (scenario === "pi-error-oversized") error.message += "x".repeat(9000);
+      if (scenario === "pi-error-unknown") {
+        Object.assign(error, { type: credential, code: "private-code", param: { value: credential } });
+      }
+      res.end(JSON.stringify({ error }));
+      return;
+    }
     if (scenario === "pi-idle") return;
     if (scenario === "pi-reset") {
       req.socket.destroy();
@@ -343,6 +363,7 @@ test("Pi reports bounded upstream diagnostics from one synthetic attempt", async
   const { cert, port, calls } = await fixture(t, "127.0.0.1");
   const open = createFixturePiStageEgress({ ca: cert, port, credential, idleMs: 250 }, "mapped");
   const unknownMedia = { fields: "unknown", base: "unknown", syntax: "unknown" };
+  const status4xx = { status: 400, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status" };
   for (const [scenario, expected] of [
     ["pi-idle", { status: "unknown", media: unknownMedia, failure: "timeout" }],
     ["pi-reset", { status: "unknown", media: unknownMedia, failure: "transport" }],
@@ -350,7 +371,15 @@ test("Pi reports bounded upstream diagnostics from one synthetic attempt", async
     ["pi-malformed-type", { status: 200, media: { fields: "single", base: "other", syntax: "malformed" }, failure: "media" }],
     ["pi-media", { status: 200, media: { ...unknownMedia, fields: "multiple" }, failure: "media" }],
     ["missing_type", { status: 200, media: { ...unknownMedia, fields: "missing" }, failure: "media" }],
-    ["rate_limit", { status: 429, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status" }],
+    ["rate_limit", { ...status4xx, status: 429, error: "unavailable" }],
+    ["pi-error-known", { ...status4xx, error: {
+      type: "invalid_request_error", code: "unsupported_parameter", param: "max_tokens",
+    } }],
+    ["pi-error-unknown", { ...status4xx, error: { type: "unknown", code: "unknown", param: "unknown" } }],
+    ["pi-error-malformed", { ...status4xx, error: "unavailable" }],
+    ["pi-error-oversized", { ...status4xx, error: "unavailable" }],
+    ["pi-error-drip", { ...status4xx, error: "unavailable" }],
+    ["pi-error-server", { ...status4xx, status: 500 }],
   ]) {
     const original = { model: "approved", stream: true, max_tokens: 8, messages: [], scenario };
     const input = { body: JSON.stringify({ ...original, model: "mapped" }) };
@@ -366,8 +395,11 @@ test("Pi reports bounded upstream diagnostics from one synthetic attempt", async
       assert.deepEqual(piUpstreamDiagnostic(gate.upstream()), { status: "not-reached",
         media: { fields: "not-reached", base: "not-reached", syntax: "not-reached" }, failure: "not-reached" });
       gate.grant(JSON.stringify(original), { requestId: "request", runId: "run", attemptId: "attempt" });
-      await assert.rejects(gate.forward("pi-chat-completions", input, signal), /unavailable/);
+      const started = performance.now();
+      await assert.rejects(gate.forward("pi-chat-completions", input, signal), { message: "Provider relay unavailable" });
+      if (scenario === "pi-error-drip") assert.ok(performance.now() - started < 2000);
       assert.deepEqual(piUpstreamDiagnostic(gate.upstream()), expected, scenario);
+      assert.doesNotMatch(JSON.stringify(gate.upstream()), /private|synthetic-egress-provider-secret/);
       await assert.rejects(gate.forward("pi-chat-completions", input, signal));
       assert.equal(calls.length, before + 1);
     } finally {
