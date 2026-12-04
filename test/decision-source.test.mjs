@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import test from "node:test";
-import { createModelTierAdviceWorkflow, createSyntheticTypedDecisionWorkflow } from "../lib/decision-source.mjs";
+import { createModelTierAdviceWorkflow, createModelTierProofRelay, createSyntheticTypedDecisionWorkflow } from "../lib/decision-source.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 
 const answer = {
@@ -233,4 +233,88 @@ test("model-tier advice returns the caller default for unverified or unavailable
   });
   assert.equal(await untrusted.route(untrusted.scope, task, defaultAdvice), defaultAdvice);
   assert.equal(calls.length, replies.length);
+});
+
+test("the relay returns a proof only to the bound caller for the registered workflow and source", async t => {
+  const { config, calls } = await fixture(t, () => tierBody(tierAnswer));
+  const callerToken = randomBytes(24).toString("base64url");
+  const relay = createModelTierProofRelay({ ...project, ...config, callerToken });
+  const request = { callerToken, scope: relay.scope, source: "opencode-decisions/gpt-6-luna-decision", input: task };
+  const defaultAdvice = Object.freeze({ action: "existing-default", effort: "medium" });
+  const fallback = { advice: defaultAdvice, proof: null };
+
+  for (const denied of [
+    undefined,
+    { ...request, callerToken: undefined },
+    { ...request, callerToken: randomBytes(24).toString("base64url") },
+    { ...request, callerToken: readFileSync(config.sourceCredentialFile, "utf8").trim() },
+    { ...request, scope: undefined },
+    { ...request, scope: { ...relay.scope, environmentId: "another-environment" } },
+    { ...request, scope: { ...relay.scope, projectId: "another-project" } },
+    { ...request, scope: { ...relay.scope, workflow: "model-tier-advice/v2" } },
+    { ...request, source: undefined },
+    { ...request, source: "opencode-decisions/jev-1.14" },
+    { ...request, input: { ...task, prompt: "disallowed" } },
+  ]) {
+    const result = await relay.advise(denied, defaultAdvice);
+    assert.deepEqual(result, fallback);
+    assert.equal(result.advice, defaultAdvice);
+  }
+  assert.deepEqual(calls, []);
+
+  assert.deepEqual(await relay.advise(request, defaultAdvice), {
+    advice: { action: "tier.fast", effort: "low" },
+    proof: { scope: relay.scope, source: request.source, action: "tier.fast",
+      confidence: 0.8, distribution: "complete" },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].authenticated, true);
+  assert.equal(calls[0].path, "/zen/go/v1/systemone");
+  assert.equal(calls[0].payload.model, "gpt-6-luna-decision");
+  assert.deepEqual(JSON.parse(calls[0].payload.state), task);
+});
+
+test("missing original evidence or an unauthenticated source yields the exact caller default and no proof", async t => {
+  const { confidence, ...absent } = tierAnswer;
+  const replies = [
+    tierBody(absent),
+    tierBody({ ...tierAnswer, confidence: null }),
+    tierBody({ ...tierAnswer, confidence: 0 }),
+    tierBody({ ...tierAnswer, confidence: 0.79 }),
+    tierBody({ ...tierAnswer, probabilities: { fast: 0.8, standard: 0.2 } }),
+    tierBody({ ...tierAnswer, probabilities: { ...tierAnswer.probabilities, foreign: 0 } }),
+    tierBody(tierAnswer).replace('"fast":0.8', '"fast":0.1,"f\\u0061st":0.8'),
+    JSON.stringify({ answers: [{ name: "tier", ...tierAnswer }] }),
+    tierBody({ type: "refusal" }),
+    "{",
+  ];
+  const { config, calls, dir } = await fixture(t, ({ state }) => replies[JSON.parse(state).priorHoldCount]);
+  const callerToken = randomBytes(24).toString("base64url");
+  const relay = createModelTierProofRelay({ ...project, ...config, callerToken });
+  const request = { callerToken, scope: relay.scope, source: relay.source, input: task };
+  const defaultAdvice = Object.freeze({ action: "caller-custom" });
+  async function assertDefault(target, input = task) {
+    const result = await target.advise({ ...request, input }, defaultAdvice);
+    assert.equal(result.advice, defaultAdvice);
+    assert.equal(result.proof, null);
+  }
+
+  for (const priorHoldCount of replies.keys()) await assertDefault(relay, { ...task, priorHoldCount });
+  assert.equal(calls.length, replies.length);
+  const untrusted = createModelTierProofRelay({
+    ...project, ...config, callerToken, ca: certificate(dir, "other-source.invalid").cert,
+  });
+  await assertDefault(untrusted);
+  const missing = createModelTierProofRelay({
+    ...project, ...config, callerToken, sourceCredentialFile: join(dir, "missing-token"),
+  });
+  await assertDefault(missing);
+  writeFileSync(config.sourceCredentialFile, callerToken + "\n");
+  await assertDefault(relay);
+  assert.equal(calls.length, replies.length);
+
+  writeFileSync(config.sourceCredentialFile, randomBytes(24).toString("base64url") + "\n");
+  await assertDefault(relay);
+  assert.equal(calls.length, replies.length + 1);
+  assert.equal(calls.at(-1).authenticated, false);
 });
