@@ -4,21 +4,26 @@ umask 077
 
 checkout=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 lane=$(dirname -- "$checkout")
-scratch=$(mktemp -d "${TMPDIR:?Use a sibling TMPDIR}/pi-stage.XXXXXX")
 receipts=$(mktemp -d "$lane/pi-stage-evidence.XXXXXX")
+work=$(mktemp -d "${TMPDIR:?Use a sibling TMPDIR}/pi-stage.XXXXXX")
+scratch="$work/runtime"
 cleanup() {
   for name in pi-stage-stock-evidence.json gateway-capture.txt gateway-packets.txt stage-error.log fixture-phases.jsonl admission-observed.json process-observed.json; do
     if [[ -f "$scratch/$name" ]]; then cp -- "$scratch/$name" "$receipts/"; fi
   done
-  rm -rf -- "$scratch"
+  rm -rf -- "$work"
 }
 trap cleanup EXIT
+mkdir -- "$scratch"
+upstream="$work/stock"
+source "$checkout/test/fixtures/gomodel-pi-replay-stock.sh"
+prepare_pi_replay_stock "$lane/upstream" "$upstream" | tee "$receipts/stock-checks.txt"
 printf 'Evidence directory %s\n' "$receipts"
 printf 'root:x:0:0:fixture:/scratch:/bin/sh\n' > "$scratch/passwd"
 printf 'root:x:0:\n' > "$scratch/group"
 
 flock -w 55 -E 75 "$lane/../review258-259-slot-a.lock" \
-  env -i PATH=/usr/bin:/bin CHECKOUT="$checkout" UPSTREAM="$lane/upstream" SCRATCH="$scratch" \
+  env -i PATH=/usr/bin:/bin CHECKOUT="$checkout" UPSTREAM="$upstream" SCRATCH="$scratch" \
   unshare --user --map-root-user --net --pid --fork --mount-proc --kill-child bash -euc '
     ip link set lo up
     filter="ip and tcp and dst port 21120 and (tcp[13] & 2 != 0 or (ip[2:2] - (ip[0] & 15) * 4 - (tcp[12] & 240) / 4 > 0))"
