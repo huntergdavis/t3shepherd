@@ -80,6 +80,11 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
         return;
       }
       if (scenario === "pi-error-malformed") return res.end('{"error":' + credential);
+      if (scenario === "pi-error-missing-envelope") return res.end("{}");
+      if (scenario === "pi-error-null") return res.end('{"error":null}');
+      if (scenario === "pi-error-array") return res.end('{"error":[]}');
+      if (scenario === "pi-error-string") return res.end(JSON.stringify({ error: credential }));
+      if (scenario === "pi-error-empty-object") return res.end('{"error":{}}');
       if (scenario === "pi-error-oversized") error.message += "x".repeat(9000);
       if (scenario === "pi-error-unknown") {
         Object.assign(error, { type: credential, code: "private-code", param: { value: credential } });
@@ -377,6 +382,11 @@ test("Pi reports bounded upstream diagnostics from one synthetic attempt", async
     } }],
     ["pi-error-unknown", { ...status4xx, error: { type: "unknown", code: "unknown", param: "unknown" } }],
     ["pi-error-malformed", { ...status4xx, error: "unavailable" }],
+    ["pi-error-missing-envelope", { ...status4xx, error: "unavailable" }],
+    ["pi-error-null", { ...status4xx, error: "unavailable" }],
+    ["pi-error-array", { ...status4xx, error: "unavailable" }],
+    ["pi-error-string", { ...status4xx, error: "unavailable" }],
+    ["pi-error-empty-object", { ...status4xx, error: { type: "unknown", code: "unknown", param: "unknown" } }],
     ["pi-error-oversized", { ...status4xx, error: "unavailable" }],
     ["pi-error-drip", { ...status4xx, error: "unavailable" }],
     ["pi-error-server", { ...status4xx, status: 500 }],
