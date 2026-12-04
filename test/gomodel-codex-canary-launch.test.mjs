@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -41,6 +41,45 @@ test("a matching approval permanently spends the run, epoch and approval before 
     throw new Error("synthetic unknown startup result");
   }), /synthetic unknown startup result/);
   await assert.rejects(withCodexCanaryLaunch(inputs, noStartup));
+});
+
+for (const name of ["t3", "codex", "goModel"]) {
+  test(`a hash-matching ${name} without execute permission leaves all spend marks absent`, async t => {
+    const { inputs, target, runPath } = await fixture(t);
+    const { path, sha256: expected } = target.release[name];
+    const custodyEntries = (await readdir(inputs.root)).sort();
+    await chmod(path, 0o400);
+    assert.equal(sha256(await readFile(path)), expected);
+    await assert.rejects(withCodexCanaryLaunch(inputs, noStartup), /Codex canary refused/);
+    assert.deepEqual(await readdir(runPath), ["launch.json"]);
+    assert.deepEqual((await readdir(inputs.root)).sort(), custodyEntries);
+  });
+}
+
+test("the worker descriptor executes the approved bytes after the staged file changes in place", async t => {
+  const f = await fixture(t);
+  const source = f.target.release.goModel;
+  const approved = "#!/bin/sh\nprintf 'approved fixture\\n'\n";
+  await chmod(source.path, 0o700);
+  await writeFile(source.path, approved);
+  source.sha256 = f.inputs.goModelSha = sha256(approved);
+  await f.save();
+  const before = await stat(source.path);
+  await withCodexCanaryLaunch(f.inputs, async launch => {
+    await writeFile(source.path, "synthetic file changed in place\n");
+    const after = await stat(source.path);
+    assert.deepEqual([after.dev, after.ino], [before.dev, before.ino]);
+    assert.notEqual(sha256(await readFile(source.path)), source.sha256);
+    await launch.checkBinding();
+    assert.equal(sha256(await readFile(`/proc/self/fd/${launch.goModelFd}`)), source.sha256);
+    const executed = spawnSync("/proc/self/fd/3", [], {
+      stdio: ["ignore", "pipe", "pipe", launch.goModelFd], encoding: "utf8", env: {}, timeout: 3_000,
+    });
+    assert.ifError(executed.error);
+    assert.equal(executed.status, 0);
+    assert.equal(executed.stdout, "approved fixture\n");
+    assert.equal(executed.stderr, "");
+  });
 });
 
 test("two separate launcher processes get one durable claim", async t => {
