@@ -43,7 +43,7 @@ async function waitForRoute(profile, signal) {
   const { environmentId, stateDbPath } = JSON.parse(await readFile(join(profile, "scope.json"), "utf8"));
   const runId = threadId && runningPiRun(stateDbPath, threadId);
   if (!runId || !environmentId) throw new Error("Expected a current fixture turn");
-  const request = { requestId: randomUUID(), threadId, runId, environmentId, pid: process.pid };
+  const request = { requestId: randomUUID(), threadId, runId, environmentId, pid: process.pid, cli: process.argv[1] };
   signal?.throwIfAborted();
   await publish(join(profile, "waiting.json"), request);
   const deadline = performance.now() + 12_000;

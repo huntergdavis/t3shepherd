@@ -291,9 +291,9 @@ export async function runPiReplay(t, stage) {
       const attempts = snapshot.attempts.filter(row => row.runId === request.runId && !row.completedAt);
       assert.equal(attempts.length, 1);
       admittedAttempt = attempts[0].id;
-      const piArgv = (await readFile("/proc/" + request.pid + "/cmdline", "utf8")).split("\0");
-      await publish(join(TMPDIR, "process-observed.json"), { piArgv, t3Pid: t3.pid, nodePid: request.pid,
-        gatewayPid: gateway.pid, supervisorPid: process.pid });
+      assert.equal(request.cli, piBinary);
+      await publish(join(TMPDIR, "process-observed.json"), { piEntryPoint: request.cli, t3Pid: t3.pid,
+        nodePid: request.pid, gatewayPid: gateway.pid, supervisorPid: process.pid });
 
       assert.deepEqual(exactLane(request), lane);
       assert.deepEqual(cwdLane(), lane);
@@ -301,7 +301,7 @@ export async function runPiReplay(t, stage) {
         ...stage.plan.lane, cwd, project: projectId, role: lane.role, instance: instanceId,
         provider: "pi", model: models[0], thread: request.threadId, environment: environmentId,
       }, requestId: request.requestId, runId: request.runId, attemptId: admittedAttempt,
-      ready: readyAtIngress(), baseUrl: receipt.baseUrl, processes: { t3: t3.pid, node: request.pid, pi: piBinary, gateway: gateway.pid } };
+      ready: readyAtIngress(), baseUrl: receipt.baseUrl, processes: { t3: t3.pid, node: request.pid, pi: request.cli, gateway: gateway.pid } };
     }, signal);
     await publish(join(TMPDIR, "admission-observed.json"), { model, stream, maxTokens, maxCompletionTokens, result, admittedAttempt });
     return result;
