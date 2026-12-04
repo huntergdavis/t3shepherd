@@ -64,9 +64,9 @@ env -i PATH=/usr/bin:/bin TMPDIR="$(realpath ../tmp)" PI_FIXTURE_PACKAGE="$(real
   '
 ```
 
-### Replay the stock Pi cold start and bypass offline
+### Replay stock T3, Pi and GoModel offline
 
-Use Linux x86-64 with Node 22.19 or later, `unshare`, `ip` and `bwrap`. Put an exact t3shepherd checkout or archive at `/home/hunter/workspace/t3shepherd-scratch/<lane>-<pin>/checkout`. Stage the two stock release archives in the sibling `upstream` directory. Stage Pi's prepared dependency tree at `upstream/node_modules`, including Pi AI 1.4.0. Use the tree from an earlier isolated replay or prepare it in scratch with `npm install --offline --ignore-scripts` from a populated cache. [T3 nightly release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261203.5664) · [Pi package archive](https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz)
+Use Linux x86-64 with Node 22.19 or later, `unshare`, `ip`, `bwrap`, `flock` and `tcpdump`. Put an exact t3shepherd checkout or archive at `/home/hunter/workspace/t3shepherd-scratch/<lane>-<pin>/checkout`. Stage the three stock release archives in the sibling `upstream` directory. Stage Pi's prepared dependency tree at `upstream/node_modules`, including Pi AI 1.4.0. A tree from an earlier isolated replay works. With a populated offline npm cache, prepare it from the verified Pi archive in `upstream` with `npm install --offline --ignore-scripts --no-audit ./pi-coding-agent-1.4.0.tgz`. [T3 nightly release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261203.5664) · [Pi package archive](https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz) · [GoModel v0.2.8 release](https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.8)
 
 ```sh
 set -eu
@@ -75,37 +75,30 @@ checkout=$(pwd -P)
 scratch=$(dirname "$checkout")
 upstream="$scratch/upstream"
 pi_package="$upstream/node_modules/@earendil-works/pi-coding-agent"
-test -f "$upstream/node_modules/@earendil-works/pi-ai/package.json"
-mkdir -p "$upstream/t3" "$pi_package" "$scratch-tmp"
+mkdir -p "$upstream/t3" "$pi_package"
 (
   cd "$upstream"
   sha256sum -c <<'SUMS'
 2e0bd3d5528544d988bacb176ccd6571477e0b94dd2286ddb2dc88b5a8dd96ec  t3-0.1.14-nightly.20261203.5664-linux-x64.tar.gz
 d155c16ef6fa00960fbf58b2911536e80b05f33700e0b14fbd08967ede0c7428  pi-coding-agent-1.4.0.tgz
+038606b704e1d58a9cdd46e73eae03b9eeafb21742282c5c673addf75d1d2a5c  gomodel_0.2.8_linux_amd64.tar.gz
 SUMS
   tar -xzf t3-0.1.14-nightly.20261203.5664-linux-x64.tar.gz --strip-components=1 -C t3
   tar -xzf pi-coding-agent-1.4.0.tgz --strip-components=1 -C "$pi_package"
+  tar -xzf gomodel_0.2.8_linux_amd64.tar.gz gomodel
 )
 ```
 
-From the same checkout, run the focused native fixture under the shared Slot A lock. The sandbox mounts the checkout and stock tools read-only and uses a disposable home and a private loopback network. The replay uses synthetic bearers and a synthetic Chat Completions upstream.
+Run the replay from the same checkout. The runner verifies the executed release files and takes the shared Slot A lock for each invocation. The sandbox mounts the checkout and stock tools read-only, uses a sibling temporary directory and a private loopback network, and passes synthetic credentials to a synthetic Chat Completions upstream. The focused command runs the shim, provider config, resolver and explicit Pi inventory checks under the same lock.
 
 ```sh
-flock -w 45 /home/hunter/workspace/t3shepherd-scratch/review258-259-slot-a.lock \
-  env -i PATH=/usr/bin:/bin CHECKOUT="$checkout" UPSTREAM="$upstream" TMPDIR="$scratch-tmp" \
-  unshare --user --map-root-user --net --pid --fork --mount-proc sh -eu -c '
-    ip link set lo up
-    exec bwrap --unshare-ipc --die-with-parent \
-      --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-      --proc /proc --dev /dev --dir /run --dir /etc \
-      --ro-bind "$CHECKOUT" /replay --ro-bind "$UPSTREAM" /stock --bind "$TMPDIR" /scratch \
-      --setenv HOME /scratch --setenv TMPDIR /scratch --setenv PI_FIXTURE_T3 /stock/t3/t3 \
-      --setenv PI_FIXTURE_PACKAGE /stock/node_modules/@earendil-works/pi-coding-agent \
-      --chdir /replay node --test --test-concurrency=2 test/fixtures/gomodel-pi-cold-start.mjs
-  '
+bash test/fixtures/run-gomodel-pi-replay.sh replay
+bash test/fixtures/run-gomodel-pi-replay.sh focused
 ```
 
-Record the t3shepherd SHA, release archive checksums and TAP. The replay checks idle and settled admission refusal, discovery with zero provider requests, one stamped upstream request and a completed first routed turn, and a failed wrong-environment turn with the stale receipt and zero additional requests. A fresh bypass launch starts from the saved inherited profile and completes a direct turn with the saved model while the old shim is still listening. Live launcher integration and qualification remain open. [#201](https://github.com/huntergdavis/t3shepherd/issues/201)
+Record the t3shepherd SHA, release checksums and TAP. The replay writes `qualification-receipt.json` and `gateway-packet-receipt.json` beside the TAP. Idle and settled lanes refuse admission. The first turn validates readiness against the request, thread, run, environment and scoped URL. The synthetic upstream holds the final SSE frames until Pi observes a text delta. The completion ID from Pi then matches exactly one flushed native SQLite usage row with its gateway request ID, mapped provider and model, lane stamps and token counts.
+
+The same replay refuses the stale receipt after a wrong-environment binding. Fresh bypass and restore each run the saved inherited direct profile, model and flags with the launch-only ingress absent. The shim counters and passive IPv4 gateway capture verify zero additional requests and zero gateway SYN or payload packets during both phases. The fixture checks that GoModel flushes, the observed Pi children exit, the owned listeners close and disposable state is removed. Live launcher qualification remains open. [#201](https://github.com/huntergdavis/t3shepherd/issues/201)
 
 ### Pilot Pi preflight and rollback evidence
 

@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { networkInterfaces } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,9 +14,12 @@ import { fileURLToPath } from "node:url";
 import { startGoModelAttributionShim } from "../../lib/gomodel-attribution-shim.mjs";
 import { createT3AttributionResolver } from "../../lib/t3-attribution-resolver.mjs";
 import { planPilotPiLaunch } from "../../scripts/gomodel-provider-config.mjs";
+import { readFixtureJson } from "../../scripts/gomodel-qualification-runtime.mjs";
 import { models, publish, readinessError, receiptUrl, routePath, runningPiRun,
   shimTokenEnv } from "./gomodel-pi-cold-start-extension.mjs";
 import { startFixtureT3, until } from "./t3-pi-fixture-server.mjs";
+import { chatPath, labels, mappedModel, providerKey, readUsage,
+  scope, startNativeGateway, wireUsage } from "./gomodel-pi-replay-gateway.mjs";
 
 const projectId = "example";
 const threadId = "writer-thread";
@@ -22,13 +27,13 @@ const instanceId = "pilot-pi";
 const lane = { project: projectId, role: "writer", ambiguous: false };
 const routedSelection = { instanceId, model: "gomodel/" + models[0] };
 const directSelection = { instanceId, model: "fixture-direct/saved-direct" };
-const chatPath = "/v1/chat/completions";
 const shimToken = "fixture-pi-ingress";
-const gatewayToken = "fixture-private-gateway";
 const directToken = "fixture-direct-bearer";
 const routedMarker = "fixture routed Pi answer";
 const directMarker = "fixture direct Pi answer";
 const admissionError = /requires one Pilot Pi lane/;
+const launchArgs = '--offline --no-tools --no-context-files --no-skills --thinking "off"';
+const expectedPiFlags = ["--offline", "--no-tools", "--no-context-files", "--no-skills", "--thinking", "off"];
 const readJson = async file => JSON.parse(await readFile(file, "utf8"));
 
 test("readiness requires the same request, thread, run, environment and scoped URL", () => {
@@ -44,40 +49,81 @@ test("readiness requires the same request, thread, run, environment and scoped U
   }
 });
 
-async function startUpstream(cleanup) {
+async function startUpstream(cleanup, { completionId, readDelta }) {
   const calls = [];
+  const stream = {};
+  const errors = [];
   const server = createServer((req, res) => {
     const call = { method: req.method, path: req.url };
     calls.push(call);
     void (async () => {
-      const parts = [];
-      for await (const part of req) parts.push(part);
-      const body = JSON.parse(Buffer.concat(parts).toString("utf8"));
+      const body = await readFixtureJson(req);
       const direct = req.url === "/direct" + chatPath;
       Object.assign(call, {
         model: body.model, stream: body.stream,
-        bearer: req.headers.authorization === "Bearer " + (direct ? directToken : gatewayToken),
+        bearer: req.headers.authorization === "Bearer " + (direct ? directToken : providerKey),
         userPath: req.headers["x-gomodel-user-path"], labels: req.headers["x-gomodel-labels"],
       });
-      if (req.method !== "POST" || (!direct && req.url !== chatPath) || !call.bearer) {
+      if (req.method !== "POST" || !call.bearer || !call.stream || call.userPath || call.labels ||
+          (direct ? call.model !== "saved-direct" : req.url !== chatPath || call.model !== mappedModel)) {
         res.writeHead(400).end();
         return;
       }
-      const chunk = (delta, finish) => "data: " + JSON.stringify({
-        id: "fixture", created: 1, object: "chat.completion.chunk", model: body.model,
-        choices: [{ index: 0, delta, finish_reason: finish }],
+      const id = direct ? "chatcmpl-direct-" + randomUUID() : completionId;
+      const chunk = (delta, finish, usage) => "data: " + JSON.stringify({
+        id,
+        created: 1, object: "chat.completion.chunk", model: body.model,
+        choices: usage ? [] : [{ index: 0, delta, finish_reason: finish }], ...(usage && { usage }),
       }) + "\n\n";
       res.writeHead(200, { "content-type": "text/event-stream" });
+      if (!direct) stream.firstFrame = Date.now();
       res.write(chunk({ role: "assistant", content: direct ? directMarker : routedMarker }, null));
-      res.end(chunk({}, "stop") + "data: [DONE]\n\n");
-    })().catch(() => res.destroy());
+      if (!direct) {
+        const delta = await until(readDelta, "Pi text delta before fixture sends final SSE", 12_000);
+        assert.equal(delta.completionId, completionId);
+        stream.piDelta = delta.observedAt;
+        stream.finalFrames = Date.now();
+      }
+      res.end(chunk({}, "stop") + chunk({}, null, wireUsage) + "data: [DONE]\n\n");
+    })().catch(error => { errors.push(error); res.destroy(); });
   }).listen(0, "127.0.0.1");
-  cleanup.push(() => new Promise(resolve => {
+  let stopping;
+  const stop = () => stopping ??= new Promise(resolve => {
     server.close(resolve);
     server.closeAllConnections();
-  }));
+  });
+  cleanup.push(stop);
   await once(server, "listening");
-  return { origin: "http://127.0.0.1:" + server.address().port, calls };
+  return { origin: "http://127.0.0.1:" + server.address().port, calls, stop, stream, errors };
+}
+
+function checkLaunch(launch, piBinary, profile, { routed, bypass }) {
+  assert.equal(launch.threadId, threadId);
+  assert.equal(launch.cli, piBinary);
+  assert.deepEqual(launch.argv, ["--mode", "rpc", ...expectedPiFlags]);
+  assert.equal(launch.profile, profile);
+  assert.equal(launch.launchOnlyIngressPresent, routed);
+  assert.equal(launch.gatewayKeysAbsent, true);
+  assert.equal(launch.bypass, bypass);
+}
+
+function requirePiExit(pid) {
+  assert.ok(Number.isInteger(pid) && pid > 1);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "Pi exited with its disposable T3");
+}
+
+async function requireClosed(origin) {
+  const port = Number(new URL(origin).port);
+  const socket = connect({ host: "127.0.0.1", port, timeout: 1000 });
+  try {
+    const result = await Promise.race([
+      once(socket, "connect").then(() => "connected", error => error.code),
+      once(socket, "timeout").then(() => "timeout", error => error.code),
+    ]);
+    assert.equal(result, "ECONNREFUSED", "the owned listener closed");
+  } finally {
+    socket.destroy();
+  }
 }
 
 async function launchThread(t3, cwd, selection) {
@@ -115,12 +161,14 @@ async function finish(t3, sent, ordinal, status, marker, selection) {
   }, "native terminal turn");
 }
 
-test("stock T3 and Pi route the first eligible turn, refuse stale readiness, and bypass directly", {
+test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and direct recovery", {
   timeout: 210_000,
 }, async t => {
-  const { PI_FIXTURE_PACKAGE: piPackage, PI_FIXTURE_T3: bin, TMPDIR } = process.env;
-  assert.ok([piPackage, bin, TMPDIR].every(value => value && isAbsolute(value)), "Use the offline replay procedure");
+  const { PI_FIXTURE_PACKAGE: piPackage, PI_FIXTURE_T3: bin, PI_FIXTURE_GATEWAY: gatewayBin, TMPDIR } = process.env;
+  assert.ok([piPackage, bin, gatewayBin, TMPDIR].every(value => value && isAbsolute(value)), "Use the offline replay procedure");
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"], "Run in the private loopback namespace");
+  const gatewayPort = Number(process.env.PI_FIXTURE_GATEWAY_PORT);
+  assert.ok(Number.isInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535, "Expected the measured gateway port");
   const pkg = await readJson(join(piPackage, "package.json"));
   const ai = await readJson(join(piPackage, "../pi-ai/package.json"));
   assert.deepEqual([pkg.name, pkg.version, ai.version], ["@earendil-works/pi-coding-agent", "1.4.0", "1.4.0"]);
@@ -137,27 +185,42 @@ test("stock T3 and Pi route the first eligible turn, refuse stale readiness, and
   const cwd = join(home, "project");
   const stagedDir = join(home, "staged-pi");
   const directDir = join(home, "direct-pi");
+  const deltaFile = join(stagedDir, "first-delta.json");
+  const completionFile = join(stagedDir, "completion.json");
+  const directTurnFile = join(directDir, "direct-turn.json");
+  const observePi = fileURLToPath(new URL("./gomodel-pi-replay-observer.mjs", import.meta.url));
+  const piBinary = join(piPackage, pkg.bin.pi);
   const env = {
     PATH: "/usr/bin:/bin", HOME: home, TMPDIR: home, XDG_RUNTIME_DIR: join(home, "run"),
     LANG: "C.UTF-8", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     T3CODE_DISABLE_TELEMETRY: "1", PI_FIXTURE_PACKAGE: piPackage, PI_CODING_AGENT_DIR: directDir,
   };
   for (const dir of [cwd, stagedDir, directDir, env.XDG_RUNTIME_DIR]) await mkdir(dir);
-  const { origin, calls } = await startUpstream(cleanup);
+  const completionId = "chatcmpl-" + randomUUID();
+  const upstream = await startUpstream(cleanup, {
+    completionId,
+    readDelta: () => readJson(deltaFile).catch(error => { if (error.code !== "ENOENT") throw error; }),
+  });
+  const { origin, calls } = upstream;
+  const gateway = await startNativeGateway(cleanup, { binary: gatewayBin, home, port: gatewayPort, egress: origin, ingressKey: shimToken });
+  assert.deepEqual(calls, [], "gateway scope controls did not reach the provider");
+  const gatewayColdStart = Date.now();
   env.PI_FIXTURE_PENDING_BASE = origin + "/pending/v1";
-  const defaults = { defaultProvider: "fixture-direct", defaultModel: "profile-default" };
+  const defaults = { defaultProvider: "fixture-direct", defaultModel: "profile-default", extensions: [observePi] };
   await publish(join(directDir, "settings.json"), defaults);
   await publish(join(directDir, "models.json"), { providers: { "fixture-direct": {
     baseUrl: origin + "/direct/v1", apiKey: directToken, api: "openai-completions",
     models: [{ id: "profile-default" }, { id: "saved-direct" }],
   } } });
   await publish(join(stagedDir, "settings.json"), {
-    extensions: [fileURLToPath(new URL("./gomodel-pi-cold-start-extension.mjs", import.meta.url))],
+    extensions: [
+      fileURLToPath(new URL("./gomodel-pi-cold-start-extension.mjs", import.meta.url)),
+      observePi,
+    ],
   });
   const baseline = { providerInstances: { [instanceId]: {
     driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
-    config: { enabled: true, binaryPath: join(piPackage, pkg.bin.pi),
-      launchArgs: '--offline --no-tools --no-context-files --no-skills --thinking "off"' },
+    config: { enabled: true, binaryPath: piBinary, launchArgs },
   } } };
   const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedDir, shimToken, directEnv: env,
     directModelSelection: directSelection });
@@ -181,8 +244,9 @@ test("stock T3 and Pi route the first eligible turn, refuse stale readiness, and
   registry.prepare("INSERT INTO bindings VALUES (?, ?, 'Writer', ?, NULL)").run(environmentId, projectId, threadId);
   await publish(join(stagedDir, "scope.json"), { environmentId, stateDbPath });
   await launchThread(t3, cwd, routedSelection);
-  const pi = { cwd, stateDbPath, registryDbPath, environmentId, enabledModels: models, shimToken, gatewayToken };
-  const bind = () => startGoModelAttributionShim({ gomodelUrl: origin, pi });
+  const pi = { cwd, stateDbPath, registryDbPath, environmentId, enabledModels: models,
+    shimToken, gatewayToken: gateway.key };
+  const bind = () => startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi });
   const resolve = createT3AttributionResolver({ ...pi, ttlMs: 0 });
   const hints = { provider: "pi", providerInstanceId: instanceId, projectId };
   const exactLane = ({ runId, threadId, environmentId }) => resolve({ ...hints, runId, threadId, environmentId });
@@ -218,25 +282,85 @@ test("stock T3 and Pi route the first eligible turn, refuse stale readiness, and
   const shim = await bind();
   cleanup.push(shim.close);
   const inbound = [];
+  const gatewayAttempts = [];
+  const gatewayResponses = [];
+  const shimResponses = [];
   const shimPort = Number(new URL(shim.url).port);
+  const gatewayHost = new URL(gateway.origin).host;
+  const readyAtIngress = () => {
+    try { return receiptUrl(JSON.parse(readFileSync(readyFile, "utf8")), request) === shim.piBaseUrl; }
+    catch { return false; }
+  };
   const onRequest = ({ request: incoming }) => {
     if (incoming.socket.localPort === shimPort) inbound.push({
       method: incoming.method, path: incoming.url,
       bearer: incoming.headers.authorization === "Bearer " + shimToken, role: exactLane(request).role,
+      ready: readyAtIngress(),
+    });
+  };
+  const onGatewayRequest = ({ request: outgoing }) => {
+    if (outgoing.getHeader("host") !== gatewayHost) return;
+    gatewayAttempts.push({
+      method: outgoing.method, path: outgoing.path,
+      bearer: outgoing.getHeader("authorization") === "Bearer " + gateway.key,
+      alternateBearerAbsent: outgoing.getHeader("x-api-key") === undefined,
+      userPath: outgoing.getHeader("x-gomodel-user-path"), labels: outgoing.getHeader("x-gomodel-labels"),
+    });
+  };
+  const onGatewayResponse = ({ request: outgoing, response }) => {
+    if (outgoing.getHeader("host") !== gatewayHost) return;
+    // The diagnostics event runs at headers. Check clean EOF at stream end.
+    response.once("end", () => gatewayResponses.push({
+      status: response.statusCode, type: response.headers["content-type"], complete: response.complete,
+    }));
+  };
+  const onShimResponse = ({ request: incoming, response }) => {
+    if (incoming.socket.localPort === shimPort) shimResponses.push({
+      status: response.statusCode, finished: response.writableFinished,
     });
   };
   subscribe("http.server.request.start", onRequest);
-  cleanup.push(() => unsubscribe("http.server.request.start", onRequest));
+  subscribe("http.client.request.start", onGatewayRequest);
+  subscribe("http.client.response.finish", onGatewayResponse);
+  subscribe("http.server.response.finish", onShimResponse);
+  cleanup.push(() => {
+    unsubscribe("http.server.request.start", onRequest);
+    unsubscribe("http.client.request.start", onGatewayRequest);
+    unsubscribe("http.client.response.finish", onGatewayResponse);
+    unsubscribe("http.server.response.finish", onShimResponse);
+  });
   assert.deepEqual(exactLane(request), lane);
   assert.deepEqual(cwdLane(), lane);
   const receipt = { ...request, baseUrl: shim.piBaseUrl };
+  const gatewayReleased = Date.now();
   await publish(readyFile, receipt);
-  assert.equal(await finish(t3, routed, 1, "completed", routedMarker, routedSelection), request.runId);
-  assert.deepEqual(inbound, [{ method: "POST", path: routePath + "/chat/completions", bearer: true, role: "writer" }]);
-  assert.deepEqual(calls, [{ method: "POST", path: chatPath, model: models[0], stream: true, bearer: true,
-    userPath: "/projects/example/roles/writer", labels: "project:example,role:writer,provider:pi" }]);
+  const routedRun = await finish(t3, routed, 1, "completed", routedMarker, routedSelection)
+    .catch(error => { throw new AggregateError([...upstream.errors, error], "routed native turn"); });
+  assert.equal(routedRun, request.runId);
+  assert.deepEqual(inbound, [{ method: "POST", path: routePath + "/chat/completions", bearer: true,
+    role: "writer", ready: true }]);
+  assert.deepEqual(gatewayAttempts, [{ method: "POST", path: chatPath, bearer: true, alternateBearerAbsent: true,
+    userPath: scope, labels: labels.join(",") }]);
+  assert.deepEqual(shimResponses, [{ status: 200, finished: true }]);
+  assert.deepEqual(gatewayResponses, [{ status: 200, type: "text/event-stream", complete: true }]);
+  assert.deepEqual(calls, [{ method: "POST", path: chatPath, model: mappedModel, stream: true, bearer: true,
+    userPath: undefined, labels: undefined }]);
+  const delta = await readJson(deltaFile);
+  const completion = await readJson(completionFile);
+  assert.deepEqual(delta.request, request);
+  assert.equal(delta.baseUrl, receipt.baseUrl);
+  checkLaunch(delta.launch, piBinary, stagedDir, { routed: true, bypass: false });
+  assert.deepEqual(completion.request, request);
+  assert.equal(completion.completionId, delta.completionId);
+  assert.equal(completion.completionId, completionId);
+  assert.equal(completion.model, models[0]);
+  assert.equal(completion.stopReason, "stop");
+  assert.deepEqual(completion.tokens, Object.values(wireUsage));
+  assert.ok(upstream.stream.firstFrame <= upstream.stream.piDelta && upstream.stream.piDelta <= upstream.stream.finalFrames &&
+    upstream.stream.finalFrames <= completion.observedAt, "Pi observed a text delta before GoModel sent completion");
+  const gatewayRoutedDone = Date.now();
   await assert.rejects(bind, admissionError);
-  t.diagnostic("The first run " + request.runId + " completed via the scoped shim with one stamped upstream POST.");
+  t.diagnostic("The first eligible native run completed via one scoped POST. Pi observed text while the synthetic provider held the final SSE.");
 
   registry.prepare("UPDATE bindings SET environment_id = ?").run("wrong-fixture-environment");
   const refused = sendTurn(t3);
@@ -252,19 +376,80 @@ test("stock T3 and Pi route the first eligible turn, refuse stale readiness, and
   assert.equal(await finish(t3, refused, 2, "failed", readinessError), second.runId);
   assert.deepEqual(await readJson(readyFile), receipt);
   assert.equal(inbound.length, 1);
+  assert.equal(gatewayAttempts.length, 1);
   assert.equal(calls.length, 1);
+  assert.deepEqual(await readJson(completionFile), completion);
   t.diagnostic("The wrong-environment run ignored the stale receipt and made zero requests, with the old shim still listening.");
   await t3.stop();
+  requirePiExit(delta.launch.pid);
 
   const bypassEnv = { ...env, T3SHEPHERD_BYPASS_GOMODEL: "1" };
   const bypass = plan.prepareBypass(staged, { ...bypassEnv, PI_CODING_AGENT_DIR: stagedDir, [shimTokenEnv]: shimToken });
   assert.deepEqual(bypass, { settings: baseline, env: bypassEnv, modelSelection: directSelection });
-  const direct = await start(join(home, "direct-t3"), bypass.settings, bypass.env);
-  await launchThread(direct, cwd, bypass.modelSelection);
-  await finish(direct, sendTurn(direct), 1, "completed", directMarker, directSelection);
-  assert.equal(inbound.length, 1);
-  assert.deepEqual(calls.slice(1), [{ method: "POST", path: "/direct" + chatPath, model: "saved-direct", stream: true,
-    bearer: true, userPath: undefined, labels: undefined }]);
+  const restored = plan.restore(staged);
+  assert.deepEqual(restored, baseline);
+  assert.equal(plan.restore(restored), restored);
+  const directPhases = [];
+  for (const [phase, settings, launchEnv, selection] of [
+    ["bypass", bypass.settings, bypass.env, bypass.modelSelection],
+    ["restore", restored, env, directSelection],
+  ]) {
+    const startTime = Date.now();
+    const before = { shim: inbound.length, gateway: gatewayAttempts.length, upstream: calls.length };
+    const directBase = join(home, phase + "-t3");
+    const direct = await start(directBase, settings, launchEnv);
+    assert.notEqual(direct.environmentId, environmentId);
+    await rm(directTurnFile, { force: true });
+    await publish(join(directDir, "scope.json"), {
+      environmentId: direct.environmentId, stateDbPath: join(directBase, "userdata/statev2.sqlite"),
+    });
+    await launchThread(direct, cwd, selection);
+    await until(async () => {
+      const { providers } = await direct.rpc("server.getConfig", {});
+      const pilot = providers.find(provider => provider.instanceId === instanceId);
+      const ids = pilot?.models.map(item => item.id ?? item.slug) ?? [];
+      return pilot?.installed && ids.includes(directSelection.model) &&
+        ids.includes("fixture-direct/profile-default") && !ids.some(id => id.startsWith("gomodel/"));
+    }, "stock Pi direct inventory after " + phase);
+    const runId = await finish(direct, sendTurn(direct), 1, "completed", directMarker, directSelection)
+      .catch(error => { throw new AggregateError([...upstream.errors, error], "direct native " + phase); });
+    assert.equal(calls.length, before.upstream + 1);
+    assert.deepEqual(calls[before.upstream], { method: "POST", path: "/direct" + chatPath, model: "saved-direct", stream: true,
+      bearer: true, userPath: undefined, labels: undefined });
+    const directTurn = await readJson(directTurnFile);
+    assert.equal(directTurn.environmentId, direct.environmentId);
+    assert.equal(directTurn.runId, runId);
+    assert.equal(directTurn.model, "saved-direct");
+    checkLaunch(directTurn.launch, piBinary, directDir, { routed: false, bypass: phase === "bypass" });
+    await direct.stop();
+    requirePiExit(directTurn.launch.pid);
+    const shimDelta = inbound.length - before.shim;
+    const gatewayDelta = gatewayAttempts.length - before.gateway;
+    assert.deepEqual([shimDelta, gatewayDelta], [0, 0]);
+    directPhases.push({ phase, environmentId: direct.environmentId, runId, selection,
+      profile: "saved inherited direct profile", launchFlags: expectedPiFlags,
+      launchOnlyIngressPresent: false, shimDelta, gatewayDelta, startTime, endTime: Date.now() });
+  }
+  assert.notEqual(directPhases[0].environmentId, directPhases[1].environmentId);
   assert.deepEqual(await readJson(waitingFile), second);
-  t.diagnostic("Fresh pre-spawn bypass used the saved inherited profile and model with zero added shim or gateway calls.");
+  assert.deepEqual(await readJson(join(directDir, "settings.json")), defaults);
+  t.diagnostic("Fresh bypass and restore each completed with the saved direct model, inherited profile and flags, and zero shim and gateway requests.");
+
+  const gatewayMeasuredEnd = Date.now();
+  await shim.close();
+  const gatewayExit = await gateway.stop();
+  const usage = readUsage(gateway.db, completion);
+  await upstream.stop();
+  for (const listener of [shim.url, gateway.origin, origin]) await requireClosed(listener);
+  assert.deepEqual(upstream.errors, []);
+  t.diagnostic("One native SQLite row matched Pi's observed completion ID, mapped provider/model, lane stamps and 7/3/10 tokens.");
+  await publish(join(TMPDIR, "qualification-receipt.json"), {
+    readiness: receipt, routedRun, selectedAlias: models[0], completion, usage, wireUsage,
+    stream: { ...upstream.stream, shimResponse: shimResponses[0],
+      gatewayResponse: gatewayResponses[0], syntheticDoneFrames: 1 },
+    shim: inbound[0], gateway: gatewayAttempts[0], upstream: calls[0],
+    gatewayScopeDenials: gateway.denials, staleRefusal: { request: second, additionalShim: 0, additionalGateway: 0 },
+    directPhases, gatewayExit, closedOwnedListeners: 3, observedPiChildrenExited: 3,
+    gatewayPort, gatewayColdStart, gatewayReleased, gatewayRoutedDone, gatewayMeasuredEnd,
+  });
 });
