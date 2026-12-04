@@ -10,7 +10,7 @@ import { readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
 import { createPiStageEgress, validatePiStageTarget } from "../lib/gomodel-egress-relay.mjs";
 import { createPiRuntime } from "./gomodel-pi-runtime.mjs";
 import { readClaudeCredential } from "./gomodel-claude-runtime.mjs";
-import { piStageMounts } from "./gomodel-pi-stage-mounts.mjs";
+import { piStageMounts, validatePiCustody } from "./gomodel-pi-stage-mounts.mjs";
 import { runPiStage } from "../lib/gomodel-pi-stage.mjs";
 
 const exec = promisify(execFile);
@@ -28,6 +28,7 @@ async function main(args, signal) {
     "-c", "core.fsmonitor=false", ...args], { env: { PATH: "/usr/bin:/bin" }, timeout: 10_000 })).stdout.trimEnd();
   const [rootPath, revision, tree] = (await git("rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}")).split("\n");
   if (rootPath !== await realpath(checkout) || await git("status", "--porcelain=v1", "--untracked-files=all")) throw refuse();
+  await validatePiCustody(root, checkout);
   const runPath = join(root, "run-" + epoch);
   const plan = await readAcknowledgement(join(runPath, "launch.json"));
   return runPiStage({

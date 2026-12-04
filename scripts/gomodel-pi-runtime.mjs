@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createPiStageRelay } from "../lib/gomodel-pi-stage-relay.mjs";
 import { descendantProcesses, processIdentity } from "../lib/gomodel-stage-supervision.mjs";
+import { piWorkerBroadMounts } from "./gomodel-pi-stage-mounts.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
 
@@ -17,9 +18,10 @@ export function createPiRuntime(bytes, { mounts, openUpstream }) {
     signal.throwIfAborted();
     const child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
       '/usr/bin/ip link set lo up && exec "$@"', "pi-stage", "/usr/bin/bwrap", "--die-with-parent",
-      "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+      ...piWorkerBroadMounts(checkout).flatMap(path => ["--ro-bind", path, path]),
+      "--symlink", "usr/bin", "/bin",
       "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-      "--proc", "/proc", "--dev", "/dev", "--ro-bind", checkout, checkout,
+      "--proc", "/proc", "--dev", "/dev",
       ...args, "--chdir", plan.lane.cwd, plan.artifacts.node, join(checkout, "scripts/gomodel-pi-stage-worker.mjs"),
     ], { env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
     child.on("error", () => {});

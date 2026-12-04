@@ -6,6 +6,18 @@ import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
 const refuse = () => new Error("pi_stage_mount_refused");
 const inside = (root, path) => typeof path === "string" && path.startsWith(root + "/");
 
+export const piWorkerBroadMounts = checkout => ["/usr", checkout];
+
+export async function validatePiCustody(root, checkout) {
+  const custody = await realpath(root);
+  if (root !== custody || custody === "/") throw refuse();
+  for (const source of piWorkerBroadMounts(checkout)) {
+    const mounted = await realpath(source);
+    if (custody === mounted || inside(mounted, custody) || inside(custody, mounted)) throw refuse();
+  }
+}
+
+
 // Pin the stock release together with its entry-point dependencies.
 export async function piReleaseDigest(root) {
   const hash = createHash("sha256");

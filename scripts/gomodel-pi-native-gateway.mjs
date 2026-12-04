@@ -12,6 +12,58 @@ const chat = "/v1/chat/completions";
 const refuse = () => new Error("pi_native_gateway_refused");
 const random = () => randomBytes(32).toString("hex");
 
+const maxFrameBytes = 128 * 1024;
+const maxStreamBytes = 8 * 1024 * 1024;
+
+// Observe the wire without retaining completed frames or altering forwarding.
+export function observePiGatewaySse() {
+  const frame = Buffer.alloc(maxFrameBytes);
+  const decode = new TextDecoder("utf-8", { fatal: true });
+  let used = 0, lineStart = 0, total = 0, completionId, tokens;
+  let text = false, doneFrames = 0;
+
+  function observeFrame() {
+    const data = decode.decode(frame.subarray(0, used)).split(/\r?\n/)
+      .filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n").trimEnd();
+    if (!data) return;
+    if (doneFrames) throw refuse();
+    if (data === "[DONE]") { doneFrames++; return; }
+    const value = JSON.parse(data);
+    if (typeof value.id === "string") {
+      if (!value.id.length || value.id.length > 512 || (completionId && value.id !== completionId)) throw refuse();
+      completionId = value.id;
+    }
+    if (value.choices?.some(choice => choice.delta?.content)) text = true;
+    if (value.usage) {
+      const values = [value.usage.prompt_tokens, value.usage.completion_tokens, value.usage.total_tokens];
+      if (!values.every(count => Number.isSafeInteger(count) && count >= 0)) throw refuse();
+      tokens = values;
+    }
+  }
+
+  return {
+    write(chunk) {
+      total += chunk.length;
+      if (total > maxStreamBytes) throw refuse();
+      for (const byte of chunk) {
+        if (used === frame.length) throw refuse();
+        frame[used++] = byte;
+        if (byte !== 10) continue;
+        const lineLength = used - lineStart - (used >= 2 && frame[used - 2] === 13 ? 2 : 1);
+        if (lineLength === 0) {
+          observeFrame();
+          used = 0;
+        }
+        lineStart = used;
+      }
+    },
+    finish() {
+      if (used || !completionId || doneFrames !== 1 || !text || !tokens) throw refuse();
+      return { completionId, tokens, text, doneFrames };
+    },
+  };
+}
+
 export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) {
   const dir = join(work, "gateway");
   await mkdir(dir, { mode: 0o700 });
@@ -59,32 +111,21 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
   function watch({ request, response }) {
     if (request.getHeader("host") !== new URL(origin).host || request.path !== chat) return;
     if (observation) { observation.duplicate = true; return; }
-    const captured = observation = { status: response.statusCode, doneFrames: 0 };
-    const parts = [];
-    let size = 0;
+    const captured = observation = { status: response.statusCode };
+    let observer = observePiGatewaySse();
     response.on("data", chunk => {
-      size += chunk.length;
-      if (size <= 8 * 1024 * 1024) parts.push(chunk);
+      try { observer?.write(chunk); }
+      catch { observer = undefined; }
     });
     response.on("end", () => {
       try {
-        if (size > 8 * 1024 * 1024 || !response.complete ||
+        if (!observer || !response.complete ||
             response.headers["content-type"]?.split(";", 1)[0] !== "text/event-stream") throw refuse();
-        const ids = new Set();
-        for (const line of Buffer.concat(parts).toString("utf8").split(/\r?\n/)) {
-          if (!line.startsWith("data:")) continue;
-          const data = line.slice(5).trim();
-          if (data === "[DONE]") { captured.doneFrames++; continue; }
-          const frame = JSON.parse(data);
-          if (typeof frame.id === "string") ids.add(frame.id);
-          if (frame.choices?.some(choice => choice.delta?.content) && !captured.doneFrames) captured.text = true;
-          if (frame.usage) captured.tokens = [frame.usage.prompt_tokens, frame.usage.completion_tokens, frame.usage.total_tokens];
-        }
-        if (ids.size !== 1 || captured.doneFrames !== 1 || !captured.text) throw refuse();
-        [captured.completionId] = ids;
-        captured.cleanEof = true;
+        Object.assign(captured, observer.finish(), { cleanEof: true });
       } catch { captured.cleanEof = false; }
+      finally { observer = undefined; }
     });
+    response.once("close", () => { observer = undefined; });
   }
   const channel = "http.client.response.finish";
   function stop() {
