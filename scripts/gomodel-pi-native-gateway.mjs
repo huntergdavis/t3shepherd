@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { until } from "./gomodel-pi-native-t3.mjs";
 
 const chat = "/v1/chat/completions";
-const refuse = () => new Error("pi_native_gateway_refused");
+const refuse = reason => Object.assign(new Error("pi_native_gateway_refused"), { reason });
 const random = () => randomBytes(32).toString("hex");
 
 const maxFrameBytes = 128 * 1024;
@@ -26,17 +26,17 @@ export function observePiGatewaySse() {
     const data = decode.decode(frame.subarray(0, used)).split(/\r?\n/)
       .filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n").trimEnd();
     if (!data) return;
-    if (doneFrames) throw refuse();
+    if (doneFrames) throw refuse("data-after-done");
     if (data === "[DONE]") { doneFrames++; return; }
     const value = JSON.parse(data);
     if (typeof value.id === "string") {
-      if (!value.id.length || value.id.length > 512 || (completionId && value.id !== completionId)) throw refuse();
+      if (!value.id.length || value.id.length > 512 || (completionId && value.id !== completionId)) throw refuse("completion-id");
       completionId = value.id;
     }
     if (value.choices?.some(choice => choice.delta?.content)) text = true;
     if (value.usage) {
       const values = [value.usage.prompt_tokens, value.usage.completion_tokens, value.usage.total_tokens];
-      if (!values.every(count => Number.isSafeInteger(count) && count >= 0)) throw refuse();
+      if (!values.every(count => Number.isSafeInteger(count) && count >= 0)) throw refuse("invalid-usage");
       tokens = values;
     }
   }
@@ -44,9 +44,9 @@ export function observePiGatewaySse() {
   return {
     write(chunk) {
       total += chunk.length;
-      if (total > maxStreamBytes) throw refuse();
+      if (total > maxStreamBytes) throw refuse("stream-limit");
       for (const byte of chunk) {
-        if (used === frame.length) throw refuse();
+        if (used === frame.length) throw refuse("frame-limit");
         frame[used++] = byte;
         if (byte !== 10) continue;
         const lineLength = used - lineStart - (used >= 2 && frame[used - 2] === 13 ? 2 : 1);
@@ -58,10 +58,43 @@ export function observePiGatewaySse() {
       }
     },
     finish() {
-      if (used || !completionId || doneFrames !== 1 || !text || !tokens) throw refuse();
+      if (used) throw refuse("partial-frame");
+      if (doneFrames !== 1) throw refuse("missing-done");
+      if (!completionId) throw refuse("completion-id");
+      if (!text) throw refuse("missing-text");
+      if (!tokens) throw refuse("missing-usage");
       return { completionId, tokens, text, doneFrames };
     },
   };
+}
+
+// A completed native run and upstream stream do not establish gateway EOF.
+export function watchPiGatewayResponse(response) {
+  const captured = { status: response.statusCode, state: "reading" };
+  let observer = observePiGatewaySse();
+  let rejected;
+  response.on("data", chunk => {
+    try { observer?.write(chunk); }
+    catch (error) {
+      rejected = error.reason ?? "invalid-frame";
+      observer = undefined;
+    }
+  });
+  response.once("end", () => {
+    try {
+      if (!response.complete) throw refuse("incomplete-http");
+      if (response.headers["content-type"]?.split(";", 1)[0] !== "text/event-stream") throw refuse("unexpected-media");
+      if (!observer) throw refuse(rejected);
+      Object.assign(captured, observer.finish(), { cleanEof: true, state: "clean" });
+    } catch (error) {
+      Object.assign(captured, { cleanEof: false, state: error.reason ?? "invalid-frame" });
+    } finally { observer = undefined; }
+  });
+  response.once("close", () => {
+    if (captured.state === "reading") Object.assign(captured, { cleanEof: false, state: "closed-before-end" });
+    observer = undefined;
+  });
+  return captured;
 }
 
 export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) {
@@ -111,21 +144,7 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
   function watch({ request, response }) {
     if (request.getHeader("host") !== new URL(origin).host || request.path !== chat) return;
     if (observation) { observation.duplicate = true; return; }
-    const captured = observation = { status: response.statusCode };
-    let observer = observePiGatewaySse();
-    response.on("data", chunk => {
-      try { observer?.write(chunk); }
-      catch { observer = undefined; }
-    });
-    response.on("end", () => {
-      try {
-        if (!observer || !response.complete ||
-            response.headers["content-type"]?.split(";", 1)[0] !== "text/event-stream") throw refuse();
-        Object.assign(captured, observer.finish(), { cleanEof: true });
-      } catch { captured.cleanEof = false; }
-      finally { observer = undefined; }
-    });
-    response.once("close", () => { observer = undefined; });
+    observation = watchPiGatewayResponse(response);
   }
   const channel = "http.client.response.finish";
   function stop() {
@@ -168,10 +187,12 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
     return {
       origin, key: receipt.value, pid: child.pid, stop,
       traffic: () => packets,
-      progress: () => ({ gatewayStatus: observation?.status, gatewayCleanEof: observation?.cleanEof }),
+      progress: () => ({ gatewayStatus: observation?.status, gatewayCleanEof: observation?.cleanEof,
+        gatewayObservation: observation?.duplicate ? "duplicate-response" : observation?.state }),
       wire() {
         if (!observation?.cleanEof || observation.duplicate) throw refuse();
-        return { ...observation, alias: lane.model, textBeforeCompletion: true, catalogCalls: 0, upstreamAttempts: 1 };
+        const { state, ...wire } = observation;
+        return { ...wire, alias: lane.model, textBeforeCompletion: true, catalogCalls: 0, upstreamAttempts: 1 };
       },
       rows() {
         const db = new DatabaseSync(dbFile, { readOnly: true });

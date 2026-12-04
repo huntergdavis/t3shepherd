@@ -118,14 +118,16 @@ test("incomplete Pi receipts whitelist upstream fields and omit error details", 
 test("routed progress distinguishes zero traffic from unavailable observations before cleanup", async t => {
   const stage = await fixture(t, undefined, undefined, async () => ({
     site: { readyPublished: true, shimRequests: 0, bridgeRequests: -1, gatewayIngressEvents: 999,
-      nativeTerminal: "not-observed", gatewayStatus: 600, extra: "private response" },
+      nativeTerminal: "not-observed", gatewayStatus: 600, extra: "private response",
+      gatewayObservation: "missing-usage", completionReceipt: "missing", firstDeltaReceipt: "private error" },
     relay: { granted: false, forwardReceived: false, attempted: false, streamOpened: false, bodyObserved: false, completed: false },
   }));
   const receipt = await stage.run();
   assert.deepEqual(receipt.diagnostic.routedProgress, {
     site: { readyPublished: true, shimRequests: 0, gatewayIngressEvents: 255, gatewayStatus: null,
-      gatewayCleanEof: null, bridgeRequests: null, nativeTerminal: "not-observed",
-      completionRead: null, firstDeltaRead: null, usageRowObserved: null },
+      gatewayCleanEof: null, gatewayObservation: "missing-usage", bridgeRequests: null, nativeTerminal: "not-observed",
+      completionRead: null, firstDeltaRead: null, completionReceipt: "missing", firstDeltaReceipt: null,
+      receiptJoin: null, usageRowObserved: null },
     relay: { granted: false, forwardReceived: false, attempted: false, egressEntered: null,
       transportStarted: null, tlsConnected: null, streamOpened: false, bodyObserved: false, completed: false },
   });

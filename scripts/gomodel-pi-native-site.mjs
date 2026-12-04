@@ -60,6 +60,17 @@ export function scopedPiSession(privateBinding, request) {
   return privateBinding.sessionId;
 }
 
+export async function readPiTurnReceipt(file, mark) {
+  try {
+    const receipt = await read(file);
+    mark("read");
+    return receipt;
+  } catch (error) {
+    mark(error.code === "ENOENT" ? "missing" : error instanceof SyntaxError ? "invalid-json" : "read-failed");
+    throw error;
+  }
+}
+
 export function observePiUsageRows(rows, milestones) {
   milestones.usageRowObserved = rows.length > 0;
   requireSite(rows.length <= 1);
@@ -242,12 +253,15 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     await completed(native, request.runId, "completed", status => {
       milestones.nativeTerminal = status === "completed" ? "completed" : "other-terminal";
     });
-    const done = await read(join(stagedProfile, "completion.json"));
+    const done = await readPiTurnReceipt(join(stagedProfile, "completion.json"),
+      state => { milestones.completionReceipt = state; });
     milestones.completionRead = true;
-    const first = await read(join(stagedProfile, "first-delta.json"));
+    const first = await readPiTurnReceipt(join(stagedProfile, "first-delta.json"),
+      state => { milestones.firstDeltaReceipt = state; });
     milestones.firstDeltaRead = true;
-    requireSite(attemptId && exact(done.request, request) && exact(first.request, request) &&
-      first.completionId === done.completionId && first.observedAt < done.observedAt);
+    milestones.receiptJoin = attemptId && exact(done?.request, request) && exact(first?.request, request) &&
+      first.completionId === done.completionId && first.observedAt < done.observedAt ? "matched" : "refused";
+    requireSite(milestones.receiptJoin === "matched");
     await closeAdmission();
     await until(() => observePiUsageRows(gateway.rows(), milestones), "GoModel flushed usage row");
 
