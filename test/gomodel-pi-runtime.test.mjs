@@ -96,10 +96,12 @@ test("isolated Pi worker pulls one granted stream and seals before rollback", na
     artifacts: { node: await realpath(process.execPath) },
     budget: { uploadBytes: 1024, totalTokens: 2048, outputTokens: 16 },
   };
+  const sessionId = "019524cc-6c31-7000-8000-0123456789ab";
   let attempts = 0;
   const bind = createPiRuntime(bytes, {
     mounts: async () => [],
-    openUpstream: async () => async (method, path, body, _signal, observe) => {
+    openUpstream: async () => async (method, path, body, _signal, observe, ownedSessionId) => {
+      assert.equal(ownedSessionId, sessionId);
       assert.deepEqual([method, path, body], ["POST", "/v1/chat/completions", JSON.parse(mapped)]);
       attempts++;
       for (const event of ["before_connection", "transport", "tls_connected"]) observe(event);
@@ -111,7 +113,7 @@ test("isolated Pi worker pulls one granted stream and seals before rollback", na
     admit: async (body, _observe, _signal, { grant }) => {
       // Inject the trusted admission decision. Native process ownership is
       // a separate check in runPiStage.
-      grant(body, { requestId: "request", runId: "run", attemptId: "attempt" });
+      grant(body, { requestId: "request", runId: "run", attemptId: "attempt", sessionId });
       return true;
     },
     closeAdmission() {},
