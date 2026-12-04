@@ -69,7 +69,7 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
           throw new Error("synthetic exercise failure");
         },
         upstream,
-        progress: routedProgress,
+        progress: routedProgress && (() => routedProgress({ admit, plan, stops })),
         async close() { stops++; return true; },
       };
     },
@@ -126,6 +126,22 @@ test("routed progress distinguishes zero traffic from unavailable observations b
   assert.doesNotMatch(JSON.stringify(receipt), /private|synthetic exercise failure/);
   assert.equal(receipt.cleanup, true);
   await assert.rejects(stage.run(), { code: "EEXIST" });
+});
+
+test("routed failure seals admission before the snapshot and cleans up afterward", async t => {
+  let snapshot;
+  const stage = await fixture(t, undefined, undefined, async ({ admit, plan, stops }) => {
+    const body = Buffer.from(JSON.stringify({ model: plan.lane.model, stream: true, max_tokens: 8 }));
+    let nativeChecks = 0;
+    const accepted = await admit(body, () => { nativeChecks++; }, new AbortController().signal);
+    snapshot = { stops, nativeChecks, accepted };
+    return { site: { shimRequests: 0 } };
+  });
+  const receipt = await stage.run();
+  assert.deepEqual(snapshot, { stops: 0, nativeChecks: 0, accepted: false });
+  assert.equal(receipt.diagnostic.routedProgress.site.shimRequests, 0);
+  assert.equal(receipt.cleanup, true);
+  assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
 });
 
 for (const [label, edit] of [
