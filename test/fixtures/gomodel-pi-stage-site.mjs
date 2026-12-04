@@ -49,7 +49,7 @@ export default async function bindPiReplay(stage) {
       wire: { alias: replay.selectedAlias, status: replay.stream.shimResponse.status,
         textBeforeCompletion: replay.stream.piDelta <= replay.stream.finalFrames,
         cleanEof: replay.stream.gatewayResponse.complete && replay.stream.shimResponse.finished,
-        doneFrames: replay.stream.syntheticDoneFrames, catalogCalls: packet.beforeReadinessPackets,
+        doneFrames: replay.stream.gatewayDoneFrames, catalogCalls: packet.beforeReadinessPackets,
         upstreamAttempts: 1, completionId: replay.completion.completionId, tokens: replay.completion.tokens },
       row: { matches: 1, scope: row.user_path, provider: row.provider_name, model: row.model, endpoint: row.endpoint,
         gatewayRequestId: row.request_id, completionId: row.provider_id,

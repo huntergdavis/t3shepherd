@@ -291,6 +291,10 @@ export async function runPiReplay(t, stage) {
       const attempts = snapshot.attempts.filter(row => row.runId === request.runId && !row.completedAt);
       assert.equal(attempts.length, 1);
       admittedAttempt = attempts[0].id;
+      const piArgv = (await readFile("/proc/" + request.pid + "/cmdline", "utf8")).split("\0");
+      await publish(join(TMPDIR, "process-observed.json"), { piArgv, t3Pid: t3.pid, nodePid: request.pid,
+        gatewayPid: gateway.pid, supervisorPid: process.pid });
+
       assert.deepEqual(exactLane(request), lane);
       assert.deepEqual(cwdLane(), lane);
       return { lane: {
@@ -323,6 +327,7 @@ export async function runPiReplay(t, stage) {
   const gatewayAttempts = [];
   const gatewayResponses = [];
   const shimResponses = [];
+  let gatewayDoneFrames = 0;
   const shimPort = Number(new URL(shim.url).port);
   const gatewayHost = new URL(gateway.origin).host;
   const readyAtIngress = () => {
@@ -347,10 +352,16 @@ export async function runPiReplay(t, stage) {
   };
   const onGatewayResponse = ({ request: outgoing, response }) => {
     if (outgoing.getHeader("host") !== gatewayHost) return;
-    // The diagnostics event runs at headers. Check clean EOF at stream end.
-    response.once("end", () => gatewayResponses.push({
-      status: response.statusCode, type: response.headers["content-type"], complete: response.complete,
-    }));
+    // Observe the fixture's actual gateway SSE bytes without relying on read boundaries.
+    const chunks = [];
+    response.on("data", chunk => chunks.push(chunk));
+    response.once("end", () => {
+      gatewayDoneFrames += Buffer.concat(chunks).toString("utf8").split(/\r?\n/)
+        .filter(line => /^data:\s*\[DONE\]\s*$/.test(line)).length;
+      gatewayResponses.push({
+        status: response.statusCode, type: response.headers["content-type"], complete: response.complete,
+      });
+    });
   };
   const onShimResponse = ({ request: incoming, response }) => {
     if (incoming.socket.localPort === shimPort) shimResponses.push({
@@ -486,7 +497,7 @@ export async function runPiReplay(t, stage) {
   const replay = {
     readiness: receipt, routedRun, selectedAlias: models[0], completion, usage, wireUsage,
     stream: { ...upstream.stream, shimResponse: shimResponses[0],
-      gatewayResponse: gatewayResponses[0], syntheticDoneFrames: 1 },
+      gatewayResponse: gatewayResponses[0], gatewayDoneFrames },
     shim: inbound[0], gateway: gatewayAttempts[0], upstream: calls[0],
     gatewayScopeDenials: gateway.denials, staleRefusal: { request: second, additionalShim: 0, additionalGateway: 0 },
     directPhases, gatewayExit, closedOwnedListeners: 3, observedPiChildrenExited: 3,
