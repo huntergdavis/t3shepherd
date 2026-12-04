@@ -223,27 +223,33 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       const prepared = bypass ? launchPlan.prepareBypass(staged, { ...savedEnv, T3SHEPHERD_BYPASS_GOMODEL: "1" }) :
         { settings: launchPlan.restore(staged), env: savedEnv, modelSelection: directSelection };
       const direct = await start(join(work, phase), prepared.settings, prepared.env);
-      const evidence = join(profile, "direct-turn.json");
+      const evidence = join(profile, "direct-launch.json");
+      const probe = "Pilot Pi rollback probe " + randomUUID() + "\n" + config.directPrompt;
       await rm(evidence, { force: true });
       await rm(join(profile, "scope.json"), { force: true });
       await save(join(profile, "scope.json"), { environmentId: direct.environmentId,
-        stateDbPath: join(work, phase, "userdata/statev2.sqlite"), lane });
+        stateDbPath: join(work, phase, "userdata/statev2.sqlite"), probe });
       await launch(direct, prepared.modelSelection);
-      await turn(direct, config.directPrompt);
-      const observed = await until(() => read(evidence).catch(error => {
-        if (error.code !== "ENOENT") throw error;
-      }), "saved direct profile observation");
-      await completed(direct, observed.runId, "completed");
-      requireSite(observed.environmentId === direct.environmentId && observed.launch.profile === profile &&
-        observed.launch.cli === plan.artifacts.pi && observed.launch.bypass === bypass &&
-        observed.launch.launchOnlyIngressPresent === false && observed.launch.threadId === lane.thread &&
-        observed.model === directSelection.model.slice(directSelection.model.indexOf("/") + 1));
+      await turn(direct, probe);
+      const observed = await until(() => {
+        signal.throwIfAborted();
+        return read(evidence).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      }, "saved direct profile launch");
+      const { runs } = await projection(direct);
+      requireSite(runs.length === 1 && runs[0].id === observed.runId &&
+        exact(runs[0].modelSelection, directSelection) &&
+        observed.environmentId === direct.environmentId && observed.probe === probe &&
+        observed.profile === profile && observed.cli === plan.artifacts.pi && observed.bypass === bypass &&
+        observed.ingressAbsent === true && observed.threadId === lane.thread && observed.model === directSelection.model &&
+        Number.isSafeInteger(observed.pid) && observed.pid > 0 && observed.pid !== direct.pid);
       await direct.stop();
-      requireSite(await closedProcess(direct.pid) && await closedProcess(observed.launch.pid));
+      requireSite(await closedProcess(direct.pid) && await closedProcess(observed.pid));
       const stoppedSettings = await stoppedSettingsFile(direct.file);
       verifyStoppedPiSettings(baseline, stoppedSettings);
       requireSite(exact(traffic(), before));
-      return { completed: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
+      return { launchVerified: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
     }
 
     phase = "bypass";

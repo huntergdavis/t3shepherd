@@ -68,9 +68,10 @@ async function seedEnvironment({ stock, t3, node, seed, seedProject }) {
   return stdout;
 }
 
-async function provisionProfiles({ stock, direct, selected, stagedModel, project, role, packageRoot, outputTokens }) {
+async function provisionProfiles({ stock, direct, stagedModel, project, role, packageRoot, outputTokens }) {
   const stageSource = join(stock, "staged-extension.mjs");
   const observer = join(stock, "observer.mjs");
+  const rollbackObserver = join(stock, "rollback-observer.mjs");
   const source = await readFile(join(fixture, "gomodel-pi-cold-start-extension.mjs"), "utf8");
   const extension = source.replace('["shepherd/worker", "opencode-go/fixture-model"]', JSON.stringify([stagedModel]))
     .replace('"/attr/p/example/r/writer/prov/pi/v1"', JSON.stringify(`/attr/p/${project}/r/${role}/prov/pi/v1`))
@@ -79,11 +80,13 @@ async function provisionProfiles({ stock, direct, selected, stagedModel, project
     .replace("maxTokens: 256,", `maxTokens: ${outputTokens},`);
   await writeFile(stageSource, extension, { mode: 0o600, flag: "wx" });
   const observerSource = (await readFile(join(fixture, "gomodel-pi-replay-observer.mjs"), "utf8"))
-    .replace('"./gomodel-pi-cold-start-extension.mjs"', JSON.stringify(stageSource))
-    .replace('message.provider === "fixture-direct"', `message.provider === ${JSON.stringify(selected.model.split("/")[0])}`);
+    .replace('"./gomodel-pi-cold-start-extension.mjs"', JSON.stringify(stageSource));
   await writeFile(observer, observerSource, { mode: 0o600, flag: "wx" });
 
   await save(join(stock, "profile-staged/settings.json"), { extensions: [stageSource, observer] });
+  const rollbackSource = (await readFile(join(fixture, "gomodel-pi-rollback-observer.mjs"), "utf8"))
+    .replace('"./gomodel-pi-cold-start-extension.mjs"', JSON.stringify(stageSource));
+  await writeFile(rollbackObserver, rollbackSource, { mode: 0o600, flag: "wx" });
   const directProfile = join(stock, "profile-direct");
   const directSettings = await readPrivateJson(join(direct, "settings.json"), settingsMaxBytes);
   // A caller supplies a curated disposable profile, never a live agent home.
@@ -98,7 +101,7 @@ async function provisionProfiles({ stock, direct, selected, stagedModel, project
     await save(join(directProfile, "models.json"), models);
   }
   await save(join(directProfile, "settings.json"), {
-    ...directSettings, extensions: [...(directSettings.extensions ?? []), observer],
+    ...directSettings, extensions: [rollbackObserver, ...(directSettings.extensions ?? [])],
   });
 }
 
@@ -162,7 +165,7 @@ async function provision(root, spec) {
     await save(configuration, { gatewayPort: spec.gatewayPort, prompt: spec.prompt, directPrompt: spec.directPrompt,
       directSelection: spec.directSelection });
     const budget = { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 256, totalTokens: 262144 };
-    await provisionProfiles({ stock, direct: spec.directProfile, selected: spec.directSelection, stagedModel: spec.model,
+    await provisionProfiles({ stock, direct: spec.directProfile, stagedModel: spec.model,
       project: spec.project, role: spec.role, packageRoot, outputTokens: budget.outputTokens });
     const environment = await seedEnvironment({ stock, t3: artifacts.t3, node: artifacts.node, seed, seedProject });
     await rm(seedProject, { recursive: true });
