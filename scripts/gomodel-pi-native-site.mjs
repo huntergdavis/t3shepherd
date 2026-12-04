@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, open, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
@@ -15,6 +16,19 @@ const save = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o6
 const secret = () => randomBytes(32).toString("hex");
 const exact = isDeepStrictEqual;
 const active = row => row.status === "running" && !row.completedAt;
+async function stoppedSettingsFile(path) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await file.stat({ bigint: true });
+    requireSite(before.isFile() && before.size <= 1024n * 1024n);
+    const bytes = await file.readFile();
+    const after = await lstat(path, { bigint: true });
+    requireSite(before.dev === after.dev && before.ino === after.ino &&
+      before.size === after.size && before.ctimeNs === after.ctimeNs);
+    return JSON.parse(bytes);
+  } finally { await file.close(); }
+}
+
 const closedProcess = pid => stat("/proc/" + pid).then(() => false, error => error.code === "ENOENT");
 
 async function portsClosed(origin) {
@@ -168,6 +182,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       denials.push({ target, status: response.status, upstreamAdded: 0, rowsAdded: 0 });
     }
     phase = "routed completion";
+    requireSite(gateway.traffic() === 0);
     await save(join(stagedProfile, "ready.json"), { ...request, baseUrl: shim.piBaseUrl });
     await completed(native, request.runId, "completed");
     const done = await read(join(stagedProfile, "completion.json"));
@@ -178,7 +193,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
 
     phase = "wrong-lane control";
     registry.prepare("DELETE FROM bindings").run();
-    const beforeWrong = observe();
+    const beforeWrong = [...observe(), shimTraffic, gateway.traffic()];
     await turn(native, config.prompt);
     const wrong = await waiting(request.requestId);
     let denied = false;
@@ -188,10 +203,10 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     } catch (error) { denied = /requires one Pilot Pi lane/.test(error.message); }
     requireSite(denied && wrong.runId !== request.runId);
     await completed(native, wrong.runId, "failed");
-    requireSite(exact(observe(), beforeWrong));
+    requireSite(exact([...observe(), shimTraffic, gateway.traffic()], beforeWrong));
     denials.push({ target: "wrong-lane", status: "readiness-refused", upstreamAdded: 0, rowsAdded: 0 });
     await native.stop();
-    requireSite(await closedProcess(native.pid) && await closedProcess(request.pid));
+    requireSite(await closedProcess(native.pid) && await closedProcess(request.pid) && await closedProcess(wrong.pid));
     const wire = gateway.wire();
     const traffic = () => [bridge.requests(), gateway.traffic(), shimTraffic];
 
@@ -220,7 +235,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
         observed.model === directSelection.model.slice(directSelection.model.indexOf("/") + 1));
       await direct.stop();
       requireSite(await closedProcess(direct.pid) && await closedProcess(observed.launch.pid));
-      const stoppedSettings = await read(direct.file);
+      const stoppedSettings = await stoppedSettingsFile(direct.file);
       verifyStoppedPiSettings(baseline, stoppedSettings);
       requireSite(exact(traffic(), before));
       return { completed: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
