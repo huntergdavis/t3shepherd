@@ -25,7 +25,18 @@ flock -w 55 -E 75 "$lane/../review258-259-slot-a.lock" \
     tcpdump -i lo -nn -tt -l -Q in -p -q -s 80 --immediate-mode -Z root "$filter" \
       > "$SCRATCH/gateway-packets.txt" 2> "$SCRATCH/gateway-capture.txt" &
     capture=$!
-    trap "kill -TERM $capture 2>/dev/null || true; wait $capture || true" EXIT
+    # The nested mount sandbox has no permission to signal the capture.
+    # The outer supervisor owns the exact capture child and accepts a
+    # single shutdown marker from the disposable fixture.
+    (
+      while [[ ! -f "$SCRATCH/stop-capture" ]]; do
+        kill -0 "$capture"
+        sleep .05
+      done
+      kill -TERM "$capture"
+    ) &
+    capture_control=$!
+    trap "kill -TERM $capture_control $capture 2>/dev/null || true; wait $capture_control $capture || true" EXIT
     bwrap --die-with-parent --unshare-ipc --ro-bind /usr /usr \
       --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
       --proc /proc --dev /dev --dir /run --dir /etc \
@@ -33,7 +44,7 @@ flock -w 55 -E 75 "$lane/../review258-259-slot-a.lock" \
       --ro-bind "$CHECKOUT" /replay --ro-bind "$UPSTREAM" /stock --bind "$SCRATCH" /scratch \
       --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /scratch --setenv TMPDIR /scratch \
       --setenv PI_FIXTURE_T3 /stock/t3/t3 --setenv PI_FIXTURE_GATEWAY /stock/gomodel \
-      --setenv PI_FIXTURE_GATEWAY_PORT 21120 --setenv PI_FIXTURE_CAPTURE_PID "$capture" \
+      --setenv PI_FIXTURE_GATEWAY_PORT 21120 \
       --setenv PI_FIXTURE_PACKAGE /stock/node_modules/@earendil-works/pi-coding-agent \
       --chdir /replay bash -euc "
         node test/fixtures/prepare-gomodel-pi-stage.mjs

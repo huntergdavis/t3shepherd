@@ -14,9 +14,7 @@ export default async function bindPiReplay(stage) {
   const capture = join(scratch, "gateway-capture.txt");
   let stopping;
   const stopCapture = () => stopping ??= (async () => {
-    const pid = Number(process.env.PI_FIXTURE_CAPTURE_PID);
-    assert.ok(Number.isInteger(pid) && pid > 1);
-    process.kill(pid, "SIGTERM");
+    await writeFile(join(scratch, "stop-capture"), "stop\n", { flag: "wx", mode: 0o600 });
     await until(async () => (await readFile(capture, "utf8")).includes("packets dropped by kernel"), "packet capture exit", 5000);
   })();
   async function exercise() {
