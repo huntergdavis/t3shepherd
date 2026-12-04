@@ -70,8 +70,12 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
     if (scenario?.startsWith("pi-error-")) {
       const error = { type: "invalid_request_error", code: "unsupported_parameter", param: "max_tokens",
         message: "private body " + credential };
+      const media = {
+        "pi-error-json": "application/json", "pi-error-other-json": "application/private+json",
+        "pi-error-html": "text/html", "pi-error-multiple": ["text/html", "application/json"],
+      };
       res.writeHead(scenario === "pi-error-server" ? 500 : 400, {
-        "Content-Type": "application/problem+json; charset=utf-8", "X-Private": credential,
+        "Content-Type": media[scenario] ?? "application/problem+json; charset=utf-8", "X-Private": credential,
       });
       if (scenario === "pi-error-drip") {
         res.write('{"error":');
@@ -79,6 +83,11 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
         res.once("close", () => clearInterval(drip));
         return;
       }
+      if (scenario === "pi-error-json") {
+        return res.end(JSON.stringify({ title: credential, detail: credential, status: 400, [credential]: error }));
+      }
+      if (scenario === "pi-error-other-json") return res.end(JSON.stringify([credential, error]));
+      if (scenario === "pi-error-html" || scenario === "pi-error-multiple") return res.end(credential);
       if (scenario === "pi-error-malformed") return res.end('{"error":' + credential);
       if (scenario === "pi-error-missing-envelope") return res.end("{}");
       if (scenario === "pi-error-null") return res.end('{"error":null}');
@@ -370,7 +379,14 @@ test("Pi reports bounded upstream diagnostics from one synthetic attempt", async
   const { cert, port, calls } = await fixture(t, "127.0.0.1");
   const open = createFixturePiStageEgress({ ca: cert, port, credential, idleMs: 250 }, "mapped");
   const unknownMedia = { fields: "unknown", base: "unknown", syntax: "unknown" };
-  const status4xx = { status: 400, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status" };
+  const statusRefused = { status: 400, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status" };
+  const refused = (subtype, json = "unavailable", error = "unavailable") => ({
+    ...statusRefused, media: { ...statusRefused.media, subtype }, json, error,
+  });
+  const object = keys => ({ shape: "object", keys });
+  const problem = (json, error) => refused("problem-json", json, error);
+  const errorKey = object({ error: true });
+  const unknownError = { type: "unknown", code: "unknown", param: "unknown" };
   for (const [scenario, expected] of [
     ["pi-idle", { status: "unknown", media: unknownMedia, failure: "timeout" }],
     ["pi-reset", { status: "unknown", media: unknownMedia, failure: "transport" }],
@@ -378,20 +394,24 @@ test("Pi reports bounded upstream diagnostics from one synthetic attempt", async
     ["pi-malformed-type", { status: 200, media: { fields: "single", base: "other", syntax: "malformed" }, failure: "media" }],
     ["pi-media", { status: 200, media: { ...unknownMedia, fields: "multiple" }, failure: "media" }],
     ["missing_type", { status: 200, media: { ...unknownMedia, fields: "missing" }, failure: "media" }],
-    ["rate_limit", { ...status4xx, status: 429, error: "unavailable" }],
-    ["pi-error-known", { ...status4xx, error: {
+    ["rate_limit", { ...refused("plain-text"), status: 429 }],
+    ["pi-error-html", refused("html")],
+    ["pi-error-multiple", { ...refused("unavailable"), media: { ...unknownMedia, fields: "multiple", subtype: "unavailable" } }],
+    ["pi-error-json", refused("json", object({ title: true, status: true, detail: true }))],
+    ["pi-error-other-json", refused("other-json", { shape: "array" })],
+    ["pi-error-known", problem(errorKey, {
       type: "invalid_request_error", code: "unsupported_parameter", param: "max_tokens",
-    } }],
-    ["pi-error-unknown", { ...status4xx, error: { type: "unknown", code: "unknown", param: "unknown" } }],
-    ["pi-error-malformed", { ...status4xx, error: "unavailable" }],
-    ["pi-error-missing-envelope", { ...status4xx, error: "unavailable" }],
-    ["pi-error-null", { ...status4xx, error: "unavailable" }],
-    ["pi-error-array", { ...status4xx, error: "unavailable" }],
-    ["pi-error-string", { ...status4xx, error: "unavailable" }],
-    ["pi-error-empty-object", { ...status4xx, error: { type: "unknown", code: "unknown", param: "unknown" } }],
-    ["pi-error-oversized", { ...status4xx, error: "unavailable" }],
-    ["pi-error-drip", { ...status4xx, error: "unavailable" }],
-    ["pi-error-server", { ...status4xx, status: 500 }],
+    })],
+    ["pi-error-unknown", problem(errorKey, unknownError)],
+    ["pi-error-malformed", problem()],
+    ["pi-error-missing-envelope", problem(object({}))],
+    ["pi-error-null", problem(errorKey)],
+    ["pi-error-array", problem(errorKey)],
+    ["pi-error-string", problem(errorKey)],
+    ["pi-error-empty-object", problem(errorKey, unknownError)],
+    ["pi-error-oversized", problem()],
+    ["pi-error-drip", problem()],
+    ["pi-error-server", { ...statusRefused, status: 500 }],
   ]) {
     const original = { model: "approved", stream: true, max_tokens: 8, messages: [], scenario };
     const input = { body: JSON.stringify({ ...original, model: "mapped" }) };
