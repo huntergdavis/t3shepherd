@@ -353,6 +353,8 @@ test("Pi transport withholds provider credential and requires one terminal frame
     connect("POST", chatRoute, { model, stream: true, scenario }, AbortSignal.timeout(5000));
   await assert.rejects(request("pi-clean", "outside"), /unavailable/);
   assert.deepEqual(calls, []);
+  await assert.rejects(connect("POST", "/zen/go/v1/chat/completions", { model: "approved", stream: true }), /unavailable/);
+  assert.deepEqual(calls, []);
   const clean = await request("pi-clean");
   assert.equal(await consume(clean), 'data: {"id":"completion"}\n\ndata: [DONE]\n\n');
   await clean.closed;
@@ -361,7 +363,7 @@ test("Pi transport withholds provider credential and requires one terminal frame
     await assert.rejects(consume(invalid), /unavailable/);
     await invalid.closed;
   }
-  assert.ok(calls.every(call => call.path === piOpencodePath && call.authorization === "Bearer " + credential));
+  assert.ok(calls.every(call => call.path === "/inference/go/v1/chat/completions" && call.authorization === "Bearer " + credential));
 });
 
 test("Pi reports bounded upstream diagnostics from one synthetic attempt", async t => {
