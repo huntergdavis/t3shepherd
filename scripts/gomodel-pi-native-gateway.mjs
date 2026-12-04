@@ -1,0 +1,192 @@
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
+import { once } from "node:events";
+import { mkdir, writeFile } from "node:fs/promises";
+import { createConnection, createServer } from "node:net";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { until } from "./gomodel-pi-native-t3.mjs";
+
+const chat = "/v1/chat/completions";
+const refuse = () => new Error("pi_native_gateway_refused");
+const random = () => randomBytes(32).toString("hex");
+
+const maxFrameBytes = 128 * 1024;
+const maxStreamBytes = 8 * 1024 * 1024;
+
+// Observe the wire without retaining completed frames or altering forwarding.
+export function observePiGatewaySse() {
+  const frame = Buffer.alloc(maxFrameBytes);
+  const decode = new TextDecoder("utf-8", { fatal: true });
+  let used = 0, lineStart = 0, total = 0, completionId, tokens;
+  let text = false, doneFrames = 0;
+
+  function observeFrame() {
+    const data = decode.decode(frame.subarray(0, used)).split(/\r?\n/)
+      .filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n").trimEnd();
+    if (!data) return;
+    if (doneFrames) throw refuse();
+    if (data === "[DONE]") { doneFrames++; return; }
+    const value = JSON.parse(data);
+    if (typeof value.id === "string") {
+      if (!value.id.length || value.id.length > 512 || (completionId && value.id !== completionId)) throw refuse();
+      completionId = value.id;
+    }
+    if (value.choices?.some(choice => choice.delta?.content)) text = true;
+    if (value.usage) {
+      const values = [value.usage.prompt_tokens, value.usage.completion_tokens, value.usage.total_tokens];
+      if (!values.every(count => Number.isSafeInteger(count) && count >= 0)) throw refuse();
+      tokens = values;
+    }
+  }
+
+  return {
+    write(chunk) {
+      total += chunk.length;
+      if (total > maxStreamBytes) throw refuse();
+      for (const byte of chunk) {
+        if (used === frame.length) throw refuse();
+        frame[used++] = byte;
+        if (byte !== 10) continue;
+        const lineLength = used - lineStart - (used >= 2 && frame[used - 2] === 13 ? 2 : 1);
+        if (lineLength === 0) {
+          observeFrame();
+          used = 0;
+        }
+        lineStart = used;
+      }
+    },
+    finish() {
+      if (used || !completionId || doneFrames !== 1 || !text || !tokens) throw refuse();
+      return { completionId, tokens, text, doneFrames };
+    },
+  };
+}
+
+export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) {
+  const dir = join(work, "gateway");
+  await mkdir(dir, { mode: 0o700 });
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  if (port === gatewayPort) throw refuse();
+  const dbFile = join(dir, "usage.sqlite");
+  const master = random();
+  const { lane } = plan;
+  await writeFile(join(dir, "config.yaml"), JSON.stringify({
+    server: { port: String(port), auth_verify_enabled: true, master_key: master,
+      user_path_header: "X-GoModel-User-Path", realtime_enabled: false, enable_passthrough_routes: false },
+    offline: true,
+    resilience: { retry: { max_retries: 0 }, circuit_breaker: { enabled: false } },
+    storage: { type: "sqlite", sqlite: { path: dbFile } },
+    usage: { enabled: true, flush_interval: 1 },
+    logging: { enabled: false, log_headers: false, log_bodies: false },
+    tagging: { headers: [{ header: "X-GoModel-Labels", delimiter: ",", do_not_pass: true }] },
+    providers: { [lane.mappedProvider]: { type: "openai", base_url: bridge.origin + "/v1", api_key: bridge.key,
+      models: [lane.mappedModel], models_mode: "allowlist" } },
+    virtual_models: [{ source: lane.model, target: lane.mappedProvider + "/" + lane.mappedModel }],
+  }), { mode: 0o600, flag: "wx" });
+  const child = spawn(plan.artifacts.gateway, [], { cwd: dir, stdio: "ignore",
+    env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, GOMODEL_OFFLINE: "true" } });
+  const exited = once(child, "close");
+  void exited.catch(() => {});
+  const sockets = new Set();
+  let packets = 0;
+  const proxy = createServer(socket => {
+    packets++;
+    const remote = createConnection(port, "127.0.0.1");
+    for (const connection of [socket, remote]) {
+      sockets.add(connection);
+      connection.once("close", () => { sockets.delete(connection); socket.destroy(); remote.destroy(); });
+      connection.on("error", () => { socket.destroy(); remote.destroy(); });
+    }
+    socket.on("data", () => { packets++; });
+    socket.pipe(remote).pipe(socket);
+  });
+
+  let stopping, observation;
+  const origin = "http://127.0.0.1:" + gatewayPort;
+  function watch({ request, response }) {
+    if (request.getHeader("host") !== new URL(origin).host || request.path !== chat) return;
+    if (observation) { observation.duplicate = true; return; }
+    const captured = observation = { status: response.statusCode };
+    let observer = observePiGatewaySse();
+    response.on("data", chunk => {
+      try { observer?.write(chunk); }
+      catch { observer = undefined; }
+    });
+    response.on("end", () => {
+      try {
+        if (!observer || !response.complete ||
+            response.headers["content-type"]?.split(";", 1)[0] !== "text/event-stream") throw refuse();
+        Object.assign(captured, observer.finish(), { cleanEof: true });
+      } catch { captured.cleanEof = false; }
+      finally { observer = undefined; }
+    });
+    response.once("close", () => { observer = undefined; });
+  }
+  const channel = "http.client.response.finish";
+  function stop() {
+    return stopping ??= (async () => {
+      unsubscribe(channel, watch);
+      if (proxy.listening) {
+        const closed = once(proxy, "close");
+        proxy.close();
+        for (const socket of sockets) socket.destroy();
+        await closed;
+      }
+      const forced = setTimeout(() => child.kill("SIGKILL"), 5000);
+      try {
+        const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
+        const [code, signal] = await exited;
+        if (!signalled || code !== 0 || signal) throw refuse();
+      } finally { clearTimeout(forced); }
+    })();
+  }
+  const request = (path, body) => fetch("http://127.0.0.1:" + port + path, {
+    method: body ? "POST" : "GET", headers: { authorization: "Bearer " + master, "content-type": "application/json" },
+    ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(4000),
+  });
+  try {
+    await until(async () => {
+      if (child.exitCode !== null || child.signalCode !== null) throw refuse();
+      const response = await request("/v1/auth/verify").catch(() => undefined);
+      return response?.ok && (await response.json()).method === "master_key";
+    }, "GoModel startup");
+    const response = await request("/admin/auth-keys", {
+      name: "pi-stage", allowed_models: [lane.model], passthrough_access: false, dashboard_access: false,
+    });
+    const receipt = await response.json();
+    if (response.status !== 201 || receipt.allowed_models?.length !== 1 ||
+        receipt.allowed_models[0] !== lane.model || receipt.passthrough_access || receipt.dashboard_access ||
+        receipt.user_path || typeof receipt.value !== "string") throw refuse();
+    proxy.listen(gatewayPort, "127.0.0.1");
+    await once(proxy, "listening");
+    subscribe(channel, watch);
+    return {
+      origin, key: receipt.value, pid: child.pid, stop,
+      traffic: () => packets,
+      wire() {
+        if (!observation?.cleanEof || observation.duplicate) throw refuse();
+        return { ...observation, alias: lane.model, textBeforeCompletion: true, catalogCalls: 0, upstreamAttempts: 1 };
+      },
+      rows() {
+        const db = new DatabaseSync(dbFile, { readOnly: true });
+        try {
+          return db.prepare("SELECT * FROM usage").all().map(row => {
+            const labels = JSON.parse(row.labels).sort();
+            if (JSON.stringify(labels) !== JSON.stringify(["project:" + lane.project, "provider:pi", "role:" + lane.role])) throw refuse();
+            return { scope: row.user_path, provider: row.provider_name, model: row.model, endpoint: row.endpoint,
+              gatewayRequestId: row.request_id, completionId: row.provider_id,
+              tokens: [row.input_tokens, row.output_tokens, row.total_tokens] };
+          });
+        } finally { db.close(); }
+      },
+    };
+  } catch (error) {
+    await stop().catch(() => {});
+    throw error;
+  }
+}

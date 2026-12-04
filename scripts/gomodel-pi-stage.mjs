@@ -7,6 +7,10 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
+import { createPiStageEgress, validatePiStageTarget } from "../lib/gomodel-egress-relay.mjs";
+import { createPiRuntime } from "./gomodel-pi-runtime.mjs";
+import { readClaudeCredential } from "./gomodel-claude-runtime.mjs";
+import { piStageMounts, validatePiCustody } from "./gomodel-pi-stage-mounts.mjs";
 import { runPiStage } from "../lib/gomodel-pi-stage.mjs";
 
 const exec = promisify(execFile);
@@ -19,17 +23,41 @@ async function main(args, signal) {
       ![approvalId, epoch].every(value => /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value)) ||
       !/^[1-9][0-9]*$/.test(pushCi) || root !== await realpath(root) ||
       process.platform !== "linux" || process.env.T3SHEPHERD_BYPASS_GOMODEL === "1" ||
-      Object.keys(networkInterfaces()).join() !== "lo") throw refuse();
+      root === "/") throw refuse();
   const git = async (...args) => (await exec("/usr/bin/git", ["--no-optional-locks", "-C", checkout,
     "-c", "core.fsmonitor=false", ...args], { env: { PATH: "/usr/bin:/bin" }, timeout: 10_000 })).stdout.trimEnd();
   const [rootPath, revision, tree] = (await git("rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}")).split("\n");
   if (rootPath !== await realpath(checkout) || await git("status", "--porcelain=v1", "--untracked-files=all")) throw refuse();
+  await validatePiCustody(root, checkout);
   const runPath = join(root, "run-" + epoch);
   const plan = await readAcknowledgement(join(runPath, "launch.json"));
   return runPiStage({
     root, runPath, approvalId, epoch, pins: plan?.pins, operator: userInfo().username,
     uid: process.getuid(), host: hostname(), release: { revision, tree, pushCi },
     adapterPath: join(root, "site-binding.mjs"), signal,
+    validateSite(approved) {
+      if (approved.transport === undefined) {
+        if (Object.keys(networkInterfaces()).join() !== "lo") throw refuse();
+        return;
+      }
+      const transport = approved.transport;
+      if (!transport || approved.lane.mappedProvider !== "opencode-go" ||
+          typeof transport.credential !== "string" ||
+          Object.keys(transport).length !== 3) throw refuse();
+      validatePiStageTarget({ ...transport, model: approved.lane.mappedModel });
+    },
+    async loadAdapter(bytes, approved) {
+      if (approved.transport === undefined) {
+        return (await import("data:text/javascript;base64," + bytes.toString("base64"))).default;
+      }
+      return createPiRuntime(bytes, {
+        mounts: plan => piStageMounts({ plan, runPath }),
+        async openUpstream(plan) {
+          const credential = await readClaudeCredential(runPath, approved.transport.credential);
+          return createPiStageEgress(credential, { ...approved.transport, model: plan.lane.mappedModel });
+        },
+      });
+    },
   });
 }
 
