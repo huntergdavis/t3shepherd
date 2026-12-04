@@ -58,6 +58,8 @@ async function fixture(t, edit = () => {}) {
           const { signal } = new AbortController();
           for (const body of [
             request({ model: plan.lane.model, stream: true, max_tokens: 17 }),
+            request({ model: plan.lane.model, stream: true }),
+            request({ model: plan.lane.model, stream: true, max_tokens: 8, max_completion_tokens: 8 }),
             request({ model: "outside", stream: true, max_tokens: 16 }),
             request({ model: plan.lane.model, stream: true, max_tokens: 16, extra: "x".repeat(128) }),
           ]) if (await admit(body, observe, signal)) permits++;

@@ -281,7 +281,7 @@ export async function runPiReplay(t, stage) {
   assert.deepEqual(calls, []);
   let admittedAttempt;
   const shim = await bind(stage && (async (body, signal) => {
-    const { model, stream, max_tokens: maxTokens } = JSON.parse(body);
+    const { model, stream, max_tokens: maxTokens, max_completion_tokens: maxCompletionTokens } = JSON.parse(body);
     const result = await stage.admit(body, async () => {
       const snapshot = await t3.rpc("orchestration.getThreadProjection", { threadId });
       const running = snapshot.runs.filter(row => row.status === "running" && !row.completedAt);
@@ -299,7 +299,7 @@ export async function runPiReplay(t, stage) {
       }, requestId: request.requestId, runId: request.runId, attemptId: admittedAttempt,
       ready: readyAtIngress(), baseUrl: receipt.baseUrl, processes: { t3: t3.pid, node: request.pid, pi: piBinary, gateway: gateway.pid } };
     }, signal);
-    await publish(join(TMPDIR, "admission-observed.json"), { model, stream, maxTokens, result, admittedAttempt });
+    await publish(join(TMPDIR, "admission-observed.json"), { model, stream, maxTokens, maxCompletionTokens, result, admittedAttempt });
     return result;
   }));
 
