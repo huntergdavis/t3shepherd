@@ -33,7 +33,7 @@ try {
     await mkdir(path, { mode: 0o700 });
   }
   for (const entry of ["t3", "node_modules", "gomodel"]) {
-    execFileSync("/usr/bin/cp", ["-aL", "--reflink=auto", join(upstream, entry), join(stock, entry)]);
+    execFileSync("/usr/bin/cp", ["-alL", join(upstream, entry), join(stock, entry)]);
   }
   const packageRoot = join(stock, "node_modules/@earendil-works/pi-coding-agent");
   const pkg = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));

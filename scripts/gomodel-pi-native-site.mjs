@@ -190,6 +190,11 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     requireSite(attemptId && exact(done.request, request) && exact(first.request, request) &&
       first.completionId === done.completionId && first.observedAt < done.observedAt);
     await closeAdmission();
+    await until(() => {
+      const rows = gateway.rows();
+      requireSite(rows.length <= 1);
+      return rows.length === 1;
+    }, "GoModel flushed usage row");
 
     phase = "wrong-lane control";
     registry.prepare("DELETE FROM bindings").run();
