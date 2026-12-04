@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import test from "node:test";
-import { createSyntheticTypedDecisionWorkflow } from "../lib/decision-source.mjs";
+import { createModelTierAdviceWorkflow, createSyntheticTypedDecisionWorkflow } from "../lib/decision-source.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 
 const answer = {
@@ -27,7 +27,7 @@ function certificate(dir, name) {
   return { key: readFileSync(key), cert: readFileSync(cert) };
 }
 
-async function fixture(t) {
+async function fixture(t, reply) {
   const dir = mkdtempSync(join(tmpdir(), "typed-source-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const tls = certificate(dir, "fixture-upstream.invalid");
@@ -47,6 +47,7 @@ async function fixture(t) {
       return;
     }
     res.writeHead(200, { "Content-Type": "application/json" });
+    if (reply) return res.end(reply(payload));
     switch (payload.state) {
       case "missing": return res.end(body({ ...answer, probabilities: { queue_a: 0.75, queue_b: 0.25 } }));
       case "extra": return res.end(body({ ...answer, probabilities: { ...answer.probabilities, extra: 0 } }));
@@ -138,4 +139,98 @@ test("router deadline aborts a partial authenticated source body", async t => {
   assert.equal(result.reason, "timeout");
   assert.equal(calls.length, 1);
   await Promise.all([...sockets].map(socket => once(socket, "close", { signal: AbortSignal.timeout(2_000) })));
+});
+
+const project = {
+  environmentId: "fixture-environment", projectId: "fixture-project", projectSlug: "t3shepherd",
+};
+const task = {
+  projectSlug: "t3shepherd", role: "writer", taskCategory: "fix", changedFileCount: 2,
+  diffLines: 28, hasSecurityOrAuthTouch: false, priorHoldCount: 0,
+};
+const tierAnswer = {
+  type: "choice", choice: "fast", confidence: 0.8,
+  probabilities: { fast: 0.8, standard: 0.15, deep: 0.05 },
+};
+const tierBody = tier => JSON.stringify({ answers: { tier } });
+
+test("model-tier registration authenticates the raw fixture reply and maps each local action", async t => {
+  const choices = ["fast", "standard", "deep"];
+  const { config, calls } = await fixture(t, ({ state }) => {
+    const choice = choices[JSON.parse(state).priorHoldCount];
+    return tierBody({
+      ...tierAnswer, choice, probabilities: Object.fromEntries(choices.map(key => [key, Number(key === choice)])),
+    });
+  });
+  const workflow = createModelTierAdviceWorkflow({ ...project, ...config });
+  assert.deepEqual(workflow.scope, {
+    environmentId: project.environmentId, projectId: project.projectId, workflow: "model-tier-advice/v1",
+  });
+  const defaultAdvice = Object.freeze({ action: "existing-default", effort: "medium" });
+  for (const [priorHoldCount, effort] of ["low", "medium", "high"].entries()) {
+    const input = { ...task, priorHoldCount };
+    assert.deepEqual(await workflow.route(workflow.scope, input, defaultAdvice), {
+      action: "tier." + choices[priorHoldCount], effort,
+    });
+    const { method, path, payload, authenticated } = calls.at(-1);
+    assert.deepEqual({ method, path, authenticated }, { method: "POST", path: "/zen/go/v1/systemone", authenticated: true });
+    assert.deepEqual(Object.keys(payload).sort(), ["model", "questions", "state"]);
+    assert.equal(payload.model, "gpt-6-luna-decision");
+    assert.deepEqual(JSON.parse(payload.state), input);
+    assert.deepEqual(Object.keys(payload.questions), ["tier"]);
+    assert.deepEqual(Object.keys(payload.questions.tier.criteria), choices);
+  }
+});
+
+test("scope mismatches and fields outside the model-tier allowlist never reach the source", async t => {
+  const { config, calls } = await fixture(t, () => tierBody(tierAnswer));
+  const workflow = createModelTierAdviceWorkflow({ ...project, ...config });
+  const defaultAdvice = Object.freeze({ action: "existing-default" });
+  for (const key of Object.keys(workflow.scope)) {
+    assert.equal(await workflow.route({ ...workflow.scope, [key]: "other" }, task, defaultAdvice), defaultAdvice);
+  }
+  let getterInvoked = false;
+  for (const input of [
+    { ...task, projectSlug: "other" },
+    { ...task, role: "vp" },
+    { ...task, taskCategory: "deploy" },
+    { ...task, changedFileCount: -1 },
+    { ...task, diffLines: 2.5 },
+    { ...task, priorHoldCount: Number.MAX_SAFE_INTEGER + 1 },
+    { ...task, hasSecurityOrAuthTouch: 0 },
+    { ...task, paths: ["docs/file.md"] },
+    { ...task, [Symbol("hidden")]: true },
+    { ...task, get role() { getterInvoked = true; return "writer"; } },
+    Object.create(task),
+  ]) {
+    assert.equal(await workflow.route(workflow.scope, input, defaultAdvice), defaultAdvice);
+  }
+  assert.equal(getterInvoked, false);
+  assert.deepEqual(calls, []);
+});
+
+test("model-tier advice returns the caller default for unverified or unavailable proof", async t => {
+  const { confidence, ...missingConfidence } = tierAnswer;
+  const replies = [
+    tierBody(missingConfidence),
+    tierBody({ ...tierAnswer, confidence: 0 }),
+    tierBody({ ...tierAnswer, confidence: 0.79 }),
+    tierBody({ ...tierAnswer, probabilities: { fast: 0.8, standard: 0.2 } }),
+    tierBody({ ...tierAnswer, probabilities: { ...tierAnswer.probabilities, unregistered: 0 } }),
+    tierBody(tierAnswer).replace('"fast":0.8', '"fast":0.1,"f\\u0061st":0.8'),
+    JSON.stringify({ answers: [{ name: "tier", ...tierAnswer }] }),
+    tierBody({ ...tierAnswer, choice: "tier.unregistered" }),
+    tierBody({ type: "refusal" }),
+  ];
+  const { config, calls, dir } = await fixture(t, ({ state }) => replies[JSON.parse(state).priorHoldCount]);
+  const workflow = createModelTierAdviceWorkflow({ ...project, ...config });
+  const defaultAdvice = Object.freeze({ action: "existing-default" });
+  for (const priorHoldCount of replies.keys()) {
+    assert.equal(await workflow.route(workflow.scope, { ...task, priorHoldCount }, defaultAdvice), defaultAdvice);
+  }
+  const untrusted = createModelTierAdviceWorkflow({
+    ...project, ...config, ca: certificate(dir, "fixture-upstream.invalid").cert,
+  });
+  assert.equal(await untrusted.route(untrusted.scope, task, defaultAdvice), defaultAdvice);
+  assert.equal(calls.length, replies.length);
 });
