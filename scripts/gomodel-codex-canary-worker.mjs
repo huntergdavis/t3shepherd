@@ -19,7 +19,7 @@ const origin = "http://127.0.0.1:18080";
 const synthetic = () => randomBytes(32).toString("hex");
 const httpOutcomes = { 200: "http_200", 403: "http_403", 502: "http_502" };
 
-async function run(state, binary) {
+async function run(state) {
   if (process.pid !== 1 || !process.connected) throw canaryRefused();
   const ip = (...args) => execFileSync("/usr/bin/ip", args, { encoding: "utf8", timeout: 2000 });
   const links = JSON.parse(ip("-j", "link", "show"));
@@ -93,7 +93,8 @@ async function run(state, binary) {
       usage: { enabled: true, flush_interval: 1 },
       providers: { [canary.provider]: codexFixtureProvider(base, canary.model) },
     }), { flag: "wx", mode: 0o600 });
-    backend = spawn(binary, [], { cwd: state, stdio: "ignore", env: {
+    // Give GoModel the executable the supervisor verified, inherited on fd 4.
+    backend = spawn("/proc/self/fd/3", [], { cwd: state, stdio: ["ignore", "ignore", "ignore", 4], env: {
       PATH: "/usr/bin:/bin", HOME: state, TMPDIR: state, GOMODEL_OFFLINE: "true",
       GOMODEL_MASTER_KEY: master, CHATGPT_API_KEY: placeholder, GOMODEL_ENCRYPTION_KEY: synthetic(),
     } });
@@ -135,8 +136,8 @@ async function run(state, binary) {
 
 process.umask(0o077);
 try {
-  if (process.argv.length !== 4) throw canaryRefused();
-  await run(...process.argv.slice(2));
+  if (process.argv.length !== 2) throw canaryRefused();
+  await run(process.cwd());
 } catch {
   process.exitCode = 1;
 } finally {

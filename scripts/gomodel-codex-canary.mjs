@@ -1,11 +1,10 @@
 #!/usr/bin/env node
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { createReadStream } from "node:fs";
-import { mkdir, readlink, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readlink, realpath, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { hostname, userInfo } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, join } from "node:path";
 import { addAbortSignal } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as pause } from "node:timers/promises";
@@ -14,8 +13,9 @@ import {
   canaryRefused, canaryRequest, codexCanary as canary, codexCanaryProfile, matchesCanaryTurn,
   observeCanaryStream, readCanaryUsage,
 } from "../lib/gomodel-codex-canary.mjs";
+import { confirmedCanaryApply, withCodexCanaryLaunch } from "../lib/gomodel-codex-canary-launch.mjs";
 import { createCodexCanaryRelaySlot } from "../lib/gomodel-codex-relay-slot.mjs";
-import { chatgptCodexOrigin, codexResponsesPath } from "../lib/gomodel-egress-relay.mjs";
+import { chatgptCodexOrigin, chatgptCodexTrust, codexResponsesPath } from "../lib/gomodel-egress-relay.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { readFixtureJson, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
 
@@ -33,14 +33,22 @@ const contentTypeSyntaxOutcomes = ["valid", "malformed"];
 const firstFrameOutcomes = ["accepted", "missing", "refused"];
 const adapterOutcomes = ["http_200", "http_403", "http_502", "transport_close"];
 
-async function verifyInputs(binary, state) {
-  if (!isAbsolute(binary) || !isAbsolute(state) || await realpath(state) !== state) throw canaryRefused();
-  const info = await stat(state);
-  if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o7777) !== 0o700 ||
-      !(await stat(binary)).isFile()) throw canaryRefused();
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(binary)) hash.update(chunk);
-  if (hash.digest("hex") !== binarySha) throw canaryRefused();
+async function verifyInputs(args) {
+  const [mode, approvalId, runPath] = args;
+  const owner = userInfo();
+  if (args.length !== 3 || mode !== "--accepted-relay-only" || owner.username !== "hunter" ||
+      owner.uid === 0 || hostname() !== "cell" || process.env.T3SHEPHERD_BYPASS_GOMODEL === "1") {
+    throw canaryRefused();
+  }
+  return {
+    approvalId, runPath, operator: owner.username, host: "cell", goModelSha: binarySha,
+    root: join(owner.homedir, "workspace", "t3shepherd-scratch", "vp199-launches"),
+    checkout: dirname(dirname(worker)),
+    destination: {
+      name: canary.provider, model: canary.model, origin: chatgptCodexOrigin, path: codexResponsesPath,
+      trustSha256: createHash("sha256").update(chatgptCodexTrust).digest("hex"),
+    },
+  };
 }
 
 function hasBearer(req, key) {
@@ -55,14 +63,12 @@ function status(res, code) {
   else res.destroy();
 }
 
-// The CLI supplies the fixed TLS relay. Tests inject an isolated loopback slot.
-export async function runCodexCanary({
-  state, binary, authFile, deadline, signal, onReady = () => {}, openSlot = createCodexCanaryRelaySlot,
-}) {
+// The CLI supplies a claimed launch and the fixed TLS relay. Tests supply a loopback slot.
+export async function runCodexCanary({ launch, signal, onReady = () => {}, openSlot }) {
   const receipt = {
     event: "codex-canary", result: "startup_failed", destination,
     model: canary.selectedModel, scope: canary.userPath, epoch: null, appliedAt: null,
-    isolatedWorker: false, placeholderOnly: false, admitted: 0, attempts: 0, tls: false, upstreamStatus: null,
+    isolatedWorker: false, placeholderOnly: false, admitted: 0, attempts: 0, retries: 0, tls: false, upstreamStatus: null,
     upstreamContentTypeFields: "not_checked", upstreamContentTypeBase: "not_checked",
     upstreamContentTypeSyntax: "not_checked",
     upstreamMedia: "not_checked", upstreamFirstFrame: "not_checked", adapterOutcome: "not_observed",
@@ -71,7 +77,11 @@ export async function runCodexCanary({
     responseUsage: null, nativeUsage: null, workerExit: "not_started", slotClosed: false, ingressRevoked: null,
   };
   const shutdown = new AbortController();
-  let lifetime, slot, child, server, ready = false, forwarding = false, relayDrained, keyWritten = false;
+  const { state, goModelFd, deadline, launchEpoch } = launch;
+  receipt.launchEpoch = launchEpoch;
+  receipt.deadline = new Date(deadline).toISOString();
+  let lifetime, slot, child, server, relayDrained;
+  let ready = false, forwarding = false, keyWritten = false, applyConfirmed = false;
   const done = Promise.withResolvers();
   const gatewayDir = join(state, "gateway");
   const profileDir = join(state, "codex-home");
@@ -79,21 +89,36 @@ export async function runCodexCanary({
   const scopedKey = randomBytes(32).toString("hex");
   const bearer = Buffer.from("Bearer " + scopedKey);
 
+  function windowOpen() {
+    if (launch.timeWithinWindow() === null) shutdown.abort();
+    return !lifetime.aborted;
+  }
+
+  async function bindingMatches() {
+    try {
+      await launch.checkBinding();
+      return true;
+    } catch {
+      shutdown.abort();
+      return false;
+    }
+  }
+
   try {
-    const remaining = deadline - Date.now();
-    if (!Number.isSafeInteger(remaining) || remaining <= 0 || remaining > 86_400_000) throw canaryRefused();
+    const now = launch.timeWithinWindow();
+    if (now === null) throw canaryRefused();
     lifetime = AbortSignal.any([
-      shutdown.signal, AbortSignal.timeout(remaining), ...(signal ? [signal] : []),
+      shutdown.signal, AbortSignal.timeout(deadline - now), ...(signal ? [signal] : []),
     ]);
-    await verifyInputs(binary, state);
     await mkdir(gatewayDir, { mode: 0o700 });
-    child = startQualification(["--fork", process.execPath, worker, gatewayDir, binary], {
-      env, stdio: ["ignore", "ignore", "ignore", "ipc"],
+    if (!await bindingMatches() || !windowOpen()) throw canaryRefused();
+    child = startQualification(["--fork", process.execPath, worker], {
+      cwd: gatewayDir, env, stdio: ["ignore", "ignore", "ignore", "ipc", goModelFd],
     });
     const exited = once(child, "exit");
     const peer = createQualificationPeer(child, () => ({ status: 403 }), async (op, body, requestSignal) => {
-      if (op !== "codex-upstream" || !ready || Date.now() >= deadline || receipt.admitted !== 1 || forwarding ||
-          !matchesCanaryTurn(body)) throw canaryRefused();
+      if (op !== "codex-upstream" || !matchesCanaryTurn(body) || !await bindingMatches() ||
+          !ready || !windowOpen() || receipt.admitted !== 1 || forwarding) throw canaryRefused();
       const request = AbortSignal.any([requestSignal, lifetime, AbortSignal.timeout(30_000)]);
       request.throwIfAborted();
       forwarding = true;
@@ -121,26 +146,28 @@ export async function runCodexCanary({
     await mkdir(profileDir, { mode: 0o700 });
     const relayDir = join(state, "relay");
     await mkdir(relayDir, { mode: 0o700 });
-    lifetime.throwIfAborted();
+    if (!await bindingMatches() || !windowOpen()) throw canaryRefused();
+    const relay = randomUUID();
     slot = await openSlot({
       config: { name: canary.provider, model: canary.model }, acknowledgementDir: relayDir,
-      relay: randomUUID(), state: randomUUID(), authFile,
+      relay, state: launchEpoch, authFile: launch.scope.protectedReference,
     });
-    receipt.epoch = slot.scope.epoch;
-    lifetime.throwIfAborted();
+    if (!windowOpen()) throw canaryRefused();
     receipt.result = "apply_unconfirmed";
     const applied = await slot.sync();
     if (!["ok", "expiring_soon"].includes(applied.status) || !applied.lastSyncedAt) {
       receipt.result = "apply_refused";
       throw canaryRefused();
     }
-    receipt.appliedAt = applied.lastSyncedAt;
+    const confirmation = await confirmedCanaryApply({ launch, relayDir, relay, slotScope: slot.scope, applied });
+    Object.assign(receipt, confirmation);
+    applyConfirmed = true;
     receipt.result = "startup_failed";
     receipt.placeholderOnly = await peer.call("placeholder-only") === true;
     if (!receipt.placeholderOnly) throw canaryRefused();
 
     async function respond(req, res) {
-      if (!ready || lifetime.aborted || Date.now() >= deadline) return status(res, 503);
+      if (!ready || !windowOpen()) return status(res, 503);
       if (req.method !== "POST" || req.url !== canary.route || req.headers.upgrade) return status(res, 404);
       if (!hasBearer(req, bearer)) return status(res, 403);
       if (receipt.admitted !== 0) return status(res, 409);
@@ -157,7 +184,7 @@ export async function runCodexCanary({
       } catch { return status(res, 400); }
       if (!matchesCanaryTurn(body)) return status(res, 400);
       // Body reads can overlap. Recheck and spend the admission synchronously before IPC.
-      if (!ready || lifetime.aborted || Date.now() >= deadline || disconnected.signal.aborted) return status(res, 503);
+      if (!await bindingMatches() || !ready || !windowOpen() || disconnected.signal.aborted) return status(res, 503);
       if (receipt.admitted !== 0) return status(res, 409);
       receipt.admitted++;
       const begun = performance.now();
@@ -185,10 +212,10 @@ export async function runCodexCanary({
     await writeFile(join(profileDir, "config.toml"), codexCanaryProfile(port), privateFile);
     await writeFile(ingressFile, scopedKey + "\n", privateFile);
     keyWritten = true;
-    lifetime.throwIfAborted();
+    if (!await bindingMatches() || !windowOpen()) throw canaryRefused();
     ready = true;
     const stopped = new Promise(resolve => lifetime.addEventListener("abort", () => resolve("stopped"), { once: true }));
-    onReady({ ...receipt, event: "codex-canary-ready", result: "ready", port, deadline: new Date(deadline).toISOString() });
+    onReady({ ...receipt, event: "codex-canary-ready", result: "ready", port });
     receipt.result = await Promise.race([done.promise, exited.then(() => "worker_lost"), stopped]);
     ready = false;
     if (receipt.admitted !== 0 && child.connected && !lifetime.aborted) {
@@ -206,7 +233,7 @@ export async function runCodexCanary({
           !receipt.cleanEof) receipt.result = "stream_unconfirmed";
     }
   } catch {
-    if (lifetime?.aborted) receipt.result = "stopped";
+    if (lifetime?.aborted || launch.timeWithinWindow() === null) receipt.result = "stopped";
   } finally {
     ready = false;
     shutdown.abort();
@@ -222,7 +249,7 @@ export async function runCodexCanary({
         receipt.workerExit = !forced && child.exitCode === 0 ? "clean" : "confirmed_nongraceful";
       } catch { receipt.workerExit = "unconfirmed"; }
     }
-    if (slot && receipt.workerExit === "clean") {
+    if (slot && applyConfirmed && receipt.workerExit === "clean") {
       try {
         const drained = await Promise.race([
           Promise.resolve(relayDrained).then(() => true), pause(2000, false, { ref: false }),
@@ -247,23 +274,14 @@ export async function runCodexCanary({
 }
 
 async function main() {
-  const [mode, binary, protectedAuth] = process.argv.slice(2);
-  const owner = userInfo();
-  const deadline = Date.parse(canary.deadline);
-  if (process.argv.length !== 5 || mode !== "--accepted-relay-only" || owner.username !== "hunter" ||
-      owner.uid === 0 || hostname() !== "cell" || Date.now() >= deadline ||
-      process.env.T3SHEPHERD_BYPASS_GOMODEL === "1" || !isAbsolute(binary) || !isAbsolute(protectedAuth)) {
-    throw canaryRefused();
-  }
+  const inputs = await verifyInputs(process.argv.slice(2));
   process.umask(0o077);
-  // This authorization has one persistent run directory. A launch, even a failed
-  // one, consumes it. Keep it whole through reconciliation and rollback.
-  const state = join(owner.homedir, "workspace", "t3shepherd-scratch", "vp199-canary-20261203");
-  await mkdir(state, { mode: 0o700 });
   const stop = new AbortController();
   for (const name of ["SIGINT", "SIGTERM"]) process.once(name, () => stop.abort());
-  const receipt = await runCodexCanary({ state, binary, authFile: protectedAuth, deadline,
-    signal: stop.signal, onReady: value => console.log(JSON.stringify(value)) });
+  const receipt = await withCodexCanaryLaunch(inputs, launch => runCodexCanary({
+    launch, signal: stop.signal, openSlot: createCodexCanaryRelaySlot,
+    onReady: value => console.log(JSON.stringify(value)),
+  }));
   console.log(JSON.stringify(receipt));
   if (receipt.result !== "pass") process.exitCode = 1;
 }

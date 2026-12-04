@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { createFixtureCodexEgress } from "../lib/gomodel-egress-relay.mjs";
 import { canaryRequest, codexCanary as canary, observeCanaryStream } from "../lib/gomodel-codex-canary.mjs";
+import { withCodexCanaryLaunch } from "../lib/gomodel-codex-canary-launch.mjs";
 import {
   createCodexCanaryRelaySlot, createFixtureCodexRelaySlot, relayAcknowledgementFilename,
 } from "../lib/gomodel-codex-relay-slot.mjs";
@@ -20,6 +21,7 @@ import { createFixtureCodexRelaySync, statusFilename } from "../lib/gomodel-code
 import { codexFixture, codexFixtureBearer as bearer, codexFixtureEvents } from "../scripts/gomodel-codex-qualification-fixture.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import { runCodexCanary } from "../scripts/gomodel-codex-canary.mjs";
+import { prepareCanaryLaunch, sha256 } from "./fixtures/gomodel-codex-canary-launch.mjs";
 import {
   openLoopback, qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
 } from "../scripts/gomodel-qualification-runtime.mjs";
@@ -505,6 +507,22 @@ test("canary receipt rejects missing, duplicate or premature terminals and valid
   }
 });
 
+async function boundCanaryFixture({ root, authFile, port, ca, signal, onReady }) {
+  const { inputs, runPath } = await prepareCanaryLaunch(root, {
+    binary, authFile, deadline: Date.now() + 25_000,
+    destination: { name: canary.provider, model: canary.model, origin: "https://" + hostname + ":" + port,
+      path: wirePath, trustSha256: sha256(ca) },
+  });
+  const run = withCodexCanaryLaunch(inputs, launch => runCodexCanary({
+    launch, signal, onReady,
+    openSlot: opts => createFixtureCodexRelaySlot({
+      ...opts, port, ca, idleMs: 4500,
+      monitor: { authFile, statusDir: opts.acknowledgementDir, protectedSource: true },
+    }),
+  }));
+  return { run, runPath };
+}
+
 test("isolated canary admits only one sanitized Codex POST, streams through pinned GoModel and reconciles usage",
   { skip: !binary, timeout: 35_000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), "codex-canary-"));
@@ -525,12 +543,9 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         res.end(complete);
       });
       const ready = Promise.withResolvers(), abort = new AbortController();
-      const run = runCodexCanary({
-        state: dir, binary, authFile, deadline: Date.now() + 25_000, signal: abort.signal, onReady: ready.resolve,
-        openSlot: opts => createFixtureCodexRelaySlot({
-          ...opts, port: upstream.address().port, ca: tls.cert, idleMs: 4500,
-          monitor: { authFile, statusDir: opts.acknowledgementDir, protectedSource: true },
-        }),
+      const { run, runPath } = await boundCanaryFixture({
+        root: dir, authFile, port: upstream.address().port, ca: tls.cert,
+        signal: abort.signal, onReady: ready.resolve,
       });
       let key;
       try {
@@ -543,9 +558,14 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assertContentTypeReceipt(started, ["not_checked", "not_checked", "not_checked"]);
         assert.equal(started.upstreamFirstFrame, "not_checked");
         assert.equal(started.adapterOutcome, "not_observed");
+        const claim = JSON.parse(await readFile(join(runPath, ".claimed"), "utf8"));
+        const journal = JSON.parse(await readFile(join(runPath, "relay", relayAcknowledgementFilename), "utf8"));
+        assert.equal(started.launchEpoch, claim.launchEpoch);
+        assert.equal(journal.binding.state, claim.launchEpoch);
+        assert.equal(journal.epoch, started.epoch);
         const { port } = started;
         const origin = "http://127.0.0.1:" + port;
-        key = (await readFile(join(dir, "ingress.key"), "utf8")).trim();
+        key = (await readFile(join(runPath, "ingress.key"), "utf8")).trim();
         const headers = { "Content-Type": "application/json", Authorization: "Bearer " + key };
         const request = (path = canary.route, body = canaryRequest(), custom = {}) => fetch(origin + path,
           { method: "POST", headers, body: JSON.stringify(body), signal: AbortSignal.timeout(8000), ...custom });
@@ -585,13 +605,15 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assert.equal(outcome.result, "pass", JSON.stringify(outcome));
         assert.equal(outcome.admitted, 1);
         assert.equal(outcome.attempts, 1);
+        assert.equal(outcome.retries, 0);
         assert.equal(outcome.upstreamMedia, "accepted");
         assertContentTypeReceipt(outcome, ["single", "sse", "valid"]);
         assert.equal(outcome.upstreamFirstFrame, "accepted");
         assert.equal(outcome.adapterOutcome, "http_200");
         assert.deepEqual(outcome.nativeUsage, { requests: 1, input_tokens: 7, output_tokens: 3, total_tokens: 10 });
-        await assert.rejects(stat(join(dir, "ingress.key")), { code: "ENOENT" });
-        await assert.rejects(stat(join(dir, "relay", ".codex-relay-owner")), { code: "ENOENT" });
+        await assert.rejects(stat(join(runPath, "ingress.key")), { code: "ENOENT" });
+        await assert.rejects(stat(join(runPath, "relay", ".codex-relay-owner")), { code: "ENOENT" });
+        assert.ok(await stat(join(runPath, ".claimed")));
         assert.equal(outcome.workerExit, "clean");
         await assert.rejects(request(), TypeError);
         const files = await readdir(dir, { recursive: true, withFileTypes: true });
@@ -607,8 +629,8 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
       } finally {
         tail.resolve();
         abort.abort();
-        await run;
-        await close(upstream);
+        try { await run; }
+        finally { await close(upstream); }
       }
     });
   });
@@ -659,17 +681,14 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
             res.writeHead(200, headers).end(body);
           });
           const ready = Promise.withResolvers(), abort = new AbortController();
-          const run = runCodexCanary({
-            state, binary, authFile, deadline: Date.now() + 25_000, signal: abort.signal, onReady: ready.resolve,
-            openSlot: opts => createFixtureCodexRelaySlot({
-              ...opts, port: upstream.address().port, ca: tls.cert, idleMs: 4500,
-              monitor: { authFile, statusDir: opts.acknowledgementDir, protectedSource: true },
-            }),
+          const { run, runPath } = await boundCanaryFixture({
+            root: state, authFile, port: upstream.address().port, ca: tls.cert,
+            signal: abort.signal, onReady: ready.resolve,
           });
           try {
             const started = await Promise.race([ready.promise, run]);
             assert.ok(started.port, "disposable canary started");
-            const key = (await readFile(join(state, "ingress.key"), "utf8")).trim();
+            const key = (await readFile(join(runPath, "ingress.key"), "utf8")).trim();
             const reply = await openLoopback("http://127.0.0.1:" + started.port + canary.route, {
               method: "POST", headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
               body: canaryRequest(), signal: AbortSignal.timeout(8000),
@@ -684,6 +703,7 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
             assert.deepEqual([outcome.upstreamStatus, outcome.gatewayStatus, outcome.ingressStatus], [200, 502, 502]);
             assert.deepEqual([calls, outcome.admitted, outcome.attempts, outcome.adapterCalls, outcome.adapterMatches],
               [1, 1, 1, 1, 1]);
+            assert.equal(outcome.retries, 0);
             assert.ok(exactWire && outcome.tls && outcome.slotClosed && outcome.ingressRevoked);
             assert.deepEqual([outcome.doneEvents, outcome.cleanEof, outcome.responseUsage, outcome.nativeUsage],
               [0, false, null, null]);
@@ -693,8 +713,8 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
             assertContentTypeReceipt(outcome, contentType);
           } finally {
             abort.abort();
-            await run;
-            await close(upstream);
+            try { await run; }
+            finally { await close(upstream); }
           }
         });
       }
