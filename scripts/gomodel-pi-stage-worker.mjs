@@ -19,6 +19,8 @@ async function dispatch(op, input) {
   if (op === "close") return await close() === true;
   if (op === "observe" && observing) return observing();
   if (op !== "exercise" || runtime || lifetime.signal.aborted) throw refuse();
+  const reportSubstage = phase => peer.call("substage", phase);
+  await reportSubstage("worker-bind");
   const { plan, binding } = input;
   const bytes = Buffer.from(binding, "base64");
   if (createHash("sha256").update(bytes).digest("hex") !== plan.adapterSha256) throw refuse();
@@ -32,6 +34,7 @@ async function dispatch(op, input) {
       finally { observing = undefined; }
     },
     closeAdmission: () => peer.call("seal", null),
+    reportSubstage,
     forward: (body, signal) => peer.stream("pi-chat-completions", { body },
       AbortSignal.any([signal, lifetime.signal]), { openTimeoutMs: 30_000, pullTimeoutMs: 20_000 }),
   });

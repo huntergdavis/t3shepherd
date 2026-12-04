@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { chatRoute, createFixtureClaudeStageEgress, createFixtureEgress, createFixturePiStageEgress, selectDialAddress, piOpencodePath, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 
+import { createPiStageRelay } from "../lib/gomodel-pi-stage-relay.mjs";
+import { piUpstreamDiagnostic } from "../lib/gomodel-pi-diagnostics.mjs";
 import { createClaudeMessagesGate } from "../lib/gomodel-claude-stage.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 
@@ -59,6 +61,19 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
       res.write("data: " + JSON.stringify({ id: scenario === "pi-credential" ? credential : "completion" }) + "\n\n");
       if (scenario !== "pi-missing") res.write("data: [DONE]\n\n");
       res.end(scenario === "pi-trailing" ? "data: {}\n\n" : undefined);
+      return;
+    }
+    if (scenario === "pi-malformed-type") {
+      res.writeHead(200, { "Content-Type": "application/private; invalid=" }).end(credential);
+      return;
+    }
+    if (scenario === "pi-idle") return;
+    if (scenario === "pi-reset") {
+      req.socket.destroy();
+      return;
+    }
+    if (scenario === "pi-media") {
+      res.writeHead(200, { "Content-Type": ['text/plain; sentinel=private', 'application/private'] }).end(credential);
       return;
     }
     if (scenario === "redirect") {
@@ -322,4 +337,41 @@ test("Pi transport withholds provider credential and requires one terminal frame
     await invalid.closed;
   }
   assert.ok(calls.every(call => call.path === piOpencodePath && call.authorization === "Bearer " + credential));
+});
+
+test("Pi reports bounded upstream diagnostics from one synthetic attempt", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const open = createFixturePiStageEgress({ ca: cert, port, credential, idleMs: 250 }, "mapped");
+  const unknownMedia = { fields: "unknown", base: "unknown", syntax: "unknown" };
+  for (const [scenario, expected] of [
+    ["pi-idle", { status: "unknown", media: unknownMedia, failure: "timeout" }],
+    ["pi-reset", { status: "unknown", media: unknownMedia, failure: "transport" }],
+    ["bad_type", { status: 200, media: { fields: "single", base: "other", syntax: "valid" }, failure: "media" }],
+    ["pi-malformed-type", { status: 200, media: { fields: "single", base: "other", syntax: "malformed" }, failure: "media" }],
+    ["pi-media", { status: 200, media: { ...unknownMedia, fields: "multiple" }, failure: "media" }],
+    ["missing_type", { status: 200, media: { ...unknownMedia, fields: "missing" }, failure: "media" }],
+    ["rate_limit", { status: 429, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status" }],
+  ]) {
+    const original = { model: "approved", stream: true, max_tokens: 8, messages: [], scenario };
+    const input = { body: JSON.stringify({ ...original, model: "mapped" }) };
+    const signal = AbortSignal.timeout(5000);
+    const gate = createPiStageRelay({
+      plan: { lane: { model: "approved", mappedModel: "mapped" },
+        budget: { uploadBytes: 1024, totalTokens: 2048, outputTokens: 16 } },
+      signal, open,
+    });
+    const before = calls.length;
+    try {
+      await assert.rejects(gate.forward("pi-chat-completions", input, signal));
+      assert.deepEqual(piUpstreamDiagnostic(gate.upstream()), { status: "not-reached",
+        media: { fields: "not-reached", base: "not-reached", syntax: "not-reached" }, failure: "not-reached" });
+      gate.grant(JSON.stringify(original), { requestId: "request", runId: "run", attemptId: "attempt" });
+      await assert.rejects(gate.forward("pi-chat-completions", input, signal), /unavailable/);
+      assert.deepEqual(piUpstreamDiagnostic(gate.upstream()), expected, scenario);
+      await assert.rejects(gate.forward("pi-chat-completions", input, signal));
+      assert.equal(calls.length, before + 1);
+    } finally {
+      await gate.close();
+    }
+  }
 });

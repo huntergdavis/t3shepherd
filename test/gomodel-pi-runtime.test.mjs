@@ -31,6 +31,7 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
     budget: { uploadBytes: 1024, totalTokens: 2048, outputTokens: 16 },
   };
   let checks = 0, attempts = 0, sealed = false;
+  const substages = [];
   const bind = createPiRuntime(bytes, {
     mounts: async () => [],
     openUpstream: async () => async () => { attempts++; throw new Error("unexpected egress"); },
@@ -39,12 +40,15 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
     plan, signal: AbortSignal.timeout(25_000),
     admit: async () => { checks++; return false; },
     closeAdmission: () => { sealed = true; },
+    reportSubstage: phase => substages.push(phase),
   });
   try {
     await assert.rejects(runtime.exercise(), /pi_stage_runtime_refused/);
     assert.equal(checks, 1);
     assert.equal(attempts, 0);
     assert.equal(sealed, true);
+    assert.deepEqual(substages, ["worker-bind"]);
+    assert.equal(runtime.upstream().attempted, false);
   } finally {
     assert.equal(await runtime.close(), true);
     assert.equal(await runtime.close(), true);
