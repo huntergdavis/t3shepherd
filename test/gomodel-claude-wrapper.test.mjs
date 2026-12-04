@@ -17,6 +17,8 @@ const binary = fileURLToPath(new URL("./fixtures/gomodel-fake-claude.mjs", impor
 const args = ["--print", "an argument with spaces", "", "quote' \" $literal", "--", "-flag-shaped"];
 const writerBase = "/attr/p/alpha/r/writer/prov/claudeagent";
 const route = writerBase + "/v1/messages";
+const betaRoute = route + "?beta=true";
+const gatewayRoute = "/p/anthropic/v1/messages";
 const shimToken = "synthetic-claude-shim-token";
 const gatewayToken = "synthetic-claude-gateway-token";
 const directToken = "synthetic-claude-direct-token";
@@ -112,7 +114,9 @@ async function staged(t, native, { claude = native.config, reply = res => res.en
         userPath: headers["x-gomodel-user-path"], labels: headers["x-gomodel-labels"],
         callerClaims: "x-t3-run-id" in headers || "x-forwarded-host" in headers,
       });
-      if (req.url !== "/p/anthropic/v1/messages" || !authorized) res.writeHead(401).end("fixture gateway denied");
+      if (![gatewayRoute, gatewayRoute + "?beta=true"].includes(req.url) || !authorized) {
+        res.writeHead(401).end("fixture gateway denied");
+      }
       else reply(res);
     }).catch(() => res.destroy());
   });
@@ -243,27 +247,33 @@ test("unresolved, ambiguous, and invalid fixture context fails before launching 
   assert.equal(traffic, 0);
 });
 
-test("Claude accepts only an exact Messages request with its own bearer", timeout, async t => {
+test("Claude accepts only the exact Messages targets with its own bearer", timeout, async t => {
   const native = nativeFixture(t);
   const { calls, gateway, shim } = await staged(t, native);
   const authorization = "Bearer " + shimToken;
   for (const path of [
-    "/v1/messages", "/p/anthropic/v1/messages", writerBase + "/v1/messages/count_tokens", route + "/",
-    route + "?beta=true", route.replace("/r/writer", "/r/Writer"), route.replace("/r/writer", "/r/reviewer"),
+    "/v1/messages", gatewayRoute, writerBase + "/v1/messages/count_tokens", route + "/",
+    writerBase + "/v1/messages/count_tokens?beta=true", gatewayRoute + "?beta=true", "/admin/auth-keys?beta=true",
+    route + "?", route + "?beta=false", route + "?beta=True", route + "?beta=%74rue",
+    route + "?%62eta=true", betaRoute + "&beta=true", betaRoute + "&extra=1", betaRoute + "&",
+    route.replace("/r/writer", "/r/Writer"), route.replace("/r/writer", "/r/reviewer"),
+    betaRoute.replace("/r/writer", "/r/reviewer"),
     route.replace("/r/writer", "/r/../writer"), route.replace("/r/writer", "/r/writer%2Fowner"),
-    route.replace("claudeagent", "codex"), shim.url + route, "/shared/prov/codex/v1/responses",
+    route.replace("claudeagent", "codex"), shim.url + route, shim.url + betaRoute, "/shared/prov/codex/v1/responses",
   ]) assert.equal((await send(shim.url, path, { authorization })).status, 400, path);
-  const wrongMethod = await send(shim.url, route, { authorization }, "GET");
-  assert.equal(wrongMethod.status, 405);
-  assert.equal(wrongMethod.headers.allow, "POST");
+  for (const target of [route, betaRoute]) {
+    const wrongMethod = await send(shim.url, target, { authorization }, "GET");
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(wrongMethod.headers.allow, "POST");
 
-  for (const headers of [
-    {}, { authorization: "Bearer " + directToken }, { authorization: "Bearer " + gatewayToken },
-    { "x-api-key": shimToken }, { authorization, "x-api-key": directKey },
-    { "X-GoModel-User-Path": "/projects/alpha/roles/writer", "X-GoModel-Labels": "role:writer" },
-  ]) assert.equal((await send(shim.url, route, headers)).status, 401);
-  assert.equal((await send(shim.url, route, ["Authorization", authorization, "authorization", authorization])).status, 400);
-  assert.equal((await send(shim.url, route, { authorization, connection: "authorization" })).status, 400);
+    for (const headers of [
+      {}, { authorization: "Bearer " + directToken }, { authorization: "Bearer " + gatewayToken },
+      { "x-api-key": shimToken }, { authorization, "x-api-key": directKey },
+      { "X-GoModel-User-Path": "/projects/alpha/roles/writer", "X-GoModel-Labels": "role:writer" },
+    ]) assert.equal((await send(shim.url, target, headers)).status, 401);
+    assert.equal((await send(shim.url, target, ["Authorization", authorization, "authorization", authorization])).status, 400);
+    assert.equal((await send(shim.url, target, { authorization, connection: "authorization" })).status, 400);
+  }
   await assert.rejects(startGoModelAttributionShim({
     gomodelUrl: gateway.url, claude: { ...native.config, gatewayToken: shimToken },
   }), /distinct shim and gateway/);
@@ -273,7 +283,23 @@ test("Claude accepts only an exact Messages request with its own bearer", timeou
   const codex = await startGoModelAttributionShim({ gomodelUrl: gateway.url });
   t.after(codex.close);
   assert.equal((await send(codex.url, route, { authorization })).status, 400);
+  assert.equal((await send(codex.url, betaRoute, { authorization })).status, 400);
   assert.equal(calls.length, 0);
+
+  const response = await send(shim.url, betaRoute, {
+    authorization, "anthropic-version": "2023-06-01", "anthropic-beta": "fixture-beta",
+    "X-GoModel-User-Path": "/projects/alpha/roles/reviewer", "X-GoModel-Labels": "role:reviewer",
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, [{
+    path: gatewayRoute + "?beta=true", method: "POST", authorized: true, callerClaims: false,
+    userPath: "/projects/alpha/roles/writer", labels: "project:alpha,role:writer,provider:claudeagent",
+    protocol: {
+      "anthropic-version": ["2023-06-01"], "anthropic-beta": ["fixture-beta"],
+      "cache-control": undefined, pragma: undefined, "if-none-match": undefined,
+    },
+    body: "{}",
+  }]);
 });
 
 test("a valid shim bearer cannot override a gateway denial", timeout, async t => {
