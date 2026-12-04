@@ -194,6 +194,14 @@ The isolated #199 PASS is recorded in [the VP receipt](https://github.com/hunter
 
 The operator custody directory is `~/workspace/t3shepherd-scratch/vp200-launches`. It and `run-EPOCH` require mode 0700, and the plan and approval records require single-link mode 0600 files. Write `run-EPOCH/launch.json` with the fields checked by `validatePlan` and its release, absolute artifact, config and baseline paths, corresponding digests, and canonical UTC window. The operator records `approval-APPROVAL_ID.json` with `decision: approved`, `purpose: claude-stage`, `id`, `epoch`, `planSha256` (SHA-256 of the UTF-8 JSON.stringify of the parsed plan), and `custody` and `run` (device:inode of each directory). Use a fresh epoch and approval ID. Keep the spent markers even on failure. These rules rely on operator custody under the shared UID.
 
+Set `upstream` to `{"provider":"anthropic","authMode":"api-key"}` or
+`{"provider":"anthropic","authMode":"oauth"}` in the approved plan. Place only the
+selected credential snapshot in the existing private provider credential file.
+The relay never reads a Claude login profile or refreshes OAuth. The OAuth mode
+uses the stock Messages beta route and OAuth beta marker. The staged Claude
+process receives a separate loopback bearer for the shim. Use a fresh approved
+plan when switching modes.
+
 The worker copies the pinned `artifacts.t3Archive` into its private run directory, verifies that copy, and extracts the complete release. It checks the extracted `t3` executable against its own pin and mounts the release read-only at the parent of `artifacts.t3`. Keep that destination outside the checkout and the run, isolate and temporary directories. Adjacent dependencies such as `node_modules/undici` come from the archive, and the operator’s installed directory is never mounted. The supervisor removes its extracted copy after worker exit.
 
 The worker sets the staged Claude output limit from the approved per-turn budget, which remains capped at 4096. Direct settings retain their approved bytes. The direct-process acknowledgement allows up to 30 seconds for namespace ancestry and executable readback. The restore caller allows up to 90 seconds for stock startup, verification, shutdown and stopped-state readback. The Claude Messages stream open allows 45 seconds for staged ancestry, digest checks and response headers, with a 20-second bound for each SSE pull. These budgets grant no further admission after stage stop.

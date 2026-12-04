@@ -98,7 +98,7 @@ async function fixture() {
     configuration, configurationSha256: sha(JSON.stringify(config)), baseline, baselineSha256: sha(saved),
     adapterSha256: sha(await readFile(adapterPath)), lane: { environment, project, role: "vp-canary",
       thread: stageThread, instance, model, tenant: "synthetic", cwd: layout.project, scope: "/projects/t3shepherd/roles/vp-canary" },
-    custody: { shim: "shim", inference: "inference", provider: "provider" },
+    upstream: { provider: "anthropic", authMode: "api-key" }, custody: { shim: "shim", inference: "inference", provider: "provider" },
     budget: { messages: 2, maxOutputPerTurn: 4096, maxTokens: 2 * (config.site.inputTokenReserve + 4096) }, ttlMs: 300_000,
     window: { notBefore: new Date(Date.now() - 1000).toISOString(), deadline: new Date(Date.now() + 300_000).toISOString() },
     denials: ["missing-bearer", "outside-model", "outside-model-beta"] };

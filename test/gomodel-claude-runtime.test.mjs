@@ -49,7 +49,7 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, re
     lane: { environment: "env", project: "project", role: "writer", thread: "thread", instance: "claude",
       model: "claude-sonnet-4-6", tenant: "tenant", cwd, scope: "/projects/project/roles/writer" },
     configuration, configurationSha256: sha(config), baseline, baselineSha256: sha(saved), adapterSha256: sha(bytes),
-    custody: { shim: "shim", inference: "inference", provider: "provider" },
+    upstream: { provider: "anthropic", authMode: "api-key" }, custody: { shim: "shim", inference: "inference", provider: "provider" },
     budget: { messages: 2, maxOutputPerTurn: 16, maxTokens: 160 }, ttlMs: 300_000,
     window: { notBefore: new Date(now - 1000).toISOString(), deadline: new Date(now + 30_000).toISOString() },
     denials: ["missing-bearer", "outside-model", "outside-model-beta"],
