@@ -280,23 +280,28 @@ export async function runPiReplay(t, stage) {
   assert.deepEqual(cwdLane(), lane);
   assert.deepEqual(calls, []);
   let admittedAttempt;
-  const shim = await bind(stage && ((body, signal) => stage.admit(body, async () => {
-    const snapshot = await t3.rpc("orchestration.getThreadProjection", { threadId });
-    const running = snapshot.runs.filter(row => row.status === "running" && !row.completedAt);
-    assert.equal(running.length, 1);
-    assert.equal(running[0].id, request.runId);
-    assert.deepEqual(running[0].modelSelection, routedSelection);
-    const attempts = snapshot.attempts.filter(row => row.runId === request.runId && !row.completedAt);
-    assert.equal(attempts.length, 1);
-    admittedAttempt = attempts[0].id;
-    assert.deepEqual(exactLane(request), lane);
-    assert.deepEqual(cwdLane(), lane);
-    return { lane: {
-      ...stage.plan.lane, cwd, project: projectId, role: lane.role, instance: instanceId,
-      provider: "pi", model: models[0], thread: request.threadId, environment: environmentId,
-    }, requestId: request.requestId, runId: request.runId, attemptId: admittedAttempt,
-    ready: readyAtIngress(), processes: { t3: t3.pid, node: request.pid, pi: piBinary, gateway: gateway.pid } };
-  }, signal)));
+  const shim = await bind(stage && (async (body, signal) => {
+    const { model, stream, max_tokens: maxTokens } = JSON.parse(body);
+    const result = await stage.admit(body, async () => {
+      const snapshot = await t3.rpc("orchestration.getThreadProjection", { threadId });
+      const running = snapshot.runs.filter(row => row.status === "running" && !row.completedAt);
+      assert.equal(running.length, 1);
+      assert.equal(running[0].id, request.runId);
+      assert.deepEqual(running[0].modelSelection, routedSelection);
+      const attempts = snapshot.attempts.filter(row => row.runId === request.runId && !row.completedAt);
+      assert.equal(attempts.length, 1);
+      admittedAttempt = attempts[0].id;
+      assert.deepEqual(exactLane(request), lane);
+      assert.deepEqual(cwdLane(), lane);
+      return { lane: {
+        ...stage.plan.lane, cwd, project: projectId, role: lane.role, instance: instanceId,
+        provider: "pi", model: models[0], thread: request.threadId, environment: environmentId,
+      }, requestId: request.requestId, runId: request.runId, attemptId: admittedAttempt,
+      ready: readyAtIngress(), baseUrl: receipt.baseUrl, processes: { t3: t3.pid, node: request.pid, pi: piBinary, gateway: gateway.pid } };
+    }, signal);
+    await publish(join(TMPDIR, "admission-observed.json"), { model, stream, maxTokens, result, admittedAttempt });
+    return result;
+  }));
 
   cleanup.push(shim.close);
   const stageDenials = [];

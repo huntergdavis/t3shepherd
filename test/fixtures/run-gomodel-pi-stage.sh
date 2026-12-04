@@ -7,7 +7,7 @@ lane=$(dirname -- "$checkout")
 scratch=$(mktemp -d "${TMPDIR:?Use a sibling TMPDIR}/pi-stage.XXXXXX")
 receipts=$(mktemp -d "$lane/pi-stage-evidence.XXXXXX")
 cleanup() {
-  for name in pi-stage-stock-evidence.json gateway-capture.txt gateway-packets.txt stage-error.log; do
+  for name in pi-stage-stock-evidence.json gateway-capture.txt gateway-packets.txt stage-error.log admission-observed.json; do
     if [[ -f "$scratch/$name" ]]; then cp -- "$scratch/$name" "$receipts/"; fi
   done
   rm -rf -- "$scratch"

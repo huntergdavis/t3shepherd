@@ -40,7 +40,7 @@ process.on("SIGTERM", abort);
 try {
   const receipt = await main(process.argv.slice(2), shutdown.signal);
   if (!process.stdout.write(JSON.stringify(receipt) + "\n")) await once(process.stdout, "drain");
-  process.exitCode = receipt.result === "qualified" ? 0 : 1;
+  if (receipt.result !== "qualified") process.exit(1);
 } catch {
   process.stdout.write(JSON.stringify({ event: "pi-stage", result: "refused" }) + "\n");
   process.exitCode = 1;

@@ -43,7 +43,7 @@ export default async function bindPiReplay(stage) {
       gatewayPacketsAdded: index === 0 ? packet.bypassPackets : packet.restorePackets,
       baselineSha256: createHash("sha256").update(JSON.stringify(baseline)).digest("hex"),
     }));
-    await writeFile(join(scratch, "pi-stage-stock-evidence.json"), JSON.stringify({ replay, packet, stageDenials }), { mode: 0o600 });
+    await writeFile(join(scratch, "pi-stage-stock-evidence.json"), JSON.stringify({ replay, packet, stageDenials, admittedAttempt }), { mode: 0o600 });
     return {
       request: { ...replay.readiness, attemptId: admittedAttempt },
       wire: { alias: replay.selectedAlias, status: replay.stream.shimResponse.status,
@@ -61,7 +61,7 @@ export default async function bindPiReplay(stage) {
     async exercise() {
       try { return await exercise(); }
       catch (error) {
-        await writeFile(join(scratch, "stage-error.log"), String(error.stack), { mode: 0o600 });
+        await writeFile(join(scratch, "stage-error.log"), [error, ...(error.errors ?? [])].map(item => String(item.stack)).join("\n"), { mode: 0o600 });
         throw error;
       }
     },

@@ -46,15 +46,14 @@ async function fixture(t, edit = () => {}) {
     decision: "approved", purpose: "pi-stage", id: approvalId, epoch, planSha256: sha(JSON.stringify(plan)),
     custody: await inode(root), run: await inode(runPath),
   }));
-  let starts = 0, stops = 0, permits = 0;
+  let starts = 0, stops = 0, permits = 0, observations = 0;
   const run = () => runPiStage({
     root, runPath, approvalId, epoch, release, pins, adapterPath, operator: plan.operator, host: plan.host, uid: plan.uid,
     loadAdapter: async () => async ({ admit }) => {
       starts++;
       return {
         async exercise() {
-          let observed = false;
-          const observe = () => { observed = true; };
+          const observe = () => { observations++; };
           const request = value => Buffer.from(JSON.stringify(value));
           const { signal } = new AbortController();
           for (const body of [
@@ -62,14 +61,13 @@ async function fixture(t, edit = () => {}) {
             request({ model: "outside", stream: true, max_tokens: 16 }),
             request({ model: plan.lane.model, stream: true, max_tokens: 16, extra: "x".repeat(128) }),
           ]) if (await admit(body, observe, signal)) permits++;
-          assert.equal(observed, false);
           throw new Error("synthetic exercise failure");
         },
         async close() { stops++; return true; },
       };
     },
   });
-  return { run, spent: () => readFile(join(root, "spent-approval-" + approvalId)), counts: () => [starts, stops, permits] };
+  return { run, spent: () => readFile(join(root, "spent-approval-" + approvalId)), counts: () => [starts, stops, permits, observations] };
 }
 
 test("competing Pi consumers spend once and failed exercise closes its adapter", async t => {
@@ -79,7 +77,7 @@ test("competing Pi consumers spend once and failed exercise closes its adapter",
   const { value } = results.find(row => row.status === "fulfilled");
   assert.equal(value.result, "incomplete");
   assert.equal(value.cleanup, true);
-  assert.deepEqual(stage.counts(), [1, 1, 0]);
+  assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
   await assert.rejects(stage.run(), { code: "EEXIST" });
   await stage.spent();
 });
@@ -87,12 +85,12 @@ test("competing Pi consumers spend once and failed exercise closes its adapter",
 for (const [label, edit] of [
   ["release mismatch", plan => { plan.release.tree = "wrong"; }],
   ["artifact digest mismatch", plan => writeFile(plan.artifacts.pi, "wrong")],
-  ["expired decision", plan => { plan.window.deadline = plan.window.notBefore; }],
+  ["expired decision", plan => { plan.window = { notBefore: new Date(0).toISOString(), deadline: new Date(1).toISOString() }; }],
 ]) {
   test("Pi refuses " + label + " before spending or starting", async t => {
     const stage = await fixture(t, edit);
     await assert.rejects(stage.run());
     await assert.rejects(stage.spent(), { code: "ENOENT" });
-    assert.deepEqual(stage.counts(), [0, 0, 0]);
+    assert.deepEqual(stage.counts(), [0, 0, 0, 0]);
   });
 }
