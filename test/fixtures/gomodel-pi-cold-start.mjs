@@ -218,7 +218,7 @@ export async function runPiReplay(t, stage) {
   });
   const baseline = { providerInstances: { [instanceId]: {
     driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
-    config: { enabled: true, binaryPath: piBinary, launchArgs },
+    config: { binaryPath: piBinary, launchArgs },
   } } };
   if (stage) assert.deepEqual(await readJson(stage.plan.baseline), baseline);
   const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedDir, shimToken, directEnv: env,

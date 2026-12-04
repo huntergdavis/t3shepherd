@@ -40,7 +40,7 @@ const save = (path, content) => writeFile(path, JSON.stringify(content), { mode:
 await save(configuration, { profile: "stock-pi-loopback", gatewayPort: Number(process.env.PI_FIXTURE_GATEWAY_PORT) });
 await save(baseline, { providerInstances: { "pilot-pi": {
   driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
-  config: { enabled: true, binaryPath: pi, launchArgs: '--offline --no-tools --no-context-files --no-skills --thinking "off"' },
+  config: { binaryPath: pi, launchArgs: '--offline --no-tools --no-context-files --no-skills --thinking "off"' },
 } } });
 const siteUrl = new URL("./gomodel-pi-stage-site.mjs", import.meta.url).href;
 await writeFile(adapter, `export { default } from ${JSON.stringify(siteUrl)};\n`, { mode: 0o600, flag: "wx" });
