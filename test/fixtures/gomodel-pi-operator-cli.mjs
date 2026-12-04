@@ -32,9 +32,9 @@ try {
   for (const path of [root, run, stock, work, cwd, seed, join(stock, "profile-staged"), join(stock, "profile-direct")]) {
     await mkdir(path, { mode: 0o700 });
   }
-  await cp(join(upstream, "t3"), join(stock, "t3"), { recursive: true });
-  await cp(join(upstream, "node_modules"), join(stock, "node_modules"), { recursive: true, dereference: true });
-  await cp(join(upstream, "gomodel"), join(stock, "gomodel"));
+  for (const entry of ["t3", "node_modules", "gomodel"]) {
+    execFileSync("/usr/bin/cp", ["-aL", "--reflink=auto", join(upstream, entry), join(stock, entry)]);
+  }
   const packageRoot = join(stock, "node_modules/@earendil-works/pi-coding-agent");
   const pkg = JSON.parse(await readFile(join(packageRoot, "package.json"), "utf8"));
   const pi = await realpath(join(packageRoot, pkg.bin.pi));
@@ -118,7 +118,8 @@ try {
   async function request() {
     const child = spawn(process.execPath, ["--import", join(fixture, "gomodel-pi-operator-cli-hook.mjs"),
       join(checkout, "scripts/gomodel-pi-stage.mjs"), "--approved-stage", root, "synthetic", "synthetic", "47316175469"], {
-      cwd: checkout, env: { ...process.env, PI_OPERATOR_TLS_PORT: String(server.address().port), PI_OPERATOR_TLS_CERT: certificate },
+      cwd: checkout, env: { ...process.env, PI_OPERATOR_TLS_PORT: String(server.address().port), PI_OPERATOR_TLS_CERT: certificate,
+        PI_OPERATOR_GATE_TRACE: join(scratch, "gate-trace.jsonl") },
       stdio: ["ignore", "pipe", "inherit"],
     });
     const closed = once(child, "close");
