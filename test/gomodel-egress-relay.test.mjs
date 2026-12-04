@@ -54,6 +54,10 @@ async function fixture(t, ip, name = "fixture-upstream.invalid") {
       res.writeHead(200, { "Content-Type": "text/plain" }).end(credential);
       return;
     }
+    if (scenario === "missing_type") {
+      res.writeHead(200).end('data: {"type":"response.created"}\n\n');
+      return;
+    }
     if (scenario === "bad_json") {
       res.writeHead(200, { "Content-Type": "application/json" }).end("{broken");
       return;
@@ -83,8 +87,9 @@ test("fixed route and hostname, credential injection, no redirect and no address
   assert.deepEqual(calls, []);
   assert.equal(await consume(await connect("POST", chatRoute, {})), '{"ok":true}');
   await assert.rejects(connect("POST", chatRoute, { scenario: "redirect" }), /unavailable/);
+  await assert.rejects(connect("POST", chatRoute, { scenario: "missing_type", stream: true }), /unavailable/);
   await assert.rejects(consume(await connect("POST", chatRoute, { scenario: "echo" })), /unavailable/);
-  assert.deepEqual(calls, Array.from({ length: 3 }, () =>
+  assert.deepEqual(calls, Array.from({ length: 4 }, () =>
     ({ path: chatRoute, authorization: "Bearer " + credential, ip: "127.0.0.1" })));
 });
 

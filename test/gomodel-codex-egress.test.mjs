@@ -131,18 +131,19 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
     const credential = bearer(relayAccount);
     const formatted = ': heartbeat\r\n\r\nevent: response.completed\r\n' +
       'data:{ "type" : "response.completed", "text": "café", "count":9007199254740993 }\r\n\r\ndata:[DONE]\r\n\r\n';
-    const acceptedTypes = new Map([
+    const acceptedTypes = [
+      ["absent media type", null],
       ["formatted media type", "Text/Event-Stream ; charset=utf-8"],
       ["quoted parameters", ' \tText/Event-Stream \t; CHARSET="UTF-8"; note="a,b; \\"quoted\\"" ; \t'],
-    ]);
-    const refusedTypes = new Map([
-      ["missing content type", null],
+    ];
+    const refusedTypes = [
+      ["empty content type", ""],
       ["non-SSE media type", "application/json"],
       ["multiple content types", ["text/event-stream", "text/event-stream"]],
       ["combined media types", "text/event-stream; charset=utf-8, application/json"],
       ["combined media types after a quoted parameter", 'text/event-stream; charset="utf-8", application/json'],
       ["incomplete quoted parameter", 'text/event-stream; charset="utf-8'],
-    ]);
+    ];
     const invalid = new Map([
       ["repeated data", 'data: {"ok":true}\ndata: {"ok":false}\n\n'],
       ["repeated event", 'event: first\nevent: second\ndata: {}\n\n'],
@@ -157,23 +158,35 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
       ["unpaired surrogate", 'data: {"label":"\\ud800"}\n\n'],
       ["malformed UTF-8", Buffer.concat([Buffer.from('data: {"label":"'), Buffer.from([0xff]), Buffer.from('"}\n\n')])],
     ]);
+    const headerlessRefusals = new Map([
+      ["non-SSE body", { body: '{"label":"fixture-private-body"}' }],
+      ["truncated first data frame", { body: 'data: {"type":"response.created"}\n' }],
+      ["untyped data frame", { body: 'data: {}\n\n' }],
+      ["premature DONE", { body: "data: [DONE]\n\n" }],
+      ["only comments", { body: ": fixture heartbeat\n\n", first: "missing" }],
+      ["first data frame reports an error", { body: ": fixture heartbeat\n\n" +
+        sse("error", { message: "fixture-private-body" }) }],
+      ["escaped bearer in the first frame", { body: sse("response.created", { credential })
+        .replace(credential, credential.replaceAll(".", "\\u002e")) }],
+      ["account in the first frame", { body: sse("response.created", { account: relayAccount }) }],
+    ]);
     const server = await listen(tls, async (req, res) => {
-      const { input } = await readFixtureJson(req);
-      const type = acceptedTypes.get(input) ?? refusedTypes.get(input);
-      const headers = type === null ? {} : { "Content-Type": type ?? "text/event-stream" };
-      res.writeHead(200, headers).end(invalid.get(input) ?? formatted);
+      const { input: { label, type, status } } = await readFixtureJson(req);
+      const headers = type === null ? {} : { "Content-Type": type };
+      res.writeHead(status, headers).end(headerlessRefusals.get(label)?.body ?? invalid.get(label) ?? formatted);
     });
     try {
       const relay = createFixtureCodexEgress({ port: server.address().port, ca: tls.cert, credential });
       const firstFrame = [];
-      const stream = input => {
+      const stream = (label, type = "text/event-stream", status = 200) => {
         firstFrame.length = 0;
-        return relay("POST", wirePath, { body: { model, input, stream: true, store: false } }, undefined,
+        const body = { model, input: { label, type, status }, stream: true, store: false };
+        return relay("POST", wirePath, { body }, undefined,
           (phase, value) => { if (phase === "first_frame") firstFrame.push(value); });
       };
-      for (const label of acceptedTypes.keys()) {
+      for (const [label, type] of acceptedTypes) {
         await t.test(label, async () => {
-          const result = await stream(label);
+          const result = await stream(label, type);
           assert.equal(result.type, "text/event-stream");
           let data = "";
           for await (const chunk of result.body) data += chunk;
@@ -182,20 +195,25 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
           assert.deepEqual(firstFrame, ["accepted"]);
         });
       }
-      for (const label of refusedTypes.keys()) {
+      for (const [label, type] of refusedTypes) {
         await t.test(label, async () => {
-          await assert.rejects(stream(label), { message: "Provider relay unavailable" });
+          await assert.rejects(stream(label, type), { message: "Provider relay unavailable" });
           assert.deepEqual(firstFrame, []);
         });
       }
-      for (const label of invalid.keys()) {
+      await t.test("absent media type with a non-200 status", async () => {
+        await assert.rejects(stream("non-200", null, 201), { message: "Provider relay unavailable" });
+        assert.deepEqual(firstFrame, []);
+      });
+      for (const label of [...invalid.keys(), ...headerlessRefusals.keys()]) {
         await t.test(label, async () => {
+          const headerless = headerlessRefusals.get(label);
           let received = 0;
           await assert.rejects(async () => {
-            for await (const _ of (await stream(label)).body) received++;
+            for await (const _ of (await stream(label, headerless ? null : undefined)).body) received++;
           }, { message: "Provider relay unavailable" });
           assert.equal(received, 0);
-          assert.deepEqual(firstFrame, ["refused"]);
+          assert.deepEqual(firstFrame, [headerless?.first ?? "refused"]);
         });
       }
     } finally {
@@ -509,7 +527,7 @@ test("canary receipt rejects missing, duplicate or premature terminals and valid
 
 async function boundCanaryFixture({ root, authFile, port, ca, signal, onReady }) {
   const { inputs, runPath } = await prepareCanaryLaunch(root, {
-    binary, authFile, deadline: Date.now() + 25_000,
+    binary, authFile, deadline: Date.now() + 40_000,
     destination: { name: canary.provider, model: canary.model, origin: "https://" + hostname + ":" + port,
       path: wirePath, trustSha256: sha256(ca) },
   });
@@ -523,8 +541,13 @@ async function boundCanaryFixture({ root, authFile, port, ca, signal, onReady })
   return { run, runPath };
 }
 
-test("isolated canary admits only one sanitized Codex POST, streams through pinned GoModel and reconciles usage",
-  { skip: !binary, timeout: 35_000 }, async t => {
+for (const [name, type, contentTypeReceipt] of [
+  ["isolated canary admits only one sanitized Codex POST, streams through pinned GoModel and reconciles usage",
+    "text/event-stream", ["single", "sse", "valid"]],
+  ["isolated canary streams without an upstream Content-Type and reconciles usage after one attempt",
+    null, ["missing", "not_checked", "not_checked"]],
+]) test(name,
+  { skip: !binary, timeout: 45_000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), "codex-canary-"));
     await qualifyThenRemoveScratch(dir, async () => {
       const credential = bearer(relayAccount);
@@ -538,14 +561,14 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         calls++;
         exactWire = upstreamHeadersMatch(req, credential) && !req.headers["session-id"] &&
           isDeepStrictEqual(await readFixtureJson(req), canaryRequest());
-        res.writeHead(200, { "Content-Type": "text/event-stream" }).write(created + delta);
+        res.writeHead(200, type === null ? {} : { "Content-Type": type }).write(created + delta);
         await tail.promise;
         res.end(complete);
       });
       const ready = Promise.withResolvers(), abort = new AbortController();
       const { run, runPath } = await boundCanaryFixture({
         root: dir, authFile, port: upstream.address().port, ca: tls.cert,
-        signal: abort.signal, onReady: ready.resolve,
+        signal: AbortSignal.any([abort.signal, t.signal]), onReady: ready.resolve,
       });
       let key;
       try {
@@ -589,6 +612,7 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assert.ok(Buffer.byteLength(JSON.stringify(body)) > 65_536);
         const response = await request(canary.route, body);
         if (response.status !== 200) assert.fail(JSON.stringify(await run));
+        assert.match(response.headers.get("content-type"), /^text\/event-stream(?:;|$)/);
         let text = "", firstDelta = false;
         for await (const chunk of response.body) {
           text += Buffer.from(chunk).toString();
@@ -607,7 +631,7 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
         assert.equal(outcome.attempts, 1);
         assert.equal(outcome.retries, 0);
         assert.equal(outcome.upstreamMedia, "accepted");
-        assertContentTypeReceipt(outcome, ["single", "sse", "valid"]);
+        assertContentTypeReceipt(outcome, contentTypeReceipt);
         assert.equal(outcome.upstreamFirstFrame, "accepted");
         assert.equal(outcome.adapterOutcome, "http_200");
         assert.deepEqual(outcome.nativeUsage, { requests: 1, input_tokens: 7, output_tokens: 3, total_tokens: 10 });
@@ -636,7 +660,7 @@ test("isolated canary admits only one sanitized Codex POST, streams through pinn
   });
 
 test("canary receipt distinguishes upstream 200 failures that surface as gateway 502",
-  { skip: !binary, timeout: 65_000 }, async t => {
+  { skip: !binary }, async t => {
     const root = await mkdtemp(join(tmpdir(), "codex-canary-diagnostics-"));
     await qualifyThenRemoveScratch(root, async () => {
       const tls = await certificate(root, hostname);
@@ -645,7 +669,7 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
       const bodyMarker = "fixture-private-body";
       const refusedBody = JSON.stringify({ credential, account: relayAccount, bodyMarker });
       const mediaRefusals = [
-        ["missing media field", null, ["missing", "not_checked", "not_checked"]],
+        ["empty media field", "", ["single", "not_checked", "malformed"]],
         ["multiple media fields", ["text/event-stream", "application/" + headerMarker],
           ["multiple", "not_checked", "not_checked"]],
         ["single non-SSE media", "application/" + headerMarker + "; charset=utf-8", ["single", "other", "valid"]],
@@ -657,6 +681,8 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
       }));
       const scenarios = [
         ...mediaRefusals,
+        { name: "missing media field with non-SSE body", type: null, contentType: ["missing", "not_checked", "not_checked"],
+          body: refusedBody, media: "accepted", first: "refused", adapter: "transport_close" },
         { name: "empty stream", body: "", media: "accepted", first: "missing", adapter: "http_200" },
         { name: "truncated first frame", body: 'data: {"label":"' + bodyMarker + '"}\n',
           media: "accepted", first: "refused", adapter: "transport_close" },
@@ -668,7 +694,7 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
       ];
       for (const { name, type = "text/event-stream", contentType = ["single", "sse", "valid"],
         body, media, first, adapter } of scenarios) {
-        await t.test(name, async () => {
+        await t.test(name, { timeout: 45_000 }, async subtest => {
           const state = await mkdtemp(join(root, "case-"));
           const authFile = join(state, "synthetic-auth.json");
           await writeSyntheticAuth(authFile, credential);
@@ -683,7 +709,7 @@ test("canary receipt distinguishes upstream 200 failures that surface as gateway
           const ready = Promise.withResolvers(), abort = new AbortController();
           const { run, runPath } = await boundCanaryFixture({
             root: state, authFile, port: upstream.address().port, ca: tls.cert,
-            signal: abort.signal, onReady: ready.resolve,
+            signal: AbortSignal.any([abort.signal, subtest.signal]), onReady: ready.resolve,
           });
           try {
             const started = await Promise.race([ready.promise, run]);
@@ -751,7 +777,7 @@ async function qualify(dir, binary) {
   const gates = { incremental: Promise.withResolvers(), echo: Promise.withResolvers() };
   const closed = { cancel: Promise.withResolvers(), idle: Promise.withResolvers() };
   const scenarios = ["buffered", "incremental", "after-rotation", "http-error", "redirect", "wrong-type",
-    "oversized-frame", "over-budget", "truncated", "echo", "cancel", "idle"];
+    "oversized-frame", "over-budget", "truncated", "headerless-truncated", "echo", "cancel", "idle"];
   const calls = [];
   let badRequests = 0, echoed = false, idleTimeouts = 0;
   const upstream = await listen(tls, async (req, res) => {
@@ -779,6 +805,7 @@ async function qualify(dir, binary) {
     if (scenario === "wrong-type") {
       return res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({ error: key }));
     }
+    if (scenario === "headerless-truncated") return res.writeHead(200).end(created + delta);
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     if (scenario === "oversized-frame") return res.end(created + deltaEvent("x".repeat(65536)) + complete);
     if (scenario === "over-budget") return res.end(created + deltaEvent("x".repeat(60 * 1024)).repeat(18) + complete);
@@ -897,7 +924,8 @@ async function qualify(dir, binary) {
     assert.ok(!incremental.includes("\r") && incremental.includes("first-fixture-delta") && incremental.includes('"type":"response.completed"') &&
       incremental.match(/data: \[DONE\]/g)?.length === 1, "held old request drains with one synthesized DONE");
 
-    for (const scenario of ["http-error", "redirect", "wrong-type", "oversized-frame", "over-budget", "truncated"]) {
+    for (const scenario of ["http-error", "redirect", "wrong-type", "oversized-frame", "over-budget", "truncated",
+      "headerless-truncated"]) {
       const before = calls.length;
       const result = await buffered(scenario);
       assert.ok(result.status >= 400 && result.body?.error, "native rejected " + scenario);
