@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:https";
+import { createServer, request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import test from "node:test";
-import { createModelTierAdviceWorkflow, createModelTierProofRelay, createSyntheticTypedDecisionWorkflow } from "../lib/decision-source.mjs";
+import {
+  createFixtureModelTierProofClient, createModelTierAdviceWorkflow, createModelTierProofRelay,
+  createSyntheticTypedDecisionWorkflow, startFixtureModelTierProofTransport,
+} from "../lib/decision-source.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 
 const answer = {
@@ -317,4 +320,106 @@ test("missing original evidence or an unauthenticated source yields the exact ca
   await assertDefault(relay);
   assert.equal(calls.length, replies.length + 1);
   assert.equal(calls.at(-1).authenticated, false);
+});
+
+test("loopback proof transport binds caller, project, and raw source before returning advice", async t => {
+  const invalid = { ...tierAnswer, probabilities: { fast: 0.8, standard: 0.2 } };
+  const { config, calls, dir } = await fixture(t, ({ state }) =>
+    tierBody(JSON.parse(state).priorHoldCount ? invalid : tierAnswer));
+  const callerToken = randomBytes(24).toString("base64url");
+  const tls = certificate(dir, "fixture-tier-relay.invalid");
+  const transport = await startFixtureModelTierProofTransport({ ...config, ...project, tls, callerToken });
+  let stopped = false;
+  t.after(() => stopped ? undefined : transport.close());
+  const clientConfig = { ...project, port: transport.port, ca: tls.cert, callerToken };
+  const client = createFixtureModelTierProofClient(clientConfig);
+  const defaultAdvice = Object.freeze({ action: "caller-default" });
+  async function assertDefault(target, scope = target.scope, input = task) {
+    const result = await target.route(scope, input, defaultAdvice);
+    assert.equal(result.advice, defaultAdvice);
+    assert.equal(result.proof, null);
+  }
+
+  await assertDefault(client, { ...client.scope, workflow: "model-tier-advice/v2" });
+  await assertDefault(client, client.scope, { ...task, prompt: "disallowed" });
+  for (const opts of [
+    { callerToken: readFileSync(config.sourceCredentialFile, "utf8").trim() },
+    { projectId: "other-project" },
+    { environmentId: "other-environment" },
+    { ca: config.ca },
+  ]) {
+    await assertDefault(createFixtureModelTierProofClient({ ...clientConfig, ...opts }));
+  }
+
+  async function send(body, path = "/fixture/model-tier-proof") {
+    return new Promise((resolve, reject) => {
+      const req = request({ host: "127.0.0.1", port: transport.port, ca: tls.cert,
+        servername: "fixture-tier-relay.invalid", agent: false, method: "POST", path,
+        headers: { Authorization: "Bearer " + callerToken, "Content-Type": "application/json" },
+        signal: AbortSignal.timeout(3000),
+      }, res => {
+        res.resume();
+        res.once("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  }
+  const envelope = { scope: client.scope, source: transport.source, input: task };
+  assert.equal(await send(JSON.stringify(envelope), "/v1/decisions"), 404);
+  assert.equal(await send(JSON.stringify({ ...envelope, source: "other-source" })), 204);
+  assert.equal(await send(JSON.stringify(envelope).replace('"source":', '"source":"other-source","source":')), 400);
+  assert.equal(calls.length, 0);
+
+  assert.deepEqual(await client.route(client.scope, task, defaultAdvice), {
+    advice: { action: "tier.fast", effort: "low" },
+    proof: { scope: client.scope, source: transport.source, action: "tier.fast", confidence: 0.8,
+      distribution: "complete" },
+  });
+  await assertDefault(client, client.scope, { ...task, priorHoldCount: 1 });
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.authenticated, true);
+    assert.equal(call.path, "/zen/go/v1/systemone");
+    assert.equal(call.payload.model, "gpt-6-luna-decision");
+    assert.ok(!JSON.stringify(call.payload).includes(callerToken));
+  }
+
+  await transport.close();
+  stopped = true;
+  await assertDefault(client);
+});
+
+test("proof client rejects mismatched and oversized replies even from its TLS peer", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "tier-proof-peer-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const tls = certificate(dir, "fixture-tier-relay.invalid");
+  const callerToken = randomBytes(24).toString("base64url");
+  let wire;
+  const server = createServer(tls, (req, res) => {
+    req.resume();
+    res.writeHead(200, { "Content-Type": "application/json" }).end(wire);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const client = createFixtureModelTierProofClient({
+    ...project, port: server.address().port, ca: tls.cert, callerToken,
+  });
+  const defaultAdvice = Object.freeze({ action: "caller-default" });
+  const proof = { scope: client.scope, source: "opencode-decisions/gpt-6-luna-decision",
+    action: "tier.fast", confidence: 0.8, distribution: "complete" };
+  for (const invalid of [
+    JSON.stringify({ ...proof, scope: { ...proof.scope, workflow: "other" } }),
+    JSON.stringify({ ...proof, source: "other-source" }),
+    JSON.stringify({ ...proof, confidence: null }),
+    JSON.stringify({ ...proof, action: "tier.unregistered" }),
+    JSON.stringify({ ...proof, distribution: "partial" }),
+    " ".repeat(4096) + JSON.stringify(proof),
+  ]) {
+    wire = invalid;
+    const result = await client.route(client.scope, task, defaultAdvice);
+    assert.equal(result.advice, defaultAdvice);
+    assert.equal(result.proof, null);
+  }
 });
