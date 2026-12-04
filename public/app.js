@@ -1,4 +1,4 @@
-import { compactProviderUsage, nextProviderReset } from "./compact-provider-usage.js";
+import { compactDeskStatus, nextProviderReset } from "./compact-provider-usage.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
 import { mountRoiPanel } from "./roi-panel.js";
 import { installDeskResize } from "./desk-resize.js";
@@ -35,6 +35,7 @@ const content = document.querySelector("#content"),
   hostToggle = document.querySelector("#host-toggle");
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
 let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderExpiry, compactProviderRenderer;
+let compactPoolradPercent;
 const compactProviderNode = document.querySelector("#compact-provider-usage");
 compactProviderNode?.addEventListener("keydown", event => {
   if (event.key !== "Home" && event.key !== "End") return;
@@ -45,12 +46,17 @@ function renderCompactProviders() {
   clearTimeout(compactProviderExpiry);
   if (!compactProviderNode) return;
   const now = Date.now();
-  compactProviderNode.textContent = compactProviderUsage(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
+  compactProviderNode.textContent = compactDeskStatus(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolradPercent, now);
   const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
   if (reset !== null && compactHostVisible()) {
     compactProviderExpiry = setTimeout(renderCompactProviders, Math.min(reset - now, 2_147_483_647));
     compactProviderExpiry?.unref?.();
   }
+}
+function renderCompactPoolrad(value) {
+  if (value === compactPoolradPercent) return;
+  compactPoolradPercent = value;
+  renderCompactProviders();
 }
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
   .map(key => [key, document.querySelector("#metric-" + key)]));
@@ -131,7 +137,7 @@ function setCompactHost(next) {
     compactHostRefresh?.stop();
     for (const poll of compactProviderPolls) poll.stop();
     compactProviderPolls = [];
-    compactProviderConfig = compactProviderGo = compactProviderGemini = undefined;
+    compactProviderConfig = compactProviderGo = compactProviderGemini = compactPoolradPercent = undefined;
     renderCompactProviders();
     compactHostRefresh = null;
     compactHostEnvironment = environmentId;
@@ -139,6 +145,7 @@ function setCompactHost(next) {
     hostToggle.setAttribute("aria-expanded", "false");
   }
   renderCompactHost(next?.desk.host);
+  renderCompactPoolrad(next?.desk.poolradPercent);
   if (environmentId && !compactHostRefresh) {
     let authority;
     compactHostRefresh = createHostRefresh({
@@ -154,6 +161,7 @@ function setCompactHost(next) {
           return;
         }
         renderCompactHost(nextStatus.host);
+        renderCompactPoolrad(nextStatus.poolradPercent);
       },
       failed(error) {
         if (authority >= verifiedDeskRead) handleDeskAccessLoss(error);

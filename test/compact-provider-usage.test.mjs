@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compactProviderUsage, nextProviderReset } from "../public/compact-provider-usage.js";
+import { compactDeskStatus, compactProviderUsage, nextProviderReset } from "../public/compact-provider-usage.js";
 
 test("summarizes reported provider windows without inventing missing values", () => {
   const config = { providers: [
@@ -76,4 +76,14 @@ test("each window expires independently, including a refreshing Gemini cache", (
     /Go 5h — wk 20% mo — \| Gemini 5h — wk —/);
   assert.equal(nextProviderReset(null, go, gemini, now + 1000), now + 2000);
   assert.match(compactProviderUsage(null, go, gemini, now + 2000), /Go 5h — wk — mo —/);
+});
+
+
+test("the Desk appends Poolrad to the provider statuses and falls back without changing them", () => {
+  const providers = compactProviderUsage(null, null, null);
+  assert.equal(compactDeskStatus(null, null, null, 381 * 100 / 813), providers + " | Poolrad 46.9%");
+  assert.equal(compactDeskStatus(null, null, null, 0), providers + " | Poolrad 0.0%");
+  for (const unavailable of [null, undefined, NaN, "46.9", 101, -1]) {
+    assert.equal(compactDeskStatus(null, null, null, unavailable), providers + " | Poolrad —");
+  }
 });

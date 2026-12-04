@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import { once } from "node:events";
-import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 
 // A root is either bounded (a finite positive total; available a finite number within 0..total; free null or a finite
@@ -69,7 +69,21 @@ test("the owner Host panel read carries the monitor with source and sample time,
   const port = reserve.address().port;
   await new Promise((resolve) => reserve.close(resolve));
   const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(process.env.TMPDIR || os.tmpdir(), "host-monitor-"));
-  const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir, T3_URL: "http://127.0.0.1:" + upstream.address().port }, stdio: "ignore" });
+  const git = (...args) => execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
+  git("init", "-q");
+  const manifest = "docs/re/progress.json";
+  await mkdir(path.join(dir, "docs", "re"), { recursive: true });
+  const setProgress = (merged, total = 813) => writeFile(path.join(dir, manifest),
+    JSON.stringify({ merged_c_callables: merged, locked_denominator: total }));
+  const publish = () => {
+    git("add", manifest);
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Progress fixture");
+    git("update-ref", "refs/remotes/origin/main", "HEAD");
+  };
+  await setProgress(381);
+  publish();
+  await setProgress(900); // Uncommitted workspace contents must never be read.
+  const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir, DESK_POOLRAD_REPO: dir, T3_URL: "http://127.0.0.1:" + upstream.address().port }, stdio: "ignore" });
   try {
     for (let n = 0, ready = false; n < 100 && !ready; n++) {
       try { ready = (await fetch(origin + "/desk/")).ok; } catch { await new Promise((resolve) => setTimeout(resolve, 40)); }
@@ -78,6 +92,38 @@ test("the owner Host panel read carries the monitor with source and sample time,
     assert.equal((await read()).status, 401);
     assert.equal((await read("reader")).status, 403);
     const first = await (await read("paired")).json();
+    assert.equal(first.poolradPercent, 381 * 100 / 813);
+    await setProgress(382);
+    publish();
+    assert.equal((await (await read("paired")).json()).poolradPercent, 382 * 100 / 813);
+    await setProgress(814);
+    publish();
+    assert.equal((await (await read("paired")).json()).poolradPercent, null);
+    await setProgress(382, 815);
+    publish();
+    assert.equal((await (await read("paired")).json()).poolradPercent, null);
+    for (const invalidManifest of [
+      '{"merged_c_callables":382,"locked_denominator":813,"unrelated":true}',
+      '{"merged_c_callables":0,"merged_c_callables":382,"locked_denominator":813}',
+      String.raw`{"merged_c_callables":0,"merged_c_callabl\u0065s":382,"locked_denominator":813}`,
+      '{"merged_c_callables":382,"locked_denominator":815,"locked_denominator":813}',
+      '{"merged_c_callables":382.5,"locked_denominator":813}',
+      "not-json",
+    ]) {
+      await writeFile(path.join(dir, manifest), invalidManifest);
+      publish();
+      const response = await read("paired");
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).poolradPercent, null, invalidManifest);
+    }
+    const escapedManifest = String.raw`{"locked_denominator":813, "merged_c_callabl\u0065s":382}`;
+    await writeFile(path.join(dir, manifest), escapedManifest);
+    publish();
+    assert.equal((await (await read("paired")).json()).poolradPercent, 382 * 100 / 813);
+    git("update-ref", "-d", "refs/remotes/origin/main");
+    const unavailable = await read("paired");
+    assert.equal(unavailable.status, 200);
+    assert.equal((await unavailable.json()).poolradPercent, null);
     const monitor = first.host.monitor;
     assert.ok(Number.isFinite(monitor.now));
     for (const name of ["pressure", "load", "space"]) {
