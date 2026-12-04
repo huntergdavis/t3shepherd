@@ -92,6 +92,11 @@ export function createPiRuntime(bytes, { mounts, openUpstream }) {
           return observed;
         },
         upstream: gate.upstream,
+        async progress() {
+          const relay = gate.progress();
+          const site = await peer.call("routed-progress", null, 1000).catch(() => null);
+          return { site, relay };
+        },
         close,
       };
     } catch (error) {

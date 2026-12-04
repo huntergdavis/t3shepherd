@@ -16,6 +16,7 @@ function close() {
 }
 
 async function dispatch(op, input) {
+  if (op === "routed-progress") return runtime?.progress?.() ?? null;
   if (op === "close") return await close() === true;
   if (op === "observe" && observing) return observing();
   if (op !== "exercise" || runtime || lifetime.signal.aborted) throw refuse();

@@ -8,7 +8,7 @@ import { runPiStage, verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs
 
 const sha = data => createHash("sha256").update(data).digest("hex");
 
-async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false })) {
+async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false }), routedProgress) {
   const root = await mkdtemp(join(tmpdir(), "pi-approved-stage-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -53,7 +53,7 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
       starts++;
       return {
         async exercise() {
-          reportSubstage("denial probes");
+          reportSubstage(routedProgress ? "routed completion" : "denial probes");
           reportSubstage("/private/credential");
           const observe = () => { observations++; };
           const request = value => Buffer.from(JSON.stringify(value));
@@ -69,6 +69,7 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
           throw new Error("synthetic exercise failure");
         },
         upstream,
+        progress: routedProgress,
         async close() { stops++; return true; },
       };
     },
@@ -103,6 +104,25 @@ test("incomplete Pi receipts whitelist upstream fields and omit error details", 
   assert.deepEqual(receipt.diagnostic, { substage: "denial probes", upstream: {
     status: 401, media: { fields: "single", base: "other", syntax: "valid" }, failure: "status",
   } });
+  assert.doesNotMatch(JSON.stringify(receipt), /private|synthetic exercise failure/);
+  assert.equal(receipt.cleanup, true);
+  await assert.rejects(stage.run(), { code: "EEXIST" });
+});
+
+test("routed progress distinguishes zero traffic from unavailable observations before cleanup", async t => {
+  const stage = await fixture(t, undefined, undefined, async () => ({
+    site: { readyPublished: true, shimRequests: 0, bridgeRequests: -1, gatewayIngressEvents: 999,
+      nativeTerminal: "not-observed", gatewayStatus: 600, extra: "private response" },
+    relay: { granted: false, forwardReceived: false, attempted: false, streamOpened: false, bodyObserved: false, completed: false },
+  }));
+  const receipt = await stage.run();
+  assert.deepEqual(receipt.diagnostic.routedProgress, {
+    site: { readyPublished: true, shimRequests: 0, gatewayIngressEvents: 255, gatewayStatus: null,
+      gatewayCleanEof: null, bridgeRequests: null, nativeTerminal: "not-observed",
+      completionRead: null, firstDeltaRead: null, usageRowObserved: null },
+    relay: { granted: false, forwardReceived: false, attempted: false, egressEntered: null,
+      transportStarted: null, tlsConnected: null, streamOpened: false, bodyObserved: false, completed: false },
+  });
   assert.doesNotMatch(JSON.stringify(receipt), /private|synthetic exercise failure/);
   assert.equal(receipt.cleanup, true);
   await assert.rejects(stage.run(), { code: "EEXIST" });

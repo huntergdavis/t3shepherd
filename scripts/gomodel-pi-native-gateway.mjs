@@ -168,6 +168,7 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
     return {
       origin, key: receipt.value, pid: child.pid, stop,
       traffic: () => packets,
+      progress: () => ({ gatewayStatus: observation?.status, gatewayCleanEof: observation?.cleanEof }),
       wire() {
         if (!observation?.cleanEof || observation.duplicate) throw refuse();
         return { ...observation, alias: lane.model, textBeforeCompletion: true, catalogCalls: 0, upstreamAttempts: 1 };

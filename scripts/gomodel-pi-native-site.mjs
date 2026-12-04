@@ -96,14 +96,18 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     attachments: [], createdBy: "user", creationSource: "server", freshContext: true,
     dispatchMode: { type: "start_immediately" },
   });
-  const completed = (server, id, status) => until(async () => {
+  const completed = (server, id, status, observe = () => {}) => until(async () => {
     signal.throwIfAborted();
     const run = (await projection(server)).runs.find(row => row.id === id && row.completedAt);
-    if (run) requireSite(run.status === status);
+    if (run) {
+      observe(run.status);
+      requireSite(run.status === status);
+    }
     return run;
   }, "terminal Pilot Pi turn");
 
   let phase = "prepare";
+  let progress = () => undefined;
   async function mark(next) {
     phase = next;
     await reportSubstage(phase);
@@ -186,21 +190,41 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       requireSite(response.status === expected && exact(observe(), before));
       denials.push({ target, status: response.status, upstreamAdded: 0, rowsAdded: 0 });
     }
+    const beforeRouted = { shim: shimTraffic, gateway: gateway.traffic(), bridge: bridge.requests() };
+    const milestones = {
+      readyPublished: false, nativeTerminal: "not-observed",
+      completionRead: false, firstDeltaRead: false, usageRowObserved: false,
+    };
+    progress = () => ({
+      ...milestones,
+      shimRequests: shimTraffic - beforeRouted.shim,
+      gatewayIngressEvents: gateway.traffic() - beforeRouted.gateway,
+      bridgeRequests: bridge.requests() - beforeRouted.bridge,
+      ...gateway.progress?.(),
+    });
     await mark("routed completion");
     requireSite(gateway.traffic() === 0);
     await save(join(stagedProfile, "ready.json"), { ...request, baseUrl: shim.piBaseUrl });
-    await completed(native, request.runId, "completed");
+    milestones.readyPublished = true;
+    await completed(native, request.runId, "completed", status => {
+      milestones.nativeTerminal = status === "completed" ? "completed" : "other-terminal";
+    });
     const done = await read(join(stagedProfile, "completion.json"));
+    milestones.completionRead = true;
     const first = await read(join(stagedProfile, "first-delta.json"));
+    milestones.firstDeltaRead = true;
     requireSite(attemptId && exact(done.request, request) && exact(first.request, request) &&
       first.completionId === done.completionId && first.observedAt < done.observedAt);
     await closeAdmission();
     await until(() => {
       const rows = gateway.rows();
       requireSite(rows.length <= 1);
-      return rows.length === 1;
+      milestones.usageRowObserved = rows.length === 1;
+      return milestones.usageRowObserved;
     }, "GoModel flushed usage row");
 
+    const routed = progress();
+    progress = () => routed;
     await mark("wrong-lane control");
     registry.prepare("DELETE FROM bindings").run();
     const beforeWrong = [...observe(), shimTraffic, gateway.traffic()];
@@ -270,7 +294,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     requireSite(row.length === 1 && wire.completionId === done.completionId && exact(wire.tokens, done.tokens));
     return { request: { ...request, attemptId }, wire, row: { ...row[0], matches: row.length }, denials, bypass, restore };
   }
-  return { close, async exercise() {
+  return { close, progress: () => progress(), async exercise() {
     try { return await exercise(); }
     catch (error) {
       const frames = String(error.stack).split("\n").slice(1).filter(line =>
