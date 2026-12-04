@@ -67,6 +67,7 @@ export async function startFixtureT3({ bin, base, cwd, env }) {
   const closed = new Promise(resolve => child.once("close", (_code, signal) => resolve(signal)));
   await once(child, "spawn");
   let ws, stopping;
+  let phase = "environment discovery";
   const stop = () => stopping ??= (async () => {
     ws?.close();
     const deadline = setTimeout(() => child.kill("SIGKILL"), 7000);
@@ -84,9 +85,10 @@ export async function startFixtureT3({ bin, base, cwd, env }) {
       const response = await fetch(origin + "/.well-known/t3/environment", {
         signal: AbortSignal.timeout(1000),
       }).catch(() => undefined);
-      return response?.ok && response.json();
+      return response?.ok && await response.json().catch(() => undefined);
     }, "disposable T3 environment");
     assert.ok(environmentId, "Disposable T3 reported an environment ID");
+    phase = "RPC ticket";
     const response = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
       method: "POST", body: "{}", signal: AbortSignal.timeout(14_000),
       headers: { "content-type": "application/json", authorization: "Bearer " + stdout.trim(),
@@ -96,10 +98,11 @@ export async function startFixtureT3({ bin, base, cwd, env }) {
     const { ticket } = await response.json();
     ws = new WebSocket("ws://127.0.0.1:" + port + "/ws?wsTicket=" +
       encodeURIComponent(ticket) + "&orchestrationProtocol=2");
+    phase = "RPC websocket";
     await once(ws, "open", { signal: AbortSignal.timeout(18_000) });
     return { environmentId, rpc: rpcClient(ws), stop };
   } catch (error) {
     await stop();
-    throw error;
+    throw new Error("Disposable T3 " + phase + ": " + error.message, { cause: error });
   }
 }
