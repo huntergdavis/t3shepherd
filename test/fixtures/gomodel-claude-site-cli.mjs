@@ -138,12 +138,19 @@ async function fixture() {
     const result = await exec(process.execPath, command, { env, timeout: 400_000 }).catch(error => error);
     receipt = JSON.parse(result.stdout);
     await save(join(evidence, "worker-receipt.json"), receipt);
+    await copyFile(join(home, "supervisor-failures.jsonl"), join(evidence, "supervisor-failures.jsonl"))
+      .catch(error => { if (error.code !== "ENOENT") throw error; });
     await copyFile(join(layout.tmp, "claude-site-failures.jsonl"), join(evidence, "site-failures.jsonl"))
       .catch(error => { if (error.code !== "ENOENT") throw error; });
     await save(join(evidence, "observations.json"), { hits, failures, head: revision, tree, adapterSha256: plan.adapterSha256 });
     assert.equal(await identity(settings), settingsIdentity);
-    assert.deepEqual(await readFile(settings), saved);
+    const finalSettings = await readFile(settings);
+    assert.deepEqual(finalSettings, saved);
+    await save(join(evidence, "stopped-readback.json"), {
+      settingsIdentity, bytes: finalSettings.length, sha256: sha(finalSettings),
+    });
     assert.equal(receipt.result, "qualified");
+    assert.equal(result.code, undefined);
     assert.equal(hits, 2);
     assert.deepEqual(failures, []);
     assert.equal(receipt.restore.directProcessExited, true);
