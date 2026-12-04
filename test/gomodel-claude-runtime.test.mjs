@@ -1,47 +1,49 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile, chmod } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile, chmod, rename, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { runClaudeStage } from "../lib/gomodel-claude-stage.mjs";
+import { claudeStageLayout, runClaudeStage } from "../lib/gomodel-claude-stage.mjs";
 import { createClaudeRuntime } from "../scripts/gomodel-claude-runtime.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
-async function setup(t, role, swapProcesses = false) {
+async function setup(t, role, { swapProcesses = false, aliasSettings = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "claude-worker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const runPath = join(root, "run-one");
-  const site = join(runPath, "site");
-  const base = join(site, "t3");
-  const cwd = join(site, "project");
-  await mkdir(join(base, "userdata"), { recursive: true, mode: 0o700 });
-  await mkdir(cwd, { mode: 0o700 });
-  const registry = join(site, "registry.sqlite");
+  const epoch = "epoch";
+  const layout = claudeStageLayout(root, epoch);
+  const { run: runPath, base, project: cwd, tmp, registry, configuration, baseline, settings } = layout;
+  for (const path of [runPath, join(base, "userdata"), cwd, tmp]) {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+  }
   const db = new DatabaseSync(registry);
   db.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
   db.prepare("INSERT INTO bindings VALUES ('env', 'project', ?, 'thread', NULL)").run(role);
   db.close();
   await chmod(registry, 0o600);
-  const configuration = join(runPath, "configuration.json");
-  const baseline = join(runPath, "direct.json");
-  const settings = join(base, "userdata/settings.json");
   const adapterPath = join(root, "site-binding.mjs");
   const saved = JSON.stringify({ providerInstances: { claude: { driver: "claudeAgent" }, pi: { driver: "pi" } } });
-  const config = JSON.stringify({ root: site, base, registry, swapProcesses, registrySha256: sha(await readFile(registry)) });
   const bytes = await readFile(new URL("./fixtures/gomodel-claude-worker-site.mjs", import.meta.url));
-  for (const [path, content] of [[settings, saved], [baseline, saved], [configuration, config], [adapterPath, bytes]]) {
+  for (const [path, content] of [[settings, saved], [baseline, saved], [adapterPath, bytes]]) {
     await writeFile(path, content, { mode: 0o600 });
   }
+  const identity = async path => {
+    const info = await stat(path);
+    return `${info.dev}:${info.ino}`;
+  };
+  const config = JSON.stringify({ ...layout, swapProcesses, registrySha256: sha(await readFile(registry)),
+    registryIdentity: await identity(registry), settingsIdentity: await identity(settings) });
+  await writeFile(configuration, config, { mode: 0o600 });
   const node = await realpath("/usr/bin/node");
   const pin = sha(await readFile(node));
   const pins = { t3: pin, gateway: pin, claude: pin };
   const release = { revision: "revision", tree: "tree", pushCi: "123" };
   const now = Date.now();
   const plan = {
-    version: 1, approvalId: "one", epoch: "epoch", operator: "test", host: "test", uid: process.getuid(),
+    version: 1, approvalId: "one", epoch, operator: "test", host: "test", uid: process.getuid(),
     canaryReceipt: "7403528037", release, pins, artifacts: { t3: node, gateway: node, claude: node },
     lane: { environment: "env", project: "project", role: "writer", thread: "thread", instance: "claude",
       model: "claude-sonnet-4-6", tenant: "tenant", cwd, scope: "/projects/project/roles/writer" },
@@ -51,17 +53,17 @@ async function setup(t, role, swapProcesses = false) {
     window: { notBefore: new Date(now - 1000).toISOString(), deadline: new Date(now + 30_000).toISOString() },
     denials: ["missing-bearer", "outside-model", "outside-model-beta"],
   };
-  const identity = async path => {
-    const info = await stat(path);
-    return `${info.dev}:${info.ino}`;
-  };
   await writeFile(join(runPath, "launch.json"), JSON.stringify(plan), { mode: 0o600 });
   await writeFile(join(root, "approval-one.json"), JSON.stringify({ decision: "approved", purpose: "claude-stage",
-    id: plan.approvalId, planSha256: sha(JSON.stringify(plan)), custody: await identity(root),
+    id: plan.approvalId, epoch, planSha256: sha(JSON.stringify(plan)), custody: await identity(root),
     run: await identity(runPath) }), { mode: 0o600 });
+  if (aliasSettings) {
+    await rename(settings, settings + ".aliased");
+    await symlink(settings + ".aliased", settings);
+  }
   let attempts = 0;
   const receipt = await runClaudeStage({
-    root, runPath, approvalId: plan.approvalId, operator: plan.operator, uid: plan.uid, host: plan.host,
+    root, runPath, epoch, approvalId: plan.approvalId, operator: plan.operator, uid: plan.uid, host: plan.host,
     release, adapterPath, pins, loadAdapter: binding => createClaudeRuntime(binding, async () => async () => ({
       type: "text/event-stream", requestId: "req-" + ++attempts,
       body: (async function* () { yield Buffer.from("data: fixture\n\n"); })(),
@@ -91,9 +93,16 @@ test("wrong scoped role blocks worker egress and restores disposable settings", 
 
 
 test("matching executable bytes cannot substitute a sibling for the Claude descendant", namespaceTest, async t => {
-  const { receipt, attempts } = await setup(t, "Writer", true);
+  const { receipt, attempts } = await setup(t, "Writer", { swapProcesses: true });
   assert.equal(attempts, 0);
   assert.equal(receipt.result, "incomplete");
   assert.equal(receipt.teardown?.nativeStopped, true);
   assert.equal(receipt.restore?.baselineReadBack, true);
+});
+
+test("canonical settings path rejects a symlink to the pinned inode before egress", async t => {
+  const { receipt, attempts } = await setup(t, "Writer", { aliasSettings: true });
+  assert.equal(attempts, 0);
+  assert.equal(receipt.result, "incomplete");
+  assert.equal(receipt.teardown, null);
 });

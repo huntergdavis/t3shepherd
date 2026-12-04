@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { fstatSync, fsyncSync, ftruncateSync, readSync, writeSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, lstat, realpath } from "node:fs/promises";
 import { createServer } from "node:http";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -43,13 +43,18 @@ async function run() {
   const connections = new Set();
   const lifetime = new AbortController();
 
+  async function checkSettingsIdentity() {
+    if (settingsPath !== await realpath(settingsPath) ||
+        fileIdentity(fstatSync(settingsFd)) !== fileIdentity(await lstat(settingsPath))) throw refuse();
+  }
+
   async function checkSettings(expected) {
-    if (fileIdentity(fstatSync(settingsFd)) !== fileIdentity(await stat(settingsPath)) ||
-        !readHandle(settingsFd).equals(expected)) throw refuse();
+    await checkSettingsIdentity();
+    if (!readHandle(settingsFd).equals(expected)) throw refuse();
   }
 
   async function writeSettings(bytes) {
-    if (fileIdentity(fstatSync(settingsFd)) !== fileIdentity(await stat(settingsPath))) throw refuse();
+    await checkSettingsIdentity();
     if (writeSync(settingsFd, bytes, 0, bytes.length, 0) !== bytes.length) throw refuse();
     ftruncateSync(settingsFd, bytes.length);
     fsyncSync(settingsFd);
@@ -92,7 +97,7 @@ async function run() {
 
   async function stagePair(input) {
     ({ plan, config } = input);
-    settingsPath = join(config.base, "userdata/settings.json");
+    settingsPath = config.settings;
     baseline = readHandle(baselineFd);
     if (sha(baseline) !== plan.baselineSha256) throw refuse();
     await checkSettings(baseline);
@@ -125,8 +130,16 @@ async function run() {
       // Site supplies the native control handles. Check the active selection
       // after cancelling, while its server is still readable.
       if (stage) {
-        await stage.cancel();
-        if ((await stage.project()).runs.some(run => run.status === "running" && !run.completedAt)) throw refuse();
+        const active = run => run.status === "running" && !run.completedAt;
+        const runs = (await stage.project()).runs.filter(active);
+        if (runs.length > 1 || (runs.length === 1 && !runs[0].id)) throw refuse();
+        if (runs.length === 1) {
+          const runId = runs[0].id;
+          await stage.cancel(runId);
+          const after = (await stage.project()).runs;
+          if (after.some(active) || !after.some(run => run.id === runId && run.completedAt &&
+              ["interrupted", "cancelled", "canceled"].includes(run.status))) throw refuse();
+        }
       }
     } finally {
       await Promise.all([site?.stopStage(), closed]);
@@ -155,8 +168,8 @@ async function run() {
     if (op === "stop") return stop();
     if (op === "restore" && stopping && !restored && baseline) {
       restored = true;
-      try { await stopping; }
-      finally { await writeSettings(baseline); }
+      await stopping;
+      await writeSettings(baseline);
       if (!stage) throw refuse();
       const before = await site.traffic();
       const bridgeBefore = bridgeRequests;
@@ -165,9 +178,11 @@ async function run() {
         if (direct.environmentId !== plan.lane.environment ||
             !await peer.call("direct-process", await direct.processes())) throw refuse();
         await direct.verify();
-        await checkSettings(baseline);
       } finally { await direct.stop(); }
       if (!isDeepStrictEqual(await listProcesses(), baseProcesses)) throw refuse();
+      // Stock may persist defaults during direct verification. Restore the
+      // approved bytes again only after the direct process tree has exited.
+      await writeSettings(baseline);
       const after = await site.traffic();
       if (!isDeepStrictEqual(before, after) || bridgeBefore !== bridgeRequests) throw refuse();
       return { environment: direct.environmentId, directLaunch: true, directProcessExited: true,
@@ -178,10 +193,7 @@ async function run() {
 
   process.send({ type: "claude-worker-ready", proof });
   await once(process, "disconnect");
-  try { await stop(); }
-  finally {
-    if (baseline && settingsPath) await writeSettings(baseline);
-  }
+  await stop();
 }
 
 process.umask(0o077);

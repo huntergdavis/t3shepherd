@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -53,7 +53,10 @@ export async function bindWorker({ plan, config }) {
       return {
         environmentId: lane.environment,
         async project() { return { runs: active ? [active.run] : [], attempts: active ? [active.attempt] : [] }; },
-        async cancel() { active = undefined; },
+        async cancel(runId) {
+          if (active?.run.id !== runId) throw new Error("wrong disposable run");
+          active.run = { ...active.run, status: "interrupted", completedAt: "now" };
+        },
         async processes() {
           return config.swapProcesses ?
             { t3: native.t3, claude: gateway.pid, gateway: native.claude } :
@@ -114,7 +117,9 @@ export async function bindWorker({ plan, config }) {
       if (saved.providerInstances[lane.instance].syntheticStaged) throw new Error("disposable baseline missing");
       const direct = await startNative();
       return { environmentId: lane.environment, async processes() { return { t3: direct.t3, claude: direct.claude }; },
-        async verify() {}, stop: direct.stop };
+        async verify() {
+          await writeFile(config.settings, JSON.stringify({ ...saved, nativeDefault: true }));
+        }, stop: direct.stop };
     },
   };
 }

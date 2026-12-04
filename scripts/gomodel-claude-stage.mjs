@@ -7,15 +7,15 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { createClaudeStageEgress } from "../lib/gomodel-egress-relay.mjs";
 import { createClaudeRuntime, readClaudeCredential } from "./gomodel-claude-runtime.mjs";
-import { runClaudeStage } from "../lib/gomodel-claude-stage.mjs";
+import { claudeStageLayout, runClaudeStage } from "../lib/gomodel-claude-stage.mjs";
 
 const exec = promisify(execFile);
 const checkout = dirname(dirname(fileURLToPath(import.meta.url)));
 
 async function main(args, signal) {
-  const [mode, approvalId, pushCi] = args;
+  const [mode, approvalId, epoch, pushCi] = args;
   const operator = userInfo();
-  if (args.length !== 3 || mode !== "--approved-stage" || !/^[1-9][0-9]*$/.test(pushCi) ||
+  if (args.length !== 4 || mode !== "--approved-stage" || !/^[1-9][0-9]*$/.test(pushCi) ||
       operator.username !== "hunter" || operator.uid === 0 || hostname() !== "cell" ||
       process.platform !== "linux" || process.env.T3SHEPHERD_BYPASS_GOMODEL === "1") {
     throw new Error("invalid_launch");
@@ -26,17 +26,17 @@ async function main(args, signal) {
   if (rootPath !== await realpath(checkout) || await git("status", "--porcelain=v1", "--untracked-files=all")) {
     throw new Error("dirty_launch");
   }
-  const root = join(operator.homedir, "workspace", "t3shepherd-scratch", "vp-claude-launches");
-  const runPath = join(root, `run-${approvalId}`);
+  const root = join(operator.homedir, "workspace", "t3shepherd-scratch", "vp200-launches");
+  const layout = claudeStageLayout(root, epoch);
   return runClaudeStage({
-    root, runPath, approvalId,
+    root, runPath: layout.run, approvalId, epoch,
     operator: operator.username, uid: operator.uid, host: hostname(), release: { revision, tree, pushCi },
     adapterPath: join(root, "site-binding.mjs"), signal,
     loadAdapter: (bytes, plan) => {
-      if (plan.configuration !== join(runPath, "configuration.json") ||
-          plan.baseline !== join(runPath, "direct.json")) throw new Error("invalid_site");
+      if (plan.configuration !== layout.configuration ||
+          plan.baseline !== layout.baseline) throw new Error("invalid_site");
       return createClaudeRuntime(bytes, async () =>
-        createClaudeStageEgress(await readClaudeCredential(runPath, plan.custody.provider), plan.lane.model));
+        createClaudeStageEgress(await readClaudeCredential(layout.run, plan.custody.provider), plan.lane.model));
     },
   });
 }

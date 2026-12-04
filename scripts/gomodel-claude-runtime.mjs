@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { lstat, open, realpath, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { lstat, open, realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createClaudeMessagesGate, readClaudeStageExecutable } from "../lib/gomodel-claude-stage.mjs";
+import { claudeStageLayout, createClaudeMessagesGate, readClaudeStageExecutable } from "../lib/gomodel-claude-stage.mjs";
 import { descendantProcesses, fileIdentity, processIdentity } from "../lib/gomodel-stage-supervision.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
@@ -27,7 +27,8 @@ async function privateFile(path, flags) {
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid() ||
-        (info.mode & 0o777) !== 0o600 || info.size > 256 * 1024) throw refuse();
+        (info.mode & 0o777) !== 0o600 || info.size > 256 * 1024 ||
+        fileIdentity(await lstat(path)) !== fileIdentity(info)) throw refuse();
     return handle;
   } catch (error) {
     await handle.close();
@@ -57,12 +58,16 @@ export function createClaudeRuntime(bytes, openUpstream) {
       if (sha(data) !== approved.configurationSha256) throw refuse();
       config = JSON.parse(data);
     } finally { await file.close(); }
-    const { root, base, registry } = config;
-    if (root !== await realpath(root) || root !== resolve(dirname(approved.configuration), "site") ||
-        base !== join(root, "t3") || registry !== join(root, "registry.sqlite") ||
-        !approved.lane.cwd.startsWith(root + "/") || !approved.baseline.startsWith(dirname(root) + "/")) throw refuse();
-    const rootStat = await stat(root);
-    if (rootStat.uid !== process.getuid() || (rootStat.mode & 0o777) !== 0o700) throw refuse();
+    const layout = claudeStageLayout(dirname(dirname(approved.configuration)), approved.epoch);
+    const { run, base, project, tmp, registry } = layout;
+    if (approved.configuration !== layout.configuration || approved.baseline !== layout.baseline ||
+        approved.lane.cwd !== project || !["run", "base", "project", "tmp", "registry", "settings"]
+          .every(key => config[key] === layout[key])) throw refuse();
+    for (const path of [run, base, project, tmp, dirname(layout.settings)]) {
+      if (path !== await realpath(path)) throw refuse();
+      const info = await lstat(path);
+      if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o777) !== 0o700) throw refuse();
+    }
     for (const suffix of ["-wal", "-shm", "-journal"]) {
       const exists = await lstat(registry + suffix).then(() => true, error => {
         if (error.code !== "ENOENT") throw error;
@@ -72,9 +77,11 @@ export function createClaudeRuntime(bytes, openUpstream) {
     }
     const registryHandle = await privateFile(registry, constants.O_RDONLY);
     try {
-      if (sha(await registryHandle.readFile()) !== config.registrySha256) throw refuse();
+      if (fileIdentity(await registryHandle.stat()) !== config.registryIdentity ||
+          sha(await registryHandle.readFile()) !== config.registrySha256) throw refuse();
     } finally { await registryHandle.close(); }
-    settings = await privateFile(join(base, "userdata/settings.json"), constants.O_RDWR);
+    settings = await privateFile(layout.settings, constants.O_RDWR);
+    if (fileIdentity(await settings.stat()) !== config.settingsIdentity) throw refuse();
     direct = await privateFile(approved.baseline, constants.O_RDONLY);
     baseline = await direct.readFile();
     if (sha(baseline) !== approved.baselineSha256 || !baseline.equals(await settings.readFile())) throw refuse();
@@ -86,10 +93,11 @@ export function createClaudeRuntime(bytes, openUpstream) {
       "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
       "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
       "--proc", "/proc", "--dev", "/dev", "--ro-bind", checkout, checkout,
-      ...paths.flatMap(path => ["--ro-bind", path, path]), "--bind", root, root, "--ro-bind", registry, registry,
-      "--chdir", root, "/usr/bin/node", worker,
+      ...paths.flatMap(path => ["--ro-bind", path, path]), "--bind", base, base, "--bind", tmp, tmp,
+      "--ro-bind", registry, registry, "--ro-bind", layout.baseline, layout.baseline,
+      "--chdir", project, "/usr/bin/node", worker,
     ], {
-      cwd: root, env: { PATH: "/usr/bin:/bin", HOME: root, TMPDIR: root, LANG: "C.UTF-8" },
+      cwd: project, env: { PATH: "/usr/bin:/bin", HOME: base, TMPDIR: tmp, LANG: "C.UTF-8" },
       stdio: ["ignore", "ignore", "ignore", "ipc", settings.fd, direct.fd],
     });
     launched = true;
@@ -172,8 +180,9 @@ export function createClaudeRuntime(bytes, openUpstream) {
         const result = await call("restore", null, signal);
         if (!stopResult || !restorationPid || !result?.directProcessExited ||
             await processIdentity(restorationPid).catch(() => null) || before !== gate?.attempts()) throw refuse();
-        const path = join(config.base, "userdata/settings.json");
-        if (fileIdentity(await stat(path)) !== fileIdentity(await settings.stat())) throw refuse();
+        const path = config.settings;
+        if (path !== await realpath(path) ||
+            fileIdentity(await lstat(path)) !== fileIdentity(await settings.stat())) throw refuse();
         const data = Buffer.alloc((await settings.stat()).size);
         await settings.read(data, 0, data.length, 0);
         if (sha(data) !== plan.baselineSha256) throw refuse();
@@ -191,7 +200,7 @@ export function createClaudeRuntime(bytes, openUpstream) {
             // A failed/forced worker still leaves the disposable settings
             // under our anchored handle. Restore only once the group is gone.
             if (!settled && launched && exited && baseline &&
-                fileIdentity(await stat(join(config.base, "userdata/settings.json"))) === fileIdentity(await settings.stat())) {
+                config.settings === await realpath(config.settings) && fileIdentity(await lstat(config.settings)) === fileIdentity(await settings.stat())) {
               await settings.write(baseline, 0, baseline.length, 0);
               await settings.truncate(baseline.length);
               await settings.sync();

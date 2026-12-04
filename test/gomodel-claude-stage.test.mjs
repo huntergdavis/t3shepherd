@@ -13,7 +13,7 @@ async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "claude-stage-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const approvalId = "approved";
-  const runPath = join(root, "run-approved");
+  const runPath = join(root, "run-epoch");
   await mkdir(runPath, { mode: 0o700 });
   const now = Date.now();
   const release = { revision: "revision", tree: "tree", pushCi: "123" };
@@ -41,7 +41,7 @@ async function fixture(t) {
   };
   await writeFile(join(runPath, "launch.json"), JSON.stringify(plan), { mode: 0o600 });
   await writeFile(join(root, "approval-approved.json"), JSON.stringify({
-    decision: "approved", purpose: "claude-stage", id: approvalId, planSha256: sha(JSON.stringify(plan)),
+    decision: "approved", purpose: "claude-stage", id: approvalId, epoch: plan.epoch, planSha256: sha(JSON.stringify(plan)),
     custody: await identity(root), run: await identity(runPath),
   }), { mode: 0o600 });
   const pids = { t3: 11, claude: 12, gateway: 13 };
@@ -84,7 +84,7 @@ async function fixture(t) {
     },
   };
   return {
-    runtime, plan, options: { root, runPath, approvalId, adapterPath, release, pins, uid: plan.uid,
+    runtime, plan, options: { root, runPath, approvalId, epoch: plan.epoch, adapterPath, release, pins, uid: plan.uid,
       operator: plan.operator, host: plan.host, now: () => now, loadAdapter: async () => runtime,
       processDigest: async pid => pins[Object.keys(pids).find(role => pids[role] === pid)] },
   };
@@ -117,6 +117,8 @@ test("expired or mismatched approval does not load the adapter", async t => {
   const { options } = await fixture(t);
   await assert.rejects(runClaudeStage({ ...options, now: () => Date.now() + 120000 }));
   await assert.rejects(runClaudeStage({ ...options, host: "other" }));
+  await assert.rejects(runClaudeStage({ ...options, epoch: options.approvalId }));
+  await assert.rejects(runClaudeStage({ ...options, approvalId: options.epoch }));
   await writeFile(options.adapterPath, "wrong");
   await assert.rejects(runClaudeStage(options));
   await writeFile(options.adapterPath, "runtime");
