@@ -77,7 +77,12 @@ async function provisionProfiles({ stock, direct, stagedModel, project, role, pa
     .replace('"/attr/p/example/r/writer/prov/pi/v1"', JSON.stringify(`/attr/p/${project}/r/${role}/prov/pi/v1`))
     .replace("process.env.PI_FIXTURE_PACKAGE", JSON.stringify(packageRoot))
     .replace("process.env.PI_FIXTURE_PENDING_BASE", '"http://127.0.0.1:1/pending/v1"')
-    .replace("maxTokens: 256,", `maxTokens: ${outputTokens},`);
+    // The loopback URL would otherwise select Pi's generic OpenAI defaults.
+    // Keep the stock OpenCode Go wire schema while applying the approved cap.
+    .replace("maxTokens: 256,", `maxTokens: ${outputTokens}, compat: {
+        supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: true,
+        maxTokensField: "max_tokens",
+      },`);
   await writeFile(stageSource, extension, { mode: 0o600, flag: "wx" });
   const observerSource = (await readFile(join(fixture, "gomodel-pi-replay-observer.mjs"), "utf8"))
     .replace('"./gomodel-pi-cold-start-extension.mjs"', JSON.stringify(stageSource));
