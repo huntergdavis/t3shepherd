@@ -2,7 +2,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, readFile, readdir, readlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
@@ -182,9 +182,17 @@ async function claudeProcess(t3, plan) {
         if (await readlink(proc + "/exe") !== binary || await readlink(proc + "/cwd") !== cwd) continue;
         const argv = (await readFile(proc + "/cmdline", "utf8")).split("\0");
         if (!argv.includes("stream-json")) continue;
-        const stat = await readFile(proc + "/stat", "utf8");
-        const parent = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
-        if (parent === t3.pid) matches.push({ pid: Number(pid), argv });
+        let ancestor = Number(pid);
+        const visited = new Set();
+        while (ancestor > 1 && !visited.has(ancestor)) {
+          visited.add(ancestor);
+          const stat = await readFile("/proc/" + ancestor + "/stat", "utf8");
+          ancestor = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+          if (ancestor === t3.pid) {
+            matches.push({ pid: Number(pid), argv });
+            break;
+          }
+        }
       } catch (error) {
         if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
       }
@@ -249,7 +257,7 @@ async function* observeSse(source, wire, onStop, model) {
   let total = 0;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const usage = {};
-  let textDelta = false;
+  let firstText;
   for await (const chunk of source) {
     total += chunk.length;
     requireSite(total <= maxStreamBytes);
@@ -268,12 +276,12 @@ async function* observeSse(source, wire, onStop, model) {
           wire.messageId = event.message.id;
           tokenUsage(usage, event.message.usage);
         } else if (event.type === "content_block_delta" && event.delta?.type === "text_delta" && event.delta.text) {
-          textDelta = true;
+          firstText ??= event.delta.text;
         } else if (event.type === "message_delta") tokenUsage(usage, event.usage);
         else if (event.type === "message_stop") {
-          requireSite(wire.stopEvents === 0 && textDelta && wire.messageId);
+          requireSite(wire.stopEvents === 0 && bounded(firstText, 8192) && wire.messageId);
           wire.stopEvents++;
-          await onStop(wire.messageId);
+          await onStop(wire.messageId, firstText);
           wire.deltaBeforeCompletion = true;
         } else requireSite(event.type !== "error");
       }
@@ -321,7 +329,8 @@ async function startGateway(plan, config, bridge, apiKey) {
   const port = config.site.gatewayPort;
   const origin = "http://127.0.0.1:" + port;
   await mkdir(dir, { mode: 0o700 });
-  await writeFile(join(dir, "config.yaml"), JSON.stringify({
+  const gatewayConfig = join(dir, "config.yaml");
+  await writeFile(gatewayConfig, JSON.stringify({
     server: { port: String(port), master_key: master, auth_verify_enabled: true,
       user_path_header: "x-gomodel-user-path", enable_passthrough_routes: true,
       enabled_passthrough_providers: ["anthropic"], realtime_enabled: false },
@@ -349,9 +358,13 @@ async function startGateway(plan, config, bridge, apiKey) {
     requireSite(status === 201 && isDeepStrictEqual(body.allowed_models, allowed) &&
       body.passthrough_access === true && !body.dashboard_access && bounded(body.value, 512));
     return { db, origin, pid: child.pid, key: body.value,
-      async stop() { await stop(); await closedPort(origin); } };
+      async stop() {
+        try { await stop(); await closedPort(origin); }
+        finally { await rm(gatewayConfig, { force: true }); }
+      } };
   } catch (error) {
-    await stop();
+    try { await stop(); }
+    finally { await rm(gatewayConfig, { force: true }); }
     throw error;
   }
 }
@@ -370,8 +383,24 @@ function sitePlan(plan, config) {
   return site;
 }
 
+async function recordFailure(config, phase, error) {
+  // Persist the source line without storing exception text or request data.
+  const line = String(error.stack).split("\n").slice(2)
+    .find(frame => frame.includes("data:text/javascript"))?.match(/:(\d+):\d+\)?$/)?.[1];
+  await appendFile(join(config.tmp, "claude-site-failures.jsonl"),
+    JSON.stringify({ phase, line }) + "\n", { mode: 0o600 }).catch(() => {});
+}
+
 // The supervisor supplies the only bridge that can reach the provider.
-export async function bindWorker({ plan, config, signal }) {
+export async function bindWorker(input) {
+  try { return await bindSite(input); }
+  catch (error) {
+    await recordFailure(input.config, "bind", error);
+    throw error;
+  }
+}
+
+async function bindSite({ plan, config, signal }) {
   const site = sitePlan(plan, config);
   const { lane } = plan;
   const profileDir = join(config.tmp, "claude-profile");
@@ -402,6 +431,13 @@ export async function bindWorker({ plan, config, signal }) {
   const labels = ["project:" + lane.project, "role:" + lane.role, "provider:claudeagent"];
   const scopedPrefix = "/attr/p/" + lane.project + "/r/" + lane.role + "/prov/claudeagent";
   const turns = [];
+  const guard = (phase, operation) => async (...args) => {
+    try { return await operation(...args); }
+    catch (error) {
+      await recordFailure(config, phase, error);
+      throw error;
+    }
+  };
   let shim, upstream, gateway, native, stopping, current, holdThird = false, thirdSeen = false;
   let shimRequests = 0, gatewayRequests = 0, bridgeRequests = 0;
   let trafficViolation = false;
@@ -480,11 +516,13 @@ export async function bindWorker({ plan, config, signal }) {
         response.headers["content-type"]?.split(";")[0] === "text/event-stream");
       Object.assign(wire, { status: 200, sse: true, requestId });
       res.writeHead(200, { "content-type": "text/event-stream", "request-id": requestId });
-      await pipeline(Readable.from(observeSse(response, wire, async messageId => {
+      await pipeline(Readable.from(observeSse(response, wire, async (messageId, firstText) => {
+        const escaped = JSON.stringify(firstText).slice(1, -1);
         const item = await until(async () => {
           const projection = await project();
           return projection.runs.some(row => row.id === observed.runId && active(row)) &&
-            projection.turnItems.find(row => row.runId === observed.runId && row.id.includes(messageId));
+            projection.turnItems.find(row => row.runId === observed.runId && row.id.includes(messageId) &&
+              JSON.stringify(row).includes(escaped));
         }, { timeout: 8000, signal });
         observed.itemId = item.id;
       }, lane.model)), res);
@@ -572,17 +610,17 @@ export async function bindWorker({ plan, config, signal }) {
 
   return {
     bridgeBearer,
-    async stagedProfile(origin) {
+    stagedProfile: guard("profile", async origin => {
       await mkdir(profileDir, { mode: 0o700 });
-      upstream = await listener((req, res) => forwardBridge(req, res, origin));
-      shim = await listener(scopedRequest);
+      upstream = await listener(guard("bridge", (req, res) => forwardBridge(req, res, origin)));
+      shim = await listener(guard("shim", scopedRequest));
       return { ...selected, environment: Object.entries({
         CLAUDE_CONFIG_DIR: profileDir,
         ANTHROPIC_BASE_URL: loopback(shim) + scopedPrefix,
         ANTHROPIC_AUTH_TOKEN: ingressBearer,
       }).map(([name, value]) => ({ name, value, sensitive: false })) };
-    },
-    async startStage() {
+    }),
+    startStage: guard("stage-start", async () => {
       gateway = await startGateway(plan, config, loopback(upstream), gatewayProviderKey);
       native = await startT3(plan, config, baseEnv);
       return { environmentId: lane.environment, project: () => project(),
@@ -596,9 +634,9 @@ export async function bindWorker({ plan, config, signal }) {
           requireSite(Buffer.byteLength(JSON.stringify(body)) + 1024 <= site.inputTokenReserve);
           return site.inputTokenReserve + body.max_tokens;
         },
-        exercise, cancel: runId => cancel(native, lane.thread, runId),
+        exercise: guard("exercise", exercise), cancel: runId => cancel(native, lane.thread, runId),
       };
-    },
+    }),
     async stopStage() {
       return stopping ??= (async () => {
         await Promise.all([native?.stop(), gateway?.stop(), closeListener(shim), closeListener(upstream)]);
@@ -606,7 +644,7 @@ export async function bindWorker({ plan, config, signal }) {
       })();
     },
     async traffic() { return [shimRequests, gatewayRequests, bridgeRequests]; },
-    async startDirect() {
+    startDirect: guard("direct-start", async () => {
       requireSite((await readFile(config.settings)).equals(baseline));
       let sink;
       if (directLoopback) {
@@ -629,7 +667,7 @@ export async function bindWorker({ plan, config, signal }) {
           claude = await claudeProcess(direct, plan);
           return { t3: direct.pid, claude: claude.pid };
         },
-        async verify() {
+        verify: guard("direct-verify", async () => {
           const entries = (await readFile("/proc/" + claude.pid + "/environ", "utf8")).split("\0");
           for (const name of stoppedEnvironment) {
             const values = entries.filter(row => row.startsWith(name + "="));
@@ -640,7 +678,7 @@ export async function bindWorker({ plan, config, signal }) {
           const view = await project(direct, site.directThread);
           const running = view.runs.filter(active);
           requireSite(running.length === 1 && isDeepStrictEqual(running[0].modelSelection, selection));
-        },
+        }),
         async stop() {
           try {
             const view = await project(direct, site.directThread);
@@ -651,6 +689,6 @@ export async function bindWorker({ plan, config, signal }) {
             await Promise.all([direct.stop(), closeListener(sink)]);
           }
         } };
-    },
+    }),
   };
 }

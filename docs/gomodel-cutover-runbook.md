@@ -228,3 +228,24 @@ Advance only after the current canary and its bypass check pass.
 4. **Default change.** After the three receipts and the rollback checks, use a separate owner-authorized change to select the qualified default. Keep Antigravity direct.
 
 On a failed check, stop new turns for the affected canary and drain or end that canary. Use `T3SHEPHERD_BYPASS_GOMODEL=1` on its next launch with the saved direct arguments, environment, and profile. The flag is evaluated at launch. For Codex, verify which threads share the process before any restart and keep the canary isolated from other lanes. Confirm the direct baseline works and the canary sends zero requests to the shim, then restore that provider's saved configuration and repeat the direct check. Retain the first failure and sanitized rollback evidence before advancing. [Routing and attribution contract](gomodel-architecture.md) · [Credential boundary](gomodel-boundary.md)
+
+##### Stock Claude site binding
+
+The operator binding is `scripts/gomodel-claude-site-binding.mjs`. It is self-contained, uses only Node built-ins, and exports `bindWorker({plan, config, signal})`. After review and merge, only the VP copies those bytes to custody and pins their SHA-256 in the approved plan. The worker and binding do not install or activate anything outside the disposable stage.
+
+The same approved configuration includes a `site` object with these fields.
+
+| Field | Required input |
+| --- | --- |
+| `gatewayPort` | Free unprivileged IPv4 loopback port inside the worker namespace |
+| `directThread` | A distinct prebootstrapped thread in the same environment with the approved Claude model and instance |
+| `prompts` | Exactly two bounded approved texts for the cache create and reuse pair |
+| `outsideModel` | A different Claude model for the scoped key denials |
+| `inputTokenReserve` | Per-turn reservation covering at least the serialized request size plus framing headroom. The sum of both input and maximum output reservations must fit the approved total. |
+| `directHoldPort` | The isolated sink port when the saved baseline explicitly uses an HTTP loopback probe. Omit for a saved remote HTTPS profile. |
+
+T3 and Claude use their stock executables in the disposable base. The baseline must select the approved Claude binary. Put the stage registry snapshot and direct profile inside paths available to the worker. Start with both selected threads idle and use a fresh staged Claude profile so discovery and unrelated services cannot use the private gateway. The binding generates separate ephemeral ingress, managed inference, and bridge credentials. Only the outer supervisor can exercise the separately approved provider credential. GoModel and the binding's listeners are private to the worker namespace.
+
+The binding compares native projection and transcript identity to the observed streaming request and flushed SQLite row. It interrupts the exact third control before forwarding it. The direct launch inspects the saved profile and the selected stock process, then cancels the held or isolated run. For a local probe the binding owns a non-forwarding sink. For a remote HTTPS baseline the worker has no network route to the provider. The actual SDK must remain alive long enough for process and profile readback. A missing process, early exit, or missing native evidence leaves the receipt incomplete.
+
+Use `test/fixtures/run-gomodel-claude-site-cli.sh` from a clean exact-head checkout with sibling TMPDIR and the stock release artifacts in the sibling `upstream` directory. The fixture redirects the CLI's operator-home lookup and provider transport to disposable custody and a local TLS server. It executes the exact CLI, worker, approval and site binding bytes. The fixture does not establish the VP's live profile, cache availability or provider credentials.

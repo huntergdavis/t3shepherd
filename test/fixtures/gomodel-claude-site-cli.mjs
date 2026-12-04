@@ -138,6 +138,8 @@ async function fixture() {
     const result = await exec(process.execPath, command, { env, timeout: 400_000 }).catch(error => error);
     receipt = JSON.parse(result.stdout);
     await save(join(evidence, "worker-receipt.json"), receipt);
+    await copyFile(join(layout.tmp, "claude-site-failures.jsonl"), join(evidence, "site-failures.jsonl"))
+      .catch(error => { if (error.code !== "ENOENT") throw error; });
     await save(join(evidence, "observations.json"), { hits, failures, head: revision, tree, adapterSha256: plan.adapterSha256 });
     assert.equal(await identity(settings), settingsIdentity);
     assert.deepEqual(await readFile(settings), saved);
