@@ -29,7 +29,7 @@ function fixture(streamBody = ["data: hello\n\n", "data: [DONE]\n\n"]) {
 test("only the admitted body can stream through the fixed route once", async () => {
   const { calls, gate } = fixture();
   await assert.rejects(gate.forward(op, { body: body("mapped") }, signal));
-  gate.grant(body("approved", { prompt_cache_key: "synthetic-cache-hint" }), permit);
+  gate.grant(body("pilot", { prompt_cache_key: "synthetic-cache-hint" }), permit);
   for (const [operation, request] of [
     ["responses", body("mapped")],
     [op, body("other")],
