@@ -65,7 +65,7 @@ async function closeListener(server) {
   await closed;
 }
 
-function managedChild(executable, args, cwd, env) {
+function managedChild(executable, args, cwd, env, { t3Shutdown = false } = {}) {
   const child = spawn(executable, args, { cwd, env, stdio: "ignore" });
   const closed = new Promise(resolve => {
     child.once("close", (code, signal) => resolve({ code, signal }));
@@ -75,9 +75,11 @@ function managedChild(executable, args, cwd, env) {
   return { child, stop: () => stopping ??= (async () => {
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
     try {
-      child.kill("SIGTERM");
+      const signalled = child.kill("SIGTERM");
       const result = await closed;
-      if (result.code !== 0 && result.signal !== "SIGTERM") {
+      // Stock T3 reports 130 for the requested shutdown of its native command.
+      const interrupted = t3Shutdown && signalled && result.code === 130;
+      if (result.code !== 0 && result.signal !== "SIGTERM" && !interrupted) {
         throw Object.assign(reject(), { exitCode: result.code, exitSignal: result.signal });
       }
     } finally { clearTimeout(timer); }
@@ -146,7 +148,7 @@ async function startT3(plan, config, env, token) {
   await new Promise((resolve, rejectPromise) => portProbe.close(error => error ? rejectPromise(error) : resolve()));
   const origin = "http://127.0.0.1:" + port;
   const server = managedChild(t3, ["serve", "--base-dir", config.base, "--host", "127.0.0.1",
-    "--port", String(port), "--no-browser"], cwd, env);
+    "--port", String(port), "--no-browser"], cwd, env, { t3Shutdown: true });
   let ws, stopping;
   const stop = () => stopping ??= (async () => {
     ws?.close();
@@ -390,7 +392,8 @@ async function recordFailure(config, phase, error) {
   const line = String(error.stack).split("\n").slice(2)
     .find(frame => frame.includes("data:text/javascript") && !frame.includes("at requireSite "))?.match(/:(\d+):\d+\)?$/)?.[1];
   await appendFile(join(config.tmp, "claude-site-failures.jsonl"),
-    JSON.stringify({ phase, line, status: error.status, exitCode: error.exitCode, exitSignal: error.exitSignal }) + "\n", { mode: 0o600 }).catch(() => {});
+    JSON.stringify({ phase, line, status: error.status, bodyBytes: error.bodyBytes,
+      exitCode: error.exitCode, exitSignal: error.exitSignal }) + "\n", { mode: 0o600 }).catch(() => {});
 }
 
 // The supervisor supplies the only bridge that can reach the provider.
@@ -505,7 +508,8 @@ async function bindSite({ plan, config, signal }) {
         !tokenEquals(req.headers.authorization, "Bearer " + ingressBearer)) return res.writeHead(401).end();
     if (trafficViolation) return res.writeHead(403).end();
     const body = await readBody(req);
-    if (body.model !== lane.model || body.stream !== true) return res.writeHead(403).end();
+    if (body.model !== lane.model || body.stream !== true || !Number.isSafeInteger(body.max_tokens) ||
+        body.max_tokens <= 0 || body.max_tokens > plan.budget.maxOutputPerTurn) return res.writeHead(403).end();
     if (holdThird && !thirdSeen) { thirdSeen = true; return; }
     requireSite(!holdThird && !current && turns.length < 2);
     const view = await project();
@@ -645,7 +649,8 @@ async function bindSite({ plan, config, signal }) {
         reserve: guard("reserve", async body => {
           // Reserve the full approved input ceiling plus requested output.
           // Require enough room for the entire serialized body and framing.
-          requireSite(Buffer.byteLength(JSON.stringify(body)) + 1024 <= site.inputTokenReserve);
+          const bodyBytes = Buffer.byteLength(JSON.stringify(body));
+          if (bodyBytes + 1024 > site.inputTokenReserve) throw Object.assign(reject(), { bodyBytes });
           return site.inputTokenReserve + body.max_tokens;
         }),
         exercise: guard("exercise", exercise), cancel: runId => cancel(native, lane.thread, runId),

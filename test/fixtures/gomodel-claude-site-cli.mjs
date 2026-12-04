@@ -85,7 +85,7 @@ async function fixture() {
   const settingsIdentity = await identity(settings);
   const config = { ...layout, settingsIdentity, registryIdentity: await identity(registry),
     registrySha256: sha(await readFile(registry)), site: { gatewayPort: 18080, directHoldPort: directHoldPort,
-      directThread, outsideModel: "claude-opus-4-6", inputTokenReserve: 96 * 1024,
+      directThread, outsideModel: "claude-opus-4-6", inputTokenReserve: 2 * 1024 * 1024 + 1024,
       prompts: ["Respond with the first synthetic fixture reply.", "Respond with the second synthetic fixture reply."] } };
   await save(configuration, config);
   const adapterPath = join(root, "site-binding.mjs");
@@ -99,7 +99,7 @@ async function fixture() {
     adapterSha256: sha(await readFile(adapterPath)), lane: { environment, project, role: "vp-canary",
       thread: stageThread, instance, model, tenant: "synthetic", cwd: layout.project, scope: "/projects/t3shepherd/roles/vp-canary" },
     custody: { shim: "shim", inference: "inference", provider: "provider" },
-    budget: { messages: 2, maxOutputPerTurn: 4096, maxTokens: 220_000 }, ttlMs: 300_000,
+    budget: { messages: 2, maxOutputPerTurn: 4096, maxTokens: 2 * (config.site.inputTokenReserve + 4096) }, ttlMs: 300_000,
     window: { notBefore: new Date(Date.now() - 1000).toISOString(), deadline: new Date(Date.now() + 300_000).toISOString() },
     denials: ["missing-bearer", "outside-model", "outside-model-beta"] };
   await save(join(run, "launch.json"), plan);
