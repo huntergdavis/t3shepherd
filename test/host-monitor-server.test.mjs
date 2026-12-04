@@ -102,6 +102,24 @@ test("the owner Host panel read carries the monitor with source and sample time,
     await setProgress(382, 815);
     publish();
     assert.equal((await (await read("paired")).json()).poolradPercent, null);
+    for (const invalidManifest of [
+      '{"merged_c_callables":382,"locked_denominator":813,"unrelated":true}',
+      '{"merged_c_callables":0,"merged_c_callables":382,"locked_denominator":813}',
+      String.raw`{"merged_c_callables":0,"merged_c_callabl\u0065s":382,"locked_denominator":813}`,
+      '{"merged_c_callables":382,"locked_denominator":815,"locked_denominator":813}',
+      '{"merged_c_callables":382.5,"locked_denominator":813}',
+      "not-json",
+    ]) {
+      await writeFile(path.join(dir, manifest), invalidManifest);
+      publish();
+      const response = await read("paired");
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).poolradPercent, null, invalidManifest);
+    }
+    const escapedManifest = String.raw`{"locked_denominator":813, "merged_c_callabl\u0065s":382}`;
+    await writeFile(path.join(dir, manifest), escapedManifest);
+    publish();
+    assert.equal((await (await read("paired")).json()).poolradPercent, 382 * 100 / 813);
     git("update-ref", "-d", "refs/remotes/origin/main");
     const unavailable = await read("paired");
     assert.equal(unavailable.status, 200);
