@@ -89,7 +89,7 @@ SUMS
 )
 ```
 
-Run the replay from the same checkout. The runner verifies the executed release files and takes the shared Slot A lock for each invocation. The sandbox mounts the checkout and stock tools read-only, uses a sibling temporary directory and a private loopback network, and passes synthetic credentials to a synthetic Chat Completions upstream. The focused command runs the shim, provider config, resolver and explicit Pi inventory checks under the same lock.
+Run the replay from the same checkout. Both Pi runners copy the staged stock tree into a private directory for each invocation, verify the pinned entry files in that copy, and remove the copy on exit. Keep the staged inputs read-only during preparation. Each invocation still takes the shared Slot A lock before running the fixture. The sandbox mounts the checkout and stock tools read-only, uses a sibling temporary directory and a private loopback network, and passes synthetic credentials to a synthetic Chat Completions upstream. The focused command runs the shim, provider config, resolver and explicit Pi inventory checks under the same lock.
 
 ```sh
 bash test/fixtures/run-gomodel-pi-replay.sh replay

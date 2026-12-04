@@ -10,19 +10,14 @@ fi
 
 checkout=$(cd -- "$(dirname -- "$0")/../.." && pwd -P)
 lane=$(dirname -- "$checkout")
-upstream="$lane/upstream"
-(
-  cd -- "$upstream"
-  sha256sum -c <<'SUMS'
-8c2326d938f3bb9d13853a2e66a385f78eb556c27e1224d77a994e678efd9095  t3/t3
-e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774  node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
-2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c  gomodel
-SUMS
-)
-
+source "$checkout/test/fixtures/gomodel-pi-replay-stock.sh"
 receipts=$(mktemp -d "$lane/pi-$mode.XXXXXX")
-scratch=$(mktemp -d "$lane/tmp.XXXXXX")
-trap 'rm -rf -- "$scratch"' EXIT
+work=$(mktemp -d "$lane/tmp.XXXXXX")
+trap 'remove_pi_replay_work "$work"' EXIT
+scratch="$work/runtime"
+mkdir -- "$scratch"
+upstream="$work/stock"
+prepare_pi_replay_stock "$lane/upstream" "$upstream" | tee "$receipts/stock-checks.txt"
 printf 'Evidence directory %s\n' "$receipts"
 
 flock -w 45 -E 75 /home/hunter/workspace/t3shepherd-scratch/review258-259-slot-a.lock \
