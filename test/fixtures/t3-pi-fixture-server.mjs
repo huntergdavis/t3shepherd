@@ -54,7 +54,7 @@ function rpcClient(ws) {
   };
 }
 
-export async function startFixtureT3({ bin, base, cwd, env }) {
+export async function startFixtureT3({ bin, base, cwd, env, discoveryTimeout }) {
   const scopes = ["orchestration:operate", "orchestration:read", "providers:manage"];
   const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
     ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], {
@@ -86,7 +86,7 @@ export async function startFixtureT3({ bin, base, cwd, env }) {
         signal: AbortSignal.timeout(1000),
       }).catch(() => undefined);
       return response?.ok && await response.json().catch(() => undefined);
-    }, "disposable T3 environment");
+    }, "disposable T3 environment", discoveryTimeout);
     assert.ok(environmentId, "Disposable T3 reported an environment ID");
     phase = "RPC ticket";
     const response = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
@@ -100,7 +100,7 @@ export async function startFixtureT3({ bin, base, cwd, env }) {
       encodeURIComponent(ticket) + "&orchestrationProtocol=2");
     phase = "RPC websocket";
     await once(ws, "open", { signal: AbortSignal.timeout(18_000) });
-    return { environmentId, rpc: rpcClient(ws), stop };
+    return { environmentId, rpc: rpcClient(ws), stop, pid: child.pid };
   } catch (error) {
     await stop();
     throw new Error("Disposable T3 " + phase + ": " + error.message, { cause: error });

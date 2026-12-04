@@ -43,7 +43,7 @@ async function waitForRoute(profile, signal) {
   const { environmentId, stateDbPath } = JSON.parse(await readFile(join(profile, "scope.json"), "utf8"));
   const runId = threadId && runningPiRun(stateDbPath, threadId);
   if (!runId || !environmentId) throw new Error("Expected a current fixture turn");
-  const request = { requestId: randomUUID(), threadId, runId, environmentId };
+  const request = { requestId: randomUUID(), threadId, runId, environmentId, pid: process.pid, cli: process.argv[1] };
   signal?.throwIfAborted();
   await publish(join(profile, "waiting.json"), request);
   const deadline = performance.now() + 12_000;
@@ -81,7 +81,9 @@ export default async function registerColdStartFixture(pi) {
           if (model.provider !== "gomodel" || !models.includes(model.id) || !options?.apiKey ||
               options.apiKey !== process.env[shimTokenEnv]) throw new Error("Expected the staged fixture model and ingress");
           const baseUrl = await waitForRoute(process.env.PI_CODING_AGENT_DIR, options.signal);
-          const stream = openAICompletionsApi().streamSimple({ ...model, baseUrl }, context, options);
+          const stream = openAICompletionsApi().streamSimple({ ...model, baseUrl }, context, {
+            ...options, maxTokens: Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens),
+          });
           for await (const event of stream) result.push(event);
         } catch {
           const reason = options?.signal?.aborted ? "aborted" : "error";

@@ -34,9 +34,19 @@ const directMarker = "fixture direct Pi answer";
 const admissionError = /requires one Pilot Pi lane/;
 const launchArgs = '--offline --no-tools --no-context-files --no-skills --thinking "off"';
 const expectedPiFlags = ["--offline", "--no-tools", "--no-context-files", "--no-skills", "--thinking", "off"];
+export function piFixtureBaseline(piBinary) {
+  return {
+    projectSettingsOverrides: { [projectId]: { defaultModelSelection: directSelection } },
+    providerInstances: { [instanceId]: {
+      driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
+      config: { binaryPath: piBinary, launchArgs },
+    } },
+  };
+}
+
 const readJson = async file => JSON.parse(await readFile(file, "utf8"));
 
-test("readiness requires the same request, thread, run, environment and scoped URL", () => {
+if (process.env.NODE_TEST_CONTEXT) test("readiness requires the same request, thread, run, environment and scoped URL", () => {
   const request = { requestId: "nonce", threadId, runId: "current-run", environmentId: "current-environment" };
   const baseUrl = "http://127.0.0.1:12345" + routePath;
   const receipt = { ...request, baseUrl };
@@ -161,9 +171,7 @@ async function finish(t3, sent, ordinal, status, marker, selection) {
   }, "native terminal turn");
 }
 
-test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and direct recovery", {
-  timeout: 210_000,
-}, async t => {
+export async function runPiReplay(t, stage) {
   const { PI_FIXTURE_PACKAGE: piPackage, PI_FIXTURE_T3: bin, PI_FIXTURE_GATEWAY: gatewayBin, TMPDIR } = process.env;
   assert.ok([piPackage, bin, gatewayBin, TMPDIR].every(value => value && isAbsolute(value)), "Use the offline replay procedure");
   assert.deepEqual(Object.keys(networkInterfaces()), ["lo"], "Run in the private loopback namespace");
@@ -172,7 +180,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   const pkg = await readJson(join(piPackage, "package.json"));
   const ai = await readJson(join(piPackage, "../pi-ai/package.json"));
   assert.deepEqual([pkg.name, pkg.version, ai.version], ["@earendil-works/pi-coding-agent", "1.4.0", "1.4.0"]);
-  const home = await mkdtemp(join(TMPDIR, "pi-cold-"));
+  const home = stage ? dirname(stage.plan.lane.cwd) : await mkdtemp(join(TMPDIR, "pi-cold-"));
   const cleanup = [() => rm(home, { recursive: true, force: true })];
   t.after(async () => {
     const errors = [];
@@ -195,13 +203,14 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
     LANG: "C.UTF-8", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
     T3CODE_DISABLE_TELEMETRY: "1", PI_FIXTURE_PACKAGE: piPackage, PI_CODING_AGENT_DIR: directDir,
   };
-  for (const dir of [cwd, stagedDir, directDir, env.XDG_RUNTIME_DIR]) await mkdir(dir);
+  for (const dir of [cwd, stagedDir, directDir, env.XDG_RUNTIME_DIR]) await mkdir(dir, { recursive: true });
   const completionId = "chatcmpl-" + randomUUID();
   const upstream = await startUpstream(cleanup, {
     completionId,
     readDelta: () => readJson(deltaFile).catch(error => { if (error.code !== "ENOENT") throw error; }),
   });
   const { origin, calls } = upstream;
+  await stage?.mark("private gateway");
   const gateway = await startNativeGateway(cleanup, { binary: gatewayBin, home, port: gatewayPort, egress: origin, ingressKey: shimToken });
   assert.deepEqual(calls, [], "gateway scope controls did not reach the provider");
   const gatewayColdStart = Date.now();
@@ -218,10 +227,8 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
       observePi,
     ],
   });
-  const baseline = { providerInstances: { [instanceId]: {
-    driver: "pi", displayName: "Pilot Pi", enabled: true, usageAccess: "denied",
-    config: { enabled: true, binaryPath: piBinary, launchArgs },
-  } } };
+  const baseline = piFixtureBaseline(piBinary);
+  if (stage) assert.deepEqual(await readJson(stage.plan.baseline), baseline);
   const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedDir, shimToken, directEnv: env,
     directModelSelection: directSelection });
   const staged = plan.apply(baseline);
@@ -236,8 +243,10 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
     cleanup.push(t3.stop);
     return t3;
   }
+  await stage?.mark("routed T3 startup");
   const t3 = await start(base, staged, env);
   const { environmentId } = t3;
+  if (stage) assert.equal(environmentId, stage.plan.lane.environment);
   const registry = new DatabaseSync(registryDbPath);
   cleanup.push(() => registry.close());
   registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
@@ -246,7 +255,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   await launchThread(t3, cwd, routedSelection);
   const pi = { cwd, stateDbPath, registryDbPath, environmentId, enabledModels: models,
     shimToken, gatewayToken: gateway.key };
-  const bind = () => startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi });
+  const bind = admission => startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi: { ...pi, admit: admission } });
   const resolve = createT3AttributionResolver({ ...pi, ttlMs: 0 });
   const hints = { provider: "pi", providerInstanceId: instanceId, projectId };
   const exactLane = ({ runId, threadId, environmentId }) => resolve({ ...hints, runId, threadId, environmentId });
@@ -260,6 +269,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
     return request?.requestId !== previous?.requestId && request;
   }, "Pi waiting for the current turn");
 
+  await stage?.mark("explicit discovery");
   await assert.rejects(bind, admissionError);
   await until(async () => {
     const { providers } = await t3.rpc("server.getConfig", {});
@@ -270,6 +280,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   assert.deepEqual(calls, []);
   t.diagnostic("Registered idle admission refused. Pi discovered both models before bind with zero provider calls.");
 
+  await stage?.mark("routed readiness");
   const routed = sendTurn(t3);
   const request = await waiting();
   assert.ok(request.requestId);
@@ -279,12 +290,55 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   assert.deepEqual(exactLane(request), lane);
   assert.deepEqual(cwdLane(), lane);
   assert.deepEqual(calls, []);
-  const shim = await bind();
+  let admittedAttempt;
+  const shim = await bind(stage && (async (body, signal) => {
+    const { model, stream, max_tokens: maxTokens, max_completion_tokens: maxCompletionTokens } = JSON.parse(body);
+    const result = await stage.admit(body, async () => {
+      const snapshot = await t3.rpc("orchestration.getThreadProjection", { threadId });
+      const running = snapshot.runs.filter(row => row.status === "running" && !row.completedAt);
+      assert.equal(running.length, 1);
+      assert.equal(running[0].id, request.runId);
+      assert.deepEqual(running[0].modelSelection, routedSelection);
+      const attempts = snapshot.attempts.filter(row => row.runId === request.runId && !row.completedAt);
+      assert.equal(attempts.length, 1);
+      admittedAttempt = attempts[0].id;
+      assert.equal(request.cli, piBinary);
+      await publish(join(TMPDIR, "process-observed.json"), { piEntryPoint: request.cli, t3Pid: t3.pid,
+        nodePid: request.pid, gatewayPid: gateway.pid, supervisorPid: process.pid });
+
+      assert.deepEqual(exactLane(request), lane);
+      assert.deepEqual(cwdLane(), lane);
+      return { lane: {
+        ...stage.plan.lane, cwd, project: projectId, role: lane.role, instance: instanceId,
+        provider: "pi", model: models[0], thread: request.threadId, environment: environmentId,
+      }, requestId: request.requestId, runId: request.runId, attemptId: admittedAttempt,
+      ready: readyAtIngress(), baseUrl: receipt.baseUrl, processes: { t3: t3.pid, node: request.pid, pi: request.cli, gateway: gateway.pid } };
+    }, signal);
+    await publish(join(TMPDIR, "admission-observed.json"), { model, stream, maxTokens, maxCompletionTokens, result, admittedAttempt });
+    return result;
+  }));
+
   cleanup.push(shim.close);
+  const stageDenials = [];
+  if (stage) {
+    const probe = body => JSON.stringify({ model: body, messages: [{ role: "user", content: "synthetic denial" }] });
+    for (const [target, path, token, model] of [
+      ["missing-bearer", shim.piBaseUrl + "/chat/completions", undefined, models[0]],
+      ["wrong-model", shim.piBaseUrl + "/chat/completions", shimToken, "outside/model"],
+      ["wrong-endpoint", shim.piBaseUrl + "/responses", shimToken, models[0]],
+    ]) {
+      const before = calls.length;
+      const response = await fetch(path, { method: "POST", body: probe(model),
+        headers: { "content-type": "application/json", ...(token && { authorization: "Bearer " + token }) } });
+      await response.arrayBuffer();
+      stageDenials.push({ target, status: response.status, upstreamAdded: calls.length - before, rowsAdded: 0 });
+    }
+  }
   const inbound = [];
   const gatewayAttempts = [];
   const gatewayResponses = [];
   const shimResponses = [];
+  let gatewayDoneFrames = 0;
   const shimPort = Number(new URL(shim.url).port);
   const gatewayHost = new URL(gateway.origin).host;
   const readyAtIngress = () => {
@@ -309,10 +363,16 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   };
   const onGatewayResponse = ({ request: outgoing, response }) => {
     if (outgoing.getHeader("host") !== gatewayHost) return;
-    // The diagnostics event runs at headers. Check clean EOF at stream end.
-    response.once("end", () => gatewayResponses.push({
-      status: response.statusCode, type: response.headers["content-type"], complete: response.complete,
-    }));
+    // Observe the fixture's actual gateway SSE bytes without relying on read boundaries.
+    const chunks = [];
+    response.on("data", chunk => chunks.push(chunk));
+    response.once("end", () => {
+      gatewayDoneFrames += Buffer.concat(chunks).toString("utf8").split(/\r?\n/)
+        .filter(line => /^data:\s*\[DONE\]\s*$/.test(line)).length;
+      gatewayResponses.push({
+        status: response.statusCode, type: response.headers["content-type"], complete: response.complete,
+      });
+    });
   };
   const onShimResponse = ({ request: incoming, response }) => {
     if (incoming.socket.localPort === shimPort) shimResponses.push({
@@ -334,6 +394,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   const receipt = { ...request, baseUrl: shim.piBaseUrl };
   const gatewayReleased = Date.now();
   await publish(readyFile, receipt);
+  await stage?.mark("routed completion");
   const routedRun = await finish(t3, routed, 1, "completed", routedMarker, routedSelection)
     .catch(error => { throw new AggregateError([...upstream.errors, error], "routed native turn"); });
   assert.equal(routedRun, request.runId);
@@ -358,11 +419,13 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   assert.deepEqual(completion.tokens, Object.values(wireUsage));
   assert.ok(upstream.stream.firstFrame <= upstream.stream.piDelta && upstream.stream.piDelta <= upstream.stream.finalFrames &&
     upstream.stream.finalFrames <= completion.observedAt, "Pi observed a text delta before GoModel sent completion");
+  stage?.closeAdmission();
   const gatewayRoutedDone = Date.now();
   await assert.rejects(bind, admissionError);
   t.diagnostic("The first eligible native run completed via one scoped POST. Pi observed text while the synthetic provider held the final SSE.");
 
   registry.prepare("UPDATE bindings SET environment_id = ?").run("wrong-fixture-environment");
+  await stage?.mark("wrong-environment control");
   const refused = sendTurn(t3);
   const second = await waiting(request);
   assert.equal(second.threadId, threadId);
@@ -379,6 +442,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   assert.equal(gatewayAttempts.length, 1);
   assert.equal(calls.length, 1);
   assert.deepEqual(await readJson(completionFile), completion);
+  stageDenials.push({ target: "wrong-lane", status: "readiness-refused", upstreamAdded: 0, rowsAdded: 0 });
   t.diagnostic("The wrong-environment run ignored the stale receipt and made zero requests, with the old shim still listening.");
   await t3.stop();
   requirePiExit(delta.launch.pid);
@@ -397,6 +461,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
     const startTime = Date.now();
     const before = { shim: inbound.length, gateway: gatewayAttempts.length, upstream: calls.length };
     const directBase = join(home, phase + "-t3");
+    await stage?.mark(phase + " T3 startup");
     const direct = await start(directBase, settings, launchEnv);
     assert.notEqual(direct.environmentId, environmentId);
     await rm(directTurnFile, { force: true });
@@ -411,6 +476,7 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
       return pilot?.installed && ids.includes(directSelection.model) &&
         ids.includes("fixture-direct/profile-default") && !ids.some(id => id.startsWith("gomodel/"));
     }, "stock Pi direct inventory after " + phase);
+    await stage?.mark(phase + " direct turn");
     const runId = await finish(direct, sendTurn(direct), 1, "completed", directMarker, directSelection)
       .catch(error => { throw new AggregateError([...upstream.errors, error], "direct native " + phase); });
     assert.equal(calls.length, before.upstream + 1);
@@ -421,14 +487,17 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
     assert.equal(directTurn.runId, runId);
     assert.equal(directTurn.model, "saved-direct");
     checkLaunch(directTurn.launch, piBinary, directDir, { routed: false, bypass: phase === "bypass" });
+    await stage?.mark(phase + " stopped readback");
     await direct.stop();
     requirePiExit(directTurn.launch.pid);
+    const stoppedSettings = stage && await readJson(join(directBase, "userdata/settings.json"));
     const shimDelta = inbound.length - before.shim;
     const gatewayDelta = gatewayAttempts.length - before.gateway;
     assert.deepEqual([shimDelta, gatewayDelta], [0, 0]);
     directPhases.push({ phase, environmentId: direct.environmentId, runId, selection,
       profile: "saved inherited direct profile", launchFlags: expectedPiFlags,
-      launchOnlyIngressPresent: false, shimDelta, gatewayDelta, startTime, endTime: Date.now() });
+      launchOnlyIngressPresent: false, ...(stage && { stoppedSettings }),
+      shimDelta, gatewayDelta, startTime, endTime: Date.now() });
   }
   assert.notEqual(directPhases[0].environmentId, directPhases[1].environmentId);
   assert.deepEqual(await readJson(waitingFile), second);
@@ -438,18 +507,28 @@ test("stock T3, Pi and GoModel join cold-start readiness, SSE accounting and dir
   const gatewayMeasuredEnd = Date.now();
   await shim.close();
   const gatewayExit = await gateway.stop();
+  await stage?.mark("native accounting");
   const usage = readUsage(gateway.db, completion);
   await upstream.stop();
   for (const listener of [shim.url, gateway.origin, origin]) await requireClosed(listener);
   assert.deepEqual(upstream.errors, []);
   t.diagnostic("One native SQLite row matched Pi's observed completion ID, mapped provider/model, lane stamps and 7/3/10 tokens.");
-  await publish(join(TMPDIR, "qualification-receipt.json"), {
+  const replay = {
     readiness: receipt, routedRun, selectedAlias: models[0], completion, usage, wireUsage,
     stream: { ...upstream.stream, shimResponse: shimResponses[0],
-      gatewayResponse: gatewayResponses[0], syntheticDoneFrames: 1 },
+      gatewayResponse: gatewayResponses[0], gatewayDoneFrames },
     shim: inbound[0], gateway: gatewayAttempts[0], upstream: calls[0],
     gatewayScopeDenials: gateway.denials, staleRefusal: { request: second, additionalShim: 0, additionalGateway: 0 },
     directPhases, gatewayExit, closedOwnedListeners: 3, observedPiChildrenExited: 3,
     gatewayPort, gatewayColdStart, gatewayReleased, gatewayRoutedDone, gatewayMeasuredEnd,
-  });
-});
+  };
+  if (stage) {
+    return { replay, stageDenials, admittedAttempt };
+  }
+  await publish(join(TMPDIR, "qualification-receipt.json"), replay);
+}
+
+if (process.env.NODE_TEST_CONTEXT) test(
+  "stock T3, Pi and GoModel join cold-start readiness, SSE accounting and direct recovery",
+  { timeout: 210_000 }, runPiReplay,
+);
