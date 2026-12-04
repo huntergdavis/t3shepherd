@@ -208,13 +208,35 @@ Complete native project and thread bootstrap before pinning the settings inode a
 The VP site binding supplies the following native handles for the approved T3 environment.
 
 - `bridgeBearer` is a gateway-only bridge credential. `stagedProfile(origin)` returns the Claude profile that uses the scoped shim and gateway. The gateway targets the supplied loopback bridge origin for Messages. The shim and gateway inference credentials remain under site custody, distinct from the provider credential. Disable retries and route startup, discovery, and other endpoints away from the bridge.
-- `startStage()` opens the selected T3 and GoModel instances. Its result supplies the native `environmentId`, `project()` for the selected thread projection, `processes()` for the local T3, Claude and gateway PIDs, and `reserve(body)` for the conservative input and output token charge. `exercise()` drives the approved pair and three fixed denials and returns observed turn and row joins. The worker resolves the active attempt against both the projection and the approved scope in the local registry. The supervisor maps each PID through its namespace and launch ancestry, requires Claude to descend from the selected T3 process, verifies all three executable digests, and correlates completed IPC streams to the upstream request IDs in the receipt.
-- `cancel(runId)` on the stage handle interrupts that exact native run and awaits terminal readback. `stopStage()` shuts down native T3, GoModel and the shim and must tolerate a partial launch. Before restore the worker closes the bridge, checks that no selected run is active, and verifies that the namespace contains only its initial processes.
-- `startDirect()` launches the saved Claude profile for a native process check and returns `environmentId`, `processes()` for T3 and Claude, `verify()` for the observed direct state, and `stop()` to await closure. `traffic()` returns independently observed shim and gateway counters before and after direct launch. The worker checks those counters and the bridge request count, and the supervisor verifies the restored process digests and namespace exit.
+- `startStage()` opens the selected T3 and GoModel instances. Its result supplies the native `environmentId`, `project()` for the selected thread projection, `processes()` for the local T3, Claude and gateway PIDs, and `reserve(body)` for the conservative input and output token charge. `exercise()` drives the approved pair and three fixed denials and returns observed turn and row joins with the exact held control ID as `controlRunId`. The worker resolves the active attempt against both the projection and the approved scope in the local registry. The supervisor maps each PID through its namespace and launch ancestry, requires Claude to descend from the selected T3 process, verifies all three executable digests, and correlates completed IPC streams to the upstream request IDs in the receipt.
+- `cancel(runId)` on the stage handle interrupts that exact native run and awaits terminal readback. `stopStage()` shuts down native T3, GoModel and the shim and must tolerate a partial launch. Before restore the worker closes the bridge, requires terminal interruption of that exact control and checks that no selected run is active, and verifies that the namespace contains only its initial processes.
+- `startDirect()` launches the saved Claude profile for a native process check and returns `environmentId`, `processes()` for T3 and Claude, `verify()` for the observed direct state, and `stop()` to interrupt the exact verified direct run, confirm its terminal interruption, and await closure. An early completion or failure refuses qualification while still shutting down the process tree and listeners. `traffic()` returns independently observed shim and gateway counters before and after direct launch. The worker checks those counters and the bridge request count, and the supervisor verifies the restored process digests and namespace exit.
 
 The disposable worker tests use real Linux namespaces, inherited IPC, scoped SQLite rows, subprocesses and settings handles with synthetic native-control and accounting handles. The separate stock replay qualifies its disposable T3, Claude and GoModel path. VP must provision the actual disposable environment, registry, credentials, and native instrumentation for the authorized stage. Until reviewed and exercised together, those two sets of offline evidence qualify their respective paths only.
 
 Keep unredacted profile, request, and rollback evidence in custody. The CLI prints the sanitized receipt on standard output and exits nonzero on any incomplete result.
+
+##### Stock Claude site binding
+
+The operator binding is `scripts/gomodel-claude-site-binding.mjs`. It is self-contained, uses only Node built-ins, and exports `bindWorker({plan, config, signal})`. After review and merge, only the VP copies those bytes to custody and pins their SHA-256 in the approved plan. The worker and binding do not install or activate anything outside the disposable stage.
+
+The same approved configuration includes a `site` object with these fields.
+
+| Field | Required input |
+| --- | --- |
+| `gatewayPort` | Free unprivileged IPv4 loopback port inside the worker namespace |
+| `directThread` | A distinct prebootstrapped thread in the same environment with the approved Claude model and instance |
+| `prompts` | Exactly two bounded approved texts for the cache create and reuse pair |
+| `outsideModel` | A different Claude model for the scoped key denials |
+| `inputTokenReserve` | Per-turn reservation covering at least the serialized request size plus framing headroom. The sum of both input and maximum output reservations must fit the approved total. |
+| `directHoldPort` | The isolated sink port when the saved baseline explicitly uses an HTTP loopback probe. Omit for a saved remote HTTPS profile. |
+
+T3 and Claude use their stock executables in the disposable base. The baseline must select the approved Claude binary. Put the stage registry snapshot and direct profile inside paths available to the worker. Start with both selected threads idle and use a fresh staged Claude profile so discovery and unrelated services cannot use the private gateway. The binding generates separate ephemeral ingress, managed inference, and bridge credentials. Only the outer supervisor can exercise the separately approved provider credential. GoModel and the binding's listeners are private to the worker namespace.
+
+The binding compares native projection and transcript identity to the observed streaming request and flushed SQLite row. It interrupts the exact third control before forwarding it. The direct launch inspects the saved profile and the selected stock process, then cancels the held or isolated run. For a local probe the binding owns a non-forwarding sink. For a remote HTTPS baseline the worker has no network route to the provider. The actual SDK must remain alive long enough for process and profile readback. A missing process, early exit, or missing native evidence leaves the receipt incomplete.
+
+Use `test/fixtures/run-gomodel-claude-site-cli.sh` from a clean exact-head checkout with sibling TMPDIR and the stock release artifacts in the sibling `upstream` directory. The fixture redirects the CLI's operator-home lookup and provider transport to disposable custody and a local TLS server. It executes the exact CLI, worker, approval and site binding bytes. The fixture does not establish the VP's live profile, cache availability or provider credentials.
+
 
 ## Live gates and canary order
 

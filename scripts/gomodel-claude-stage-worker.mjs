@@ -39,7 +39,7 @@ async function run() {
   const baseProcesses = await listProcesses();
 
   let plan, config, site, baseline, settingsPath, relay, stage, stopping, stageRun, restored;
-  let bridgeRequests = 0;
+  let bridgeRequests = 0, controlRunId;
   const connections = new Set();
   const lifetime = new AbortController();
 
@@ -144,8 +144,11 @@ async function run() {
         const active = run => run.status === "running" && !run.completedAt;
         const runs = (await stage.project()).runs.filter(active);
         if (runs.length > 1 || (runs.length === 1 && !runs[0].id)) throw refuse();
-        if (runs.length === 1) {
-          const runId = runs[0].id;
+        // On a failed exercise, still interrupt a sole active run for teardown.
+        // A successful exercise must prove interruption of its observed control.
+        const runId = controlRunId ?? runs[0]?.id;
+        if (runId) {
+          if (runs[0]?.id !== runId) throw refuse();
           await stage.cancel(runId);
           const after = (await stage.project()).runs;
           if (after.some(active) || !after.some(run => run.id === runId && run.completedAt &&
@@ -163,7 +166,11 @@ async function run() {
   const peer = createQualificationPeer(process, async (op, input) => {
     if (op === "stage" && !stageRun && !stopping) {
       stageRun = stagePair(input);
-      return (await stageRun).exercise();
+      const { controlRunId: observed, ...result } = await (await stageRun).exercise();
+      if (typeof observed !== "string" || !observed || result.turns?.some(turn => turn.runId === observed) ||
+          stopping) throw refuse();
+      controlRunId = observed;
+      return result;
     }
     if (op === "attempt" && stage && !stopping) {
       const { body } = input;

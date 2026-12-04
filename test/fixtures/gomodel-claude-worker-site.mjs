@@ -54,6 +54,7 @@ export async function bindWorker({ plan, config }) {
         environmentId: lane.environment,
         async project() { return { runs: active ? [active.run] : [], attempts: active ? [active.attempt] : [] }; },
         async cancel(runId) {
+          await appendFile(join(config.tmp, "staged-events"), "cancel " + runId + "\n");
           if (active?.run.id !== runId) throw new Error("wrong disposable run");
           active.run = { ...active.run, status: "interrupted", completedAt: "now" };
         },
@@ -100,7 +101,9 @@ export async function bindWorker({ plan, config }) {
               .run(runId);
             active = undefined;
           }
-          return { turns, upstreamAttempts: requests, nativeRows: turns.length,
+          active = { run: { id: "run-3", status: config.controlStatus ?? "running",
+            ...(config.controlStatus && { completedAt: "now" }) } };
+          return { controlRunId: "run-3", turns, upstreamAttempts: requests, nativeRows: turns.length,
             denials: plan.denials.map((target, index) => ({ target, status: index ? 400 : 401,
               code: "model_access_denied", upstreamAdded: 0, rowsAdded: 0 })) };
         },
@@ -109,6 +112,7 @@ export async function bindWorker({ plan, config }) {
     async stopStage() {
       if (gateway) gateway.kill("SIGTERM");
       await Promise.all([native?.stop(), gateway?.closed]);
+      await appendFile(join(config.tmp, "staged-events"), "stop\n");
       store.close();
     },
     async traffic() { return [requests, requests]; },
