@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createPiStageRelay } from "../lib/gomodel-pi-stage-relay.mjs";
 
-const permit = { requestId: "request", runId: "run", attemptId: "attempt" };
+const permit = { requestId: "request", runId: "run", attemptId: "attempt", sessionId: "019524cc-6c31-7000-8000-0123456789ab" };
 const body = (model = "pilot", changes) => JSON.stringify({
   model, stream: true, messages: [{ role: "user", content: "synthetic" }], max_tokens: 8, ...changes,
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { open, readFile, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,8 +25,15 @@ export function runningPiRun(stateDbPath, threadId) {
 
 export async function publish(file, value) {
   const pending = file + "." + randomUUID();
-  await writeFile(pending, JSON.stringify(value), { mode: 0o600, flag: "wx" });
-  await rename(pending, file);
+  const handle = await open(pending, "wx", 0o600);
+  try {
+    try { await handle.writeFile(JSON.stringify(value)); }
+    finally { await handle.close(); }
+    await rename(pending, file);
+  } catch (error) {
+    await rm(pending, { force: true });
+    throw error;
+  }
 }
 
 export function receiptUrl(receipt, request) {
@@ -38,13 +45,18 @@ export function receiptUrl(receipt, request) {
   return url.href;
 }
 
-async function waitForRoute(profile, signal) {
+async function waitForRoute(profile, signal, sessionId) {
   const threadId = process.env.T3CODE_THREAD_ID;
-  const { environmentId, stateDbPath } = JSON.parse(await readFile(join(profile, "scope.json"), "utf8"));
+  const { environmentId, stateDbPath, requireOpenCodeSession } = JSON.parse(await readFile(join(profile, "scope.json"), "utf8"));
   const runId = threadId && runningPiRun(stateDbPath, threadId);
   if (!runId || !environmentId) throw new Error("Expected a current fixture turn");
   const request = { requestId: randomUUID(), threadId, runId, environmentId, pid: process.pid, cli: process.argv[1] };
   signal?.throwIfAborted();
+  if (requireOpenCodeSession) {
+    if (typeof sessionId !== "string" || sessionId.length !== 36) throw new Error(readinessError);
+    // Keep the session value out of the readiness and completion receipts.
+    await publish(join(profile, "route-session.json"), { request, sessionId });
+  }
   await publish(join(profile, "waiting.json"), request);
   const deadline = performance.now() + 12_000;
   while (performance.now() < deadline) {
@@ -80,7 +92,7 @@ export default async function registerColdStartFixture(pi) {
         try {
           if (model.provider !== "gomodel" || !models.includes(model.id) || !options?.apiKey ||
               options.apiKey !== process.env[shimTokenEnv]) throw new Error("Expected the staged fixture model and ingress");
-          const baseUrl = await waitForRoute(process.env.PI_CODING_AGENT_DIR, options.signal);
+          const baseUrl = await waitForRoute(process.env.PI_CODING_AGENT_DIR, options.signal, options.sessionId);
           const stream = openAICompletionsApi().streamSimple({ ...model, baseUrl }, context, {
             ...options, maxTokens: Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens),
           });
