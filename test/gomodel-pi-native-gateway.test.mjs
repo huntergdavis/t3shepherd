@@ -62,11 +62,25 @@ test("gateway 200 distinguishes pending end, successful EOF, and fixed refusal r
       headers: { "content-type": example.mime ?? "text/event-stream" },
     });
     const result = watchPiGatewayResponse(response);
-    response.emit("data", Buffer.from(example.body));
     assert.deepEqual(result, { status: 200, state: "reading" });
+    response.emit("data", Buffer.from(example.body));
     response.emit(example.end ?? "end");
     response.emit("close");
-    assert.deepEqual(result, { status: 200, state: example.state, cleanEof: example.clean ?? false,
+    const { stream, ...summary } = result;
+    assert.deepEqual(summary, { status: 200, state: example.state, cleanEof: example.clean ?? false,
       ...(example.clean && receipt) });
   }
+});
+
+test("gateway diagnostics retain only bounded shape when a reasoning-only response is refused", () => {
+  const response = Object.assign(new EventEmitter(), {
+    statusCode: 200, complete: true, headers: { "content-type": "text/event-stream" },
+  });
+  const summary = watchPiGatewayResponse(response);
+  assert.equal(summary.stream, undefined);
+  response.emit("data", Buffer.from(data({ id: "private identifier", choices: [{ delta: { reasoning_content: "private reasoning" } }] }) +
+    data({ choices: [{ delta: {}, finish_reason: "length" }] }) + data({ id: "private identifier", usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 } }) + done));
+  response.emit("end");
+  assert.deepEqual(summary, { status: 200, state: "missing-text", cleanEof: false,
+    stream: { visible: false, reasoning: true, tool: false, emptyDelta: true, usage: true, finish: "length" } });
 });

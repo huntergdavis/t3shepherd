@@ -24,6 +24,7 @@ function observeLaunch() {
 export default function observePi(pi) {
   const profile = process.env.PI_CODING_AGENT_DIR;
   let firstDelta;
+  const noteDecision = decision => publish(join(profile, "terminal-observer.json"), decision).catch(() => {});
   pi.on("message_update", ({ assistantMessageEvent: event }) => {
     if (firstDelta || event.type !== "text_delta" || event.partial.provider !== "gomodel") return;
     firstDelta = (async () => {
@@ -46,7 +47,11 @@ export default function observePi(pi) {
     return firstDelta.then(() => undefined);
   });
   pi.on("message_end", async ({ message }) => {
-    if (message.role !== "assistant" || message.stopReason !== "stop") return;
+    if (message.role !== "assistant") return;
+    if (message.stopReason !== "stop") {
+      if (message.provider === "gomodel") await noteDecision("non-stop");
+      return;
+    }
     if (message.provider === "fixture-direct") {
       const launch = observeLaunch();
       const { environmentId, stateDbPath } = await readJson(join(profile, "scope.json"));
@@ -56,13 +61,20 @@ export default function observePi(pi) {
       return;
     }
     if (message.provider !== "gomodel") return;
-    const delta = await firstDelta;
-    assert.ok(delta, "Pi recorded text before it observed completion");
-    assert.equal(message.responseId, delta.completionId);
-    const { input, output, totalTokens } = message.usage;
-    await publish(join(profile, "completion.json"), {
-      request: delta.request, completionId: message.responseId, model: message.model,
-      tokens: [input, output, totalTokens], stopReason: message.stopReason, observedAt: Date.now(),
-    });
+    let decision = firstDelta ? "delta-refused" : "no-text-delta";
+    try {
+      const delta = await firstDelta;
+      assert.ok(delta, "Pi recorded text before it observed completion");
+      decision = "completion-refused";
+      assert.equal(message.responseId, delta.completionId);
+      const { input, output, totalTokens } = message.usage;
+      await publish(join(profile, "completion.json"), {
+        request: delta.request, completionId: message.responseId, model: message.model,
+        tokens: [input, output, totalTokens], stopReason: message.stopReason, observedAt: Date.now(),
+      });
+      decision = "published";
+    } finally {
+      await noteDecision(decision);
+    }
   });
 }
