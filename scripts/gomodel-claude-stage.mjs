@@ -36,7 +36,7 @@ async function main(args, signal) {
       if (plan.configuration !== layout.configuration ||
           plan.baseline !== layout.baseline) throw new Error("invalid_site");
       return createClaudeRuntime(bytes, async () =>
-        createClaudeStageEgress(await readClaudeCredential(layout.run, plan.custody.provider), plan.lane.model));
+        createClaudeStageEgress(await readClaudeCredential(layout.run, plan.custody.provider), plan.lane.model, plan.upstream.authMode));
     },
   });
 }

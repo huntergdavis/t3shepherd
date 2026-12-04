@@ -50,6 +50,15 @@ async function fixture(t, ip, name = "fixture-upstream.invalid", captureHeaders 
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const { scenario } = JSON.parse(Buffer.concat(chunks));
+    if (scenario === "claude-oauth" || scenario === "claude-oauth-reflection") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "request-id": "req_fixture_oauth" });
+      if (scenario === "claude-oauth-reflection") {
+        const token = req.headers.authorization.slice("Bearer ".length);
+        res.write("event: content_block_delta\ndata: " + JSON.stringify({ text: token }) + "\n\n");
+      }
+      res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+      return;
+    }
     if (scenario === "claude") {
       assert.equal(req.headers["x-api-key"], credential);
       assert.equal(req.headers.authorization, undefined);
@@ -358,6 +367,55 @@ test("isolated worker IPC can forward only the two admitted Claude attempts", as
   assert.equal(gate.attempts(), 2);
   assert.equal(calls.length, 2);
   assert.deepEqual(approvals.map(({ runId }) => runId), ["native-0", "native-1"]);
+});
+
+test("bounded Claude OAuth uses the approved mode and stock Messages contract", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1", undefined, true);
+  const oauth = "sk-ant-oat01-" + "a".repeat(72);
+  const model = "claude-sonnet-4-6";
+  const options = { ca: cert, port, model };
+  assert.throws(() => createFixtureClaudeStageEgress({ ...options, credential: oauth, authMode: "api-key" }));
+  assert.throws(() => createFixtureClaudeStageEgress({ ...options, credential, authMode: "oauth" }));
+  assert.throws(() => createFixtureClaudeStageEgress({ ...options, credential: oauth, authMode: "auto" }));
+  const open = createFixtureClaudeStageEgress({ ...options, credential: oauth, authMode: "oauth" });
+  const path = "/v1/messages?beta=true";
+  const beta = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14";
+  const input = { path, beta, version: "2023-06-01",
+    body: { model, stream: true, max_tokens: 8, scenario: "claude-oauth" } };
+  const signal = AbortSignal.timeout(5000);
+  for (const [target, headers] of [
+    ["/v1/messages", input], [path, { ...input, beta: undefined }],
+    [path, { ...input, beta: beta + ",oauth-2025-04-20" }],
+    [path, { ...input, version: "2024-01-01" }],
+    [path, { ...input, body: { ...input.body, model: "outside-approved-model" } }],
+  ]) await assert.rejects(open("POST", target, headers, signal), /unavailable/);
+  assert.equal(calls.length, 0);
+
+  const gate = createClaudeMessagesGate({
+    plan: { lane: { model }, budget: { messages: 2, maxOutputPerTurn: 16 } },
+    admit: async () => true, observeAttempt: async () => ({}), open, signal,
+  });
+  t.after(() => gate.stop());
+  const accepted = await gate.forward("claude-messages", { ...input,
+    headers: { authorization: "Bearer caller", "x-api-key": "caller", "x-app": "caller" },
+  }, signal);
+  assert.match(await consume(accepted), /message_stop/);
+  const { headers } = calls[0];
+  assert.equal(calls[0].path, path);
+  assert.equal(headers.authorization, "Bearer " + oauth);
+  assert.equal(headers["x-api-key"], undefined);
+  assert.equal(headers["anthropic-beta"], beta);
+  assert.equal(headers["anthropic-version"], input.version);
+  assert.equal(headers["user-agent"], "claude-cli/2.1.326 (external, sdk-cli)");
+  assert.equal(headers["x-app"], "cli");
+  assert.equal(headers.accept, "application/json");
+
+  const reflected = await gate.forward("claude-messages", { ...input,
+    body: { ...input.body, scenario: "claude-oauth-reflection" },
+  }, signal);
+  await assert.rejects(consume(reflected), { message: "Provider relay unavailable" });
+  await assert.rejects(gate.forward("claude-messages", input, signal), /refused/);
+  assert.equal(calls.length, 2);
 });
 
 test("Pi transport withholds provider credential and requires one terminal frame and clean EOF", async t => {

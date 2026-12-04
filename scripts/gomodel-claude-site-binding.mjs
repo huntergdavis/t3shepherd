@@ -26,7 +26,7 @@ const terminalInterrupt = run => run.completedAt && ["interrupted", "cancelled",
 const active = run => run.status === "running" && !run.completedAt;
 const shaFile = bytes => createHash("sha256").update(bytes).digest("hex");
 const environmentMap = rows => Object.fromEntries(rows.map(row => [row.name, row.value]));
-const stoppedEnvironment = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"];
+const stoppedEnvironment = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"];
 const maxBodyBytes = 2 * 1024 * 1024;
 const maxStreamBytes = 8 * 1024 * 1024;
 
@@ -449,7 +449,10 @@ async function bindSite({ plan, config, signal }) {
     T3CODE_DISABLE_TELEMETRY: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_AUTOUPDATER: "1" };
   const selection = { instanceId: lane.instance, model: lane.model };
   const bridgeBearer = secret();
-  const ingressBearer = secret();
+  const oauth = plan.upstream?.authMode === "oauth";
+  // The staged CLI sees only the local shim bearer. Its OAuth mode supplies
+  // the stock Messages shape and beta flags without a provider credential.
+  const ingressBearer = oauth ? "sk-ant-oat01-" + secret() : secret();
   const gatewayProviderKey = secret();
   const labels = ["project:" + lane.project, "role:" + lane.role, "provider:claudeagent"];
   const scopedPrefix = "/attr/p/" + lane.project + "/r/" + lane.role + "/prov/claudeagent";
@@ -651,7 +654,7 @@ async function bindSite({ plan, config, signal }) {
       return { ...selected, environment: Object.entries({
         CLAUDE_CONFIG_DIR: profileDir,
         ANTHROPIC_BASE_URL: loopback(shim) + scopedPrefix,
-        ANTHROPIC_AUTH_TOKEN: ingressBearer,
+        [oauth ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_AUTH_TOKEN"]: ingressBearer,
       }).map(([name, value]) => ({ name, value, sensitive: false })) };
     }),
     startStage: guard("stage-start", async () => {

@@ -9,7 +9,7 @@ import { readClaudeStageExecutable, runClaudeStage } from "../lib/gomodel-claude
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const targets = ["missing-bearer", "outside-model", "outside-model-beta"];
 
-async function fixture(t) {
+async function fixture(t, upstream = { provider: "anthropic", authMode: "api-key" }) {
   const root = await mkdtemp(join(tmpdir(), "claude-stage-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const approvalId = "approved";
@@ -31,7 +31,7 @@ async function fixture(t) {
     version: 1, epoch: "epoch", approvalId, operator: "hunter", host: "cell", uid: process.getuid(),
     canaryReceipt: "7403528037", release, lane, pins, artifacts, configuration: artifacts.t3Archive,
     configurationSha256: pins.t3Archive, baseline: artifacts.gatewayArchive, baselineSha256: pins.gatewayArchive,
-    adapterSha256: sha("runtime"), custody: { shim: "shim", inference: "inference", provider: "provider" },
+    adapterSha256: sha("runtime"), upstream, custody: { shim: "shim", inference: "inference", provider: "provider" },
     budget: { messages: 2, maxOutputPerTurn: 16, maxTokens: 160 }, ttlMs: 300_000, denials: targets,
     window: { notBefore: new Date(now - 1000).toISOString(), deadline: new Date(now + 60000).toISOString() },
   };
@@ -100,6 +100,16 @@ test("approved pair produces sanitized evidence and consumes the approval", asyn
   assert.equal(receipt.restore.gatewayAdded, 0);
   assert.doesNotMatch(JSON.stringify(receipt), /run-1|session|tenant|scope/);
   await assert.rejects(runClaudeStage(options), { code: "EEXIST" });
+});
+
+test("the approved Claude plan must explicitly bind Anthropic and one auth mode", async t => {
+  for (const upstream of [
+    null, { provider: "other", authMode: "oauth" }, { provider: "anthropic", authMode: "auto" },
+    { provider: "anthropic", authMode: "oauth", endpoint: "other" },
+  ]) {
+    const { options } = await fixture(t, upstream);
+    await assert.rejects(runClaudeStage(options), /claude_stage_refused/);
+  }
 });
 
 test("mismatched stock Claude launch digest refuses admission and still stops", async t => {

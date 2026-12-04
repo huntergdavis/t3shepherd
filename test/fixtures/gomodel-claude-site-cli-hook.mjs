@@ -20,8 +20,8 @@ registerHooks({
     if (context.parentURL === cli && specifier === "../lib/gomodel-egress-relay.mjs") return data(
       `import { readFileSync } from "node:fs";
        import { createFixtureClaudeStageEgress } from ${JSON.stringify(relay)};
-       export const createClaudeStageEgress = (credential, model) =>
-         createFixtureClaudeStageEgress({ credential, model, port: ${port},
+       export const createClaudeStageEgress = (credential, model, authMode) =>
+         createFixtureClaudeStageEgress({ credential, model, authMode, port: ${port},
            ca: readFileSync(${JSON.stringify(cert)}), idleMs: 15000 });`);
     if (context.parentURL === cli && specifier === "./gomodel-claude-runtime.mjs") return data(
       `import { appendFile } from "node:fs/promises";
