@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
-import { observePiGatewaySse } from "../scripts/gomodel-pi-native-gateway.mjs";
+import { observePiGatewaySse, watchPiGatewayResponse } from "../scripts/gomodel-pi-native-gateway.mjs";
 
 const data = (payload, nl = "\n") => "data: " + JSON.stringify(payload) + nl + nl;
 const delta = data({ id: "completion", choices: [{ delta: { content: "Pi 🐑" } }] }, "\r\n");
@@ -41,4 +42,31 @@ test("Pi gateway observer refuses truncated, mixed-ID or duplicate completion ev
   assert.throws(() => observed(delta + usage + done.slice(0, -1)).finish(), /pi_native_gateway_refused/);
   assert.throws(() => observed(delta).write(Buffer.from(data({ id: "other" }))), /pi_native_gateway_refused/);
   assert.throws(() => observed(delta + usage + done).write(Buffer.from(done)), /pi_native_gateway_refused/);
+});
+
+test("gateway 200 distinguishes pending end, successful EOF, and fixed refusal reasons", () => {
+  const examples = [
+    { body: delta + usage + done, state: "clean", clean: true },
+    { body: delta + done, state: "missing-usage" },
+    { body: delta + usage, state: "missing-done" },
+    { body: delta + usage + done.slice(0, -1), state: "partial-frame" },
+    { body: delta + usage + done + done, state: "data-after-done" },
+    { body: "data: private non-JSON\n\n", state: "invalid-frame" },
+    { body: delta + usage + done, complete: false, state: "incomplete-http" },
+    { body: delta + usage + done, mime: "text/plain", state: "unexpected-media" },
+    { body: delta + usage + done, end: "close", state: "closed-before-end" },
+  ];
+  for (const example of examples) {
+    const response = Object.assign(new EventEmitter(), {
+      statusCode: 200, complete: example.complete ?? true,
+      headers: { "content-type": example.mime ?? "text/event-stream" },
+    });
+    const result = watchPiGatewayResponse(response);
+    response.emit("data", Buffer.from(example.body));
+    assert.deepEqual(result, { status: 200, state: "reading" });
+    response.emit(example.end ?? "end");
+    response.emit("close");
+    assert.deepEqual(result, { status: 200, state: example.state, cleanEof: example.clean ?? false,
+      ...(example.clean && receipt) });
+  }
 });

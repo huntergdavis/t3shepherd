@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promise
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { publish } from "./fixtures/gomodel-pi-cold-start-extension.mjs";
-import { observePiUsageRows, removePiSessionFiles, scopedPiSession } from "../scripts/gomodel-pi-native-site.mjs";
+import { observePiUsageRows, readPiTurnReceipt, removePiSessionFiles, scopedPiSession } from "../scripts/gomodel-pi-native-site.mjs";
 
 test("Pi usage polling records duplicate rows before refusing qualification", () => {
   const milestones = { usageRowObserved: false };
@@ -70,4 +70,18 @@ test("native teardown sweeps only its session handoff files", async t => {
   const alias = join(profile, "alias");
   await symlink(profile, alias);
   await assert.rejects(removePiSessionFiles(alias), { message: "pi_native_site_refused" });
+});
+
+test("a terminal projection can precede receipt publication without implying invalid JSON", async t => {
+  const profile = await mkdtemp(join(tmpdir(), "pi-turn-receipt-"));
+  t.after(() => rm(profile, { recursive: true, force: true }));
+  const completion = join(profile, "completion.json");
+  const states = [];
+  const mark = state => states.push(state);
+  await assert.rejects(readPiTurnReceipt(completion, mark), { code: "ENOENT" });
+  await writeFile(completion, "private malformed JSON");
+  await assert.rejects(readPiTurnReceipt(completion, mark), SyntaxError);
+  await writeFile(completion, JSON.stringify({ request: "synthetic" }));
+  assert.deepEqual(await readPiTurnReceipt(completion, mark), { request: "synthetic" });
+  assert.deepEqual(states, ["missing", "invalid-json", "read"]);
 });
