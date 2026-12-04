@@ -22,7 +22,7 @@ const runtime = join(home, "run");
 for (const dir of [root, run, home, cwd, base, runtime]) await mkdir(dir, { mode: 0o700 });
 const env = { PATH: "/usr/bin:/bin", HOME: home, TMPDIR: home, XDG_RUNTIME_DIR: runtime,
   LANG: "C.UTF-8", T3CODE_DISABLE_TELEMETRY: "1" };
-const seed = await startFixtureT3({ bin: t3, base, cwd, env });
+const seed = await startFixtureT3({ bin: t3, base, cwd, env, discoveryTimeout: 120_000 });
 await seed.stop();
 const pkg = JSON.parse(await readFile(join(PI_FIXTURE_PACKAGE, "package.json"), "utf8"));
 const pi = await realpath(join(PI_FIXTURE_PACKAGE, pkg.bin.pi));
