@@ -22,7 +22,7 @@ const root = join(home, "workspace/t3shepherd-scratch/vp200-launches");
 const layout = claudeStageLayout(root, epoch);
 const model = "claude-sonnet-4-6", instance = "claudeAgent", project = "t3shepherd";
 const stageThread = "stock-ipc-stage", directThread = "stock-ipc-direct";
-const providerCredential = "synthetic-provider-only";
+const providerCredential = "synthetic-claude-provider-only";
 const directHoldPort = 37641;
 const artifacts = { t3: join(stock, "t3/t3"), gateway: join(stock, "gomodel"), claude: join(stock, "claude"),
   t3Archive: join(stock, "t3.tar.gz"), gatewayArchive: join(stock, "gateway.tar.gz") };
