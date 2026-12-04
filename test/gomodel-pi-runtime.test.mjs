@@ -49,6 +49,10 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
     assert.equal(sealed, true);
     assert.deepEqual(substages, ["worker-bind"]);
     assert.equal(runtime.upstream().attempted, false);
+    assert.deepEqual(await runtime.progress(), {
+      site: null,
+      relay: { granted: false, forwardReceived: true, attempted: false, egressEntered: false, transportStarted: false, tlsConnected: false, streamOpened: false, bodyObserved: false, completed: false },
+    });
   } finally {
     assert.equal(await runtime.close(), true);
     assert.equal(await runtime.close(), true);
@@ -81,6 +85,7 @@ test("isolated Pi worker pulls one granted stream and seals before rollback", na
           await assert.rejects(forward(${JSON.stringify(mapped)}, signal));
           return { wire: { upstreamAttempts: 1 } };
         },
+        progress: () => ({ bridgeRequests: bridge.requests() }),
         async close() { await bridge.close(); return signal.aborted; },
       };
     }
@@ -94,9 +99,10 @@ test("isolated Pi worker pulls one granted stream and seals before rollback", na
   let attempts = 0;
   const bind = createPiRuntime(bytes, {
     mounts: async () => [],
-    openUpstream: async () => async (method, path, body) => {
+    openUpstream: async () => async (method, path, body, _signal, observe) => {
       assert.deepEqual([method, path, body], ["POST", "/v1/chat/completions", JSON.parse(mapped)]);
       attempts++;
+      for (const event of ["before_connection", "transport", "tls_connected"]) observe(event);
       return { type: "text/event-stream", body: ["synthetic-frame"] };
     },
   });
@@ -113,6 +119,10 @@ test("isolated Pi worker pulls one granted stream and seals before rollback", na
   try {
     assert.deepEqual(await runtime.exercise(), { wire: { upstreamAttempts: 1 } });
     assert.equal(attempts, 1);
+    assert.deepEqual(await runtime.progress(), {
+      site: { bridgeRequests: 2 },
+      relay: { granted: true, forwardReceived: true, attempted: true, egressEntered: true, transportStarted: true, tlsConnected: true, streamOpened: true, bodyObserved: true, completed: true },
+    });
   } finally {
     assert.equal(await runtime.close(), true);
   }
