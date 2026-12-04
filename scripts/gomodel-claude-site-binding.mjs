@@ -301,7 +301,7 @@ function usageRows(path) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     return db.prepare(`SELECT request_id, provider_id, endpoint, provider_name, model, user_path, labels,
-      billable, cache_type, input_tokens, output_tokens, total_tokens, raw_data FROM usage`).all();
+      cache_type, input_tokens, output_tokens, total_tokens, raw_data FROM usage`).all();
   } finally { db.close(); }
 }
 
@@ -342,7 +342,7 @@ async function startGateway(plan, config, bridge, apiKey) {
     usage: { enabled: true, flush_interval: 1 },
     storage: { type: "sqlite", sqlite: { path: db } },
     providers: { anthropic: { type: "anthropic", base_url: bridge + "/v1", api_key: apiKey,
-      models: [plan.lane.model, config.site.outsideModel], models_mode: "allowlist", billable: false } },
+      models: [plan.lane.model, config.site.outsideModel], models_mode: "allowlist" } },
   }), { flag: "wx", mode: 0o600 });
   const { child, stop } = managedChild(plan.artifacts.gateway, [], dir,
     { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, GOMODEL_OFFLINE: "true" });
@@ -386,7 +386,7 @@ function sitePlan(plan, config) {
 async function recordFailure(config, phase, error) {
   // Persist the source line without storing exception text or request data.
   const line = String(error.stack).split("\n").slice(2)
-    .find(frame => frame.includes("data:text/javascript"))?.match(/:(\d+):\d+\)?$/)?.[1];
+    .find(frame => frame.includes("data:text/javascript") && !frame.includes("at requireSite "))?.match(/:(\d+):\d+\)?$/)?.[1];
   await appendFile(join(config.tmp, "claude-site-failures.jsonl"),
     JSON.stringify({ phase, line }) + "\n", { mode: 0o600 }).catch(() => {});
 }
@@ -434,6 +434,7 @@ async function bindSite({ plan, config, signal }) {
   const guard = (phase, operation) => async (...args) => {
     try { return await operation(...args); }
     catch (error) {
+      if (phase === "bridge" || phase === "shim") trafficViolation = true;
       await recordFailure(config, phase, error);
       throw error;
     }
@@ -459,7 +460,7 @@ async function bindSite({ plan, config, signal }) {
   }
 
   async function forwardBridge(req, res, origin) {
-    if (req.method !== "POST" || !messagePath(req.url) || req.headersDistinct["x-api-key"]?.length !== 1 ||
+    if (trafficViolation || req.method !== "POST" || !messagePath(req.url) || req.headersDistinct["x-api-key"]?.length !== 1 ||
         !tokenEquals(req.headers["x-api-key"], gatewayProviderKey) || !current || current.bridgeStarted) {
       trafficViolation = true;
       return res.writeHead(403).end();
@@ -468,9 +469,15 @@ async function bindSite({ plan, config, signal }) {
     observed.bridgeStarted = true;
     bridgeRequests++;
     const body = await readBody(req);
-    requireSite(isDeepStrictEqual(body, observed.body) && req.url === observed.wire.path);
+    requireSite(req.url === observed.wire.path);
+    requireSite(["model", "stream", "max_tokens", "system", "tools", "messages"].every(field =>
+      isDeepStrictEqual(body[field], observed.body[field])));
+    const headers = messageHeaders(req);
+    const breakpoint = body.system.findLastIndex(entry => entry.cache_control?.type === "ephemeral");
+    requireSite(breakpoint >= 0);
+    observed.wire.prefixSha256 = sha([body.model, headers, body.tools, body.system.slice(0, breakpoint + 1)]);
     const response = await post(origin + req.url, {
-      ...messageHeaders(req), authorization: "Bearer " + bridgeBearer,
+      ...headers, authorization: "Bearer " + bridgeBearer,
     }, body, requestSignal(req, res, signal));
     const requestId = response.headers["request-id"];
     requireSite(response.statusCode === 200 && bounded(requestId, 128) &&
@@ -491,6 +498,7 @@ async function bindSite({ plan, config, signal }) {
     if (req.method !== "POST" || !messagePath(path)) return res.writeHead(404).end();
     if (req.headersDistinct.authorization?.length !== 1 || req.headers["x-api-key"] !== undefined ||
         !tokenEquals(req.headers.authorization, "Bearer " + ingressBearer)) return res.writeHead(401).end();
+    if (trafficViolation) return res.writeHead(403).end();
     const body = await readBody(req);
     if (body.model !== lane.model || body.stream !== true) return res.writeHead(403).end();
     if (holdThird && !thirdSeen) { thirdSeen = true; return; }
@@ -501,11 +509,9 @@ async function bindSite({ plan, config, signal }) {
     const attempts = view.attempts.filter(row => row.runId === runs[0].id && !row.completedAt);
     requireSite(attempts.length === 1);
     const headers = messageHeaders(req);
-    const breakpoint = body.system?.findLastIndex?.(entry => entry.cache_control?.type === "ephemeral");
-    requireSite(Number.isInteger(breakpoint) && breakpoint >= 0);
     const gatewayPath = "/p/anthropic" + path;
     const wire = { path, gatewayPath, ingressId: randomUUID(), startedAt: Date.now(), stopEvents: 0,
-      maxOutput: body.max_tokens, prefixSha256: sha([body.model, headers, body.tools, body.system.slice(0, breakpoint + 1)]) };
+      maxOutput: body.max_tokens };
     const observed = { runId: runs[0].id, attemptId: attempts[0].id, body, wire };
     current = observed;
     try {
@@ -557,7 +563,10 @@ async function bindSite({ plan, config, signal }) {
       signal.throwIfAborted();
       const expected = turns.length + 1;
       await dispatch(native, lane.thread, prompt);
-      const observation = await until(() => turns[expected - 1], { timeout: 70_000, signal });
+      const observation = await until(() => {
+        requireSite(!trafficViolation);
+        return turns[expected - 1];
+      }, { timeout: 70_000, signal });
       const projection = await until(async () => {
         const view = await project();
         return view.runs.some(run => run.id === observation.runId && run.status === "completed" && run.completedAt) && view;
@@ -591,7 +600,7 @@ async function bindSite({ plan, config, signal }) {
       const matches = rows.filter(row => row.provider_id === wire.messageId);
       requireSite(matches.length === 1);
       const row = matches[0];
-      requireSite(row.billable === 0 && row.cache_type === null &&
+      requireSite(row.cache_type === null &&
         isDeepStrictEqual(JSON.parse(row.labels).sort(), [...labels].sort()));
       const usage = JSON.parse(row.raw_data);
       wire.gatewayId = row.request_id;
@@ -637,12 +646,12 @@ async function bindSite({ plan, config, signal }) {
         exercise: guard("exercise", exercise), cancel: runId => cancel(native, lane.thread, runId),
       };
     }),
-    async stopStage() {
+    stopStage: guard("stage-stop", async () => {
       return stopping ??= (async () => {
         await Promise.all([native?.stop(), gateway?.stop(), closeListener(shim), closeListener(upstream)]);
         for (const server of [shim, upstream]) if (server?.listening) throw reject();
       })();
-    },
+    }),
     async traffic() { return [shimRequests, gatewayRequests, bridgeRequests]; },
     startDirect: guard("direct-start", async () => {
       requireSite((await readFile(config.settings)).equals(baseline));

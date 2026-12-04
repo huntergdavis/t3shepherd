@@ -216,19 +216,6 @@ The disposable worker tests use real Linux namespaces, inherited IPC, scoped SQL
 
 Keep unredacted profile, request, and rollback evidence in custody. The CLI prints the sanitized receipt on standard output and exits nonzero on any incomplete result.
 
-## Live gates and canary order
-
-Keep #204 open for the live [#199 credential and relay gate](https://github.com/huntergdavis/t3shepherd/issues/199), [#200 protocol, cache, and key gates](https://github.com/huntergdavis/t3shepherd/issues/200), and [#201 wrapper and attribution gate](https://github.com/huntergdavis/t3shepherd/issues/201). The owner authorizes each bounded canary and the later default change. Record the selected instance, baseline launch and rollback target under operator custody. Put only non-secret results in receipts. Keep stock T3 and the direct provider profiles available.
-
-Advance only after the current canary and its bypass check pass.
-
-1. **Pilot Pi test thread.** Qualify the exact Chat Completions shim route, its scoped gateway authorization, and the launcher bypass before this canary. Once qualified and authorized, check the explicit catalog from an empty cache, then route an owner-selected model through the shim. Verify the approved inference aliases under `shepherd/` and `opencode-go` models under the canary's scoped credentials. Record the [Pilot Pi preflight and rollback evidence](#pilot-pi-preflight-and-rollback-evidence).
-2. **Claude test thread.** After the live gates and stage-specific authorization, run the bounded create and reuse pair and record the [Claude cache canary evidence](#claude-cache-canary-evidence) using distinct shim and gateway credentials.
-3. **Codex test thread.** Qualify an isolated app-server launch. Verify incremental Responses SSE, clean completion and usage, both MCP flags, and read-only correlation with the expected project and role or the documented shared or unattributed fallback. Confirm the OAuth bearer and account stay in the operator-owned relay. The [#199 one-shot canary](gomodel-codex-canary-runbook.md) has its own operator scope, expiry and restore procedure.
-4. **Default change.** After the three receipts and the rollback checks, use a separate owner-authorized change to select the qualified default. Keep Antigravity direct.
-
-On a failed check, stop new turns for the affected canary and drain or end that canary. Use `T3SHEPHERD_BYPASS_GOMODEL=1` on its next launch with the saved direct arguments, environment, and profile. The flag is evaluated at launch. For Codex, verify which threads share the process before any restart and keep the canary isolated from other lanes. Confirm the direct baseline works and the canary sends zero requests to the shim, then restore that provider's saved configuration and repeat the direct check. Retain the first failure and sanitized rollback evidence before advancing. [Routing and attribution contract](gomodel-architecture.md) · [Credential boundary](gomodel-boundary.md)
-
 ##### Stock Claude site binding
 
 The operator binding is `scripts/gomodel-claude-site-binding.mjs`. It is self-contained, uses only Node built-ins, and exports `bindWorker({plan, config, signal})`. After review and merge, only the VP copies those bytes to custody and pins their SHA-256 in the approved plan. The worker and binding do not install or activate anything outside the disposable stage.
@@ -249,3 +236,17 @@ T3 and Claude use their stock executables in the disposable base. The baseline m
 The binding compares native projection and transcript identity to the observed streaming request and flushed SQLite row. It interrupts the exact third control before forwarding it. The direct launch inspects the saved profile and the selected stock process, then cancels the held or isolated run. For a local probe the binding owns a non-forwarding sink. For a remote HTTPS baseline the worker has no network route to the provider. The actual SDK must remain alive long enough for process and profile readback. A missing process, early exit, or missing native evidence leaves the receipt incomplete.
 
 Use `test/fixtures/run-gomodel-claude-site-cli.sh` from a clean exact-head checkout with sibling TMPDIR and the stock release artifacts in the sibling `upstream` directory. The fixture redirects the CLI's operator-home lookup and provider transport to disposable custody and a local TLS server. It executes the exact CLI, worker, approval and site binding bytes. The fixture does not establish the VP's live profile, cache availability or provider credentials.
+
+
+## Live gates and canary order
+
+Keep #204 open for the live [#199 credential and relay gate](https://github.com/huntergdavis/t3shepherd/issues/199), [#200 protocol, cache, and key gates](https://github.com/huntergdavis/t3shepherd/issues/200), and [#201 wrapper and attribution gate](https://github.com/huntergdavis/t3shepherd/issues/201). The owner authorizes each bounded canary and the later default change. Record the selected instance, baseline launch and rollback target under operator custody. Put only non-secret results in receipts. Keep stock T3 and the direct provider profiles available.
+
+Advance only after the current canary and its bypass check pass.
+
+1. **Pilot Pi test thread.** Qualify the exact Chat Completions shim route, its scoped gateway authorization, and the launcher bypass before this canary. Once qualified and authorized, check the explicit catalog from an empty cache, then route an owner-selected model through the shim. Verify the approved inference aliases under `shepherd/` and `opencode-go` models under the canary's scoped credentials. Record the [Pilot Pi preflight and rollback evidence](#pilot-pi-preflight-and-rollback-evidence).
+2. **Claude test thread.** After the live gates and stage-specific authorization, run the bounded create and reuse pair and record the [Claude cache canary evidence](#claude-cache-canary-evidence) using distinct shim and gateway credentials.
+3. **Codex test thread.** Qualify an isolated app-server launch. Verify incremental Responses SSE, clean completion and usage, both MCP flags, and read-only correlation with the expected project and role or the documented shared or unattributed fallback. Confirm the OAuth bearer and account stay in the operator-owned relay. The [#199 one-shot canary](gomodel-codex-canary-runbook.md) has its own operator scope, expiry and restore procedure.
+4. **Default change.** After the three receipts and the rollback checks, use a separate owner-authorized change to select the qualified default. Keep Antigravity direct.
+
+On a failed check, stop new turns for the affected canary and drain or end that canary. Use `T3SHEPHERD_BYPASS_GOMODEL=1` on its next launch with the saved direct arguments, environment, and profile. The flag is evaluated at launch. For Codex, verify which threads share the process before any restart and keep the canary isolated from other lanes. Confirm the direct baseline works and the canary sends zero requests to the shim, then restore that provider's saved configuration and repeat the direct check. Retain the first failure and sanitized rollback evidence before advancing. [Routing and attribution contract](gomodel-architecture.md) · [Credential boundary](gomodel-boundary.md)
