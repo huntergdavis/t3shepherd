@@ -20,6 +20,7 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 | `DESK_ORIGINS` | Comma-separated allowed external origins, including scheme and port, for a private HTTPS proxy such as Tailscale Serve |
 | `DESK_DATA` | Directory for the role registry and binding history; defaults to `~/.local/share/t3shepard/desk` |
 | `RECALL_URL`, `SHEEP_RECALL_TOKEN` | Server-side Sheep Recall connection for Memory; its bearer credential belongs in the service environment |
+| `DESK_POOLRAD_REPO` | Poolrad checkout or Git cache, default `~/workspace/poolrad-decomp`. Desk reads `docs/re/progress.json` from the fetched `origin/main` ref. The repository’s normal fetch process advances that ref. |
 | `DESK_PLAY_URL` | Optional address of the existing Pool of Radiance game interface |
 | `DESK_PLAY_SAVE_ID` | Optional 64-digit lowercase hex digest identifying the exact emulator build and private media combination. Enables the owner-only quick-save storage API for #71. Leave unset until provisioning the browser integration. |
 | `T3_READER_TOKEN` | Ingestion timer’s T3 orchestration-read credential |

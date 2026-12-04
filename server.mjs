@@ -14,6 +14,7 @@ import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
+import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
 import { createGoModelRoi, roiDays } from "./lib/gomodel-roi.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
@@ -388,12 +389,15 @@ async function api(req, res, route) {
         monitor: { ...hostMonitor.snapshot(), tmpConsumers: tmpConsumers.snapshot() },
       },
     };
+    const hostOnly = route === "status" && new URL(req.url, "http://desk").searchParams.get("panel") === "host";
+    if (hostOnly || route === "bootstrap")
+      desk.poolradPercent = await readPoolradPercent(process.env.DESK_POOLRAD_REPO);
     let environment, shell, entries;
     if (route === "status") {
       // Status carries no lane identity, so it keeps the plain environment-scoped read.
       environment = await descriptor();
-      if (new URL(req.url, "http://desk").searchParams.get("panel") === "host")
-        return json(res, { environmentId: environment.environmentId, host: desk.host });
+      if (hostOnly)
+        return json(res, { environmentId: environment.environmentId, host: desk.host, poolradPercent: desk.poolradPercent });
       Object.assign(desk, await playStatus.read());
       ({ shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId));
       if ((await descriptor()).environmentId !== environment.environmentId)

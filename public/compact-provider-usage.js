@@ -47,6 +47,12 @@ export function compactProviderUsage(config, go, antigravity, now = Date.now()) 
   ].join(" | ");
 }
 
+export function compactDeskStatus(config, go, antigravity, poolradPercent, now = Date.now()) {
+  const poolrad = Number.isFinite(poolradPercent) && poolradPercent >= 0 && poolradPercent <= 100
+    ? poolradPercent.toFixed(1) + "%" : "—";
+  return compactProviderUsage(config, go, antigravity, now) + " | Poolrad " + poolrad;
+}
+
 export function nextProviderReset(config, go, antigravity, now = Date.now()) {
   const windows = [
     ...(config?.providers || []).flatMap(provider => provider.usageLimits?.windows || []),
