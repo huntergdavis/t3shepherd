@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,18 +39,20 @@ try {
     stock: upstream, nodeSha256: await stageFileDigest(await realpath(process.execPath)),
     directSettings, directProfile: profile, directSelection: { instanceId: "pilot-pi", model: "fixture-direct/saved-direct" },
     project: "example", role: "writer", thread: "writer-thread", model: "shepherd/worker", credential: "synthetic",
-    gatewayPort: 21120, prompt: "Reply once.", directPrompt: "Direct smoke.",
+    gatewayPort: 21120, prompt: "Reply once.".padEnd(4096, "x"), directPrompt: "Direct smoke.",
     window: { notBefore: new Date(Date.now() - 1000).toISOString(), deadline: new Date(Date.now() + 480000).toISOString() },
   };
   await json(spec, input);
-  function provision() {
-    return execFileSync(process.execPath, [join(checkout, "scripts/gomodel-pi-provision.mjs"), root, spec],
+  assert.ok((await readFile(spec)).length > 4096);
+  function provision(custody = root, inputFile = spec) {
+    return execFileSync(process.execPath, [join(checkout, "scripts/gomodel-pi-provision.mjs"), custody, inputFile],
       { cwd: checkout, encoding: "utf8" });
   }
   const prepared = JSON.parse(provision());
   assert.equal(prepared.result, "prepared");
   const plan = JSON.parse(await readFile(join(run, "launch.json"), "utf8"));
   assert.deepEqual(plan.release, input.release);
+  assert.equal(JSON.parse(await readFile(plan.configuration, "utf8")).prompt, input.prompt);
   assert.deepEqual(await readFile(directSettings, "utf8"), JSON.stringify(piFixtureBaseline("/saved/disposable/pi")));
   await assert.rejects(readFile(join(root, "approval-synthetic.json")), { code: "ENOENT" });
   assert.throws(provision, error => error.status === 1 && JSON.parse(error.stdout).result === "refused");
@@ -117,6 +119,20 @@ try {
   assert.equal(repeat.code, 1);
   assert.equal(repeat.receipt.result, "refused");
   assert.deepEqual(calls, [{ method: "POST", path: piOpencodePath }]);
+
+  const oversizedRoot = join(scratch, "oversized");
+  await mkdir(oversizedRoot, { mode: 0o700 });
+  await cp(adapter, join(oversizedRoot, "site-binding.mjs"));
+  const oversizedSpec = join(scratch, "oversized.json");
+  const now = Date.now();
+  await json(oversizedSpec, { ...input, model: "opencode-go/" + "a".repeat(2250),
+    window: { notBefore: new Date(now - 1000).toISOString(), deadline: new Date(now + 480000).toISOString() } });
+  const refused = { event: "pi-provision", result: "refused" };
+  assert.throws(() => provision(oversizedRoot, oversizedSpec),
+    error => error.status === 1 && error.stdout.trim() === JSON.stringify(refused));
+  // The original bug left a launch plan and digest that the launcher could never read.
+  assert.deepEqual(await readdir(oversizedRoot), ["site-binding.mjs"]);
+  console.log(JSON.stringify({ oversized: refused, partialRun: false, spendMarkers: [] }));
 } finally {
   server?.closeAllConnections();
   server?.close();

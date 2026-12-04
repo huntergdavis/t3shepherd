@@ -5,7 +5,7 @@ import { hostname, userInfo } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { openAcknowledgementDirectory, readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
+import { acknowledgementMaxBytes, openAcknowledgementDirectory, readPrivateJson } from "../lib/gomodel-codex-operator.mjs";
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
 import { piOpencodeModel, piOpencodeOrigin, piOpencodePath } from "../lib/gomodel-egress-relay.mjs";
 import { fileIdentity, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
@@ -14,6 +14,9 @@ import { piReleaseDigest, validatePiCustody } from "./gomodel-pi-stage-mounts.mj
 const exec = promisify(execFile);
 const checkout = fileURLToPath(new URL("../", import.meta.url)).replace(/\/$/, "");
 const fixture = join(checkout, "test/fixtures");
+const specMaxBytes = 128 * 1024;
+const settingsMaxBytes = 1024 * 1024;
+const modelsMaxBytes = 1024 * 1024;
 const env = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const save = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o600, flag: "wx" });
@@ -82,7 +85,7 @@ async function provisionProfiles({ stock, direct, selected, stagedModel, project
 
   await save(join(stock, "profile-staged/settings.json"), { extensions: [stageSource, observer] });
   const directProfile = join(stock, "profile-direct");
-  const directSettings = await readAcknowledgement(join(direct, "settings.json"));
+  const directSettings = await readPrivateJson(join(direct, "settings.json"), settingsMaxBytes);
   // A caller supplies a curated disposable profile, never a live agent home.
   // Extension paths must be explicitly reviewed and visible inside the worker.
   requireInput(directSettings && !Array.isArray(directSettings) && typeof directSettings === "object" &&
@@ -91,7 +94,7 @@ async function provisionProfiles({ stock, direct, selected, stagedModel, project
   const entries = await readdir(direct);
   requireInput(entries.every(name => ["settings.json", "models.json"].includes(name)));
   if (entries.includes("models.json")) {
-    const models = await readAcknowledgement(join(direct, "models.json"));
+    const models = await readPrivateJson(join(direct, "models.json"), modelsMaxBytes);
     await save(join(directProfile, "models.json"), models);
   }
   await save(join(directProfile, "settings.json"), {
@@ -148,7 +151,7 @@ async function provision(root, spec) {
 
     const baseline = join(run, "baseline.json");
     const configuration = join(run, "configuration.json");
-    const direct = await readAcknowledgement(spec.directSettings);
+    const direct = await readPrivateJson(spec.directSettings, settingsMaxBytes);
     const instance = direct?.providerInstances?.["pilot-pi"];
     requireInput(instance?.driver === "pi" && instance.config && typeof instance.config.binaryPath === "string" &&
       !instance.environment?.some(row => row.sensitive || ["PI_CODING_AGENT_DIR", "T3SHEPHERD_PI_SHIM_TOKEN",
@@ -177,9 +180,11 @@ async function provision(root, spec) {
     const runIdentity = fileIdentity(await runDir.stat());
     requireInput(rootIdentity === fileIdentity(await lstat(root)) && runIdentity === fileIdentity(await lstat(run)));
     stageWindow(plan.window, Date.now).check();
-    await save(join(run, "launch.json"), plan);
+    const wire = JSON.stringify(plan);
+    requireInput(Buffer.byteLength(wire) <= acknowledgementMaxBytes);
+    await writeFile(join(run, "launch.json"), wire, { mode: 0o600, flag: "wx" });
     return { event: "pi-provision", result: "prepared", release, id: spec.approvalId, epoch: spec.epoch,
-      planSha256: digest(JSON.stringify(plan)), custody: rootIdentity, run: runIdentity };
+      planSha256: digest(wire), custody: rootIdentity, run: runIdentity };
   } catch (error) {
     if (created && runDir && fileIdentity(await runDir.stat()) === fileIdentity(await lstat(run))) {
       await rm(run, { recursive: true });
@@ -193,7 +198,7 @@ async function provision(root, spec) {
 try {
   const [root, spec, ...extra] = process.argv.slice(2);
   requireInput(root && spec && !extra.length && isAbsolute(spec));
-  console.log(JSON.stringify(await provision(root, await readAcknowledgement(spec))));
+  console.log(JSON.stringify(await provision(root, await readPrivateJson(spec, specMaxBytes))));
 } catch {
   console.log(JSON.stringify({ event: "pi-provision", result: "refused" }));
   process.exitCode = 1;
