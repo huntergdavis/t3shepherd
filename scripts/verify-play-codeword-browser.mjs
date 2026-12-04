@@ -1,8 +1,9 @@
 // Opt-in real-game check. Supply a disposable private Slot A bundle, the
 // verified public runtime, and the path to Playwright. Never uses live data.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync, readFileSync, writeSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -10,6 +11,30 @@ import { join, resolve } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { playRuntimeIdentity } from "../lib/play-runtime.mjs";
 import { installBoundWebSocket } from "../test/fixtures/bound-websocket.mjs";
+
+const sourceRoot = new URL("../", import.meta.url);
+
+function readSourceCommit() {
+  try {
+    if (!existsSync(new URL(".git", sourceRoot))) {
+      const archivedCommit = readFileSync(new URL("./play-browser-source-commit.txt", import.meta.url), "utf8").trim();
+      return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(archivedCommit) ? archivedCommit : null;
+    }
+    const git = (...args) => execFileSync("git", ["--no-optional-locks", ...args], {
+      cwd: sourceRoot, encoding: "utf8", env: { PATH: process.env.PATH }, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    const head = git("rev-parse", "--verify", "HEAD^{commit}");
+    return git("status", "--porcelain", "--untracked-files=normal") ? null : head;
+  } catch {
+    return null;
+  }
+}
+
+const provenance = { sourceCommit: readSourceCommit() };
+if (process.argv.length === 3 && process.argv[2] === "--source-commit") {
+  writeSync(process.stdout.fd, JSON.stringify(provenance) + "\n");
+  process.exit(0);
+}
 
 const [runtime, fixture, engine, entry = "button"] = process.argv.slice(2);
 assert.ok(process.env.PLAYWRIGHT && runtime && fixture && ["chromium", "webkit"].includes(engine) &&
@@ -47,7 +72,7 @@ const loopback = "http://127.0.0.1:" + port;
 const origin = entry === "lan" ? "http://desk-play.test:" + port : loopback;
 const directory = await mkdtemp(join(tmpdir(), "desk-codeword-"));
 const child = spawn(process.execPath, ["server.mjs"], {
-  cwd:new URL("../", import.meta.url), stdio:"ignore",
+  cwd:sourceRoot, stdio:"ignore",
   env:{PATH:process.env.PATH, PORT:String(port), DESK_DATA:directory,
     T3_URL:"http://127.0.0.1:"+upstreamPort, DESK_ORIGINS:origin, DESK_PLAY_ENVIRONMENT_ID:environment.environmentId,
     DESK_PLAY_SAVE_ID:identity, DESK_PLAY_RUNTIME_DIR:resolve(runtime), DESK_PLAY_MEDIA:media},
@@ -174,7 +199,7 @@ try {
   assert.equal(await menu.evaluate(details => details.open), false);
   assert.ok(await game.locator("#game").evaluate(node => document.hasFocus() && node.contains(document.activeElement)));
   assert.ok(await worker.evaluate(() => self.Module?.HEAPU8?.length > 0), "the same guest survives menu use");
-  console.log(JSON.stringify({engine,entry,version:browser.version(),...summary,slotAAccepted:true,menuVerified:true}));
+  console.log(JSON.stringify({...provenance,engine,entry,version:browser.version(),...summary,slotAAccepted:true,menuVerified:true}));
 } finally {
   await browser?.close();
   child.kill();
