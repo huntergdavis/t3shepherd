@@ -375,3 +375,43 @@ test("Pi reports bounded upstream diagnostics from one synthetic attempt", async
     }
   }
 });
+
+test("Pi reports payload refusal and pre-transport cancellation without dialing or allowing a retry", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1");
+  const open = createFixturePiStageEgress({ ca: cert, port, credential }, "mapped");
+  for (const failure of ["payload-limit", "cancelled"]) {
+    await t.test(failure, async () => {
+      const disconnect = new AbortController();
+      const gate = createPiStageRelay({
+        plan: { lane: { model: "approved", mappedModel: "mapped" },
+          budget: { uploadBytes: 128 * 1024, totalTokens: 256 * 1024, outputTokens: 16 } },
+        signal: AbortSignal.timeout(5000),
+        open(method, path, body, signal, observe) {
+          return open(method, path, body, signal, (event, value) => {
+            observe(event, value);
+            if (failure === "cancelled" && event === "before_connection") disconnect.abort();
+          });
+        },
+      });
+      const original = { model: "approved", stream: true, max_tokens: 8,
+        messages: [{ role: "user", content: "x".repeat(failure === "payload-limit" ? 64 * 1024 : 1) }] };
+      const input = { body: JSON.stringify({ ...original, model: "mapped" }) };
+      try {
+        gate.grant(JSON.stringify(original), { requestId: "request", runId: "run", attemptId: "attempt" });
+        await assert.rejects(gate.forward("pi-chat-completions", input, disconnect.signal));
+        assert.deepEqual(gate.progress(), {
+          granted: true, forwardReceived: true, attempted: true, egressEntered: true,
+          transportStarted: false, tlsConnected: false, streamOpened: false, bodyObserved: false, completed: false,
+        });
+        await assert.rejects(gate.forward("pi-chat-completions", input, AbortSignal.timeout(5000)));
+        assert.equal(gate.evidence().attempts, 1);
+        assert.deepEqual(calls, []);
+        assert.deepEqual(piUpstreamDiagnostic(gate.upstream()), {
+          status: "unknown", media: { fields: "unknown", base: "unknown", syntax: "unknown" }, failure,
+        });
+      } finally {
+        await gate.close();
+      }
+    });
+  }
+});
