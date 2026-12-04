@@ -2,21 +2,22 @@ import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-const dir = process.argv[2];
-const read = file => readFile(join(dir, file), "utf8");
-const replay = JSON.parse(await read("qualification-receipt.json"));
-const capture = await read("gateway-capture.txt");
-assert.match(capture, /^0 packets dropped by kernel$/m);
-const packetLines = (await read("gateway-packets.txt")).trim().split("\n");
-const capturedCount = capture.match(/^(\d+) packets? captured$/m);
-assert.ok(capturedCount, "Expected completed tcpdump capture statistics");
-assert.equal(packetLines.length, Number(capturedCount[1]), "Capture includes all reported packets");
-const packets = packetLines.map(line => {
-  const match = /^(\d+\.\d+) IP 127\.0\.0\.1\.\d+ > 127\.0\.0\.1\.(\d+): tcp (\d+)$/.exec(line);
-  assert.ok(match, "Expected IPv4 loopback TCP header metadata");
-  const [, seconds, port, bytes] = match;
-  assert.equal(Number(port), replay.gatewayPort);
-  return { time: Number(seconds) * 1000, bytes: Number(bytes) };
+import { pathToFileURL } from "node:url";
+
+export async function verifyPiReplayPackets(dir, replay) {
+  const read = file => readFile(join(dir, file), "utf8");
+  const capture = await read("gateway-capture.txt");
+  assert.match(capture, /^0 packets dropped by kernel$/m);
+  const packetLines = (await read("gateway-packets.txt")).trim().split("\n");
+  const capturedCount = capture.match(/^(\d+) packets? captured$/m);
+  assert.ok(capturedCount, "Expected completed tcpdump capture statistics");
+  assert.equal(packetLines.length, Number(capturedCount[1]), "Capture includes all reported packets");
+  const packets = packetLines.map(line => {
+    const match = /^(\d+\.\d+) IP 127\.0\.0\.1\.\d+ > 127\.0\.0\.1\.(\d+): tcp (\d+)$/.exec(line);
+    assert.ok(match, "Expected IPv4 loopback TCP header metadata");
+    const [, seconds, port, bytes] = match;
+    assert.equal(Number(port), replay.gatewayPort);
+    return { time: Number(seconds) * 1000, bytes: Number(bytes) };
 });
 
 const { gatewayColdStart: start, gatewayReleased: release, gatewayRoutedDone: complete,
@@ -42,5 +43,13 @@ const proof = {
   port: replay.gatewayPort, beforeReadinessPackets: beforeReadiness.length, routedWindowPackets: routed.length,
   afterRoutedTurnPackets: afterRouted.length, bypassPackets, restorePackets, kernelDroppedPackets: 0,
 };
-await writeFile(join(dir, "gateway-packet-receipt.json"), JSON.stringify(proof, null, 2) + "\n", { mode: 0o600 });
-console.log("Gateway port metadata verified", JSON.stringify(proof));
+return proof;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const dir = process.argv[2];
+  const replay = JSON.parse(await readFile(join(dir, "qualification-receipt.json"), "utf8"));
+  const proof = await verifyPiReplayPackets(dir, replay);
+  await writeFile(join(dir, "gateway-packet-receipt.json"), JSON.stringify(proof, null, 2) + "\n", { mode: 0o600 });
+  console.log("Gateway port metadata verified", JSON.stringify(proof));
+}

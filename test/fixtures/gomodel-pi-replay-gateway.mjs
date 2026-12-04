@@ -98,7 +98,7 @@ export async function startNativeGateway(cleanup, { binary, home, port, egress, 
   const { status } = await request(chatPath, ingressKey, probe(models[0]));
   assert.equal(status, 401);
   denials.push({ keyRole: "shim ingress", model: models[0], status });
-  return { origin, key, db, stop, denials };
+  return { origin, key, db, stop, denials, pid: child.pid };
 }
 
 export function readUsage(dbPath, completion) {

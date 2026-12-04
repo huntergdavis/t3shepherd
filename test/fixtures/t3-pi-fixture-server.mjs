@@ -97,7 +97,7 @@ export async function startFixtureT3({ bin, base, cwd, env }) {
     ws = new WebSocket("ws://127.0.0.1:" + port + "/ws?wsTicket=" +
       encodeURIComponent(ticket) + "&orchestrationProtocol=2");
     await once(ws, "open", { signal: AbortSignal.timeout(18_000) });
-    return { environmentId, rpc: rpcClient(ws), stop };
+    return { environmentId, rpc: rpcClient(ws), stop, pid: child.pid };
   } catch (error) {
     await stop();
     throw error;
