@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { stoppedDirect } from "../scripts/gomodel-pi-native-site.mjs";
+import { planPilotPiLaunch } from "../scripts/gomodel-provider-config.mjs";
+import observeRollback from "./fixtures/gomodel-pi-rollback-observer.mjs";
 import { runPiStage, verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
 
 const sha = data => createHash("sha256").update(data).digest("hex");
@@ -49,11 +54,11 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
   let starts = 0, stops = 0, permits = 0, observations = 0;
   const run = () => runPiStage({
     root, runPath, approvalId, epoch, release, pins, adapterPath, operator: plan.operator, host: plan.host, uid: plan.uid,
-    loadAdapter: async () => async ({ admit, reportSubstage }) => {
+    loadAdapter: async () => async ({ admit, reportSubstage, reportDirectMarker }) => {
       starts++;
       return {
         async exercise() {
-          if (exerciseOverride) return exerciseOverride(reportSubstage);
+          if (exerciseOverride) return exerciseOverride(reportSubstage, reportDirectMarker);
           reportSubstage(routedProgress ? "routed completion" : "denial probes");
           reportSubstage("/private/credential");
           const observe = () => { observations++; };
@@ -71,7 +76,7 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
         },
         upstream,
         progress: routedProgress && (() => routedProgress({ admit, plan, stops })),
-        async close() { stops++; closeOverride?.(reportSubstage); return true; },
+        async close() { stops++; await closeOverride?.(reportSubstage, reportDirectMarker); return true; },
       };
     },
   });
@@ -132,6 +137,192 @@ for (const [phase, checkpoint] of [["bypass", "marker-wait"], ["restore", "stopp
     assert.doesNotMatch(JSON.stringify(receipt), /private/);
     assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
     await assert.rejects(stage.run(), { code: "EEXIST" });
+  });
+}
+
+for (const [phase, checkpoint, input, expected] of [
+  ["bypass", "marker-wait", { marker: "timeout", observer: "run-unavailable",
+    projection: "terminal", serverProcess: "exit-not-observed" },
+  { marker: "timeout", observer: "run-unavailable", projection: "terminal", serverProcess: "exit-not-observed",
+    publication: "unavailable", proof: "unavailable" }],
+  ["restore", "marker-validation", { marker: "observed", publication: "published",
+    observer: "published", proof: "refused", projection: "private-id", serverProcess: "private-pid" },
+  { marker: "observed", publication: "published", observer: "published", proof: "refused",
+    projection: "unavailable", serverProcess: "unavailable" }],
+]) {
+  test(`incomplete ${phase} receipt freezes marker observations before cleanup`, async t => {
+    const stage = await fixture(t, undefined, undefined, undefined, (report, marker) => {
+      report(phase + ":" + checkpoint);
+      marker(phase, { ...input, dispatch: "acknowledged", path: "/private/path" });
+      marker(phase === "bypass" ? "restore" : "bypass", { marker: "read-failed" });
+      throw new Error("private failure");
+    }, (_report, marker) => marker(phase, { marker: "aborted", serverProcess: "exited" }));
+    const receipt = await stage.run();
+    assert.equal(receipt.result, "incomplete");
+    assert.equal(receipt.cleanup, true);
+    assert.equal(receipt.diagnostic.directCheckpoint, checkpoint);
+    assert.deepEqual(receipt.diagnostic.directMarker, { ...expected, dispatch: "acknowledged" });
+    assert.doesNotMatch(JSON.stringify(receipt), /private/);
+    assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
+  });
+}
+
+async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) {
+  const profile = join(work, "direct-profile");
+  const directTemplate = join(work, "template");
+  await mkdir(directTemplate);
+  const baseline = { providerInstances: { "pilot-pi": {
+    driver: "pi", enabled: true, config: { binaryPath: process.argv[1] },
+  } } };
+  const directSelection = { instanceId: "pilot-pi", model: "fixture-direct/saved-direct" };
+  const savedEnv = { PI_CODING_AGENT_DIR: profile };
+  const launchPlan = planPilotPiLaunch(baseline, { directEnv: savedEnv, directModelSelection: directSelection,
+    stagedAgentDir: join(work, "staged-profile"), shimToken: "disposable-fixture-only" });
+  const staged = launchPlan.apply(baseline);
+  const fields = ["PI_CODING_AGENT_DIR", "T3CODE_THREAD_ID", "T3SHEPHERD_BYPASS_GOMODEL", "T3SHEPHERD_PI_SHIM_TOKEN"];
+  const original = fields.map(key => process.env[key]);
+  t.after(() => fields.forEach((key, i) => {
+    if (original[i] === undefined) delete process.env[key];
+    else process.env[key] = original[i];
+  }));
+  const lane = { thread: "fixture-thread" };
+  let input;
+  observeRollback({ on(event, handler) { assert.equal(event, "input"); input = handler; } });
+  let clock = 0, probe, projectionCalls = 0, exerciseDone = false, lateReports = 0;
+  let publication;
+  const observations = [];
+  const releaseProjection = Promise.withResolvers();
+  t.mock.method(performance, "now", () => clock);
+
+  const invokeObserver = async expected => {
+    assert.deepEqual(await input({ text: probe }, { model: { provider: "fixture-direct", id: "saved-direct" } }),
+      { action: "handled" });
+    const decision = join(profile, "bypass-observer.json");
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const value = await readFile(decision, "utf8").catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (value !== undefined) {
+        assert.equal(JSON.parse(value), expected);
+        return;
+      }
+      await delay(10);
+    }
+    assert.fail("rollback observer did not publish its decision");
+  };
+  const options = {
+    traffic: () => [0, 0, 0], savedEnv, directTemplate, launchPlan, staged, directSelection, work, baseline,
+    config: { directPrompt: "synthetic direct prompt" }, lane, plan: { artifacts: { pi: process.argv[1] } },
+    signal: new AbortController().signal,
+    async start(dir, settings, env) {
+      assert.deepEqual(settings, baseline);
+      process.env.PI_CODING_AGENT_DIR = env.PI_CODING_AGENT_DIR;
+      process.env.T3CODE_THREAD_ID = lane.thread;
+      if (env.T3SHEPHERD_BYPASS_GOMODEL) process.env.T3SHEPHERD_BYPASS_GOMODEL = "1";
+      else delete process.env.T3SHEPHERD_BYPASS_GOMODEL;
+      delete process.env.T3SHEPHERD_PI_SHIM_TOKEN;
+      const userdata = join(dir, "userdata");
+      await mkdir(userdata, { recursive: true });
+      const db = new DatabaseSync(join(userdata, "statev2.sqlite"));
+      db.exec(`CREATE TABLE orchestration_v2_projection_runs
+        (run_id TEXT, status TEXT, completed_at TEXT, provider_instance_id TEXT, thread_id TEXT, ordinal INTEGER);
+        INSERT INTO orchestration_v2_projection_runs VALUES ('fixture-run', 'running', NULL, 'pilot-pi', 'fixture-thread', 1)`);
+      db.close();
+      const file = join(userdata, "settings.json");
+      await writeFile(file, JSON.stringify(settings));
+      return { environmentId: "fixture-environment", pid: 2_000_000_000, file,
+        processState: () => "exit-not-observed" };
+    },
+    async launch(_direct, selection) { assert.deepEqual(selection, directSelection); },
+    async turn(_direct, text) {
+      probe = text;
+      const marker = join(profile, "direct-launch.json");
+      if (mode === "malformed" || (mode === "phase-isolation" && !process.env.T3SHEPHERD_BYPASS_GOMODEL)) {
+        await writeFile(marker, "{private");
+      } else if (mode === "publish-failed" || mode === "phase-isolation") {
+        await mkdir(marker);
+        await invokeObserver("publish-failed");
+        await rm(marker, { recursive: true });
+      }
+    },
+    async projection() {
+      if (mode === "absent" && ++projectionCalls === 1) await releaseProjection.promise;
+      return { runs: [{ id: "fixture-run", status: "running", modelSelection: { ...directSelection, model: "fixture-direct/other" } }] };
+    },
+    reportSubstage,
+    reportDirectMarker(phase, snapshot) {
+      observations.push(snapshot);
+      if (exerciseDone) lateReports++;
+      reportMarker(phase, snapshot);
+      if (snapshot.marker !== "absent") return;
+      if (mode === "delayed" && !publication) publication = invokeObserver("published");
+      if (mode === "absent" ||
+          ((mode === "publish-failed" || mode === "phase-isolation") && snapshot.observer === "publish-failed")) clock = 35_000;
+    },
+  };
+  return {
+    observations,
+    async exercise() {
+      try {
+        if (mode === "phase-isolation") {
+          await assert.rejects(stoppedDirect("bypass", options), /Timed out/);
+          // The stage would normally stop. The fixture separately invokes restore to
+          // check that an earlier bypass observation cannot populate its receipt.
+          reportSubstage("restore");
+          await stoppedDirect("restore", options);
+        } else {
+          await stoppedDirect("bypass", options);
+        }
+      } finally {
+        exerciseDone = true;
+      }
+    },
+    async cleanup() {
+      releaseProjection.resolve();
+      if (mode === "absent") await invokeObserver("published");
+      await publication;
+      assert.equal(lateReports, 0);
+    },
+  };
+}
+
+for (const [mode, marker, observer, proof, phase] of [
+  ["delayed", "observed", "unavailable", "refused", "bypass"],
+  ["absent", "timeout", "unavailable", "unavailable", "bypass"],
+  ["publish-failed", "timeout", "publish-failed", "unavailable", "bypass"],
+  ["malformed", "read-failed", "unavailable", "unavailable", "bypass"],
+  ["phase-isolation", "read-failed", "unavailable", "unavailable", "restore"],
+]) {
+  test(`native direct ${mode} reaches the incomplete ${phase} receipt`, { timeout: 5000 }, async t => {
+    const work = await mkdtemp(join(tmpdir(), "pi-direct-marker-"));
+    t.after(() => rm(work, { recursive: true, force: true }));
+    let direct;
+    const stage = await fixture(t, undefined, undefined, undefined, async (report, reportMarker) => {
+      direct = await directMarkerFixture(t, work, mode, report, reportMarker);
+      return direct.exercise();
+    }, () => direct.cleanup());
+    const receipt = await stage.run();
+    assert.equal(receipt.result, "incomplete");
+    assert.equal(receipt.cleanup, true);
+    assert.equal(receipt.diagnostic.substage, phase);
+    assert.equal(receipt.diagnostic.directCheckpoint, proof === "refused" ? "marker-validation" : "marker-wait");
+    const observed = receipt.diagnostic.directMarker;
+    assert.equal(observed.dispatch, "acknowledged");
+    assert.equal(observed.marker, marker);
+    if (mode !== "delayed") assert.equal(observed.observer, observer);
+    assert.equal(observed.proof, proof);
+    assert.equal(observed.serverProcess, "exit-not-observed");
+    if (mode === "publish-failed") assert.equal(observed.publication, "failed");
+    if (mode === "absent") assert.equal(observed.projection, "unavailable");
+    if (mode === "phase-isolation") {
+      assert.ok(direct.observations.some(snapshot => snapshot.observer === "publish-failed"));
+      assert.equal(observed.publication, "unavailable");
+    }
+    if (mode === "delayed") {
+      assert.ok(direct.observations.some(snapshot => snapshot.marker === "absent"));
+      assert.equal(observed.projection, "running");
+    }
+    assert.doesNotMatch(JSON.stringify(receipt), /private|fixture-direct|fixture-run|synthetic direct prompt/);
   });
 }
 

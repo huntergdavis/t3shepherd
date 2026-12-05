@@ -36,6 +36,7 @@ async function dispatch(op, input) {
     },
     closeAdmission: () => peer.call("seal", null),
     reportSubstage,
+    reportDirectMarker: (phase, observed) => peer.call("direct-marker", { phase, observed }),
     forward: (body, signal) => peer.stream("pi-chat-completions", { body },
       AbortSignal.any([signal, lifetime.signal]), { openTimeoutMs: 30_000, pullTimeoutMs: 20_000 }),
   });

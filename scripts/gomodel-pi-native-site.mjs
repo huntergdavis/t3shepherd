@@ -5,7 +5,7 @@ import { constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
-import { piObserverDecision } from "../lib/gomodel-pi-diagnostics.mjs";
+import { piDirectMarker, piObserverDecision } from "../lib/gomodel-pi-diagnostics.mjs";
 import { isPiSessionId } from "../lib/gomodel-egress-relay.mjs";
 import { verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
 import { planPilotPiLaunch } from "./gomodel-provider-config.mjs";
@@ -84,10 +84,124 @@ export function readPiGatewayWire(gateway, routed) {
   return gateway.wire();
 }
 
+export async function stoppedDirect(phase, {
+  traffic, savedEnv, directTemplate, launchPlan, staged, directSelection, start, work, config, launch, turn,
+  signal, projection, lane, plan, baseline, reportSubstage, reportDirectMarker,
+}) {
+  // Checkpoints are best-effort and never gate the proof on an IPC reply.
+  const checkpoint = value => {
+    const report = async () => reportSubstage(phase + ":" + value);
+    void report().catch(() => {});
+  };
+  checkpoint("profile-settings");
+  const before = traffic();
+  const profile = savedEnv.PI_CODING_AGENT_DIR;
+  if (phase === "bypass") await cp(directTemplate, profile, { recursive: true, force: false, errorOnExist: true });
+  const bypass = phase === "bypass";
+  const prepared = bypass ? launchPlan.prepareBypass(staged, { ...savedEnv, T3SHEPHERD_BYPASS_GOMODEL: "1" }) :
+    { settings: launchPlan.restore(staged), env: savedEnv, modelSelection: directSelection };
+  checkpoint("native-discovery-session");
+  const direct = await start(join(work, phase), prepared.settings, prepared.env);
+  checkpoint("project-thread-dispatch");
+  const evidence = join(profile, "direct-launch.json");
+  const probe = "Pilot Pi rollback probe " + randomUUID() + "\n" + config.directPrompt;
+  await rm(evidence, { force: true });
+  await rm(join(profile, "scope.json"), { force: true });
+  await save(join(profile, "scope.json"), { environmentId: direct.environmentId,
+    stateDbPath: join(work, phase, "userdata/statev2.sqlite"), probe });
+  await launch(direct, prepared.modelSelection);
+  const diagnostics = {};
+  const report = () => {
+    const snapshot = piDirectMarker({ ...diagnostics, serverProcess: direct.processState() });
+    const send = async () => reportDirectMarker(phase, snapshot);
+    void send().catch(() => {});
+  };
+  const recordProjection = runs => {
+    diagnostics.projection = runs.length === 0 ? "no-run" :
+      runs.length !== 1 ? "other" : runs[0]?.completedAt ? "terminal" :
+        runs[0] && active(runs[0]) ? "running" : "other";
+  };
+  await turn(direct, probe);
+  diagnostics.dispatch = "acknowledged";
+  checkpoint("marker-wait");
+  report();
+  // Background sampling neither gates marker proof nor extends its wait.
+  let polling = true, samplePending = false, nextSample = 0, sampledProjection = false;
+  const observer = join(profile, phase + "-observer.json");
+  function sample() {
+    if (samplePending || performance.now() < nextSample) return;
+    samplePending = true;
+    nextSample = performance.now() + 500;
+    if (!sampledProjection) {
+      sampledProjection = true;
+      void projection(direct).then(({ runs }) => {
+        if (!polling) return;
+        recordProjection(runs);
+        report();
+      }).catch(() => {});
+    }
+    void readStableJson(observer, { maxBytes: 64n, privateFile: true }).then(decision => {
+      if (!polling) return;
+      diagnostics.observer = decision;
+      diagnostics.publication = decision === "published" ? "published" :
+        decision === "publish-failed" ? "failed" : undefined;
+      report();
+    }).catch(() => {}).finally(() => { samplePending = false; });
+  }
+
+  let observed;
+  try {
+    observed = await until(() => {
+      signal.throwIfAborted();
+      sample();
+      return read(evidence).catch(error => {
+        if (error.code !== "ENOENT") {
+          diagnostics.marker = "read-failed";
+          throw error;
+        }
+        if (diagnostics.marker !== "absent") {
+          diagnostics.marker = "absent";
+          report();
+        }
+      });
+    }, "saved direct profile launch");
+    diagnostics.marker = "observed";
+    report();
+  } catch (error) {
+    if (diagnostics.marker !== "read-failed") diagnostics.marker = signal.aborted ? "aborted" : "timeout";
+    report();
+    throw error;
+  } finally {
+    polling = false;
+  }
+
+  checkpoint("marker-validation");
+  const { runs } = await projection(direct);
+  recordProjection(runs);
+  const verified = runs.length === 1 && runs[0].id === observed.runId &&
+    exact(runs[0].modelSelection, directSelection) &&
+    observed.environmentId === direct.environmentId && observed.probe === probe &&
+    observed.profile === profile && observed.cli === plan.artifacts.pi && observed.bypass === bypass &&
+    observed.ingressAbsent === true && observed.threadId === lane.thread && observed.model === directSelection.model &&
+    Number.isSafeInteger(observed.pid) && observed.pid > 0 && observed.pid !== direct.pid;
+  diagnostics.proof = verified ? "verified" : "refused";
+  report();
+  requireSite(verified);
+  checkpoint("process-stop");
+  await direct.stop();
+  requireSite(await closedProcess(direct.pid) && await closedProcess(observed.pid));
+  checkpoint("stopped-settings");
+  const stoppedSettings = await readStableJson(direct.file);
+  verifyStoppedPiSettings(baseline, stoppedSettings);
+  checkpoint("traffic-fence");
+  requireSite(exact(traffic(), before));
+  return { launchVerified: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
+}
+
 // The approved stock bundle contains the seed and both profiles. The staged
 // extension emits the same native waiting, delta and completion observations
 // as the stock replay. Saved direct profile files are copied independently.
-export async function bindNativePi({ plan, signal, admit, closeAdmission, openBridge, startGateway, reportSubstage = () => {} }) {
+export async function bindNativePi({ plan, signal, admit, closeAdmission, openBridge, startGateway, reportSubstage = () => {}, reportDirectMarker = () => {} }) {
   const { lane } = plan;
   const work = dirname(lane.cwd);
   const stock = join(dirname(work), "stock");
@@ -295,60 +409,12 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const wire = readPiGatewayWire(gateway, routed);
     const traffic = () => [bridge.requests(), gateway.traffic(), shimTraffic];
 
-    async function stoppedDirect(phase) {
-      // Checkpoints are best-effort and never gate the proof on an IPC reply.
-      const checkpoint = value => {
-        const report = async () => reportSubstage(phase + ":" + value);
-        void report().catch(() => {});
-      };
-      checkpoint("profile-settings");
-      const before = traffic();
-      const profile = savedEnv.PI_CODING_AGENT_DIR;
-      if (phase === "bypass") await cp(directTemplate, profile, { recursive: true, force: false, errorOnExist: true });
-      const bypass = phase === "bypass";
-      const prepared = bypass ? launchPlan.prepareBypass(staged, { ...savedEnv, T3SHEPHERD_BYPASS_GOMODEL: "1" }) :
-        { settings: launchPlan.restore(staged), env: savedEnv, modelSelection: directSelection };
-      checkpoint("native-discovery-session");
-      const direct = await start(join(work, phase), prepared.settings, prepared.env);
-      checkpoint("project-thread-dispatch");
-      const evidence = join(profile, "direct-launch.json");
-      const probe = "Pilot Pi rollback probe " + randomUUID() + "\n" + config.directPrompt;
-      await rm(evidence, { force: true });
-      await rm(join(profile, "scope.json"), { force: true });
-      await save(join(profile, "scope.json"), { environmentId: direct.environmentId,
-        stateDbPath: join(work, phase, "userdata/statev2.sqlite"), probe });
-      await launch(direct, prepared.modelSelection);
-      await turn(direct, probe);
-      checkpoint("marker-wait");
-      const observed = await until(() => {
-        signal.throwIfAborted();
-        return read(evidence).catch(error => {
-          if (error.code !== "ENOENT") throw error;
-        });
-      }, "saved direct profile launch");
-      checkpoint("marker-validation");
-      const { runs } = await projection(direct);
-      requireSite(runs.length === 1 && runs[0].id === observed.runId &&
-        exact(runs[0].modelSelection, directSelection) &&
-        observed.environmentId === direct.environmentId && observed.probe === probe &&
-        observed.profile === profile && observed.cli === plan.artifacts.pi && observed.bypass === bypass &&
-        observed.ingressAbsent === true && observed.threadId === lane.thread && observed.model === directSelection.model &&
-        Number.isSafeInteger(observed.pid) && observed.pid > 0 && observed.pid !== direct.pid);
-      checkpoint("process-stop");
-      await direct.stop();
-      requireSite(await closedProcess(direct.pid) && await closedProcess(observed.pid));
-      checkpoint("stopped-settings");
-      const stoppedSettings = await readStableJson(direct.file);
-      verifyStoppedPiSettings(baseline, stoppedSettings);
-      checkpoint("traffic-fence");
-      requireSite(exact(traffic(), before));
-      return { launchVerified: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
-    }
-
+    const directOptions = { traffic, savedEnv, directTemplate, launchPlan, staged, directSelection,
+      start, work, config, launch, turn, signal, projection, lane, plan, baseline, reportSubstage, reportDirectMarker };
     await mark("bypass");
-    const bypass = await stoppedDirect("bypass");
+    const bypass = await stoppedDirect("bypass", directOptions);
     await mark("restore");
-    const restore = await stoppedDirect("restore");
+    const restore = await stoppedDirect("restore", directOptions);
     await shim.close();
     await gateway.stop();
     await bridge.close();

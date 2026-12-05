@@ -14,7 +14,7 @@ const refuse = () => new Error("pi_stage_runtime_refused");
 // The outer launcher chooses the mount policy and opens the provider transport
 // only after the approval has been spent. No endpoint or credential crosses IPC.
 export function createPiRuntime(bytes, { mounts, openUpstream }) {
-  return async ({ plan, signal, admit, closeAdmission, reportSubstage = () => {} }) => {
+  return async ({ plan, signal, admit, closeAdmission, reportSubstage = () => {}, reportDirectMarker = () => {} }) => {
     const args = await mounts(plan);
     signal.throwIfAborted();
     const child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
@@ -61,6 +61,10 @@ export function createPiRuntime(bytes, { mounts, openUpstream }) {
       peer = createQualificationPeer(child, async (op, body) => {
         if (op === "substage" && exerciseStarted && piNativeSubstage(body)) {
           reportSubstage(body);
+          return true;
+        }
+        if (op === "direct-marker" && exerciseStarted && (body?.phase === "bypass" || body?.phase === "restore")) {
+          reportDirectMarker(body.phase, body.observed);
           return true;
         }
         if (op === "seal") {
