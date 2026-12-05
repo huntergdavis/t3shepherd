@@ -47,6 +47,7 @@ test("Pi CLI refuses an otherwise valid approval under its checkout before eithe
     const plan = {
       version: 1, approvalId: "approval", epoch: "epoch", operator: userInfo().username,
       host: hostname(), uid: process.getuid(), release: { revision, tree, pushCi: "123" },
+      directAuth: { handle: "a".repeat(32), selection: { instanceId: "pilot-pi", model: "opencode-go/direct" } },
       transport: { origin: "https://opencode.ai", endpoint, credential: "synthetic" },
       lane: { environment: "synthetic", project: "test", role: "writer", thread: "thread", cwd: root,
         instance: "pilot-pi", provider: "pi", model: "shepherd/worker", mappedProvider: "opencode-go",
@@ -74,8 +75,7 @@ test("Pi CLI refuses an otherwise valid approval under its checkout before eithe
   const oldTarget = join(sandbox, "old-target");
   assert.deepEqual(await run(oldTarget, "/zen/go/v1/chat/completions"), { event: "pi-stage", result: "refused" });
   const external = join(sandbox, "checkout-sibling");
-  // Synthetic mount inputs are deliberately incomplete. Reaching the later
-  // mount check proves the external layout passes custody and approval checks.
+  // The missing direct credential is refused after otherwise valid custody and approval checks.
   assert.equal((await run(external)).result, "incomplete");
   for (const marker of ["spent-approval-approval", "spent-epoch-epoch"]) {
     await assert.rejects(readFile(join(inside, marker)), { code: "ENOENT" });

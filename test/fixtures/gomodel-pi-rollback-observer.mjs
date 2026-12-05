@@ -33,6 +33,7 @@ export default function observeRollback(pi) {
           environmentId, runId, probe, threadId, profile, model: model.provider + "/" + model.id,
           pid: process.pid, cli: process.argv[1],
           bypass,
+          directAuthPresent: Boolean(process.env.OPENCODE_API_KEY),
           ingressAbsent: !Object.hasOwn(process.env, shimTokenEnv),
         });
         decision = "published";

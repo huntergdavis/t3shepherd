@@ -35,6 +35,14 @@ async function dispatch(op, input) {
       finally { observing = undefined; }
     },
     closeAdmission: () => peer.call("seal", null),
+    async openDirectAuth(phase) {
+      const env = await peer.call("open-direct-auth", phase, 5000, lifetime.signal);
+      if (typeof env?.NODE_OPTIONS !== "string" || typeof env.T3SHEPHERD_PI_DIRECT_AUTH !== "string") throw refuse();
+      return { env: { NODE_OPTIONS: env.NODE_OPTIONS, T3SHEPHERD_PI_DIRECT_AUTH: env.T3SHEPHERD_PI_DIRECT_AUTH },
+        async close() {
+          if (await peer.call("close-direct-auth", phase) !== true) throw refuse();
+        } };
+    },
     reportSubstage,
     reportDirectMarker: (phase, observed) => peer.call("direct-marker", { phase, observed }),
     forward: (body, signal) => peer.stream("pi-chat-completions", { body },

@@ -9,6 +9,7 @@ import { acknowledgementMaxBytes, openAcknowledgementDirectory, readPrivateJson 
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
 import { piOpencodeModel, piOpencodeOrigin, piOpencodePath } from "../lib/gomodel-egress-relay.mjs";
 import { fileIdentity, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
+import { validPiDirectAuth } from "./gomodel-pi-direct-auth.mjs";
 import { piReleaseDigest, validatePiCustody } from "./gomodel-pi-stage-mounts.mjs";
 
 const exec = promisify(execFile);
@@ -121,6 +122,8 @@ async function provision(root, spec) {
     !spec.directSelection.model.startsWith("gomodel/") &&
     Number.isInteger(spec.gatewayPort) && spec.gatewayPort >= 1024 && spec.gatewayPort <= 65535 &&
     [spec.prompt, spec.directPrompt].every(value => typeof value === "string" && value.length > 0 && value.length <= 4096));
+  const directAuth = { handle: spec.directAuthHandle, selection: spec.directSelection };
+  requireInput(validPiDirectAuth(directAuth, spec.credential));
   stageWindow(spec.window, Date.now).check();
   const release = await releaseFor(spec.release);
   await validatePiCustody(root, checkout);
@@ -165,7 +168,8 @@ async function provision(root, spec) {
     const instance = direct?.providerInstances?.["pilot-pi"];
     requireInput(instance?.driver === "pi" && instance.config && typeof instance.config.binaryPath === "string" &&
       !instance.environment?.some(row => row.sensitive || ["PI_CODING_AGENT_DIR", "T3SHEPHERD_PI_SHIM_TOKEN",
-        "T3SHEPHERD_BYPASS_GOMODEL"].includes(row.name)));
+        "T3SHEPHERD_BYPASS_GOMODEL", "OPENCODE_API_KEY", "NODE_OPTIONS",
+        "T3SHEPHERD_PI_DIRECT_AUTH"].includes(row.name)));
     // The disposable worker mounts the pinned stock entrypoint at a new path.
     instance.config.binaryPath = pi;
     await save(baseline, direct);
@@ -181,6 +185,7 @@ async function provision(root, spec) {
       host: hostname(), uid: process.getuid(), release,
       lane: { environment, project: spec.project, role: spec.role, thread: spec.thread, cwd, instance: "pilot-pi",
         provider: "pi", model: spec.model, mappedModel: piOpencodeModel, mappedProvider: "opencode-go" },
+      directAuth,
       transport: { origin: piOpencodeOrigin, endpoint: piOpencodePath, credential: spec.credential },
       artifacts, pins, stockSha256: await piReleaseDigest(stock), configuration, baseline,
       configurationSha256: await stageFileDigest(configuration), baselineSha256: await stageFileDigest(baseline),

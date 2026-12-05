@@ -18,6 +18,9 @@ const run = join(root, "run-synthetic");
 const work = join(run, "work");
 const upstream = await realpath(process.env.PI_OPERATOR_STOCK);
 const credential = "synthetic-pi-operator-tls-only";
+const directCredential = "synthetic-pi-direct-only";
+const directAuthHandle = "d".repeat(32);
+const directSelection = { instanceId: "pilot-pi", model: "opencode-go/" + piOpencodeModel };
 import { stageFileDigest } from "../../lib/gomodel-approved-stage.mjs";
 const write = (path, data) => writeFile(path, data, { mode: 0o600, flag: "wx" });
 const json = (path, data) => write(path, JSON.stringify(data));
@@ -26,10 +29,10 @@ try {
   await mkdir(root, { mode: 0o700 });
   const profile = join(scratch, "saved-direct");
   await mkdir(profile, { mode: 0o700 });
-  await json(join(profile, "settings.json"), { defaultProvider: "fixture-direct", defaultModel: "saved-direct",
-    extensions: [join(fixture, "gomodel-pi-operator-direct.mjs")] });
+  await json(join(profile, "settings.json"), { defaultProvider: "opencode-go", defaultModel: piOpencodeModel });
   const directSettings = join(scratch, "settings.direct.json");
   const baseline = piFixtureBaseline("/saved/disposable/pi");
+  baseline.projectSettingsOverrides.example.defaultModelSelection = directSelection;
   delete baseline.providerInstances["pilot-pi"].config.launchArgs;
   await json(directSettings, baseline);
   const adapter = join(root, "site-binding.mjs");
@@ -40,7 +43,7 @@ try {
   const input = {
     release: { revision, tree, pushCi: "47316175469" }, approvalId: "synthetic", epoch: "synthetic",
     stock: upstream, nodeSha256: await stageFileDigest(await realpath(process.execPath)),
-    directSettings, directProfile: profile, directSelection: { instanceId: "pilot-pi", model: "fixture-direct/saved-direct" },
+    directSettings, directProfile: profile, directSelection, directAuthHandle,
     project: "example", role: "writer", thread: "writer-thread", model: "shepherd/worker", credential: "synthetic",
     gatewayPort: 21120, prompt: "Reply once.".padEnd(4096, "x"), directPrompt: "Direct smoke.",
     window: { notBefore: new Date(Date.now() - 1000).toISOString(), deadline: new Date(Date.now() + 480000).toISOString() },
@@ -55,6 +58,7 @@ try {
   assert.equal(prepared.result, "prepared");
   const plan = JSON.parse(await readFile(join(run, "launch.json"), "utf8"));
   assert.deepEqual(plan.release, input.release);
+  assert.deepEqual(plan.directAuth, { handle: directAuthHandle, selection: directSelection });
   assert.equal(JSON.parse(await readFile(plan.configuration, "utf8")).prompt, input.prompt);
   assert.equal(await readFile(directSettings, "utf8"), JSON.stringify(baseline));
   assert.equal(Object.hasOwn(JSON.parse(await readFile(plan.baseline, "utf8")).providerInstances["pilot-pi"].config,
@@ -107,6 +111,7 @@ try {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   await write(join(run, "credential-synthetic"), credential);
+  await json(join(run, "direct-credential-" + directAuthHandle), { planSha256: prepared.planSha256, credential: directCredential });
   const approvalPath = join(root, "approval-synthetic.json");
   const approval = { decision: "approved", purpose: "pi-stage", id: prepared.id,
     epoch: prepared.epoch, planSha256: prepared.planSha256, custody: prepared.custody, run: prepared.run };
@@ -137,6 +142,13 @@ try {
   assert.equal(qualified.code, 0);
   assert.equal(qualified.receipt.result, "qualified");
   assert.equal(qualified.receipt.cleanup, true);
+  assert.equal(JSON.stringify(qualified.receipt).includes(directCredential), false);
+  assert.equal((await readdir(work)).some(name => name.startsWith("pa-")), false);
+  for (const path of [plan.baseline, plan.configuration, join(run, "launch.json"),
+    join(work, "routed/userdata/settings.json"), join(work, "bypass/userdata/settings.json"),
+    join(work, "restore/userdata/settings.json"), join(work, "direct-profile/settings.json")]) {
+    assert.equal((await readFile(path, "utf8")).includes(directCredential), false);
+  }
   assert.deepEqual(qualified.receipt.qualification.usage, [7, 513, 520]);
   assert.match(qualified.receipt.qualification.stoppedSettingsSha256.bypass, /^[a-f0-9]{64}$/);
   assert.equal(qualified.receipt.qualification.stoppedSettingsSha256.restore, qualified.receipt.qualification.stoppedSettingsSha256.bypass);
