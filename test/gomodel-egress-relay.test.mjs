@@ -88,6 +88,20 @@ async function fixture(t, ip, name = "fixture-upstream.invalid", captureHeaders 
       res.end("data: [DONE]\n\n");
       return;
     }
+    if (scenario?.startsWith("pi-usage-")) {
+      const complete = { prompt_tokens: 0, completion_tokens: 1_048_576,
+        completion_tokens_details: { reasoning_tokens: 0, extra: "private details" }, id: "private id" };
+      const samples = {
+        "pi-usage-repeated": [complete, complete],
+        "pi-usage-conflict": [{ prompt_tokens: 38 }, { completion_tokens: 16 }, complete],
+        "pi-usage-invalid": [{ prompt_tokens: -1, completion_tokens: "16", completion_tokens_details: { reasoning_tokens: 0 } },
+          { prompt_tokens: 1_048_577, completion_tokens: 1.5 }, { completion_tokens: 16, completion_tokens_details: { reasoning_tokens: 17 } }],
+      };
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const usage of samples[scenario]) res.write("data: " + JSON.stringify({ usage }) + "\n\n");
+      res.end("data: [DONE]\n\n");
+      return;
+    }
     if (scenario === "pi-malformed-type") {
       res.writeHead(200, { "Content-Type": "application/private; invalid=" }).end(credential);
       return;
@@ -526,6 +540,37 @@ test("Pi upstream observations separate admitted request settings from validated
   });
   assert.doesNotMatch(JSON.stringify(gate.progress()), /private|mapped|approved/);
   await assert.rejects(gate.forward("pi-chat-completions", { body: JSON.stringify({ ...body, model: "mapped" }) }, signal));
+});
+
+test("Pi snapshots bounded upstream usage before stream completion and suppresses conflicts", async t => {
+  const { cert, port } = await fixture(t, "127.0.0.1");
+  const open = createFixturePiStageEgress({ ca: cert, port, credential }, "mapped");
+  const complete = { prompt_tokens: 0, completion_tokens: 1_048_576, completion_tokens_details: { reasoning_tokens: 0 } };
+  for (const [scenario, first, final] of [
+    ["pi-usage-repeated", complete, complete],
+    ["pi-usage-conflict", { prompt_tokens: 38 }, undefined],
+    ["pi-usage-invalid", undefined, { completion_tokens: 16 }],
+  ]) {
+    const signal = AbortSignal.timeout(5000);
+    const gate = createPiStageRelay({ plan: { lane: { model: "approved", mappedModel: "mapped" },
+      budget: { uploadBytes: 1024, totalTokens: 2048, outputTokens: 16 } }, signal, open });
+    t.after(() => gate.close());
+    const body = { model: "approved", messages: [], stream: true, max_tokens: 8, scenario };
+    gate.grant(JSON.stringify(body), permit);
+    const response = await gate.forward("pi-chat-completions", { body: JSON.stringify({ ...body, model: "mapped" }) }, signal);
+    const iterator = response.body[Symbol.asyncIterator]();
+    try {
+      assert.equal((await iterator.next()).done, false);
+      assert.equal(gate.progress().completed, false);
+      assert.equal(gate.progress().stream.usage, true);
+      assert.deepEqual(gate.progress().stream.usageCounts, first);
+      while (!(await iterator.next()).done) {}
+      assert.deepEqual(gate.progress().stream.usageCounts, final);
+      assert.doesNotMatch(JSON.stringify(gate.progress()), /private/);
+    } finally {
+      await iterator.return();
+    }
+  }
 });
 
 test("Pi reports bounded upstream diagnostics from one synthetic attempt", async t => {
