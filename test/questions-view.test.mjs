@@ -1089,7 +1089,7 @@ function guardRpcTeardown(t, { getView, sockets, activity }) {
   });
 }
 
-async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getGeminiStatus, getProjection, workspaceUsage = null, holdBootstrap, getStatus, getProjectDisk, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getAntigravityQuota } = {}) {
+async function mountShellList(t, route, recall, { roles = [], unbound = false, history = [], getWork, getGlobalWork, failGlobalPage, getScopedPage, getScopedDetail, scopedDecisionPartial = false, pendingRequest, providers = [], readProviderConfig, getGoUsage, getCodexBalance, getGeminiStatus, getProjection, workspaceUsage = null, holdBootstrap, getStatus, getProjectDisk, extraProjects = [], captureBoundaryAtStart = false, secondWorker = false, secondProject = "project", decisionFixture, getDecisionThreads, getDecisionReservation, getDecisionClaim, onDecisionObserve, getDecisionDispatchReceipt, holdDecisionClaim, holdDecisionStart, holdDecisionWrite, modelSelection, holdCreate, holdTicket, holdSocketOpen, trackRoles, holdRole, strip, issuesEnabled, orderProjects = projects => projects, initialVisibility, initialOnly = false, identities, onRefresh, holdRefresh, threadFields, extraThreads = [], hostMonitor, disk, archivedThreads = [], roleHistory, projectionFor, getAntigravityQuota, getReport } = {}) {
   t.mock.timers.enable({ apis: getStatus ? ["setTimeout", "setInterval"] : ["setTimeout"] });
   const sockets = [];
   let reads = 0, decisionVersion = 0, decisionStarted = false, decisionMarkerSeen = false, decisionPending = false;
@@ -1124,6 +1124,7 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       }
       return Response.json({ ticket: "fixture" });
     }
+    if (path === "/desk/api/reports/poolrad-decomp" && getReport) return Response.json(await getReport(options?.signal));
     if ((path === "/desk/api/status" || path === "/desk/api/status?panel=host") && getStatus) return getStatus(options?.signal);
     if (path === "/desk/api/status?panel=project-disk") {
       if (getProjectDisk) return getProjectDisk(options?.signal);
@@ -3121,6 +3122,35 @@ test("Projects combines the owner sections in order with Agents, Disk and Backlo
   assert.deepEqual(summaries, ["Host", "Providers", "Projects", "Fixture project", "Agents", "Show historical agents (1)", "Disk", "Backlog"]);
   assert.match(view.text(), /Open and closed issue totals unavailable/);
   assert.match(view.text(), /Filesystem space unavailable/);
+});
+
+test("Poolrad Reports loads on open and renders both chip grids", async (t) => {
+  let reads = 0;
+  const getReport = () => {
+    reads++;
+    return {
+      environmentId: "fixture",
+      report: {
+        total: 4, denominatorLabel: "Working census", revision: "a".repeat(40),
+        panels: [
+          { title: "Bounded C callables", count: 3, groups: [], description: "Aggregate" },
+          { title: "Strict full-C", count: 1, groups: [{ label: "ECL scripting", ids: ["OVL_001C_00F4"] }], description: "Credited" },
+        ],
+      },
+    };
+  };
+  const view = await mountShellList(t, "#projects/poolrad", undefined, { getReport, extraProjects: [{ id: "poolrad", title: "poolrad-decomp", repositoryIdentity: {
+    provider: "github", owner: "huntergdavis", name: "poolrad-decomp",
+  } }] });
+  const reports = view.content.querySelectorAll("summary").find(node => node.textContent === "Reports").parent;
+  assert.equal(reads, 0);
+  reports.open = true;
+  reports.emit("toggle");
+  await settle();
+  assert.equal(reads, 1);
+  assert.deepEqual(reports.querySelectorAll("strong").map(node => node.textContent), ["75.0%", "25.0%"]);
+  assert.equal(reports.querySelectorAll("span").filter(node => node.className.includes("report-chip")).length, 8);
+  assert.match(view.text(reports), /ECL scripting/);
 });
 
 test("retained Memory and Inbox routes keep the two tabs and mark Projects current", async (t) => {

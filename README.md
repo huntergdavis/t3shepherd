@@ -111,3 +111,18 @@ their original spelling so existing registrations and recorded answers remain
 valid. Historical links retain their original URLs.
 
 Projects supports [explicit environment-wide Approvals registration and per-request handoffs](prototypes/approval-broker.md#registered-approvals). The VP role is otherwise separate. Under the owner decision on registered VP per-request approvals, the VP binding can instead hold the single approval authority (see [registered approvals](prototypes/approval-broker.md#registered-approvals)).
+
+### Project reports
+
+Projects with a registered report expose a **Reports** section. The Desk loads
+the report on demand. `node scripts/reports.mjs [poolrad-checkout]` emits the
+same versioned JSON as the Desk API using one locally fetched `origin/main`
+revision for both Poolrad inputs. The generator reads only committed data.
+To add a project, register an owner-reviewed data adapter and project repository
+mapping. The renderer consumes the same panel schema for each project.
+
+Poolrad uses the working census as both denominators. The bounded manifest
+supplies a total. The strict address ledger supplies the exact credited
+function IDs and original units. Remaining strict slots are displayed without
+unit assignments. Per-system bounded reports require a reviewed identity ledger
+for the bounded baseline.
