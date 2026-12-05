@@ -98,6 +98,14 @@ async function fixture(t, ip, name = "fixture-upstream.invalid", captureHeaders 
           { prompt_tokens: 1_048_577, completion_tokens: 1.5 }, { completion_tokens: 16, completion_tokens_details: { reasoning_tokens: 17 } }],
       };
       res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (scenario === "pi-usage-wire-rounding") {
+        res.end('data: {"usage":{"prompt_tokens":1048576.00000000001,"completion_tokens":1.6e1,"completion_tokens_details":{"reasoning_tokens":1e-999}}}\n\ndata: [DONE]\n\n');
+        return;
+      }
+      if (scenario === "pi-usage-signed-zero") {
+        res.end('data: {"usage":{"prompt_tokens":0}}\n\ndata: {"usage":{"prompt_tokens":-0}}\n\ndata: [DONE]\n\n');
+        return;
+      }
       for (const usage of samples[scenario]) res.write("data: " + JSON.stringify({ usage }) + "\n\n");
       res.end("data: [DONE]\n\n");
       return;
@@ -548,6 +556,8 @@ test("Pi snapshots bounded upstream usage before stream completion and suppresse
   const complete = { prompt_tokens: 0, completion_tokens: 1_048_576, completion_tokens_details: { reasoning_tokens: 0 } };
   for (const [scenario, first, final] of [
     ["pi-usage-repeated", complete, complete],
+    ["pi-usage-wire-rounding", { completion_tokens: 16 }, { completion_tokens: 16 }],
+    ["pi-usage-signed-zero", { prompt_tokens: 0 }, { prompt_tokens: 0 }],
     ["pi-usage-conflict", { prompt_tokens: 38 }, undefined],
     ["pi-usage-invalid", undefined, { completion_tokens: 16 }],
   ]) {
