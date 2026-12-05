@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
@@ -136,4 +138,20 @@ test("native observer reports refusal without writing a completion", async t => 
   await assert.rejects(handlers.message_end({ message: { ...message, stopReason: "stop" } }), /recorded text/);
   assert.equal(await decision(), "no-text-delta");
   assert.deepEqual(await readdir(profile), ["terminal-observer.json"]);
+});
+
+test("ending marker observation releases an unanswered native RPC timer", async () => {
+  const nativeT3 = new URL("../scripts/gomodel-pi-native-t3.mjs", import.meta.url);
+  await promisify(execFile)(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { rpcClient } from ${JSON.stringify(nativeT3.href)};
+    const socket = new EventTarget();
+    let sent = 0;
+    socket.send = () => { sent++; };
+    const advisory = new AbortController();
+    const pending = rpcClient(socket)("orchestration.getThreadProjection", {}, undefined, advisory.signal);
+    assert.equal(sent, 1);
+    advisory.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+  `], { timeout: 10_000 });
 });

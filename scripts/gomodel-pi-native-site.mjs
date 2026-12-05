@@ -107,8 +107,9 @@ export async function stoppedDirect(phase, {
   const probe = "Pilot Pi rollback probe " + randomUUID() + "\n" + config.directPrompt;
   await rm(evidence, { force: true });
   await rm(join(profile, "scope.json"), { force: true });
+  const userdata = join(work, phase, "userdata");
   await save(join(profile, "scope.json"), { environmentId: direct.environmentId,
-    stateDbPath: join(work, phase, "userdata/statev2.sqlite"), probe });
+    stateDbPath: join(userdata, "statev2.sqlite"), probe, threadId: lane.thread });
   await launch(direct, prepared.modelSelection);
   const diagnostics = {};
   const report = () => {
@@ -126,27 +127,49 @@ export async function stoppedDirect(phase, {
   checkpoint("marker-wait");
   report();
   // Background sampling neither gates marker proof nor extends its wait.
-  let polling = true, samplePending = false, nextSample = 0, sampledProjection = false;
+  let polling = true, samplePending = false, nextSample = 0, sampledProjection = false, sampledLater = false;
+  const advisory = new AbortController();
+  const laterSampleAt = performance.now() + 25_000;
+  const registration = join(userdata, "rollback-registered.json");
   const observer = join(profile, phase + "-observer.json");
   function sample() {
-    if (samplePending || performance.now() < nextSample) return;
+    const now = performance.now();
+    if (!sampledLater && now >= laterSampleAt) {
+      sampledLater = true;
+      void projection(direct, advisory.signal).then(({ runs }) => {
+        if (!polling || !Array.isArray(runs)) return;
+        diagnostics.laterRunCount = runs.length === 0 ? "none" : runs.length === 1 ? "one" : "multiple";
+        diagnostics.laterRunStatus = runs.length === 1 ? runs[0]?.status : undefined;
+        report();
+      }).catch(() => {});
+    }
+    if (samplePending || now < nextSample) return;
     samplePending = true;
-    nextSample = performance.now() + 500;
+    nextSample = now + 500;
     if (!sampledProjection) {
       sampledProjection = true;
-      void projection(direct).then(({ runs }) => {
+      void projection(direct, advisory.signal).then(({ runs }) => {
         if (!polling) return;
         recordProjection(runs);
         report();
       }).catch(() => {});
     }
-    void readStableJson(observer, { maxBytes: 64n, privateFile: true }).then(decision => {
+    const readAdvisory = file => readStableJson(file, { maxBytes: 64n, privateFile: true });
+    const observerRead = readAdvisory(observer).then(decision => {
       if (!polling) return;
       diagnostics.observer = decision;
       diagnostics.publication = decision === "published" ? "published" :
         decision === "publish-failed" ? "failed" : undefined;
       report();
-    }).catch(() => {}).finally(() => { samplePending = false; });
+    });
+    const registrationRead = diagnostics.observerRegistration === "registered" ? undefined :
+      readAdvisory(registration).then(value => {
+        if (polling && value === "registered") {
+          diagnostics.observerRegistration = value;
+          report();
+        }
+      });
+    void Promise.allSettled([observerRead, registrationRead]).then(() => { samplePending = false; });
   }
 
   let observed;
@@ -173,6 +196,7 @@ export async function stoppedDirect(phase, {
     throw error;
   } finally {
     polling = false;
+    advisory.abort();
   }
 
   checkpoint("marker-validation");
@@ -251,7 +275,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       runtimeMode: "approval-required", interactionMode: "default", workspaceStrategy: { type: "root" } });
   }
 
-  const projection = server => server.rpc("orchestration.getThreadProjection", { threadId: lane.thread });
+  const projection = (server, signal) => server.rpc("orchestration.getThreadProjection", { threadId: lane.thread }, undefined, signal);
   const turn = (server, text) => server.rpc("orchestration.dispatchCommand", {
     type: "message.dispatch", commandId: randomUUID(), threadId: lane.thread, messageId: randomUUID(), text,
     attachments: [], createdBy: "user", creationSource: "server", freshContext: true,
