@@ -12,12 +12,12 @@ const body = (model = "pilot", changes) => JSON.stringify({
 const signal = new AbortController().signal;
 const op = "pi-chat-completions";
 
-function fixture(streamBody = ["data: hello\n\n", "data: [DONE]\n\n"]) {
+function fixture(streamBody = ["data: hello\n\n", "data: [DONE]\n\n"],
+  budget = { uploadBytes: 1024, outputTokens: 16, totalTokens: 2048 }) {
   const calls = [];
   const gate = createPiStageRelay({
     signal,
-    plan: { lane: { model: "pilot", mappedModel: "mapped" },
-      budget: { uploadBytes: 1024, outputTokens: 16, totalTokens: 2048 } },
+    plan: { lane: { model: "pilot", mappedModel: "mapped" }, budget },
     async open(method, path, request, lifetime) {
       calls.push({ method, path, request, lifetime });
       return { type: "text/event-stream", body: streamBody };
@@ -25,6 +25,29 @@ function fixture(streamBody = ["data: hello\n\n", "data: [DONE]\n\n"]) {
   });
   return { calls, gate };
 }
+
+test("Pi relay enforces each approved plan's output and combined token bounds before transport", async () => {
+  for (const outputTokens of [512, 4096]) {
+    const admitted = body("pilot", { max_tokens: outputTokens });
+    const mapped = body("mapped", { max_tokens: outputTokens });
+    const { calls, gate } = fixture(undefined, { uploadBytes: 131072, outputTokens, totalTokens: 262144 });
+    const oversized = { max_tokens: outputTokens + 1 };
+    assert.throws(() => gate.grant(body("pilot", oversized), permit));
+    gate.grant(admitted, permit);
+    await assert.rejects(gate.forward(op, { body: body("mapped", oversized) }, signal));
+    assert.equal(calls.length, 0);
+    const stream = await gate.forward(op, { body: mapped }, signal);
+    await Array.fromAsync(stream.body);
+    assert.equal(calls[0].request.max_tokens, outputTokens);
+    await gate.close();
+
+    const limited = fixture(undefined, { uploadBytes: 131072, outputTokens,
+      totalTokens: Buffer.byteLength(admitted) + outputTokens - 1 });
+    assert.throws(() => limited.gate.grant(admitted, permit));
+    assert.equal(limited.calls.length, 0);
+    await limited.gate.close();
+  }
+});
 
 test("only the admitted body can stream through the fixed route once", async () => {
   const { calls, gate } = fixture();
