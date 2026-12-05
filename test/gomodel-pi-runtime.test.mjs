@@ -9,7 +9,7 @@ const namespaceTest = { timeout: 35_000, skip: process.env.T3SHEPHERD_PI_WORKER_
 test("isolated Pi worker cannot open provider IPC before native admission", namespaceTest, async () => {
   const bytes = Buffer.from(`
     import assert from "node:assert/strict";
-    export default async function ({ plan, signal, admit, closeAdmission, forward, reportSubstage }) {
+    export default async function ({ plan, signal, admit, closeAdmission, forward, reportSubstage, reportDirectMarker }) {
       assert.ok(Object.keys(process.env).every(key => ["LANG", "PATH", "PWD"].includes(key)));
       return {
         async exercise() {
@@ -19,6 +19,7 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
           assert.equal(await admit(Buffer.from('{}'), () => ({ ready: true }), signal), false);
           await assert.rejects(forward('{"model":"mapped","stream":true}', signal));
           void reportSubstage("bypass:marker-wait");
+          void reportDirectMarker("bypass", { marker: "read-failed" });
           return {};
         },
         async close() { return signal.aborted; },
@@ -32,7 +33,7 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
     budget: { uploadBytes: 1024, totalTokens: 2048, outputTokens: 16 },
   };
   let checks = 0, attempts = 0, sealed = false;
-  const substages = [];
+  const substages = [], directMarkers = [];
   const bind = createPiRuntime(bytes, {
     mounts: async () => [],
     openUpstream: async () => async () => { attempts++; throw new Error("unexpected egress"); },
@@ -42,6 +43,7 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
     admit: async () => { checks++; return false; },
     closeAdmission: () => { sealed = true; },
     reportSubstage: phase => substages.push(phase),
+    reportDirectMarker: (phase, observed) => directMarkers.push({ phase, observed }),
   });
   try {
     await assert.rejects(runtime.exercise(), /pi_stage_runtime_refused/);
@@ -49,6 +51,7 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
     assert.equal(attempts, 0);
     assert.equal(sealed, true);
     assert.deepEqual(substages, ["worker-bind", "bypass:marker-wait"]);
+    assert.deepEqual(directMarkers, [{ phase: "bypass", observed: { marker: "read-failed" } }]);
     assert.equal(runtime.upstream().attempted, false);
     assert.deepEqual(await runtime.progress(), {
       site: null,

@@ -111,7 +111,10 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
       encodeURIComponent(ticket) + "&orchestrationProtocol=2");
     phase = "RPC websocket";
     await once(ws, "open", { signal: AbortSignal.timeout(18_000) });
-    return { environmentId, rpc: rpcClient(ws), stop, pid: child.pid };
+    return {
+      environmentId, rpc: rpcClient(ws), stop, pid: child.pid,
+      processState: () => child.exitCode === null && child.signalCode === null ? "exit-not-observed" : "exited",
+    };
   } catch (error) {
     if (discoveryDiagnostics && phase === "environment discovery") {
       const elapsedMs = Math.round(performance.now() - discoveryStarted);

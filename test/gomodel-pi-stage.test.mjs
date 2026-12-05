@@ -49,11 +49,11 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
   let starts = 0, stops = 0, permits = 0, observations = 0;
   const run = () => runPiStage({
     root, runPath, approvalId, epoch, release, pins, adapterPath, operator: plan.operator, host: plan.host, uid: plan.uid,
-    loadAdapter: async () => async ({ admit, reportSubstage }) => {
+    loadAdapter: async () => async ({ admit, reportSubstage, reportDirectMarker }) => {
       starts++;
       return {
         async exercise() {
-          if (exerciseOverride) return exerciseOverride(reportSubstage);
+          if (exerciseOverride) return exerciseOverride(reportSubstage, reportDirectMarker);
           reportSubstage(routedProgress ? "routed completion" : "denial probes");
           reportSubstage("/private/credential");
           const observe = () => { observations++; };
@@ -71,7 +71,7 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
         },
         upstream,
         progress: routedProgress && (() => routedProgress({ admit, plan, stops })),
-        async close() { stops++; closeOverride?.(reportSubstage); return true; },
+        async close() { stops++; closeOverride?.(reportSubstage, reportDirectMarker); return true; },
       };
     },
   });
@@ -132,6 +132,33 @@ for (const [phase, checkpoint] of [["bypass", "marker-wait"], ["restore", "stopp
     assert.doesNotMatch(JSON.stringify(receipt), /private/);
     assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
     await assert.rejects(stage.run(), { code: "EEXIST" });
+  });
+}
+
+for (const [phase, checkpoint, input, expected] of [
+  ["bypass", "marker-wait", { marker: "timeout", observer: "run-unavailable",
+    projection: "terminal", serverProcess: "exit-not-observed" },
+  { marker: "timeout", observer: "run-unavailable", projection: "terminal", serverProcess: "exit-not-observed",
+    publication: "unavailable", proof: "unavailable" }],
+  ["restore", "marker-validation", { marker: "observed", publication: "published",
+    observer: "published", proof: "refused", projection: "private-id", serverProcess: "private-pid" },
+  { marker: "observed", publication: "published", observer: "published", proof: "refused",
+    projection: "unavailable", serverProcess: "unavailable" }],
+]) {
+  test(`incomplete ${phase} receipt freezes marker observations before cleanup`, async t => {
+    const stage = await fixture(t, undefined, undefined, undefined, (report, marker) => {
+      report(phase + ":" + checkpoint);
+      marker(phase, { ...input, dispatch: "acknowledged", path: "/private/path" });
+      marker(phase === "bypass" ? "restore" : "bypass", { marker: "read-failed" });
+      throw new Error("private failure");
+    }, (_report, marker) => marker(phase, { marker: "aborted", serverProcess: "exited" }));
+    const receipt = await stage.run();
+    assert.equal(receipt.result, "incomplete");
+    assert.equal(receipt.cleanup, true);
+    assert.equal(receipt.diagnostic.directCheckpoint, checkpoint);
+    assert.deepEqual(receipt.diagnostic.directMarker, { ...expected, dispatch: "acknowledged" });
+    assert.doesNotMatch(JSON.stringify(receipt), /private/);
+    assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
   });
 }
 
