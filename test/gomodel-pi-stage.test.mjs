@@ -146,7 +146,8 @@ for (const [phase, checkpoint, input, expected] of [
   { marker: "timeout", observer: "run-unavailable", projection: "terminal", serverProcess: "exit-not-observed",
     publication: "unavailable", proof: "unavailable" }],
   ["restore", "marker-validation", { marker: "observed", publication: "published",
-    observer: "published", proof: "refused", projection: "private-id", serverProcess: "private-pid" },
+    observer: "published", proof: "refused", projection: "private-id", serverProcess: "private-pid",
+    observerRegistration: "private-path", laterRunCount: 999, laterRunStatus: "private-status" },
   { marker: "observed", publication: "published", observer: "published", proof: "refused",
     projection: "unavailable", serverProcess: "unavailable" }],
 ]) {
@@ -161,7 +162,10 @@ for (const [phase, checkpoint, input, expected] of [
     assert.equal(receipt.result, "incomplete");
     assert.equal(receipt.cleanup, true);
     assert.equal(receipt.diagnostic.directCheckpoint, checkpoint);
-    assert.deepEqual(receipt.diagnostic.directMarker, { ...expected, dispatch: "acknowledged" });
+    assert.deepEqual(receipt.diagnostic.directMarker, {
+      ...expected, dispatch: "acknowledged", observerRegistration: "unavailable",
+      laterRunCount: "unavailable", laterRunStatus: "unavailable",
+    });
     assert.doesNotMatch(JSON.stringify(receipt), /private/);
     assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
   });
@@ -187,7 +191,21 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
   }));
   const lane = { thread: "fixture-thread" };
   let input;
-  observeRollback({ on(event, handler) { assert.equal(event, "input"); input = handler; } });
+  const registerObserver = () => observeRollback({ on(event, handler) {
+    assert.equal(event, "input");
+    input = handler;
+  } });
+  const registrationPath = phase => join(work, phase, "userdata", "rollback-registered.json");
+  async function readAdvisory(file) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const value = await readFile(file, "utf8").catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (value !== undefined) return JSON.parse(value);
+      await delay(10);
+    }
+    assert.fail("rollback observer did not publish its advisory");
+  }
   let clock = 0, probe, projectionCalls = 0, exerciseDone = false, lateReports = 0;
   let publication;
   const observations = [];
@@ -197,18 +215,7 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
   const invokeObserver = async expected => {
     assert.deepEqual(await input({ text: probe }, { model: { provider: "fixture-direct", id: "saved-direct" } }),
       { action: "handled" });
-    const decision = join(profile, "bypass-observer.json");
-    for (let attempt = 0; attempt < 50; attempt++) {
-      const value = await readFile(decision, "utf8").catch(error => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (value !== undefined) {
-        assert.equal(JSON.parse(value), expected);
-        return;
-      }
-      await delay(10);
-    }
-    assert.fail("rollback observer did not publish its decision");
+    assert.equal(await readAdvisory(join(profile, "bypass-observer.json")), expected);
   };
   const options = {
     traffic: () => [0, 0, 0], savedEnv, directTemplate, launchPlan, staged, directSelection, work, baseline,
@@ -236,6 +243,12 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
     async launch(_direct, selection) { assert.deepEqual(selection, directSelection); },
     async turn(_direct, text) {
       probe = text;
+      if (mode === "unreadable-registration") {
+        await writeFile(registrationPath("bypass"), "{fixture-invalid", { mode: 0o600 });
+      } else if (mode !== "absent" && process.env.T3SHEPHERD_BYPASS_GOMODEL === "1") {
+        registerObserver();
+        assert.equal(await readAdvisory(registrationPath("bypass")), "registered");
+      }
       const marker = join(profile, "direct-launch.json");
       if (mode === "malformed" || (mode === "phase-isolation" && !process.env.T3SHEPHERD_BYPASS_GOMODEL)) {
         await writeFile(marker, "{private");
@@ -246,7 +259,12 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
       }
     },
     async projection() {
-      if (mode === "absent" && ++projectionCalls === 1) await releaseProjection.promise;
+      projectionCalls++;
+      if (mode === "absent") {
+        if (projectionCalls === 2) clock = 35_000;
+        await releaseProjection.promise;
+      }
+      if (mode === "later-sample" || mode === "unreadable-registration") return { runs: [{ status: projectionCalls === 1 ? "starting" : "waiting" }] };
       return { runs: [{ id: "fixture-run", status: "running", modelSelection: { ...directSelection, model: "fixture-direct/other" } }] };
     },
     reportSubstage,
@@ -256,8 +274,12 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
       reportMarker(phase, snapshot);
       if (snapshot.marker !== "absent") return;
       if (mode === "delayed" && !publication) publication = invokeObserver("published");
-      if (mode === "absent" ||
-          ((mode === "publish-failed" || mode === "phase-isolation") && snapshot.observer === "publish-failed")) clock = 35_000;
+      if (mode === "absent" && projectionCalls === 1) clock = 25_000;
+      if ((mode === "later-sample" && snapshot.observerRegistration === "registered") || mode === "unreadable-registration") {
+        clock = snapshot.laterRunStatus === "waiting" ? 35_000 : 25_000;
+      }
+      if ((mode === "publish-failed" || mode === "phase-isolation") &&
+          snapshot.observer === "publish-failed" && snapshot.observerRegistration === "registered") clock = 35_000;
     },
   };
   return {
@@ -279,7 +301,11 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
     },
     async cleanup() {
       releaseProjection.resolve();
-      if (mode === "absent") await invokeObserver("published");
+      if (mode === "absent") {
+        registerObserver();
+        assert.equal(await readAdvisory(registrationPath("bypass")), "registered");
+        await invokeObserver("published");
+      }
       await publication;
       assert.equal(lateReports, 0);
     },
@@ -287,6 +313,8 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
 }
 
 for (const [mode, marker, observer, proof, phase] of [
+  ["unreadable-registration", "timeout", "unavailable", "unavailable", "bypass"],
+  ["later-sample", "timeout", "unavailable", "unavailable", "bypass"],
   ["delayed", "observed", "unavailable", "refused", "bypass"],
   ["absent", "timeout", "unavailable", "unavailable", "bypass"],
   ["publish-failed", "timeout", "publish-failed", "unavailable", "bypass"],
@@ -313,9 +341,22 @@ for (const [mode, marker, observer, proof, phase] of [
     assert.equal(observed.proof, proof);
     assert.equal(observed.serverProcess, "exit-not-observed");
     if (mode === "publish-failed") assert.equal(observed.publication, "failed");
-    if (mode === "absent") assert.equal(observed.projection, "unavailable");
+    if (mode === "absent") {
+      assert.equal(observed.projection, "unavailable");
+      assert.equal(observed.observerRegistration, "unavailable");
+      assert.equal(observed.laterRunCount, "unavailable");
+      assert.equal(observed.laterRunStatus, "unavailable");
+    }
+    if (mode === "later-sample" || mode === "unreadable-registration") {
+      assert.equal(observed.observerRegistration, mode === "later-sample" ? "registered" : "unavailable");
+      assert.equal(observed.projection, "other");
+      assert.equal(observed.laterRunCount, "one");
+      assert.equal(observed.laterRunStatus, "waiting");
+    }
     if (mode === "phase-isolation") {
+      assert.ok(direct.observations.some(snapshot => snapshot.observerRegistration === "registered"));
       assert.ok(direct.observations.some(snapshot => snapshot.observer === "publish-failed"));
+      assert.equal(observed.observerRegistration, "unavailable");
       assert.equal(observed.publication, "unavailable");
     }
     if (mode === "delayed") {

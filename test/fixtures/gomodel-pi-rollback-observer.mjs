@@ -1,6 +1,18 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { publish, runningPiRun, shimTokenEnv } from "./gomodel-pi-cold-start-extension.mjs";
+
+async function noteRegistration() {
+  const { PI_CODING_AGENT_DIR: profile, T3CODE_THREAD_ID: thread, T3SHEPHERD_BYPASS_GOMODEL: bypass } = process.env;
+  if (!profile || !thread) return;
+  const { stateDbPath, threadId } = JSON.parse(await readFile(join(profile, "scope.json"), "utf8"));
+  const userdata = dirname(stateDbPath);
+  const phase = bypass === "1" ? "bypass" : "restore";
+  if (threadId === thread && basename(dirname(userdata)) === phase &&
+      basename(userdata) === "userdata" && basename(stateDbPath) === "statev2.sqlite") {
+    await publish(join(userdata, "rollback-registered.json"), "registered");
+  }
+}
 
 // Loaded only in the worker's disposable copy of the saved direct profile.
 export default function observeRollback(pi) {
@@ -34,4 +46,5 @@ export default function observeRollback(pi) {
     }
     return { action: "handled" };
   });
+  void noteRegistration().catch(() => {});
 }
