@@ -232,3 +232,81 @@ test("CLI emits one sanitized JSON advisory for a checked-in fixture or malforme
     assert.equal(invalid.needs_human_review, true);
   }
 });
+
+const dispositionReply = (answer) => ({ status: 200, body: { answers: { disposition: answer } } });
+
+test("typed fixture choices stay visible and provisional regardless of the suggested disposition", async () => {
+  const choices = ["blocker", "valid_followup", "drop_noise"];
+  for (const choice of choices) {
+    const probabilities = Object.fromEntries(choices.map(value => [value, value === choice ? 0.9 : 0.05]));
+    const triage = createReviewTriage({
+      requestSyntheticDisposition({ body }) {
+        assert.equal(body.input, "security_flaw:unverified");
+        const [rubric] = body.questions;
+        assert.equal(rubric.name, "disposition");
+        assert.equal(rubric.type, "choice");
+        assert.deepEqual(rubric.choices.map(({ value }) => value), choices);
+        return dispositionReply({ type: "choice", choice, confidence: 0.9, probabilities });
+      },
+      recordAdvice({ decision, stateText }) {
+        assert.equal(decision.action, "valid_followup");
+        assert.equal(decision.probabilities, undefined);
+        assert.equal(decision.typed, undefined);
+        assert.equal(stateText.includes("private excerpt"), false);
+        return 1;
+      },
+    });
+    const advice = await triage({ ...unverifiedSecurity, note: "private excerpt", holdRounds: 2 });
+    assert.equal(advice.disposition, "valid_followup");
+    assert.equal(advice.advisory, true);
+    assert.equal(advice.source, "synthetic");
+    assert.equal(advice.has_reproduced_evidence_probability, null);
+    assert.equal(advice.needs_human_review, true);
+    assert.equal(advice.needs_vp_ruling, true);
+    assert.deepEqual(advice.synthetic_disposition, { choice, confidence: 0.9, probabilities });
+    assert.equal(advice.decision_id, 1);
+  }
+});
+
+test("typed fixtures cannot bypass evidence rules or dispute handling", async () => {
+  let calls = 0;
+  const triage = createReviewTriage({ requestSyntheticDisposition: () => { calls++; } });
+  for (const [finding, disposition, source, needsVp] of [
+    [confirmedBug, "blocker", "rule", false],
+    [nonblockingData, "valid_followup", "rule", false],
+    [ancillaryCoverage, "drop_noise", "rule", false],
+    [{ ...confirmedBug, disputed: true }, "valid_followup", "fallback", true],
+    [{ ...confirmedBug, holdRounds: -1 }, "valid_followup", "fallback", false],
+  ]) {
+    const advice = await triage(finding);
+    assert.equal(advice.disposition, disposition);
+    assert.equal(advice.source, source);
+    assert.equal(advice.needs_vp_ruling, needsVp);
+    assert.equal(advice.synthetic_disposition, null);
+  }
+  assert.equal(calls, 0);
+});
+
+test("typed disposition rejects incomplete, normalized and low-confidence fixture replies", async () => {
+  const answer = {
+    type: "choice", choice: "blocker", confidence: 0.9,
+    probabilities: { blocker: 0.9, valid_followup: 0.1, drop_noise: 0 },
+  };
+  for (const [reply, reason] of [
+    [dispositionReply({ ...answer, probabilities: { blocker: 0.9, valid_followup: 0.1 } }), "invalid-response"],
+    [dispositionReply({ ...answer, probabilities: { ...answer.probabilities, drop_noise: 0.2 } }), "invalid-response"],
+    [dispositionReply({ ...answer, choice: "unknown" }), "invalid-response"],
+    [{ status: 200, body: { answers: [{ name: "disposition", ...answer }] } }, "invalid-response"],
+    [dispositionReply({ ...answer, confidence: 0.79 }), "low-confidence"],
+    [dispositionReply({ type: "refusal" }), "refusal"],
+    [{ status: 503 }, "client-unavailable"],
+  ]) {
+    const triage = createReviewTriage({ requestSyntheticDisposition: () => reply });
+    const advice = await triage(unverifiedSecurity);
+    assert.equal(advice.source, "fallback");
+    assert.equal(advice.reason, reason);
+    assert.equal(advice.disposition, "valid_followup");
+    assert.equal(advice.synthetic_disposition, null);
+    assert.equal(advice.needs_human_review, true);
+  }
+});
