@@ -148,11 +148,22 @@ test("routed failure seals admission before the snapshot and cleans up afterward
     let nativeChecks = 0;
     const accepted = await admit(body, () => { nativeChecks++; }, new AbortController().signal);
     snapshot = { stops, nativeChecks, accepted };
-    return { site: { shimRequests: 0 } };
+    return { site: { shimRequests: 0, gatewayStream: { usage: true, usageCounts: { prompt_tokens: 999 } } },
+      relay: { stream: { usage: true, finish: "length", usageCounts: {
+        prompt_tokens: 1_048_577, completion_tokens: 16, total_tokens: 54,
+        completion_tokens_details: { reasoning_tokens: 0, source: "private details" },
+        id: "private identifier",
+      } } } };
   });
   const receipt = await stage.run();
   assert.deepEqual(snapshot, { stops: 0, nativeChecks: 0, accepted: false });
   assert.equal(receipt.diagnostic.routedProgress.site.shimRequests, 0);
+  assert.equal(receipt.diagnostic.routedProgress.site.gatewayStream.usageCounts, undefined);
+  assert.deepEqual(receipt.diagnostic.routedProgress.relay.stream.usageCounts, {
+    completion_tokens: 16, completion_tokens_details: { reasoning_tokens: 0 },
+  });
+  assert.doesNotMatch(JSON.stringify(receipt), /private|total_tokens|prompt_tokens/);
+  assert.equal(receipt.result, "incomplete");
   assert.equal(receipt.cleanup, true);
   assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
 });
