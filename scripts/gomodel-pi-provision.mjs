@@ -169,7 +169,7 @@ async function provision(root, spec) {
     await save(baseline, direct);
     await save(configuration, { gatewayPort: spec.gatewayPort, prompt: spec.prompt, directPrompt: spec.directPrompt,
       directSelection: spec.directSelection });
-    const budget = { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 256, totalTokens: 262144 };
+    const budget = { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 512, totalTokens: 262144 };
     await provisionProfiles({ stock, direct: spec.directProfile, stagedModel: spec.model,
       project: spec.project, role: spec.role, packageRoot, outputTokens: budget.outputTokens });
     const environment = await seedEnvironment({ stock, t3: artifacts.t3, node: artifacts.node, seed, seedProject });

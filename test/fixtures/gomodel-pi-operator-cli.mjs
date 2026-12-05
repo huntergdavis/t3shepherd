@@ -78,6 +78,7 @@ try {
       assert.equal(body.model, piOpencodeModel);
       assert.equal(body.stream, true);
       assert.deepEqual(body.stream_options, { include_usage: true });
+      assert.equal(body.max_tokens, 512);
       assert.equal(body.max_tokens, plan.budget.outputTokens);
       assert.equal(Object.hasOwn(body, "max_completion_tokens"), false);
       assert.equal(Object.hasOwn(body, "store"), false);
