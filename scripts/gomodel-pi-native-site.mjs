@@ -171,7 +171,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const stagedEnv = envFor(work);
     const savedEnv = { ...stagedEnv, PI_CODING_AGENT_DIR: join(work, "direct-profile") };
     const launchPlan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedProfile, shimToken: ingress,
-      directModelSelection: directSelection, directEnv: savedEnv });
+      directModelSelection: directSelection, directEnv: savedEnv, disableStagedTools: true });
     const staged = launchPlan.apply(baseline);
     await mark("gateway");
     const bridge = await openBridge();

@@ -26,13 +26,12 @@ try {
   await mkdir(root, { mode: 0o700 });
   const profile = join(scratch, "saved-direct");
   await mkdir(profile, { mode: 0o700 });
-  await json(join(profile, "settings.json"), { defaultProvider: "fixture-direct", defaultModel: "saved-direct" });
-  await json(join(profile, "models.json"), { providers: { "fixture-direct": {
-    baseUrl: "https://192.0.2.1/v1", api: "openai-completions", apiKey: "disposable-placeholder",
-    models: [{ id: "saved-direct", name: "Saved remote model" }],
-  } } });
+  await json(join(profile, "settings.json"), { defaultProvider: "fixture-direct", defaultModel: "saved-direct",
+    extensions: [join(fixture, "gomodel-pi-operator-direct.mjs")] });
   const directSettings = join(scratch, "settings.direct.json");
-  await json(directSettings, piFixtureBaseline("/saved/disposable/pi"));
+  const baseline = piFixtureBaseline("/saved/disposable/pi");
+  delete baseline.providerInstances["pilot-pi"].config.launchArgs;
+  await json(directSettings, baseline);
   const adapter = join(root, "site-binding.mjs");
   await cp(join(checkout, "scripts/gomodel-pi-site-binding.mjs"), adapter);
   const [revision, tree] = execFileSync("/usr/bin/git", ["rev-parse", "HEAD", "HEAD^{tree}"],
@@ -57,7 +56,9 @@ try {
   const plan = JSON.parse(await readFile(join(run, "launch.json"), "utf8"));
   assert.deepEqual(plan.release, input.release);
   assert.equal(JSON.parse(await readFile(plan.configuration, "utf8")).prompt, input.prompt);
-  assert.deepEqual(await readFile(directSettings, "utf8"), JSON.stringify(piFixtureBaseline("/saved/disposable/pi")));
+  assert.equal(await readFile(directSettings, "utf8"), JSON.stringify(baseline));
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(plan.baseline, "utf8")).providerInstances["pilot-pi"].config,
+    "launchArgs"), false);
   await assert.rejects(readFile(join(root, "approval-synthetic.json")), { code: "ENOENT" });
   assert.throws(provision, error => error.status === 1 && JSON.parse(error.stdout).result === "refused");
   assert.deepEqual(JSON.parse(await readFile(join(run, "launch.json"), "utf8")), plan);
@@ -81,6 +82,8 @@ try {
       assert.deepEqual(body.stream_options, { include_usage: true });
       assert.equal(body.max_tokens, 4096);
       assert.equal(body.max_tokens, plan.budget.outputTokens);
+      assert.equal(Object.hasOwn(body, "tools"), false);
+      assert.equal(Object.hasOwn(body, "tool_choice"), false);
       assert.equal(Object.hasOwn(body, "max_completion_tokens"), false);
       assert.equal(Object.hasOwn(body, "thinking"), false);
       assert.equal(Object.hasOwn(body, "reasoning_effort"), false);

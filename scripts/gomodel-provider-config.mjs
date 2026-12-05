@@ -117,7 +117,9 @@ export function planPilotPiProfile(snapshot, stagedAgentDir) {
 }
 
 // Prepare the settings, environment and thread model for a fresh disposable T3 launch.
-export function planPilotPiLaunch(snapshot, { stagedAgentDir, shimToken, directModelSelection, directEnv } = {}) {
+export function planPilotPiLaunch(snapshot, {
+  stagedAgentDir, shimToken, directModelSelection, directEnv, disableStagedTools = false,
+} = {}) {
   const staged = planPilotPiProfile(snapshot, stagedAgentDir).select();
   const direct = structuredClone(selectedInstance(snapshot, pilotPi));
   if (!isRecord(directEnv)) throw new TypeError("Expected the saved direct Pi launch environment");
@@ -140,6 +142,10 @@ export function planPilotPiLaunch(snapshot, { stagedAgentDir, shimToken, directM
     throw new TypeError("Expected the saved direct Pilot Pi model selection");
   }
   const savedModel = structuredClone(directModelSelection);
+  if (disableStagedTools) {
+    const args = staged.config.launchArgs;
+    staged.config.launchArgs = args ? "--no-tools " + args : "--no-tools";
+  }
   staged.environment.push({ name: piShimToken, value: shimToken, sensitive: true });
   const plan = providerPlan(pilotPi, direct, staged);
 
