@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { test } from "node:test";
 import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import observePi from "./fixtures/gomodel-pi-replay-observer.mjs";
 import { publish } from "./fixtures/gomodel-pi-cold-start-extension.mjs";
-import { observePiUsageRows, readPiTurnReceipt, removePiSessionFiles, scopedPiSession } from "../scripts/gomodel-pi-native-site.mjs";
+import { piRoutedProgress } from "../lib/gomodel-pi-diagnostics.mjs";
+import { watchPiGatewayResponse } from "../scripts/gomodel-pi-native-gateway.mjs";
+import { observePiUsageRows, readPiGatewayWire, readPiTurnReceipt, removePiSessionFiles, scopedPiSession } from "../scripts/gomodel-pi-native-site.mjs";
 
 test("Pi usage polling records duplicate rows before refusing qualification", () => {
   const milestones = { usageRowObserved: false };
@@ -19,6 +22,33 @@ test("Pi usage polling keeps waiting when no rows are observed", () => {
   assert.equal(milestones.usageRowObserved, false);
   assert.equal(observePiUsageRows([{}], milestones), true);
   assert.equal(milestones.usageRowObserved, true);
+});
+
+test("Pi preserves a late gateway EOF refusal after native receipts and usage are observed", () => {
+  const response = Object.assign(new EventEmitter(), {
+    statusCode: 200, complete: true, headers: { "content-type": "text/event-stream" },
+  });
+  const observation = watchPiGatewayResponse(response);
+  const refusal = new Error("pi_native_gateway_refused");
+  const gateway = {
+    progress: () => ({ gatewayStatus: observation.status, gatewayCleanEof: observation.cleanEof,
+      gatewayObservation: observation.state }),
+    wire() { throw refusal; },
+  };
+  const routed = {
+    nativeTerminal: "completed", completionRead: true, firstDeltaRead: true,
+    completionReceipt: "read", firstDeltaReceipt: "read", receiptJoin: "matched",
+    shimRequests: 1, bridgeRequests: 1, gatewayIngressEvents: 3,
+    ...gateway.progress(),
+  };
+  assert.equal(observePiUsageRows([{}], routed), true);
+  const before = piRoutedProgress(routed).site;
+  assert.equal(before.gatewayObservation, "reading");
+  response.emit("end");
+  assert.throws(() => readPiGatewayWire(gateway, routed), error => error === refusal);
+  assert.deepEqual(piRoutedProgress(routed).site, {
+    ...before, gatewayCleanEof: false, gatewayObservation: "missing-done",
+  });
 });
 
 test("native session binding accepts only the current waiting receipt", () => {

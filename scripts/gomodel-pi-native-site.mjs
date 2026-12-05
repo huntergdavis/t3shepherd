@@ -78,6 +78,12 @@ export function observePiUsageRows(rows, milestones) {
   return milestones.usageRowObserved;
 }
 
+export function readPiGatewayWire(gateway, routed) {
+  // EOF can arrive after routed traffic is frozen for the wrong-lane control.
+  Object.assign(routed, gateway.progress?.());
+  return gateway.wire();
+}
+
 // The approved stock bundle contains the seed and both profiles. The staged
 // extension emits the same native waiting, delta and completion observations
 // as the stock replay. Saved direct profile files are copied independently.
@@ -286,7 +292,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     denials.push({ target: "wrong-lane", status: "readiness-refused", upstreamAdded: 0, rowsAdded: 0 });
     await native.stop();
     requireSite(await closedProcess(native.pid) && await closedProcess(request.pid) && await closedProcess(wrong.pid));
-    const wire = gateway.wire();
+    const wire = readPiGatewayWire(gateway, routed);
     const traffic = () => [bridge.requests(), gateway.traffic(), shimTraffic];
 
     async function stoppedDirect(phase) {

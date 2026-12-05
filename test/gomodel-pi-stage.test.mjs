@@ -8,7 +8,7 @@ import { runPiStage, verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs
 
 const sha = data => createHash("sha256").update(data).digest("hex");
 
-async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false }), routedProgress) {
+async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false }), routedProgress, exerciseOverride) {
   const root = await mkdtemp(join(tmpdir(), "pi-approved-stage-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -53,6 +53,7 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
       starts++;
       return {
         async exercise() {
+          if (exerciseOverride) return exerciseOverride(reportSubstage);
           reportSubstage(routedProgress ? "routed completion" : "denial probes");
           reportSubstage("/private/credential");
           const observe = () => { observations++; };
@@ -206,4 +207,29 @@ for (const [label, mutate] of [
 test("an explicit approved default value cannot disappear from stopped settings", () => {
   assert.throws(() => verifyStoppedPiSettings({ ...approvedReadback, projectSettingsFolded: true }, approvedReadback),
     /pi_stage_refused/);
+});
+
+test("wire refusal publishes late EOF reason after wrong-lane control", async t => {
+  const { readPiGatewayWire } = await import("../scripts/gomodel-pi-native-site.mjs");
+  const routed = { nativeTerminal: "completed", completionRead: true, firstDeltaRead: true,
+    receiptJoin: "matched", usageRowObserved: true, shimRequests: 1,
+    gatewayStatus: 200, gatewayObservation: "reading" };
+  let progressCalls = 0;
+  const stage = await fixture(t, undefined, undefined, () => {
+    progressCalls++;
+    return { site: routed };
+  }, reportSubstage => {
+    reportSubstage("routed completion");
+    reportSubstage("wrong-lane control");
+    readPiGatewayWire({
+      progress: () => ({ gatewayStatus: 200, gatewayCleanEof: false, gatewayObservation: "missing-done" }),
+      wire() { throw new Error("pi_native_gateway_refused"); },
+    }, routed);
+  });
+  const receipt = await stage.run();
+  assert.equal(receipt.cleanup, true);
+  assert.equal(receipt.diagnostic.substage, "wrong-lane control");
+  assert.equal(routed.gatewayObservation, "missing-done");
+  assert.deepEqual({ progressCalls, publicReason: receipt.diagnostic.routedProgress?.site.gatewayObservation },
+    { progressCalls: 1, publicReason: "missing-done" });
 });
