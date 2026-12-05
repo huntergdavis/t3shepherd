@@ -18,7 +18,7 @@ if (process.argv[2] === "auth") {
   ${serve}
 }
 `, { mode: 0o700 });
-  return { bin, base: cwd, cwd, env: {}, discoveryTimeout: 1500 };
+  return { bin, base: cwd, cwd, env: {}, discoveryTimeout: 10_000 };
 }
 
 test("Pi seed timeout records the last HTTP outcome and process state before shutdown", async t => {
@@ -28,6 +28,16 @@ test("Pi seed timeout records the last HTTP outcome and process state before shu
       res.end("synthetic-body");
     }).listen(port, "127.0.0.1");
   `);
+  const fetchEnvironment = globalThis.fetch;
+  const now = performance.now.bind(performance);
+  let deadlineOffset = 0;
+  t.mock.method(performance, "now", () => now() + deadlineOffset);
+  t.mock.method(globalThis, "fetch", async (...args) => {
+    const response = await fetchEnvironment(...args);
+    // Expire the fixture clock only after the real loopback response arrives.
+    if (response.status === 503) deadlineOffset = options.discoveryTimeout;
+    return response;
+  });
   await assert.rejects(startFixtureT3({ ...options, discoveryDiagnostics: true }), {
     message: /^Disposable T3 environment discovery failed \(elapsedMs=\d+, readiness=http-error, httpStatus=503, exitCode=null, signal=null\)$/,
   });
