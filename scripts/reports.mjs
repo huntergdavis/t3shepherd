@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parseProgress } from "../lib/poolrad-progress.mjs";
 
@@ -61,7 +62,13 @@ export async function readPoolradReport(repo = defaultRepo) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function invokedDirectly() {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+}
+
+if (invokedDirectly()) {
   const report = await readPoolradReport(process.argv[2]);
   if (report) console.log(JSON.stringify(report));
   else {
