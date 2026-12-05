@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { openPiDirectAuth, readPiDirectAuth, validPiDirectAuth } from "../scripts/gomodel-pi-direct-auth.mjs";
+import { assertPiDirectModels, openPiDirectAuth, readPiDirectAuth, validPiDirectAuth } from "../scripts/gomodel-pi-direct-auth.mjs";
 
 const exec = promisify(execFile);
 const synthetic = "fixture-only-pi-direct-key";
@@ -57,27 +57,56 @@ test("both direct phases inject only inside the selected Pi entry point and revo
   const otherEntry = join(root, "other.mjs");
   await writeFile(otherEntry, program);
   const savedEnv = { PI_CODING_AGENT_DIR: join(work, "direct-profile") };
-  const run = async (entry, env) => JSON.parse((await exec(process.execPath, [entry], { env, timeout: 4000 })).stdout);
+  const run = async (entry, env, ...args) => JSON.parse((await exec(process.execPath, [entry, ...args], { env, timeout: 4000 })).stdout);
+  const profile = savedEnv.PI_CODING_AGENT_DIR;
+  const models = join(profile, "models.json");
+  const authFile = join(profile, "auth.json");
   assert.equal((await run(plan.artifacts.pi, savedEnv)).hasCredential, false);
   assert.deepEqual(await readdir(work), []);
   for (const phase of ["bypass", "restore"]) {
     const auth = await openPiDirectAuth(plan, synthetic, phase);
     const env = { ...savedEnv, ...auth.env, ...(phase === "bypass" && { T3SHEPHERD_BYPASS_GOMODEL: "1" }) };
     try {
+      await mkdir(profile);
       assert.equal(JSON.stringify(env).includes(synthetic), false);
       assert.equal((await run(otherEntry, env)).hasCredential, false);
       assert.deepEqual(await run(plan.artifacts.pi, env), {
         credentialMatches: true, hasCredential: true, locatorsAbsent: true,
       });
+      await assert.rejects(run(plan.artifacts.pi, env, "--api-key", "fixture-other"), /pi_direct_auth_refused/);
+      await writeFile(models, JSON.stringify({ providers: { "opencode-go": { apiKey: "!printf fixture-other" } } }), { mode: 0o600 });
+      await assert.rejects(run(plan.artifacts.pi, env), /pi_direct_auth_refused/);
+      await rm(models);
+      await writeFile(authFile, JSON.stringify({ "opencode-go": { type: "api_key", key: "fixture-other" } }), { mode: 0o600 });
+      await assert.rejects(run(plan.artifacts.pi, env), /pi_direct_auth_refused/);
+      await rm(authFile);
       await assert.rejects(run(plan.artifacts.pi, { ...env, T3SHEPHERD_PI_SHIM_TOKEN: "fixture-shim" }), /pi_direct_auth_refused/);
       const wrong = { ...JSON.parse(env.T3SHEPHERD_PI_DIRECT_AUTH), nonce: "c".repeat(64) };
       await assert.rejects(run(plan.artifacts.pi, { ...env, T3SHEPHERD_PI_DIRECT_AUTH: JSON.stringify(wrong) }), /pi_direct_auth_refused/);
     } finally {
       await auth.close();
+      await rm(profile, { recursive: true, force: true });
     }
     assert.deepEqual(await readdir(work), []);
     await assert.rejects(run(plan.artifacts.pi, env), /pi_direct_auth_refused/);
   }
   assert.equal(await readFile(plan.baseline, "utf8"), "{}");
   assert.equal(JSON.stringify(plan).includes(synthetic), false);
+});
+
+
+test("direct models keep non-auth metadata and refuse auth-affecting overrides on the selected model", () => {
+  const models = { providers: {
+    custom: { apiKey: "fixture-unrelated" },
+    "opencode-go": { modelOverrides: { direct: { maxTokens: 4096 }, other: { headers: { Authorization: "fixture-other" } } } },
+  } };
+  assertPiDirectModels(models, "direct");
+  for (const provider of [
+    { apiKey: "!printf fixture-other" }, { oauth: "radius" }, { authHeader: false },
+    { headers: { authorization: "fixture-other" } },
+    { models: [{ id: "direct", headers: { authorization: "fixture-other" } }] },
+    { modelOverrides: { direct: { headers: { authorization: "fixture-other" } } } },
+  ]) {
+    assert.throws(() => assertPiDirectModels({ providers: { "opencode-go": provider } }, "direct"), /pi_direct_auth_refused/);
+  }
 });

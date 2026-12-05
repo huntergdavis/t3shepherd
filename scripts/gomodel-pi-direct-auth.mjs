@@ -17,6 +17,28 @@ export function validPiDirectAuth(binding, routedHandle) {
     isDeepStrictEqual(binding, { handle, selection: { instanceId: "pilot-pi", model: selection.model } });
 }
 
+const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
+
+export function assertPiDirectModels(models, modelId) {
+  if (!isRecord(models?.providers)) throw refuse();
+  const provider = models.providers["opencode-go"];
+  if (provider === undefined) return;
+  // Pi resolves selected-provider configuration before OPENCODE_API_KEY.
+  // Keep other providers and non-auth metadata on the selected model.
+  if (!isRecord(provider) || ["apiKey", "oauth", "authHeader", "headers"].some(key => Object.hasOwn(provider, key)) ||
+      (provider.modelOverrides !== undefined && !isRecord(provider.modelOverrides)) ||
+      (provider.models !== undefined && !Array.isArray(provider.models))) throw refuse();
+  const matching = [provider.modelOverrides?.[modelId], ...((provider.models ?? []).filter(model => model?.id === modelId))];
+  if (matching.some(model => model !== undefined && (!isRecord(model) || Object.hasOwn(model, "headers")))) throw refuse();
+}
+
+export async function assertPiDirectProfile(profile, modelId) {
+  const models = await readPrivateJson(join(profile, "models.json"), 1024 * 1024);
+  if (models !== null) assertPiDirectModels(models, modelId);
+  const auth = await readPrivateJson(join(profile, "auth.json"), 1024 * 1024);
+  if (auth !== null && (!isRecord(auth) || Object.hasOwn(auth, "opencode-go"))) throw refuse();
+}
+
 export async function readPiDirectAuth(runPath, plan, planSha256) {
   if (!validPiDirectAuth(plan.directAuth, plan.transport?.credential)) throw refuse();
   const config = await readPrivateJson(plan.configuration, 128 * 1024);
@@ -25,6 +47,8 @@ export async function readPiDirectAuth(runPath, plan, planSha256) {
   if (!isDeepStrictEqual(config?.directSelection, plan.directAuth.selection) || !Array.isArray(environment) ||
       environment.some(row => row?.sensitive || ["OPENCODE_API_KEY", "NODE_OPTIONS",
         "T3SHEPHERD_PI_DIRECT_AUTH"].includes(row?.name))) throw refuse();
+  await assertPiDirectProfile(join(runPath, "stock", "profile-direct"),
+    plan.directAuth.selection.model.slice("opencode-go/".length));
   const record = await readPrivateJson(join(runPath, "direct-credential-" + plan.directAuth.handle), 8192);
   if (typeof record?.credential !== "string" || !keyPattern.test(record.credential) ||
       !isDeepStrictEqual(record, { planSha256, credential: record.credential })) throw refuse();
@@ -69,7 +93,7 @@ export async function openPiDirectAuth(plan, credential, phase) {
   return {
     env: {
       NODE_OPTIONS: "--import=" + preload,
-      T3SHEPHERD_PI_DIRECT_AUTH: JSON.stringify({ name, nonce, directory, pi: plan.artifacts.pi, phase }),
+      T3SHEPHERD_PI_DIRECT_AUTH: JSON.stringify({ name, nonce, directory, pi: plan.artifacts.pi, phase, modelId: plan.directAuth.selection.model.slice("opencode-go/".length) }),
     },
     close() {
       return closed ??= (async () => {

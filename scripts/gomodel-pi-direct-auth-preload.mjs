@@ -2,15 +2,19 @@
 import { open } from "node:fs/promises";
 import { connect } from "node:net";
 import { join } from "node:path";
+import { assertPiDirectProfile } from "./gomodel-pi-direct-auth.mjs";
 
-const { name, nonce, directory, pi, phase } = JSON.parse(process.env.T3SHEPHERD_PI_DIRECT_AUTH ?? "{}");
+const { name, nonce, directory, pi, phase, modelId } = JSON.parse(process.env.T3SHEPHERD_PI_DIRECT_AUTH ?? "{}");
 if (pi && process.argv[1] === pi) {
   try {
-    if (process.env.PI_CODING_AGENT_DIR !== join(directory, "direct-profile") ||
+    const profile = join(directory, "direct-profile");
+    if (process.env.PI_CODING_AGENT_DIR !== profile ||
+        process.argv.slice(2).some(arg => arg === "--api-key" || arg.startsWith("--api-key=")) ||
         (process.env.T3SHEPHERD_BYPASS_GOMODEL === "1" ? "bypass" : "restore") !== phase ||
         Object.hasOwn(process.env, "T3SHEPHERD_PI_SHIM_TOKEN") ||
         Object.hasOwn(process.env, "OPENCODE_API_KEY") ||
         !/^pa-[a-f0-9]{16}$/.test(name) || !/^[a-f0-9]{64}$/.test(nonce)) throw new Error();
+    await assertPiDirectProfile(profile, modelId);
     const dir = await open(directory, "r");
     try {
       const socket = connect("/proc/self/fd/" + dir.fd + "/" + name);
