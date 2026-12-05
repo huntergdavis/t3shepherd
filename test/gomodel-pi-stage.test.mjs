@@ -263,3 +263,14 @@ test("wire refusal publishes late EOF reason after wrong-lane control", async t 
   assert.deepEqual({ progressCalls, publicReason: receipt.diagnostic.routedProgress?.site.gatewayObservation },
     { progressCalls: 1, publicReason: "missing-done" });
 });
+test("successful exercise must not attach a restore checkpoint to admission-check failure", async t => {
+  const stage = await fixture(t, undefined, undefined, undefined, report => {
+    report("restore:traffic-fence");
+    return {};
+  });
+  const receipt = await stage.run();
+  assert.deepEqual(
+    [receipt.result, receipt.diagnostic.substage, receipt.diagnostic.directCheckpoint],
+    ["incomplete", "admission-check", undefined],
+  );
+});
