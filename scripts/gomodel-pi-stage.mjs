@@ -11,6 +11,7 @@ import { createPiStageEgress, validatePiStageTarget } from "../lib/gomodel-egres
 import { createPiRuntime } from "./gomodel-pi-runtime.mjs";
 import { readClaudeCredential } from "./gomodel-claude-runtime.mjs";
 import { piStageMounts, validatePiCustody } from "./gomodel-pi-stage-mounts.mjs";
+import { readPiDirectAuth, validPiDirectAuth } from "./gomodel-pi-direct-auth.mjs";
 import { runPiStage } from "../lib/gomodel-pi-stage.mjs";
 
 const exec = promisify(execFile);
@@ -37,20 +38,23 @@ async function main(args, signal) {
     adapterPath: join(root, "site-binding.mjs"), signal,
     validateSite(approved) {
       if (approved.transport === undefined) {
-        if (Object.keys(networkInterfaces()).join() !== "lo") throw refuse();
+        if (approved.directAuth !== undefined || Object.keys(networkInterfaces()).join() !== "lo") throw refuse();
         return;
       }
       const transport = approved.transport;
       if (!transport || approved.lane.mappedProvider !== "opencode-go" ||
           typeof transport.credential !== "string" ||
+          !validPiDirectAuth(approved.directAuth, transport.credential) ||
           Object.keys(transport).length !== 3) throw refuse();
       validatePiStageTarget({ ...transport, model: approved.lane.mappedModel });
     },
-    async loadAdapter(bytes, approved) {
+    async loadAdapter(bytes, approved, planSha256) {
       if (approved.transport === undefined) {
         return (await import("data:text/javascript;base64," + bytes.toString("base64"))).default;
       }
+      const directCredential = await readPiDirectAuth(runPath, approved, planSha256);
       return createPiRuntime(bytes, {
+        directCredential,
         mounts: plan => piStageMounts({ plan, runPath }),
         async openUpstream(plan) {
           const credential = await readClaudeCredential(runPath, approved.transport.credential);

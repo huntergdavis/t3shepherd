@@ -9,6 +9,7 @@ import { acknowledgementMaxBytes, openAcknowledgementDirectory, readPrivateJson 
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
 import { piOpencodeModel, piOpencodeOrigin, piOpencodePath } from "../lib/gomodel-egress-relay.mjs";
 import { fileIdentity, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
+import { assertPiDirectModels, validPiDirectAuth } from "./gomodel-pi-direct-auth.mjs";
 import { piReleaseDigest, validatePiCustody } from "./gomodel-pi-stage-mounts.mjs";
 
 const exec = promisify(execFile);
@@ -68,7 +69,7 @@ async function seedEnvironment({ stock, t3, node, seed, seedProject }) {
   return stdout;
 }
 
-async function provisionProfiles({ stock, direct, stagedModel, project, role, packageRoot, outputTokens }) {
+async function provisionProfiles({ stock, direct, directSelection, stagedModel, project, role, packageRoot, outputTokens }) {
   const stageSource = join(stock, "staged-extension.mjs");
   const observer = join(stock, "observer.mjs");
   const rollbackObserver = join(stock, "rollback-observer.mjs");
@@ -105,6 +106,7 @@ async function provisionProfiles({ stock, direct, stagedModel, project, role, pa
   requireInput(entries.every(name => ["settings.json", "models.json"].includes(name)));
   if (entries.includes("models.json")) {
     const models = await readPrivateJson(join(direct, "models.json"), modelsMaxBytes);
+    assertPiDirectModels(models, directSelection.model.slice("opencode-go/".length));
     await save(join(directProfile, "models.json"), models);
   }
   await save(join(directProfile, "settings.json"), {
@@ -121,6 +123,8 @@ async function provision(root, spec) {
     !spec.directSelection.model.startsWith("gomodel/") &&
     Number.isInteger(spec.gatewayPort) && spec.gatewayPort >= 1024 && spec.gatewayPort <= 65535 &&
     [spec.prompt, spec.directPrompt].every(value => typeof value === "string" && value.length > 0 && value.length <= 4096));
+  const directAuth = { handle: spec.directAuthHandle, selection: spec.directSelection };
+  requireInput(validPiDirectAuth(directAuth, spec.credential));
   stageWindow(spec.window, Date.now).check();
   const release = await releaseFor(spec.release);
   await validatePiCustody(root, checkout);
@@ -165,14 +169,15 @@ async function provision(root, spec) {
     const instance = direct?.providerInstances?.["pilot-pi"];
     requireInput(instance?.driver === "pi" && instance.config && typeof instance.config.binaryPath === "string" &&
       !instance.environment?.some(row => row.sensitive || ["PI_CODING_AGENT_DIR", "T3SHEPHERD_PI_SHIM_TOKEN",
-        "T3SHEPHERD_BYPASS_GOMODEL"].includes(row.name)));
+        "T3SHEPHERD_BYPASS_GOMODEL", "OPENCODE_API_KEY", "NODE_OPTIONS",
+        "T3SHEPHERD_PI_DIRECT_AUTH"].includes(row.name)));
     // The disposable worker mounts the pinned stock entrypoint at a new path.
     instance.config.binaryPath = pi;
     await save(baseline, direct);
     await save(configuration, { gatewayPort: spec.gatewayPort, prompt: spec.prompt, directPrompt: spec.directPrompt,
       directSelection: spec.directSelection });
     const budget = { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 4096, totalTokens: 262144 };
-    await provisionProfiles({ stock, direct: spec.directProfile, stagedModel: spec.model,
+    await provisionProfiles({ stock, direct: spec.directProfile, directSelection: spec.directSelection, stagedModel: spec.model,
       project: spec.project, role: spec.role, packageRoot, outputTokens: budget.outputTokens });
     const environment = await seedEnvironment({ stock, t3: artifacts.t3, node: artifacts.node, seed, seedProject });
     await rm(seedProject, { recursive: true });
@@ -181,6 +186,7 @@ async function provision(root, spec) {
       host: hostname(), uid: process.getuid(), release,
       lane: { environment, project: spec.project, role: spec.role, thread: spec.thread, cwd, instance: "pilot-pi",
         provider: "pi", model: spec.model, mappedModel: piOpencodeModel, mappedProvider: "opencode-go" },
+      directAuth,
       transport: { origin: piOpencodeOrigin, endpoint: piOpencodePath, credential: spec.credential },
       artifacts, pins, stockSha256: await piReleaseDigest(stock), configuration, baseline,
       configurationSha256: await stageFileDigest(configuration), baselineSha256: await stageFileDigest(baseline),

@@ -206,7 +206,7 @@ export async function stoppedDirect(phase, {
     exact(runs[0].modelSelection, directSelection) &&
     observed.environmentId === direct.environmentId && observed.probe === probe &&
     observed.profile === profile && observed.cli === plan.artifacts.pi && observed.bypass === bypass &&
-    observed.ingressAbsent === true && observed.threadId === lane.thread && observed.model === directSelection.model &&
+    observed.ingressAbsent === true && (!plan.directAuth || observed.directAuthPresent === true) && observed.threadId === lane.thread && observed.model === directSelection.model &&
     Number.isSafeInteger(observed.pid) && observed.pid > 0 && observed.pid !== direct.pid;
   diagnostics.proof = verified ? "verified" : "refused";
   report();
@@ -225,7 +225,7 @@ export async function stoppedDirect(phase, {
 // The approved stock bundle contains the seed and both profiles. The staged
 // extension emits the same native waiting, delta and completion observations
 // as the stock replay. Saved direct profile files are copied independently.
-export async function bindNativePi({ plan, signal, admit, closeAdmission, openBridge, startGateway, reportSubstage = () => {}, reportDirectMarker = () => {} }) {
+export async function bindNativePi({ plan, signal, admit, closeAdmission, openBridge, startGateway, openDirectAuth, reportSubstage = () => {}, reportDirectMarker = () => {} }) {
   const { lane } = plan;
   const work = dirname(lane.cwd);
   const stock = join(dirname(work), "stock");
@@ -433,12 +433,18 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const wire = readPiGatewayWire(gateway, routed);
     const traffic = () => [bridge.requests(), gateway.traffic(), shimTraffic];
 
+    requireSite(plan.directAuth === undefined || typeof openDirectAuth === "function");
     const directOptions = { traffic, savedEnv, directTemplate, launchPlan, staged, directSelection,
       start, work, config, launch, turn, signal, projection, lane, plan, baseline, reportSubstage, reportDirectMarker };
-    await mark("bypass");
-    const bypass = await stoppedDirect("bypass", directOptions);
-    await mark("restore");
-    const restore = await stoppedDirect("restore", directOptions);
+    async function directPhase(phase) {
+      await mark(phase);
+      const auth = await openDirectAuth?.(phase);
+      try {
+        return await stoppedDirect(phase, { ...directOptions, savedEnv: { ...savedEnv, ...auth?.env } });
+      } finally { await auth?.close(); }
+    }
+    const bypass = await directPhase("bypass");
+    const restore = await directPhase("restore");
     await shim.close();
     await gateway.stop();
     await bridge.close();
