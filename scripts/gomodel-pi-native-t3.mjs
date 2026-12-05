@@ -54,7 +54,7 @@ function rpcClient(ws) {
   };
 }
 
-export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout }) {
+export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false }) {
   const scopes = ["orchestration:operate", "orchestration:read", "providers:manage"];
   const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
     ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], {
@@ -79,13 +79,24 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout })
     }
   })();
 
+  const discoveryStarted = performance.now();
+  let readiness = "unprobed";
+  let httpStatus = null;
   try {
     const { environmentId } = await until(async () => {
       assert.equal(child.exitCode, null, "Disposable T3 is running");
       const response = await fetch(origin + "/.well-known/t3/environment", {
         signal: AbortSignal.timeout(1000),
       }).catch(() => undefined);
-      return response?.ok && await response.json().catch(() => undefined);
+      if (!discoveryDiagnostics) return response?.ok && await response.json().catch(() => undefined);
+      httpStatus = response?.status ?? null;
+      if (!response?.ok) {
+        readiness = response ? "http-error" : "no-response";
+        return false;
+      }
+      const payload = await response.json().catch(() => undefined);
+      readiness = payload?.environmentId ? "ready" : "invalid-environment";
+      return payload;
     }, "disposable T3 environment", discoveryTimeout);
     assert.ok(environmentId, "Disposable T3 reported an environment ID");
     phase = "RPC ticket";
@@ -102,6 +113,18 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout })
     await once(ws, "open", { signal: AbortSignal.timeout(18_000) });
     return { environmentId, rpc: rpcClient(ws), stop, pid: child.pid };
   } catch (error) {
+    if (discoveryDiagnostics && phase === "environment discovery") {
+      const elapsedMs = Math.round(performance.now() - discoveryStarted);
+      const details = `elapsedMs=${elapsedMs}, readiness=${readiness}, httpStatus=${httpStatus}, ` +
+        `exitCode=${child.exitCode}, signal=${child.signalCode}`;
+      const message = "Disposable T3 environment discovery failed (" + details + ")";
+      try {
+        await stop();
+      } catch {
+        throw new Error(message + "; shutdown failed");
+      }
+      throw new Error(message);
+    }
     await stop();
     throw new Error("Disposable T3 " + phase + ": " + error.message, { cause: error });
   }
