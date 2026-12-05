@@ -163,6 +163,25 @@ test("pre-spawn Pi bypass restores the captured host profile when the instance i
   });
 });
 
+test("the Pi canary can disable tools only in the staged launch", () => {
+  for (const args of [undefined, '--thinking "off"']) {
+    const baseline = structuredClone(example);
+    const { config } = baseline.providerInstances[pilotPi];
+    if (args === undefined) delete config.launchArgs;
+    else config.launchArgs = args;
+    const directModelSelection = { instanceId: pilotPi, model: "default" };
+    const plan = planPilotPiLaunch(baseline, { stagedAgentDir: stagedPiDir, shimToken: "fixture-ingress",
+      directEnv: {}, directModelSelection, disableStagedTools: true });
+    const staged = plan.apply(baseline);
+    assert.equal(staged.providerInstances[pilotPi].config.launchArgs, args ? "--no-tools " + args : "--no-tools");
+    assert.equal(Object.hasOwn(config, "launchArgs"), args !== undefined);
+    assert.equal(config.launchArgs, args);
+    assert.deepEqual(plan.restore(staged), baseline);
+    const env = { T3SHEPHERD_BYPASS_GOMODEL: "1" };
+    assert.deepEqual(plan.prepareBypass(staged, env), { settings: baseline, env, modelSelection: directModelSelection });
+  }
+});
+
 test("pre-spawn Pi bypass requires an explicit flag and a clean saved baseline", () => {
   const baseline = structuredClone(example);
   delete baseline.providerInstances[pilotPi].environment;
