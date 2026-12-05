@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { createServer, request } from "node:http";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
 import { piLaneFixture } from "./fixtures/gomodel-pi-lane.mjs";
 
@@ -109,6 +110,47 @@ test("Pi pins the lane and relays Chat Completions SSE before upstream EOF", tim
     userPath: "/projects/example/roles/writer", labels: "project:example,role:writer,provider:pi",
     session: "fixture-session", cache: "no-cache", callerClaims: false,
   }]);
+});
+
+test("staged Pi gets visible SSE early and receives DONE only after gateway EOF", timeout, async t => {
+  for (const complete of [true, false]) {
+    await t.test(complete ? "clean EOF" : "truncated HTTP", async t => {
+      const marker = "data: [DONE]\r\n\r\n";
+      const receivedText = Promise.withResolvers();
+      const receivedDone = Promise.withResolvers();
+      const gateway = await listen(t, async (req, res) => {
+        await text(req);
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(first);
+        await receivedText.promise;
+        res.write(marker.slice(0, 9));
+        res.write(marker.slice(9));
+        await Promise.race([receivedDone.promise, delay(100)]);
+        if (complete) res.end();
+        else res.destroy();
+      });
+      const { pi } = config(t);
+      const shim = await start(t, gateway.url, { ...pi, admit: () => true });
+      const { client, incoming } = open(shim.url);
+      client.end(JSON.stringify({ model: alias, stream: true }));
+      const response = await incoming;
+      let wire = "";
+      response.on("data", chunk => {
+        wire += chunk;
+        if (wire.startsWith(first)) receivedText.resolve();
+        if (wire.includes(marker)) receivedDone.resolve();
+      });
+      if (complete) {
+        await once(response, "end");
+        assert.equal(wire, first + marker);
+        assert.equal(response.complete, true);
+      } else {
+        const [error] = await once(response, "error");
+        assert.equal(error.code, "ECONNRESET");
+        assert.equal(wire, first);
+      }
+    });
+  }
 });
 
 test("Pi denies alternate paths, credentials and model selectors before connecting to GoModel", timeout, async t => {
