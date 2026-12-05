@@ -509,7 +509,18 @@ test("Pi upstream observations separate admitted request settings from validated
   assert.deepEqual(gate.progress().request, { thinking: "enabled", effort: "other", maxOutput: 16 });
   assert.equal(gate.progress().stream, undefined);
   const response = await gate.forward("pi-chat-completions", { body: JSON.stringify({ ...body, model: "mapped" }) }, signal);
-  assert.match(await consume(response), /private visible/);
+  const iterator = response.body[Symbol.asyncIterator]();
+  try {
+    assert.match((await iterator.next()).value.toString(), /private visible/);
+    assert.equal(gate.progress().bodyObserved, true);
+    assert.equal(gate.progress().completed, false);
+    assert.deepEqual(gate.progress().stream, {
+      visible: true, reasoning: true, tool: false, emptyDelta: false, usage: false, finish: "absent",
+    });
+    while (!(await iterator.next()).done) {}
+  } finally {
+    await iterator.return();
+  }
   assert.deepEqual(gate.progress().stream, {
     visible: true, reasoning: true, tool: true, emptyDelta: true, usage: true, finish: "other",
   });
