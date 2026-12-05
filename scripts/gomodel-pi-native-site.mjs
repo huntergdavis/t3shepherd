@@ -128,6 +128,7 @@ export async function stoppedDirect(phase, {
   report();
   // Background sampling neither gates marker proof nor extends its wait.
   let polling = true, samplePending = false, nextSample = 0, sampledProjection = false, sampledLater = false;
+  const advisory = new AbortController();
   const laterSampleAt = performance.now() + 25_000;
   const registration = join(userdata, "rollback-registered.json");
   const observer = join(profile, phase + "-observer.json");
@@ -135,7 +136,7 @@ export async function stoppedDirect(phase, {
     const now = performance.now();
     if (!sampledLater && now >= laterSampleAt) {
       sampledLater = true;
-      void projection(direct).then(({ runs }) => {
+      void projection(direct, advisory.signal).then(({ runs }) => {
         if (!polling || !Array.isArray(runs)) return;
         diagnostics.laterRunCount = runs.length === 0 ? "none" : runs.length === 1 ? "one" : "multiple";
         diagnostics.laterRunStatus = runs.length === 1 ? runs[0]?.status : undefined;
@@ -147,7 +148,7 @@ export async function stoppedDirect(phase, {
     nextSample = now + 500;
     if (!sampledProjection) {
       sampledProjection = true;
-      void projection(direct).then(({ runs }) => {
+      void projection(direct, advisory.signal).then(({ runs }) => {
         if (!polling) return;
         recordProjection(runs);
         report();
@@ -195,6 +196,7 @@ export async function stoppedDirect(phase, {
     throw error;
   } finally {
     polling = false;
+    advisory.abort();
   }
 
   checkpoint("marker-validation");
@@ -273,7 +275,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       runtimeMode: "approval-required", interactionMode: "default", workspaceStrategy: { type: "root" } });
   }
 
-  const projection = server => server.rpc("orchestration.getThreadProjection", { threadId: lane.thread });
+  const projection = (server, signal) => server.rpc("orchestration.getThreadProjection", { threadId: lane.thread }, undefined, signal);
   const turn = (server, text) => server.rpc("orchestration.dispatchCommand", {
     type: "message.dispatch", commandId: randomUUID(), threadId: lane.thread, messageId: randomUUID(), text,
     attachments: [], createdBy: "user", creationSource: "server", freshContext: true,

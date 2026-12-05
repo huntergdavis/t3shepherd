@@ -25,7 +25,7 @@ async function freePort() {
   return port;
 }
 
-function rpcClient(ws) {
+export function rpcClient(ws) {
   const pending = new Map();
   let sequence = 0;
   ws.addEventListener("message", ({ data }) => {
@@ -38,16 +38,20 @@ function rpcClient(ws) {
       else reply.reject(new Error("Native T3 RPC failed: " + reply.method));
     }
   });
-  return async (method, payload, timeout = 40_000) => {
+  return async (method, payload, timeout = 40_000, signal) => {
     const id = String(++sequence);
-    let deadline;
+    let deadline, abort;
     try {
+      signal?.throwIfAborted();
       return await new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject, method });
         deadline = setTimeout(() => reject(new Error("Native T3 RPC timed out: " + method)), timeout);
+        abort = () => reject(signal.reason);
+        signal?.addEventListener("abort", abort, { once: true });
         ws.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
       });
     } finally {
+      if (abort) signal?.removeEventListener("abort", abort);
       clearTimeout(deadline);
       pending.delete(id);
     }
