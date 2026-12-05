@@ -77,6 +77,17 @@ async function fixture(t, ip, name = "fixture-upstream.invalid", captureHeaders 
       res.end(scenario === "pi-trailing" ? "data: {}\n\n" : undefined);
       return;
     }
+    if (scenario === "pi-shapes") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const value of [
+        { choices: [{ delta: { content: "private visible", reasoning_content: "private reasoning" } }] },
+        { choices: [{ delta: { tool_calls: [{ id: "private tool" }] } }] },
+        { choices: [{ delta: {}, finish_reason: "private finish" }] },
+        { usage: { total_tokens: 10 } },
+      ]) res.write("data: " + JSON.stringify(value) + "\n\n");
+      res.end("data: [DONE]\n\n");
+      return;
+    }
     if (scenario === "pi-malformed-type") {
       res.writeHead(200, { "Content-Type": "application/private; invalid=" }).end(credential);
       return;
@@ -484,6 +495,39 @@ test("Pi egress binds the admitted session and refuses caller headers", async t 
   assert.ok(!JSON.stringify(gate.upstream()).includes(sessionId));
 });
 
+test("Pi upstream observations separate admitted request settings from validated stream shapes", async t => {
+  const { cert, port } = await fixture(t, "127.0.0.1");
+  const open = createFixturePiStageEgress({ ca: cert, port, credential }, "mapped");
+  const signal = AbortSignal.timeout(5000);
+  const gate = createPiStageRelay({ plan: { lane: { model: "approved", mappedModel: "mapped" },
+    budget: { uploadBytes: 1024, totalTokens: 2048, outputTokens: 16 } }, signal, open });
+  t.after(() => gate.close());
+  const body = { model: "approved", messages: [], stream: true, max_tokens: 8, scenario: "pi-shapes",
+    thinking: { type: "enabled" }, reasoning_effort: "private setting" };
+  assert.equal(gate.progress().request, undefined);
+  gate.grant(JSON.stringify(body), permit);
+  assert.deepEqual(gate.progress().request, { thinking: "enabled", effort: "other", maxOutput: 16 });
+  assert.equal(gate.progress().stream, undefined);
+  const response = await gate.forward("pi-chat-completions", { body: JSON.stringify({ ...body, model: "mapped" }) }, signal);
+  const iterator = response.body[Symbol.asyncIterator]();
+  try {
+    assert.match((await iterator.next()).value.toString(), /private visible/);
+    assert.equal(gate.progress().bodyObserved, true);
+    assert.equal(gate.progress().completed, false);
+    assert.deepEqual(gate.progress().stream, {
+      visible: true, reasoning: true, tool: false, emptyDelta: false, usage: false, finish: "absent",
+    });
+    while (!(await iterator.next()).done) {}
+  } finally {
+    await iterator.return();
+  }
+  assert.deepEqual(gate.progress().stream, {
+    visible: true, reasoning: true, tool: true, emptyDelta: true, usage: true, finish: "other",
+  });
+  assert.doesNotMatch(JSON.stringify(gate.progress()), /private|mapped|approved/);
+  await assert.rejects(gate.forward("pi-chat-completions", { body: JSON.stringify({ ...body, model: "mapped" }) }, signal));
+});
+
 test("Pi reports bounded upstream diagnostics from one synthetic attempt", async t => {
   const { cert, port, calls } = await fixture(t, "127.0.0.1");
   const open = createFixturePiStageEgress({ ca: cert, port, credential, idleMs: 250 }, "mapped");
@@ -576,6 +620,7 @@ test("Pi reports payload refusal and pre-transport cancellation without dialing 
         assert.deepEqual(gate.progress(), {
           granted: true, forwardReceived: true, attempted: true, egressEntered: true,
           transportStarted: false, tlsConnected: false, streamOpened: false, bodyObserved: false, completed: false,
+          request: { thinking: "absent", effort: "absent", maxOutput: 16 },
         });
         await assert.rejects(gate.forward("pi-chat-completions", input, AbortSignal.timeout(5000)));
         assert.equal(gate.evidence().attempts, 1);

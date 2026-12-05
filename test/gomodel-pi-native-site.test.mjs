@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import observePi from "./fixtures/gomodel-pi-replay-observer.mjs";
 import { publish } from "./fixtures/gomodel-pi-cold-start-extension.mjs";
 import { observePiUsageRows, readPiTurnReceipt, removePiSessionFiles, scopedPiSession } from "../scripts/gomodel-pi-native-site.mjs";
 
@@ -84,4 +85,25 @@ test("a terminal projection can precede receipt publication without implying inv
   await writeFile(completion, JSON.stringify({ request: "synthetic" }));
   assert.deepEqual(await readPiTurnReceipt(completion, mark), { request: "synthetic" });
   assert.deepEqual(states, ["missing", "invalid-json", "read"]);
+});
+
+test("native observer reports refusal without writing a completion", async t => {
+  const profile = await mkdtemp(join(tmpdir(), "pi-observer-"));
+  const original = process.env.PI_CODING_AGENT_DIR;
+  t.after(async () => {
+    if (original === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = original;
+    await rm(profile, { recursive: true, force: true });
+  });
+  process.env.PI_CODING_AGENT_DIR = profile;
+  const handlers = {};
+  observePi({ on(name, handler) { handlers[name] = handler; } });
+  const decision = () => readFile(join(profile, "terminal-observer.json"), "utf8").then(JSON.parse);
+  const message = { role: "assistant", provider: "gomodel", content: [{ type: "thinking", thinking: "private reasoning" }] };
+  await assert.rejects(decision(), { code: "ENOENT" });
+  await handlers.message_end({ message: { ...message, stopReason: "length" } });
+  assert.equal(await decision(), "non-stop");
+  await assert.rejects(handlers.message_end({ message: { ...message, stopReason: "stop" } }), /recorded text/);
+  assert.equal(await decision(), "no-text-delta");
+  assert.deepEqual(await readdir(profile), ["terminal-observer.json"]);
 });

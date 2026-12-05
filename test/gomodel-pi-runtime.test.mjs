@@ -123,7 +123,8 @@ test("isolated Pi worker pulls one granted stream and seals before rollback", na
     assert.equal(attempts, 1);
     assert.deepEqual(await runtime.progress(), {
       site: { bridgeRequests: 2 },
-      relay: { granted: true, forwardReceived: true, attempted: true, egressEntered: true, transportStarted: true, tlsConnected: true, streamOpened: true, bodyObserved: true, completed: true },
+      relay: { granted: true, forwardReceived: true, attempted: true, egressEntered: true, transportStarted: true, tlsConnected: true, streamOpened: true, bodyObserved: true, completed: true,
+        request: { thinking: "absent", effort: "absent", maxOutput: 16 } },
     });
   } finally {
     assert.equal(await runtime.close(), true);

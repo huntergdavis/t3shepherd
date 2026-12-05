@@ -6,6 +6,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createPiStreamObservation } from "../lib/gomodel-pi-stream-observation.mjs";
 import { until } from "./gomodel-pi-native-t3.mjs";
 
 const chat = "/v1/chat/completions";
@@ -21,6 +22,7 @@ export function observePiGatewaySse() {
   const decode = new TextDecoder("utf-8", { fatal: true });
   let used = 0, lineStart = 0, total = 0, completionId, tokens;
   let text = false, doneFrames = 0;
+  const stream = createPiStreamObservation();
 
   function observeFrame() {
     const data = decode.decode(frame.subarray(0, used)).split(/\r?\n/)
@@ -29,6 +31,7 @@ export function observePiGatewaySse() {
     if (doneFrames) throw refuse("data-after-done");
     if (data === "[DONE]") { doneFrames++; return; }
     const value = JSON.parse(data);
+    stream.record(value);
     if (typeof value.id === "string") {
       if (!value.id.length || value.id.length > 512 || (completionId && value.id !== completionId)) throw refuse("completion-id");
       completionId = value.id;
@@ -42,6 +45,7 @@ export function observePiGatewaySse() {
   }
 
   return {
+    progress: stream.snapshot,
     write(chunk) {
       total += chunk.length;
       if (total > maxStreamBytes) throw refuse("stream-limit");
@@ -74,10 +78,13 @@ export function watchPiGatewayResponse(response) {
   let observer = observePiGatewaySse();
   let rejected;
   response.on("data", chunk => {
-    try { observer?.write(chunk); }
+    if (!observer) return;
+    try { observer.write(chunk); }
     catch (error) {
       rejected = error.reason ?? "invalid-frame";
-      observer = undefined;
+    } finally {
+      captured.stream = observer.progress();
+      if (rejected) observer = undefined;
     }
   });
   response.once("end", () => {
@@ -188,10 +195,10 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
       origin, key: receipt.value, pid: child.pid, stop,
       traffic: () => packets,
       progress: () => ({ gatewayStatus: observation?.status, gatewayCleanEof: observation?.cleanEof,
-        gatewayObservation: observation?.duplicate ? "duplicate-response" : observation?.state }),
+        gatewayObservation: observation?.duplicate ? "duplicate-response" : observation?.state, gatewayStream: observation?.stream }),
       wire() {
         if (!observation?.cleanEof || observation.duplicate) throw refuse();
-        const { state, ...wire } = observation;
+        const { state, stream, ...wire } = observation;
         return { ...wire, alias: lane.model, textBeforeCompletion: true, catalogCalls: 0, upstreamAttempts: 1 };
       },
       rows() {

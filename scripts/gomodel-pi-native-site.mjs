@@ -5,6 +5,7 @@ import { constants } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
+import { piObserverDecision } from "../lib/gomodel-pi-diagnostics.mjs";
 import { isPiSessionId } from "../lib/gomodel-egress-relay.mjs";
 import { verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
 import { planPilotPiLaunch } from "./gomodel-provider-config.mjs";
@@ -239,8 +240,10 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       readyPublished: false, nativeTerminal: "not-observed",
       completionRead: false, firstDeltaRead: false, usageRowObserved: false,
     };
-    progress = () => ({
+    progress = async () => ({
       ...milestones,
+      observerDecision: piObserverDecision(await readStableJson(join(stagedProfile, "terminal-observer.json"),
+        { maxBytes: 256n, privateFile: true }).catch(() => undefined)),
       shimRequests: shimTraffic - beforeRouted.shim,
       gatewayIngressEvents: gateway.traffic() - beforeRouted.gateway,
       bridgeRequests: bridge.requests() - beforeRouted.bridge,
@@ -265,7 +268,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     await closeAdmission();
     await until(() => observePiUsageRows(gateway.rows(), milestones), "GoModel flushed usage row");
 
-    const routed = progress();
+    const routed = await progress();
     progress = () => routed;
     await mark("wrong-lane control");
     registry.prepare("DELETE FROM bindings").run();

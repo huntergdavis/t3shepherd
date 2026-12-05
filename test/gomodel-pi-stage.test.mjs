@@ -119,17 +119,21 @@ test("routed progress distinguishes zero traffic from unavailable observations b
   const stage = await fixture(t, undefined, undefined, async () => ({
     site: { readyPublished: true, shimRequests: 0, bridgeRequests: -1, gatewayIngressEvents: 999,
       nativeTerminal: "not-observed", gatewayStatus: 600, extra: "private response",
-      gatewayObservation: "missing-usage", completionReceipt: "missing", firstDeltaReceipt: "private error" },
+      gatewayObservation: "missing-usage", completionReceipt: "missing", firstDeltaReceipt: "private error",
+      gatewayStream: { visible: false, reasoning: true, tool: false, emptyDelta: false, usage: false, finish: "private finish" },
+      observerDecision: "no-text-delta" },
     relay: { granted: false, forwardReceived: false, attempted: false, streamOpened: false, bodyObserved: false, completed: false },
   }));
   const receipt = await stage.run();
   assert.deepEqual(receipt.diagnostic.routedProgress, {
     site: { readyPublished: true, shimRequests: 0, gatewayIngressEvents: 255, gatewayStatus: null,
-      gatewayCleanEof: null, gatewayObservation: "missing-usage", bridgeRequests: null, nativeTerminal: "not-observed",
+      gatewayCleanEof: null, gatewayObservation: "missing-usage",
+      gatewayStream: { visible: false, reasoning: true, tool: false, emptyDelta: false, usage: false, finish: null },
+      observerDecision: "no-text-delta", bridgeRequests: null, nativeTerminal: "not-observed",
       completionRead: null, firstDeltaRead: null, completionReceipt: "missing", firstDeltaReceipt: null,
       receiptJoin: null, usageRowObserved: null },
     relay: { granted: false, forwardReceived: false, attempted: false, egressEntered: null,
-      transportStarted: null, tlsConnected: null, streamOpened: false, bodyObserved: false, completed: false },
+      transportStarted: null, tlsConnected: null, streamOpened: false, bodyObserved: false, completed: false, stream: null, request: null },
   });
   assert.doesNotMatch(JSON.stringify(receipt), /private|synthetic exercise failure/);
   assert.equal(receipt.cleanup, true);
