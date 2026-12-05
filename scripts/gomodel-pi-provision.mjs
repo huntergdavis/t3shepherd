@@ -79,6 +79,8 @@ async function provisionProfiles({ stock, direct, stagedModel, project, role, pa
     .replace("process.env.PI_FIXTURE_PENDING_BASE", '"http://127.0.0.1:1/pending/v1"')
     // The loopback URL would otherwise select Pi's generic OpenAI defaults.
     // Keep the stock OpenCode Go wire schema while applying the approved cap.
+    // Leave room for the prompt and stock Pi's 4096-token context reserve.
+    .replace("contextWindow: 8192,", "contextWindow: 16384,")
     .replace("maxTokens: 256,", `maxTokens: ${outputTokens}, compat: {
         supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: true,
         maxTokensField: "max_tokens",
@@ -169,7 +171,7 @@ async function provision(root, spec) {
     await save(baseline, direct);
     await save(configuration, { gatewayPort: spec.gatewayPort, prompt: spec.prompt, directPrompt: spec.directPrompt,
       directSelection: spec.directSelection });
-    const budget = { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 512, totalTokens: 262144 };
+    const budget = { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 4096, totalTokens: 262144 };
     await provisionProfiles({ stock, direct: spec.directProfile, stagedModel: spec.model,
       project: spec.project, role: spec.role, packageRoot, outputTokens: budget.outputTokens });
     const environment = await seedEnvironment({ stock, t3: artifacts.t3, node: artifacts.node, seed, seedProject });

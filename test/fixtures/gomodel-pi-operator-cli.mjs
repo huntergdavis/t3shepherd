@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -78,9 +79,11 @@ try {
       assert.equal(body.model, piOpencodeModel);
       assert.equal(body.stream, true);
       assert.deepEqual(body.stream_options, { include_usage: true });
-      assert.equal(body.max_tokens, 512);
+      assert.equal(body.max_tokens, 4096);
       assert.equal(body.max_tokens, plan.budget.outputTokens);
       assert.equal(Object.hasOwn(body, "max_completion_tokens"), false);
+      assert.equal(Object.hasOwn(body, "thinking"), false);
+      assert.equal(Object.hasOwn(body, "reasoning_effort"), false);
       assert.equal(Object.hasOwn(body, "store"), false);
       assert.equal(body.messages.some(message => message.role === "developer"), false);
       const id = "chatcmpl-pi-operator-synthetic";
@@ -95,14 +98,15 @@ try {
         return current && JSON.parse(current);
       }, "stock Pi text before provider tail", 12000);
       assert.equal(first.completionId, id);
-      res.end(frame({}, "stop") + frame({}, null, { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 }) + "data: [DONE]\n\n");
+      res.end(frame({}, "stop") + frame({}, null, { prompt_tokens: 7, completion_tokens: 513, total_tokens: 520 }) + "data: [DONE]\n\n");
     })().catch(error => { failures.push(error); res.destroy(); });
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   await write(join(run, "credential-synthetic"), credential);
-  await json(join(root, "approval-synthetic.json"), { decision: "approved", purpose: "pi-stage", id: prepared.id,
-    epoch: prepared.epoch, planSha256: prepared.planSha256, custody: prepared.custody, run: prepared.run });
+  const approvalPath = join(root, "approval-synthetic.json");
+  const approval = { decision: "approved", purpose: "pi-stage", id: prepared.id,
+    epoch: prepared.epoch, planSha256: prepared.planSha256, custody: prepared.custody, run: prepared.run };
   async function request() {
     const child = spawn(process.execPath, ["--import", join(fixture, "gomodel-pi-operator-cli-hook.mjs"),
       join(checkout, "scripts/gomodel-pi-stage.mjs"), "--approved-stage", root, "synthetic", "synthetic", "47316175469"], {
@@ -115,12 +119,22 @@ try {
     const [code] = await closed;
     return { code, receipt: JSON.parse(output) };
   }
+  const legacyPlan = { ...plan, budget: { ...plan.budget, outputTokens: 512 } };
+  const legacyDigest = createHash("sha256").update(JSON.stringify(legacyPlan)).digest("hex");
+  await json(approvalPath, { ...approval, planSha256: legacyDigest });
+  const legacy = await request();
+  assert.deepEqual(legacy, { code: 1, receipt: { event: "pi-stage", result: "refused" } });
+  assert.deepEqual(calls, []);
+  assert.equal((await readdir(root)).some(name => name.startsWith("spent-")), false);
+  console.log(JSON.stringify({ legacyApproval: legacy.receipt.result, calls, spendMarkers: [] }));
+  await writeFile(approvalPath, JSON.stringify(approval));
   const qualified = await request();
   console.log(JSON.stringify({ revision, tree, adapterSha256: plan.adapterSha256, scratch, qualified, calls }));
   assert.deepEqual(failures, []);
   assert.equal(qualified.code, 0);
   assert.equal(qualified.receipt.result, "qualified");
   assert.equal(qualified.receipt.cleanup, true);
+  assert.deepEqual(qualified.receipt.qualification.usage, [7, 513, 520]);
   assert.match(qualified.receipt.qualification.stoppedSettingsSha256.bypass, /^[a-f0-9]{64}$/);
   assert.equal(qualified.receipt.qualification.stoppedSettingsSha256.restore, qualified.receipt.qualification.stoppedSettingsSha256.bypass);
   const repeat = await request();
