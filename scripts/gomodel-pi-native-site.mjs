@@ -296,13 +296,21 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const traffic = () => [bridge.requests(), gateway.traffic(), shimTraffic];
 
     async function stoppedDirect(phase) {
+      // Checkpoints are best-effort and never gate the proof on an IPC reply.
+      const checkpoint = value => {
+        const report = async () => reportSubstage(phase + ":" + value);
+        void report().catch(() => {});
+      };
+      checkpoint("profile-settings");
       const before = traffic();
       const profile = savedEnv.PI_CODING_AGENT_DIR;
       if (phase === "bypass") await cp(directTemplate, profile, { recursive: true, force: false, errorOnExist: true });
       const bypass = phase === "bypass";
       const prepared = bypass ? launchPlan.prepareBypass(staged, { ...savedEnv, T3SHEPHERD_BYPASS_GOMODEL: "1" }) :
         { settings: launchPlan.restore(staged), env: savedEnv, modelSelection: directSelection };
+      checkpoint("native-discovery-session");
       const direct = await start(join(work, phase), prepared.settings, prepared.env);
+      checkpoint("project-thread-dispatch");
       const evidence = join(profile, "direct-launch.json");
       const probe = "Pilot Pi rollback probe " + randomUUID() + "\n" + config.directPrompt;
       await rm(evidence, { force: true });
@@ -311,12 +319,14 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
         stateDbPath: join(work, phase, "userdata/statev2.sqlite"), probe });
       await launch(direct, prepared.modelSelection);
       await turn(direct, probe);
+      checkpoint("marker-wait");
       const observed = await until(() => {
         signal.throwIfAborted();
         return read(evidence).catch(error => {
           if (error.code !== "ENOENT") throw error;
         });
       }, "saved direct profile launch");
+      checkpoint("marker-validation");
       const { runs } = await projection(direct);
       requireSite(runs.length === 1 && runs[0].id === observed.runId &&
         exact(runs[0].modelSelection, directSelection) &&
@@ -324,10 +334,13 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
         observed.profile === profile && observed.cli === plan.artifacts.pi && observed.bypass === bypass &&
         observed.ingressAbsent === true && observed.threadId === lane.thread && observed.model === directSelection.model &&
         Number.isSafeInteger(observed.pid) && observed.pid > 0 && observed.pid !== direct.pid);
+      checkpoint("process-stop");
       await direct.stop();
       requireSite(await closedProcess(direct.pid) && await closedProcess(observed.pid));
+      checkpoint("stopped-settings");
       const stoppedSettings = await readStableJson(direct.file);
       verifyStoppedPiSettings(baseline, stoppedSettings);
+      checkpoint("traffic-fence");
       requireSite(exact(traffic(), before));
       return { launchVerified: true, stopped: true, shimAdded: 0, gatewayPacketsAdded: 0, ingressAbsent: true, stoppedSettings };
     }

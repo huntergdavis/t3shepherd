@@ -9,7 +9,7 @@ const namespaceTest = { timeout: 35_000, skip: process.env.T3SHEPHERD_PI_WORKER_
 test("isolated Pi worker cannot open provider IPC before native admission", namespaceTest, async () => {
   const bytes = Buffer.from(`
     import assert from "node:assert/strict";
-    export default async function ({ plan, signal, admit, closeAdmission, forward }) {
+    export default async function ({ plan, signal, admit, closeAdmission, forward, reportSubstage }) {
       assert.ok(Object.keys(process.env).every(key => ["LANG", "PATH", "PWD"].includes(key)));
       return {
         async exercise() {
@@ -18,6 +18,7 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
           assert.equal(await closeAdmission(), true);
           assert.equal(await admit(Buffer.from('{}'), () => ({ ready: true }), signal), false);
           await assert.rejects(forward('{"model":"mapped","stream":true}', signal));
+          void reportSubstage("bypass:marker-wait");
           return {};
         },
         async close() { return signal.aborted; },
@@ -47,7 +48,7 @@ test("isolated Pi worker cannot open provider IPC before native admission", name
     assert.equal(checks, 1);
     assert.equal(attempts, 0);
     assert.equal(sealed, true);
-    assert.deepEqual(substages, ["worker-bind"]);
+    assert.deepEqual(substages, ["worker-bind", "bypass:marker-wait"]);
     assert.equal(runtime.upstream().attempted, false);
     assert.deepEqual(await runtime.progress(), {
       site: null,
