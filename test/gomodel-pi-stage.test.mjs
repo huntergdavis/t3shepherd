@@ -8,7 +8,7 @@ import { runPiStage, verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs
 
 const sha = data => createHash("sha256").update(data).digest("hex");
 
-async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false }), routedProgress, exerciseOverride) {
+async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false }), routedProgress, exerciseOverride, closeOverride) {
   const root = await mkdtemp(join(tmpdir(), "pi-approved-stage-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -71,7 +71,7 @@ async function fixture(t, edit = () => {}, upstream = () => ({ attempted: false 
         },
         upstream,
         progress: routedProgress && (() => routedProgress({ admit, plan, stops })),
-        async close() { stops++; return true; },
+        async close() { stops++; closeOverride?.(reportSubstage); return true; },
       };
     },
   });
@@ -115,6 +115,25 @@ test("incomplete Pi receipts whitelist upstream fields and omit error details", 
   assert.equal(receipt.cleanup, true);
   await assert.rejects(stage.run(), { code: "EEXIST" });
 });
+
+for (const [phase, checkpoint] of [["bypass", "marker-wait"], ["restore", "stopped-settings"]]) {
+  test(`incomplete ${phase} receipt retains its sanitized checkpoint before cleanup`, async t => {
+    const stage = await fixture(t, undefined, undefined, undefined, report => {
+      report("bypass:traffic-fence");
+      report(phase + ":" + checkpoint);
+      report(phase + ":/private/path");
+      throw new Error("private model and settings");
+    }, report => report("restore:traffic-fence"));
+    const receipt = await stage.run();
+    assert.equal(receipt.result, "incomplete");
+    assert.equal(receipt.cleanup, true);
+    assert.equal(receipt.diagnostic.substage, phase);
+    assert.equal(receipt.diagnostic.directCheckpoint, checkpoint);
+    assert.doesNotMatch(JSON.stringify(receipt), /private/);
+    assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
+    await assert.rejects(stage.run(), { code: "EEXIST" });
+  });
+}
 
 test("routed progress distinguishes zero traffic from unavailable observations before cleanup", async t => {
   const stage = await fixture(t, undefined, undefined, async () => ({
