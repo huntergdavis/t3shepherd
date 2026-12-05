@@ -1,5 +1,6 @@
 import { compactDeskStatus, nextProviderReset } from "./compact-provider-usage.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
+import { mountProjectReport, projectReportKey } from "./reports.js";
 import { mountRoiPanel } from "./roi-panel.js";
 import { installDeskResize } from "./desk-resize.js";
 import { describeHostMonitor } from "./host-monitor.js";
@@ -2863,6 +2864,7 @@ function projects(selected, target = content) {
     const agents = accordion(p.id + ":agents", "Agents", true);
     const disk = accordion(p.id + ":disk", "Disk", true);
     const backlog = accordion(p.id + ":backlog", "Backlog", true);
+    const reports = accordion(p.id + ":reports", "Reports");
     project.append(agents, disk, backlog);
     const usage = tag("p", workspaceUsageLabel(p.workspaceUsage), "muted");
     const diskPath = tag("p"), diskFree = tag("p", "", "meta");
@@ -2893,6 +2895,15 @@ function projects(selected, target = content) {
     let controller, loading;
     const projectVisible = () => visible() && project.open && target.contains(project);
     const backlogVisible = () => projectVisible() && backlog.open;
+    const report = mountProjectReport(reports, {
+      enabled: () => {
+        const key = projectReportKey(p);
+        if (key && !reports.parentNode) project.append(reports);
+        if (!key && reports.parentNode) reports.remove();
+        return key;
+      },
+      visible: projectVisible, environmentId,
+    });
     function suspend() {
       controller?.abort();
       controller = null;
@@ -2903,7 +2914,7 @@ function projects(selected, target = content) {
       controller = new AbortController();
       return loading = loadWork(controller.signal);
     }
-    project.addEventListener("toggle", loadProject);
+    project.addEventListener("toggle", () => { void loadProject(); void report.sync(); });
     backlog.addEventListener("toggle", loadProject);
     const threadSummary = tag("p", "", "meta"), missingRoles = tag("div"), missingRoleNodes = new Map();
     const threadRows = tag("div"), threadNodes = new Map();
@@ -3107,8 +3118,9 @@ function projects(selected, target = content) {
       return Promise.all([workRead, totalsRead]);
     }
     loadProject();
+    void report.sync();
     return {
-      project, suspend, updateDisk,
+      project, suspend() { suspend(); report.suspend(); }, updateDisk,
       update(next) {
         const repositoryChanged = p.backlogRepository !== next.backlogRepository;
         p = next;
@@ -3123,9 +3135,11 @@ function projects(selected, target = content) {
         if (summary.textContent !== p.title) summary.textContent = p.title;
         updateDisk();
         updateRepositoryLinks();
+        void report.sync();
         renderAgents();
       },
       async reload(signal) {
+        if (!signal.aborted) void report.sync();
         if (!backlogVisible() || signal.aborted) return;
         if (!controller) return loadProject();
         await loading;
@@ -3134,6 +3148,7 @@ function projects(selected, target = content) {
       },
       dispose() {
         suspend();
+        report.suspend();
         usageNodes.get(usageRoot)?.delete(usage);
         legacyAgentRenderers.delete(renderAgents);
         project.remove();

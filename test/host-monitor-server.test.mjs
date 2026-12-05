@@ -72,15 +72,18 @@ test("the owner Host panel read carries the monitor with source and sample time,
   const git = (...args) => execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
   git("init", "-q");
   const manifest = "docs/re/progress.json";
+  const ledger = "docs/re/strict_full_c_addresses.csv";
   await mkdir(path.join(dir, "docs", "re"), { recursive: true });
   const setProgress = (merged, total = 813) => writeFile(path.join(dir, manifest),
     JSON.stringify({ merged_c_callables: merged, locked_denominator: total }));
+  const setLedger = (rows) => writeFile(path.join(dir, ledger), "id,evidence_doc\n" + rows.join("\n") + "\n");
   const publish = () => {
-    git("add", manifest);
+    git("add", manifest, ledger);
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Progress fixture");
     git("update-ref", "refs/remotes/origin/main", "HEAD");
   };
   await setProgress(381);
+  await setLedger(["OVL_0086_1100,docs/re/fixture.md", "OVL_001C_00F4,docs/re/fixture.md"]);
   publish();
   await setProgress(900); // Uncommitted workspace contents must never be read.
   const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir, DESK_POOLRAD_REPO: dir, T3_URL: "http://127.0.0.1:" + upstream.address().port }, stdio: "ignore" });
@@ -91,6 +94,18 @@ test("the owner Host panel read carries the monitor with source and sample time,
     const read = (cookie) => fetch(origin + "/desk/api/status?panel=host", { headers: cookie ? { cookie } : {} });
     assert.equal((await read()).status, 401);
     assert.equal((await read("reader")).status, 403);
+    const report = (cookie) => fetch(origin + "/desk/api/reports/poolrad-decomp", {
+      headers: cookie ? { cookie } : {},
+    });
+    assert.equal((await fetch(origin + "/desk/reports.js")).status, 200);
+    assert.equal((await report()).status, 401);
+    assert.equal((await report("reader")).status, 403);
+    const snapshot = await (await report("paired")).json();
+    assert.equal(snapshot.environmentId, "env-A");
+    assert.equal(snapshot.report.total, 813);
+    assert.deepEqual(snapshot.report.panels.map(panel => panel.count), [381, 2]);
+    assert.deepEqual(snapshot.report.panels[1].groups.map(group => group.ids), [["OVL_001C_00F4"], ["OVL_0086_1100"]]);
+    assert.deepEqual(await (await report("paired")).json(), snapshot);
     const first = await (await read("paired")).json();
     assert.equal(first.poolradPercent, 381 * 100 / 813);
     await setProgress(382);
@@ -120,6 +135,9 @@ test("the owner Host panel read carries the monitor with source and sample time,
     await writeFile(path.join(dir, manifest), escapedManifest);
     publish();
     assert.equal((await (await read("paired")).json()).poolradPercent, 382 * 100 / 813);
+    await setLedger(["OVL_0086_1100,docs/re/fixture.md", "OVL_0086_1100,docs/re/fixture.md"]);
+    publish();
+    assert.equal((await (await report("paired")).json()).report, null);
     git("update-ref", "-d", "refs/remotes/origin/main");
     const unavailable = await read("paired");
     assert.equal(unavailable.status, 200);

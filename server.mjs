@@ -14,6 +14,7 @@ import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
+import { readPoolradReport } from "./scripts/reports.mjs";
 import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
 import { createGoModelRoi, roiDays } from "./lib/gomodel-roi.mjs";
 
@@ -96,7 +97,7 @@ const rememberProject = db.prepare(
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "roi-panel.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "roi-panel.js", "reports.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
@@ -305,18 +306,28 @@ async function api(req, res, route) {
   const balanceRead = route === "codex-credit-balance" && req.method === "GET";
   const geminiRead = route === "gemini-status" && req.method === "GET";
   const roiRead = route === "roi" && req.method === "GET";
+  const projectReportsRead = route === "reports/poolrad-decomp" && req.method === "GET";
   const projectDiskRead = route === "status" && req.method === "GET" &&
     new URL(req.url, "http://desk").searchParams.get("panel") === "project-disk";
   const playRead = route === "play/save" || route.startsWith("play/runtime/");
   if (playRead && playEnvironment) await playScope(playEnvironment);
   // Account reads bind the environment before authenticating, so the owner verdict is for it.
-  const readEnvironment = balanceRead || geminiRead || roiRead || projectDiskRead
+  const readEnvironment = balanceRead || geminiRead || roiRead || projectDiskRead || projectReportsRead
     ? (await descriptor()).environmentId : undefined;
   const session = await deskSession(sessionHeaders);
   if (!session.authenticated && route === "bootstrap")
     return json(res, { paired: false });
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   requireDeskOwner(session);
+  if (projectReportsRead) {
+    if ((await descriptor()).environmentId !== readEnvironment)
+      fail(503, "T3 environment changed before the report read. Retry.");
+    const report = await readPoolradReport(process.env.DESK_POOLRAD_REPO);
+    if ((await descriptor()).environmentId !== readEnvironment)
+      fail(503, "T3 environment changed during the report read. Retry.");
+    res.setHeader("cache-control", "no-store");
+    return json(res, { environmentId: readEnvironment, report });
+  }
   if (projectDiskRead) {
     if ((await descriptor()).environmentId !== readEnvironment)
       fail(503, "T3 environment changed during the disk read. Retry.");
