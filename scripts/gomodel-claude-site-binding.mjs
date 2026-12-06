@@ -14,14 +14,14 @@ import { isDeepStrictEqual, promisify } from "node:util";
 
 const exec = promisify(execFile);
 const messages = "/v1/messages";
-const messagePath = path => path === messages || path === messages + "?beta=true";
+export const messagePath = path => path === messages || path === messages + "?beta=true";
 const secret = () => randomBytes(32).toString("hex");
 const sha = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const reject = () => new Error("claude_site_refused");
 const bounded = (value, size) => typeof value === "string" && value.length > 0 && value.length <= size;
-const tokenEquals = (value, expected) => typeof value === "string" &&
+export const tokenEquals = (value, expected) => typeof value === "string" &&
   Buffer.byteLength(value) === Buffer.byteLength(expected) && timingSafeEqual(Buffer.from(value), Buffer.from(expected));
-const loopback = server => "http://127.0.0.1:" + server.address().port;
+export const loopback = server => "http://127.0.0.1:" + server.address().port;
 const terminalInterrupt = run => run.completedAt && ["interrupted", "cancelled", "canceled"].includes(run.status);
 const active = run => run.status === "running" && !run.completedAt;
 const shaFile = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -60,7 +60,7 @@ export async function interruptRun(server, threadId, runId) {
   }, { timeout: 9000 });
 }
 
-async function listener(handler) {
+export async function listener(handler) {
   const server = createServer({ headersTimeout: 5000, requestTimeout: 8000 }, (req, res) => {
     void handler(req, res).catch(() => {
       if (res.headersSent) res.destroy();
@@ -72,7 +72,7 @@ async function listener(handler) {
   return server;
 }
 
-async function closeListener(server) {
+export async function closeListener(server) {
   if (!server?.listening) return;
   const closed = once(server, "close");
   server.close();
@@ -190,7 +190,7 @@ async function startT3(plan, config, env, token) {
   }
 }
 
-async function claudeProcess(t3, plan) {
+export async function claudeProcess(t3, plan) {
   const { cwd } = plan.lane;
   const binary = plan.artifacts.claude;
   return until(async () => {
@@ -221,7 +221,7 @@ async function claudeProcess(t3, plan) {
   }, { timeout: 12_000 });
 }
 
-async function readBody(req) {
+export async function readBody(req) {
   requireSite(req.headersDistinct["content-type"]?.length === 1 &&
     req.headers["content-type"].split(";")[0] === "application/json" && !req.headers["content-encoding"]);
   const chunks = [];
@@ -234,7 +234,7 @@ async function readBody(req) {
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
 }
 
-function messageHeaders(req) {
+export function messageHeaders(req) {
   const version = req.headersDistinct["anthropic-version"];
   const beta = req.headersDistinct["anthropic-beta"];
   requireSite(version?.length === 1 && (!beta || beta.length === 1));
@@ -252,7 +252,7 @@ function post(url, headers, body, signal) {
   });
 }
 
-function requestSignal(req, res, stageSignal) {
+export function requestSignal(req, res, stageSignal) {
   const client = new AbortController();
   res.once("close", () => {
     if (!res.writableFinished) client.abort();
@@ -271,7 +271,7 @@ function tokenUsage(usage, next) {
   if (next?.cache_creation) usage.cache_creation = next.cache_creation;
 }
 
-async function* observeSse(source, wire, onStop, model) {
+export async function* observeSse(source, wire, onStop, model) {
   let pending = "";
   let total = 0;
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -316,7 +316,7 @@ async function* observeSse(source, wire, onStop, model) {
   });
 }
 
-function usageRows(path) {
+export function usageRows(path) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     return db.prepare(`SELECT request_id, provider_id, endpoint, provider_name, model, user_path, labels,
@@ -324,7 +324,7 @@ function usageRows(path) {
   } finally { db.close(); }
 }
 
-async function transcriptIdentity(profile, messageId, requestId) {
+export async function transcriptIdentity(profile, messageId, requestId) {
   const root = join(profile, "projects");
   const ids = new Set();
   for (const file of await readdir(root, { recursive: true })) {
@@ -341,7 +341,7 @@ async function transcriptIdentity(profile, messageId, requestId) {
   return JSON.parse([...ids][0]);
 }
 
-async function startGateway(plan, config, bridge, apiKey) {
+export async function startGateway(plan, config, bridge, apiKey) {
   const dir = join(config.tmp, "claude-gateway");
   const db = join(dir, "usage.sqlite");
   const master = secret();
@@ -361,7 +361,7 @@ async function startGateway(plan, config, bridge, apiKey) {
     usage: { enabled: true, flush_interval: 1 },
     storage: { type: "sqlite", sqlite: { path: db } },
     providers: { anthropic: { type: "anthropic", base_url: bridge + "/v1", api_key: apiKey,
-      models: [plan.lane.model, config.site.outsideModel], models_mode: "allowlist" } },
+      models: [plan.lane.model, ...(config.site.outsideModel ? [config.site.outsideModel] : [])], models_mode: "allowlist" } },
   }), { flag: "wx", mode: 0o600 });
   const { child, stop } = managedChild(plan.artifacts.gateway, [], dir,
     { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, GOMODEL_OFFLINE: "true" });

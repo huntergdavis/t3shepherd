@@ -1,0 +1,565 @@
+#!/usr/bin/env node
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import { buildAttributionHeaders, TAGGING_HEADER, USER_PATH_HEADER } from "../lib/gomodel-contract.mjs";
+import { createClaudeStageEgress } from "../lib/gomodel-egress-relay.mjs";
+import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
+import { startQualification } from "./gomodel-qualification-runtime.mjs";
+import { bindPrivateClaude } from "./gomodel-claude-private-binding.mjs";
+import { startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
+import {
+  claudeProcess, closeListener, listener, loopback, messageHeaders, messagePath, observeSse,
+  readBody, requestSignal, startGateway, tokenEquals, transcriptIdentity, usageRows,
+} from "./gomodel-claude-site-binding.mjs";
+
+const model = "claude-sonnet-4-6";
+const selection = { instanceId: "claudeAgent", model };
+const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const release = dirname(dirname(fileURLToPath(import.meta.url)));
+const inside = (path, root) => path === root || path.startsWith(root + "/");
+const unfinished = run => !run.completedAt;
+function requireScope(value, stage) {
+  if (!value) throw new Error("Claude operator refused " + stage);
+}
+
+async function privateBytes(path) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    requireScope(info.isFile() && info.uid === process.getuid() && info.nlink === 1 &&
+      (info.mode & 0o777) === 0o600 && info.size <= 256 * 1024, "private file");
+    return await file.readFile();
+  } finally { await file.close(); }
+}
+
+async function privateDirectory(path) {
+  const info = await lstat(path);
+  requireScope(await realpath(path) === path && info.isDirectory() && info.uid === process.getuid() &&
+    (info.mode & 0o777) === 0o700, "private directory");
+}
+
+async function replaceSettings(path, expected, bytes) {
+  const temporary = path + "." + randomUUID();
+  try {
+    await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+    requireScope((await privateBytes(path)).equals(expected), "changed settings");
+    await rename(temporary, path);
+    requireScope((await privateBytes(path)).equals(bytes), "settings readback");
+  } finally { await rm(temporary, { force: true }); }
+}
+
+async function verifyArtifacts(plan, names = ["t3", "claude", "gateway"]) {
+  for (const name of names) {
+    const path = plan.artifacts[name];
+    requireScope(isAbsolute(path) && path === await realpath(path) &&
+      digest(await readFile(path)) === plan.pins[name], "artifact " + name);
+    await access(path, constants.X_OK);
+  }
+}
+
+async function validatePlan(plan) {
+  const { lane, gatewayPort, maxOutput, inputReserve, maxTokens, expires, starts } = plan;
+  requireScope(isAbsolute(lane.base) && lane.cwd === join(lane.base, "project") &&
+    lane.project === "t3shepherd" && /^[a-z0-9-]+$/.test(lane.role) &&
+    !["shared", "unassigned"].includes(lane.role) &&
+    [lane.threadId, lane.environmentId].every(value => typeof value === "string" && value.length > 0) &&
+    Number.isSafeInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535 &&
+    [maxOutput, inputReserve, maxTokens].every(value => Number.isSafeInteger(value) && value > 0) &&
+    maxOutput + inputReserve <= maxTokens && maxTokens <= 64_000 &&
+    Date.parse(starts) <= Date.now() && Date.now() < Date.parse(expires) &&
+    Date.parse(expires) - Date.parse(starts) <= 3_600_000 &&
+    typeof plan.prompt === "string" && plan.prompt.length > 0 && plan.prompt.length <= 4096,
+  "plan");
+  for (const path of [lane.base, lane.cwd, join(lane.base, "userdata")]) await privateDirectory(path);
+  await verifyArtifacts(plan);
+}
+
+async function noPrivateClaude(cwd, observedPid) {
+  if (observedPid) {
+    const present = await lstat("/proc/" + observedPid).then(() => true, error => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    });
+    requireScope(!present, "Claude child exit");
+  }
+  for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
+    const current = await readlink("/proc/" + pid + "/cwd").catch(error => {
+      if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
+    });
+    requireScope(current !== cwd, "private project process ownership");
+  }
+}
+
+async function serviceHome(proc) {
+  const environment = await readFile(proc + "/environ");
+  const key = Buffer.from("T3CODE_HOME=");
+  try {
+    for (let offset = 0; offset < environment.length;) {
+      const delimiter = environment.indexOf(0, offset);
+      const end = delimiter === -1 ? environment.length : delimiter;
+      if (end > offset + key.length && environment.subarray(offset, offset + key.length).equals(key)) {
+        return environment.toString("utf8", offset + key.length, end);
+      }
+      offset = end + 1;
+    }
+  } finally {
+    environment.fill(0);
+  }
+}
+
+async function requireHostStopped({ lane, artifacts }) {
+  const underState = path => path === lane.base || inside(path, lane.cwd) || inside(path, join(lane.base, "userdata"));
+  for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
+    const proc = "/proc/" + pid;
+    try {
+      const cwd = await readlink(proc + "/cwd");
+      requireScope(!underState(cwd), "host lane process");
+      const executable = (await readlink(proc + "/exe")).replace(/ \(deleted\)$/, "");
+      if (executable !== artifacts.t3 && !["t3", "t3code", "t3code-native"].includes(basename(executable))) continue;
+      const argv = (await readFile(proc + "/cmdline", "utf8")).split("\0");
+      const index = argv.findIndex(arg => arg === "--base-dir" || arg.startsWith("--base-dir="));
+      const base = index >= 0
+        ? (argv[index] === "--base-dir" ? argv[index + 1] : argv[index].slice("--base-dir=".length))
+        : (argv.includes("serve") ? await serviceHome(proc) : undefined);
+      requireScope(!base || resolve(cwd, base) !== lane.base, "host T3 process");
+    } catch (error) {
+      if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
+    }
+  }
+}
+
+function workerMounts(plan, path) {
+  const { lane } = plan;
+  const runtime = ["/usr/bin", "/usr/lib", "/etc/passwd", "/etc/group"];
+  const optional = ["/usr/lib64", "/usr/lib32", "/usr/share/nodejs"];
+  const readonly = [...runtime, join(release, "scripts"), join(release, "lib"), path, join(lane.base, "roles.sqlite")];
+  for (const artifact of [process.execPath, ...["t3", "claude", "gateway"].map(name => plan.artifacts[name])]) {
+    if (![...readonly, ...optional].some(root => inside(artifact, root))) readonly.push(artifact);
+  }
+  const writable = [lane.cwd, join(lane.base, "userdata"), join(lane.base, "claude-operator"), join(lane.base, "claude-routed")];
+  return { visible: [...readonly, ...optional, ...writable],
+    args: ["--unshare-user", "--disable-userns", "--unshare-pid", "--die-with-parent", "--cap-drop", "ALL",
+      "--proc", "/proc", "--dev", "/dev", "--symlink", "usr/bin", "/bin",
+      "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/lib32", "/lib32",
+      ...optional.flatMap(file => ["--ro-bind-try", file, file]),
+      ...writable.flatMap(file => ["--bind", file, file]),
+      ...readonly.flatMap(file => ["--ro-bind", file, file]), "--chdir", "/"],
+  };
+}
+
+function permitsMessages(body, plan) {
+  return body?.model === model && body.stream === true &&
+    Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 && body.max_tokens <= plan.maxOutput &&
+    Buffer.byteLength(JSON.stringify(body)) + 1024 <= plan.inputReserve;
+}
+
+function openOAuthBridge({ key, plan, lifetime, observe, openUpstream, fail }) {
+  let admitted = false;
+  return listener(async (req, res) => {
+    if (!tokenEquals(req.headers["x-api-key"], key)) return res.writeHead(403).end();
+    try {
+      lifetime.throwIfAborted();
+      requireScope(req.method === "POST" && messagePath(req.url) && !admitted, "Messages request");
+      admitted = true;
+      const body = await readBody(req);
+      requireScope(permitsMessages(body, plan), "Messages budget");
+      const run = await observe();
+      requireScope(run, "admitted native run");
+      const headers = messageHeaders(req);
+      const reply = await openUpstream("POST", req.url, {
+        body, version: headers["anthropic-version"], beta: headers["anthropic-beta"],
+      }, requestSignal(req, res, lifetime));
+      const wire = { path: req.url, requestId: reply.requestId, stopEvents: 0, maxOutput: body.max_tokens };
+      const bodyStream = {
+        complete: false,
+        async *[Symbol.asyncIterator]() {
+          yield* reply.body;
+          this.complete = true;
+        },
+      };
+      res.writeHead(200, { "content-type": reply.type, "request-id": reply.requestId });
+      await pipeline(Readable.from(observeSse(bodyStream, wire, async () => {}, model)), res);
+      return observe({ ...run, wire });
+    } catch (error) {
+      fail(error);
+      throw error;
+    }
+  });
+}
+
+async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows, projection, observed, budget, attribution }) {
+  const { run, attempt, wire } = observed;
+  const finished = projection.runs.find(row => row.id === run.id);
+  const attempts = projection.attempts.filter(row => row.runId === run.id);
+  const turns = projection.providerTurns.filter(row => row.runAttemptId === attempt.id);
+  const fresh = rows.filter(row => !beforeRows.has(row.request_id));
+  requireScope(wire.cleanEof && finished?.status === "completed" && finished.completedAt &&
+    attempts.length === 1 && attempts[0].id === attempt.id && attempts[0].completedAt &&
+    turns.length === 1 && fresh.length === 1, "single completed attempt and fresh row");
+  const [row] = fresh;
+  const raw = JSON.parse(row.raw_data);
+  const values = [wire.baseInput, wire.output, wire.create, wire.read];
+  requireScope(values.every(value => value === null || (Number.isSafeInteger(value) && value >= 0)) &&
+    Number.isSafeInteger(wire.baseInput) && Number.isSafeInteger(wire.output) &&
+    wire.output <= wire.maxOutput && wire.maxOutput <= budget.maxOutput && wire.baseInput + (wire.create ?? 0) + (wire.read ?? 0) <= budget.inputReserve &&
+    values.reduce((sum, value) => sum + (value ?? 0), 0) <= budget.maxTokens &&
+    row.provider_id === wire.messageId && row.endpoint === "/p/anthropic/v1/messages" &&
+    row.provider_name === "anthropic" && row.model === model && row.cache_type === null &&
+    row.user_path === attribution[USER_PATH_HEADER] &&
+    isDeepStrictEqual(JSON.parse(row.labels).sort(), attribution[TAGGING_HEADER].split(",").sort()) &&
+    row.input_tokens === wire.baseInput && row.output_tokens === wire.output &&
+    row.total_tokens === wire.baseInput + wire.output &&
+    (raw.cache_creation_input_tokens ?? 0) === (wire.create ?? 0) && (raw.cache_read_input_tokens ?? 0) === (wire.read ?? 0),
+  "usage identity and totals");
+
+  const [sessionId, nativeTurn] = await transcriptIdentity(profile, wire.messageId, wire.requestId);
+  const db = new DatabaseSync(join(base, "userdata/statev2.sqlite"), { readOnly: true });
+  try {
+    const matches = db.prepare(`
+      SELECT json_extract(t.payload_json, '$.nativeTurnRef.nativeId') AS nativeTurn
+      FROM orchestration_v2_projection_turn_items i
+      JOIN orchestration_v2_projection_provider_turns t
+        ON t.provider_turn_id = i.provider_turn_id AND t.thread_id = i.thread_id
+      WHERE i.thread_id = ? AND i.run_id = ? AND t.provider_turn_id = ? AND t.run_attempt_id = ?
+        AND json_extract(i.payload_json, '$.nativeItemRef.nativeId') = ?
+    `).all(threadId, run.id, turns[0].id, attempt.id, wire.messageId + ":text:0");
+    requireScope(matches.length === 1 && matches[0].nativeTurn === nativeTurn, "native transcript join");
+  } finally { db.close(); }
+  return { run: digest(run.id), attempt: digest(attempt.id), session: digest(sessionId),
+    row: digest(row.request_id), input: wire.baseInput, output: wire.output, create: wire.create, read: wire.read };
+}
+
+function savedSelection(base, threadId) {
+  const db = new DatabaseSync(join(base, "userdata/statev2.sqlite"), { readOnly: true });
+  try {
+    const row = db.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?").get(threadId);
+    return row && JSON.parse(row.payload_json).modelSelection;
+  } finally { db.close(); }
+}
+
+async function childMatches(child, stagedSettings) {
+  const entries = new Set((await readFile("/proc/" + child.pid + "/environ", "utf8")).split("\0"));
+  const settings = JSON.parse(stagedSettings).providerInstances.claudeAgent;
+  const expected = new Map(settings.environment.map(({ name, value }) => [name, value]));
+  const required = ["ANTHROPIC_BASE_URL", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"];
+  return required.every(name => entries.has(name + "=" + expected.get(name))) &&
+    !Array.from(entries).some(entry => /^(ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN)=/.test(entry));
+}
+
+// The production entry supplies native and GoModel launchers. The offline
+// regression substitutes the two processes and the upstream transport.
+export async function runClaudeOperator(plan, {
+  planSha, openUpstream, signal, startNative = startNativePiT3, launchGateway = startGateway,
+  findChild = claudeProcess, verifyChild = childMatches, verifyExited = noPrivateClaude,
+  checkArtifacts = verifyArtifacts, verifyHost = async () => {}, claimed = false,
+} = {}) {
+  const { lane } = plan;
+  const settings = join(lane.base, "userdata/settings.json");
+  const work = join(lane.base, "claude-operator");
+  const tmp = join(work, "tmp");
+  const profile = join(lane.base, "claude-routed");
+  const baseline = await privateBytes(settings);
+  const direct = JSON.parse(baseline).providerInstances?.claudeAgent;
+  requireScope(digest(baseline) === plan.baselineSha256 && direct?.config?.binaryPath === plan.artifacts.claude &&
+    !direct.environment.some(({ name }) => /proxy|^LD_|^NODE_OPTIONS$/i.test(name)) &&
+    isDeepStrictEqual(savedSelection(lane.base, lane.threadId), plan.direct), "direct baseline");
+  await verifyExited(lane.cwd);
+  // The one-use directory is retained, including on refusal.
+  if (!claimed) await mkdir(work, { mode: 0o700 });
+  const publish = (name, value) => writeFile(join(work, name + ".json"),
+    JSON.stringify({ planSha256: planSha, ...value }) + "\n", { flag: "wx", mode: 0o600 });
+  if (!claimed) await publish("claim", {});
+  const cancel = new AbortController();
+  const lifetime = AbortSignal.any([cancel.signal, AbortSignal.timeout(Math.max(1, Date.parse(plan.expires) - Date.now())),
+    ...(signal ? [signal] : [])]);
+  const pollCancel = async () => {
+    try {
+      if ((await privateBytes(join(work, "cancel.json"))).toString() === planSha) cancel.abort();
+    } catch (error) {
+      if (error.code !== "ENOENT") cancel.abort();
+    }
+  };
+  const watch = setInterval(pollCancel, 150);
+  const fence = async () => {
+    await pollCancel();
+    lifetime.throwIfAborted();
+  };
+  let phase = "prepare", binding, gateway, native, bridge, child, staged, observed, verifiedRun, queued;
+  let materialized = false, startup = "not-spawned", failure, joined;
+  const key = randomBytes(32).toString("hex");
+  const project = () => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, 5000);
+  const dispatch = (type, fields) => native.rpc("orchestration.dispatchCommand", {
+    type, commandId: randomUUID(), threadId: lane.threadId, ...fields,
+  }, 5000);
+  try {
+    await fence();
+    await mkdir(tmp, { mode: 0o700 });
+    if (!claimed) await mkdir(profile, { mode: 0o700 });
+    await fence();
+    bridge = await openOAuthBridge({
+      key, plan, lifetime, openUpstream,
+      fail: () => { failure = "Messages transport or policy"; cancel.abort(); },
+      async observe(result) {
+        if (result) { observed = result; return; }
+        const view = await project();
+        const runs = view.runs.filter(unfinished);
+        if (!queued || runs.length !== 1 || runs[0].id !== verifiedRun?.id || runs[0].status !== "running") return;
+        const attempts = view.attempts.filter(row => row.runId === runs[0].id);
+        if (attempts.length === 1 && !attempts[0].completedAt) return { run: runs[0], attempt: attempts[0] };
+      },
+    });
+    await fence();
+    gateway = await launchGateway({ artifacts: plan.artifacts, lane: { model } },
+      { tmp, site: { gatewayPort: plan.gatewayPort } }, loopback(bridge), key);
+    lifetime.throwIfAborted();
+    binding = await bindPrivateClaude({
+      lane, directSettings: baseline, directSelection: plan.direct, signal: lifetime,
+      gateway: { origin: gateway.origin, token: gateway.key, model, authMode: "oauth" },
+      async observeRun() {
+        if (!queued || lifetime.aborted) return;
+        const runs = (await project()).runs.filter(unfinished);
+        if (runs.length === 1) return { ...runs[0], threadId: lane.threadId };
+      },
+      async verifyChild(run) {
+        child = await findChild(native, { lane, artifacts: plan.artifacts });
+        if (!await verifyChild(child, staged)) return false;
+        verifiedRun = run;
+        return true;
+      },
+    });
+    staged = binding.stagedSettings;
+    await verifyHost("stage");
+    await fence();
+    // Mark before replacement so a rename followed by readback failure is
+    // subject to conservative restoration.
+    materialized = true;
+    await replaceSettings(settings, baseline, staged);
+    const sanitized = JSON.parse(staged);
+    for (const entry of sanitized.providerInstances.claudeAgent.environment) {
+      if (entry.name === "CLAUDE_CODE_OAUTH_TOKEN" || entry.sensitive) entry.value = "[redacted]";
+    }
+    await publish("staged", { baselineSha256: plan.baselineSha256,
+      candidateSanitizedSha256: digest(JSON.stringify(sanitized)) });
+    phase = "native startup";
+    await verifyHost("native");
+    await fence();
+    startup = "unverified";
+    try {
+      native = await startNative({ bin: plan.artifacts.t3, base: lane.base, cwd: lane.cwd,
+        env: { PATH: "/usr/bin:/bin", HOME: lane.base, TMPDIR: tmp, XDG_RUNTIME_DIR: tmp, LANG: "C.UTF-8",
+          GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", T3CODE_DISABLE_TELEMETRY: "1",
+          CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(plan.maxOutput), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          DISABLE_AUTOUPDATER: "1" } });
+    } catch (error) {
+      startup = error.shutdown ?? "unverified";
+      throw error;
+    }
+    requireScope(native.environmentId === lane.environmentId && !(await project()).runs.some(unfinished),
+      "native identity or active run");
+    lifetime.throwIfAborted();
+    const beforeRows = new Set(usageRows(gateway.db).map(row => row.request_id));
+    await dispatch("thread.model-selection.set", { modelSelection: selection });
+    phase = "joined accounting";
+    lifetime.throwIfAborted();
+    queued = true;
+    await dispatch("message.dispatch", {
+      messageId: randomUUID(), text: plan.prompt, attachments: [], createdBy: "user", creationSource: "server",
+      freshContext: true, dispatchMode: { type: "start_immediately" },
+    });
+    const accounting = await until(async () => {
+      lifetime.throwIfAborted();
+      if (!observed) return;
+      const projection = await project();
+      const rows = usageRows(gateway.db);
+      const completed = projection.runs.find(row => row.id === observed.run.id && row.completedAt);
+      if (completed?.status !== undefined && completed.status !== "completed") throw new Error("Native turn failed");
+      if (completed && rows.some(row => !beforeRows.has(row.request_id))) return { projection, rows };
+    }, "Claude accounting", 80_000);
+    const attribution = buildAttributionHeaders({ project: lane.project, role: lane.role, provider: "claudeagent" });
+    joined = await joinClaudeAccounting({ ...accounting, base: lane.base, threadId: lane.threadId, profile, beforeRows,
+      observed, budget: plan, attribution });
+    lifetime.throwIfAborted();
+    await publish("accounting", joined);
+    if (!lifetime.aborted) await once(lifetime, "abort");
+  } catch {
+    failure ??= phase;
+  } finally {
+    clearInterval(watch);
+    cancel.abort();
+    let stopped;
+    const stopOwned = () => stopped ??= (async () => {
+      let reset = true;
+      try {
+        if (native?.environmentId === lane.environmentId) {
+          const runs = (await project()).runs.filter(unfinished);
+          requireScope(runs.length <= 1 && (!runs.length || queued), "interrupt ownership");
+          if (runs.length) {
+            await dispatch("run.interrupt", { runId: runs[0].id });
+            await until(async () => {
+              const view = await project();
+              return !view.runs.some(unfinished) && view.runs.some(run =>
+                run.id === runs[0].id && run.completedAt && ["interrupted", "cancelled", "canceled"].includes(run.status));
+            }, "Claude interruption", 9000);
+          }
+          await dispatch("thread.model-selection.set", { modelSelection: plan.direct });
+        }
+      } catch { reset = false; }
+      const exits = await Promise.allSettled([gateway?.stop(), native?.stop(), closeListener(bridge)]);
+      requireScope(exits.every(result => result.status === "fulfilled") && reset &&
+        (native ? native.processState() === "exited" : ["not-spawned", "stopped"].includes(startup)),
+      "verified shutdown");
+      await verifyExited(lane.cwd, child?.pid);
+    })();
+    try {
+      if (materialized) {
+        let restored;
+        try { restored = await binding.revert(() => privateBytes(settings), stopOwned); }
+        finally { await stopOwned(); }
+        await checkArtifacts(plan, ["claude", "t3"]);
+        requireScope(isDeepStrictEqual(savedSelection(lane.base, lane.threadId), plan.direct) &&
+          baseline.equals(restored.settings) && isDeepStrictEqual(restored.modelSelection, plan.direct), "direct restore");
+        await verifyHost("restore");
+        await replaceSettings(settings, staged, restored.settings);
+      } else {
+        try { await binding?.close(); } finally { await stopOwned(); }
+      }
+      await publish("restored", { baselineSha256: plan.baselineSha256, direct: plan.direct, ...(failure && { failure }) });
+    } catch {
+      await publish("restore-refused", { failure: "strict stopped-state verification" });
+      throw new Error("Claude operator restore refused");
+    }
+  }
+  requireScope(joined && !failure, "accounting");
+  return joined;
+}
+
+async function cli([action, path, planSha, ...extra]) {
+  requireScope(["apply", "rollback"].includes(action) && isAbsolute(path ?? "") &&
+    /^[a-f0-9]{64}$/.test(planSha ?? "") && !extra.length, "command");
+  const bytes = await privateBytes(path);
+  requireScope(digest(bytes) === planSha, "plan digest");
+  const plan = JSON.parse(bytes);
+  if (action === "rollback") {
+    const base = plan.lane.base;
+    requireScope(isAbsolute(base) && dirname(path) === base, "rollback scope");
+    const work = join(base, "claude-operator");
+    await privateDirectory(base);
+    await privateDirectory(work);
+    const claim = JSON.parse(await privateBytes(join(work, "claim.json")));
+    requireScope(claim.planSha256 === planSha, "rollback claim");
+    await writeFile(join(work, "cancel.json"), planSha, { flag: "wx", mode: 0o600 });
+    return;
+  }
+  requireScope(dirname(path) === plan.lane.base, "apply scope");
+  await validatePlan(plan);
+  const registry = join(plan.lane.base, "roles.sqlite");
+  requireScope(registry === await realpath(registry) && (await lstat(registry)).isFile(), "private registry");
+  await requireHostStopped(plan);
+  const mounts = workerMounts(plan, path);
+  // The private namespace contains the wildcard GoModel listener. Only
+  // the parent can route to Anthropic, and it never passes OAuth to the child.
+  const { closeSync, fstatSync, readSync } = await import("node:fs");
+  const bytesFromFd = Buffer.alloc(4097);
+  let credential;
+  try {
+    const info = fstatSync(3);
+    const custody = await readlink("/proc/self/fd/3");
+    requireScope(info.isFile() && info.uid === process.getuid() && info.nlink === 1 &&
+      (info.mode & 0o777) === 0o600 && info.size > 0 && info.size < bytesFromFd.length &&
+      isAbsolute(custody) && custody === await realpath(custody) &&
+      !mounts.visible.some(root => inside(custody, root)), "OAuth custody");
+    const length = readSync(3, bytesFromFd);
+    requireScope(length === info.size, "OAuth custody read");
+    credential = bytesFromFd.toString("utf8", 0, length).trim();
+  } finally {
+    bytesFromFd.fill(0);
+    closeSync(3);
+  }
+  const upstream = createClaudeStageEgress(credential, model, "oauth");
+  const work = join(plan.lane.base, "claude-operator");
+  await mkdir(work, { mode: 0o700 });
+  await mkdir(join(plan.lane.base, "claude-routed"), { mode: 0o700 });
+  await writeFile(join(work, "claim.json"), JSON.stringify({ planSha256: planSha }), { flag: "wx", mode: 0o600 });
+  const hostNet = await readlink("/proc/self/ns/net");
+  const child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
+    '/usr/bin/ip link set lo up && exec "$@"', "claude-operator", "/usr/bin/bwrap", ...mounts.args,
+    process.execPath, fileURLToPath(import.meta.url), "worker", path, planSha, hostNet], {
+    cwd: "/", env: { PATH: "/usr/bin:/bin", HOME: plan.lane.base, LANG: "C.UTF-8" },
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  let opened = false, stopping = false;
+  const peer = createQualificationPeer(child, async (operation, { phase }) => {
+    requireScope(operation === "host-stopped" && ["stage", "native", "restore"].includes(phase), "worker operation");
+    if (phase === "restore") await verifyArtifacts(plan, ["claude", "t3"]);
+    await requireHostStopped(plan);
+    return true;
+  },
+    (operation, { method, route, input }, signal) => {
+      requireScope(operation === "messages" && method === "POST" && messagePath(route) &&
+        Date.now() < Date.parse(plan.expires) && !opened && !stopping && permitsMessages(input?.body, plan), "outer OAuth admission");
+      opened = true;
+      return upstream(method, route, input, signal);
+    });
+  const stop = () => {
+    stopping = true;
+    void peer.call("cancel", {}).catch(() => {});
+  };
+  process.once("SIGTERM", stop);
+  process.once("SIGINT", stop);
+  try {
+    const [code, signal] = await once(child, "close");
+    requireScope(code === 0 && !signal, "namespace worker");
+    const result = JSON.parse(await privateBytes(join(plan.lane.base, "claude-operator/restored.json")));
+    requireScope(result.planSha256 === planSha && result.baselineSha256 === plan.baselineSha256 && !result.failure,
+      "restored receipt");
+  } finally {
+    process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGINT", stop);
+  }
+}
+
+async function worker(path, planSha, hostNet) {
+  requireScope(process.connected && typeof hostNet === "string" &&
+    await readlink("/proc/self/ns/net") !== hostNet, "private network namespace");
+  const interfaces = (await readFile("/proc/net/dev", "utf8")).trimEnd().split("\n").slice(2)
+    .map(line => line.split(":")[0].trim());
+  requireScope(isDeepStrictEqual(interfaces, ["lo"]), "loopback-only worker");
+  const bytes = await privateBytes(path);
+  requireScope(digest(bytes) === planSha, "worker plan digest");
+  const plan = JSON.parse(bytes);
+  const stop = new AbortController();
+  process.once("disconnect", () => stop.abort());
+  const peer = createQualificationPeer(process, operation => {
+    requireScope(operation === "cancel", "worker operation");
+    stop.abort();
+    return true;
+  });
+  try {
+    await runClaudeOperator(plan, { planSha, signal: stop.signal, claimed: true,
+      async verifyHost(phase) {
+        requireScope(await peer.call("host-stopped", { phase }) === true, "host stopped-state");
+      },
+      openUpstream: (method, route, input, signal) => peer.stream("messages", { method, route, input }, signal,
+        { openTimeoutMs: 45_000, pullTimeoutMs: 20_000 }) });
+  } finally {
+    if (process.connected) process.disconnect();
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const [action, ...args] = process.argv.slice(2);
+  const run = action === "worker" ? worker(...args) : cli([action, ...args]);
+  run.catch(() => {
+    console.error("Claude operator failed; inspect the scoped receipt.");
+    process.exitCode = 1;
+    if (process.connected && action === "worker") process.disconnect();
+  });
+}

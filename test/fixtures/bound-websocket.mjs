@@ -30,6 +30,11 @@ export function installBoundWebSocket(server, snapshot) {
         if (opcode !== 1) continue;
         const frame = JSON.parse(payload.toString());
         if (frame._tag !== 'Request') continue;
+        if (captured.onRequest) {
+          const value = captured.onRequest(frame.tag, frame.payload);
+          send({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value } });
+          continue;
+        }
         if (frame.tag === 'server.getConfig') {
           captured.onConfig?.();
           const respond = () => send({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { environment: captured.environment, settings: captured.settings, ...captured.config } } });
