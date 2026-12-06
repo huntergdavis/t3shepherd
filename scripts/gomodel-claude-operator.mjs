@@ -136,7 +136,42 @@ async function requireHostStopped({ lane, artifacts }) {
   }
 }
 
-function workerMounts(plan, path) {
+async function verifyT3Companions(plan) {
+  const root = join(dirname(plan.artifacts.t3), "node_modules");
+  const pin = plan.pins.t3Companions;
+  const info = await lstat(root).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (!info) {
+    requireScope(pin === undefined, "missing T3 runtime companions");
+    return;
+  }
+  requireScope(typeof pin === "string" && /^[0-9a-f]{64}$/.test(pin) &&
+    info.isDirectory() && await realpath(root) === root, "T3 runtime companion root or pin");
+
+  const files = [];
+  async function walk(relative) {
+    for (const name of await readdir(join(root, relative))) {
+      requireScope(!/[\r\n\\]/.test(name), "T3 runtime companion filename");
+      const path = join(relative, name);
+      const stat = await lstat(join(root, path));
+      if (stat.isDirectory()) await walk(path);
+      else {
+        requireScope(stat.isFile() && stat.nlink === 1, "T3 runtime companion file");
+        files.push(path);
+      }
+    }
+  }
+  await walk("");
+  requireScope(files.length > 0, "empty T3 runtime companion tree");
+  files.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  const manifest = createHash("sha256");
+  for (const file of files) manifest.update(digest(await readFile(join(root, file))) + "  ./" + file + "\n");
+  requireScope(manifest.digest("hex") === pin, "T3 runtime companion digest");
+  return root;
+}
+
+export async function workerMounts(plan, path) {
   const { lane } = plan;
   const runtime = ["/usr/bin", "/usr/lib", "/etc/passwd", "/etc/group"];
   const optional = ["/usr/lib64", "/usr/lib32", "/usr/share/nodejs"];
@@ -144,6 +179,8 @@ function workerMounts(plan, path) {
   for (const artifact of [process.execPath, ...["t3", "claude", "gateway"].map(name => plan.artifacts[name])]) {
     if (![...readonly, ...optional].some(root => inside(artifact, root))) readonly.push(artifact);
   }
+  const companions = await verifyT3Companions(plan);
+  if (companions) readonly.push(companions);
   const writable = [lane.cwd, join(lane.base, "userdata"), join(lane.base, "claude-operator"), join(lane.base, "claude-routed")];
   return { visible: [...readonly, ...optional, ...writable],
     args: ["--unshare-user", "--disable-userns", "--unshare-pid", "--die-with-parent", "--cap-drop", "ALL",
@@ -483,7 +520,7 @@ async function cli([action, path, planSha, ...extra]) {
   const registry = join(plan.lane.base, "roles.sqlite");
   requireScope(registry === await realpath(registry) && (await lstat(registry)).isFile(), "private registry");
   await requireHostStopped(plan);
-  const mounts = workerMounts(plan, path);
+  const mounts = await workerMounts(plan, path);
   // The private namespace contains the wildcard GoModel listener. Only
   // the parent can route to Anthropic, and it never passes OAuth to the child.
   const { closeSync, fstatSync, readSync } = await import("node:fs");
@@ -555,6 +592,7 @@ async function worker(path, planSha, hostNet) {
   const bytes = await privateBytes(path);
   requireScope(digest(bytes) === planSha, "worker plan digest");
   const plan = JSON.parse(bytes);
+  await verifyT3Companions(plan);
   const stop = new AbortController();
   process.once("disconnect", () => stop.abort());
   const peer = createQualificationPeer(process, operation => {

@@ -556,7 +556,19 @@ Keep the OAuth file and outer relay records outside the worker's mounts.
 The worker mounts release code, system runtime, pinned executables, the
 plan and registry read-only. Its writable mounts are the lane project and
 userdata plus its fresh claim and routed-profile directories. The outer
-relay rejects OAuth files inside those mounts. The private PID and network
+relay rejects OAuth files inside those mounts.
+
+For a packaged T3 release with a sibling `node_modules` directory, set
+`pins.t3Companions` to the SHA-256 of its canonical file manifest. Use
+the canonical path of the verified executable for `T3_BIN`.
+
+```bash
+(cd "$(dirname "$T3_BIN")/node_modules" &&
+  LC_ALL=C find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum
+```
+
+The operator checks the companion contents and mounts that directory
+read-only. Standalone binaries without a companion directory omit the pin. The private PID and network
 namespaces contain the loopback shim, T3, Claude, and dedicated GoModel.
 The worker's only provider egress is one bounded OAuth Messages stream
 over inherited IPC. GoModel usage is at
