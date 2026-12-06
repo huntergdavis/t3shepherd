@@ -66,11 +66,15 @@ export class NativePiT3StartupError extends Error {
 }
 
 export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false }) {
-  const scopes = ["orchestration:operate", "orchestration:read", "providers:manage"];
-  const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
-    ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], {
-    cwd, env, timeout: 35_000,
-  }).catch(error => { throw new NativePiT3StartupError("Unable to issue a disposable T3 RPC session", "not-spawned", error); });
+  const issue = async scopes => {
+    const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
+      ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], { cwd, env, timeout: 35_000 });
+    return stdout.trim();
+  };
+  const resetScopes = ["orchestration:operate", "orchestration:read"];
+  const token = await issue([...resetScopes, "providers:manage"]).catch(error => {
+    throw new NativePiT3StartupError("Unable to issue a disposable T3 RPC session", "not-spawned", error);
+  });
   let origin, child, closed;
   try {
     const port = await freePort();
@@ -96,6 +100,29 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     }
   })();
 
+  async function connect(bearer, onTicket) {
+    const response = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
+      method: "POST", body: "{}", signal: AbortSignal.timeout(14_000),
+      headers: { "content-type": "application/json", authorization: "Bearer " + bearer,
+        "x-t3-orchestration-protocol": "2" },
+    });
+    assert.equal(response.status, 200, "Disposable T3 RPC ticket issued");
+    const { ticket } = await response.json();
+    onTicket?.();
+    const endpoint = new URL("/ws", origin);
+    endpoint.protocol = "ws:";
+    endpoint.searchParams.set("wsTicket", ticket);
+    endpoint.searchParams.set("orchestrationProtocol", "2");
+    const socket = new WebSocket(endpoint);
+    try {
+      await once(socket, "open", { signal: AbortSignal.timeout(18_000) });
+      return socket;
+    } catch (error) {
+      socket.close();
+      throw error;
+    }
+  }
+
   const discoveryStarted = performance.now();
   let readiness = "unprobed";
   let httpStatus = null;
@@ -117,22 +144,15 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     }, "disposable T3 environment", discoveryTimeout);
     assert.ok(environmentId, "Disposable T3 reported an environment ID");
     phase = "RPC ticket";
-    const response = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
-      method: "POST", body: "{}", signal: AbortSignal.timeout(14_000),
-      headers: { "content-type": "application/json", authorization: "Bearer " + stdout.trim(),
-        "x-t3-orchestration-protocol": "2" },
-    });
-    assert.equal(response.status, 200, "Disposable T3 RPC ticket issued");
-    const { ticket } = await response.json();
-    phase = "RPC websocket";
-    const endpoint = new URL("/ws", origin);
-    endpoint.protocol = "ws:";
-    endpoint.searchParams.set("wsTicket", ticket);
-    endpoint.searchParams.set("orchestrationProtocol", "2");
-    ws = new WebSocket(endpoint);
-    await once(ws, "open", { signal: AbortSignal.timeout(18_000) });
+    ws = await connect(token, () => { phase = "RPC websocket"; });
     return {
       environmentId, rpc: rpcClient(ws), stop, pid: child.pid,
+      async withRollbackRpc(operation) {
+        assert.ok(child.exitCode === null && child.signalCode === null && !stopping, "Owned T3 is running");
+        const rollbackSocket = await connect(await issue(resetScopes));
+        try { return await operation(rpcClient(rollbackSocket)); }
+        finally { rollbackSocket.close(); }
+      },
       processState: () => child.exitCode === null && child.signalCode === null ? "exit-not-observed" : "exited",
     };
   } catch (error) {
