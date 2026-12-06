@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { open, readFile, copyFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
+import { once } from "node:events";
 import { test } from "node:test";
 import { runClaudeOperator } from "../scripts/gomodel-claude-operator.mjs";
 import { closeListener, listener, loopback } from "../scripts/gomodel-claude-site-binding.mjs";
@@ -16,7 +17,7 @@ const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const selection = { instanceId: "claudeAgent", model: "claude-sonnet-4-6" };
 const direct = { ...selection, model: "direct-model" };
 
-async function exerciseOperator(t, drift) {
+async function fixture(t, binaryPath = "/synthetic/claude") {
   const base = mkdtempSync(join(tmpdir(), "claude-operator-"));
   mkdirSync(join(base, "project"));
   mkdirSync(join(base, "userdata"));
@@ -62,10 +63,15 @@ async function exerciseOperator(t, drift) {
   saveSelection(direct);
   const settings = join(base, "userdata/settings.json");
   const baseline = Buffer.from(JSON.stringify({ providerInstances: {
-    claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: "/synthetic/claude" }, environment: [] },
+    claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath }, environment: [] },
   } }, null, 2));
   await writeFile(settings, baseline, { mode: 0o600 });
   const work = join(base, "claude-operator");
+  return { base, lane, state, settings, baseline, work, saveSelection };
+}
+
+async function exerciseOperator(t, drift, cancelAt) {
+  const { base, lane, state, settings, baseline, work, saveSelection } = await fixture(t);
   const controller = new AbortController();
   t.after(() => controller.abort());
   const plan = { lane, artifacts: { claude: "/synthetic/claude" }, direct, baselineSha256: sha(baseline),
@@ -75,14 +81,22 @@ async function exerciseOperator(t, drift) {
   const planBytes = JSON.stringify(plan);
   const planSha = sha(planBytes);
   await writeFile(planPath, planBytes, { mode: 0o600 });
-  let sent, nativeStopped = false, gatewayStopped = false, upstreamCalls = 0;
+  let sent, nativeStopped = false, gatewayStopped = false, upstreamCalls = 0, gatewayStarts = 0, nativeStarts = 0;
+  if (cancelAt === "gateway") controller.abort();
   const view = { runs: [], attempts: [], providerTurns: [] };
   let send;
   const operation = runClaudeOperator(plan, {
     planSha, signal: controller.signal,
     checkArtifacts: async () => {}, verifyExited: async () => {},
+    async verifyHost(phase) {
+      if (cancelAt === "native" && phase === "native") {
+        assert.notDeepEqual(await readFile(settings), baseline);
+        controller.abort();
+      }
+    },
     findChild: async () => ({ pid: 1 }), verifyChild: async () => true,
     async startNative() {
+      nativeStarts++;
       const profile = join(base, "claude-routed");
       const env = Object.fromEntries(JSON.parse(await readFile(settings)).providerInstances.claudeAgent.environment
         .map(({ name, value }) => [name, value]));
@@ -119,6 +133,7 @@ async function exerciseOperator(t, drift) {
       };
     },
     async launchGateway(_plan, { tmp }, origin, key) {
+      gatewayStarts++;
       const path = join(tmp, "usage.sqlite");
       const db = new DatabaseSync(path);
       db.exec(`CREATE TABLE usage (request_id, provider_id, endpoint, provider_name, model, user_path, labels,
@@ -153,6 +168,14 @@ async function exerciseOperator(t, drift) {
     },
   });
   void operation.catch(() => {});
+  if (cancelAt) {
+    await assert.rejects(operation, /accounting/);
+    assert.equal(gatewayStarts, cancelAt === "gateway" ? 0 : 1);
+    assert.equal(nativeStarts, 0);
+    assert.equal(upstreamCalls, 0);
+    assert.deepEqual(await readFile(settings), baseline);
+    return;
+  }
   let accounting;
   for (let attempt = 0; attempt < 100 && !accounting; attempt++) {
     accounting = await readFile(join(work, "accounting.json"), "utf8").catch(error => {
@@ -186,3 +209,140 @@ test("Claude operator joins one scoped Messages turn and rollback restores exact
 
 test("Claude rollback delivers cancellation and refuses restoration over settings drift",
   { timeout: 15000 }, t => exerciseOperator(t, true));
+
+for (const phase of ["gateway", "native"]) {
+  test("Claude cancellation fences " + phase + " startup", { timeout: 15000 },
+    t => exerciseOperator(t, false, phase));
+}
+
+test("public apply hides custody, refuses host ownership, and joins IPC cancellation before restoring",
+  { timeout: 70000, skip: process.platform !== "linux" }, async t => {
+    const exec = promisify(execFile);
+    const namespace = await exec("/usr/bin/unshare", ["--map-root-user", "--net", "--pid", "--fork",
+      "/usr/bin/bwrap", "--unshare-user", "--disable-userns", "--unshare-pid",
+      "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+      "/usr/bin/true"]).then(() => true, () => false);
+    if (!namespace) return t.skip("Host lacks unprivileged PID/network/mount namespace support");
+
+    const node = await realpath(process.execPath);
+    const { base, lane, settings, baseline, work } = await fixture(t, node);
+    const marker = join(base, "outer-custody");
+    const relayMarker = join(base, "outer-relay-state");
+    const events = join(lane.cwd, "events.log");
+    await writeFile(marker, "inert-synthetic-marker", { mode: 0o600 });
+    await writeFile(relayMarker, "outer-only relay state");
+    const fixturePlan = join(lane.cwd, "fixture.json");
+    await writeFile(fixturePlan, JSON.stringify({ ...lane, marker, relayMarker, events, settings, baseline: baseline.toString() }));
+    const source = await readFile(new URL("./fixtures/claude-operator-process.mjs", import.meta.url), "utf8");
+    await copyFile(new URL("./fixtures/bound-websocket.mjs", import.meta.url), join(lane.cwd, "bound-websocket.mjs"));
+    for (const kind of ["t3", "gateway"]) {
+      await writeFile(join(lane.cwd, kind + ".mjs"), "#!" + node + "\n" +
+        source, { mode: 0o700 });
+    }
+    await writeFile(join(lane.cwd, "claude.mjs"), `
+import { appendFileSync } from "node:fs";
+const { ANTHROPIC_BASE_URL, CLAUDE_CODE_OAUTH_TOKEN } = process.env;
+process.on("SIGTERM", () => { appendFileSync(${JSON.stringify(events)}, "claude-stopped\\n"); process.exit(0); });
+setInterval(() => {}, 1000);
+void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
+  method: "POST", headers: { authorization: "Bearer " + CLAUDE_CODE_OAUTH_TOKEN,
+    "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20", "content-type": "application/json" },
+  body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, max_tokens: 20, messages: [] }),
+}).catch(() => {});
+`);
+    const artifacts = { t3: join(lane.cwd, "t3.mjs"), claude: node, gateway: join(lane.cwd, "gateway.mjs") };
+    const pins = {};
+    for (const [name, path] of Object.entries(artifacts)) pins[name] = sha(await readFile(path));
+    const plan = { lane, artifacts, pins, direct, baselineSha256: sha(baseline), gatewayPort: 32947,
+      starts: new Date(Date.now() - 1000).toISOString(), expires: new Date(Date.now() + 60000).toISOString(),
+      maxOutput: 20, maxTokens: 4020, inputReserve: 4000, prompt: "Synthetic request" };
+    const planPath = join(base, "plan.json");
+    const writePlan = async value => {
+      const bytes = JSON.stringify(value);
+      await writeFile(planPath, bytes, { mode: 0o600 });
+      return sha(bytes);
+    };
+    const script = "scripts/gomodel-claude-operator.mjs";
+    const apply = async (pin, loader, custody = marker) => {
+      const file = await open(custody, "r");
+      try {
+        const child = spawn(node, [...(loader ? ["--experimental-loader", loader] : []), script, "apply", planPath, pin],
+          { stdio: ["ignore", "ignore", "pipe", file.fd] });
+        const closed = once(child, "close");
+        t.after(() => { if (child.exitCode === null) child.kill("SIGTERM"); });
+        return { child, closed };
+      } finally { await file.close(); }
+    };
+    const pin = await writePlan(plan);
+    assert.equal((await (await apply("0".repeat(64))).closed)[0], 1);
+    const wrongArtifact = await writePlan({ ...plan, pins: { ...pins, t3: "0".repeat(64) } });
+    assert.equal((await (await apply(wrongArtifact)).closed)[0], 1);
+    assert.equal(await writePlan(plan), pin);
+
+    const hold = spawn("/usr/bin/sleep", ["25"], { cwd: lane.cwd, stdio: "ignore" });
+    const held = once(hold, "close");
+    await once(hold, "spawn");
+    try {
+      assert.equal((await (await apply(pin)).closed)[0], 1);
+      await assert.rejects(readFile(join(work, "claim.json")), { code: "ENOENT" });
+    } finally { hold.kill(); await held; }
+
+    const mountedMarker = join(lane.cwd, "misplaced-custody");
+    await writeFile(mountedMarker, "inert-synthetic-marker", { mode: 0o600 });
+    assert.equal((await (await apply(pin, undefined, mountedMarker)).closed)[0], 1);
+    await assert.rejects(readFile(join(work, "claim.json")), { code: "ENOENT" });
+
+    // Only the *outer* process imports the synthetic transport. The public
+    // apply CLI still launches the real namespaced worker and connects IPC.
+    const transport = `
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync } from "node:fs";
+export function createClaudeStageEgress(custody, model, mode) {
+  assert.equal(custody, "inert-synthetic-marker");
+  assert.ok(existsSync(${JSON.stringify(marker)}));
+  assert.ok(existsSync(${JSON.stringify(relayMarker)}));
+  assert.deepEqual([model, mode], ["claude-sonnet-4-6", "oauth"]);
+  return async (method, route, input, signal) => {
+    assert.deepEqual([method, route, input.body.model], ["POST", "/v1/messages?beta=true", model]);
+    appendFileSync(${JSON.stringify(events)}, "outer-ipc-open\\n");
+    return new Promise((resolve, reject) => signal.addEventListener("abort", () => {
+      appendFileSync(${JSON.stringify(events)}, "outer-ipc-cancelled\\n");
+      reject(signal.reason);
+    }, { once: true }));
+  };
+}
+`;
+    const loader = join(base, "outer-loader.mjs");
+    await writeFile(loader, `
+export function resolve(specifier, context, next) {
+  if (specifier === "../lib/gomodel-egress-relay.mjs" && context.parentURL.endsWith("/gomodel-claude-operator.mjs")) {
+    return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(transport))}, shortCircuit: true };
+  }
+  return next(specifier, context);
+}
+`);
+    const { child, closed } = await apply(pin, loader);
+    let log = "";
+    for (let attempt = 0; attempt < 400 && !log.includes("outer-ipc-open") && child.exitCode === null; attempt++) {
+      log = await readFile(events, "utf8").catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return "";
+      });
+      if (!log.includes("outer-ipc-open")) await delay(60);
+    }
+    assert.match(log, /outer-ipc-open/);
+    assert.match(log, /custody-t3/);
+    assert.match(log, /custody-gateway/);
+    await exec(node, [script, "rollback", planPath, pin]);
+    assert.equal((await closed)[0], 1, "cancelled before joined accounting");
+    log = await readFile(events, "utf8");
+    for (const event of ["outer-ipc-cancelled", "native-interrupted", "claude-stopped", "native-stopped", "gateway-stopped"]) {
+      assert.ok(log.includes(event), log);
+    }
+    assert.equal(log.match(/outer-ipc-open/g).length, 1);
+    assert.deepEqual(await readFile(settings), baseline);
+    const restored = JSON.parse(await readFile(join(work, "restored.json")));
+    assert.deepEqual({ plan: restored.planSha256, settings: restored.baselineSha256, direct: restored.direct },
+      { plan: pin, settings: sha(baseline), direct });
+    await assert.rejects(readFile(join(work, "accounting.json")), { code: "ENOENT" });
+  });

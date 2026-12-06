@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -23,6 +23,8 @@ import {
 const model = "claude-sonnet-4-6";
 const selection = { instanceId: "claudeAgent", model };
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+const release = dirname(dirname(fileURLToPath(import.meta.url)));
+const inside = (path, root) => path === root || path.startsWith(root + "/");
 const unfinished = run => !run.completedAt;
 function requireScope(value, stage) {
   if (!value) throw new Error("Claude operator refused " + stage);
@@ -94,6 +96,43 @@ async function noPrivateClaude(cwd, observedPid) {
     });
     requireScope(current !== cwd, "private project process ownership");
   }
+}
+
+async function requireHostStopped({ lane, artifacts }) {
+  const underState = path => path === lane.base || inside(path, lane.cwd) || inside(path, join(lane.base, "userdata"));
+  for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
+    const proc = "/proc/" + pid;
+    try {
+      const cwd = await readlink(proc + "/cwd");
+      requireScope(!underState(cwd), "host lane process");
+      const executable = (await readlink(proc + "/exe")).replace(/ \(deleted\)$/, "");
+      if (executable !== artifacts.t3 && !["t3", "t3code", "t3code-native"].includes(basename(executable))) continue;
+      const argv = (await readFile(proc + "/cmdline", "utf8")).split("\0");
+      requireScope(!argv.some((arg, index) => arg === "--base-dir=" + lane.base ||
+        (arg === "--base-dir" && argv[index + 1] === lane.base)), "host T3 process");
+    } catch (error) {
+      if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
+    }
+  }
+}
+
+function workerMounts(plan, path) {
+  const { lane } = plan;
+  const runtime = ["/usr/bin", "/usr/lib", "/etc/passwd", "/etc/group"];
+  const optional = ["/usr/lib64", "/usr/lib32", "/usr/share/nodejs"];
+  const readonly = [...runtime, join(release, "scripts"), join(release, "lib"), path, join(lane.base, "roles.sqlite")];
+  for (const artifact of [process.execPath, ...["t3", "claude", "gateway"].map(name => plan.artifacts[name])]) {
+    if (![...readonly, ...optional].some(root => inside(artifact, root))) readonly.push(artifact);
+  }
+  const writable = [lane.cwd, join(lane.base, "userdata"), join(lane.base, "claude-operator"), join(lane.base, "claude-routed")];
+  return { visible: [...readonly, ...optional, ...writable],
+    args: ["--unshare-user", "--disable-userns", "--unshare-pid", "--die-with-parent", "--cap-drop", "ALL",
+      "--proc", "/proc", "--dev", "/dev", "--symlink", "usr/bin", "/bin",
+      "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/lib32", "/lib32",
+      ...optional.flatMap(file => ["--ro-bind-try", file, file]),
+      ...writable.flatMap(file => ["--bind", file, file]),
+      ...readonly.flatMap(file => ["--ro-bind", file, file]), "--chdir", "/"],
+  };
 }
 
 function permitsMessages(body, plan) {
@@ -200,7 +239,7 @@ async function childMatches(child, stagedSettings) {
 export async function runClaudeOperator(plan, {
   planSha, openUpstream, signal, startNative = startNativePiT3, launchGateway = startGateway,
   findChild = claudeProcess, verifyChild = childMatches, verifyExited = noPrivateClaude,
-  checkArtifacts = verifyArtifacts,
+  checkArtifacts = verifyArtifacts, verifyHost = async () => {}, claimed = false,
 } = {}) {
   const { lane } = plan;
   const settings = join(lane.base, "userdata/settings.json");
@@ -214,20 +253,25 @@ export async function runClaudeOperator(plan, {
     isDeepStrictEqual(savedSelection(lane.base, lane.threadId), plan.direct), "direct baseline");
   await verifyExited(lane.cwd);
   // The one-use directory is retained, including on refusal.
-  await mkdir(work, { mode: 0o700 });
+  if (!claimed) await mkdir(work, { mode: 0o700 });
   const publish = (name, value) => writeFile(join(work, name + ".json"),
     JSON.stringify({ planSha256: planSha, ...value }) + "\n", { flag: "wx", mode: 0o600 });
-  await publish("claim", {});
+  if (!claimed) await publish("claim", {});
   const cancel = new AbortController();
   const lifetime = AbortSignal.any([cancel.signal, AbortSignal.timeout(Math.max(1, Date.parse(plan.expires) - Date.now())),
     ...(signal ? [signal] : [])]);
-  const watch = setInterval(async () => {
+  const pollCancel = async () => {
     try {
       if ((await privateBytes(join(work, "cancel.json"))).toString() === planSha) cancel.abort();
     } catch (error) {
       if (error.code !== "ENOENT") cancel.abort();
     }
-  }, 150);
+  };
+  const watch = setInterval(pollCancel, 150);
+  const fence = async () => {
+    await pollCancel();
+    lifetime.throwIfAborted();
+  };
   let phase = "prepare", binding, gateway, native, bridge, child, staged, observed, verifiedRun, queued;
   let materialized = false, startup = "not-spawned", failure, joined;
   const key = randomBytes(32).toString("hex");
@@ -236,8 +280,10 @@ export async function runClaudeOperator(plan, {
     type, commandId: randomUUID(), threadId: lane.threadId, ...fields,
   }, 5000);
   try {
+    await fence();
     await mkdir(tmp, { mode: 0o700 });
-    await mkdir(profile, { mode: 0o700 });
+    if (!claimed) await mkdir(profile, { mode: 0o700 });
+    await fence();
     bridge = await openOAuthBridge({
       key, plan, lifetime, openUpstream,
       fail: () => { failure = "Messages transport or policy"; cancel.abort(); },
@@ -250,6 +296,7 @@ export async function runClaudeOperator(plan, {
         if (attempts.length === 1 && !attempts[0].completedAt) return { run: runs[0], attempt: attempts[0] };
       },
     });
+    await fence();
     gateway = await launchGateway({ artifacts: plan.artifacts, lane: { model } },
       { tmp, site: { gatewayPort: plan.gatewayPort } }, loopback(bridge), key);
     lifetime.throwIfAborted();
@@ -269,7 +316,8 @@ export async function runClaudeOperator(plan, {
       },
     });
     staged = binding.stagedSettings;
-    lifetime.throwIfAborted();
+    await verifyHost("stage");
+    await fence();
     // Mark before replacement so a rename followed by readback failure is
     // subject to conservative restoration.
     materialized = true;
@@ -281,6 +329,8 @@ export async function runClaudeOperator(plan, {
     await publish("staged", { baselineSha256: plan.baselineSha256,
       candidateSanitizedSha256: digest(JSON.stringify(sanitized)) });
     phase = "native startup";
+    await verifyHost("native");
+    await fence();
     startup = "unverified";
     try {
       native = await startNative({ bin: plan.artifacts.t3, base: lane.base, cwd: lane.cwd,
@@ -356,6 +406,7 @@ export async function runClaudeOperator(plan, {
         await checkArtifacts(plan, ["claude", "t3"]);
         requireScope(isDeepStrictEqual(savedSelection(lane.base, lane.threadId), plan.direct) &&
           baseline.equals(restored.settings) && isDeepStrictEqual(restored.modelSelection, plan.direct), "direct restore");
+        await verifyHost("restore");
         await replaceSettings(settings, staged, restored.settings);
       } else {
         try { await binding?.close(); } finally { await stopOwned(); }
@@ -389,6 +440,10 @@ async function cli([action, path, planSha, ...extra]) {
   }
   requireScope(dirname(path) === plan.lane.base, "apply scope");
   await validatePlan(plan);
+  const registry = join(plan.lane.base, "roles.sqlite");
+  requireScope(registry === await realpath(registry) && (await lstat(registry)).isFile(), "private registry");
+  await requireHostStopped(plan);
+  const mounts = workerMounts(plan, path);
   // The private namespace contains the wildcard GoModel listener. Only
   // the parent can route to Anthropic, and it never passes OAuth to the child.
   const { closeSync, fstatSync, readSync } = await import("node:fs");
@@ -396,8 +451,11 @@ async function cli([action, path, planSha, ...extra]) {
   let credential;
   try {
     const info = fstatSync(3);
-    requireScope(info.isFile() && info.uid === process.getuid() && (info.mode & 0o777) === 0o600 &&
-      info.size > 0 && info.size < bytesFromFd.length, "OAuth custody");
+    const custody = await readlink("/proc/self/fd/3");
+    requireScope(info.isFile() && info.uid === process.getuid() && info.nlink === 1 &&
+      (info.mode & 0o777) === 0o600 && info.size > 0 && info.size < bytesFromFd.length &&
+      isAbsolute(custody) && custody === await realpath(custody) &&
+      !mounts.visible.some(root => inside(custody, root)), "OAuth custody");
     const length = readSync(3, bytesFromFd);
     requireScope(length === info.size, "OAuth custody read");
     credential = bytesFromFd.toString("utf8", 0, length).trim();
@@ -406,22 +464,34 @@ async function cli([action, path, planSha, ...extra]) {
     closeSync(3);
   }
   const upstream = createClaudeStageEgress(credential, model, "oauth");
+  const work = join(plan.lane.base, "claude-operator");
+  await mkdir(work, { mode: 0o700 });
+  await mkdir(join(plan.lane.base, "claude-routed"), { mode: 0o700 });
+  await writeFile(join(work, "claim.json"), JSON.stringify({ planSha256: planSha }), { flag: "wx", mode: 0o600 });
   const hostNet = await readlink("/proc/self/ns/net");
   const child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
-    '/usr/bin/ip link set lo up && exec "$@"', "claude-operator", process.execPath,
-    fileURLToPath(import.meta.url), "worker", path, planSha, hostNet], {
-    cwd: plan.lane.base, env: { PATH: "/usr/bin:/bin", HOME: plan.lane.base, LANG: "C.UTF-8" },
+    '/usr/bin/ip link set lo up && exec "$@"', "claude-operator", "/usr/bin/bwrap", ...mounts.args,
+    process.execPath, fileURLToPath(import.meta.url), "worker", path, planSha, hostNet], {
+    cwd: "/", env: { PATH: "/usr/bin:/bin", HOME: plan.lane.base, LANG: "C.UTF-8" },
     stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
-  let opened = false;
-  const peer = createQualificationPeer(child, () => { throw new Error("Unexpected worker operation"); },
+  let opened = false, stopping = false;
+  const peer = createQualificationPeer(child, async (operation, { phase }) => {
+    requireScope(operation === "host-stopped" && ["stage", "native", "restore"].includes(phase), "worker operation");
+    if (phase === "restore") await verifyArtifacts(plan, ["claude", "t3"]);
+    await requireHostStopped(plan);
+    return true;
+  },
     (operation, { method, route, input }, signal) => {
       requireScope(operation === "messages" && method === "POST" && messagePath(route) &&
-        Date.now() < Date.parse(plan.expires) && !opened && permitsMessages(input?.body, plan), "outer OAuth admission");
+        Date.now() < Date.parse(plan.expires) && !opened && !stopping && permitsMessages(input?.body, plan), "outer OAuth admission");
       opened = true;
       return upstream(method, route, input, signal);
     });
-  const stop = () => { void peer.call("cancel", {}).catch(() => {}); };
+  const stop = () => {
+    stopping = true;
+    void peer.call("cancel", {}).catch(() => {});
+  };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   try {
@@ -453,7 +523,10 @@ async function worker(path, planSha, hostNet) {
     return true;
   });
   try {
-    await runClaudeOperator(plan, { planSha, signal: stop.signal,
+    await runClaudeOperator(plan, { planSha, signal: stop.signal, claimed: true,
+      async verifyHost(phase) {
+        requireScope(await peer.call("host-stopped", { phase }) === true, "host stopped-state");
+      },
       openUpstream: (method, route, input, signal) => peer.stream("messages", { method, route, input }, signal,
         { openTimeoutMs: 45_000, pullTimeoutMs: 20_000 }) });
   } finally {

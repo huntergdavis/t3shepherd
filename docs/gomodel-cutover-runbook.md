@@ -523,8 +523,11 @@ intake or an active turn.
 
 ### Private Claude operator command
 
-Use the accepted release of `scripts/gomodel-claude-operator.mjs` on Linux.
-The plan is a 0600 JSON file directly inside the dedicated private T3 base.
+Use the accepted release of `scripts/gomodel-claude-operator.mjs` on Linux
+with bubblewrap and working unprivileged user, PID, network and mount
+namespaces. Reserve the base for the entire claim, including rollback.
+The host checks the lane for existing direct processes before launch,
+staging, native startup and restoration. The plan is a 0600 JSON file directly inside the dedicated private T3 base.
 Prepare directories `BASE`, `BASE/project` and `BASE/userdata` as 0700,
 `BASE/userdata/settings.json` as the stopped 0600 direct baseline, and a
 private state and registry with the exact existing thread and saved model
@@ -549,9 +552,14 @@ plan digest and a 0600 OAuth file descriptor to the outer relay:
 node "$RELEASE/scripts/gomodel-claude-operator.mjs" apply "$PLAN" "$PLAN_SHA256" 3< "$OUTER_OAUTH_FILE"
 ```
 
-The private PID/network namespace contains the loopback shim, T3, Claude,
-and dedicated GoModel. Its only provider egress is one bounded OAuth
-Messages stream over inherited IPC. GoModel usage is at
+Keep the OAuth file and outer relay records outside the worker's mounts.
+The worker mounts release code, system runtime, pinned executables, the
+plan and registry read-only. Its writable mounts are the lane project and
+userdata plus its fresh claim and routed-profile directories. The outer
+relay rejects OAuth files inside those mounts. The private PID and network
+namespaces contain the loopback shim, T3, Claude, and dedicated GoModel.
+The worker's only provider egress is one bounded OAuth Messages stream
+over inherited IPC. GoModel usage is at
 `BASE/claude-operator/tmp/claude-gateway/usage.sqlite`. The worker records
 the effective sanitized candidate digest in `staged.json` and writes
 `accounting.json` after the provider stream, native run, Claude transcript
