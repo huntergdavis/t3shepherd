@@ -3125,7 +3125,7 @@ test("Projects combines the owner sections in order with Agents, Disk and Backlo
   assert.match(view.text(), /Filesystem space unavailable/);
 });
 
-test("Poolrad Reports loads on open and renders both chip grids", async (t) => {
+test("Poolrad Reports loads on open and renders Strict full-C first", async (t) => {
   let reads = 0;
   const getReport = () => {
     reads++;
@@ -3149,9 +3149,23 @@ test("Poolrad Reports loads on open and renders both chip grids", async (t) => {
   reports.emit("toggle");
   await settle();
   assert.equal(reads, 1);
-  assert.deepEqual(reports.querySelectorAll("strong").map(node => node.textContent), ["75.0%", "25.0%"]);
-  assert.equal(reports.querySelectorAll("span").filter(node => node.className.includes("report-chip")).length, 8);
-  assert.match(view.text(reports), /ECL scripting/);
+  const panels = reports.querySelectorAll("section").filter(node => node.className === "report-panel");
+  assert.deepEqual(panels.map(panel => ({
+    title: panel.querySelector("h3").textContent,
+    percentage: panel.querySelector("strong").textContent,
+    count: panel.querySelector("p").textContent,
+    chips: panel.querySelectorAll("span").map(chip => [chip.className, chip.title]),
+  })), [
+    {
+      title: "Strict full-C", percentage: "25.0%", count: "1 / 4 · Credited",
+      chips: [["report-chip filled", "OVL_001C_00F4"], ...Array(3).fill(["report-chip", undefined])],
+    },
+    {
+      title: "Bounded C callables", percentage: "75.0%", count: "3 / 4 · Aggregate",
+      chips: [...Array(3).fill(["report-chip filled", undefined]), ["report-chip", undefined]],
+    },
+  ]);
+  assert.match(view.text(panels[0]), /ECL scripting/);
 });
 
 test("Poolrad Reports retries when a valid response settles while hidden without a sync", async (t) => {

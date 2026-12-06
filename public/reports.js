@@ -30,7 +30,9 @@ function chips(count, filled, ids = []) {
 
 export function renderProjectReport(target, report) {
   const panels = element("div", "report-panels");
-  for (const panel of report.panels) {
+  const strictFirst = report.panels.toSorted((a, b) =>
+    Number(b.title === "Strict full-C") - Number(a.title === "Strict full-C"));
+  for (const panel of strictFirst) {
     const card = element("section", "report-panel");
     const heading = element("div", "report-heading");
     heading.append(
