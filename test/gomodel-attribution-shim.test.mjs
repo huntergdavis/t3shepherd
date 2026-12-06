@@ -75,7 +75,7 @@ function nativeFixture(t) {
   };
 }
 
-async function fixture(t, handler, attribution) {
+async function fixture(t, handler, attribution, nativeCodex) {
   const gateway = createServer(handler).listen(0, "127.0.0.1");
   t.after(() => new Promise(resolve => {
     gateway.close(resolve);
@@ -83,7 +83,7 @@ async function fixture(t, handler, attribution) {
   }));
   await once(gateway, "listening");
   const gomodelUrl = `http://127.0.0.1:${gateway.address().port}`;
-  const shim = await startGoModelAttributionShim({ gomodelUrl, attribution });
+  const shim = await startGoModelAttributionShim({ gomodelUrl, attribution, nativeCodex });
   t.after(shim.close);
   return { ...shim, gomodelUrl };
 }
@@ -460,4 +460,31 @@ test("an explicit literal loopback origin is required before the shim opens a li
   for (const gomodelUrl of [
     undefined, "http://localhost:8181", "http://0.0.0.0:8181", "http://127.0.0.1:8181/admin", "https://127.0.0.1:8181",
   ]) await assert.rejects(startGoModelAttributionShim({ gomodelUrl }), TypeError);
+});
+
+test("native Codex checks its bearer and projection readiness before forwarding", timeout, async t => {
+  const { attribution } = nativeFixture(t);
+  const key = "synthetic-native-codex";
+  let ready = false, checks = 0, forwarded = 0;
+  const { url } = await fixture(t, (req, res) => {
+    forwarded++;
+    assert.equal(req.headers.authorization, "Bearer synthetic-private-relay");
+    res.end("fixture");
+  }, attribution, {
+    shimToken: key, gatewayToken: "synthetic-private-relay",
+    resolveProjection(signal) {
+      assert.equal(signal.aborted, false);
+      checks++;
+      return ready ? { project: "alpha", role: "writer", ambiguous: false } : undefined;
+    },
+  });
+  assert.equal((await send(url)).status, 401);
+  assert.equal(checks, 0);
+  const headers = { authorization: "Bearer " + key };
+  assert.equal((await send(url, { headers })).status, 503);
+  assert.equal(checks, 1);
+  assert.equal(forwarded, 0);
+  ready = true;
+  assert.equal((await send(url, { headers })).status, 200);
+  assert.equal(forwarded, 1);
 });

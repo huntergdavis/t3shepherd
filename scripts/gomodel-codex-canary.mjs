@@ -13,6 +13,7 @@ import {
   canaryRefused, canaryRequest, codexCanary as canary, codexCanaryProfile, matchesCanaryTurn,
   observeCanaryStream, readCanaryUsage,
 } from "../lib/gomodel-codex-canary.mjs";
+import { buildAttributionHeaders } from "../lib/gomodel-contract.mjs";
 import { confirmedCanaryApply, withCodexCanaryLaunch } from "../lib/gomodel-codex-canary-launch.mjs";
 import { createCodexCanaryRelaySlot } from "../lib/gomodel-codex-relay-slot.mjs";
 import { chatgptCodexOrigin, chatgptCodexTrust, codexResponsesPath } from "../lib/gomodel-egress-relay.mjs";
@@ -64,7 +65,7 @@ function status(res, code) {
 }
 
 // The CLI supplies a claimed launch and the fixed TLS relay. Tests supply a loopback slot.
-export async function runCodexCanary({ launch, signal, onReady = () => {}, openSlot }) {
+export async function runCodexCanary({ launch, signal, onReady = () => {}, openSlot, requireNativeScope = false }) {
   const receipt = {
     event: "codex-canary", result: "startup_failed", destination,
     model: canary.selectedModel, scope: canary.userPath, epoch: null, appliedAt: null,
@@ -88,6 +89,7 @@ export async function runCodexCanary({ launch, signal, onReady = () => {}, openS
   const ingressFile = join(state, "ingress.key");
   const scopedKey = randomBytes(32).toString("hex");
   const bearer = Buffer.from("Bearer " + scopedKey);
+  const nativeHeaders = requireNativeScope && buildAttributionHeaders({ project: launch.scope.project, role: launch.scope.role, provider: "codex" });
 
   function windowOpen() {
     if (launch.timeWithinWindow() === null) shutdown.abort();
@@ -170,6 +172,10 @@ export async function runCodexCanary({ launch, signal, onReady = () => {}, openS
       if (!ready || !windowOpen()) return status(res, 503);
       if (req.method !== "POST" || req.url !== canary.route || req.headers.upgrade) return status(res, 404);
       if (!hasBearer(req, bearer)) return status(res, 403);
+      if (nativeHeaders && !Object.entries(nativeHeaders).every(([name, value]) => {
+        const fields = req.headersDistinct[name.toLowerCase()];
+        return fields?.length === 1 && fields[0] === value;
+      })) return status(res, 403);
       if (receipt.admitted !== 0) return status(res, 409);
       if (req.headersDistinct["content-type"]?.length !== 1 ||
           req.headers["content-type"]?.split(";")[0] !== "application/json") return status(res, 415);
