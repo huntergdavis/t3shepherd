@@ -24,6 +24,7 @@ export async function bindPrivateClaude({
       directSelection?.instanceId !== instanceId || typeof directSelection.model !== "string") throw refuse();
 
   const baseline = Buffer.from(directSettings);
+  const savedSelection = structuredClone(directSelection);
   const candidate = JSON.parse(baseline);
   const direct = candidate.providerInstances?.[instanceId];
   if (Object.keys(candidate.providerInstances ?? {}).length !== 1 ||
@@ -76,7 +77,7 @@ export async function bindPrivateClaude({
       // Read settings after the owner stops the private T3 process.
       await stopOwned();
       if (!Buffer.from(await observed()).equals(staged)) throw refuse();
-      return { settings: Buffer.from(baseline), modelSelection: structuredClone(directSelection) };
+      return { settings: Buffer.from(baseline), modelSelection: structuredClone(savedSelection) };
     },
     close() { closed.abort(); return shim.close(); },
   };
