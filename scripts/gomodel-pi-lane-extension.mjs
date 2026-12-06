@@ -24,12 +24,15 @@ function runningRun(dbPath, threadId) {
   }
 }
 
-async function readyRoute(profile, scope, signal) {
+async function readyRoute(profile, scope, signal, sessionId) {
   const { threadId, environmentId, stateDbPath, routePath } = scope;
   const runId = runningRun(stateDbPath, threadId);
   if (!runId || process.env.T3CODE_THREAD_ID !== threadId) throw new Error(routeError);
   const request = { threadId, environmentId, runId, requestId: randomUUID(), pid: process.pid, cli: process.argv[1] };
   signal?.throwIfAborted();
+  if (scope.accountingSession === true) {
+    await publishPilotPiJson(join(profile, "route-session.json"), { request, sessionId });
+  }
   await publishPilotPiJson(join(profile, "waiting.json"), request);
   const deadline = performance.now() + 12_000;
   while (performance.now() < deadline) {
@@ -60,7 +63,11 @@ export default async function registerPilotPiLane(pi) {
     api: "openai-completions", apiKey: "$" + tokenName, baseUrl: "http://127.0.0.1:1",
     models: [{
       id: VIRTUAL_MODELS.worker, name: VIRTUAL_MODELS.worker, type: "chat", input: ["text"],
-      contextWindow: 8192, maxTokens: 256,
+      contextWindow: scope.accountingSession === true ? 16384 : 8192,
+      maxTokens: scope.outputTokens ?? 256,
+      ...(scope.accountingSession === true && { compat: {
+        supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: true, maxTokensField: "max_tokens",
+      } }),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     }],
     streamSimple(model, context, options) {
@@ -70,7 +77,7 @@ export default async function registerPilotPiLane(pi) {
           if (model.provider !== "gomodel" || model.id !== VIRTUAL_MODELS.worker || options?.apiKey !== secret) {
             throw new Error(routeError);
           }
-          const { url, request } = await readyRoute(profile, scope, options.signal);
+          const { url, request } = await readyRoute(profile, scope, options.signal, options.sessionId);
           const stream = openAICompletionsApi().streamSimple({ ...model, baseUrl: url }, context, {
             ...options, apiKey: pilotPiRequestBearer(secret, request),
             maxTokens: Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens),

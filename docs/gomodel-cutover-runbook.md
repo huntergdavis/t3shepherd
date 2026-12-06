@@ -352,3 +352,78 @@ entry outside this path.
    supply the native child launcher, real process readback and gateway
    authorization before a separate activation decision. The module imports
    without launching anything or reading credentials.
+
+### Dedicated Pilot Pi operator command
+
+`scripts/gomodel-pi-operator.mjs` owns a separate native T3 base, one
+`pilot-pi` thread, a private GoModel instance and an OpenCode Go relay.
+It uses the single-lane binding above. It never points the shared T3 or
+Decisions service at this gateway. The approved window allows one
+post-apply accounting turn, with zero retries. After that turn it retains
+the isolated lane and its receipt with admission closed. Wider ongoing
+admission requires a separate decision and configuration.
+
+Create an owner-private mode-0700 root with a new mode-0700 `project`
+directory, a curated `settings.direct.json`, and a separate disposable
+`direct-profile/settings.json`. The settings file must contain a single
+enabled `pilot-pi` entry with the approved Pi CLI path, no custom launch
+args and at most the non-sensitive probe timeout override. Never copy a
+shared provider settings file or operational profile. For `plan.json`, use
+version 1, exact host and numeric UID, and private mode 0600:
+
+- `lane` contains `project` and `role` slugs, a fresh `environment` and
+  `thread` UUID, `cwd` equal to the root's isolated project directory and
+  `model: "shepherd/worker"`. The prospective cell lane is a fresh
+  `t3shepherd/vp-pi-persistent` in this root.
+- `artifacts` contains canonical paths `t3`, `pi` (bundled CLI JS), `compat`
+  (matching Pi AI compat JS) and `gateway`. `pins` contains their SHA-256
+  values and the exact selected runtime `node`, the checkout-local
+  `wrapper`, `extension` and `supervisor` hashes. Use the verified clean
+  reviewed release and preserve T3/Pi package adjacency.
+- `direct` is the saved `{instanceId, model}` selection. Pin the exact
+  bytes as `baselineSha256` and `directProfileSha256`. The
+  `candidateSha256` covers compact JSON of the baseline with only
+  `providerInstances["pilot-pi"].config.binaryPath` changed to the
+  absolute checkout-local `gomodel-pi-operator-child.mjs` and
+  `launchArgs` set to `"--no-tools"`. The child-only generated ingress
+  value stays in the private per-run child launch file and never appears
+  in T3 settings.
+- Set `gatewayPort` to a reserved, unused unprivileged loopback port. Pin
+  `notBefore`, `deadline`, the single non-sensitive `prompt`, and
+  `budget: {uploadBytes, outputTokens, totalTokens}`. The command refuses
+  egress outside the accepted window and budgets. The accounting locator
+  is `ROOT/run/gateway/usage.sqlite`. The single gateway key allows
+  `shepherd/worker` mapped to `opencode-go/deepseek-v4.1-flash`, with
+  admin and passthrough disabled.
+
+From the exact reviewed checkout, run the read-only plan command first:
+
+```sh
+/usr/bin/node scripts/gomodel-pi-operator.mjs plan ROOT
+```
+
+After the exact owner decision, record a private `approval.json` with
+`purpose: "pi-persistent-operator"`, `decision: "approved"`, immutable
+`ownerDecision`, and the reported `planSha256`. Within operator custody
+provide a private `upstream.private.json` with the separately assigned
+OpenCode Go credential under `credential`. The outer supervisor alone
+loads it after plan, artifact, window and approval verification. It
+creates a one-time `run` directory before opening egress. Preserve that
+directory and its markers even after failure.
+
+```sh
+/usr/bin/node scripts/gomodel-pi-operator.mjs apply ROOT
+/usr/bin/node scripts/gomodel-pi-operator.mjs rollback ROOT
+```
+
+Run apply under operator supervision. The second command runs separately
+and addresses only the supervisor owning this root. It requests rollback
+and waits for `run/restored.json`. Expiry, cancellation or a failed check
+also fences the binding. The supervisor stops its owned child and
+gateway, resets the scoped thread selection, verifies the original
+candidate settings before restoring the exact saved bytes, and verifies
+the saved direct profile. It does not dispatch a direct provider turn.
+Results are the sanitized `run/accounting.json` and `run/restored.json`.
+The accounting receipt requires exactly one streamed completion with
+clean EOF and one joined native usage row matching completion ID,
+attribution, mapped model and token totals.
