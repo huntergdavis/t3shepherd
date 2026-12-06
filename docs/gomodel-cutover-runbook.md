@@ -382,3 +382,38 @@ start. Handle a settings mismatch as scoped reconciliation before overwrite.
 The supervisor must provide stopped-byte readback and a dedicated matching
 gateway and outer relay before activation. Keep the LookingGlassNX session,
 the shared T3 instance and the existing one-use Claude qualification out of scope.
+
+### Private Codex Responses launch binding
+
+`bindPrivateCodex` in `scripts/gomodel-codex-private-binding.mjs` prepares
+a single private t3shepherd T3 base, `gpt-6.2-sol` thread and Codex
+app-server. Prepare a private `BASE/project`, standalone direct and routed
+Codex homes, and a private attribution registry tied to the exact T3
+environment and thread. The curated baseline contains only the selected
+Codex entry and its saved direct arguments. Supply both approved MCP
+definitions, which are added to the private routed entry; verify them on
+the actual app-server invocation. The returned app-server-only environment
+contains a different ingress bearer from the relay bearer. It contains no
+upstream credential. Materialize the returned settings and routed profile
+before starting the private T3 and app-server.
+
+The supervisor must provide native run, owned app-server and effective
+home/argv readback, and bind `confirmApply` to the outer relay's
+reviewed apply/status readback. Supply the exact scope, epoch, explicit
+loopback origin, model, a bounded UTC window and `relay.maxRequests` (1–16
+total requests in that window). The shared Responses route accepts
+sequential continuations for the current matching native run, one in
+flight at a time, and rechecks run, app-server and fresh apply on each
+request. An aborted request still consumes its admitted slot. The
+Responses profile keeps request and stream retries at zero. The standalone relay owns OAuth and account
+material and must enforce exact Responses endpoint/model and usage
+accounting. A spent one-use #199 or #204 lease is ineligible. Use a
+dedicated live relay and operator-approved window for any activation.
+
+For rollback close the owned route and stop only the private app-server
+and its T3 instance. `revert(readStopped, stopOwned)` performs that fence
+before comparing the stopped staged settings and routed profile,
+returning their saved direct equivalents and model selection. If bytes
+diverge, reconcile the isolated settings before overwriting. The existing
+shared app-server, desktop Codex daemon, and both one-use entry points
+stay outside this scope.
