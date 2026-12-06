@@ -1,6 +1,6 @@
 import { once } from "node:events";
 import { readFile, realpath } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { openLoopback, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
 
@@ -15,11 +15,15 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
   const privateSource = await realpath(protectedReference);
   const t3Bundle = dirname(t3);
   if ([checkout, dirname(runPath), "/usr", "/proc", "/dev"].some(path => overlaps(path, t3Bundle))) throw refuse();
-  const readonly = ["/usr", checkout, t3Bundle, codex];
+  const readonly = ["/usr", checkout];
+  const nativeTargets = [t3Bundle, codex];
   const profile = join(runPath, "codex-home");
   const writable = [profile, scope.environment, directHome];
   const outerRoot = dirname(runPath);
-  if (readonly.some(path => overlaps(path, outerRoot)) ||
+  if ([...readonly, ...nativeTargets].some(path => overlaps(path, outerRoot)) ||
+      [...readonly, ...nativeTargets, ...writable].some(path => overlaps(path, "/tmp")) ||
+      [...readonly, ...writable, t3Bundle].some(path => overlaps(path, codex)) ||
+      nativeTargets.some(path => overlaps(path, privateSource)) ||
       writable.some(path => path !== profile && overlaps(path, runPath))) throw refuse();
   for (const path of [...readonly, ...writable]) {
     if ((path !== profile && await realpath(path) !== path) || overlaps(path, privateSource)) throw refuse();
@@ -28,25 +32,41 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
   const controller = new AbortController();
   const lifetime = AbortSignal.any([signal, controller.signal, AbortSignal.timeout(Math.max(0, launch.deadline - Date.now()))]);
   const started = Promise.withResolvers();
-  const relay = startRelay({ requireNativeScope: true, signal: lifetime, onReady: started.resolve });
   const incomplete = { event: "codex-shared-stage", result: "incomplete" };
-  let child, exited;
+  let child, exited, relay;
   try {
-    const ready = await Promise.race([relay, started.promise]);
-    if (ready.result !== "ready") return incomplete;
-    if (await realpath(profile) !== profile) throw refuse();
-    const ingress = (await readFile(join(runPath, "ingress.key"), "utf8")).trim();
-    if (!ingress) throw refuse();
-    child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
-      '/usr/bin/ip link set lo up && exec "$@"', "codex-shared", "/usr/bin/bwrap", "--die-with-parent",
+    child = startQualification(["--fork", "--mount", "--mount-proc", "/bin/sh", "-ec", `
+      archive_tool=$1
+      shift
+      /usr/bin/mount -t tmpfs -o size=1g,nosuid,nodev tmpfs /tmp
+      /usr/bin/python3 -I -S "$archive_tool" unpack
+      exec 4<&-
+      /usr/bin/mount -o remount,ro,nosuid,nodev /tmp
+      /usr/bin/python3 -I -S "$archive_tool" "$1" "$2" "$3"
+      shift 3
+      /usr/bin/ip link set lo up
+      exec "$@"
+    `, "codex-shared", join(checkout, "scripts/gomodel-codex-native-archive.py"),
+      basename(t3), launch.nativeRelease.t3Sha256, launch.nativeRelease.codexSha256,
+      "/usr/bin/bwrap", "--die-with-parent",
+      "--ro-bind", "/tmp/codex-native-release/t3", t3Bundle,
+      "--ro-bind", "/tmp/codex-native-release/codex", codex,
       ...readonly.flatMap(path => ["--ro-bind", path, path]),
       "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
       "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
       ...writable.flatMap(path => ["--bind", path, path]),
       "--remount-ro", "/", "--chdir", scope.projectPath, process.execPath, join(checkout, "scripts/gomodel-codex-shared-worker.mjs"),
-    ], { env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    ], { env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, stdio: ["ignore", "ignore", "ignore", "ipc", launch.nativeRelease.fd] });
     exited = once(child, "close");
     void exited.catch(() => {});
+    const [hello] = await Promise.race([once(child, "message", { signal: lifetime }), exited.then(() => [])]);
+    if (hello?.type !== "codex-shared-ready") throw refuse();
+    relay = startRelay({ requireNativeScope: true, signal: lifetime, onReady: started.resolve });
+    const ready = await Promise.race([relay, started.promise]);
+    if (ready.result !== "ready") return incomplete;
+    if (await realpath(profile) !== profile) throw refuse();
+    const ingress = (await readFile(join(runPath, "ingress.key"), "utf8")).trim();
+    if (!ingress) throw refuse();
     let forwarded = false;
     const peer = createQualificationPeer(child, async op => {
       if (op !== "relay-result") throw refuse();
@@ -69,8 +89,6 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
       }
       return { type: "text/event-stream", body: response };
     });
-    const [hello] = await Promise.race([once(child, "message", { signal: lifetime }), exited.then(() => [])]);
-    if (hello?.type !== "codex-shared-ready") throw refuse();
     const result = await peer.call("exercise", { scope, launchEpoch: launch.launchEpoch, runPath,
       directHome, ingress, profilePort: ready.port }, 300_000, lifetime);
     lifetime.throwIfAborted();

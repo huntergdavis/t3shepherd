@@ -26,11 +26,12 @@ import { planProviderConfig } from "../../scripts/gomodel-provider-config.mjs";
 import { readFixtureJson } from "../../scripts/gomodel-qualification-runtime.mjs";
 import { prepareCanaryLaunch, sha256, writePrivateJson } from "./gomodel-codex-canary-launch.mjs";
 
-const [t3, codex, binary, mode] = process.argv.slice(2);
+const [t3, codex, binary, mode, nativeArchive] = process.argv.slice(2);
 assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
-assert.ok(mode === undefined || mode === "--native" || mode === "--entry" || mode === "--entry-no-native-delta");
+assert.ok([undefined, "--native", "--entry", "--entry-no-native-delta", "--entry-binary-mismatch"].includes(mode));
 const noNativeDelta = mode === "--entry-no-native-delta";
-const entry = mode === "--entry" || noNativeDelta;
+const binaryMismatch = mode === "--entry-binary-mismatch";
+const entry = mode === "--entry" || noNativeDelta || binaryMismatch;
 const native = mode === "--native" || entry;
 const t3Sha = native
   ? "8c2326d938f3bb9d13853a2e66a385f78eb556c27e1224d77a994e678efd9095"
@@ -231,6 +232,17 @@ try {
     const checkout = fileURLToPath(new URL("../../", import.meta.url)).replace(/\/$/, "");
     const [revision, tree] = execFileSync("/usr/bin/git", ["rev-parse", "HEAD", "HEAD^{tree}"],
       { cwd: checkout, encoding: "utf8" }).trim().split("\n");
+    let archive = nativeArchive;
+    if (binaryMismatch) {
+      const staging = join(fixtureHome, "mismatched-release");
+      await mkdir(join(staging, "t3"), { recursive: true });
+      await writeFile(join(staging, "t3", "t3"), "mismatched synthetic T3 bytes", { mode: 0o700 });
+      await writeFile(join(staging, "codex"), "mismatched synthetic Codex bytes", { mode: 0o700 });
+      archive = join(fixtureHome, "mismatched-release.tar");
+      execFileSync("/usr/bin/tar", ["-cf", archive, "-C", staging, "t3", "codex"]);
+    }
+    const archiveSha = await stageFileDigest(archive);
+    f.target.release.nativeArchive = { path: archive, sha256: archiveSha };
     Object.assign(f.target.release, { revision, tree });
     Object.assign(f.target.scope, { operator: "hunter", host: "cell", stopRestore: "hunter", directProbePort: 40317,
       protectedReference: authFile });
@@ -250,14 +262,16 @@ try {
       const [output, errors, [code]] = await Promise.all([collect(child.stdout), collect(child.stderr), exited]);
       return { code, receipt: JSON.parse(output || errors.split("\n").at(-1)) };
     }
-    for (const field of noNativeDelta ? [] : ["purpose", "scope", "rollback", "rollback-bytes"]) {
+    for (const field of noNativeDelta || binaryMismatch ? [] : ["purpose", "scope", "rollback", "rollback-bytes", "archive-pin"]) {
       if (field === "purpose") f.approval.purpose = "codex-relay-canary";
       if (field === "scope") f.target.scope.role = "other";
       if (field === "rollback") f.target.policy.directRollbackProof = false;
       if (field === "rollback-bytes") await writeFile(baseline, "unapproved fixture baseline", options);
+      if (field === "archive-pin") f.target.release.nativeArchive.sha256 = "0".repeat(64);
       await f.save();
       assert.deepEqual(await invoke(), { code: 1, receipt: { event: "codex-canary", result: "launch_refused" } });
       await assert.rejects(readFile(join(f.runPath, ".claimed")), { code: "ENOENT" });
+      f.target.release.nativeArchive.sha256 = archiveSha;
       f.approval.purpose = "codex-shared-stage";
       f.target.scope.role = "vp-canary";
       f.target.policy.directRollbackProof = true;
@@ -266,7 +280,13 @@ try {
     await f.save();
     const result = await invoke();
     assert.ifError(upstreamError);
-    if (noNativeDelta) {
+    if (binaryMismatch) {
+      assert.deepEqual(result, { code: 1, receipt: { event: "codex-shared-stage", result: "incomplete" } });
+      assert.equal(hits, 0);
+      await readFile(join(f.runPath, ".claimed"));
+      await assert.rejects(readFile(join(f.runPath, "ingress.key")), { code: "ENOENT" });
+      console.log(JSON.stringify({ exactEntry: true, nativeBinaryMismatchRefused: true, hits }));
+    } else if (noNativeDelta) {
       assert.deepEqual(result, { code: 1, receipt: { event: "codex-shared-stage", result: "incomplete" } });
       assert.equal(hits, 1);
       assert.ok((await readFile(f.settingsPath)).equals(directSettings));
@@ -286,7 +306,7 @@ try {
       assert.equal(result.receipt.addedRoutedTraffic, 0);
       assert.equal(hits, 1);
       assert.ok((await readFile(f.settingsPath)).equals(directSettings));
-      console.log(JSON.stringify({ exactEntry: true, wrongPurposeScopeRollbackRefused: true, receipt: result.receipt }));
+      console.log(JSON.stringify({ exactEntry: true, wrongPurposeScopeRollbackArchiveRefused: true, receipt: result.receipt }));
     }
   } else {
   service = withCodexCanaryLaunch(f.inputs, async launch => {
