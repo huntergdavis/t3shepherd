@@ -67,7 +67,7 @@ function status(res, code) {
 }
 
 // The CLI supplies a claimed launch and the fixed TLS relay. Tests supply a loopback slot.
-export async function runCodexCanary({ launch, signal, onReady = () => {}, openSlot, requireNativeScope = false }) {
+export async function runCodexCanary({ launch, signal, onReady = () => {}, openSlot, requireNativeScope = false, preparedProfile = false }) {
   const receipt = {
     event: "codex-canary", result: "startup_failed", destination,
     model: canary.selectedModel, scope: canary.userPath, epoch: null, appliedAt: null,
@@ -147,7 +147,7 @@ export async function runCodexCanary({ launch, signal, onReady = () => {}, openS
         started.namespace === await readlink("/proc/self/ns/net")) throw canaryRefused();
     receipt.isolatedWorker = true;
 
-    await mkdir(profileDir, { mode: 0o700 });
+    if (!preparedProfile) await mkdir(profileDir, { mode: 0o700 });
     const relayDir = join(state, "relay");
     await mkdir(relayDir, { mode: 0o700 });
     if (!await bindingMatches() || !windowOpen()) throw canaryRefused();

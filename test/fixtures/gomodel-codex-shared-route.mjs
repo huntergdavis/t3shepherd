@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { createServer as createHttpServer } from "node:http";
 import { createConnection } from "node:net";
@@ -284,6 +284,7 @@ try {
       assert.deepEqual(result, { code: 1, receipt: { event: "codex-shared-stage", result: "incomplete" } });
       assert.equal(hits, 0);
       await readFile(join(f.runPath, ".claimed"));
+      await assert.rejects(lstat(join(f.runPath, "gateway")), { code: "ENOENT" });
       await assert.rejects(readFile(join(f.runPath, "ingress.key")), { code: "ENOENT" });
       console.log(JSON.stringify({ exactEntry: true, nativeBinaryMismatchRefused: true, hits }));
     } else if (noNativeDelta) {

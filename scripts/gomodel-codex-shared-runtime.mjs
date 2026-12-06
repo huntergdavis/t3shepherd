@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { readFile, realpath } from "node:fs/promises";
+import { mkdir, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { openLoopback, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
@@ -35,6 +35,7 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
   const incomplete = { event: "codex-shared-stage", result: "incomplete" };
   let child, exited, relay;
   try {
+    await mkdir(profile, { mode: 0o700 });
     child = startQualification(["--fork", "--mount", "--mount-proc", "/bin/sh", "-ec", `
       archive_tool=$1
       shift
@@ -61,7 +62,7 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
     void exited.catch(() => {});
     const [hello] = await Promise.race([once(child, "message", { signal: lifetime }), exited.then(() => [])]);
     if (hello?.type !== "codex-shared-ready") throw refuse();
-    relay = startRelay({ requireNativeScope: true, signal: lifetime, onReady: started.resolve });
+    relay = startRelay({ requireNativeScope: true, preparedProfile: true, signal: lifetime, onReady: started.resolve });
     const ready = await Promise.race([relay, started.promise]);
     if (ready.result !== "ready") return incomplete;
     if (await realpath(profile) !== profile) throw refuse();
