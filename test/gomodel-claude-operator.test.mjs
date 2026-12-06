@@ -287,6 +287,19 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
       await assert.rejects(readFile(join(work, "claim.json")), { code: "ENOENT" });
     } finally { hold.kill(); await held; }
 
+    const serviceBinary = join(base, "t3");
+    await copyFile(node, serviceBinary);
+    const service = spawn(serviceBinary, ["-e", "setInterval(() => {}, 1000)", "serve"], {
+      cwd: tmpdir(), env: { T3CODE_HOME: base }, stdio: "ignore",
+    });
+    const serviceExited = once(service, "close");
+    await once(service, "spawn");
+    try {
+      assert.equal((await (await apply(pin)).closed)[0], 1);
+      await assert.rejects(readFile(join(work, "claim.json")), { code: "ENOENT" });
+      assert.equal(service.exitCode, null);
+    } finally { service.kill(); await serviceExited; }
+
     const mountedMarker = join(lane.cwd, "misplaced-custody");
     await writeFile(mountedMarker, "inert-synthetic-marker", { mode: 0o600 });
     assert.equal((await (await apply(pin, undefined, mountedMarker)).closed)[0], 1);

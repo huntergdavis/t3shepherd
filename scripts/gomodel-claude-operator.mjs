@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -98,6 +98,23 @@ async function noPrivateClaude(cwd, observedPid) {
   }
 }
 
+async function serviceHome(proc) {
+  const environment = await readFile(proc + "/environ");
+  const key = Buffer.from("T3CODE_HOME=");
+  try {
+    for (let offset = 0; offset < environment.length;) {
+      const delimiter = environment.indexOf(0, offset);
+      const end = delimiter === -1 ? environment.length : delimiter;
+      if (end > offset + key.length && environment.subarray(offset, offset + key.length).equals(key)) {
+        return environment.toString("utf8", offset + key.length, end);
+      }
+      offset = end + 1;
+    }
+  } finally {
+    environment.fill(0);
+  }
+}
+
 async function requireHostStopped({ lane, artifacts }) {
   const underState = path => path === lane.base || inside(path, lane.cwd) || inside(path, join(lane.base, "userdata"));
   for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
@@ -108,8 +125,11 @@ async function requireHostStopped({ lane, artifacts }) {
       const executable = (await readlink(proc + "/exe")).replace(/ \(deleted\)$/, "");
       if (executable !== artifacts.t3 && !["t3", "t3code", "t3code-native"].includes(basename(executable))) continue;
       const argv = (await readFile(proc + "/cmdline", "utf8")).split("\0");
-      requireScope(!argv.some((arg, index) => arg === "--base-dir=" + lane.base ||
-        (arg === "--base-dir" && argv[index + 1] === lane.base)), "host T3 process");
+      const index = argv.findIndex(arg => arg === "--base-dir" || arg.startsWith("--base-dir="));
+      const base = index >= 0
+        ? (argv[index] === "--base-dir" ? argv[index + 1] : argv[index].slice("--base-dir=".length))
+        : (argv.includes("serve") ? await serviceHome(proc) : undefined);
+      requireScope(!base || resolve(cwd, base) !== lane.base, "host T3 process");
     } catch (error) {
       if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
     }
