@@ -520,3 +520,55 @@ A mismatch or timeout closes admission and runs the existing scoped
 rollback. Exhaustion closes further intake for the window. The rollback
 command still addresses the original claim and can fence work during
 intake or an active turn.
+
+### Private Claude operator command
+
+Use the accepted release of `scripts/gomodel-claude-operator.mjs` on Linux.
+The plan is a 0600 JSON file directly inside the dedicated private T3 base.
+Prepare directories `BASE`, `BASE/project` and `BASE/userdata` as 0700,
+`BASE/userdata/settings.json` as the stopped 0600 direct baseline, and a
+private state and registry with the exact existing thread and saved model
+selection. Choose a fresh base for each claim. The operator refuses an
+existing claim directory.
+
+The plan carries `lane` with `base`, `cwd`, `project` (t3shepherd),
+`role`, `threadId` and `environmentId`. It carries `artifacts` and `pins`
+with `t3`, `claude` and `gateway` pathname and SHA-256 entries respectively,
+`direct` with the saved model selection, `baselineSha256` with the exact
+settings digest, and `gatewayPort` for the dedicated namespace. Set
+`starts` and `expires` to the approved UTC times, `inputReserve`,
+`maxOutput` and `maxTokens` to the operator-approved ceilings, and
+`prompt` to the approved single acceptance message. The reservation
+includes the serialized Messages body plus framing and is checked against
+the actual input and cache usage on completion.
+
+Under operator custody, use the pinned executable and pass the approved
+plan digest and a 0600 OAuth file descriptor to the outer relay:
+
+```bash
+node "$RELEASE/scripts/gomodel-claude-operator.mjs" apply "$PLAN" "$PLAN_SHA256" 3< "$OUTER_OAUTH_FILE"
+```
+
+The private PID/network namespace contains the loopback shim, T3, Claude,
+and dedicated GoModel. Its only provider egress is one bounded OAuth
+Messages stream over inherited IPC. GoModel usage is at
+`BASE/claude-operator/tmp/claude-gateway/usage.sqlite`. The worker records
+the effective sanitized candidate digest in `staged.json` and writes
+`accounting.json` after the provider stream, native run, Claude transcript
+and one new usage row agree. The unit remains under the approved deadline
+after the one acceptance turn, with the outer relay slot spent.
+
+Rollback sends cancellation to the exact claimed plan without needing
+OAuth or revalidating launch prerequisites:
+
+```bash
+node "$RELEASE/scripts/gomodel-claude-operator.mjs" rollback "$PLAN" "$PLAN_SHA256"
+```
+
+Wait for `BASE/claude-operator/restored.json` and the apply process exit.
+Cancellation and expiry close admission before interrupting any owned
+active run and stopping the private processes. Restore requires the exact
+staged settings, verified shutdown, pinned executable direct entry points
+and native direct-selection readback. A `restore-refused.json` receipt
+requires reconciliation of that private base before direct start. Restore
+does not dispatch a direct provider turn.

@@ -36,7 +36,7 @@ export async function bindPrivateClaude({
     registryDbPath: join(base, "roles.sqlite"), environmentId, ttlMs: 0 });
   const hints = { projectId: project, threadId, provider: instanceId, providerInstanceId: instanceId, environmentId };
   const expected = { project, role: roleSlug, ambiguous: false };
-  const token = randomBytes(32).toString("hex");
+  const token = "sk-ant-oat01-" + randomBytes(32).toString("hex");
   const closed = new AbortController();
   const lifetime = signal ? AbortSignal.any([closed.signal, signal]) : closed.signal;
   let admitted;
