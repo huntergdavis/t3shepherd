@@ -59,9 +59,10 @@ export function rpcClient(ws) {
 }
 
 export class NativePiT3StartupError extends Error {
-  constructor(message, shutdown, cause) {
+  constructor(message, shutdown, cause, step) {
     super(message, { cause });
     this.shutdown = shutdown;
+    this.step = step;
   }
 }
 
@@ -73,7 +74,7 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
   };
   const resetScopes = ["orchestration:operate", "orchestration:read"];
   const token = await issue([...resetScopes, "providers:manage"]).catch(error => {
-    throw new NativePiT3StartupError("Unable to issue a disposable T3 RPC session", "not-spawned", error);
+    throw new NativePiT3StartupError("Unable to issue a disposable T3 RPC session", "not-spawned", error, "session issue");
   });
   let origin, child, closed;
   try {
@@ -85,7 +86,7 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     await once(child, "spawn");
   } catch (error) {
     throw new NativePiT3StartupError("Unable to spawn disposable T3",
-      child?.pid === undefined ? "not-spawned" : "unverified", error);
+      child?.pid === undefined ? "not-spawned" : "unverified", error, "serve spawn");
   }
   let ws, stopping;
   let phase = "environment discovery";
@@ -166,8 +167,8 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     try {
       await stop();
     } catch (shutdownError) {
-      throw new NativePiT3StartupError(message + "; shutdown failed", "unverified", shutdownError);
+      throw new NativePiT3StartupError(message + "; shutdown failed", "unverified", shutdownError, phase);
     }
-    throw new NativePiT3StartupError(message, "stopped", error);
+    throw new NativePiT3StartupError(message, "stopped", error, phase);
   }
 }

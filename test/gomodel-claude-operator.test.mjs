@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
 import { test } from "node:test";
+import { NativePiT3StartupError } from "../scripts/gomodel-pi-native-t3.mjs";
 import { runClaudeOperator } from "../scripts/gomodel-claude-operator.mjs";
 import { closeListener, listener, loopback } from "../scripts/gomodel-claude-site-binding.mjs";
 
@@ -84,6 +85,8 @@ async function exerciseOperator(t, drift, cancelAt) {
   let sent, nativeStopped = false, gatewayStopped = false, upstreamCalls = 0, gatewayStarts = 0, nativeStarts = 0;
   if (cancelAt === "gateway") controller.abort();
   const view = { runs: [], attempts: [], providerTurns: [] };
+  const mutations = [];
+  if (cancelAt === "foreign-run") view.runs.push({ id: "foreign-run", status: "running" });
   let send;
   const operation = runClaudeOperator(plan, {
     planSha, signal: controller.signal,
@@ -97,6 +100,9 @@ async function exerciseOperator(t, drift, cancelAt) {
     findChild: async () => ({ pid: 1 }), verifyChild: async () => true,
     async startNative() {
       nativeStarts++;
+      if (cancelAt === "startup-failure") {
+        throw new NativePiT3StartupError("inert diagnostic marker", "unverified", undefined, "environment discovery");
+      }
       const profile = join(base, "claude-routed");
       const env = Object.fromEntries(JSON.parse(await readFile(settings)).providerInstances.claudeAgent.environment
         .map(({ name, value }) => [name, value]));
@@ -110,6 +116,7 @@ async function exerciseOperator(t, drift, cancelAt) {
         processState: () => nativeStopped ? "exited" : "exit-not-observed",
         async rpc(method, command) {
           if (method.endsWith("getThreadProjection")) return view;
+          mutations.push(command.type);
           if (command.type === "thread.model-selection.set") return saveSelection(command.modelSelection);
           assert.equal(command.type, "message.dispatch");
           state.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('owned-run', 'claude-thread', 1, 'running', 'claudeAgent', 'provider-thread', NULL)");
@@ -168,6 +175,38 @@ async function exerciseOperator(t, drift, cancelAt) {
     },
   });
   void operation.catch(() => {});
+  if (cancelAt === "startup-failure") {
+    await assert.rejects(operation, /restore refused/);
+    const receipt = await readFile(join(work, "restore-refused.json"), "utf8");
+    assert.deepEqual(JSON.parse(receipt), {
+      planSha256: planSha,
+      failure: "strict stopped-state verification",
+      restoreStage: "owned exit verification",
+      operationStage: "native startup",
+      nativeStartupStep: "environment discovery",
+    });
+    assert.doesNotMatch(receipt, /inert diagnostic marker/);
+    assert.equal(nativeStarts, 1);
+    assert.equal(upstreamCalls, 0);
+    assert.notDeepEqual(await readFile(settings), baseline);
+    return;
+  }
+  if (cancelAt === "foreign-run") {
+    await assert.rejects(operation, /restore refused/);
+    assert.deepEqual(mutations, []);
+    assert.equal(upstreamCalls, 0);
+    assert.ok(nativeStopped && gatewayStopped);
+    assert.notDeepEqual(await readFile(settings), baseline);
+    await assert.rejects(readFile(join(work, "restored.json")), { code: "ENOENT" });
+    const receipt = JSON.parse(await readFile(join(work, "restore-refused.json")));
+    assert.deepEqual(receipt, {
+      planSha256: planSha,
+      failure: "strict stopped-state verification",
+      restoreStage: "active run ownership",
+      operationStage: "native projection",
+    });
+    return;
+  }
   if (cancelAt) {
     await assert.rejects(operation, /accounting/);
     assert.equal(gatewayStarts, cancelAt === "gateway" ? 0 : 1);
@@ -192,7 +231,7 @@ async function exerciseOperator(t, drift, cancelAt) {
   if (drift) {
     await assert.rejects(operation, /restore refused/);
     assert.equal(await readFile(settings, "utf8"), "changed after staging");
-    assert.ok(await readFile(join(work, "restore-refused.json")));
+    assert.equal(JSON.parse(await readFile(join(work, "restore-refused.json"))).restoreStage, "stopped staged settings");
     await assert.rejects(readFile(join(work, "restored.json")), { code: "ENOENT" });
   } else {
     const result = await operation;
@@ -209,6 +248,12 @@ test("Claude operator joins one scoped Messages turn and rollback restores exact
 
 test("Claude rollback delivers cancellation and refuses restoration over settings drift",
   { timeout: 15000 }, t => exerciseOperator(t, true));
+
+test("Claude refusal records separate sanitized startup and restoration stages", { timeout: 15000 },
+  t => exerciseOperator(t, false, "startup-failure"));
+
+test("Claude rollback reports foreign active run ownership without a reset RPC", { timeout: 15000 },
+  t => exerciseOperator(t, false, "foreign-run"));
 
 for (const phase of ["gateway", "native"]) {
   test("Claude cancellation fences " + phase + " startup", { timeout: 15000 },
