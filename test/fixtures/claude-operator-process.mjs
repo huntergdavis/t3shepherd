@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,7 +8,7 @@ import { installBoundWebSocket } from "./bound-websocket.mjs";
 
 const kind = basename(process.argv[1], ".mjs");
 const plan = JSON.parse(readFileSync(new URL("./fixture.json", import.meta.url)));
-const { base, marker, relayMarker, events, settings, baseline, environmentId, threadId } = plan;
+const { base, marker, relayMarker, companion, companionBytes, events, settings, baseline, environmentId, threadId } = plan;
 const note = event => appendFileSync(events, event + "\n");
 const assertStaged = () => assert.notEqual(readFileSync(settings, "utf8"), baseline);
 
@@ -17,6 +17,11 @@ for (const path of [marker, relayMarker]) {
   assert.equal(existsSync("/proc/1/root" + path), false);
 }
 note("custody-" + kind);
+if (kind === "t3") {
+  assert.equal(readFileSync(companion, "utf8"), companionBytes);
+  assert.throws(() => writeFileSync(companion, "unexpected write"), { code: "EROFS" });
+  note("readonly-companion");
+}
 
 if (kind === "gateway") {
   const config = JSON.parse(readFileSync("config.yaml"));

@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { open, readFile, copyFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, copyFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -276,14 +276,24 @@ test("public apply hides custody, refuses host ownership, and joins IPC cancella
     const events = join(lane.cwd, "events.log");
     await writeFile(marker, "inert-synthetic-marker", { mode: 0o600 });
     await writeFile(relayMarker, "outer-only relay state");
+    const runtime = join(base, "fixture-t3-runtime");
+    const companions = join(runtime, "node_modules", "undici");
+    await mkdir(companions, { recursive: true });
+    const companion = join(companions, "index.js");
+    const companionBytes = "inert runtime companion";
+    await writeFile(companion, companionBytes);
     const fixturePlan = join(lane.cwd, "fixture.json");
-    await writeFile(fixturePlan, JSON.stringify({ ...lane, marker, relayMarker, events, settings, baseline: baseline.toString() }));
+    await writeFile(fixturePlan, JSON.stringify({ ...lane, marker, relayMarker, companion, companionBytes,
+      events, settings, baseline: baseline.toString() }));
     const source = await readFile(new URL("./fixtures/claude-operator-process.mjs", import.meta.url), "utf8");
-    await copyFile(new URL("./fixtures/bound-websocket.mjs", import.meta.url), join(lane.cwd, "bound-websocket.mjs"));
-    for (const kind of ["t3", "gateway"]) {
-      await writeFile(join(lane.cwd, kind + ".mjs"), "#!" + node + "\n" +
-        source, { mode: 0o700 });
-    }
+    const websocket = join(lane.cwd, "bound-websocket.mjs");
+    await copyFile(new URL("./fixtures/bound-websocket.mjs", import.meta.url), websocket);
+    const t3 = join(runtime, "t3.mjs");
+    await writeFile(t3, "#!" + node + "\n" + source
+      .replace('"./bound-websocket.mjs"', JSON.stringify(websocket))
+      .replace('new URL("./fixture.json", import.meta.url)', JSON.stringify(fixturePlan)), { mode: 0o700 });
+    const gateway = join(lane.cwd, "gateway.mjs");
+    await writeFile(gateway, "#!" + node + "\n" + source, { mode: 0o700 });
     await writeFile(join(lane.cwd, "claude.mjs"), `
 import { appendFileSync } from "node:fs";
 const { ANTHROPIC_BASE_URL, CLAUDE_CODE_OAUTH_TOKEN } = process.env;
@@ -295,8 +305,8 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
   body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, max_tokens: 20, messages: [] }),
 }).catch(() => {});
 `);
-    const artifacts = { t3: join(lane.cwd, "t3.mjs"), claude: node, gateway: join(lane.cwd, "gateway.mjs") };
-    const pins = {};
+    const artifacts = { t3, claude: node, gateway };
+    const pins = { t3Companions: sha(sha(companionBytes) + "  ./undici/index.js\n") };
     for (const [name, path] of Object.entries(artifacts)) pins[name] = sha(await readFile(path));
     const plan = { lane, artifacts, pins, direct, baselineSha256: sha(baseline), gatewayPort: 32947,
       starts: new Date(Date.now() - 1000).toISOString(), expires: new Date(Date.now() + 60000).toISOString(),
@@ -322,6 +332,9 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
     assert.equal((await (await apply("0".repeat(64))).closed)[0], 1);
     const wrongArtifact = await writePlan({ ...plan, pins: { ...pins, t3: "0".repeat(64) } });
     assert.equal((await (await apply(wrongArtifact)).closed)[0], 1);
+    const wrongCompanions = await writePlan({ ...plan, pins: { ...pins, t3Companions: "0".repeat(64) } });
+    assert.equal((await (await apply(wrongCompanions)).closed)[0], 1);
+    await assert.rejects(readFile(join(work, "claim.json")), { code: "ENOENT" });
     assert.equal(await writePlan(plan), pin);
 
     const hold = spawn("/usr/bin/sleep", ["25"], { cwd: lane.cwd, stdio: "ignore" });
