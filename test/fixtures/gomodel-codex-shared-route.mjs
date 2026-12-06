@@ -28,8 +28,9 @@ import { prepareCanaryLaunch, sha256, writePrivateJson } from "./gomodel-codex-c
 
 const [t3, codex, binary, mode] = process.argv.slice(2);
 assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
-assert.ok(mode === undefined || mode === "--native" || mode === "--entry");
-const entry = mode === "--entry";
+assert.ok(mode === undefined || mode === "--native" || mode === "--entry" || mode === "--entry-no-native-delta");
+const noNativeDelta = mode === "--entry-no-native-delta";
+const entry = mode === "--entry" || noNativeDelta;
 const native = mode === "--native" || entry;
 const t3Sha = native
   ? "8c2326d938f3bb9d13853a2e66a385f78eb556c27e1224d77a994e678efd9095"
@@ -180,18 +181,22 @@ try {
       const fragment = text => ({ type: "output_text", text, annotations: [] });
       const delta = text => frame("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: text });
       res.writeHead(200, { "Content-Type": "text/event-stream" }).write(frame("response.created", { response }) +
+        // Valid SSE text delta at the outer transport, but no active item for
+        // stock Codex to project when that delta reaches the native consumer.
+        (noNativeDelta ? delta("CAN") : "") +
         frame("response.output_item.added", { output_index: 0, item }) +
-        frame("response.content_part.added", { item_id: item.id, output_index: 0, content_index: 0, part: fragment("") }) + delta("CAN"));
-      if (native) {
+        frame("response.content_part.added", { item_id: item.id, output_index: 0, content_index: 0, part: fragment("") }) +
+        (noNativeDelta ? "" : delta("CAN")));
+      if (native && !noNativeDelta) {
         const db = new DatabaseSync(join(launchScope.environment, "userdata", "statev2.sqlite"), { readOnly: true });
         try {
           const read = db.prepare("SELECT run_id FROM orchestration_v2_projection_turn_items " +
             "WHERE thread_id = ? AND type = 'assistant_message' AND status = 'running' AND json_extract(payload_json, '$.text') = 'CAN'");
           firstDelta.resolve((await until(() => read.get(launchScope.thread), "native first delta", 7000)).run_id);
         } finally { db.close(); }
-      } else assert.ok(await Promise.race([firstDelta.promise, delay(7000, null, { ref: false })]));
+      } else if (!native) assert.ok(await Promise.race([firstDelta.promise, delay(7000, null, { ref: false })]));
       const output = [{ ...item, status: "completed", content: [fragment("CANARY")] }];
-      res.end(delta("ARY") + frame("response.output_item.done", { output_index: 0, item: output[0] }) +
+      res.end((noNativeDelta ? "" : delta("ARY")) + frame("response.output_item.done", { output_index: 0, item: output[0] }) +
         frame("response.completed", { response: { ...response, output, status: "completed", usage: {
           ...usage, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 },
         } } }));
@@ -245,7 +250,7 @@ try {
       const [output, errors, [code]] = await Promise.all([collect(child.stdout), collect(child.stderr), exited]);
       return { code, receipt: JSON.parse(output || errors.split("\n").at(-1)) };
     }
-    for (const field of ["purpose", "scope", "rollback", "rollback-bytes"]) {
+    for (const field of noNativeDelta ? [] : ["purpose", "scope", "rollback", "rollback-bytes"]) {
       if (field === "purpose") f.approval.purpose = "codex-relay-canary";
       if (field === "scope") f.target.scope.role = "other";
       if (field === "rollback") f.target.policy.directRollbackProof = false;
@@ -261,17 +266,28 @@ try {
     await f.save();
     const result = await invoke();
     assert.ifError(upstreamError);
-    assert.equal(result.code, 0, JSON.stringify(result));
-    assert.equal(result.receipt.event, "codex-shared-stage");
-    assert.deepEqual(result.receipt.responseUsage, usage);
-    assert.deepEqual(result.receipt.nativeUsage, { requests: 1, ...usage });
-    assert.equal(result.receipt.nativeAttribution, canary.userPath);
-    assert.equal(result.receipt.nativeRunSha256, sha256(await firstDelta.promise));
-    assert.ok(result.receipt.bypass && result.receipt.restored && result.receipt.nativeCleanup);
-    assert.equal(result.receipt.addedRoutedTraffic, 0);
-    assert.equal(hits, 1);
-    assert.ok((await readFile(f.settingsPath)).equals(directSettings));
-    console.log(JSON.stringify({ exactEntry: true, wrongPurposeScopeRollbackRefused: true, receipt: result.receipt }));
+    if (noNativeDelta) {
+      assert.deepEqual(result, { code: 1, receipt: { event: "codex-shared-stage", result: "incomplete" } });
+      assert.equal(hits, 1);
+      assert.ok((await readFile(f.settingsPath)).equals(directSettings));
+      await assert.rejects(readFile(join(f.runPath, "ingress.key")), { code: "ENOENT" });
+      await closeListener(upstream);
+      upstream = undefined;
+      console.log(JSON.stringify({ exactEntry: true, noNativeDeltaRefused: true, restored: true, hits }));
+      process.exitCode = 0;
+    } else {
+      assert.equal(result.code, 0, JSON.stringify(result));
+      assert.equal(result.receipt.event, "codex-shared-stage");
+      assert.deepEqual(result.receipt.responseUsage, usage);
+      assert.deepEqual(result.receipt.nativeUsage, { requests: 1, ...usage });
+      assert.equal(result.receipt.nativeAttribution, canary.userPath);
+      assert.equal(result.receipt.nativeRunSha256, sha256(await firstDelta.promise));
+      assert.ok(result.receipt.bypass && result.receipt.restored && result.receipt.nativeCleanup);
+      assert.equal(result.receipt.addedRoutedTraffic, 0);
+      assert.equal(hits, 1);
+      assert.ok((await readFile(f.settingsPath)).equals(directSettings));
+      console.log(JSON.stringify({ exactEntry: true, wrongPurposeScopeRollbackRefused: true, receipt: result.receipt }));
+    }
   } else {
   service = withCodexCanaryLaunch(f.inputs, async launch => {
     launchScope = launch.scope;

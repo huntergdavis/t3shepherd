@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { realpath } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { openLoopback, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
@@ -16,9 +16,13 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
   const t3Bundle = dirname(t3);
   if ([checkout, dirname(runPath), "/usr", "/proc", "/dev"].some(path => overlaps(path, t3Bundle))) throw refuse();
   const readonly = ["/usr", checkout, t3Bundle, codex];
-  const writable = [runPath, scope.environment, directHome];
+  const profile = join(runPath, "codex-home");
+  const writable = [profile, scope.environment, directHome];
+  const outerRoot = dirname(runPath);
+  if (readonly.some(path => overlaps(path, outerRoot)) ||
+      writable.some(path => path !== profile && overlaps(path, runPath))) throw refuse();
   for (const path of [...readonly, ...writable]) {
-    if (await realpath(path) !== path || overlaps(path, privateSource)) throw refuse();
+    if ((path !== profile && await realpath(path) !== path) || overlaps(path, privateSource)) throw refuse();
   }
   await launch.checkBinding();
   const controller = new AbortController();
@@ -30,13 +34,16 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
   try {
     const ready = await Promise.race([relay, started.promise]);
     if (ready.result !== "ready") return incomplete;
+    if (await realpath(profile) !== profile) throw refuse();
+    const ingress = (await readFile(join(runPath, "ingress.key"), "utf8")).trim();
+    if (!ingress) throw refuse();
     child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
       '/usr/bin/ip link set lo up && exec "$@"', "codex-shared", "/usr/bin/bwrap", "--die-with-parent",
       ...readonly.flatMap(path => ["--ro-bind", path, path]),
       "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
       "--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev",
       ...writable.flatMap(path => ["--bind", path, path]),
-      "--chdir", scope.projectPath, process.execPath, join(checkout, "scripts/gomodel-codex-shared-worker.mjs"),
+      "--remount-ro", "/", "--chdir", scope.projectPath, process.execPath, join(checkout, "scripts/gomodel-codex-shared-worker.mjs"),
     ], { env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, stdio: ["ignore", "ignore", "ignore", "ipc"] });
     exited = once(child, "close");
     void exited.catch(() => {});
@@ -65,7 +72,7 @@ export async function runNativeSharedStage({ launch, startRelay, runPath, checko
     const [hello] = await Promise.race([once(child, "message", { signal: lifetime }), exited.then(() => [])]);
     if (hello?.type !== "codex-shared-ready") throw refuse();
     const result = await peer.call("exercise", { scope, launchEpoch: launch.launchEpoch, runPath,
-      directHome, profilePort: ready.port }, 300_000, lifetime);
+      directHome, ingress, profilePort: ready.port }, 300_000, lifetime);
     lifetime.throwIfAborted();
     const [code, exitSignal] = await Promise.race([exited,
       once(lifetime, "abort").then(() => { throw refuse(); }),
