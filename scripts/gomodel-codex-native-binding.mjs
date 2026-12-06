@@ -20,7 +20,7 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 // Offline composition with the existing claimed relay. The relay owns OAuth,
 // admission and accounting. T3 owns the app-server and native projection.
 export async function bindNativeCodex({ launch, ready, t3, codex, directSettings, directHome,
-  runPath, mcpArgs, signal, relay, directRequest }) {
+  runPath, mcpArgs, signal, relay, directRequest, ingressKey }) {
   const { scope } = launch;
   requireBinding(Object.keys(networkInterfaces()).join() === "lo" && ready.result === "ready");
   await launch.checkBinding();
@@ -38,7 +38,7 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
     t3, codex, directSettingsSha256: digest(directSettings), directProfileSha256: digest(directBytes), mcpArgs,
   }));
   const shimToken = randomBytes(32).toString("hex");
-  const ingress = (await readFile(join(runPath, "ingress.key"), "utf8")).trim();
+  const ingress = ingressKey ?? (await readFile(join(runPath, "ingress.key"), "utf8")).trim();
   const env = { PATH: "/usr/bin:/bin", HOME: base, TMPDIR: base, LANG: "C.UTF-8",
     T3CODE_DISABLE_TELEMETRY: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const launchServer = extra => startNativePiT3({ bin: t3, base, cwd, env: { ...env, ...extra } });
@@ -113,7 +113,7 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
       } } });
     shimOrigin = shim.url;
     const original = await readFile(config, "utf8");
-    const needle = 'base_url = "http://127.0.0.1:' + ready.port + '/v1"';
+    const needle = 'base_url = "http://127.0.0.1:' + (ready.profilePort ?? ready.port) + '/v1"';
     requireBinding(original.split(needle).length === 2);
     await writeFile(config, original.replace(needle, 'base_url = "' + shim.url + '/shared/prov/codex/v1"'), privateFile);
 
@@ -161,6 +161,7 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
     await threadCommand(server.rpc, "direct-restore");
     await server.stop();
     requireBinding((await readFile(settings)).equals(directSettings) && (await readFile(directConfig)).equals(directBytes));
+    requireBinding(shim.nativeRequests() === 1);
     return { runId: run.id, shimOrigin };
   } finally {
     try {

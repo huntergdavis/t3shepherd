@@ -17,6 +17,7 @@ import { buildAttributionHeaders } from "../lib/gomodel-contract.mjs";
 import { confirmedCanaryApply, withCodexCanaryLaunch } from "../lib/gomodel-codex-canary-launch.mjs";
 import { createCodexCanaryRelaySlot } from "../lib/gomodel-codex-relay-slot.mjs";
 import { chatgptCodexOrigin, chatgptCodexTrust, codexResponsesPath } from "../lib/gomodel-egress-relay.mjs";
+import { runNativeSharedStage } from "./gomodel-codex-shared-runtime.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { readFixtureJson, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
 
@@ -37,13 +38,14 @@ const adapterOutcomes = ["http_200", "http_403", "http_502", "transport_close"];
 async function verifyInputs(args) {
   const [mode, approvalId, runPath] = args;
   const owner = userInfo();
-  if (args.length !== 3 || mode !== "--accepted-relay-only" || owner.username !== "hunter" ||
+  if (args.length !== 3 || !["--accepted-relay-only", "--accepted-shared-stage"].includes(mode) || owner.username !== "hunter" ||
       owner.uid === 0 || hostname() !== "cell" || process.env.T3SHEPHERD_BYPASS_GOMODEL === "1") {
     throw canaryRefused();
   }
+  const shared = mode === "--accepted-shared-stage";
   return {
-    approvalId, runPath, operator: owner.username, host: "cell", goModelSha: binarySha,
-    root: join(owner.homedir, "workspace", "t3shepherd-scratch", "vp199-launches"),
+    shared, approvalId, runPath, operator: owner.username, host: "cell", goModelSha: binarySha,
+    root: join(owner.homedir, "workspace", "t3shepherd-scratch", shared ? "vp204-codex-launches" : "vp199-launches"),
     checkout: dirname(dirname(worker)),
     destination: {
       name: canary.provider, model: canary.model, origin: chatgptCodexOrigin, path: codexResponsesPath,
@@ -65,7 +67,7 @@ function status(res, code) {
 }
 
 // The CLI supplies a claimed launch and the fixed TLS relay. Tests supply a loopback slot.
-export async function runCodexCanary({ launch, signal, onReady = () => {}, openSlot, requireNativeScope = false }) {
+export async function runCodexCanary({ launch, signal, onReady = () => {}, openSlot, requireNativeScope = false, preparedProfile = false }) {
   const receipt = {
     event: "codex-canary", result: "startup_failed", destination,
     model: canary.selectedModel, scope: canary.userPath, epoch: null, appliedAt: null,
@@ -145,7 +147,7 @@ export async function runCodexCanary({ launch, signal, onReady = () => {}, openS
         started.namespace === await readlink("/proc/self/ns/net")) throw canaryRefused();
     receipt.isolatedWorker = true;
 
-    await mkdir(profileDir, { mode: 0o700 });
+    if (!preparedProfile) await mkdir(profileDir, { mode: 0o700 });
     const relayDir = join(state, "relay");
     await mkdir(relayDir, { mode: 0o700 });
     if (!await bindingMatches() || !windowOpen()) throw canaryRefused();
@@ -284,10 +286,14 @@ async function main() {
   process.umask(0o077);
   const stop = new AbortController();
   for (const name of ["SIGINT", "SIGTERM"]) process.once(name, () => stop.abort());
-  const receipt = await withCodexCanaryLaunch(inputs, launch => runCodexCanary({
-    launch, signal: stop.signal, openSlot: createCodexCanaryRelaySlot,
-    onReady: value => console.log(JSON.stringify(value)),
-  }));
+  const receipt = await withCodexCanaryLaunch(inputs, launch => {
+    const startRelay = options => runCodexCanary({
+      launch, signal: stop.signal, openSlot: createCodexCanaryRelaySlot,
+      onReady: value => console.log(JSON.stringify(value)), ...options,
+    });
+    return inputs.shared ? runNativeSharedStage({ launch, startRelay, runPath: inputs.runPath,
+      checkout: inputs.checkout, signal: stop.signal }) : startRelay();
+  });
   console.log(JSON.stringify(receipt));
   if (receipt.result !== "pass") process.exitCode = 1;
 }

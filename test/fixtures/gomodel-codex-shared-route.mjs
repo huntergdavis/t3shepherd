@@ -3,12 +3,13 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
 import { createServer as createHttpServer } from "node:http";
 import { createConnection } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -25,17 +26,22 @@ import { planProviderConfig } from "../../scripts/gomodel-provider-config.mjs";
 import { readFixtureJson } from "../../scripts/gomodel-qualification-runtime.mjs";
 import { prepareCanaryLaunch, sha256, writePrivateJson } from "./gomodel-codex-canary-launch.mjs";
 
-const [t3, codex, binary, mode] = process.argv.slice(2);
+const [t3, codex, binary, mode, nativeArchive] = process.argv.slice(2);
 assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
-assert.ok(mode === undefined || mode === "--native");
-const native = mode === "--native";
+assert.ok([undefined, "--native", "--entry", "--entry-no-native-delta", "--entry-binary-mismatch"].includes(mode));
+const noNativeDelta = mode === "--entry-no-native-delta";
+const binaryMismatch = mode === "--entry-binary-mismatch";
+const entry = mode === "--entry" || noNativeDelta || binaryMismatch;
+const native = mode === "--native" || entry;
 const t3Sha = native
   ? "8c2326d938f3bb9d13853a2e66a385f78eb556c27e1224d77a994e678efd9095"
   : "436c3180b01ef27e99caf32bc5e209f8638eb50d1ccc7b37595e0938a22ef19d";
 const codexSha = "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0";
 assert.equal(await stageFileDigest(t3, { executable: true }), t3Sha);
 assert.equal(await stageFileDigest(codex, { executable: true }), codexSha);
-const root = await mkdtemp(join(process.env.TMPDIR, "codex-shared-"));
+const fixtureHome = await mkdtemp(join(process.env.TMPDIR, "codex-shared-"));
+const root = entry ? join(fixtureHome, "workspace/t3shepherd-scratch/vp204-codex-launches") : fixtureHome;
+if (entry) await mkdir(root, { recursive: true, mode: 0o700 });
 process.umask(0o077);
 const controller = new AbortController();
 const startup = Promise.withResolvers(), firstDelta = Promise.withResolvers(), completed = Promise.withResolvers();
@@ -142,16 +148,16 @@ let directSink, directHits = 0;
 const directSeen = Promise.withResolvers();
 try {
   if (native) {
-    directSink = createHttpServer((req, res) => {
+    if (!entry) directSink = createHttpServer((req, res) => {
       if (req.method !== "POST" || req.url !== "/v1/responses") return res.writeHead(404).end();
       directHits++;
       directSeen.resolve(true);
       // Hold the local request for process readback; there is no inference.
       req.resume();
     }).listen(0, "127.0.0.1");
-    await once(directSink, "listening");
+    if (directSink) await once(directSink, "listening");
     directProfile += 'model_provider = "offline_direct"\n[model_providers.offline_direct]\n' +
-      'name = "Offline direct probe"\nbase_url = "http://127.0.0.1:' + directSink.address().port + '/v1"\n' +
+      'name = "Offline direct probe"\nbase_url = "http://127.0.0.1:' + (directSink?.address().port ?? 40317) + '/v1"\n' +
       'wire_api = "responses"\nrequires_openai_auth = false\nsupports_websockets = false\n';
   }
   await mkdir(directHome);
@@ -176,18 +182,22 @@ try {
       const fragment = text => ({ type: "output_text", text, annotations: [] });
       const delta = text => frame("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: text });
       res.writeHead(200, { "Content-Type": "text/event-stream" }).write(frame("response.created", { response }) +
+        // Valid SSE text delta at the outer transport, but no active item for
+        // stock Codex to project when that delta reaches the native consumer.
+        (noNativeDelta ? delta("CAN") : "") +
         frame("response.output_item.added", { output_index: 0, item }) +
-        frame("response.content_part.added", { item_id: item.id, output_index: 0, content_index: 0, part: fragment("") }) + delta("CAN"));
-      if (native) {
+        frame("response.content_part.added", { item_id: item.id, output_index: 0, content_index: 0, part: fragment("") }) +
+        (noNativeDelta ? "" : delta("CAN")));
+      if (native && !noNativeDelta) {
         const db = new DatabaseSync(join(launchScope.environment, "userdata", "statev2.sqlite"), { readOnly: true });
         try {
           const read = db.prepare("SELECT run_id FROM orchestration_v2_projection_turn_items " +
             "WHERE thread_id = ? AND type = 'assistant_message' AND status = 'running' AND json_extract(payload_json, '$.text') = 'CAN'");
           firstDelta.resolve((await until(() => read.get(launchScope.thread), "native first delta", 7000)).run_id);
         } finally { db.close(); }
-      } else assert.ok(await Promise.race([firstDelta.promise, delay(7000, null, { ref: false })]));
+      } else if (!native) assert.ok(await Promise.race([firstDelta.promise, delay(7000, null, { ref: false })]));
       const output = [{ ...item, status: "completed", content: [fragment("CANARY")] }];
-      res.end(delta("ARY") + frame("response.output_item.done", { output_index: 0, item: output[0] }) +
+      res.end((noNativeDelta ? "" : delta("ARY")) + frame("response.output_item.done", { output_index: 0, item: output[0] }) +
         frame("response.completed", { response: { ...response, output, status: "completed", usage: {
           ...usage, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 },
         } } }));
@@ -218,6 +228,88 @@ try {
     t3, codex, directSettingsSha256: sha256(directSettings), directProfileSha256: sha256(directProfile), mcpArgs: mcp,
   };
   await f.save();
+  if (entry) {
+    const checkout = fileURLToPath(new URL("../../", import.meta.url)).replace(/\/$/, "");
+    const [revision, tree] = execFileSync("/usr/bin/git", ["rev-parse", "HEAD", "HEAD^{tree}"],
+      { cwd: checkout, encoding: "utf8" }).trim().split("\n");
+    let archive = nativeArchive;
+    if (binaryMismatch) {
+      const staging = join(fixtureHome, "mismatched-release");
+      await mkdir(join(staging, "t3"), { recursive: true });
+      await writeFile(join(staging, "t3", "t3"), "mismatched synthetic T3 bytes", { mode: 0o700 });
+      await writeFile(join(staging, "codex"), "mismatched synthetic Codex bytes", { mode: 0o700 });
+      archive = join(fixtureHome, "mismatched-release.tar");
+      execFileSync("/usr/bin/tar", ["-cf", archive, "-C", staging, "t3", "codex"]);
+    }
+    const archiveSha = await stageFileDigest(archive);
+    f.target.release.nativeArchive = { path: archive, sha256: archiveSha };
+    Object.assign(f.target.release, { revision, tree });
+    Object.assign(f.target.scope, { operator: "hunter", host: "cell", stopRestore: "hunter", directProbePort: 40317,
+      protectedReference: authFile });
+    f.approval.purpose = "codex-shared-stage";
+    f.target.policy.directRollbackProof = true;
+    const baseline = join(f.target.scope.environment, "settings.direct.json");
+    await writeFile(baseline, directSettings, options);
+    launchScope = f.target.scope;
+    async function invoke() {
+      const child = spawn(process.execPath, ["--import", fileURLToPath(new URL("./gomodel-codex-shared-cli-hook.mjs", import.meta.url)),
+        join(checkout, "scripts/gomodel-codex-canary.mjs"), "--accepted-shared-stage", f.approval.id, f.runPath],
+      { cwd: checkout, env: { PATH: "/usr/bin:/bin", CODEX_SHARED_FIXTURE: JSON.stringify({
+        home: fixtureHome, destination: f.target.scope.destination, port, cert: certificate,
+      }) }, stdio: ["ignore", "pipe", "pipe"] });
+      const exited = once(child, "close");
+      const collect = async stream => Buffer.concat(await Array.fromAsync(stream)).toString().trim();
+      const [output, errors, [code]] = await Promise.all([collect(child.stdout), collect(child.stderr), exited]);
+      return { code, receipt: JSON.parse(output || errors.split("\n").at(-1)) };
+    }
+    for (const field of noNativeDelta || binaryMismatch ? [] : ["purpose", "scope", "rollback", "rollback-bytes", "archive-pin"]) {
+      if (field === "purpose") f.approval.purpose = "codex-relay-canary";
+      if (field === "scope") f.target.scope.role = "other";
+      if (field === "rollback") f.target.policy.directRollbackProof = false;
+      if (field === "rollback-bytes") await writeFile(baseline, "unapproved fixture baseline", options);
+      if (field === "archive-pin") f.target.release.nativeArchive.sha256 = "0".repeat(64);
+      await f.save();
+      assert.deepEqual(await invoke(), { code: 1, receipt: { event: "codex-canary", result: "launch_refused" } });
+      await assert.rejects(readFile(join(f.runPath, ".claimed")), { code: "ENOENT" });
+      f.target.release.nativeArchive.sha256 = archiveSha;
+      f.approval.purpose = "codex-shared-stage";
+      f.target.scope.role = "vp-canary";
+      f.target.policy.directRollbackProof = true;
+      if (field === "rollback-bytes") await writeFile(baseline, directSettings, options);
+    }
+    await f.save();
+    const result = await invoke();
+    assert.ifError(upstreamError);
+    if (binaryMismatch) {
+      assert.deepEqual(result, { code: 1, receipt: { event: "codex-shared-stage", result: "incomplete" } });
+      assert.equal(hits, 0);
+      await readFile(join(f.runPath, ".claimed"));
+      await assert.rejects(lstat(join(f.runPath, "gateway")), { code: "ENOENT" });
+      await assert.rejects(readFile(join(f.runPath, "ingress.key")), { code: "ENOENT" });
+      console.log(JSON.stringify({ exactEntry: true, nativeBinaryMismatchRefused: true, hits }));
+    } else if (noNativeDelta) {
+      assert.deepEqual(result, { code: 1, receipt: { event: "codex-shared-stage", result: "incomplete" } });
+      assert.equal(hits, 1);
+      assert.ok((await readFile(f.settingsPath)).equals(directSettings));
+      await assert.rejects(readFile(join(f.runPath, "ingress.key")), { code: "ENOENT" });
+      await closeListener(upstream);
+      upstream = undefined;
+      console.log(JSON.stringify({ exactEntry: true, noNativeDeltaRefused: true, restored: true, hits }));
+      process.exitCode = 0;
+    } else {
+      assert.equal(result.code, 0, JSON.stringify(result));
+      assert.equal(result.receipt.event, "codex-shared-stage");
+      assert.deepEqual(result.receipt.responseUsage, usage);
+      assert.deepEqual(result.receipt.nativeUsage, { requests: 1, ...usage });
+      assert.equal(result.receipt.nativeAttribution, canary.userPath);
+      assert.equal(result.receipt.nativeRunSha256, sha256(await firstDelta.promise));
+      assert.ok(result.receipt.bypass && result.receipt.restored && result.receipt.nativeCleanup);
+      assert.equal(result.receipt.addedRoutedTraffic, 0);
+      assert.equal(hits, 1);
+      assert.ok((await readFile(f.settingsPath)).equals(directSettings));
+      console.log(JSON.stringify({ exactEntry: true, wrongPurposeScopeRollbackArchiveRefused: true, receipt: result.receipt }));
+    }
+  } else {
   service = withCodexCanaryLaunch(f.inputs, async launch => {
     launchScope = launch.scope;
     const relay = runCodexCanary({
@@ -338,10 +430,11 @@ try {
       mcp: true, relayOnlyMockOAuth: true, bypass: true, restored: true, addedRequests: 0,
       workerExit: receipt.workerExit, slotClosed: receipt.slotClosed, ingressRevoked: receipt.ingressRevoked }));
   }
+  }
 } finally {
   controller.abort();
   for (const child of activeApps) child.kill("SIGKILL");
   await Promise.allSettled([shim?.close(), service, closeListener(upstream), closeListener(directSink)]);
   events.unsubscribe(capture);
-  await rm(root, { recursive: true, force: true });
+  await rm(fixtureHome, { recursive: true, force: true });
 }
