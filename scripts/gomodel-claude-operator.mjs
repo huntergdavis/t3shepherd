@@ -404,11 +404,13 @@ export async function runClaudeOperator(plan, {
     let stopped;
     const stopOwned = () => stopped ??= (async () => {
       let reset = true;
+      let resetStage = "active run ownership";
       try {
         if (native?.environmentId === lane.environmentId) {
           const runs = (await project()).runs.filter(unfinished);
           requireScope(runs.length <= 1 && (!runs.length || queued), "interrupt ownership");
           if (runs.length) {
+            resetStage = "active run interruption";
             await dispatch("run.interrupt", { runId: runs[0].id });
             await until(async () => {
               const view = await project();
@@ -416,13 +418,14 @@ export async function runClaudeOperator(plan, {
                 run.id === runs[0].id && run.completedAt && ["interrupted", "cancelled", "canceled"].includes(run.status));
             }, "Claude interruption", 9000);
           }
+          resetStage = "direct selection reset";
           await dispatch("thread.model-selection.set", { modelSelection: plan.direct });
         }
       } catch { reset = false; }
       const exits = await Promise.allSettled([gateway?.stop(), native?.stop(), closeListener(bridge)]);
       const failedExit = exits.findIndex(result => result.status === "rejected");
       restoreStage = failedExit >= 0 ? ["gateway stop", "native stop", "bridge stop"][failedExit] :
-        !reset ? "direct selection reset" : "owned exit verification";
+        !reset ? resetStage : "owned exit verification";
       requireScope(exits.every(result => result.status === "fulfilled") && reset &&
         (native ? native.processState() === "exited" : ["not-spawned", "stopped"].includes(startup)),
       "verified shutdown");

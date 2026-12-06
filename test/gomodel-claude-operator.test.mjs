@@ -85,6 +85,8 @@ async function exerciseOperator(t, drift, cancelAt) {
   let sent, nativeStopped = false, gatewayStopped = false, upstreamCalls = 0, gatewayStarts = 0, nativeStarts = 0;
   if (cancelAt === "gateway") controller.abort();
   const view = { runs: [], attempts: [], providerTurns: [] };
+  const mutations = [];
+  if (cancelAt === "foreign-run") view.runs.push({ id: "foreign-run", status: "running" });
   let send;
   const operation = runClaudeOperator(plan, {
     planSha, signal: controller.signal,
@@ -114,6 +116,7 @@ async function exerciseOperator(t, drift, cancelAt) {
         processState: () => nativeStopped ? "exited" : "exit-not-observed",
         async rpc(method, command) {
           if (method.endsWith("getThreadProjection")) return view;
+          mutations.push(command.type);
           if (command.type === "thread.model-selection.set") return saveSelection(command.modelSelection);
           assert.equal(command.type, "message.dispatch");
           state.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('owned-run', 'claude-thread', 1, 'running', 'claudeAgent', 'provider-thread', NULL)");
@@ -188,6 +191,22 @@ async function exerciseOperator(t, drift, cancelAt) {
     assert.notDeepEqual(await readFile(settings), baseline);
     return;
   }
+  if (cancelAt === "foreign-run") {
+    await assert.rejects(operation, /restore refused/);
+    assert.deepEqual(mutations, []);
+    assert.equal(upstreamCalls, 0);
+    assert.ok(nativeStopped && gatewayStopped);
+    assert.notDeepEqual(await readFile(settings), baseline);
+    await assert.rejects(readFile(join(work, "restored.json")), { code: "ENOENT" });
+    const receipt = JSON.parse(await readFile(join(work, "restore-refused.json")));
+    assert.deepEqual(receipt, {
+      planSha256: planSha,
+      failure: "strict stopped-state verification",
+      restoreStage: "active run ownership",
+      operationStage: "native projection",
+    });
+    return;
+  }
   if (cancelAt) {
     await assert.rejects(operation, /accounting/);
     assert.equal(gatewayStarts, cancelAt === "gateway" ? 0 : 1);
@@ -232,6 +251,9 @@ test("Claude rollback delivers cancellation and refuses restoration over setting
 
 test("Claude refusal records separate sanitized startup and restoration stages", { timeout: 15000 },
   t => exerciseOperator(t, false, "startup-failure"));
+
+test("Claude rollback reports foreign active run ownership without a reset RPC", { timeout: 15000 },
+  t => exerciseOperator(t, false, "foreign-run"));
 
 for (const phase of ["gateway", "native"]) {
   test("Claude cancellation fences " + phase + " startup", { timeout: 15000 },
