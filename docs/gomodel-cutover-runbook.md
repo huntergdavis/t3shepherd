@@ -423,10 +423,9 @@ stay outside this scope.
 `scripts/gomodel-pi-operator.mjs` owns a separate native T3 base, one
 `pilot-pi` thread, a private GoModel instance and an OpenCode Go relay.
 It uses the single-lane binding above. It never points the shared T3 or
-Decisions service at this gateway. The approved window allows one
-post-apply accounting turn, with zero retries. After that turn it retains
-the isolated lane and its receipt with admission closed. Wider ongoing
-admission requires a separate decision and configuration.
+Decisions service at this gateway. It performs one joined post-apply
+accounting turn before accepting ordinary work. Admission stays closed
+after the smoke unless the approved plan includes `ordinaryWork`.
 
 Create an owner-private mode-0700 root with a new mode-0700 `project`
 directory, a curated `settings.direct.json`, and a separate disposable
@@ -460,6 +459,13 @@ version 1, exact host and numeric UID, and private mode 0600:
   is `ROOT/run/gateway/usage.sqlite`. The single gateway key allows
   `shepherd/worker` mapped to `opencode-go/deepseek-v4.1-flash`, with
   admin and passthrough disabled.
+- Optional `ordinaryWork: {maxAttempts, totalTokens}` caps the entire
+  window including the smoke. `maxAttempts` allows 2–16 attempts. The
+  cumulative token ceiling must exceed the output cap and cannot exceed
+  `maxAttempts * budget.totalTokens`. The supervisor reserves upload
+  bytes plus the requested output cap before forwarding, then charges
+  joined actual tokens. One admitted stream can run at a time, with zero
+  retries. A refused or unaccounted turn does not reopen admission.
 
 From the exact reviewed checkout, run the read-only plan command first:
 
@@ -493,7 +499,24 @@ also fences the binding. The supervisor stops its owned child and
 gateway, resets the scoped thread selection, verifies the original
 candidate settings before restoring the exact saved bytes, and verifies
 the saved direct profile. It does not dispatch a direct provider turn.
-Results are the sanitized `run/accounting.json` and `run/restored.json`.
-The accounting receipt requires exactly one streamed completion with
-clean EOF and one joined native usage row matching completion ID,
-attribution, mapped model and token totals.
+The smoke and restore results are `run/accounting.json` and
+`run/restored.json`. Each accounting receipt joins a clean streamed
+completion to exactly one new native usage row with matching completion
+ID, attribution, mapped model and token totals. Prior rows must stay
+intact before the supervisor rearms admission.
+
+When `run/ordinary-ready.json` appears, submit one private mode-0600
+JSON request file with `{"text":"..."}` (up to 2,048 UTF-8 bytes).
+The supervisor accepts one submission per published turn and dispatches
+only on the approved lane. The command reports that the turn was queued
+and gives the path to its `run/accounting-N.json` receipt. Wait for that
+receipt and the next ready marker before submitting more work.
+
+```sh
+/usr/bin/node scripts/gomodel-pi-operator.mjs turn ROOT REQUEST_JSON
+```
+
+A mismatch or timeout closes admission and runs the existing scoped
+rollback. Exhaustion closes further intake for the window. The rollback
+command still addresses the original claim and can fence work during
+intake or an active turn.

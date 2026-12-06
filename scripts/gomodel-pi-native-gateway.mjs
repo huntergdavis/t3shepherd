@@ -210,6 +210,10 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
         const { state, stream, ...wire } = observation;
         return { ...wire, alias: lane.model, textBeforeCompletion: true, catalogCalls: 0, upstreamAttempts: 1 };
       },
+      rearm() {
+        if (!observation?.cleanEof || observation.duplicate) throw refuse("unsettled-observation");
+        observation = undefined;
+      },
       rows() {
         const db = new DatabaseSync(dbFile, { readOnly: true });
         try {
