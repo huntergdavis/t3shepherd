@@ -113,7 +113,7 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
       } } });
     shimOrigin = shim.url;
     const original = await readFile(config, "utf8");
-    const needle = 'base_url = "http://127.0.0.1:' + ready.port + '/v1"';
+    const needle = 'base_url = "http://127.0.0.1:' + (ready.profilePort ?? ready.port) + '/v1"';
     requireBinding(original.split(needle).length === 2);
     await writeFile(config, original.replace(needle, 'base_url = "' + shim.url + '/shared/prov/codex/v1"'), privateFile);
 
@@ -161,6 +161,7 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
     await threadCommand(server.rpc, "direct-restore");
     await server.stop();
     requireBinding((await readFile(settings)).equals(directSettings) && (await readFile(directConfig)).equals(directBytes));
+    requireBinding(shim.nativeRequests() === 1);
     return { runId: run.id, shimOrigin };
   } finally {
     try {
