@@ -1,3 +1,6 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
@@ -8,6 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
 import { codexCanary as canary } from "../lib/gomodel-codex-canary.mjs";
 import { createT3AttributionResolver } from "../lib/t3-attribution-resolver.mjs";
+import { planProviderConfig } from "./gomodel-provider-config.mjs";
 import { startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
 
 const requireBinding = condition => {
@@ -43,7 +47,7 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
     T3CODE_DISABLE_TELEMETRY: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const launchServer = extra => startNativePiT3({ bin: t3, base, cwd, env: { ...env, ...extra } });
   let server, shim, shimOrigin, routedApp;
-  const verifyApp = async (home, key) => until(async () => {
+  const verifyApp = async (home, key, parent = server.pid) => until(async () => {
     for (const pid of (await readdir("/proc")).filter(entry => /^\d+$/.test(entry))) {
       const args = await readFile("/proc/" + pid + "/cmdline", "utf8").catch(() => "");
       const argv = args.split("\0");
@@ -52,7 +56,7 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
       if (!procEnv.includes("CODEX_HOME=" + home)) continue;
       const stat = await readFile("/proc/" + pid + "/stat", "utf8").catch(() => "");
       const tail = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      if (Number(tail[1]) !== server.pid) continue;
+      if (Number(tail[1]) !== parent) continue;
       requireBinding(mcpArgs.every(arg => argv.includes(arg)) &&
         procEnv.find(value => value.startsWith("T3SHEPHERD_CODEX_CANARY_KEY=")) ===
           (key ? "T3SHEPHERD_CODEX_CANARY_KEY=" + key : undefined) &&
@@ -129,17 +133,61 @@ export async function bindNativeCodex({ launch, ready, t3, codex, directSettings
     const receipt = await relay;
     requireBinding(receipt.result === "pass" && receipt.slotClosed && receipt.ingressRevoked);
 
-    // Exercise the exact saved direct settings on fresh native servers. No
-    // direct prompt or extra provider admission is part of this qualification.
-    for (const phase of ["bypass", "restore"]) {
-      await writeFile(settings, directSettings, privateFile);
-      server = await launchServer(phase === "bypass" ? { T3SHEPHERD_BYPASS_GOMODEL: "1" } : {});
-      requireBinding(server.environmentId === environmentId);
-      const directThread = "direct-" + phase;
-      await threadCommand(server.rpc, directThread);
-      await server.stop();
-      requireBinding((await readFile(settings)).equals(directSettings) && (await readFile(directConfig)).equals(directBytes));
+    const stagedSettings = await readFile(settings);
+    requireBinding(digest(stagedSettings) === scope.settingsSha256);
+    const directConfigEntry = JSON.parse(directSettings).providerInstances[providerInstance].config;
+    const args = mcpArgs.flatMap(arg => ["-c", arg]);
+    requireBinding(directConfigEntry.homePath === directHome && directConfigEntry.binaryPath === codex &&
+      directConfigEntry.launchArgs === "--stdio " + mcpArgs.map(arg => "-c '" + arg + "'").join(" "));
+    const launchPlan = planProviderConfig({ providerInstances: { codex: { driver: "codex",
+      launch: { argv: args, env: { CODEX_HOME: directHome } },
+    } } }, "codex", { shimUrl: shim.url });
+
+    async function observeProbe(flags) {
+      const selected = launchPlan.select(flags).launch;
+      const bypassed = selected.env.CODEX_HOME === directHome &&
+        isDeepStrictEqual(selected.argv, args);
+      const home = bypassed ? directHome : profile;
+      const child = spawn(codex, ["app-server", ...selected.argv], {
+        cwd, env: { ...env, CODEX_HOME: home }, stdio: ["pipe", "pipe", "ignore"],
+      });
+      const exit = once(child, "close");
+      child.stdin.on("error", () => {});
+      const lines = createInterface({ input: child.stdout });
+      try {
+        child.stdin.write(JSON.stringify({ id: 1, method: "initialize",
+          params: { clientInfo: { name: "codex-bypass-proof", version: "1.0.0" } } }) + "\n");
+        const [line] = await once(lines, "line", { signal: AbortSignal.timeout(12000) });
+        const reply = JSON.parse(line);
+        requireBinding(reply.id === 1 && reply.result);
+        const identity = await verifyApp(home, undefined, process.pid);
+        requireBinding(Number(identity.pid) === child.pid);
+        const argv = (await readFile("/proc/" + child.pid + "/cmdline", "utf8")).split("\0").filter(Boolean);
+        requireBinding(isDeepStrictEqual(argv, [codex, "app-server", ...selected.argv]));
+        return home === directHome && isDeepStrictEqual(argv.slice(2), args);
+      } finally {
+        lines.close();
+        child.stdin.end();
+        if (!await Promise.race([exit, delay(5000, null, { ref: false })])) {
+          child.kill("SIGKILL");
+          await exit;
+          throw new Error("Codex bypass probe did not exit");
+        }
+        requireBinding(isDeepStrictEqual(await exit, [0, null]));
+      }
     }
+
+    // Start both observations with the approved staged settings still on disk.
+    // The negative probe sees the staged argv/profile, even with no relay key.
+    requireBinding(!await observeProbe({}));
+    requireBinding(await observeProbe({ T3SHEPHERD_BYPASS_GOMODEL: "1" }));
+    requireBinding((await readFile(settings)).equals(stagedSettings));
+    await writeFile(settings, directSettings, privateFile);
+    server = await launchServer();
+    requireBinding(server.environmentId === environmentId);
+    await threadCommand(server.rpc, "direct-restore");
+    await server.stop();
+    requireBinding((await readFile(settings)).equals(directSettings) && (await readFile(directConfig)).equals(directBytes));
     return { runId: run.id, shimOrigin };
   } finally {
     try {
