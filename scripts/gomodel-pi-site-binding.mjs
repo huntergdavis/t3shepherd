@@ -35,10 +35,11 @@ export async function openPiGatewayBridge({ plan, signal, forward }) {
   const expected = Buffer.from("Bearer " + key);
   const lifetime = new AbortController();
   const alive = AbortSignal.any([lifetime.signal, signal]);
-  let accepted = false, requests = 0, closing;
+  let accepted = false, streamed = false, generation = 0, requests = 0, closing;
 
   const server = createServer({ headersTimeout: 5000, requestTimeout: 10_000 }, (req, res) => {
     requests++;
+    const turn = generation;
     if (req.method !== "POST" || req.url !== chat) return res.writeHead(404).end();
     if (req.headersDistinct.authorization?.length !== 1 || req.headersDistinct["x-api-key"] ||
         !bearerMatches(req.headers.authorization, expected)) return res.writeHead(401).end();
@@ -46,13 +47,13 @@ export async function openPiGatewayBridge({ plan, signal, forward }) {
     if (req.headersDistinct["content-type"]?.length !== 1 || req.headers["content-encoding"] ||
         req.headers["content-type"].split(";", 1)[0] !== "application/json") return res.writeHead(415).end();
     const client = new AbortController();
-    res.once("close", () => client.abort());
+    res.once("close", () => { if (!res.writableFinished) client.abort(); });
     const requestSignal = AbortSignal.any([alive, client.signal, AbortSignal.timeout(75_000)]);
     void (async () => {
       const body = await readBody(req, limit);
       requestSignal.throwIfAborted();
       const parsed = JSON.parse(body);
-      if (accepted || parsed?.model !== mappedModel || parsed.stream !== true) {
+      if (turn !== generation || accepted || parsed?.model !== mappedModel || parsed.stream !== true) {
         res.writeHead(403).end();
         return;
       }
@@ -63,6 +64,7 @@ export async function openPiGatewayBridge({ plan, signal, forward }) {
       if (stream?.type !== "text/event-stream") throw refuse();
       res.writeHead(200, { "content-type": stream.type });
       await pipeline(stream.body, res, { signal: requestSignal });
+      streamed = true;
     })().catch(() => {
       if (res.headersSent || res.destroyed) res.destroy();
       else res.writeHead(502).end();
@@ -89,7 +91,14 @@ export async function openPiGatewayBridge({ plan, signal, forward }) {
     throw refuse();
   }
   return { origin: "http://127.0.0.1:" + server.address().port, key, close,
-    requests: () => requests };
+    requests: () => requests,
+    rearm() {
+      if (alive.aborted || !streamed) return false;
+      generation++;
+      accepted = streamed = false;
+      return true;
+    },
+  };
 }
 
 export default async function bindPiOperator(input) {

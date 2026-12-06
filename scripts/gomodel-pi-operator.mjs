@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
+import { acknowledgementMaxBytes, readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
 import { processIdentity } from "../lib/gomodel-stage-supervision.mjs";
 import { readStageExecutable, stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
 import { verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
@@ -60,6 +60,13 @@ export async function getPlan(root) {
     Number.isSafeInteger(budget.outputTokens) && budget.outputTokens > 0 && budget.outputTokens <= 256 &&
     Number.isSafeInteger(budget.totalTokens) && budget.totalTokens <= 65_536 && budget.totalTokens >= budget.outputTokens &&
     Number.isSafeInteger(plan.gatewayPort) && plan.gatewayPort > 1023 && plan.gatewayPort < 65536, "window or budget");
+  if (plan.ordinaryWork !== undefined) {
+    const { maxAttempts, totalTokens } = plan.ordinaryWork ?? {};
+    requireScope(Object.keys(plan.ordinaryWork ?? {}).length === 2 &&
+      Number.isSafeInteger(maxAttempts) && maxAttempts >= 2 && maxAttempts <= 16 &&
+      Number.isSafeInteger(totalTokens) && totalTokens > budget.outputTokens &&
+      totalTokens <= maxAttempts * budget.totalTokens, "ordinary work budget");
+  }
   const localArtifacts = { ...artifacts, node: await realpath(process.execPath),
     wrapper: join(here, "gomodel-pi-operator-child.mjs"), extension: join(here, "gomodel-pi-lane-extension.mjs"),
     supervisor: fileURLToPath(import.meta.url) };
@@ -96,6 +103,43 @@ export function verifyPiOperatorAccounting(rows, wire, plan, attempts) {
     wire.tokens.length === 3 && wire.tokens.every(n => Number.isSafeInteger(n) && n >= 0) &&
     input + output === total && output <= plan.budget.outputTokens && total <= plan.budget.totalTokens, "accounting mismatch");
   return { completionSha256: digest(wire.completionId), requestSha256: digest(row.gatewayRequestId), tokens: wire.tokens };
+}
+
+// A turn consumes its attempt before network I/O. Only a joined accounting
+// receipt releases the reservation and allows the next turn to start.
+export function createPiTurnAccounting(plan) {
+  const limits = plan.ordinaryWork ?? { maxAttempts: 1, totalTokens: plan.budget.totalTokens };
+  let attempts = 0, tokens = 0, reserved = 0;
+  const priorRows = new Map();
+  const completions = new Set();
+  return {
+    available: () => reserved === 0 && attempts < limits.maxAttempts && tokens + 2 <= limits.totalTokens,
+    get attempts() { return attempts; },
+    get tokens() { return tokens; },
+    reserve(upload, output) {
+      const amount = upload + output;
+      requireScope(reserved === 0 && attempts < limits.maxAttempts &&
+        Number.isSafeInteger(upload) && upload > 0 && upload <= plan.budget.uploadBytes &&
+        Number.isSafeInteger(output) && output > 0 && output <= plan.budget.outputTokens &&
+        amount <= plan.budget.totalTokens && tokens + amount <= limits.totalTokens, "request budget");
+      attempts++;
+      reserved = amount;
+    },
+    join(rows, wire) {
+      requireScope(reserved > 0 && rows.length === priorRows.size + 1, "accounting row count");
+      const seen = new Map(rows.map(row => [row.gatewayRequestId, row]));
+      requireScope(seen.size === rows.length && [...priorRows].every(([id, old]) =>
+        isDeepStrictEqual(seen.get(id), old)), "accounting rows changed");
+      const [row] = rows.filter(item => !priorRows.has(item.gatewayRequestId));
+      const receipt = verifyPiOperatorAccounting([row], wire, plan, 1);
+      requireScope(!completions.has(row.completionId) && receipt.tokens[2] <= reserved, "accounting reservation mismatch");
+      priorRows.set(row.gatewayRequestId, structuredClone(row));
+      completions.add(row.completionId);
+      tokens += receipt.tokens[2];
+      reserved = 0;
+      return receipt;
+    },
+  };
 }
 
 async function descends(pid, expected) {
@@ -144,14 +188,19 @@ async function restoreOwnedSettings(settings, plan) {
   requireScope(await stageFileDigest(settings) === plan.baselineSha256, "restore digest");
 }
 
-async function requestRollback(root) {
+async function readClaim(root) {
   const custody = await privateDirectory(root);
   const work = join(root, "run");
   const run = await privateDirectory(work);
   const claim = await readAcknowledgement(join(work, "claimed.json"));
   requireScope(claim?.version === 1 && claim.host === hostname() && claim.uid === process.getuid() &&
     claim.custody === custody && claim.run === run && sha256.test(claim.planSha256 ?? "") &&
-    sha256.test(claim.baselineSha256 ?? ""), "owned rollback claim");
+    sha256.test(claim.baselineSha256 ?? ""), "owned operator claim");
+  return { work, claim };
+}
+
+async function requestRollback(root) {
+  const { work, claim } = await readClaim(root);
   await publishPilotPiJson(join(work, "rollback.json"), { planSha256: claim.planSha256 });
   const terminal = await until(async () => await readAcknowledgement(join(work, "restored.json")) ??
     await readAcknowledgement(join(work, "restore-refused.json")), "scoped restoration", 90_000);
@@ -162,6 +211,31 @@ async function requestRollback(root) {
   }
   requireScope(terminal.baselineSha256 === claim.baselineSha256, "restore receipt");
   process.stdout.write(JSON.stringify(terminal) + "\n");
+}
+
+function checkOrdinaryText(text) {
+  requireScope(typeof text === "string" && text.trim().length > 0 && Buffer.byteLength(text) <= 2048, "ordinary work text");
+}
+
+async function submitTurn(root, input) {
+  const { work, claim } = await readClaim(root);
+  const ready = await readAcknowledgement(join(work, "ordinary-ready.json"));
+  const { text } = await readAcknowledgement(input) ?? {};
+  checkOrdinaryText(text);
+  requireScope(ready?.planSha256 === claim.planSha256 && Number.isSafeInteger(ready.turn) &&
+    ready.turn >= 2 && ready.turn <= 16 && Date.now() < ready.deadline &&
+    !await readAcknowledgement(join(work, "rollback.json")) &&
+    !await readAcknowledgement(join(work, "restored.json")) &&
+    !await readAcknowledgement(join(work, "restore-refused.json")), "ordinary work unavailable");
+  // Exclusive reservation for this turn, then publish the complete request.
+  // Keep the directory so the same turn cannot be submitted again.
+  const request = { planSha256: claim.planSha256, turn: ready.turn, text };
+  requireScope(Buffer.byteLength(JSON.stringify(request)) <= acknowledgementMaxBytes, "ordinary work request size");
+  const submission = join(work, `turn-${ready.turn}`);
+  await mkdir(submission, { mode: 0o700 });
+  await publishPilotPiJson(join(submission, "request.json"), request);
+  process.stdout.write(JSON.stringify({ result: "queued", turn: ready.turn,
+    receipt: join(work, `accounting-${ready.turn}.json`) }) + "\n");
 }
 
 export async function apply(root, plan, signal, openEgress, {
@@ -183,7 +257,9 @@ export async function apply(root, plan, signal, openEgress, {
   const { lane, budget, artifacts } = plan;
   const selection = { instanceId: "pilot-pi", model: "gomodel/" + model };
   const gatewayPlan = { ...plan, lane: { ...lane, mappedProvider: "opencode-go", mappedModel: piOpencodeModel } };
-  let bridge, gateway, native, binding, child, attempt = 0, session, materialized = false, launched = false;
+  let bridge, gateway, native, binding, child, session, materialized = false, launched = false;
+  let turnOpen = false;
+  const accounting = createPiTurnAccounting(plan);
   const rollback = new AbortController();
   const lifetime = AbortSignal.any([signal, rollback.signal, AbortSignal.timeout(Math.max(0, plan.to - Date.now()))]);
   const pollRollback = async () => {
@@ -206,13 +282,12 @@ export async function apply(root, plan, signal, openEgress, {
     await writeFile(join(data, "environment-id"), lane.environment, { mode: 0o600, flag: "wx" });
     const open = await openEgress();
     bridge = await openPiGatewayBridge({ plan: gatewayPlan, signal: lifetime, async forward(body, abort) {
-      requireScope(attempt === 0 && session && !lifetime.aborted, "one-turn egress");
+      requireScope(turnOpen && session && !lifetime.aborted, "scoped turn egress");
       const payload = JSON.parse(body);
       const caps = ["max_tokens", "max_completion_tokens"].filter(key => Object.hasOwn(payload, key));
       const limit = payload[caps[0]];
-      requireScope(caps.length === 1 && Number.isSafeInteger(limit) && limit > 0 && limit <= budget.outputTokens &&
-        Buffer.byteLength(body) + limit <= budget.totalTokens, "request budget");
-      attempt++;
+      requireScope(caps.length === 1, "request output cap");
+      accounting.reserve(Buffer.byteLength(body), limit);
       return open("POST", "/v1/chat/completions", payload, abort, undefined, session);
     } });
     phase = "gateway";
@@ -265,28 +340,65 @@ export async function apply(root, plan, signal, openEgress, {
     launched = true;
     verifyStoppedPiSettings(plan.candidate, JSON.parse(await readFile(settings)));
     lifetime.throwIfAborted();
-    phase = "one-turn accounting";
-    await native.rpc("orchestration.dispatchCommand", { type: "message.dispatch", commandId: randomUUID(),
-      threadId: lane.thread, messageId: randomUUID(), text: plan.prompt, attachments: [], createdBy: "user",
-      creationSource: "server", freshContext: true, dispatchMode: { type: "start_immediately" } });
-    const ready = await until(async () => {
+    async function runTurn(text, turn) {
+      phase = turn === 1 ? "launch accounting" : "ordinary work accounting";
       lifetime.throwIfAborted();
-      try { return await binding.publishReadiness(); }
-      catch (error) { if (error.code !== "ENOENT") throw error; }
-    }, "Pilot Pi readiness");
-    await until(async () => {
+      const beforeRequests = bridge.requests();
+      await rm(join(profile, "waiting.json"), { force: true });
       lifetime.throwIfAborted();
-      const run = (await readProjection()).runs.find(item => item.id === ready.runId && item.completedAt);
-      if (run) requireScope(run.status === "completed", "native completion");
-      return run;
-    }, "Pilot Pi terminal run");
-    const rows = await until(() => { const available = gateway.rows(); return available.length && available; }, "Pi usage flush");
-    requireScope(bridge.requests() === 1, "single gateway forward");
-    const receipt = verifyPiOperatorAccounting(rows, gateway.wire(), plan, attempt);
-    await binding.finishTurn();
-    await publishPilotPiJson(join(work, "accounting.json"), { planSha256: plan.planSha256, lane, usageDb: join(work, "gateway/usage.sqlite"),
-      runSha256: digest(ready.runId), attempts: attempt, retries: 0, ...receipt });
+      turnOpen = true;
+      await native.rpc("orchestration.dispatchCommand", { type: "message.dispatch", commandId: randomUUID(),
+        threadId: lane.thread, messageId: randomUUID(), text, attachments: [], createdBy: "user",
+        creationSource: "server", freshContext: turn === 1, dispatchMode: { type: "start_immediately" } }, undefined, lifetime);
+      const ready = await until(async () => {
+        lifetime.throwIfAborted();
+        try { return await binding.publishReadiness(); }
+        catch (error) { if (error.code !== "ENOENT") throw error; }
+      }, "Pilot Pi readiness");
+      await until(async () => {
+        lifetime.throwIfAborted();
+        const run = (await readProjection()).runs.find(item => item.id === ready.runId && item.completedAt);
+        if (run) requireScope(run.status === "completed", "native completion");
+        return run;
+      }, "Pilot Pi terminal run");
+      turnOpen = false;
+      const rows = await until(() => {
+        lifetime.throwIfAborted();
+        const available = gateway.rows();
+        return available.length >= turn && available;
+      }, "Pi usage flush");
+      requireScope(accounting.attempts === turn && bridge.requests() - beforeRequests === 1, "single gateway forward");
+      const receipt = accounting.join(rows, gateway.wire());
+      await binding.finishTurn();
+      await publishPilotPiJson(join(work, turn === 1 ? "accounting.json" : `accounting-${turn}.json`), {
+        planSha256: plan.planSha256, lane, usageDb: join(work, "gateway/usage.sqlite"),
+        runSha256: digest(ready.runId), attempts: accounting.attempts, retries: 0, cumulativeTokens: accounting.tokens, ...receipt,
+      });
+    }
+
+    await runTurn(plan.prompt, 1);
     process.stdout.write(JSON.stringify({ result: "accounted", planSha256: plan.planSha256 }) + "\n");
+    if (plan.ordinaryWork) {
+      for (let turn = 2; accounting.available() && !lifetime.aborted; turn++) {
+        phase = "ordinary work intake";
+        await publishPilotPiJson(join(work, "ordinary-ready.json"), { planSha256: plan.planSha256, deadline: plan.to, turn });
+        let request;
+        while (!request && !lifetime.aborted) {
+          request = await readAcknowledgement(join(work, `turn-${turn}`, "request.json"));
+          if (!request) await delay(100);
+        }
+        await rm(join(work, "ordinary-ready.json"), { force: true });
+        if (lifetime.aborted) break;
+        requireScope(request.planSha256 === plan.planSha256 && request.turn === turn, "ordinary work claim");
+        checkOrdinaryText(request.text);
+        await until(() => {
+          lifetime.throwIfAborted();
+          return bridge.rearm();
+        }, "settled Pi gateway bridge");
+        gateway.rearm();
+        await runTurn(request.text, turn);
+      }
+    }
     phase = "retained scoped lane";
     await control;
     if (rollback.signal.reason instanceof Error && rollback.signal.reason.name !== "AbortError") throw rollback.signal.reason;
@@ -354,12 +466,15 @@ export async function apply(root, plan, signal, openEgress, {
 }
 
 async function main([mode, root, ...extra]) {
-  requireScope(extra.length === 0 && ["plan", "apply", "rollback"].includes(mode), "usage: plan|apply|rollback ROOT");
+  if (mode === "turn" && extra.length === 1) return submitTurn(root, extra[0]);
+  requireScope(extra.length === 0 && ["plan", "apply", "rollback"].includes(mode),
+    "usage: plan|apply|rollback ROOT; turn ROOT REQUEST_JSON");
   if (mode === "rollback") return requestRollback(root);
   const plan = await getPlan(root);
   if (mode === "plan") {
     process.stdout.write(JSON.stringify({ lane: plan.lane, planSha256: plan.planSha256, baselineSha256: plan.baselineSha256,
       candidateSha256: plan.candidateSha256, window: [plan.notBefore, plan.deadline], budget: plan.budget,
+      ordinaryWork: plan.ordinaryWork,
       usageDb: join(root, "run/gateway/usage.sqlite") }) + "\n");
     return;
   }
