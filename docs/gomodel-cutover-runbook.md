@@ -352,3 +352,35 @@ entry outside this path.
    supply the native child launcher, real process readback and gateway
    authorization before a separate activation decision. The module imports
    without launching anything or reading credentials.
+
+### Private Codex Responses launch binding
+
+`bindPrivateCodex` in `scripts/gomodel-codex-private-binding.mjs` prepares
+a single private t3shepherd T3 base, `gpt-6.2-sol` thread and Codex
+app-server. Prepare a private `BASE/project`, standalone direct and routed
+Codex homes, and a private attribution registry tied to the exact T3
+environment and thread. The curated baseline contains only the selected
+Codex entry and its saved direct arguments. Supply both approved MCP
+definitions, which are added to the private routed entry; verify them on
+the actual app-server invocation. The returned app-server-only environment
+contains a different ingress bearer from the relay bearer. It contains no
+upstream credential. Materialize the returned settings and routed profile
+before starting the private T3 and app-server.
+
+The supervisor must provide native run, owned app-server and effective
+home/argv readback, and bind `confirmApply` to the outer relay's
+reviewed apply/status readback. Supply the exact scope, epoch, explicit
+loopback origin, model and a bounded UTC window. The shared Responses route
+accepts only current matching native attribution and rechecks fresh
+apply before admission. The standalone relay owns OAuth and account
+material and must enforce exact Responses endpoint/model and usage
+accounting. A spent one-use #199 or #204 lease is ineligible. Use a
+dedicated live relay and operator-approved window for any activation.
+
+For rollback close the owned route and stop only the private app-server
+and its T3 instance. `revert(readStopped, stopOwned)` performs that fence
+before comparing the stopped staged settings and routed profile,
+returning their saved direct equivalents and model selection. If bytes
+diverge, reconcile the isolated settings before overwriting. The existing
+shared app-server, desktop Codex daemon, and both one-use entry points
+stay outside this scope.
