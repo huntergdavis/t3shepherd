@@ -30,6 +30,17 @@ test("private Codex requires a fresh scoped apply and restores saved home, setti
   await assert.rejects(bindPrivateCodex({ ...options, lane: { ...lane, project: "LookingGlassNX" } }), /refused/);
   await assert.rejects(bindPrivateCodex({ ...options, confirmApply: () => ({ ...applied, appliedAt: new Date(now - 10000) }) }), /refused/);
   await assert.rejects(bindPrivateCodex({ ...options, confirmApply: () => ({ ...applied, scope: "/projects/t3shepherd/roles/shared" }) }), /refused/);
+  const { origin: _, ...relayWithoutOrigin } = relay;
+  let implicitOriginReads = 0;
+  await assert.rejects(async () => {
+    const unexpected = await bindPrivateCodex({ ...options, relay: relayWithoutOrigin,
+      confirmApply() {
+        implicitOriginReads++;
+        return { ...applied, origin: "http://127.0.0.1:8080" };
+      } });
+    await unexpected.close();
+  }, /refused/);
+  assert.equal(implicitOriginReads, 0);
   const binding = await bindPrivateCodex(options);
   t.after(binding.close);
   const settings = JSON.parse(binding.stagedSettings).providerInstances.codex.config;
@@ -122,18 +133,38 @@ test("private Codex admits two sequential Responses continuations on one verifie
     epoch: "fresh-slot", notBefore: new Date(now - 5000), deadline: new Date(now + 60000), maxRequests: 2 };
   const goodApply = { epoch: relay.epoch, origin: relay.origin, scope: "/projects/t3shepherd/roles/vp-codex",
     model: selection.model, ready: true, appliedAt: new Date(now - 1000) };
-  let applied = goodApply, runId = "owned-run", owned = true;
+  const mcpArgs = ["mcp_servers.sheep-recall={enabled=false}", "mcp_servers.t3shepard-team={enabled=false}"];
+  let applied = goodApply, runId = "owned-run";
+  let child;
   let verifies = 0, statusReads = 0;
   const binding = await bindPrivateCodex({
     lane, directSelection: selection, directProfile: 'model_provider = "openai"\n',
     directSettings: JSON.stringify({ providerInstances: { codex: { enabled: true, driver: "codex",
-      config: { setupMode: "existing", homePath: join(base, "codex-direct"), binaryPath: "/pinned/codex" } } } }),
-    mcpArgs: ["mcp_servers.sheep-recall={enabled=false}", "mcp_servers.t3shepard-team={enabled=false}"],
+      config: { setupMode: "existing", homePath: join(base, "codex-direct"), binaryPath: "/pinned/codex",
+        launchArgs: "-c thread_unload=true" } } } }),
+    mcpArgs,
     relay, confirmApply: () => { statusReads++; return applied; },
     observeRun: () => ({ id: runId, threadId: lane.threadId, status: "running", modelSelection: selection }),
-    verifyAppServer: () => { verifies++; return owned; },
+    verifyAppServer({ run, home, mcpArgs: approvedMcp }) {
+      verifies++;
+      assert.equal(run.id, "owned-run");
+      assert.deepEqual(approvedMcp, mcpArgs);
+      return child.home === home && child.argv[0] === "/pinned/codex" && child.argv[1] === "app-server" &&
+        approvedMcp.every(arg => child.argv.some((value, i) => value === arg && child.argv[i - 1] === "-c"));
+    },
   });
   t.after(binding.close);
+  const config = JSON.parse(binding.stagedSettings).providerInstances.codex.config;
+  // This fixture models T3's app-server prefix and the restricted argument
+  // forms used here: bare flags/values and single-quoted MCP definitions.
+  const configuredArgv = [...config.launchArgs.matchAll(/'([^']*)'|([^\s']+)/gu)]
+    .map(([, quoted, bare]) => quoted ?? bare);
+  const effective = { home: config.homePath,
+    argv: [config.binaryPath, "app-server", "-c", "thread_unload_delay_secs=0", ...configuredArgv] };
+  assert.equal(effective.home, join(base, "codex-routed"));
+  assert.deepEqual(effective.argv, ["/pinned/codex", "app-server", "-c", "thread_unload_delay_secs=0",
+    "-c", "thread_unload=true", "-c", mcpArgs[0], "-c", mcpArgs[1]]);
+  child = effective;
   const url = /base_url = "([^"]+)"/u.exec(binding.routedProfile)[1];
   const send = input => fetch(url + "/responses", { method: "POST", headers: {
     authorization: "Bearer " + binding.appEnv.T3SHEPHERD_CODEX_PRIVATE_INGRESS,
@@ -153,11 +184,13 @@ test("private Codex admits two sequential Responses continuations on one verifie
   runId = "unprojected-run";
   assert.equal((await send("wrong run")).status, 503);
   runId = "owned-run";
-  owned = false;
-  assert.equal((await send("wrong child")).status, 503);
+  child = { ...effective, home: join(base, "codex-direct") };
+  assert.equal((await send("wrong home")).status, 503);
+  child = { ...effective, argv: effective.argv.slice(0, -2) };
+  assert.equal((await send("missing MCP option")).status, 503);
   assert.equal(calls.length, 1);
 
-  owned = true;
+  child = effective;
   const before = { verifies, statusReads };
   const second = await send("second");
   assert.equal(second.status, 200);

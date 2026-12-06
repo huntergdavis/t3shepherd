@@ -20,7 +20,7 @@ export async function bindPrivateCodex({
   const { base, cwd, project, role, threadId, environmentId } = { ...lane };
   const roleSlug = normalizeSlug(role);
   if (!isAbsolute(base) || cwd !== join(base, "project") || project !== "t3shepherd" ||
-      !threadId || !environmentId || ["shared", "unassigned"].includes(roleSlug) ||
+      !threadId || !environmentId || ["shared", "unassigned"].includes(roleSlug) || typeof relay?.origin !== "string" ||
       typeof confirmApply !== "function" || typeof observeRun !== "function" || typeof verifyAppServer !== "function" ||
       directSelection?.instanceId !== instanceId || typeof directSelection.model !== "string" ||
       !Array.isArray(mcpArgs) || mcpArgs.length !== 2 ||
