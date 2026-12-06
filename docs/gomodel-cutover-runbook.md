@@ -370,9 +370,12 @@ before starting the private T3 and app-server.
 The supervisor must provide native run, owned app-server and effective
 home/argv readback, and bind `confirmApply` to the outer relay's
 reviewed apply/status readback. Supply the exact scope, epoch, explicit
-loopback origin, model and a bounded UTC window. The shared Responses route
-accepts only current matching native attribution and rechecks fresh
-apply before admission. The standalone relay owns OAuth and account
+loopback origin, model, a bounded UTC window and `relay.maxRequests` (1–16
+total requests in that window). The shared Responses route accepts
+sequential continuations for the current matching native run, one in
+flight at a time, and rechecks run, app-server and fresh apply on each
+request. An aborted request still consumes its admitted slot. The
+Responses profile keeps request and stream retries at zero. The standalone relay owns OAuth and account
 material and must enforce exact Responses endpoint/model and usage
 accounting. A spent one-use #199 or #204 lease is ineligible. Use a
 dedicated live relay and operator-approved window for any activation.

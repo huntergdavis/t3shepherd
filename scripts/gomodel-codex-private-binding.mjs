@@ -28,6 +28,7 @@ export async function bindPrivateCodex({
         arg.startsWith("mcp_servers." + name + "=") && !/[\u0000-\u001f]/u.test(arg)))) throw refuse();
 
   const baseline = Buffer.from(directSettings), savedProfile = Buffer.from(directProfile);
+  const savedSelection = structuredClone(directSelection);
   const candidate = JSON.parse(baseline);
   const direct = candidate.providerInstances?.[instanceId];
   const config = direct?.config;
@@ -52,8 +53,9 @@ export async function bindPrivateCodex({
   const appEnv = { [ingress]: token };
   const expected = { project, role: roleSlug, ambiguous: false };
   const window = { epoch: relay.epoch, from: Date.parse(relay.notBefore), to: Date.parse(relay.deadline) };
+  const maxRequests = relay.maxRequests;
   const origin = resolveGoModelUrls({ GOMODEL_URL: relay.origin }).gomodelUrl;
-  if (!window.epoch || !Number.isFinite(window.from) || !Number.isFinite(window.to) ||
+  if (!Number.isSafeInteger(maxRequests) || maxRequests < 1 || maxRequests > 16 || !window.epoch || !Number.isFinite(window.from) || !Number.isFinite(window.to) ||
       window.from >= window.to || window.to - window.from > 3600_000) throw refuse();
 
   async function relayReady(active) {
@@ -70,21 +72,25 @@ export async function bindPrivateCodex({
   const resolve = createT3AttributionResolver({ ...attribution, ttlMs: 0 });
   const hints = { projectId: project, threadId, provider: instanceId, providerInstanceId: instanceId, environmentId };
   const closed = new AbortController();
-  const lifetime = signal ? AbortSignal.any([closed.signal, signal]) : closed.signal;
-  let admitted;
+  const deadline = AbortSignal.timeout(Math.max(0, window.to - Date.now()));
+  const lifetime = AbortSignal.any([closed.signal, deadline, ...(signal ? [signal] : [])]);
+  let inFlight = false;
+  let admitted = 0;
   const shim = await startGoModelAttributionShim({ gomodelUrl: origin, attribution, nativeCodex: {
-    shimToken: token, gatewayToken: relay.token,
-    async resolveProjection(requestSignal) {
+    shimToken: token, gatewayToken: relay.token, signal: lifetime,
+    async resolveProjection(requestSignal, settled) {
+      if (inFlight || admitted >= maxRequests) return;
+      inFlight = true;
+      void settled.then(() => { inFlight = false; });
       const active = AbortSignal.any([lifetime, requestSignal, AbortSignal.timeout(3500)]);
       while (!active.aborted) {
         const run = await observeRun(active);
         if (run && run.threadId === threadId && run.status === "running" && !run.completedAt &&
             typeof run.id === "string" && isDeepStrictEqual(run.modelSelection, selection)) {
-          if (run.id === admitted) return;
           const native = () => isDeepStrictEqual(resolve({ ...hints, runId: run.id }), expected);
           if (native() && await verifyAppServer({ run, home, mcpArgs: [...approvedMcp] }, active) === true &&
-              await relayReady(active) && native() && !active.aborted && run.id !== admitted) {
-            admitted = run.id;
+              await relayReady(active) && native() && !active.aborted) {
+            admitted++;
             return expected;
           }
         }
@@ -105,7 +111,7 @@ export async function bindPrivateCodex({
       await stopOwned();
       const observed = await readStopped();
       if (!Buffer.from(observed.settings).equals(staged) || !Buffer.from(observed.profile).equals(Buffer.from(routedProfile))) throw refuse();
-      return { settings: Buffer.from(baseline), profile: Buffer.from(savedProfile), modelSelection: structuredClone(directSelection) };
+      return { settings: Buffer.from(baseline), profile: Buffer.from(savedProfile), modelSelection: structuredClone(savedSelection) };
     },
     close() { closed.abort(); return shim.close(); },
   };
