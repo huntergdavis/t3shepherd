@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
@@ -55,7 +55,7 @@ export function createPilotPiLaneBinding({
   let closed = false;
   let pending;
   let lastRun;
-  let preparing = false;
+  let preparing;
   let closing;
   const routePath = `/attr/p/${expected.project}/r/${expected.role}/prov/pi/v1`;
 
@@ -70,16 +70,7 @@ export function createPilotPiLaneBinding({
   }
 
   return {
-    async publishReadiness() {
-      const ready = await prepareReadiness(await readWaiting(stagedAgentDir));
-      try {
-        await publishPilotPiJson(join(stagedAgentDir, "ready.json"), ready);
-        return ready;
-      } catch (error) {
-        await finishTurn();
-        throw error;
-      }
-    },
+    publishReadiness,
     // Hand this environment to the approved Pi child only. The persisted T3
     // settings remain outside the launch payload.
     prepareLaunch(current) {
@@ -104,55 +95,78 @@ export function createPilotPiLaneBinding({
     },
   };
 
-  async function prepareReadiness(readback) {
+  async function publishReadiness() {
     if (preparing || pending || closing || closed) throw refuse();
-    preparing = true;
+    const preparation = {};
+    preparing = preparation;
+    const checkPreparation = () => {
+      if (preparing !== preparation || closed) throw refuse();
+    };
     try {
+      const readback = await readWaiting(stagedAgentDir);
+      checkPreparation();
       const { threadId, environmentId, requestId, runId, pid, cli } = readback;
       const request = { threadId, environmentId, requestId, runId, pid, cli };
       assertCurrent(request);
       if (request.runId === lastRun || await verifyChild(request, stagedSelection) !== true) throw refuse();
+      checkPreparation();
       assertCurrent(request);
-      const idleUntil = performance.now() + readyWindowMs;
-      const shim = await startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi: {
-        ...projection, cwd, enabledModels: [model], gatewayToken: gateway.token,
-        shimToken: pilotPiRequestBearer(shimToken, request),
-        async admit(body, signal) {
-          if (JSON.parse(body).stream !== true || signal.aborted || closed || performance.now() >= idleUntil ||
-              pending?.request !== request || lastRun === request.runId) return false;
-          assertCurrent(request);
-          if (await verifyChild(request, stagedSelection) !== true || signal.aborted || closed ||
-              pending?.request !== request || performance.now() >= idleUntil || lastRun === request.runId) return false;
-          assertCurrent(request);
-          lastRun = request.runId;
-          return true;
-        },
-      } });
-      try {
+      preparation.commit = startReadyListener(request, checkPreparation);
+      return await preparation.commit;
+    } finally {
+      if (preparing === preparation) preparing = undefined;
+    }
+  }
+
+  async function startReadyListener(request, checkPreparation) {
+    const idleUntil = performance.now() + readyWindowMs;
+    const shim = await startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi: {
+      ...projection, cwd, enabledModels: [model], gatewayToken: gateway.token,
+      shimToken: pilotPiRequestBearer(shimToken, request),
+      async admit(body, signal) {
+        if (JSON.parse(body).stream !== true || signal.aborted || closed || performance.now() >= idleUntil ||
+            pending?.request !== request || lastRun === request.runId) return false;
         assertCurrent(request);
-        if (new URL(shim.piBaseUrl).pathname !== routePath) throw refuse();
-      } catch (error) {
-        await shim.close();
-        throw error;
-      }
-      const timer = setTimeout(() => {
+        if (await verifyChild(request, stagedSelection) !== true || signal.aborted || closed ||
+            pending?.request !== request || performance.now() >= idleUntil || lastRun === request.runId) return false;
+        assertCurrent(request);
+        lastRun = request.runId;
+        return true;
+      },
+    } });
+    const ready = { ...request, baseUrl: shim.piBaseUrl };
+    const readyPath = join(stagedAgentDir, "ready.json");
+    const turn = { request, shim, timer: undefined };
+    let published = false;
+    try {
+      checkPreparation();
+      assertCurrent(request);
+      if (new URL(shim.piBaseUrl).pathname !== routePath) throw refuse();
+      pending = turn;
+      await publishPilotPiJson(readyPath, ready);
+      published = true;
+      checkPreparation();
+      turn.timer = setTimeout(() => {
         if (pending?.request === request && lastRun !== request.runId) void finishTurn().catch(() => { closed = true; });
       }, readyWindowMs);
-      timer.unref();
-      pending = { request, shim, timer };
-      return { ...request, baseUrl: shim.piBaseUrl };
-    } finally {
-      preparing = false;
+      turn.timer.unref();
+      return ready;
+    } catch (error) {
+      if (pending === turn) pending = undefined;
+      await Promise.all([shim.close(), published && rm(readyPath, { force: true })]);
+      throw error;
     }
   }
 
   async function finishTurn() {
     if (closing) return closing;
+    const commit = preparing?.commit;
+    preparing = undefined;
     const finished = pending;
     pending = undefined;
-    if (!finished) return;
-    clearTimeout(finished.timer);
-    closing = finished.shim.close();
+    clearTimeout(finished?.timer);
+    if (!commit && !finished) return;
+    closing = Promise.all([finished?.shim.close(), commit?.catch(() => {})]);
     try { await closing; } finally { closing = undefined; }
   }
 }

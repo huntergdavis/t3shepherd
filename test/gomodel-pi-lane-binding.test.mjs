@@ -92,3 +92,36 @@ test("the Pilot Pi lane rechecks native attribution, fences old turn bearers, an
   assert.equal("T3SHEPHERD_PI_SHIM_TOKEN" in restored.env, false);
   assert.throws(() => binding.prepareLaunch(snapshot), /refused/);
 });
+
+test("finishing the turn cancels pending readiness before it can publish", async t => {
+  const { config: projection } = piLaneFixture(t);
+  const profile = join(projection.cwd, "stage");
+  await mkdir(profile, { mode: 0o700 });
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const request = {
+    threadId: "writer-thread", environmentId: "fixture-env", runId: "run-writer-thread",
+    requestId: "cleanup-test", cli: "/stock/pi", pid: 1234,
+  };
+  const binding = createPilotPiLaneBinding({
+    lane: { ...request, cwd: projection.cwd, projectId: "Example", role: "Writer" },
+    projection,
+    snapshot: { providerInstances: { "pilot-pi": { driver: "pi", config: { binaryPath: "/stock/pi" } } } },
+    stagedAgentDir: profile, directModelSelection: { instanceId: "pilot-pi", model: "direct/saved" },
+    directEnv: {}, gateway: { origin: "http://127.0.0.1:1", token: "synthetic", allowedModels: ["shepherd/worker"] },
+    async verifyChild() { entered.resolve(); return release.promise; },
+  });
+  t.after(binding.close);
+  await publishPilotPiJson(join(profile, "waiting.json"), request);
+  const publishing = assert.rejects(binding.publishReadiness(), /refused/);
+  await entered.promise;
+  const finishing = binding.finishTurn();
+  release.resolve(true);
+  await finishing;
+  await publishing;
+  await assert.rejects(readFile(join(profile, "ready.json")), { code: "ENOENT" });
+  const next = { ...request, requestId: "next" };
+  await publishPilotPiJson(join(profile, "waiting.json"), next);
+  assert.equal((await binding.publishReadiness()).requestId, next.requestId);
+  await binding.finishTurn();
+});
