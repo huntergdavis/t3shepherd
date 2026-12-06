@@ -124,9 +124,12 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     });
     assert.equal(response.status, 200, "Disposable T3 RPC ticket issued");
     const { ticket } = await response.json();
-    ws = new WebSocket("ws://127.0.0.1:" + port + "/ws?wsTicket=" +
-      encodeURIComponent(ticket) + "&orchestrationProtocol=2");
     phase = "RPC websocket";
+    const endpoint = new URL("/ws", origin);
+    endpoint.protocol = "ws:";
+    endpoint.searchParams.set("wsTicket", ticket);
+    endpoint.searchParams.set("orchestrationProtocol", "2");
+    ws = new WebSocket(endpoint);
     await once(ws, "open", { signal: AbortSignal.timeout(18_000) });
     return {
       environmentId, rpc: rpcClient(ws), stop, pid: child.pid,
