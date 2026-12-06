@@ -352,3 +352,33 @@ entry outside this path.
    supply the native child launcher, real process readback and gateway
    authorization before a separate activation decision. The module imports
    without launching anything or reading credentials.
+
+### Private Claude Sonnet launch binding
+
+`bindPrivateClaude` in `scripts/gomodel-claude-private-binding.mjs` prepares
+one separate T3 base and Sonnet 4.6 launch for a registered t3shepherd lane.
+The owner supplies the dedicated private base and project directory, native
+environment/thread IDs, exact direct settings bytes and direct model, plus a
+locally scoped gateway bearer. The operator gateway must admit only Sonnet
+4.6 with Anthropic OAuth Messages, including the qualified beta path. Upstream
+OAuth remains in the operator-owned outer relay. The private Claude child
+gets a different ephemeral bearer through `CLAUDE_CODE_OAUTH_TOKEN`, with
+the scoped base URL and a fresh private profile. Do not use the API-key
+wrapper's auth mode here.
+
+The isolated T3 supervisor supplies the current native run via `observeRun`,
+and verifies exact child ownership, executable, profile and launch identity
+through `verifyChild`. Use the native state projection and a private
+`roles.sqlite` bound to this environment and thread. Materialize the returned
+settings in that private T3 base and start only the designated thread with
+the returned selection. The binding refuses fallback attribution and a
+second admission for a run. The owner must verify the fixed model and
+one scoped accounting row at the gateway before retaining the route.
+
+For direct rollback call `revert(readStoppedSettings, stopOwned)`. It closes
+admission, stops the isolated process, compares its persisted staged settings
+and returns exact saved settings bytes and direct model for the next direct
+start. Handle a settings mismatch as scoped reconciliation before overwrite.
+The supervisor must provide stopped-byte readback and a dedicated matching
+gateway and outer relay before activation. Keep the LookingGlassNX session,
+the shared T3 instance and the existing one-use Claude qualification out of scope.
