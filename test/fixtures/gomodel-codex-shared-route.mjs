@@ -5,6 +5,7 @@ import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
+import { createServer as createHttpServer } from "node:http";
 import { createConnection } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -42,7 +43,7 @@ const relayHits = [], sharedHits = [];
 const events = channel("http.server.request.start");
 const mcp = ["sheep-recall", "t3shepard-team"].map(name => 'mcp_servers.' + name + '={command="/usr/bin/false",enabled=false}');
 const directHome = join(root, "direct-home");
-const directProfile = 'model = "gpt-6.2-sol"\nweb_search = "disabled"\n';
+let directProfile = 'model = "gpt-6.2-sol"\nweb_search = "disabled"\n';
 const direct = { providerInstances: { codex: { driver: "codex", launch: {
   argv: mcp.flatMap(value => ["-c", value]), env: { CODEX_HOME: directHome },
 } }, claudeAgent: { enabled: false } } };
@@ -137,7 +138,22 @@ async function initialize(server, relayKey, mockOAuth) {
   assert.deepEqual(mcp.filter(value => argv.includes(value)), mcp);
 }
 
+let directSink, directHits = 0;
+const directSeen = Promise.withResolvers();
 try {
+  if (native) {
+    directSink = createHttpServer((req, res) => {
+      if (req.method !== "POST" || req.url !== "/v1/responses") return res.writeHead(404).end();
+      directHits++;
+      directSeen.resolve(true);
+      // Hold the local request for process readback; there is no inference.
+      req.resume();
+    }).listen(0, "127.0.0.1");
+    await once(directSink, "listening");
+    directProfile += 'model_provider = "offline_direct"\n[model_providers.offline_direct]\n' +
+      'name = "Offline direct probe"\nbase_url = "http://127.0.0.1:' + directSink.address().port + '/v1"\n' +
+      'wire_api = "responses"\nrequires_openai_auth = false\nsupports_websockets = false\n';
+  }
   await mkdir(directHome);
   await writeFile(join(directHome, "config.toml"), directProfile, options);
   const baseline = JSON.stringify(direct);
@@ -222,7 +238,9 @@ try {
       assert.equal(refused.status, 403);
       await refused.body?.cancel();
       nativeSite = bindNativeCodex({ launch, ready, t3, codex, directSettings, directHome, runPath: f.runPath,
-        mcpArgs: mcp, signal: controller.signal, relay });
+        mcpArgs: mcp, signal: controller.signal, relay, async directRequest() {
+          assert.equal(await Promise.race([directSeen.promise, delay(8000, false, { ref: false })]), true);
+        } });
       const [receipt, observed] = await Promise.all([relay, nativeSite]);
       assert.equal(await firstDelta.promise, observed.runId);
       shimPort = Number(new URL(observed.shimOrigin).port);
@@ -247,10 +265,14 @@ try {
     assert.deepEqual(relayHits, [{ scope: undefined, labels: undefined },
       { scope: canary.userPath, labels: "project:t3shepherd,role:vp-canary,provider:codex" }]);
     assert.equal(hits, 1);
+    assert.equal(directHits, 1);
+    const directPort = directSink.address().port;
+    await closeListener(directSink);
+    directSink = undefined;
     const upstreamPort = upstream.address().port;
     await closeListener(upstream);
     upstream = undefined;
-    await Promise.all([relayPort, upstreamPort].map(assertListenerClosed));
+    await Promise.all([relayPort, upstreamPort, directPort].map(assertListenerClosed));
     console.log(JSON.stringify({ nativeT3: true, attribution: relayHits[1].scope, incremental: true, usage,
       unattributedRefused: true, mcp: true, bypass: true, restored: true, addedRelayTraffic: 0, cleanup: true }));
   } else {
@@ -319,7 +341,7 @@ try {
 } finally {
   controller.abort();
   for (const child of activeApps) child.kill("SIGKILL");
-  await Promise.allSettled([shim?.close(), service, closeListener(upstream)]);
+  await Promise.allSettled([shim?.close(), service, closeListener(upstream), closeListener(directSink)]);
   events.unsubscribe(capture);
   await rm(root, { recursive: true, force: true });
 }
