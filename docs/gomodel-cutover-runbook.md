@@ -311,3 +311,44 @@ The VP supplies a separate private, single-link mode-0600 `run-EPOCH/direct-cred
 The stock seed is initialized with a fresh environment ID inside a disposable mount and network namespace. The staged profile only advertises the selected alias and waits for a matching lane readiness receipt before routing. The outer approved-stage supervisor owns provider transport. The worker has only loopback. Provision a fresh plan and obtain a decision bound to its digest before launching. Plans pinned to the former endpoint fail validation before either approval marker is spent.
 
 The stock worker verifies each saved direct launch before a provider request. It keeps the approved saved model configuration and starts a fresh T3 environment for each phase. A stock Pi input hook in the disposable profile records the exact model, thread, active run, process, profile and bypass state, then consumes the probe before inference. After stopping T3 and Pi, the worker reads the saved settings and checks for zero added shim, gateway or bridge traffic. This evidence covers launch identity and rollback settings only. Live direct inference remains a separate check.
+
+### Persistent Pilot Pi single-lane binding
+
+The offline integration surface is `createPilotPiLaneBinding` in
+`scripts/gomodel-pi-lane-binding.mjs` and the companion Pi extension. A scoped
+launch supervisor owns one binding for one dedicated Pi child. Retain the
+binding across that child's turns. Use a fresh private mode-0700 profile when
+replacing the child. The only supported alias is `shepherd/worker`. Verify
+the actual dedicated gateway key has exactly that model and cannot use
+admin or passthrough endpoints. Keep the Decisions unit and Antigravity direct
+entry outside this path.
+
+1. Bind the exact local environment, project ID, role, thread ID, working
+   directory and read-only native projection/registry. Keep the approved direct
+   settings, inherited profile and model selection. Prepare a private
+   `scope.json` with `environmentId`, `threadId`, `stateDbPath`,
+   `routePath` (`/attr/p/<project>/r/<role>/prov/pi/v1`) and the absolute
+   `piAiCompat` module path from the pinned installed Pi release. Pin the
+   package tree and extension under operator custody. Register only the
+   reviewed extension in this dedicated profile.
+2. Pass `prepareLaunch` settings to a scoped launcher for the approved child.
+   Its `childEnv` overrides go to Pi only, excluding shared T3 settings and
+   process-wide environment. Select the exact returned T3 model. Bind
+   `verifyChild(request, selection)` to current supervisor-owned process
+   identity (PID/start, actual executable, parent chain and approved profile),
+   and the native projection's current matching run and model selection. A
+   claimed PID or header alone does not verify ownership.
+3. When the child publishes its private `waiting.json`, call
+   `publishReadiness`. It checks the current native run and exact attribution
+   before issuing a loopback receipt. The child derives a per-turn bearer from
+   its private launch secret and the request identity. The listener rechecks
+   the run and ownership before admission, accepts one streaming request for
+   the run, and rejects an old turn's bearer. Call `finishTurn` after the
+   native turn settles or is cancelled. Keep only one active turn per binding.
+4. Fence admission and drain the owned turn before bypass. Call `bypass`
+   with the saved settings and explicit `T3SHEPHERD_BYPASS_GOMODEL=1`.
+   Launch only the returned direct profile, environment and model. A shared
+   T3 restart is outside this procedure. A scoped supervisor still needs to
+   supply the native child launcher, real process readback and gateway
+   authorization before a separate activation decision. The module imports
+   without launching anything or reading credentials.
