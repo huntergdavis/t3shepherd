@@ -202,6 +202,9 @@ async function fixture(t, mismatch) {
             .run(JSON.stringify({ modelSelection: payload.modelSelection }), payload.threadId);
         }
       },
+      async withRollbackRpc(operation) {
+        return operation(this.rpc.bind(this));
+      },
       async stop() { await workTask; state.close(); await native.stop(); },
     };
   }

@@ -412,17 +412,21 @@ export async function apply(root, plan, signal, openEgress, {
     await control;
     const fenced = await Promise.allSettled([binding?.close(), bridge?.close()]);
     const reset = launched && fenced.every(result => result.status === "fulfilled") ? await Promise.allSettled([(async () => {
-      const dispatch = (type, fields) => native.rpc("orchestration.dispatchCommand",
-        { type, commandId: randomUUID(), threadId: lane.thread, ...fields }, 5000);
-      const read = () => native.rpc("orchestration.getThreadProjection", { threadId: lane.thread }, 5000);
-      const active = (await read()).runs.find(run => !run.completedAt &&
-        ["queued", "starting", "running", "waiting"].includes(run.status));
-      if (active) {
-        await dispatch("run.interrupt", { runId: active.id });
-        await until(async () => (await read()).runs.find(run => run.id === active.id && run.completedAt),
-          "scoped interrupt", 5000);
-      }
-      await dispatch("thread.model-selection.set", { modelSelection: plan.direct });
+      requireScope(isDeepStrictEqual(await processIdentity(native.pid), native.identity) &&
+        await readStageExecutable(native.pid) === plan.pins.t3, "owned rollback T3");
+      return native.withRollbackRpc(async rpc => {
+        const dispatch = (type, fields) => rpc("orchestration.dispatchCommand",
+          { type, commandId: randomUUID(), threadId: lane.thread, ...fields }, 5000);
+        const read = () => rpc("orchestration.getThreadProjection", { threadId: lane.thread }, 5000);
+        const active = (await read()).runs.find(run => !run.completedAt &&
+          ["queued", "starting", "running", "waiting"].includes(run.status));
+        if (active) {
+          await dispatch("run.interrupt", { runId: active.id });
+          await until(async () => (await read()).runs.find(run => run.id === active.id && run.completedAt),
+            "scoped interrupt", 5000);
+        }
+        await dispatch("thread.model-selection.set", { modelSelection: plan.direct });
+      });
     })()]) : [];
     const [gatewayExit, nativeExit] = await Promise.allSettled([gateway?.stopForRollback(), native?.stop()]);
     try {
