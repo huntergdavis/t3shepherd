@@ -14,7 +14,7 @@ import { createClaudeStageEgress } from "../lib/gomodel-egress-relay.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { startQualification } from "./gomodel-qualification-runtime.mjs";
 import { bindPrivateClaude } from "./gomodel-claude-private-binding.mjs";
-import { startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
+import { NativePiT3StartupError, startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
 import {
   claudeProcess, closeListener, listener, loopback, messageHeaders, messagePath, observeSse,
   readBody, requestSignal, startGateway, tokenEquals, transcriptIdentity, usageRows,
@@ -293,7 +293,8 @@ export async function runClaudeOperator(plan, {
     lifetime.throwIfAborted();
   };
   let phase = "prepare", binding, gateway, native, bridge, child, staged, observed, verifiedRun, queued;
-  let materialized = false, startup = "not-spawned", failure, joined;
+  let materialized = false, startup = "not-spawned", startupStep, failure, joined;
+  let restoreStage = "admission fence";
   const key = randomBytes(32).toString("hex");
   const project = () => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, 5000);
   const dispatch = (type, fields) => native.rpc("orchestration.dispatchCommand", {
@@ -360,20 +361,26 @@ export async function runClaudeOperator(plan, {
           DISABLE_AUTOUPDATER: "1" } });
     } catch (error) {
       startup = error.shutdown ?? "unverified";
+      if (error instanceof NativePiT3StartupError && ["session issue", "serve spawn", "environment discovery",
+        "RPC ticket", "RPC websocket"].includes(error.step)) startupStep = error.step;
       throw error;
     }
+    phase = "native projection";
     requireScope(native.environmentId === lane.environmentId && !(await project()).runs.some(unfinished),
       "native identity or active run");
     lifetime.throwIfAborted();
+    phase = "gateway usage baseline";
     const beforeRows = new Set(usageRows(gateway.db).map(row => row.request_id));
+    phase = "routed model selection";
     await dispatch("thread.model-selection.set", { modelSelection: selection });
-    phase = "joined accounting";
+    phase = "message dispatch";
     lifetime.throwIfAborted();
     queued = true;
     await dispatch("message.dispatch", {
       messageId: randomUUID(), text: plan.prompt, attachments: [], createdBy: "user", creationSource: "server",
       freshContext: true, dispatchMode: { type: "start_immediately" },
     });
+    phase = "joined accounting";
     const accounting = await until(async () => {
       lifetime.throwIfAborted();
       if (!observed) return;
@@ -413,27 +420,37 @@ export async function runClaudeOperator(plan, {
         }
       } catch { reset = false; }
       const exits = await Promise.allSettled([gateway?.stop(), native?.stop(), closeListener(bridge)]);
+      const failedExit = exits.findIndex(result => result.status === "rejected");
+      restoreStage = failedExit >= 0 ? ["gateway stop", "native stop", "bridge stop"][failedExit] :
+        !reset ? "direct selection reset" : "owned exit verification";
       requireScope(exits.every(result => result.status === "fulfilled") && reset &&
         (native ? native.processState() === "exited" : ["not-spawned", "stopped"].includes(startup)),
       "verified shutdown");
       await verifyExited(lane.cwd, child?.pid);
+      restoreStage = "stopped staged settings";
     })();
     try {
       if (materialized) {
         let restored;
         try { restored = await binding.revert(() => privateBytes(settings), stopOwned); }
         finally { await stopOwned(); }
+        restoreStage = "direct artifact verification";
         await checkArtifacts(plan, ["claude", "t3"]);
+        restoreStage = "saved direct selection";
         requireScope(isDeepStrictEqual(savedSelection(lane.base, lane.threadId), plan.direct) &&
           baseline.equals(restored.settings) && isDeepStrictEqual(restored.modelSelection, plan.direct), "direct restore");
+        restoreStage = "host stopped-state verification";
         await verifyHost("restore");
+        restoreStage = "exact baseline replacement";
         await replaceSettings(settings, staged, restored.settings);
       } else {
         try { await binding?.close(); } finally { await stopOwned(); }
       }
+      restoreStage = "restore receipt";
       await publish("restored", { baselineSha256: plan.baselineSha256, direct: plan.direct, ...(failure && { failure }) });
     } catch {
-      await publish("restore-refused", { failure: "strict stopped-state verification" });
+      await publish("restore-refused", { failure: "strict stopped-state verification", restoreStage,
+        ...(failure && { operationStage: failure }), ...(startupStep && { nativeStartupStep: startupStep }) });
       throw new Error("Claude operator restore refused");
     }
   }
