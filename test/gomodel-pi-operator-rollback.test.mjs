@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { hostname, tmpdir } from "node:os";
@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
 import { readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
 import { startNativePiGateway } from "../scripts/gomodel-pi-native-gateway.mjs";
-import { until } from "../scripts/gomodel-pi-native-t3.mjs";
+import { NativePiT3StartupError, startNativePiT3, until } from "../scripts/gomodel-pi-native-t3.mjs";
 import { apply } from "../scripts/gomodel-pi-operator.mjs";
 
 const save = (path, bytes) => writeFile(path, bytes, { mode: 0o600 });
@@ -78,7 +78,7 @@ test("failed apply recovers the exact baseline after the owned gateway already e
         try { process.kill(gateway.pid, 0); }
         catch (error) { if (error.code === "ESRCH") return true; throw error; }
       }, "owned fixture exit", 4000);
-      throw new Error("native launch failed");
+      throw new NativePiT3StartupError("native launch failed", "not-spawned");
     },
   }), /native launch/);
   assert.deepEqual(await readFile(f.settings), f.plan.baselineBytes);
@@ -100,7 +100,7 @@ test("rollback still reaches the exact claimed run with direct profile or artifa
           materialized.resolve();
           const request = await until(() => readAcknowledgement(join(f.root, "run/rollback.json")), "rollback request", 5000);
           assert.equal(request.planSha256, f.plan.planSha256);
-          throw new Error("native fixture cancelled");
+          throw new NativePiT3StartupError("native fixture cancelled", "not-spawned");
         },
       }), /saved direct artifact drift/);
       await materialized.promise;
@@ -128,10 +128,95 @@ test("ambiguous owned shutdown refuses baseline writes and a restored receipt", 
           return { clean: true };
         } }),
         async startT3() {
-          if (unverified === "gateway") throw new Error("native launch failed");
+          if (unverified === "gateway") throw new NativePiT3StartupError("native launch failed", "not-spawned");
           return { pid: 0, async stop() { throw new Error("unverified native stop"); } };
         },
       }), /scoped process exit/);
+      assert.deepEqual(JSON.parse(await readFile(f.settings)), f.plan.candidate);
+      assert.equal(await readAcknowledgement(join(f.root, "run/restored.json")), null);
+      assert.equal((await readAcknowledgement(join(f.root, "run/restore-refused.json"))).result, "restore-refused");
+    });
+  }
+});
+
+test("native startup failure carries owned shutdown proof into rollback", async t => {
+  for (const shutdown of ["stopped", "unverified"]) {
+    await t.test(shutdown, async t => {
+      const f = await fixture(t);
+      const nativeBin = join(f.root, "native-fixture");
+      await writeFile(nativeBin, `#!${process.execPath}
+if (process.argv[2] === "auth") console.log("synthetic-fixture-token");
+else {
+  process.on("SIGTERM", () => { ${shutdown === "stopped" ? "process.exit(0);" : ""} });
+  setInterval(() => {}, 1000);
+}
+`, { mode: 0o700 });
+      await assert.rejects(f.run({
+        startGateway: async () => ({ origin: "http://127.0.0.1:1", key: "synthetic-gateway",
+          stopForRollback: async () => ({ clean: true }) }),
+        async startT3(options) {
+          try {
+            return await startNativePiT3({ ...options, bin: nativeBin, discoveryTimeout: 2000, discoveryDiagnostics: true });
+          } catch (error) {
+            assert.ok(error instanceof NativePiT3StartupError);
+            assert.equal(error.shutdown, shutdown);
+            throw error;
+          }
+        },
+      }), shutdown === "stopped" ? /native launch/ : /scoped process exit/);
+      const restored = await readAcknowledgement(join(f.root, "run/restored.json"));
+      const refusal = await readAcknowledgement(join(f.root, "run/restore-refused.json"));
+      const settings = await readFile(f.settings);
+      if (shutdown === "stopped") {
+        assert.equal(restored.baselineSha256, f.plan.baselineSha256);
+        assert.equal(refusal, null);
+        assert.deepEqual(settings, f.plan.baselineBytes);
+      } else {
+        assert.equal(restored, null);
+        assert.equal(refusal.result, "restore-refused");
+        assert.deepEqual(JSON.parse(settings), f.plan.candidate);
+      }
+    });
+  }
+});
+
+test("rollback fences the claimed run but refuses a saved direct entry point without execute access", async t => {
+  for (const role of ["t3", "pi"]) {
+    await t.test(role, async t => {
+      const f = await fixture(t);
+      // Separate the T3 and Pi entry points from the fake gateway.
+      const executable = join(f.root, "direct-entry");
+      await writeFile(executable, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+      f.plan.artifacts[role] = executable;
+      f.plan.pins[role] = await stageFileDigest(executable, { executable: true });
+      if (role === "pi") {
+        f.plan.baseline.providerInstances["pilot-pi"].config.binaryPath = executable;
+        f.plan.baselineBytes = Buffer.from(JSON.stringify(f.plan.baseline, null, 2));
+        f.plan.baselineSha256 = digest(f.plan.baselineBytes);
+        await save(join(f.root, "settings.direct.json"), f.plan.baselineBytes);
+      }
+      const started = Promise.withResolvers();
+      let cancelled = false;
+      const pending = assert.rejects(f.run({
+        startGateway: async () => ({ origin: "http://127.0.0.1:1", key: "synthetic-gateway",
+          stopForRollback: async () => ({ clean: true }) }),
+        async startT3() {
+          started.resolve();
+          const request = await until(() => readAcknowledgement(join(f.root, "run/rollback.json")), "rollback request");
+          cancelled = request.planSha256 === f.plan.planSha256;
+          throw new NativePiT3StartupError("native fixture cancelled", "not-spawned");
+        },
+      }), /saved direct entry point is not executable/);
+      await started.promise;
+      await chmod(executable, 0o600);
+      assert.equal(await stageFileDigest(executable), f.plan.pins[role]);
+      await assert.rejects(exec(process.execPath, [new URL("../scripts/gomodel-pi-operator.mjs", import.meta.url).pathname,
+        "rollback", f.root], { timeout: 8000 }), error => {
+        assert.match(error.stderr, /rollback fenced; restore refused/);
+        return true;
+      });
+      await pending;
+      assert.ok(cancelled);
       assert.deepEqual(JSON.parse(await readFile(f.settings)), f.plan.candidate);
       assert.equal(await readAcknowledgement(join(f.root, "run/restored.json")), null);
       assert.equal((await readAcknowledgement(join(f.root, "run/restore-refused.json"))).result, "restore-refused");

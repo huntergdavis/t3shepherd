@@ -58,18 +58,31 @@ export function rpcClient(ws) {
   };
 }
 
+export class NativePiT3StartupError extends Error {
+  constructor(message, shutdown, cause) {
+    super(message, { cause });
+    this.shutdown = shutdown;
+  }
+}
+
 export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false }) {
   const scopes = ["orchestration:operate", "orchestration:read", "providers:manage"];
   const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
     ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], {
     cwd, env, timeout: 35_000,
-  }).catch(() => { throw new Error("Unable to issue a disposable T3 RPC session"); });
-  const port = await freePort();
-  const origin = "http://127.0.0.1:" + port;
-  const child = spawn(bin, ["serve", "--base-dir", base, "--host", "127.0.0.1",
-    "--port", String(port), "--no-browser"], { cwd, env, stdio: "ignore" });
-  const closed = new Promise(resolve => child.once("close", (_code, signal) => resolve(signal)));
-  await once(child, "spawn");
+  }).catch(error => { throw new NativePiT3StartupError("Unable to issue a disposable T3 RPC session", "not-spawned", error); });
+  let origin, child, closed;
+  try {
+    const port = await freePort();
+    origin = "http://127.0.0.1:" + port;
+    child = spawn(bin, ["serve", "--base-dir", base, "--host", "127.0.0.1",
+      "--port", String(port), "--no-browser"], { cwd, env, stdio: "ignore" });
+    closed = new Promise(resolve => child.once("close", (_code, signal) => resolve(signal)));
+    await once(child, "spawn");
+  } catch (error) {
+    throw new NativePiT3StartupError("Unable to spawn disposable T3",
+      child?.pid === undefined ? "not-spawned" : "unverified", error);
+  }
   let ws, stopping;
   let phase = "environment discovery";
   const stop = () => stopping ??= (async () => {
@@ -120,19 +133,18 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
       processState: () => child.exitCode === null && child.signalCode === null ? "exit-not-observed" : "exited",
     };
   } catch (error) {
+    let message = "Disposable T3 " + phase + ": " + error.message;
     if (discoveryDiagnostics && phase === "environment discovery") {
       const elapsedMs = Math.round(performance.now() - discoveryStarted);
       const details = `elapsedMs=${elapsedMs}, readiness=${readiness}, httpStatus=${httpStatus}, ` +
         `exitCode=${child.exitCode}, signal=${child.signalCode}`;
-      const message = "Disposable T3 environment discovery failed (" + details + ")";
-      try {
-        await stop();
-      } catch {
-        throw new Error(message + "; shutdown failed");
-      }
-      throw new Error(message);
+      message = "Disposable T3 environment discovery failed (" + details + ")";
     }
-    await stop();
-    throw new Error("Disposable T3 " + phase + ": " + error.message, { cause: error });
+    try {
+      await stop();
+    } catch (shutdownError) {
+      throw new NativePiT3StartupError(message + "; shutdown failed", "unverified", shutdownError);
+    }
+    throw new NativePiT3StartupError(message, "stopped", error);
   }
 }

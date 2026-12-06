@@ -1,6 +1,6 @@
 #!/usr/bin/node
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, lstat, mkdir, realpath, rm, writeFile, open } from "node:fs/promises";
+import { access, readFile, lstat, mkdir, realpath, rm, writeFile, open } from "node:fs/promises";
 import { hostname } from "node:os";
 import { constants } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
@@ -14,7 +14,7 @@ import { verifyStoppedPiSettings } from "../lib/gomodel-pi-stage.mjs";
 import { buildUserPath } from "../lib/gomodel-contract.mjs";
 import { createPiStageEgress, isPiSessionId, piOpencodeOrigin, piOpencodePath, piOpencodeModel } from "../lib/gomodel-egress-relay.mjs";
 import { startNativePiGateway } from "./gomodel-pi-native-gateway.mjs";
-import { startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
+import { NativePiT3StartupError, startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
 import { createPilotPiLaneBinding } from "./gomodel-pi-lane-binding.mjs";
 import { openPiGatewayBridge } from "./gomodel-pi-site-binding.mjs";
 import { publishPilotPiJson, samePilotPiRequest } from "../lib/gomodel-pi-lane-protocol.mjs";
@@ -197,6 +197,7 @@ export async function apply(root, plan, signal, openEgress, {
     }
   };
   const control = pollRollback().catch(error => rollback.abort(error));
+  let nativeStartup = "not-spawned";
   let phase = "prepare";
   let gatewayUnclean = false;
   try {
@@ -249,6 +250,7 @@ export async function apply(root, plan, signal, openEgress, {
     await save(settings, plan.candidate);
     materialized = true;
     phase = "native launch";
+    nativeStartup = "unverified";
     native = await startT3({ bin: artifacts.t3, base, cwd: lane.cwd, env: {
       PATH: dirname(artifacts.node) + ":/usr/bin:/bin", HOME: work, TMPDIR: work, XDG_RUNTIME_DIR: work,
       T3CODE_DISABLE_TELEMETRY: "1", T3SHEPHERD_PI_CHILD_CONFIG: childFile,
@@ -289,6 +291,9 @@ export async function apply(root, plan, signal, openEgress, {
     await control;
     if (rollback.signal.reason instanceof Error && rollback.signal.reason.name !== "AbortError") throw rollback.signal.reason;
   } catch (error) {
+    if (!native && nativeStartup === "unverified" && error instanceof NativePiT3StartupError) {
+      nativeStartup = error.shutdown;
+    }
     throw new Error(phase, { cause: error });
   } finally {
     rollback.abort();
@@ -312,13 +317,18 @@ export async function apply(root, plan, signal, openEgress, {
       await rm(childFile, { force: true });
       requireScope([...fenced, gatewayExit, nativeExit].every(result => result.status === "fulfilled") &&
         (!gateway || typeof gatewayExit.value?.clean === "boolean") &&
-        (!native || (native.identity && await ownedChildExited(native.identity))) && await ownedChildExited(child), "scoped process exit");
+        (native ? native.identity && await ownedChildExited(native.identity) :
+          ["not-spawned", "stopped"].includes(nativeStartup)) && await ownedChildExited(child), "scoped process exit");
       gatewayUnclean = gatewayExit.value?.clean === false;
       if (materialized) {
         requireScope(await stageFileDigest(join(directHome, "settings.json")) === plan.directProfileSha256 &&
           await stageFileDigest(join(root, "settings.direct.json")) === plan.baselineSha256 &&
           await stageFileDigest(artifacts.pi) === plan.pins.pi &&
           await stageFileDigest(artifacts.t3) === plan.pins.t3, "saved direct artifact drift");
+        await Promise.all([artifacts.t3, artifacts.pi].map(async path => {
+          try { await access(path, constants.X_OK); }
+          catch { refuse("saved direct entry point is not executable"); }
+        }));
         const restored = await binding.bypass(plan.baseline, { T3SHEPHERD_BYPASS_GOMODEL: "1" });
         requireScope(isDeepStrictEqual(restored.settings, plan.baseline) && isDeepStrictEqual(restored.modelSelection, plan.direct),
           "saved direct selection");
