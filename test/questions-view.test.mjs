@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { setImmediate as settle } from "node:timers/promises";
 import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
+import { mountProjectReport } from "../public/reports.js";
 import { workspaceThreadPath } from "../public/workspace.js";
 const decisionFingerprint = (issue) => "sha256:" + createHash("sha256").update(JSON.stringify([issue.title, issue.body])).digest("hex");
 
@@ -3151,6 +3152,51 @@ test("Poolrad Reports loads on open and renders both chip grids", async (t) => {
   assert.deepEqual(reports.querySelectorAll("strong").map(node => node.textContent), ["75.0%", "25.0%"]);
   assert.equal(reports.querySelectorAll("span").filter(node => node.className.includes("report-chip")).length, 8);
   assert.match(view.text(reports), /ECL scripting/);
+});
+
+test("Poolrad Reports retries when a valid response settles while hidden without a sync", async (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { createElement: tag => new Element(tag) } });
+  t.after(() => original ? Object.defineProperty(globalThis, "document", original) : delete globalThis.document);
+  const details = new Element("details");
+  details.open = true;
+  let visible = true;
+  const requests = [];
+  const mount = mountProjectReport(details, {
+    enabled: () => "poolrad-decomp",
+    visible: () => visible,
+    environmentId: "fixture",
+    get(path, _, signal) {
+      assert.equal(path, "/desk/api/reports/poolrad-decomp");
+      const pending = Promise.withResolvers();
+      requests.push({ ...pending, signal });
+      return pending.promise;
+    },
+  });
+  const result = { environmentId: "fixture", report: {
+    total: 4, revision: "a".repeat(40), denominatorLabel: "Working census",
+    panels: [{ title: "Bounded C callables", count: 3, groups: [], description: "Aggregate" }],
+  } };
+  const first = mount.sync();
+  assert.equal(details.children[0].textContent, "Loading report…");
+  visible = false;
+  requests[0].resolve(result);
+  await first;
+  visible = true;
+  const retry = mount.sync();
+  assert.equal(requests.length, 2);
+  mount.suspend();
+  assert.equal(requests[1].signal.aborted, true);
+  const replacement = mount.sync();
+  requests[1].resolve(result);
+  await retry;
+  await mount.sync();
+  assert.equal(requests.length, 3);
+  requests[2].resolve(result);
+  await replacement;
+  assert.equal(details.querySelectorAll("strong")[0].textContent, "75.0%");
+  await mount.sync();
+  assert.equal(requests.length, 3);
 });
 
 test("retained Memory and Inbox routes keep the two tabs and mark Projects current", async (t) => {

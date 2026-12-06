@@ -79,7 +79,11 @@ export function mountProjectReport(details, { enabled, visible, environmentId, g
     body.textContent = "Loading report…";
     try {
       const result = await get("/desk/api/reports/" + key, undefined, active.signal);
-      if (active !== request || !visible() || !details.open || enabled() !== key) return;
+      if (active !== request) return;
+      if (!visible() || !details.open || enabled() !== key) {
+        request = undefined;
+        return;
+      }
       if (result.environmentId !== environmentId || !result.report) {
         body.textContent = "Report unavailable.";
         return;
