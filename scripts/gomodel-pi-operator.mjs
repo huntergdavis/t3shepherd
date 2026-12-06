@@ -1,7 +1,8 @@
 #!/usr/bin/node
 import { createHash, randomUUID } from "node:crypto";
-import { readFile, lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { readFile, lstat, mkdir, realpath, rm, writeFile, open } from "node:fs/promises";
 import { hostname } from "node:os";
+import { constants } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -23,16 +24,22 @@ const here = dirname(fileURLToPath(import.meta.url));
 const model = "shepherd/worker";
 const destination = { origin: piOpencodeOrigin, endpoint: piOpencodePath, model: piOpencodeModel };
 const id = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const sha256 = /^[a-f0-9]{64}$/;
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const save = (path, data) => writeFile(path, JSON.stringify(data), { flag: "wx", mode: 0o600 });
 const refuse = message => { throw new Error(message); };
 const requireScope = (condition, message) => { if (!condition) refuse(message); };
 
+async function privateDirectory(path) {
+  requireScope(isAbsolute(path) && path === await realpath(path) && path !== "/", "canonical custody directory");
+  const st = await lstat(path);
+  requireScope(st.isDirectory() && st.uid === process.getuid() && (st.mode & 0o777) === 0o700, "private custody directory");
+  return `${st.dev}:${st.ino}`;
+}
+
 export async function getPlan(root) {
-  requireScope(isAbsolute(root) && root === await realpath(root) && root !== "/", "canonical custody root");
-  const st = await lstat(root);
-  requireScope(st.isDirectory() && st.uid === process.getuid() && (st.mode & 0o777) === 0o700, "private custody root");
+  await privateDirectory(root);
   const file = join(root, "plan.json");
   const before = await stageFileDigest(file);
   const plan = await readAcknowledgement(file);
@@ -101,9 +108,70 @@ async function descends(pid, expected) {
   return null;
 }
 
-export async function apply(root, plan, signal, openEgress) {
+// /proc inspection errors other than definite disappearance are not exit proof.
+async function ownedChildExited(child) {
+  if (!child) return true;
+  try {
+    const stat = await readFile(`/proc/${child.pid}/stat`, "utf8");
+    const start = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+    return /^\d+$/.test(start ?? "") && start !== child.start;
+  } catch (error) {
+    if (error.code === "ENOENT" || error.code === "ESRCH") return true;
+    throw error;
+  }
+}
+
+async function restoreOwnedSettings(settings, plan) {
+  const file = await open(settings, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = await file.stat();
+    requireScope(st.isFile() && st.uid === process.getuid() && st.nlink === 1 &&
+      (st.mode & 0o077) === 0 && st.size <= 128 * 1024, "unsafe stopped settings");
+    verifyStoppedPiSettings(plan.candidate, JSON.parse(await file.readFile()));
+    const current = await lstat(settings);
+    requireScope(current.dev === st.dev && current.ino === st.ino, "settings identity changed");
+    let offset = 0;
+    while (offset < plan.baselineBytes.length) {
+      const { bytesWritten } = await file.write(plan.baselineBytes, offset, plan.baselineBytes.length - offset, offset);
+      requireScope(bytesWritten > 0, "short settings restore");
+      offset += bytesWritten;
+    }
+    await file.truncate(offset);
+    await file.sync();
+  } finally {
+    await file.close();
+  }
+  requireScope(await stageFileDigest(settings) === plan.baselineSha256, "restore digest");
+}
+
+async function requestRollback(root) {
+  const custody = await privateDirectory(root);
   const work = join(root, "run");
+  const run = await privateDirectory(work);
+  const claim = await readAcknowledgement(join(work, "claimed.json"));
+  requireScope(claim?.version === 1 && claim.host === hostname() && claim.uid === process.getuid() &&
+    claim.custody === custody && claim.run === run && sha256.test(claim.planSha256 ?? "") &&
+    sha256.test(claim.baselineSha256 ?? ""), "owned rollback claim");
+  await publishPilotPiJson(join(work, "rollback.json"), { planSha256: claim.planSha256 });
+  const terminal = await until(async () => await readAcknowledgement(join(work, "restored.json")) ??
+    await readAcknowledgement(join(work, "restore-refused.json")), "scoped restoration", 90_000);
+  requireScope(terminal.planSha256 === claim.planSha256, "rollback receipt claim");
+  if (terminal.result === "restore-refused") {
+    process.stdout.write(JSON.stringify(terminal) + "\n");
+    refuse("rollback fenced; restore refused");
+  }
+  requireScope(terminal.baselineSha256 === claim.baselineSha256, "restore receipt");
+  process.stdout.write(JSON.stringify(terminal) + "\n");
+}
+
+export async function apply(root, plan, signal, openEgress, {
+  startGateway = startNativePiGateway, startT3 = startNativePiT3,
+} = {}) {
+  const work = join(root, "run");
+  const custody = await privateDirectory(root);
   await mkdir(work, { mode: 0o700 });
+  await save(join(work, "claimed.json"), { version: 1, host: hostname(), uid: process.getuid(),
+    planSha256: plan.planSha256, baselineSha256: plan.baselineSha256, custody, run: await privateDirectory(work) });
   const base = join(work, "t3");
   const data = join(base, "userdata");
   const profile = join(work, "profile");
@@ -130,6 +198,7 @@ export async function apply(root, plan, signal, openEgress) {
   };
   const control = pollRollback().catch(error => rollback.abort(error));
   let phase = "prepare";
+  let gatewayUnclean = false;
   try {
     await mkdir(data, { recursive: true, mode: 0o700 });
     await mkdir(profile, { mode: 0o700 });
@@ -146,7 +215,7 @@ export async function apply(root, plan, signal, openEgress) {
       return open("POST", "/v1/chat/completions", payload, abort, undefined, session);
     } });
     phase = "gateway";
-    gateway = await startNativePiGateway({ plan: gatewayPlan, bridge, work, gatewayPort: plan.gatewayPort });
+    gateway = await startGateway({ plan: gatewayPlan, bridge, work, gatewayPort: plan.gatewayPort });
     const registry = new DatabaseSync(registryDbPath);
     try {
       registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
@@ -180,7 +249,7 @@ export async function apply(root, plan, signal, openEgress) {
     await save(settings, plan.candidate);
     materialized = true;
     phase = "native launch";
-    native = await startNativePiT3({ bin: artifacts.t3, base, cwd: lane.cwd, env: {
+    native = await startT3({ bin: artifacts.t3, base, cwd: lane.cwd, env: {
       PATH: dirname(artifacts.node) + ":/usr/bin:/bin", HOME: work, TMPDIR: work, XDG_RUNTIME_DIR: work,
       T3CODE_DISABLE_TELEMETRY: "1", T3SHEPHERD_PI_CHILD_CONFIG: childFile,
     } });
@@ -225,7 +294,7 @@ export async function apply(root, plan, signal, openEgress) {
     rollback.abort();
     await control;
     const fenced = await Promise.allSettled([binding?.close(), bridge?.close()]);
-    const reset = launched ? await Promise.allSettled([(async () => {
+    const reset = launched && fenced.every(result => result.status === "fulfilled") ? await Promise.allSettled([(async () => {
       const dispatch = (type, fields) => native.rpc("orchestration.dispatchCommand",
         { type, commandId: randomUUID(), threadId: lane.thread, ...fields }, 5000);
       const read = () => native.rpc("orchestration.getThreadProjection", { threadId: lane.thread }, 5000);
@@ -238,48 +307,50 @@ export async function apply(root, plan, signal, openEgress) {
       }
       await dispatch("thread.model-selection.set", { modelSelection: plan.direct });
     })()]) : [];
-    const stopped = await Promise.allSettled([gateway?.stop(), native?.stop()]);
-    await rm(childFile, { force: true });
-    const remaining = child && await processIdentity(child.pid).catch(() => null);
-    requireScope([...fenced, ...stopped].every(result => result.status === "fulfilled") &&
-      (!remaining || remaining.start !== child.start), "scoped process exit");
-    if (materialized) {
-      verifyStoppedPiSettings(plan.candidate, JSON.parse(await readFile(settings)));
-      requireScope(await stageFileDigest(join(directHome, "settings.json")) === plan.directProfileSha256, "saved direct profile drift");
-      const restored = await binding.bypass(plan.baseline, { T3SHEPHERD_BYPASS_GOMODEL: "1" });
-      requireScope(isDeepStrictEqual(restored.settings, plan.baseline) && isDeepStrictEqual(restored.modelSelection, plan.direct),
-        "saved direct selection");
-      await writeFile(settings, plan.baselineBytes, { mode: 0o600 });
-      requireScope(await stageFileDigest(settings) === plan.baselineSha256, "restore digest");
-      requireScope(reset.every(result => result.status === "fulfilled"), "direct thread selection reset");
-      if (launched) {
-        const state = new DatabaseSync(stateDbPath, { readOnly: true });
-        try {
-          const saved = state.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?").get(lane.thread);
-          requireScope(saved && isDeepStrictEqual(JSON.parse(saved.payload_json).modelSelection, plan.direct), "direct thread selection readback");
-        } finally { state.close(); }
+    const [gatewayExit, nativeExit] = await Promise.allSettled([gateway?.stopForRollback(), native?.stop()]);
+    try {
+      await rm(childFile, { force: true });
+      requireScope([...fenced, gatewayExit, nativeExit].every(result => result.status === "fulfilled") &&
+        (!gateway || typeof gatewayExit.value?.clean === "boolean") &&
+        (!native || (native.identity && await ownedChildExited(native.identity))) && await ownedChildExited(child), "scoped process exit");
+      gatewayUnclean = gatewayExit.value?.clean === false;
+      if (materialized) {
+        requireScope(await stageFileDigest(join(directHome, "settings.json")) === plan.directProfileSha256 &&
+          await stageFileDigest(join(root, "settings.direct.json")) === plan.baselineSha256 &&
+          await stageFileDigest(artifacts.pi) === plan.pins.pi &&
+          await stageFileDigest(artifacts.t3) === plan.pins.t3, "saved direct artifact drift");
+        const restored = await binding.bypass(plan.baseline, { T3SHEPHERD_BYPASS_GOMODEL: "1" });
+        requireScope(isDeepStrictEqual(restored.settings, plan.baseline) && isDeepStrictEqual(restored.modelSelection, plan.direct),
+          "saved direct selection");
+        requireScope(reset.every(result => result.status === "fulfilled"), "direct thread selection reset");
+        if (launched) {
+          const state = new DatabaseSync(stateDbPath, { readOnly: true });
+          try {
+            const saved = state.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?").get(lane.thread);
+            requireScope(saved && isDeepStrictEqual(JSON.parse(saved.payload_json).modelSelection, plan.direct), "direct thread selection readback");
+          } finally { state.close(); }
+        }
+        await restoreOwnedSettings(settings, plan);
       }
-      await publishPilotPiJson(join(work, "restored.json"), { planSha256: plan.planSha256, baselineSha256: plan.baselineSha256, directModel: plan.direct.model });
+      await publishPilotPiJson(join(work, "restored.json"), { planSha256: plan.planSha256, baselineSha256: plan.baselineSha256,
+        directModel: plan.direct.model, ...(gatewayUnclean && { gatewayExit: "verified-unclean" }) });
+    } catch (error) {
+      await publishPilotPiJson(join(work, "restore-refused.json"), { planSha256: plan.planSha256,
+        result: "restore-refused" });
+      throw error;
     }
   }
+  if (gatewayUnclean) refuse("dedicated gateway exited uncleanly");
 }
 
 async function main([mode, root, ...extra]) {
   requireScope(extra.length === 0 && ["plan", "apply", "rollback"].includes(mode), "usage: plan|apply|rollback ROOT");
+  if (mode === "rollback") return requestRollback(root);
   const plan = await getPlan(root);
   if (mode === "plan") {
     process.stdout.write(JSON.stringify({ lane: plan.lane, planSha256: plan.planSha256, baselineSha256: plan.baselineSha256,
       candidateSha256: plan.candidateSha256, window: [plan.notBefore, plan.deadline], budget: plan.budget,
       usageDb: join(root, "run/gateway/usage.sqlite") }) + "\n");
-    return;
-  }
-  if (mode === "rollback") {
-    await publishPilotPiJson(join(root, "run/rollback.json"), { planSha256: plan.planSha256 });
-    const receipt = await until(() => readAcknowledgement(join(root, "run/restored.json")).catch(error => {
-      if (error.code !== "ENOENT") throw error;
-    }), "scoped restoration", 90_000);
-    requireScope(receipt.planSha256 === plan.planSha256 && receipt.baselineSha256 === plan.baselineSha256, "restore receipt");
-    process.stdout.write(JSON.stringify(receipt) + "\n");
     return;
   }
   const approval = await readAcknowledgement(join(root, "approval.json"));

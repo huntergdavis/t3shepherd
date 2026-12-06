@@ -418,7 +418,12 @@ directory and its markers even after failure.
 
 Run apply under operator supervision. The second command runs separately
 and addresses only the supervisor owning this root. It requests rollback
-and waits for `run/restored.json`. Expiry, cancellation or a failed check
+and waits for `run/restored.json` or `run/restore-refused.json`. The request
+uses the original private ownership record even if the launch artifacts
+have drifted. Restore still checks the saved direct artifacts, stopped
+configuration and owned shutdown. If a gateway crash is confirmed by
+the owned subprocess exit, the supervisor can safely restore settings
+and records the unclean gateway exit separately. Expiry, cancellation or a failed check
 also fences the binding. The supervisor stops its owned child and
 gateway, resets the scoped thread selection, verifies the original
 candidate settings before restoring the exact saved bytes, and verifies

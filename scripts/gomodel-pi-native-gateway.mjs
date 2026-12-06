@@ -154,7 +154,7 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
     observation = watchPiGatewayResponse(response);
   }
   const channel = "http.client.response.finish";
-  function stop() {
+  function shutdown() {
     return stopping ??= (async () => {
       unsubscribe(channel, watch);
       if (proxy.listening) {
@@ -164,12 +164,21 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
         await closed;
       }
       const forced = setTimeout(() => child.kill("SIGKILL"), 5000);
+      let deadline;
       try {
         const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
-        const [code, signal] = await exited;
-        if (!signalled || code !== 0 || signal) throw refuse();
-      } finally { clearTimeout(forced); }
+        const [code, signal] = await Promise.race([exited, new Promise((_, reject) => {
+          deadline = setTimeout(() => reject(refuse("unverified-exit")), 7000);
+        })]);
+        // A close event from this ChildProcess proves exit even after a crash.
+        if (!(Number.isInteger(code) && signal === null) &&
+            !(code === null && typeof signal === "string")) throw refuse("unverified-exit");
+        return { clean: signalled && code === 0 && signal === null };
+      } finally { clearTimeout(forced); clearTimeout(deadline); }
     })();
+  }
+  async function stop() {
+    if (!(await shutdown()).clean) throw refuse("unclean-exit");
   }
   const request = (path, body) => fetch("http://127.0.0.1:" + port + path, {
     method: body ? "POST" : "GET", headers: { authorization: "Bearer " + master, "content-type": "application/json" },
@@ -192,7 +201,7 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
     await once(proxy, "listening");
     subscribe(channel, watch);
     return {
-      origin, key: receipt.value, pid: child.pid, stop,
+      origin, key: receipt.value, pid: child.pid, stop, stopForRollback: shutdown,
       traffic: () => packets,
       progress: () => ({ gatewayStatus: observation?.status, gatewayCleanEof: observation?.cleanEof,
         gatewayObservation: observation?.duplicate ? "duplicate-response" : observation?.state, gatewayStream: observation?.stream }),
