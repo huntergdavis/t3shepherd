@@ -1,0 +1,243 @@
+// Synthetic stock app-server qualification. Run in a fresh loopback-only PID/network namespace.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
+import { once } from "node:events";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:https";
+import { createConnection } from "node:net";
+import { networkInterfaces } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { startGoModelAttributionShim } from "../../lib/gomodel-attribution-shim.mjs";
+import { withCodexCanaryLaunch } from "../../lib/gomodel-codex-canary-launch.mjs";
+import { canaryRequest, codexCanary as canary } from "../../lib/gomodel-codex-canary.mjs";
+import { createFixtureCodexRelaySlot } from "../../lib/gomodel-codex-relay-slot.mjs";
+import { stageFileDigest } from "../../lib/gomodel-approved-stage.mjs";
+import { runCodexCanary } from "../../scripts/gomodel-codex-canary.mjs";
+import { codexFixtureBearer, codexFixtureUsage as usage } from "../../scripts/gomodel-codex-qualification-fixture.mjs";
+import { planProviderConfig } from "../../scripts/gomodel-provider-config.mjs";
+import { readFixtureJson } from "../../scripts/gomodel-qualification-runtime.mjs";
+import { prepareCanaryLaunch, sha256, writePrivateJson } from "./gomodel-codex-canary-launch.mjs";
+
+const [t3, codex, binary] = process.argv.slice(2);
+assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
+assert.equal(await stageFileDigest(t3, { executable: true }), "436c3180b01ef27e99caf32bc5e209f8638eb50d1ccc7b37595e0938a22ef19d");
+assert.equal(await stageFileDigest(codex, { executable: true }), "b76a027d6b210f9a8da7aaf321dd235c700f0ef7a794d4a5314b9af6c134f0f0");
+const root = await mkdtemp(join(process.env.TMPDIR, "codex-shared-"));
+process.umask(0o077);
+const controller = new AbortController();
+const startup = Promise.withResolvers(), firstDelta = Promise.withResolvers(), completed = Promise.withResolvers();
+const relayHits = [], sharedHits = [];
+const events = channel("http.server.request.start");
+const mcp = ["sheep-recall", "t3shepard-team"].map(name => 'mcp_servers.' + name + '={command="/usr/bin/false",enabled=false}');
+const directHome = join(root, "direct-home");
+const directProfile = 'model = "gpt-6.2-sol"\nweb_search = "disabled"\n';
+const direct = { providerInstances: { codex: { driver: "codex", launch: {
+  argv: mcp.flatMap(value => ["-c", value]), env: { CODEX_HOME: directHome },
+} }, claudeAgent: { enabled: false } } };
+const options = { mode: 0o600 };
+const settings = join(root, "saved-settings.json");
+const activeApps = new Set();
+let upstream, shim, service, relayPort, shimPort, hits = 0, upstreamError, nativeUsage;
+
+function frame(type, fields) {
+  return "event: " + type + "\ndata: " + JSON.stringify({ type, ...fields }) + "\n\n";
+}
+
+function closeListener(server) {
+  if (!server) return;
+  return new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+}
+
+function capture({ request }) {
+  const port = request.socket.localPort;
+  if (port === shimPort) sharedHits.push({ url: request.url, method: request.method });
+  if (port === relayPort) relayHits.push({ scope: request.headers["x-gomodel-user-path"], labels: request.headers["x-gomodel-labels"] });
+}
+
+function assertListenerClosed(port) {
+  const socket = createConnection({ host: "127.0.0.1", port });
+  return new Promise((resolve, reject) => {
+    socket.setTimeout(1000, () => { socket.destroy(); reject(new Error("Listener close unconfirmed")); });
+    socket.once("connect", () => { socket.destroy(); reject(new Error("Listener remains open")); });
+    socket.once("error", error => error.code === "ECONNREFUSED" ? resolve() : reject(error));
+  });
+}
+
+function app(launch, attach = () => {}) {
+  const args = ["app-server", ...launch.argv];
+  const env = { PATH: "/usr/bin:/bin", HOME: root, TMPDIR: root, ...launch.env };
+  const child = spawn(codex, args, { cwd: root, env, stdio: ["pipe", "pipe", "ignore"] });
+  activeApps.add(child);
+  child.stdin.on("error", () => {});
+  const pending = new Map();
+  let sequence = 0;
+  const closed = once(child, "close").then(result => {
+    activeApps.delete(child);
+    for (const request of pending.values()) request.reject(new Error("App-server exited"));
+    return result;
+  });
+  const lines = createInterface({ input: child.stdout });
+  lines.on("line", line => {
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (!Object.hasOwn(msg, "method")) {
+      const request = pending.get(msg.id);
+      if (msg.error) request?.reject(new Error("App-server RPC refused"));
+      else request?.resolve(msg.result);
+    } else attach(msg);
+  });
+  const send = value => child.stdin.write(JSON.stringify(value) + "\n");
+  return { child, args, env, send,
+    async rpc(method, params) {
+      const id = ++sequence;
+      const request = Promise.withResolvers();
+      pending.set(id, request);
+      const timer = setTimeout(() => request.reject(new Error("App-server RPC timed out: " + method)), 12000);
+      try { send({ id, method, params }); return await request.promise; }
+      finally { clearTimeout(timer); pending.delete(id); }
+    },
+    async stop() {
+      child.stdin.end();
+      const code = await Promise.race([closed, delay(5000, null, { ref: false })]);
+      if (!code) { child.kill("SIGKILL"); await closed; throw new Error("App-server did not exit cleanly"); }
+      assert.deepEqual(code, [0, null]);
+    },
+  };
+}
+
+async function initialize(server, relayKey, mockOAuth) {
+  await server.rpc("initialize", { clientInfo: { name: "shared-route-fixture", version: "1.0.0" }, capabilities: null });
+  server.send({ method: "initialized" });
+  const proc = "/proc/" + server.child.pid;
+  const argv = (await readFile(join(proc, "cmdline"), "utf8")).split("\0").filter(Boolean);
+  assert.deepEqual(argv, [codex, ...server.args]);
+  const env = (await readFile(join(proc, "environ"), "utf8")).split("\0");
+  assert.ok(env.includes("CODEX_HOME=" + server.env.CODEX_HOME));
+  const scopedKey = env.find(value => value.startsWith("T3SHEPHERD_CODEX_KEY="));
+  assert.ok(relayKey ? scopedKey === "T3SHEPHERD_CODEX_KEY=" + relayKey : scopedKey === undefined);
+  assert.equal(Boolean(mockOAuth && env.some(value => value.includes(mockOAuth))), false);
+  assert.equal(env.some(value => /^(CHATGPT_API_KEY|OPENAI_API_KEY)=/.test(value)), false);
+  assert.deepEqual(mcp.filter(value => argv.includes(value)), mcp);
+}
+
+try {
+  await mkdir(directHome);
+  await writeFile(join(directHome, "config.toml"), directProfile, options);
+  const baseline = JSON.stringify(direct);
+  await writeFile(settings, baseline, options);
+  const key = join(root, "mock-tls.key"), certificate = join(root, "mock-tls.crt");
+  execFileSync("/usr/bin/openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-days", "1", "-subj", "/CN=fixture-upstream.invalid", "-addext", "subjectAltName=DNS:fixture-upstream.invalid",
+    "-keyout", key, "-out", certificate], { stdio: "ignore" });
+  const cert = await readFile(certificate), account = "shared-fixture-account", token = codexFixtureBearer(account);
+  const authFile = join(root, "mock-auth.json");
+  await writePrivateJson(authFile, { tokens: { access_token: token } });
+  upstream = createServer({ cert, key: await readFile(key) }, (req, res) => {
+    void (async () => {
+      hits++;
+      assert.equal(req.url, "/backend-api/codex/responses");
+      assert.ok(req.headers.authorization === "Bearer " + token && req.headers["chatgpt-account-id"] === account);
+      assert.deepEqual(await readFixtureJson(req), canaryRequest());
+      const response = { id: "resp_shared", object: "response", status: "in_progress", model: canary.model, output: [] };
+      const item = { id: "msg_shared", type: "message", role: "assistant", status: "in_progress", content: [] };
+      const fragment = text => ({ type: "output_text", text, annotations: [] });
+      const delta = text => frame("response.output_text.delta", { item_id: item.id, output_index: 0, content_index: 0, delta: text });
+      res.writeHead(200, { "Content-Type": "text/event-stream" }).write(frame("response.created", { response }) +
+        frame("response.output_item.added", { output_index: 0, item }) +
+        frame("response.content_part.added", { item_id: item.id, output_index: 0, content_index: 0, part: fragment("") }) + delta("CAN"));
+      assert.ok(await Promise.race([firstDelta.promise, delay(7000, null, { ref: false })]));
+      const output = [{ ...item, status: "completed", content: [fragment("CANARY")] }];
+      res.end(delta("ARY") + frame("response.output_item.done", { output_index: 0, item: output[0] }) +
+        frame("response.completed", { response: { ...response, output, status: "completed", usage: {
+          ...usage, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 },
+        } } }));
+    })().catch(error => { upstreamError = error; res.destroy(); });
+  }).listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const port = upstream.address().port;
+  const f = await prepareCanaryLaunch(root, { binary, authFile,
+    destination: { name: canary.provider, model: canary.model, origin: "https://fixture-upstream.invalid:" + port,
+      path: "/backend-api/codex/responses", trustSha256: sha256(cert) } });
+  f.target.release.t3 = { path: t3, sha256: await stageFileDigest(t3) };
+  f.target.release.codex = { path: codex, sha256: await stageFileDigest(codex) };
+  f.settings.providerInstances.codex.config.binaryPath = codex;
+  await writePrivateJson(f.settingsPath, f.settings);
+  f.target.scope.settingsSha256 = sha256(await readFile(f.settingsPath));
+  await f.save();
+  service = withCodexCanaryLaunch(f.inputs, launch => runCodexCanary({
+    launch, signal: controller.signal, onReady: startup.resolve,
+    openSlot: args => createFixtureCodexRelaySlot({ ...args, port, ca: cert, idleMs: 9500,
+      monitor: { authFile, statusDir: args.acknowledgementDir, protectedSource: true } }),
+  }));
+  const ready = await Promise.race([service, startup.promise]);
+  assert.equal(ready.result, "ready");
+  relayPort = ready.port;
+  // A standalone app-server has no trusted T3 projection. The shared shim must use its documented fallback.
+  shim = await startGoModelAttributionShim({ gomodelUrl: "http://127.0.0.1:" + relayPort });
+  shimPort = Number(new URL(shim.url).port);
+  events.subscribe(capture);
+  const plan = planProviderConfig(direct, "codex", { shimUrl: shim.url });
+  const staged = plan.apply(direct);
+  await writePrivateJson(settings, staged);
+  const ingress = (await readFile(join(f.runPath, "ingress.key"), "utf8")).trim();
+  const server = app({ ...staged.providerInstances.codex.launch,
+    env: { CODEX_HOME: join(f.runPath, "codex-home"), T3SHEPHERD_CODEX_KEY: ingress } }, msg => {
+    if (msg.method === "item/agentMessage/delta" && msg.params.delta === "CAN") firstDelta.resolve(msg.params.turnId);
+    if (msg.method === "thread/tokenUsage/updated") nativeUsage = msg.params;
+    if (msg.method === "turn/completed") completed.resolve(msg.params.turn);
+  });
+  try {
+    await initialize(server, ingress, token);
+    const { thread } = await server.rpc("thread/start", { cwd: root, model: canary.model, approvalPolicy: "never", sandbox: "read-only" });
+    const { turn } = await server.rpc("turn/start", { threadId: thread.id, input: [{ type: "text", text: canary.prompt }] });
+    const terminal = await Promise.race([completed.promise, delay(15000, null, { ref: false })]);
+    assert.ifError(upstreamError);
+    assert.ok(terminal?.id === turn.id && terminal.status === "completed");
+    assert.equal(await firstDelta.promise, turn.id);
+    assert.equal(nativeUsage?.turnId, turn.id);
+    const { inputTokens, outputTokens, totalTokens } = nativeUsage.tokenUsage.last;
+    assert.deepEqual({ input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: totalTokens }, usage);
+    const profile = server.env.CODEX_HOME;
+    const stagedAuth = await readFile(join(profile, "auth.json"), "utf8").catch(error => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    assert.equal(stagedAuth.includes(token), false);
+  } finally { await server.stop(); }
+  const receipt = await service;
+  assert.equal(receipt.result, "pass");
+  assert.deepEqual(receipt.responseUsage, usage);
+  assert.deepEqual(receipt.nativeUsage, { requests: 1, ...usage });
+  assert.equal(receipt.cleanEof, true);
+  assert.deepEqual(sharedHits, [{ url: "/shared/prov/codex/v1/responses", method: "POST" }]);
+  assert.deepEqual(relayHits, [{ scope: "/unattributed/roles/codex", labels: "role:codex,provider:codex" }]);
+  assert.equal(hits, 1);
+
+  for (const snapshot of [plan.select({ T3SHEPHERD_BYPASS_GOMODEL: "1" }), plan.restore(staged).providerInstances.codex]) {
+    await writePrivateJson(settings, { ...direct, providerInstances: { ...direct.providerInstances, codex: snapshot } });
+    const directServer = app(snapshot.launch);
+    try { await initialize(directServer); }
+    finally { await directServer.stop(); }
+    assert.equal(await readFile(settings, "utf8"), baseline);
+    assert.equal(await readFile(join(directHome, "config.toml"), "utf8"), directProfile);
+    assert.deepEqual([sharedHits.length, relayHits.length, hits], [1, 1, 1]);
+  }
+  assert.equal(activeApps.size, 0);
+  await shim.close();
+  const upstreamPort = upstream.address().port;
+  await closeListener(upstream);
+  upstream = undefined;
+  await Promise.all([shimPort, relayPort, upstreamPort].map(assertListenerClosed));
+  console.log(JSON.stringify({ sharedRoute: true, attribution: relayHits[0].scope, incremental: true, usage,
+    mcp: true, relayOnlyMockOAuth: true, bypass: true, restored: true, addedRequests: 0,
+    workerExit: receipt.workerExit, slotClosed: receipt.slotClosed, ingressRevoked: receipt.ingressRevoked }));
+} finally {
+  controller.abort();
+  for (const child of activeApps) child.kill("SIGKILL");
+  await Promise.allSettled([shim?.close(), service, closeListener(upstream)]);
+  events.unsubscribe(capture);
+  await rm(root, { recursive: true, force: true });
+}

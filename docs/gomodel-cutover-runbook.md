@@ -246,6 +246,21 @@ The binding compares native projection and transcript identity to the observed s
 Use `test/fixtures/run-gomodel-claude-site-cli.sh` from a clean exact-head checkout with sibling TMPDIR and the stock release artifacts in the sibling `upstream` directory. The fixture redirects the CLI's operator-home lookup and provider transport to disposable custody and a local TLS server. It executes the exact CLI, worker, approval and site binding bytes. The fixture does not establish the VP's live profile, cache availability or provider credentials.
 
 
+## Offline stock Codex shared route
+
+The synthetic fixture runs stock Codex 0.171.0 through `/shared/prov/codex/v1/responses` and the existing isolated relay and GoModel 0.2.8 worker. It uses only loopback, a synthetic OAuth snapshot, and disabled stand-ins for both production MCP definitions. The app-server has no trusted T3 projection in this fixture, so the shared shim must emit `/unattributed/roles/codex`. The downstream relay retains its own fixed-scope usage row. The receipt does not establish live project attribution.
+
+From the checkout, use a sibling `TMPDIR` under external scratch and absolute paths to the pinned T3, Codex and GoModel executables. The fixture checks the T3 and Codex digests; the relay checks the GoModel digest.
+
+```sh
+env -i PATH=/usr/bin:/bin TMPDIR="$TMPDIR" \
+  unshare --map-root-user --net --pid --mount-proc --fork --kill-child \
+  bash -euc 'ip link set lo up; node "$@"' _ \
+  test/fixtures/gomodel-codex-shared-route.mjs "$T3" "$CODEX" "$GOMODEL"
+```
+
+Look for the first app-server delta before completion, matching token usage across the app-server, Responses stream and GoModel row, both MCP arguments on the process, and zero added shared-route or upstream requests during bypass and restore. The fixture checks the direct settings and profile bytes and confirms app-server, relay and listener teardown. The previously qualified private #199 route is separate evidence. Live #204 ordering and one-use authorization still apply.
+
 ## Live gates and canary order
 
 Keep #204 open for the live [#199 credential and relay gate](https://github.com/huntergdavis/t3shepherd/issues/199), [#200 protocol, cache, and key gates](https://github.com/huntergdavis/t3shepherd/issues/200), and [#201 wrapper and attribution gate](https://github.com/huntergdavis/t3shepherd/issues/201). The owner authorizes each bounded canary and the later default change. Record the selected instance, baseline launch and rollback target under operator custody. Put only non-secret results in receipts. Keep stock T3 and the direct provider profiles available.
