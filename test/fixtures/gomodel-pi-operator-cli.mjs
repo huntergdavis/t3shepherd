@@ -32,7 +32,7 @@ try {
   await json(join(profile, "settings.json"), { defaultProvider: "opencode-go", defaultModel: piOpencodeModel });
   const directSettings = join(scratch, "settings.direct.json");
   const baseline = piFixtureBaseline("/saved/disposable/pi");
-  baseline.projectSettingsOverrides.example.defaultModelSelection = directSelection;
+  delete baseline.projectSettingsOverrides;
   delete baseline.providerInstances["pilot-pi"].config.launchArgs;
   await json(directSettings, baseline);
   const adapter = join(root, "site-binding.mjs");
@@ -142,6 +142,10 @@ try {
   assert.equal(qualified.code, 0);
   assert.equal(qualified.receipt.result, "qualified");
   assert.equal(qualified.receipt.cleanup, true);
+  for (const phase of ["bypass", "restore"]) {
+    const stopped = JSON.parse(await readFile(join(work, phase, "userdata/settings.json"), "utf8"));
+    assert.equal(Object.hasOwn(stopped, "projectSettingsOverrides"), false);
+  }
   assert.equal(JSON.stringify(qualified.receipt).includes(directCredential), false);
   assert.equal((await readdir(work)).some(name => name.startsWith("pa-")), false);
   for (const path of [plan.baseline, plan.configuration, join(run, "launch.json"),

@@ -267,9 +267,12 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     return { ...server, file };
   }
 
-  async function launch(server, selection) {
+  async function launch(server, selection, projectDefault) {
+    // Native project creation can persist an explicit default in server settings.
+    // The direct phases select the model on the thread and keep the saved defaults.
     await server.rpc("projects.mutate", { type: "project.create", commandId: randomUUID(), projectId: lane.project,
-      title: lane.project, workspaceRoot: lane.cwd, defaultModelSelection: directSelection });
+      title: lane.project, workspaceRoot: lane.cwd,
+      ...(projectDefault && { defaultModelSelection: projectDefault }) });
     await server.rpc("orchestration.launchThread", { commandId: randomUUID(), projectId: lane.project,
       threadId: lane.thread, title: "Pilot Pi stage", generateTitle: false, modelSelection: selection,
       runtimeMode: "approval-required", interactionMode: "default", workspaceStrategy: { type: "root" } });
@@ -319,7 +322,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     await mark("T3 startup");
     const native = await start(base, staged, stagedEnv);
     requireSite(native.environmentId === lane.environment && (await projection(native).catch(() => ({ runs: [] }))).runs.length === 0);
-    await launch(native, stagedSelection);
+    await launch(native, stagedSelection, directSelection);
     const registry = new DatabaseSync(registryDbPath);
     stop.push(() => registry.close());
     registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");

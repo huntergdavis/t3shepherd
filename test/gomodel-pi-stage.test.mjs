@@ -506,3 +506,23 @@ test("successful exercise must not attach a restore checkpoint to admission-chec
     ["incomplete", "admission-check", undefined],
   );
 });
+
+
+test("no-override stopped baseline refuses any new project settings", () => {
+  const { projectSettingsOverrides, ...baseline } = approvedReadback;
+  const stopped = { ...baseline, projectSettingsFolded: true, idleCompaction: "onReturn" };
+  assert.equal(verifyStoppedPiSettings(baseline, stopped), sha(JSON.stringify(stopped)));
+  for (const overrides of [projectSettingsOverrides, { unrelated: { defaultAutoPull: true } }]) {
+    assert.throws(() => verifyStoppedPiSettings(baseline, { ...stopped, projectSettingsOverrides: overrides }),
+      /pi_stage_refused/);
+  }
+});
+
+test("stopped settings must retain unrelated and pre-existing project settings", () => {
+  const baseline = structuredClone(approvedReadback);
+  baseline.projectSettingsOverrides.unrelated = { defaultAutoPull: true };
+  const stopped = structuredClone(baseline);
+  assert.equal(verifyStoppedPiSettings(baseline, stopped), sha(JSON.stringify(stopped)));
+  delete stopped.projectSettingsOverrides.unrelated;
+  assert.throws(() => verifyStoppedPiSettings(baseline, stopped), /pi_stage_refused/);
+});
