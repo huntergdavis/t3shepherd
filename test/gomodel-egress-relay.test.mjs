@@ -3,6 +3,11 @@ import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:https";
+import { request as httpRequest } from "node:http";
+import { connect as tcpConnect } from "node:net";
+import { connect as tlsConnect } from "node:tls";
+import { appendFile } from "node:fs/promises";
+import { startClaudeAuthConnect, startClaudeAuthRelay } from "../scripts/gomodel-claude-native-auth.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -741,5 +746,78 @@ test("Pi egress uses the approved byte budget without changing other provider ca
     assert.equal(calls[0].path, piOpencodePath);
   } finally {
     await gate.close();
+  }
+});
+
+test("native Claude Messages relay preserves client bearer and beta over trusted TLS", async t => {
+  const { cert, port, calls } = await fixture(t, "127.0.0.1", undefined, true);
+  const model = "claude-sonnet-4-6";
+  const open = createFixtureClaudeStageEgress({ ca: cert, port, model, authMode: "native" });
+  const authorization = "Bearer synthetic-native-header-marker";
+  const beta = "claude-code-20250219, oauth-2025-04-20";
+  const input = { authorization, beta, version: "2023-06-01",
+    body: { model, stream: true, max_tokens: 8, scenario: "claude-oauth" } };
+  const signal = AbortSignal.timeout(5000);
+  await assert.rejects(open("POST", "/v1/messages?beta=true", { ...input, authorization: undefined }, signal));
+  const reply = await open("POST", "/v1/messages?beta=true", input, signal);
+  assert.match(await consume(reply), /message_stop/);
+  assert.equal(reply.requestId, "req_fixture_oauth");
+  assert.equal(calls.length, 1);
+  assert.deepEqual([calls[0].headers.authorization, calls[0].headers["anthropic-beta"],
+    calls[0].headers["x-api-key"]], [authorization, beta, undefined]);
+});
+
+test("Claude auth tunnel refuses other authorities and TLS names before dialing", { timeout: 10000 }, async t => {
+  const host = "platform.claude.com";
+  const { cert, port, calls } = await fixture(t, "127.0.0.1", host);
+  const directory = await mkdtemp(join(tmpdir(), "claude-auth-tunnel-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const log = join(directory, "auth.ndjson");
+  let dialCount = 0, logged = Promise.resolve();
+  const stop = await startClaudeAuthRelay(directory, {
+    dial() { dialCount++; return tcpConnect(port, "127.0.0.1"); },
+    record(row) { logged = logged.then(() => appendFile(log, JSON.stringify(row) + "\n", { mode: 0o600 })); },
+  });
+  const proxy = await startClaudeAuthConnect(directory);
+  async function tunnel(authority) {
+    const req = httpRequest(proxy.url, { method: "CONNECT", path: authority, headers: { host: authority } });
+    req.end();
+    const [response, socket] = await once(req, "connect");
+    return { status: response.statusCode, socket };
+  }
+  try {
+    for (const authority of ["api.anthropic.com:443", host + ":80", host + ".invalid:443", "127.0.0.1:443"]) {
+      const { status, socket } = await tunnel(authority);
+      assert.equal(status, 403);
+      socket.destroy();
+    }
+    const denied = await tunnel(host + ":443");
+    const wrong = tlsConnect({ socket: denied.socket, servername: "fixture-upstream.invalid", ca: cert });
+    await assert.rejects(once(wrong, "secureConnect"));
+    assert.equal(dialCount, 0);
+    const approved = await tunnel(host + ":443");
+    assert.equal(approved.status, 200);
+    const secure = tlsConnect({ socket: approved.socket, servername: host, ca: cert });
+    await once(secure, "secureConnect");
+    const marker = "synthetic-auth-body-marker-204";
+    const body = JSON.stringify({ scenario: "claude-oauth", marker });
+    secure.write("POST /oauth/token HTTP/1.1\r\nHost: " + host +
+      "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: " +
+      Buffer.byteLength(body) + "\r\n\r\n" + body);
+    assert.match(await consume({ body: secure }), /message_stop/);
+    assert.equal(dialCount, 1);
+    assert.equal(calls.length, 1);
+    await proxy.stop();
+    await stop();
+    await logged;
+    const bytes = await readFile(log, "utf8");
+    assert.ok(!bytes.includes(marker));
+    for (const row of bytes.trim().split("\n").map(JSON.parse)) {
+      assert.deepEqual(Object.keys(row), ["host", "time", "sentBytes", "receivedBytes"]);
+      assert.equal(row.host, host);
+    }
+  } catch (error) {
+    await Promise.allSettled([proxy.stop(), stop()]);
+    throw error;
   }
 });

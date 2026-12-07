@@ -2,7 +2,8 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { appendFile, mkdir, readFile, readdir, readlink, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
 import { createServer, request } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
@@ -324,12 +325,26 @@ export function usageRows(path) {
   } finally { db.close(); }
 }
 
-export async function transcriptIdentity(profile, messageId, requestId) {
+export async function transcriptIdentity(profile, messageId, requestId, privateLogin = false) {
   const root = join(profile, "projects");
   const ids = new Set();
+  if (privateLogin) requireSite(await realpath(root) === root);
   for (const file of await readdir(root, { recursive: true })) {
     if (!file.endsWith(".jsonl")) continue;
-    for (const line of (await readFile(join(root, file), "utf8")).split("\n").filter(Boolean)) {
+    const path = join(root, file);
+    let text;
+    if (privateLogin) {
+      requireSite(await realpath(path) === path);
+      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await handle.stat();
+        requireSite(info.isFile() && info.nlink === 1);
+        text = await handle.readFile("utf8");
+      } finally { await handle.close(); }
+    } else {
+      text = await readFile(path, "utf8");
+    }
+    for (const line of text.split("\n").filter(Boolean)) {
       const row = JSON.parse(line);
       if (row.type === "assistant" && row.message?.id === messageId) {
         requireSite(row.requestId === requestId);

@@ -788,14 +788,39 @@ does not dispatch a direct provider turn.
 
 #### Durable isolated Claude enrollment
 
-The `vp-claude-persistent` lane is fenced at enrollment and turn admission
-pending the
-[December 7 pass-through decision](decisions/2026-12-07-claude-pass-through.md).
-The existing GoModel bridge replaces Authorization and cannot provide this
-lane's pass-through. The FD 3 instructions below apply to the legacy
-enrollment path outside this lane. Preserve the stop path and historical
-restore evidence. Prepare a fresh plan after the pass-through release is
-accepted.
+The `vp-claude-persistent` lane accepts only an exact reviewed plan with
+`credentialRoute: "native-login-pass-through"`. Other plans for this lane
+hit the #370 fence. A fresh plan must pin the T3 and Claude executables
+and companion manifest. Use the exact saved Sonnet 4.6 selection, the
+native project ID `t3shepherd`, its registered thread and role, and the
+16,384 input / 256 output / 16,640 total token ceilings.
+
+The VP completes native Claude sign-in with the private lane HOME
+`BASE/claude-home` before enrollment. Keep that directory and its
+`.claude` directory private with mode 0700. Claude owns the saved login
+and refresh lifecycle. The operator uses its TLS pass-through route for
+Messages, and no credential descriptor is supplied for this enrollment.
+Use the pinned `enroll PLAN PLAN_SHA256` command with no FD 3 redirect.
+The separate loopback CONNECT listener accepts only
+`platform.claude.com:443`, and sends TLS through the lane's bind-mounted
+Unix stream socket. It checks the TLS server name without terminating
+TLS. Any process inside the lane namespace may use the auth relay under
+the accepted shared-UID trust model.
+
+Messages go only to the dedicated loopback route and its fixed
+`api.anthropic.com` TLS upstream. The route forwards stock Claude's
+Authorization and OAuth beta header transiently. It accounts one
+manually admitted native turn at a time, publishes a receipt only after
+joining the exact request and usage with the native transcript and
+message ID, and reopens intake only after that join. The usage database
+contains request ID, model, HTTP status, and usage counts. Auth logs
+contain host, time, and bytes. The route does not use GoModel.
+[Anthropic gateway requirements](https://code.claude.com/docs/en/llm-gateway#subscriptions-and-gateways) ·
+[OAuth network requirements](https://code.claude.com/docs/en/network-config#network-access-requirements)
+
+The FD 3 example below applies to legacy enrollments outside this lane.
+Preserve the historical restore evidence and use the existing strict
+stop and restore readback for the new lane.
 
 Use a fresh private base and a separately approved, digest-pinned plan
 with `durableEnrollment: true`. For enrollment that lasts until explicit
