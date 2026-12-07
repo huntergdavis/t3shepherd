@@ -639,6 +639,11 @@ auth tunnel. The lane rejects each subsequent Responses request for that
 ordinal locally with an empty 401, so recovery can advance without another
 upstream Responses attempt. The rejected turn writes no usage or accounting.
 
+After a claimed run fails, read the private `codex-operator/failure.json`.
+It records the plan digest, failure stage and class, and the turn ordinal
+when available. The optional `httpStatus` comes from the upstream
+Responses connection. Use the restore receipt to verify recovery.
+
 On stop, check `codex-operator/restored.json` for the exact plan and
 baseline digests. The operator fences Responses and auth egress,
 interrupts only an owned active run, checks process exit, restores the

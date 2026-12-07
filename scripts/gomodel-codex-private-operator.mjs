@@ -169,7 +169,7 @@ export async function runPrivateCodexOperator(input, {
   const usageDb = join(base, "relay-usage.sqlite");
   let acquisitionAttempted = false;
   let lease, native, binding, staged, routedConfig, startup = "not-spawned", identity, queued, admittedRun, joined;
-  let liveTurnRpc, closeIntake, turnMessageId;
+  let liveTurnRpc, closeIntake, turnMessageId, failureStage;
   const scope = "/projects/" + lane.project + "/roles/" + lane.role;
   const ownsRun = run => queued && !queued.has(run.id) &&
     (!durable || (turnMessageId !== undefined && run.userMessageId === turnMessageId));
@@ -315,7 +315,10 @@ export async function runPrivateCodexOperator(input, {
       }
     }
   } catch (error) {
-    if (!durable || !signal?.aborted) throw error;
+    if (!durable || !signal?.aborted) {
+      failureStage = "native-operator";
+      throw error;
+    }
   } finally {
     shutdown.abort();
     try {
@@ -373,8 +376,14 @@ export async function runPrivateCodexOperator(input, {
       }
       await publish("restored", { baselineSha256: plan.baselineSha256 });
     } catch (error) {
+      failureStage = "restore";
       await publish("restore-refused", { result: "restore-refused" });
       throw error;
+    } finally {
+      if (durable && failureStage) {
+        const failure = await nativeLogin.readFailure?.();
+        await publish("failure", failure ?? { stage: failureStage, failureClass: "refused" });
+      }
     }
   }
   return joined;

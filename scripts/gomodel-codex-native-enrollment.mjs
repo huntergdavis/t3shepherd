@@ -22,6 +22,7 @@ const release = dirname(dirname(script));
 const marker = "codex-native-auth";
 const refuse = () => new Error("Codex native enrollment refused");
 const requireScope = condition => { if (!condition) throw refuse(); };
+const isHttpStatus = status => Number.isInteger(status) && status >= 100 && status <= 599;
 
 async function getPlan(base, pin, host = true) {
   const plan = await readIsolatedCodexPlan(base, pin, nativeCodexPurpose, host);
@@ -79,7 +80,7 @@ async function start(base, pin, signal) {
   await mkdir(authDirectory, { mode: 0o700 });
   const closeAuth = await startCodexAuthRelay(authDirectory);
   const stop = new AbortController();
-  let child, peer, current, fencing, lastTurn = 0, state = "applied";
+  let child, peer, current, fencing, upstreamStatus, lastTurn = 0, state = "applied";
   function fence() {
     return fencing ??= (async () => {
       state = "revoking";
@@ -109,6 +110,7 @@ async function start(base, pin, signal) {
     peer = createQualificationPeer(child, async (operation, input) => {
       requireScope(input?.pin === pin);
       if (operation === "status") return { state, planSha256: pin, ...(state === "applied" && { appliedAt }) };
+      if (operation === "responses-status") return input.turn === lastTurn ? { httpStatus: upstreamStatus } : {};
       if (operation === "fence") return fence();
       requireScope(operation === "host-stopped" && state === "revoked");
       await checkStoppedBase(base);
@@ -120,9 +122,12 @@ async function start(base, pin, signal) {
         (!current || current.finished) && Number.isSafeInteger(turn) && turn === lastTurn + 1 &&
         permitsNativeResponses(request.body, plan.budget));
       lastTurn = turn;
+      upstreamStatus = undefined;
       const active = AbortSignal.any([stop.signal, ioSignal, AbortSignal.timeout(30_000)]);
       active.throwIfAborted();
-      let opening = open("POST", codexResponsesPath, request, active), closing;
+      let opening = open("POST", codexResponsesPath, request, active, (event, status) => {
+        if (event === "http_status" && isHttpStatus(status)) upstreamStatus = status;
+      }), closing;
       const slot = {
         finished: false,
         close: () => closing ??= (async () => {
@@ -205,9 +210,18 @@ async function worker(base, pin, hostNetwork) {
     await runPrivateCodexOperator(plan, { planSha256: pin, acquireRelay: relay.acquireRelay,
       closeUnacquiredRelay: relay.close, signal: stop.signal,
       checkIsolatedLane: () => requireIsolatedLane(plan.lane),
-      nativeLogin: { proxyUrl: proxy.url, async verifyHostStopped() {
-        requireScope(await peer.call("host-stopped", { pin }) === true);
-      } },
+      nativeLogin: {
+        proxyUrl: proxy.url,
+        async verifyHostStopped() { requireScope(await peer.call("host-stopped", { pin }) === true); },
+        async readFailure() {
+          const failure = relay.readFailure();
+          if (failure?.stage !== "upstream-response" || failure.httpStatus !== undefined) return failure;
+          const observed = await peer.call("responses-status", { pin, turn: failure.turn }, 1000).catch(() => undefined);
+          if (!isHttpStatus(observed?.httpStatus)) return failure;
+          return { ...failure, httpStatus: observed.httpStatus,
+            ...(observed.httpStatus !== 200 && { failureClass: "http-status" }) };
+        },
+      },
     });
   } finally { await (relay ? relay.close() : proxy.stop()); }
 }

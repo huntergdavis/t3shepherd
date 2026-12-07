@@ -52,17 +52,17 @@ if (mode === "auth") {
       return;
     }
     const stream = await response.text();
-    if (scenario === "unauthorized" && response.status === 401) {
-      // Model the replay after local reload and again after refresh. The
-      // operator must already have spent this ordinal on the original request.
+    if (scenario === "unauthorized" || scenario === "upstream-rejected") {
+      // Model the client's next requests after refusal. A 401 exercises both
+      // the reload and refresh paths, using the same spent ordinal.
       const copiesHeaders = response => ["www-authenticate", "set-cookie", "x-fixture-private", "content-type"]
         .some(name => response.headers.has(name));
       const retries = [];
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < (scenario === "unauthorized" ? 2 : 1); i++) {
         const retry = await post();
         retries.push({ status: retry.status, empty: await retry.text() === "", copiedHeaders: copiesHeaders(retry) });
       }
-      process.send({ status: 401, empty: stream === "", copiedHeaders: copiesHeaders(response), retries });
+      process.send({ status: response.status, empty: stream === "", copiedHeaders: copiesHeaders(response), retries });
       return;
     }
     if (response.status === 200) assert.match(stream, /response\.completed.*\n\ndata: \[DONE\]\n\n$/u);
@@ -125,7 +125,7 @@ if (mode === "auth") {
         });
         app.on("message", outcome => {
           if (outcome.status === 200 && !outcome.held) complete("completed");
-          if (outcome.status === 401 && scenario === "unauthorized") complete("failed");
+          if (outcome.status >= 400 && (scenario === "unauthorized" || scenario === "upstream-rejected")) complete("failed");
           note("app-response", outcome);
         });
       }
