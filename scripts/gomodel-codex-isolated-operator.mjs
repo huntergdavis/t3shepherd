@@ -16,7 +16,7 @@ function requirePlan(ok) {
   if (!ok) throw new Error("Isolated Codex plan refused");
 }
 
-function requireIsolatedLane(lane) {
+export function requireIsolatedLane(lane) {
   const db = new DatabaseSync(join(lane.base, "userdata/statev2.sqlite"), { readOnly: true });
   try {
     const projects = db.prepare("SELECT project_id FROM projection_projects WHERE archived_at IS NULL AND deleted_at IS NULL LIMIT 2").all();
@@ -27,23 +27,28 @@ function requireIsolatedLane(lane) {
   } finally { db.close(); }
 }
 
-export async function applyIsolatedCodex(base, planSha256, {
-  signal, custody, startNative, verifyChild, verifyGroupExited,
-} = {}) {
+export async function readIsolatedCodexPlan(base, planSha256, purpose = "codex-isolated-operator", checkUid = true) {
   requirePlan(isAbsolute(base) && base === await realpath(base) && /^[a-f0-9]{64}$/u.test(planSha256));
   const directory = await openAcknowledgementDirectory(base);
   let plan;
   try {
     plan = await readPrivateJson(join(directoryAnchor(directory), "plan.json"), 128 * 1024);
     const lane = plan?.lane;
-    requirePlan(plan?.version === 1 && plan.purpose === "codex-isolated-operator" &&
-      plan.host === hostname() && plan.uid === process.getuid() &&
+    requirePlan(plan?.version === 1 && plan.purpose === purpose &&
+      plan.host === hostname() && (!checkUid || plan.uid === process.getuid()) &&
       plan.baseIdentity === fileIdentity(await directory.stat({ bigint: true })) &&
       sha256(JSON.stringify(plan)) === planSha256 && lane?.base === base &&
       lane.cwd === join(base, "project") && lane.project === "t3shepherd" &&
       normalizeSlug(lane.role) === lane.role && !["shared", "unassigned"].includes(lane.role) &&
       identity(lane.environmentId) && identity(lane.threadId) && identity(plan.window?.epoch));
   } finally { await directory.close(); }
+  return plan;
+}
+
+export async function applyIsolatedCodex(base, planSha256, {
+  signal, custody, startNative, verifyChild, verifyGroupExited,
+} = {}) {
+  const plan = await readIsolatedCodexPlan(base, planSha256);
   stageWindow(plan.window, Date.now, signal).check();
   requireIsolatedLane(plan.lane);
   const peer = custody ?? await openCodexCustody(plan.custody);
