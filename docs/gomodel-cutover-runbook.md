@@ -566,6 +566,82 @@ custody for the fixed destination and model, and the exact isolated operator
 approval. This command has no credential reader, provider client or fallback
 to either one-use canary.
 
+#### Isolated Codex enrollment with native login
+
+Use a fresh private base with one registered project and thread, the saved
+direct selection and profile, and the pinned T3 and Codex executables.
+Set the plan purpose to `codex-native-login-enrollment` and the credential
+route to `native-login-pass-through`. Omit the prompt and custody fields.
+Pin the base and `BASE/codex-home` directory identities, the exact unused
+IPv4 loopback Responses origin, the activation epoch and window, and the
+per-turn budget. Pin `pins.t3Companions` using the release-directory digest
+of the T3 binary's adjacent `node_modules`, when present. Use a fresh
+approval file with `{decision:"approved",purpose:"codex-native-login-enrollment",planSha256}`.
+The run takes an exclusive claim in this base.
+
+The VP and owner handle native Codex sign-in before enrollment. Use
+`BASE/codex-home` as `CODEX_HOME` and choose file storage and ChatGPT login
+in the approved stock login procedure. The mode-0700 HOME and its
+single-link mode-0600 `auth.json` belong to the lane. Leave the routed
+`config.toml` slot available for the operator. The operator checks the
+credential file's metadata. Stock Codex reads and refreshes its own login.
+[Official Codex authentication](https://learn.chatgpt.com/docs/auth#credential-storage)
+
+The staged custom model provider uses `requires_openai_auth = true`,
+`wire_api = "responses"`, and the private loopback base URL. Code and
+approved artifacts are mounted read-only in a loopback-only network
+namespace. The relay admits only the app-server's socket and the native
+run for the submitted message. It forwards Authorization and the
+accompanying account header in transit to `POST https://chatgpt.com/backend-api/codex/responses`
+with verified TLS. The upload and stream bounds apply to each request,
+and the original native request body stays intact. The completed usage
+must fit the approved token limits before the operator credits the turn.
+The dedicated SQLite ledger contains usage metadata.
+[Custom model providers](https://learn.chatgpt.com/docs/config-file/config-advanced#custom-model-providers)
+
+The loopback auth CONNECT listener permits only `auth.openai.com:443`, the
+issuer and refresh destination in pinned Codex 0.171.0. It corroborates
+that host with the TLS ClientHello and passes the TLS exchange through
+opaque. Up to two connections can run at once, with 30 seconds and 1 MiB
+in each direction per connection. Processes sharing this lane namespace
+and UID rely on the approved procedural trust model.
+[Pinned issuer](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/server.rs#L78)
+· [Pinned refresh destination](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/auth/manager.rs#L241)
+
+Run on the reviewed release under operator supervision with a private
+sibling TMPDIR. The activation window controls start. The enrolled lane
+stays idle until a manual request arrives and remains enrolled until
+explicit stop or a failed check.
+
+```sh
+script="$checkout/scripts/gomodel-codex-native-enrollment.mjs"
+unit="t3shepherd-codex-native-$plan_sha256"
+/usr/bin/node "$script" target "$base" "$plan_sha256"
+systemd-run --user --unit="$unit" --collect --property=KillMode=mixed \
+  --property=TimeoutStopSec=240s --working-directory="$checkout" \
+  /usr/bin/env -i PATH=/usr/bin:/bin TMPDIR="$private_tmp" /usr/bin/node \
+  "$script" start "$base" "$plan_sha256"
+/usr/bin/node "$script" turn "$base" "$plan_sha256" "$turn" "$request_json"
+systemctl --user stop "$unit.service"
+```
+
+Use the ordinal in `codex-operator/ordinary-ready.json` and a private
+mode-0600 request JSON file containing `{"text":"..."}`. Each accepted
+manual turn has one Responses attempt and zero retries. The receipt
+joins the submitted message and completed native run with the request,
+response and scoped usage. Intake reopens after the join. Treat a missing
+receipt as unresolved and submit subsequent work only through the next
+ready ordinal.
+
+On stop, check `codex-operator/restored.json` for the exact plan and
+baseline digests. The operator fences Responses and auth egress,
+interrupts only an owned active run, checks process exit, restores the
+direct settings and removes the routed profile. A refusal or absent
+restore receipt leaves the lane stopped for reconciliation. Keep the
+native login under the lane owner's custody and retain the operator claim
+and receipts. The VP verifies the actual stock request and refreshed
+login in the first authorized local enrollment.
+
 ### Dedicated Pilot Pi operator command
 
 `scripts/gomodel-pi-operator.mjs` owns a separate native T3 base, one

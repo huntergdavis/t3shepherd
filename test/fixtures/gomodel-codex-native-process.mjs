@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { connect } from "node:net";
+import { basename, dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { installBoundWebSocket } from "./bound-websocket.mjs";
+
+const mode = basename(process.argv[1]), base = dirname(process.cwd());
+const read = path => JSON.parse(readFileSync(path));
+const { lane, relayOrigin, mcpArgs, baselineSha256 } = read(join(base, "plan.json"));
+const { foreign } = read(join(lane.cwd, "fixture.json"));
+const note = (event, details) => appendFileSync(join(base, "native-events.jsonl"),
+  JSON.stringify({ event, ...details }) + "\n", { mode: 0o600 });
+const arg = flag => process.argv[process.argv.indexOf(flag) + 1];
+
+if (mode === "auth") {
+  assert.deepEqual(process.argv.slice(2, 4), ["session", "issue"]);
+  assert.equal(arg("--base-dir"), base);
+  assert.ok(process.argv.includes("--token-only"));
+  note("session");
+  process.stdout.write("fixture-native-session\n");
+} else if (mode === "app-server") {
+  const home = process.env.CODEX_HOME;
+  assert.equal(home, join(base, "codex-home"));
+  assert.deepEqual(process.argv.slice(2), mcpArgs.flatMap(value => ["-c", value]));
+  const profile = readFileSync(join(home, "config.toml"), "utf8");
+  assert.match(profile, /^requires_openai_auth = true$/mu);
+  assert.match(profile, /^cli_auth_credentials_store = "file"$/mu);
+  const origin = /^base_url = "(.*)"$/m.exec(profile)[1];
+  assert.equal(origin, relayOrigin + "/v1");
+  process.on("message", async ({ text }) => {
+    // This process represents the stock client in the synthetic lifecycle.
+    const auth = read(join(home, "auth.json")).tokens;
+    const response = await fetch(origin + "/responses", {
+      method: "POST", headers: { "content-type": "application/json",
+        authorization: "Bearer " + auth.access_token, "chatgpt-account-id": auth.account_id },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: text, stream: true, store: false }),
+    });
+    const stream = await response.text();
+    if (response.status === 200) assert.match(stream, /response\.completed.*\n\ndata: \[DONE\]\n\n$/u);
+    process.send({ status: response.status });
+  });
+  process.once("SIGTERM", () => process.exit(0));
+} else {
+  assert.equal(mode, "serve");
+  assert.equal(arg("--base-dir"), base);
+  assert.equal(arg("--host"), "127.0.0.1");
+  const state = new DatabaseSync(join(base, "userdata/statev2.sqlite"));
+  const settings = join(base, "userdata/settings.json");
+  const tickets = new Set(), runs = [];
+  let run, app, modelSelection;
+  const server = createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: lane.environmentId }));
+    assert.equal(req.url, "/api/auth/websocket-ticket/rpc");
+    assert.equal(req.method, "POST");
+    assert.equal(req.headers.authorization, "Bearer fixture-native-session");
+    assert.equal(req.headers["x-t3-orchestration-protocol"], "2");
+    const ticket = randomUUID();
+    tickets.add(ticket);
+    res.end(JSON.stringify({ ticket }));
+  });
+  server.on("upgrade", req => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    assert.equal(url.pathname, "/ws");
+    assert.equal(url.searchParams.get("orchestrationProtocol"), "2");
+    assert.ok(tickets.delete(url.searchParams.get("wsTicket")));
+    note("rpc");
+  });
+  function complete(status) {
+    Object.assign(run, { status, completedAt: new Date().toISOString() });
+    state.prepare("UPDATE orchestration_v2_projection_runs SET status = ?, completed_at = ? WHERE run_id = ?")
+      .run(status, run.completedAt, run.id);
+  }
+  installBoundWebSocket(server, () => ({ onRequest(tag, command) {
+    assert.equal(command.threadId, lane.threadId);
+    if (tag === "orchestration.getThreadProjection") {
+      return { runs, attempts: runs.map(run => ({ runId: run.id, completedAt: run.completedAt })) };
+    }
+    assert.equal(tag, "orchestration.dispatchCommand");
+    if (command.type === "thread.model-selection.set") {
+      modelSelection = command.modelSelection;
+      state.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = ?").run(JSON.stringify({ modelSelection }));
+    } else if (command.type === "message.dispatch") {
+      const userMessageId = foreign ? "foreign-same-thread-message" : command.messageId;
+      const number = runs.length + 1;
+      run = { id: "fixture-run-" + number, userMessageId, modelSelection, status: "running" };
+      runs.push(run);
+      state.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, 'running', 'codex', 'provider-thread', NULL)")
+        .run(run.id, lane.threadId, number);
+      if (!app) {
+        const { config } = read(settings).providerInstances.codex;
+        const args = [...config.launchArgs.matchAll(/-c '([^']+)'/gu)].flatMap(([, value]) => ["-c", value]);
+        app = spawn(config.binaryPath, ["app-server", ...args], {
+          env: { ...process.env, CODEX_HOME: config.homePath },
+          stdio: ["ignore", "ignore", "ignore", "ipc"],
+        });
+        app.on("message", ({ status }) => {
+          if (status === 200) complete("completed");
+          note("app-response", { status });
+        });
+      }
+      note("dispatch", { messageId: command.messageId, userMessageId, fresh: command.freshContext });
+      app.send({ text: foreign ? "Foreign fixture turn" : command.text });
+    } else {
+      assert.equal(command.type, "run.interrupt");
+      note("interrupt", { run: command.runId });
+      complete("interrupted");
+    }
+    return {};
+  } }));
+  async function fenced(url) {
+    const socket = connect({ host: "127.0.0.1", port: Number(new URL(url).port) });
+    try { await once(socket, "connect", { signal: AbortSignal.timeout(1000) }); return false; }
+    catch (error) { return error.code === "ECONNREFUSED"; }
+    finally { socket.destroy(); }
+  }
+  process.once("SIGTERM", async () => {
+    note("stopping", {
+      authFenced: await fenced(process.env.HTTPS_PROXY), responsesFenced: await fenced(relayOrigin),
+      receipt: existsSync(join(base, "codex-operator/restored.json")),
+      baselineRestored: createHash("sha256").update(readFileSync(settings)).digest("hex") === baselineSha256,
+    });
+    if (app && app.exitCode === null && app.signalCode === null) {
+      app.kill("SIGTERM");
+      await once(app, "exit");
+    }
+    state.close();
+    process.exit(0);
+  });
+  server.listen(Number(arg("--port")), "127.0.0.1");
+}

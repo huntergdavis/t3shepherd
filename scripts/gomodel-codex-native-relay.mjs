@@ -1,0 +1,160 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { open } from "node:fs/promises";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { addAbortSignal } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { codexCanary, observeCanaryStream } from "../lib/gomodel-codex-canary.mjs";
+import { openAcknowledgementDirectory } from "../lib/gomodel-codex-operator.mjs";
+import { buildUserPath, loopbackOrigin } from "../lib/gomodel-contract.mjs";
+import { directoryAnchor, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
+
+export const nativeCodexPurpose = "codex-native-login-enrollment";
+export const codexTurnTimeoutMs = 50_000;
+export const codexNativeModel = codexCanary.model;
+const route = "/v1/responses";
+const refuse = () => new Error("Native Codex relay refused");
+
+export function validCodexBudget(budget) {
+  const { uploadBytes, outputTokens, totalTokens } = budget ?? {};
+  return [uploadBytes, outputTokens, totalTokens].every(n => Number.isSafeInteger(n) && n > 0) &&
+    uploadBytes <= 1024 * 1024 && outputTokens <= 512 && outputTokens <= totalTokens && totalTokens <= 65536;
+}
+
+export function permitsNativeResponses(body, budget) {
+  return body?.model === codexNativeModel && body.stream === true && body.store === false &&
+    !Object.hasOwn(body, "previous_response_id") && !Object.hasOwn(body, "conversation") &&
+    (body.max_output_tokens === undefined ||
+      (Number.isSafeInteger(body.max_output_tokens) && body.max_output_tokens > 0 && body.max_output_tokens <= budget.outputTokens)) &&
+    Buffer.byteLength(JSON.stringify(body)) <= budget.uploadBytes;
+}
+
+export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, readStatus, revoke, stopProxy, signal }) {
+  const { lane, relayOrigin: origin, window, budget } = plan;
+  if (loopbackOrigin(origin, "Codex relay") !== origin || !origin.startsWith("http://127.0.0.1:") ||
+      Number(new URL(origin).port) < 1024 || !validCodexBudget(budget)) throw refuse();
+  const scope = buildUserPath(lane);
+  const directory = await openAcknowledgementDirectory(lane.base);
+  const shutdown = new AbortController();
+  const lifetime = AbortSignal.any([signal, shutdown.signal]);
+  let db, server, closing, turn, authorize, acquired = false;
+
+  async function confirmApply(active) {
+    const status = await readStatus(AbortSignal.any([lifetime, active ?? lifetime]));
+    const at = Date.parse(status?.appliedAt);
+    if (status?.state !== "applied" || status.planSha256 !== planSha256 ||
+        !(Date.parse(window.notBefore) <= at && at < Date.parse(window.deadline) && at <= Date.now())) throw refuse();
+    return { planSha256, epoch: window.epoch, origin, scope, model: codexNativeModel, maxRequests: 1, budget,
+      ready: true, appliedAt: status.appliedAt,
+    };
+  }
+
+  function close() {
+    return closing ??= (async () => {
+      shutdown.abort();
+      try {
+        const results = await Promise.allSettled([stopProxy(), revoke(), (async () => {
+          if (server?.listening) {
+            const closed = once(server, "close");
+            server.close();
+            server.closeAllConnections();
+            await closed;
+          }
+          await turn?.pending;
+        })()]);
+        if (results.some(result => result.status === "rejected") || results[1].value !== true) throw refuse();
+        return true;
+      } finally { try { db?.close(); } finally { await directory.close(); } }
+    })();
+  }
+
+  async function respond(req, res) {
+    if (req.method !== "POST" || req.url !== route) return res.writeHead(404).end();
+    const current = turn;
+    if (!current || current.admitted || closing || !authorize) return res.writeHead(409).end();
+    const disconnected = new AbortController();
+    res.once("close", () => { if (!res.writableFinished) disconnected.abort(); });
+    const active = AbortSignal.any([lifetime, current.signal, disconnected.signal, AbortSignal.timeout(30_000)]);
+    function header(key, required = true) {
+      const values = req.headersDistinct[key];
+      if ((required || values) && values?.length !== 1) throw refuse();
+      return values?.[0];
+    }
+    const authorization = header("authorization"), account = header("chatgpt-account-id"), sessionId = header("session-id", false);
+    if (!authorization.startsWith("Bearer ") || header("content-type").split(";")[0] !== "application/json") throw refuse();
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of addAbortSignal(active, req)) {
+      bytes += chunk.length;
+      if (bytes > budget.uploadBytes) throw refuse();
+      chunks.push(chunk);
+    }
+    const body = JSON.parse(Buffer.concat(chunks));
+    if (!permitsNativeResponses(body, budget) ||
+        !await authorize(active, req.socket) || current !== turn || current.admitted) throw refuse();
+    active.throwIfAborted();
+    current.admitted = true;
+    const done = Promise.withResolvers();
+    current.pending = done.promise;
+    try {
+      const requestId = randomUUID();
+      const upstream = await openUpstream({ turn: current.number, body, authorization, account, sessionId }, active);
+      const wire = { firstDeltaMs: null, doneEvents: 0 };
+      let responseId;
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+      await pipeline(observeCanaryStream(upstream.body, wire, performance.now(), (id, usage) => {
+        if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id) ||
+            usage.output_tokens > (body.max_output_tokens ?? budget.outputTokens) ||
+            usage.total_tokens > budget.totalTokens) throw refuse();
+        responseId = id;
+      }, { requireDone: false }), res, { signal: active });
+      active.throwIfAborted();
+      if (!wire.cleanEof || !responseId) throw refuse();
+      const { input_tokens, output_tokens, total_tokens } = wire.responseUsage;
+      const tokens = [input_tokens, output_tokens, total_tokens];
+      db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(requestId, responseId, route, "codex", codexNativeModel, scope, ...tokens, 200);
+      current.receipt = { epoch: window.epoch, turn: current.number, requestId, responseId, tokens,
+        attempts: 1, retries: 0, cleanEof: true, firstDelta: true };
+    } finally { done.resolve(); }
+  }
+
+  try {
+    const path = join(directoryAnchor(directory), "relay-usage.sqlite");
+    await (await open(path, "wx", 0o600)).close();
+    db = new DatabaseSync(path);
+    db.exec(`CREATE TABLE usage (request_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL UNIQUE, endpoint TEXT NOT NULL,
+      provider_name TEXT NOT NULL, model TEXT NOT NULL, user_path TEXT NOT NULL, input_tokens INTEGER NOT NULL,
+      output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, http_status INTEGER NOT NULL)`);
+    server = createServer({ headersTimeout: 5000, requestTimeout: 8000, maxHeaderSize: 32768 }, (req, res) => {
+      void respond(req, res).catch(() => {
+        if (!res.headersSent && !res.destroyed) res.writeHead(403).end();
+        else res.destroy();
+      });
+    });
+    server.listen(Number(new URL(origin).port), "127.0.0.1");
+    await once(server, "listening");
+  } catch (error) { await close(); throw error; }
+
+  return {
+    close,
+    async acquireRelay(activeSignal) {
+      if (acquired || closing) throw refuse();
+      stageWindow(window, Date.now, activeSignal).check();
+      acquired = true;
+      await confirmApply(activeSignal);
+      return {
+        origin, close, confirmApply,
+        bindAdmission(check) { if (authorize || closing) throw refuse(); authorize = check; },
+        startTurn(number, signal) {
+          if (closing || (turn && !turn.receipt) || number !== (turn?.number ?? 0) + 1) throw refuse();
+          signal.throwIfAborted();
+          turn = { number, signal };
+        },
+        readReceipt(active) { active.throwIfAborted(); return !closing && structuredClone(turn?.receipt); },
+      };
+    },
+  };
+}
