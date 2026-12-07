@@ -8,6 +8,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createGoModelBoundary, decisionsRoute, modelTierHostOperation, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
+import { createProductionModelTierHostBinding } from "../lib/decision-source.mjs";
 import { GOMODEL_URL, normalizeSlug, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 import { createSystemOneEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { bootstrapDecisionKeys } from "./gomodel-bootstrap-keys.mjs";
@@ -200,7 +201,14 @@ async function runWorker(state, binary, project) {
   process.send({ type: "ready" });
 }
 
-export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {}, smokeOutcome, modelTierHost }) {
+export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {}, smokeOutcome, modelTierHost, modelTierArm }) {
+  if (modelTierArm !== undefined) {
+    if (modelTierHost || credentials.project !== "t3shepherd" ||
+        [credentials.master, credentials.provider, credentials.decision, credentials.desk].includes(modelTierArm?.callerToken)) {
+      throw failure();
+    }
+    modelTierHost = createProductionModelTierHostBinding(modelTierArm, upstream);
+  }
   const root = await realpath(state);
   const stateInfo = await stat(root);
   if (!stateInfo.isDirectory() || stateInfo.uid !== process.getuid() || (stateInfo.mode & 0o7777) !== 0o700) throw failure();
@@ -214,6 +222,7 @@ export async function startProduction({ binary, state, credentials, port = publi
     void handler(req, res).finally(() => active--);
   });
   const stop = () => stopping ??= (async () => {
+    modelTierHost?.disarm?.();
     const closed = new Promise(resolve => server.close(resolve));
     server.closeAllConnections();
     let graceful = true;
@@ -270,7 +279,10 @@ export async function startProduction({ binary, state, credentials, port = publi
         } }),
       },
     });
-    void exited.then(() => { handler = undefined; });
+    void exited.then(() => {
+      handler = undefined;
+      modelTierHost?.disarm?.();
+    });
     return { port: selectedPort, stop, exited };
   } catch (error) {
     await stop();

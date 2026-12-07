@@ -64,6 +64,15 @@ The runner checks the exact translated request, returned predicate and token tot
 
 ## Option A rollout candidate
 
+The typed model-tier producer is available only to an explicit one-shot
+`startProduction` caller with a named assignment, a distinct ingress bearer,
+and an expiry at most ten minutes away. The installed `--serve` entry does
+not supply an arm. A qualifying request spends the arm before egress,
+including on failure. The private host validates the original choice evidence
+before normalization. An arm belongs to one process lifetime and must not be
+recreated after a restart. Live provisioning requires a separate operator
+decision.
+
 Only Jev Decisions and one project's read-only Desk usage are exposed on 127.0.0.1:8080. Chat remains a disposable qualification. The production system unit generates a fixed GoModel config inside its dedicated state directory. GoModel binds within a separate Linux network namespace, with no host TCP port or filesystem socket for raw access. Its only egress is loopback to the inherited IPC adapter. The host relay validates the translated System One text predicate and uses the fixed HTTPS path, checked DNS address and endpoint certificate. There is no client-selected upstream, fallback route or automatic upstream retry.
 
 The unit uses a dedicated dynamic UID. Keep its code and pinned binary root-owned at /opt/t3shepherd-gomodel. Only the root operator and dedicated service identity can access the loaded credentials. GoModel receives the private gateway master and a disposable adapter placeholder in its environment. The provider bearer is used by the host relay and is not passed in child arguments, environment, IPC, config or backend logs. The gateway and relay share the dedicated UID. Code executing under that UID and privileged operators are inside the trust boundary. Never run T3, Desk or user workloads under that UID. Loopback callers need separate ingress credentials.

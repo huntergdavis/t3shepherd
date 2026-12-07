@@ -11,7 +11,7 @@ import test from "node:test";
 import {
   createFixtureModelTierProofClient, createModelTierAdviceWorkflow, createModelTierProofRelay,
   createSyntheticTypedDecisionWorkflow, startFixtureModelTierProofTransport,
-  createModelTierHostBinding,
+  createModelTierHostBinding, createProductionModelTierHostBinding,
 } from "../lib/decision-source.mjs";
 import { createGoModelBoundary, modelTierHostOperation, modelTierRoute } from "../lib/gomodel-boundary.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
@@ -623,4 +623,33 @@ test("a stale decision receipt cannot update a replacement ledger with the same 
   assert.equal(ledger.queryDecisions()[0].outcome_ok, 1);
   const prior = createTypedDecisionLedger(join(deskData, "previous-decisions", "model-tier-advice-v1.sqlite"));
   assert.equal(prior.queryDecisions()[0].outcome_at, null);
+});
+
+test("production typed arm expires, disarms and stays spent after an upstream failure", async t => {
+  const clock = t.mock.method(performance, "now", () => 1000);
+  const callerToken = randomBytes(24).toString("base64url");
+  const assignmentId = "fixture-one-attempt";
+  let calls = 0;
+  const arm = () => createProductionModelTierHostBinding({
+    callerToken, assignmentId, expiresAt: Date.now() + 1_000,
+  }, async () => {
+    calls++;
+    throw new Error("synthetic unavailable");
+  });
+  const invoke = (binding, deadline) =>
+    binding.frontend({ call: binding.dispatch }).invoke("fixture-invocation", task, deadline, assignmentId);
+
+  const expired = arm();
+  clock.mock.mockImplementation(() => 3000);
+  assert.equal(await invoke(expired, 4000), undefined);
+
+  const disarmed = arm();
+  disarmed.disarm();
+  assert.equal(await invoke(disarmed, 4000), undefined);
+  assert.equal(calls, 0);
+
+  const spent = arm();
+  assert.equal(await invoke(spent, 4000), undefined);
+  assert.equal(await invoke(spent, 4000), undefined);
+  assert.equal(calls, 1);
 });

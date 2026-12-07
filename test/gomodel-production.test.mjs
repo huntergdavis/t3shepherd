@@ -9,6 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Readable } from "node:stream";
 import { readFixtureJson, requestLoopbackJson } from "../scripts/gomodel-qualification-runtime.mjs";
+import { modelTierRoute } from "../lib/gomodel-boundary.mjs";
 import { createFixtureEgress, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { loadProductionCredentials, privateServiceAcl, runDisposableSmoke, startProduction } from "../scripts/gomodel-production.mjs";
 
@@ -48,7 +49,7 @@ test("bounded JSON reader counts UTF-8 bytes and accepts text and byte chunks", 
 });
 
 test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped usage",
-  { skip: !binary, timeout: 45_000 }, async t => {
+  { skip: !binary, timeout: 60_000 }, async t => {
     const state = await scratch(t);
     const tls = await scratch(t);
     const certPath = join(tls, "cert"), keyPath = join(tls, "key");
@@ -59,11 +60,15 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
     const requests = [];
     const server = createHttpsServer({ cert, key }, async (req, res) => {
       try {
-        requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization,
-          body: await readFixtureJson(req) });
+        const body = await readFixtureJson(req);
+        requests.push({ method: req.method, path: req.url, authorization: req.headers.authorization, body });
+        const answers = body.questions?.tier?.type === "choice"
+          ? { tier: { type: "choice", choice: "fast", confidence: 0.9,
+            probabilities: { fast: 0.7, standard: 0.2, deep: 0.1 } } }
+          : { urgent: { type: "noul", noul: 0.75 } };
         res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
           model: "gpt-6-luna-decision", usage: { input_tokens: 2, output_tokens: 1 },
-          answers: { urgent: { type: "noul", noul: 0.75 } },
+          answers,
         }));
       } catch { res.writeHead(500).end(); }
     });
@@ -71,8 +76,8 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
     t.after(() => { server.closeAllConnections(); server.close(); });
     await once(server, "listening");
     const upstream = createFixtureEgress({ systemOne: true, ca: cert, port: server.address().port, credential: provider });
-    const bootstrap = (project = "fixture-alpha") => startProduction({
-      binary, state, port: 0, credentials: { master, decision, desk, project }, upstream,
+    const bootstrap = (project = "t3shepherd", modelTierArm) => startProduction({
+      binary, state, port: 0, credentials: { master, decision, desk, project, provider }, upstream, modelTierArm,
     });
     const first = await bootstrap();
     try {
@@ -105,7 +110,7 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
       const read = (path, token = desk) => requestLoopbackJson("http://127.0.0.1:" + second.port + path,
         { headers: { Authorization: "Bearer " + token, "X-GoModel-User-Path": "/projects/fixture-beta" } });
       const usage = await read("/usage");
-      assert.deepEqual(usage, { status: 200, body: { scope: "/projects/fixture-alpha", requests: 1 } });
+      assert.deepEqual(usage, { status: 200, body: { scope: "/projects/t3shepherd", requests: 1 } });
       assert.equal((await read("/usage?days=7", decision)).status, 403);
       assert.equal((await read("/v1/usage?days=7")).status, 403);
       assert.equal((await read("/usage?days=7&cache_mode=all")).status, 403);
@@ -114,7 +119,7 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
       const { start_date, end_date } = weekly.body;
       assert.equal((Date.parse(end_date) - Date.parse(start_date)) / 86_400_000, 6);
       assert.deepEqual(weekly.body, {
-        scope: "/projects/fixture-alpha", start_date, end_date,
+        scope: "/projects/t3shepherd", start_date, end_date,
         total_requests: 1, total_input_tokens: 2, total_output_tokens: 1, total_tokens: 3,
         uncached_input_tokens: 2, cached_input_tokens: 0, cache_write_input_tokens: 0,
         total_cost: null, total_billed_cost: null,
@@ -125,6 +130,45 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
     assert.ok((await readFile(keyFile, "utf8")) === before);
     await assert.rejects(bootstrap("fixture-beta"));
     assert.equal(requests.length, 1);
+
+    const callerToken = "synthetic-one-shot-typed-bearer";
+    const assignmentId = "fixture-assignment";
+    const arm = { assignmentId, callerToken, expiresAt: Date.now() + 60_000 };
+    await assert.rejects(bootstrap("t3shepherd", { ...arm, callerToken: provider }));
+    await assert.rejects(bootstrap("t3shepherd", { ...arm, expiresAt: Date.now() - 1 }));
+    const typed = await bootstrap("t3shepherd", arm);
+    try {
+      const origin = "http://127.0.0.1:" + typed.port;
+      const input = { projectSlug: "t3shepherd", role: "writer", taskCategory: "fix",
+        changedFileCount: 1, diffLines: 2, hasSecurityOrAuthTouch: false, priorHoldCount: 0 };
+      const call = (token, body = { input, assignmentId }) => requestLoopbackJson(origin + modelTierRoute, {
+        method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body,
+      });
+      assert.equal((await call(decision)).status, 403);
+      assert.equal((await call(callerToken, { input, assignmentId: "wrong-assignment" })).status, 502);
+      assert.equal((await call(callerToken, { input: {}, assignmentId })).status, 502);
+      assert.equal(requests.length, 1);
+      const attempts = await Promise.all([call(callerToken), call(callerToken)]);
+      assert.deepEqual(attempts.map(result => result.status).sort(), [200, 502]);
+      const evidence = attempts.find(result => result.status === 200).body;
+      assert.deepEqual(evidence.scope, {
+        environmentId: "934455b2-2867-4221-8734-2365fb68eec4",
+        projectId: "e450c6c4-11ea-48d8-a11e-1aacf1bae809", workflow: "model-tier-advice/v1",
+      });
+      assert.equal(evidence.rubric, "model_tier_advice_v1");
+      assert.equal(evidence.choice, "fast");
+      assert.equal(evidence.confidence, 0.9);
+      assert.deepEqual(evidence.probabilities, { fast: 0.7, standard: 0.2, deep: 0.1 });
+      assert.equal((await call(callerToken)).status, 502);
+      assert.equal(requests.length, 2);
+      const [_, typedRequest] = requests;
+      assert.equal(typedRequest.body.model, "gpt-6-luna-decision");
+      assert.deepEqual(JSON.parse(typedRequest.body.state), input);
+      assert.equal(typedRequest.body.questions.tier.type, "choice");
+      assert.deepEqual(Object.keys(typedRequest.body.questions.tier.criteria), ["fast", "standard", "deep"]);
+    } finally {
+      assert.equal(await typed.stop(), true);
+    }
   });
 
 test("systemd credential group-class bit permits only the named service reader", async t => {
