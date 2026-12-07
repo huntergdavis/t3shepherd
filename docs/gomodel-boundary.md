@@ -67,7 +67,7 @@ The runner checks the exact translated request, returned predicate and token tot
 The installed `--serve` entry does not supply a typed model-tier arm.
 A separately authorized operator can use the dedicated foreground launcher
 for one named Coordinator assignment. The launcher selects a separate IPv4
-loopback port. It owns shutdown on expiry, SIGTERM, SIGINT, or an explicit
+loopback port that accepts only the typed advisory route. It owns shutdown on expiry, SIGTERM, SIGINT, or an explicit
 disarm request. The private host consumes the arm before the first upstream
 attempt and validates the original choice evidence before normalization.
 

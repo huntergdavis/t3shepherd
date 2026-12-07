@@ -9,9 +9,12 @@ import { join } from "node:path";
 import test from "node:test";
 import { Readable } from "node:stream";
 import { createInterface } from "node:readline";
+import { createConnection } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFixtureJson, requestLoopbackJson } from "../scripts/gomodel-qualification-runtime.mjs";
 import { modelTierRoute } from "../lib/gomodel-boundary.mjs";
 import { createFixtureEgress, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
+import { runModelTierOnce } from "../scripts/gomodel-model-tier-once.mjs";
 import { loadProductionCredentials, privateServiceAcl, runDisposableSmoke, startProduction } from "../scripts/gomodel-production.mjs";
 
 const binary = process.env.GOMODEL_QUALIFICATION_BINARY;
@@ -174,6 +177,15 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
       assert.equal(ready.status, "ready");
       assert.equal(ready.assignmentId, assignmentId);
       const { origin } = ready;
+      const ordinaryDecision = () => requestLoopbackJson(origin + "/v1/decisions", {
+        method: "POST", headers: { Authorization: "Bearer " + decision, "Content-Type": "application/json" },
+        body: { model: "shepherd/decision", input: "Fixture predicate",
+          questions: [{ name: "urgent", type: "predicate", instructions: "Is this urgent?" }] },
+      });
+      assert.equal((await ordinaryDecision()).status, 403);
+      assert.equal((await requestLoopbackJson(origin + "/usage", {
+        headers: { Authorization: "Bearer " + desk },
+      })).status, 403);
       const input = { projectSlug: "t3shepherd", role: "writer", taskCategory: "fix",
         changedFileCount: 1, diffLines: 2, hasSecurityOrAuthTouch: false, priorHoldCount: 0 };
       const scope = {
@@ -208,6 +220,7 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
       assert.equal(evidence.confidence, 0.9);
       assert.deepEqual(evidence.probabilities, { fast: 0.7, standard: 0.2, deep: 0.1 });
       assert.equal((await call(callerToken)).status, 502);
+      assert.equal((await ordinaryDecision()).status, 403);
       assert.equal(requests.length, 2);
       const [_, typedRequest] = requests;
       assert.equal(typedRequest.body.model, "gpt-6-luna-decision");
@@ -234,6 +247,50 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
       }
     }
   });
+
+test("one-shot teardown completes while the receipt peer keeps its write side open", { timeout: 5_000 }, async t => {
+  const state = await mkdtemp(join(tmpdir(), "once-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const privateInput = await scratch(t);
+  const callerIngressFile = join(privateInput, "typed-ingress");
+  await writeFile(callerIngressFile, "synthetic-half-open-ingress\n", { mode: 0o600 });
+  const plan = join(privateInput, "plan");
+  await writeFile(plan, JSON.stringify({
+    state, credentialDirectory: privateInput, callerIngressFile,
+    assignmentId: "synthetic-half-open", expiresAt: Date.now() + 60_000,
+  }), { mode: 0o600 });
+  const ready = Promise.withResolvers();
+  let stopCalls = 0;
+  const running = runModelTierOnce(["--apply", plan], {
+    loadCredentials: async () => ({}),
+    makeUpstream: () => () => assert.fail("Unexpected upstream request"),
+    start: async () => ({
+      port: 1, exited: new Promise(() => {}),
+      async stop() { stopCalls++; return true; },
+    }),
+    report: value => { if (value.status === "ready") ready.resolve(); },
+  });
+  await Promise.race([ready.promise, running.then(() => assert.fail("Launcher stopped before ready"))]);
+  const peer = createConnection(join(state, "stop.sock"), { allowHalfOpen: true });
+  try {
+    let bytes = "";
+    peer.on("data", chunk => { bytes += chunk; });
+    await once(peer, "end", { signal: AbortSignal.timeout(2_000) });
+    assert.deepEqual(JSON.parse(bytes), { status: "stopped", teardown: "confirmed" });
+    const pending = new AbortController();
+    try {
+      await Promise.race([
+        running, delay(1_500, undefined, { signal: pending.signal }).then(() => assert.fail("Launcher waited for peer EOF")),
+      ]);
+    } finally { pending.abort(); }
+    assert.equal(peer.writableEnded, false);
+    assert.equal(stopCalls, 1);
+    assert.ok(!(await readdir(state)).includes("stop.sock"));
+  } finally {
+    peer.destroy();
+    await running;
+  }
+});
 
 test("systemd credential group-class bit permits only the named service reader", async t => {
   const dir = await scratch(t);
@@ -277,6 +334,8 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       import { appendFile } from "node:fs/promises";
       import { Readable } from "node:stream";
 import { createInterface } from "node:readline";
+import { createConnection } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
       export const systemOneRoute = "/v1/systemone";
       export const systemOneUpstreamPath = "/zen/go/v1/systemone";
       export function createSystemOneEgress(credential) {
