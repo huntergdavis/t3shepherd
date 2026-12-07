@@ -17,6 +17,36 @@ function requireScope(ok) {
   if (!ok) throw refused();
 }
 
+async function waitForFixture(operation, signal) {
+  signal.throwIfAborted();
+  const canceled = Promise.withResolvers();
+  const abort = () => canceled.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    const value = await Promise.race([Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return operation();
+    }), canceled.promise]);
+    signal.throwIfAborted();
+    return value;
+  } finally { signal.removeEventListener("abort", abort); }
+}
+
+async function* fixtureBytes(source, signal) {
+  const iterator = source[Symbol.asyncIterator]?.() ?? source[Symbol.iterator]();
+  let done = false;
+  try {
+    while (!done) {
+      const next = await waitForFixture(() => iterator.next(), signal);
+      done = next.done;
+      if (!done) yield next.value;
+    }
+  } finally {
+    // An injected iterator's cleanup can also ignore cancellation.
+    if (!done) void Promise.resolve().then(() => iterator.return?.()).catch(() => {});
+  }
+}
+
 async function readBody(req, signal, limit) {
   const chunks = [];
   let size = 0;
@@ -62,8 +92,8 @@ export async function prepareOfflineCodexRelay({ base, readApplied, openFixtureS
     const lease = active;
     requireScope(lease && !closing);
     const now = lease.window.check();
-    signal?.throwIfAborted();
-    const record = await readApplied(signal);
+    const bounded = AbortSignal.any([lease.lifetime, AbortSignal.timeout(5000), ...(signal ? [signal] : [])]);
+    const record = await waitForFixture(() => readApplied(bounded), bounded);
     const applied = Date.parse(record?.appliedAt);
     requireScope(active === lease && !closing && !signal?.aborted && applied >= lease.window.start && applied <= now &&
       isDeepStrictEqual(record, { ...lease.expected, ready: true, appliedAt: record?.appliedAt }));
@@ -106,16 +136,17 @@ export async function prepareOfflineCodexRelay({ base, readApplied, openFixtureS
     pending = job.promise;
     try {
       const requestId = randomUUID();
-      const upstream = await openFixtureStream(payload, signal);
+      const upstream = await waitForFixture(() => openFixtureStream(payload, signal), signal);
       signal.throwIfAborted();
       const observed = { firstDeltaMs: null, doneEvents: 0 };
       let responseId;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-      await pipeline(observeCanaryStream(upstream, observed, performance.now(), (id, usage) => {
+      await pipeline(observeCanaryStream(fixtureBytes(upstream, signal), observed, performance.now(), (id, usage) => {
         requireScope(typeof id === "string" && id.length > 0 && id.length <= 256 &&
           usage.output_tokens <= output && usage.total_tokens <= budget.totalTokens);
         responseId = id;
       }), res, { signal });
+      signal.throwIfAborted();
       requireScope(observed.cleanEof === true && responseId);
       const { input_tokens, output_tokens, total_tokens } = observed.responseUsage;
       const tokens = [input_tokens, output_tokens, total_tokens];

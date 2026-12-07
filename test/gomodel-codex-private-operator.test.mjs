@@ -14,7 +14,7 @@ import { runPrivateCodexOperator } from "../scripts/gomodel-codex-private-operat
 const digest = value => createHash("sha256").update(value).digest("hex");
 const save = (path, value) => writeFile(path, value, { mode: 0o600 });
 
-for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-baseline", "wrong-role", "wrong-relay"]) {
+for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverified-stop", "stale-baseline", "wrong-role", "wrong-relay"]) {
   test("private Codex operator scoped entry and rollback: " + variant, { timeout: 18000 }, async t => {
     const base = await mkdtemp(join(tmpdir(), "codex-operator-"));
     t.after(() => rm(base, { recursive: true, force: true }));
@@ -38,7 +38,11 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
     await save(join(base, "userdata/environment-id"), lane.environmentId);
     const state = new DatabaseSync(join(base, "userdata/statev2.sqlite"));
     const registry = new DatabaseSync(join(base, "roles.sqlite"));
-    const realLease = variant === "accounted";
+    const stalled = variant === "stalled-fixture";
+    const realLease = variant === "accounted" || stalled;
+    const cancellation = new AbortController();
+    const lateStream = Promise.withResolvers();
+    let lateReads = 0;
     const usage = realLease ? undefined : new DatabaseSync(join(base, "relay-usage.sqlite"));
     t.after(() => { state.close(); registry.close(); usage?.close(); });
     state.exec(`
@@ -66,14 +70,20 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
         reads++;
         return JSON.parse(await readFile(appliedPath, "utf8"));
       },
-      async *openFixtureStream(payload) {
+      openFixtureStream(payload) {
         requests++;
         assert.equal(payload.model, "gpt-6.2-sol");
         assert.equal(payload.input, "Ordinary fixture work");
         assert.equal(payload.store, false);
         assert.equal(payload.max_output_tokens, 32);
-        yield Buffer.from('data: {"type":"response.output_text.delta","delta":"fixture"}\n\n');
-        yield Buffer.from('data: {"type":"response.completed","response":{"id":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\ndata: [DONE]\n\n');
+        if (stalled) {
+          cancellation.abort(new Error("cancel stalled fixture"));
+          return lateStream.promise;
+        }
+        return [
+          Buffer.from('data: {"type":"response.output_text.delta","delta":"fixture"}\n\n'),
+          Buffer.from('data: {"type":"response.completed","response":{"id":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\ndata: [DONE]\n\n'),
+        ];
       },
     }) : undefined;
     if (prepared) t.after(prepared.close);
@@ -116,13 +126,13 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
       close() { leaseClosed = true; return true; },
     };
     const execute = runPrivateCodexOperator(plan, {
-      planSha256,
+      planSha256, signal: cancellation.signal,
       async acquireRelay(signal) {
         acquisitions++;
         if (!prepared) return relay;
         const lease = await prepared.acquireRelay(plan, planSha256, signal);
         return { ...lease, async close() {
-          assert.deepEqual(lease.readReceipt()?.tokens, [7, 3, 10]);
+          assert.deepEqual(lease.readReceipt()?.tokens, stalled ? undefined : [7, 3, 10]);
           assert.equal(await lease.close(), true);
           await assert.rejects(fetch(origin + "/v1/responses", { method: "POST",
             headers: { authorization: "Bearer " + lease.token } }),
@@ -160,11 +170,18 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
             state.prepare("UPDATE orchestration_v2_projection_threads SET payload_json=?")
               .run(JSON.stringify({ modelSelection: selected }));
           }
+          if (type === "run.interrupt") run = { ...run, status: "interrupted", completedAt: new Date().toISOString() };
           if (type === "message.dispatch") {
             run = { id: "fresh-run", status: "running", modelSelection: selected };
             state.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('fresh-run', 'thread', 1, 'running', 'codex', 'provider-thread', NULL)");
-            const result = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+            const responsePromise = fetch(url + "/responses", { method: "POST",
+              headers: { authorization: "Bearer " + key, "content-type": "application/json" },
               body: JSON.stringify({ model: selected.model, stream: true, input: "Ordinary fixture work" }) });
+            if (stalled) {
+              void responsePromise.then(response => response.text()).catch(() => {});
+              return;
+            }
+            const result = await responsePromise;
             assert.equal(result.status, 200);
             const response = await result.text();
             if (prepared) assert.match(response, /response.output_text.delta[\s\S]*response.completed[\s\S]*\[DONE\]/u);
@@ -192,7 +209,18 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
       return;
     }
     if (variant === "accounted") assert.deepEqual((await execute).tokens, [7, 3, 10]);
-    else await assert.rejects(execute, variant === "row-mismatch" ? /joined relay accounting/ : /group ownership unresolved/);
+    else if (stalled) {
+      await assert.rejects(execute, /cancel stalled fixture/);
+      assert.equal(run.status, "interrupted");
+      lateStream.resolve({
+        *[Symbol.iterator]() { lateReads++; yield Buffer.from("late"); },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(lateReads, 0);
+      const db = new DatabaseSync(join(base, "relay-usage.sqlite"), { readOnly: true });
+      try { assert.equal(db.prepare("SELECT count(*) AS count FROM usage").get().count, 0); }
+      finally { db.close(); }
+    } else await assert.rejects(execute, variant === "row-mismatch" ? /joined relay accounting/ : /group ownership unresolved/);
     assert.equal(acquisitions, 1);
     assert.equal(requests, 1);
     assert.ok(reads >= (prepared ? 4 : 2));
