@@ -18,6 +18,12 @@ const save = (path, value) => writeFile(path, value, { mode: 0o600 });
 const delta = 'data: {"type":"response.output_text.delta","delta":"fixture"}\n\n';
 const completion = 'data: {"type":"response.completed","response":{"id":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\ndata: [DONE]\n\n';
 const wrongApplyStatus = variant => ["custody-scope", "custody-failed-handoff"].includes(variant);
+const directCleanup = {
+  "direct-no-proof": undefined,
+  "direct-cleanup-throws": () => { throw new Error("cleanup fixture failed"); },
+  "direct-unconfirmed-cleanup": () => ({ revoked: true }),
+  "direct-confirmed-cleanup": () => true,
+};
 
 async function custodyFixture(t, base, variant, callbacks) {
   const directory = await open(base);
@@ -77,7 +83,8 @@ async function custodyFixture(t, base, variant, callbacks) {
 }
 
 for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverified-stop", "stale-baseline", "wrong-role",
-  "wrong-relay", "custody-accounted", "custody-scope", "custody-failed-handoff", "custody-usage", "custody-unverified", "custody-stop"]) {
+  "wrong-relay", "direct-before-acquire", ...Object.keys(directCleanup),
+  "custody-accounted", "custody-scope", "custody-failed-handoff", "custody-usage", "custody-unverified", "custody-stop"]) {
   test("private Codex operator scoped entry and rollback: " + variant, { timeout: 18000 }, async t => {
     const base = await mkdtemp(join(tmpdir(), "codex-operator-"));
     t.after(() => rm(base, { recursive: true, force: true }));
@@ -126,6 +133,10 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
     registry.prepare("INSERT INTO bindings VALUES (?, ?, ?, ?, NULL)").run(lane.environmentId, lane.project, variant === "wrong-role" ? "other" : lane.role, lane.threadId);
     usage?.exec(`CREATE TABLE usage (request_id TEXT, provider_id TEXT, endpoint TEXT, provider_name TEXT, model TEXT,
       user_path TEXT, input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER)`);
+    if (variant === "direct-before-acquire") usage.exec("INSERT INTO usage (request_id) VALUES ('prior')");
+    const directHandoffFailed = Object.hasOwn(directCleanup, variant);
+    const producerState = join(base, "synthetic-producer-applied");
+    let cleanupCalls = 0;
     let leaseClosed = false, nativeStopped = false, requests = 0, reads = 0, acquisitions = 0, spawns = 0;
     const appliedPath = join(base, "relay-applied.json");
     const prepared = realLease && !custodied ? await prepareOfflineCodexRelay({
@@ -233,6 +244,10 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
       planSha256, signal: cancellation.signal,
       async acquireRelay(signal) {
         acquisitions++;
+        if (directHandoffFailed) {
+          await save(producerState, "applied");
+          throw new Error("unacknowledged handoff");
+        }
         if (!prepared) return relay;
         const lease = await prepared.acquireRelay(plan, planSha256, signal);
         return { ...lease, async close() {
@@ -296,7 +311,44 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
           stop() { assert.ok(leaseClosed); nativeStopped = true; }, processState: () => "exited" };
       },
     };
+    const cleanup = directCleanup[variant];
+    if (cleanup) {
+      options.closeUnacquiredRelay = async () => {
+        cleanupCalls++;
+        assert.equal(await readFile(producerState, "utf8"), "applied");
+        await assert.rejects(stat(join(base, "codex-operator/restored.json")), { code: "ENOENT" });
+        const proof = cleanup();
+        if (proof === true) await save(producerState, "revoked");
+        return proof;
+      };
+    }
+    if (variant === "wrong-relay") {
+      options.closeUnacquiredRelay = () => assert.fail("the transferred lease must close itself");
+    }
     const execute = custodied ? applyIsolatedCodex(base, planSha256, options) : runPrivateCodexOperator(plan, options);
+    if (directHandoffFailed || variant === "direct-before-acquire") {
+      if (directHandoffFailed) {
+        await assert.rejects(execute);
+        assert.equal(await readFile(producerState, "utf8"), variant === "direct-confirmed-cleanup" ? "revoked" : "applied");
+      } else await assert.rejects(execute, /fresh relay usage/);
+      assert.equal(acquisitions, Number(directHandoffFailed));
+      assert.equal(cleanupCalls, Number(Boolean(cleanup)));
+      assert.equal(spawns, 0);
+      assert.equal(requests, 0);
+      assert.deepEqual(await readFile(settings), baseline);
+      assert.deepEqual(await readFile(directPath), profile);
+      const restored = join(base, "codex-operator/restored.json");
+      const refused = join(base, "codex-operator/restore-refused.json");
+      if (variant === "direct-before-acquire" || variant === "direct-confirmed-cleanup") {
+        assert.deepEqual(JSON.parse(await readFile(restored)), { planSha256, baselineSha256: plan.baselineSha256 });
+        await assert.rejects(stat(refused), { code: "ENOENT" });
+      } else {
+        await assert.rejects(stat(restored), { code: "ENOENT" });
+        assert.deepEqual(JSON.parse(await readFile(refused)), { planSha256, result: "restore-refused" });
+      }
+      await assert.rejects(stat(join(base, "codex-operator/accounting.json")), { code: "ENOENT" });
+      return;
+    }
     const earlyErrors = {
       "stale-baseline": /saved direct baseline/,
       "wrong-role": /exact private role binding/,

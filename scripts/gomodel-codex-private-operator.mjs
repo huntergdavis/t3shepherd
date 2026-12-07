@@ -99,7 +99,7 @@ async function checkStoppedBase(base) {
 // owns transport, the one-request reservation, budget enforcement, SSE
 // evidence and revocation. No upstream credential enters this worker.
 export async function runPrivateCodexOperator(input, {
-  planSha256, acquireRelay, closeUnacquiredRelay = () => true,
+  planSha256, acquireRelay, closeUnacquiredRelay,
   signal, startNative = startNativePiT3, verifyChild = verifyAppServer,
   verifyGroupExited = nativeProcessGroupExited,
 } = {}) {
@@ -148,6 +148,7 @@ export async function runPrivateCodexOperator(input, {
     JSON.stringify({ planSha256, ...record }) + "\n", privateWrite);
   await publish("claim", {});
   const usageDb = join(base, "relay-usage.sqlite");
+  let acquisitionAttempted = false;
   let lease, native, binding, staged, routedConfig, startup = "not-spawned", identity, queued, admittedRun, joined;
   const scope = "/projects/" + lane.project + "/roles/" + lane.role;
   const project = signal => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, 5000, signal);
@@ -157,6 +158,7 @@ export async function runPrivateCodexOperator(input, {
   try {
     requireScope(readUsage(usageDb).length === 0, "fresh relay usage");
     lifetime.throwIfAborted();
+    acquisitionAttempted = true;
     lease = await acquireRelay(lifetime);
     requireScope(lease?.origin === plan.relayOrigin && typeof lease.confirmApply === "function" &&
       typeof lease.readReceipt === "function" && typeof lease.close === "function", "acquired relay contract");
@@ -241,8 +243,10 @@ export async function runPrivateCodexOperator(input, {
       const stopOwned = async () => {
         try {
           // An unsuccessful handoff may still have applied producer state.
-          const revoked = lease ? await lease.close() : await closeUnacquiredRelay();
-          requireScope(revoked === true, "relay revocation");
+          if (lease || acquisitionAttempted || closeUnacquiredRelay !== undefined) {
+            const revoked = lease ? await lease.close() : await closeUnacquiredRelay?.();
+            requireScope(revoked === true, "relay revocation");
+          }
           if (native) {
             requireScope(native.environmentId === lane.environmentId &&
               isDeepStrictEqual(await processIdentity(native.pid), identity), "owned native stop");

@@ -439,9 +439,11 @@ operator calls `acquireRelay(signal)` only after those checks and the fresh
 usage baseline pass. Successful return transfers custody to the operator,
 which closes the returned lease on every exit, including validation
 refusal. If acquisition rejects, the caller remains responsible for
-cleaning up any partial acquisition. Supply `closeUnacquiredRelay()` so the
-operator can verify that cleanup before publishing a restore receipt. An
-unverified close produces a refusal receipt. The returned lease supplies
+cleaning up any partial acquisition. After an attempted acquisition that
+transfers no lease, `closeUnacquiredRelay()` must return `true` after verified
+cleanup. A missing, thrown, or non-confirming callback produces only a
+refusal receipt. A caller with preflight resources can also supply the
+callback to close them if acquisition never starts. The returned lease supplies
 `origin`, its scoped relay bearer,
 `confirmApply(signal)`, `readReceipt(signal)` and `close()`.
 `confirmApply` must independently read the actual scoped status and
