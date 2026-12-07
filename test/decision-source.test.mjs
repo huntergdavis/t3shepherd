@@ -475,7 +475,15 @@ test("typed frontend admits only the registered caller and returns host evidence
     return { status: response.status, body: await response.json() };
   };
   assert.equal((await send(callerToken)).status, 403);
-  handler = createGoModelBoundary({ ...options, modelTier: binding.frontend(hostPeer) });
+  const frontend = binding.frontend(hostPeer);
+  const receivedScopes = [];
+  handler = createGoModelBoundary({ ...options, modelTier: {
+    ...frontend,
+    invoke(id, input, deadline, assignmentId, scope) {
+      receivedScopes.push({ assignmentId, scope });
+      return frontend.invoke(id, input, deadline, assignmentId, scope);
+    },
+  } });
   assert.equal((await send(decisionToken)).status, 403);
   assert.equal((await send(deskToken)).status, 403);
   assert.equal(calls.length, 0);
@@ -570,6 +578,7 @@ test("typed frontend admits only the registered caller and returns host evidence
   assert.equal(cliAdvice.action, "tier.fast");
   assert.equal(cliAdvice.decisionId.assignmentId, assignment.assignmentId);
   assert.deepEqual(cliAdvice.decisionId.scope, scope);
+  assert.deepEqual(receivedScopes.at(-1), { assignmentId: assignment.assignmentId, scope });
   const callsAfterAdvice = calls.length;
   // A standalone typed client can use the conventional shim port.
   // Missing metadata guarantees this case never opens a socket there.
@@ -636,8 +645,12 @@ test("production typed arm expires, disarms and stays spent after an upstream fa
     calls++;
     throw new Error("synthetic unavailable");
   });
+  const scope = {
+    environmentId: "934455b2-2867-4221-8734-2365fb68eec4",
+    projectId: "e450c6c4-11ea-48d8-a11e-1aacf1bae809", workflow: "model-tier-advice/v1", rubric: "model_tier_advice_v1",
+  };
   const invoke = (binding, deadline) =>
-    binding.frontend({ call: binding.dispatch }).invoke("fixture-invocation", task, deadline, assignmentId);
+    binding.frontend({ call: binding.dispatch }).invoke("fixture-invocation", task, deadline, assignmentId, scope);
 
   const expired = arm();
   clock.mock.mockImplementation(() => 3000);

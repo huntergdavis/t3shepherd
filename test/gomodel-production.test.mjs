@@ -141,12 +141,25 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
       const origin = "http://127.0.0.1:" + typed.port;
       const input = { projectSlug: "t3shepherd", role: "writer", taskCategory: "fix",
         changedFileCount: 1, diffLines: 2, hasSecurityOrAuthTouch: false, priorHoldCount: 0 };
-      const call = (token, body = { input, assignmentId }) => requestLoopbackJson(origin + modelTierRoute, {
+      const scope = {
+        environmentId: "934455b2-2867-4221-8734-2365fb68eec4",
+        projectId: "e450c6c4-11ea-48d8-a11e-1aacf1bae809", workflow: "model-tier-advice/v1", rubric: "model_tier_advice_v1",
+      };
+      const call = (token, body = { input, assignmentId, scope }) => requestLoopbackJson(origin + modelTierRoute, {
         method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body,
       });
       assert.equal((await call(decision)).status, 403);
-      assert.equal((await call(callerToken, { input, assignmentId: "wrong-assignment" })).status, 502);
-      assert.equal((await call(callerToken, { input: {}, assignmentId })).status, 502);
+      assert.equal((await call(callerToken, { input, assignmentId: "wrong-assignment", scope })).status, 502);
+      assert.equal((await call(callerToken, { input: {}, assignmentId, scope })).status, 502);
+      assert.equal((await call(callerToken, { input, assignmentId })).status, 502);
+      for (const wrong of [
+        { ...scope, environmentId: "wrong-environment" },
+        { ...scope, projectId: "wrong-project" },
+        { ...scope, workflow: "wrong-workflow" },
+        { ...scope, rubric: "wrong-rubric" },
+      ]) {
+        assert.equal((await call(callerToken, { input, assignmentId, scope: wrong })).status, 502);
+      }
       assert.equal(requests.length, 1);
       const attempts = await Promise.all([call(callerToken), call(callerToken)]);
       assert.deepEqual(attempts.map(result => result.status).sort(), [200, 502]);
