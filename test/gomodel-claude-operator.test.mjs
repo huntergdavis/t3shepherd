@@ -14,7 +14,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { NativePiT3StartupError } from "../scripts/gomodel-pi-native-t3.mjs";
 import { submitDurableIntake } from "../scripts/gomodel-pi-durable-intake.mjs";
-import { runClaudeOperator } from "../scripts/gomodel-claude-operator.mjs";
+import { observeClaudeOpen, runClaudeOperator } from "../scripts/gomodel-claude-operator.mjs";
 import { closeListener, listener, loopback } from "../scripts/gomodel-claude-site-binding.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -361,6 +361,24 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
   }
   assert.ok(nativeStopped && gatewayStopped);
 }
+
+test("Claude relay refusal records only a fixed stage and numeric status", async () => {
+  const open = events => async (_method, _route, _input, _signal, observe) => {
+    for (const [event, value] of events) observe(event, value);
+    throw new Error("synthetic sensitive response");
+  };
+  for (const [events, expected] of [
+    [[["before_connection"], ["claude_dns"]], { policyStage: "relay DNS" }],
+    [[["http_status", 403], ["synthetic header", "discard"]], { policyStage: "relay HTTP status", httpStatus: 403 }],
+    [[["http_status", 200], ["claude_request_id", "discard"]], { policyStage: "relay response identity", httpStatus: 200 }],
+    [[["http_status", "403 synthetic"]], { policyStage: "relay HTTP status" }],
+  ]) {
+    const recorded = [];
+    await assert.rejects(observeClaudeOpen(open(events), {}, new AbortController().signal,
+      value => recorded.push(value)), /synthetic sensitive response/);
+    assert.deepEqual(recorded, [expected]);
+  }
+});
 
 test("Claude operator joins one scoped Messages turn and rollback restores exact bytes",
   { timeout: 15000 }, t => exerciseOperator(t, false));

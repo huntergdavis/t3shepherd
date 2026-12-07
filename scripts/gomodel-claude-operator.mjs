@@ -137,20 +137,26 @@ async function serviceHome(proc) {
   }
 }
 
-async function requireHostStopped({ lane, artifacts }) {
+async function requireHostStopped({ lane, artifacts }, observe = () => {}) {
   const underState = path => path === lane.base || inside(path, lane.cwd) || inside(path, join(lane.base, "userdata"));
+  observe("host process enumeration");
   for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
     const proc = "/proc/" + pid;
     try {
+      observe("host lane process cwd");
       const cwd = await readlink(proc + "/cwd");
       requireScope(!underState(cwd), "host lane process");
+      observe("host executable read");
       const executable = (await readlink(proc + "/exe")).replace(/ \(deleted\)$/, "");
       if (executable !== artifacts.t3 && !["t3", "t3code", "t3code-native"].includes(basename(executable))) continue;
+      observe("host T3 command read");
       const argv = (await readFile(proc + "/cmdline", "utf8")).split("\0");
       const index = argv.findIndex(arg => arg === "--base-dir" || arg.startsWith("--base-dir="));
+      observe("host T3 base lookup");
       const base = index >= 0
         ? (argv[index] === "--base-dir" ? argv[index + 1] : argv[index].slice("--base-dir=".length))
         : (argv.includes("serve") ? await serviceHome(proc) : undefined);
+      observe("host T3 base match");
       requireScope(!base || resolve(cwd, base) !== lane.base, "host T3 process");
     } catch (error) {
       if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
@@ -223,16 +229,22 @@ function permitsMessages(body, plan) {
 function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstream, fail }) {
   return listener(async (req, res) => {
     if (!tokenEquals(req.headers["x-api-key"], key)) return res.writeHead(403).end();
+    let policyStage = "worker request admission";
     try {
       lifetime.throwIfAborted();
       const turn = currentTurn();
       requireScope(turn && req.method === "POST" && messagePath(req.url) && !turn.admitted, "Messages request");
       turn.admitted = true;
+      policyStage = "worker request body";
       const body = await readBody(req);
+      policyStage = "worker request budget";
       requireScope(permitsMessages(body, plan), "Messages budget");
+      policyStage = "worker native run join";
       const run = await observe();
       requireScope(run, "admitted native run");
+      policyStage = "worker request headers";
       const headers = messageHeaders(req);
+      policyStage = "private relay open";
       const reply = await openUpstream("POST", req.url, {
         body, version: headers["anthropic-version"], beta: headers["anthropic-beta"],
       }, requestSignal(req, res, lifetime), turn.number);
@@ -245,10 +257,11 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
         },
       };
       res.writeHead(200, { "content-type": reply.type, "request-id": reply.requestId });
+      policyStage = "worker Messages stream";
       await pipeline(Readable.from(observeSse(bodyStream, wire, async () => {}, model)), res);
       return observe({ ...run, wire });
     } catch (error) {
-      fail(error);
+      fail(policyStage);
       throw error;
     }
   });
@@ -360,7 +373,7 @@ export async function runClaudeOperator(plan, {
   let closeIntake, activeTurn, readyTurn, pendingTurn;
   const ownsRun = run => queued && (!durable || run.userMessageId === activeTurn?.messageId);
   let materialized = false, startup = "not-spawned", startupStep, failure, joined;
-  let restoreStage = "admission fence";
+  let restoreStage = "admission fence", messagesStage;
   const key = randomBytes(32).toString("hex");
   const project = () => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, 5000);
   const dispatch = (type, fields) => native.rpc("orchestration.dispatchCommand", {
@@ -373,8 +386,11 @@ export async function runClaudeOperator(plan, {
     await fence();
     bridge = await openOAuthBridge({
       key, plan, lifetime, openUpstream, currentTurn: () => activeTurn,
-      fail: () => {
-        if (!durable || !lifetime.aborted) failure = "Messages transport or policy";
+      fail: stage => {
+        if (!durable || !lifetime.aborted) {
+          failure = "Messages transport or policy";
+          messagesStage = stage;
+        }
         cancel.abort();
       },
       async observe(result) {
@@ -551,15 +567,40 @@ export async function runClaudeOperator(plan, {
         try { await binding?.close(); } finally { await stopOwned(); }
       }
       restoreStage = "restore receipt";
-      await publish("restored", { baselineSha256: plan.baselineSha256, direct: plan.direct, ...(failure && { failure }) });
+      await publish("restored", { baselineSha256: plan.baselineSha256, direct: plan.direct, ...(failure && { failure }),
+        ...(messagesStage && { messagesStage }) });
     } catch {
       await publish("restore-refused", { failure: "strict stopped-state verification", restoreStage,
-        ...(failure && { operationStage: failure }), ...(startupStep && { nativeStartupStep: startupStep }) });
+        ...(failure && { operationStage: failure }), ...(messagesStage && { messagesStage }), ...(startupStep && { nativeStartupStep: startupStep }) });
       throw new Error("Claude operator restore refused");
     }
   }
   requireScope((durable || joined) && !failure, "accounting");
   return joined;
+}
+
+const claudeRelayStages = new Map([
+  ["before_connection", "relay request policy"],
+  ["claude_dns", "relay DNS"],
+  ["transport", "relay connection"],
+  ["tls_connected", "relay HTTP response"],
+  ["http_status", "relay HTTP status"],
+  ["claude_media", "relay response media"],
+  ["claude_request_id", "relay response identity"],
+  ["response_body", "relay response body"],
+]);
+
+export async function observeClaudeOpen(upstream, { method, route, input }, signal, record) {
+  let policyStage = "relay open", httpStatus;
+  try {
+    return await upstream(method, route, input, signal, (event, value) => {
+      if (claudeRelayStages.has(event)) policyStage = claudeRelayStages.get(event);
+      if (event === "http_status" && Number.isInteger(value) && value >= 100 && value <= 599) httpStatus = value;
+    });
+  } catch (error) {
+    if (!signal.aborted) await record({ policyStage, ...(httpStatus !== undefined && { httpStatus }) });
+    throw error;
+  }
 }
 
 async function cli([action, path, planSha, ...extra]) {
@@ -649,26 +690,45 @@ async function cli([action, path, planSha, ...extra]) {
     stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
   let opened = 0, stopping = false;
+  const diagnose = (name, value) => publishTerminalReceipt(join(work, name + ".json"),
+    JSON.stringify({ planSha256: planSha, ...value }) + "\n");
   const peer = createQualificationPeer(child, async (operation, { phase }) => {
     requireScope(operation === "host-stopped" && ["stage", "native", "restore"].includes(phase), "worker operation");
-    if (phase === "restore") await verifyArtifacts(plan, ["claude", "t3"]);
-    await requireHostStopped(plan);
-    return true;
+    let hostStage = "host direct artifact verification";
+    try {
+      if (phase === "restore") await verifyArtifacts(plan, ["claude", "t3"]);
+      await requireHostStopped(plan, stage => { hostStage = stage; });
+      return true;
+    } catch (error) {
+      await diagnose("host-" + phase + "-refused", { hostStage });
+      throw error;
+    }
   },
     async (operation, { method, route, input, turn }, signal) => {
-      if (durable) {
-        const canceled = await lstat(join(work, "cancel.json")).then(() => true, error => {
-          if (error.code !== "ENOENT") throw error;
-          return false;
-        });
-        requireScope(!canceled && Number.isSafeInteger(turn) && turn === opened + 1 &&
-          turn <= (plan.maxTurns ?? Number.MAX_SAFE_INTEGER), "durable OAuth admission");
+      let policyStage = "outer cancellation read";
+      try {
+        if (durable) {
+          const canceled = await lstat(join(work, "cancel.json")).then(() => true, error => {
+            if (error.code !== "ENOENT") throw error;
+            return false;
+          });
+          policyStage = "outer serial admission";
+          requireScope(!canceled && Number.isSafeInteger(turn) && turn === opened + 1 &&
+            turn <= (plan.maxTurns ?? Number.MAX_SAFE_INTEGER), "durable OAuth admission");
+        }
+        policyStage = "outer request admission";
+        requireScope(operation === "messages" && method === "POST" && messagePath(route) &&
+          (durable || (Date.now() < Date.parse(plan.expires) && !opened)) && !stopping && !signal.aborted,
+        "outer OAuth admission");
+        policyStage = "outer request budget";
+        requireScope(permitsMessages(input?.body, plan), "outer OAuth budget");
+      } catch (error) {
+        if (!signal.aborted) await diagnose("messages-refused", { policyStage });
+        throw error;
       }
-      requireScope(operation === "messages" && method === "POST" && messagePath(route) &&
-        (durable || (Date.now() < Date.parse(plan.expires) && !opened)) &&
-        !stopping && !signal.aborted && permitsMessages(input?.body, plan), "outer OAuth admission");
       opened++;
-      return upstream(method, route, input, signal);
+      return observeClaudeOpen(upstream, { method, route, input }, signal,
+        record => diagnose("messages-refused", record));
     });
   const stop = () => {
     stopping = true;
