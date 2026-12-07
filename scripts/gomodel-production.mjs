@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { createGoModelBoundary, decisionsRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute, modelTierHostOperation, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
 import { GOMODEL_URL, normalizeSlug, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 import { createSystemOneEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { bootstrapDecisionKeys } from "./gomodel-bootstrap-keys.mjs";
@@ -123,6 +123,7 @@ async function runWorker(state, binary, project) {
   execFileSync("/usr/bin/ip", ["link", "set", "lo", "up"], { stdio: "ignore" });
   let keys, smoke;
   const peer = createQualificationPeer(process, async (operation, input) => {
+    if (keys && operation === modelTierHostOperation) return peer.call(operation, input);
     if (keys && operation === "smoke-decide" && !smoke) {
       // The observer exists only for the isolated, one-shot operator request.
       smoke = { adapterPhase: null, adapterStatus: null, nativePhase: "no_headers", nativeStatus: null };
@@ -199,7 +200,7 @@ async function runWorker(state, binary, project) {
   process.send({ type: "ready" });
 }
 
-export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {}, smokeOutcome }) {
+export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {}, smokeOutcome, modelTierHost }) {
   const root = await realpath(state);
   const stateInfo = await stat(root);
   if (!stateInfo.isDirectory() || stateInfo.uid !== process.getuid() || (stateInfo.mode & 0o7777) !== 0o700) throw failure();
@@ -238,6 +239,7 @@ export async function startProduction({ binary, state, credentials, port = publi
     const ready = once(privateWorker, "message", { signal: AbortSignal.timeout(45_000) });
     privateWorker.stdin.end(Buffer.from(credentials.master));
     const peer = createQualificationPeer(privateWorker, async (operation, body) => {
+      if (handler && modelTierHost && operation === modelTierHostOperation) return modelTierHost.dispatch(operation, body);
       if (!handler || operation !== "system-one" || !acceptsSystemOne(body)) return { status: 403, body: null };
       const result = await upstream("POST", systemOneRoute, body, AbortSignal.timeout(30_000));
       return { status: 200, body: await readFixtureJson(result.body) };
@@ -246,6 +248,7 @@ export async function startProduction({ binary, state, credentials, port = publi
     handler = createGoModelBoundary({
       attribution: { project: credentials.project }, deskProject: credentials.project, deskToken: credentials.desk,
       readUsage: days => peer.call("usage", days, days === undefined ? undefined : usageDeadlineMs),
+      modelTier: modelTierHost?.frontend(peer),
       decision: { token: credentials.decision,
         invoke: async input => {
           const result = await peer.call(smokeOutcome ? "smoke-decide" : "decide", input);
