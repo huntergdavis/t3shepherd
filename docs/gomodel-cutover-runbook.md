@@ -487,6 +487,17 @@ directory and its markers even after failure.
 /usr/bin/node scripts/gomodel-pi-operator.mjs rollback ROOT
 ```
 
+The approved plan enrolls one native environment, one thread, and the one
+`pilot-pi` instance in the private base. A fresh `apply` selects GoModel by
+default for that scope. To choose direct before spawn, run
+`T3SHEPHERD_BYPASS_GOMODEL=1 /usr/bin/node scripts/gomodel-pi-operator.mjs apply ROOT`
+with a fresh approved root. The supervisor starts stock T3 with the saved
+settings, profile and thread model, writes `run/bypassed.json`, and waits for
+rollback or expiry. It dispatches no smoke or ordinary work and opens no
+GoModel ingress or provider credential. For an already claimed routed root,
+use `rollback ROOT`; keep that root and its receipts. Stock T3 has no
+instance-level interpretation of this environment flag on its own.
+
 Run apply under operator supervision. The second command runs separately
 and addresses only the supervisor owning this root. It requests rollback
 and waits for `run/restored.json` or `run/restore-refused.json`. The request

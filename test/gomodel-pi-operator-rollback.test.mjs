@@ -66,6 +66,23 @@ process.once("SIGTERM", () => process.exit(9));
     run: options => apply(root, plan, signal.signal, async () => async () => assert.fail("no egress"), options) };
 }
 
+test("pre-spawn bypass selects the direct launch before opening egress and restores exact bytes on startup failure", async t => {
+  const f = await fixture(t);
+  await assert.rejects(f.run({
+    launchEnv: { T3SHEPHERD_BYPASS_GOMODEL: "1", T3SHEPHERD_PI_SHIM_TOKEN: "inherited-fixture-token" },
+    startGateway() { assert.fail("bypass started the gateway"); },
+    async startT3({ env }) {
+      assert.deepEqual(await readFile(f.settings), f.plan.baselineBytes);
+      assert.equal(env.PI_CODING_AGENT_DIR, join(f.root, "direct-profile"));
+      assert.equal(Object.hasOwn(env, "T3SHEPHERD_PI_SHIM_TOKEN"), false);
+      assert.equal(Object.hasOwn(env, "T3SHEPHERD_PI_CHILD_CONFIG"), false);
+      throw new NativePiT3StartupError("fixture stopped before spawn", "not-spawned");
+    },
+  }), /native launch/);
+  assert.deepEqual(await readFile(f.settings), f.plan.baselineBytes);
+  assert.equal((await readAcknowledgement(join(f.root, "run/restored.json"))).directModel, f.plan.direct.model);
+});
+
 test("failed apply recovers the exact baseline after the owned gateway already exited", async t => {
   const f = await fixture(t);
   let gateway;
