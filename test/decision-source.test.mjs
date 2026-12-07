@@ -5,12 +5,16 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer, request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
 import test from "node:test";
 import {
   createFixtureModelTierProofClient, createModelTierAdviceWorkflow, createModelTierProofRelay,
   createSyntheticTypedDecisionWorkflow, startFixtureModelTierProofTransport,
+  createModelTierHostBinding,
 } from "../lib/decision-source.mjs";
+import { createGoModelBoundary, modelTierHostOperation, modelTierRoute } from "../lib/gomodel-boundary.mjs";
+import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 
 const answer = {
@@ -422,4 +426,74 @@ test("proof client rejects mismatched and oversized replies even from its TLS pe
     assert.equal(result.advice, defaultAdvice);
     assert.equal(result.proof, null);
   }
+});
+
+test("typed frontend admits only the registered caller and returns host evidence for one IPC invocation", async t => {
+  const { config, calls } = await fixture(t, ({ state }) => {
+    const { priorHoldCount } = JSON.parse(state);
+    if (priorHoldCount === 1) return tierBody({ ...tierAnswer, probabilities: { fast: 0.8, standard: 0.2 } });
+    if (priorHoldCount === 2) {
+      const { confidence, ...missing } = tierAnswer;
+      return tierBody(missing);
+    }
+    return tierBody(tierAnswer);
+  });
+  const [callerToken, decisionToken, deskToken] = Array.from({ length: 3 }, () => randomBytes(24).toString("base64url"));
+  const binding = createModelTierHostBinding({ ...project, ...config, callerToken });
+  const host = new EventEmitter(), worker = new EventEmitter();
+  for (const [source, target] of [[host, worker], [worker, host]]) {
+    source.connected = true;
+    source.send = message => queueMicrotask(() => target.emit("message", structuredClone(message)));
+  }
+  const hostPeer = createQualificationPeer(host, binding.dispatch);
+  const invocations = [];
+  const workerPeer = createQualificationPeer(worker, async (operation, invocationId) => {
+    assert.equal(operation, modelTierHostOperation);
+    assert.match(invocationId, /^[a-f0-9-]{36}$/);
+    invocations.push(invocationId);
+    const result = await workerPeer.call(operation, invocationId);
+    assert.deepEqual(await workerPeer.call(operation, invocationId), { status: 403 });
+    return result;
+  });
+  const options = {
+    deskToken, deskProject: project.projectSlug, attribution: { project: project.projectSlug },
+    readUsage: () => assert.fail("Unexpected Desk request"),
+    decision: { token: decisionToken, invoke: () => assert.fail("Unexpected stock Decisions request") },
+  };
+  let handler = createGoModelBoundary(options);
+  const server = createHttpServer((req, res) => void handler(req, res));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = "http://127.0.0.1:" + server.address().port + modelTierRoute;
+  const send = async (token, input = task) => {
+    const response = await fetch(url, {
+      method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      body: JSON.stringify({ input }),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  assert.equal((await send(callerToken)).status, 403);
+  handler = createGoModelBoundary({ ...options, modelTier: binding.frontend(hostPeer) });
+  assert.equal((await send(decisionToken)).status, 403);
+  assert.equal((await send(deskToken)).status, 403);
+  assert.equal(calls.length, 0);
+
+  const { status, body: evidence } = await send(callerToken);
+  assert.equal(status, 200);
+  assert.deepEqual(evidence, {
+    invocationId: invocations[0], scope: {
+      environmentId: project.environmentId, projectId: project.projectId, workflow: "model-tier-advice/v1",
+    },
+    rubric: "model_tier_advice_v1", source: "opencode-decisions/gpt-6-luna-decision",
+    choice: "fast", confidence: tierAnswer.confidence, probabilities: tierAnswer.probabilities,
+  });
+  for (const priorHoldCount of [1, 2]) {
+    assert.deepEqual(await send(callerToken, { ...task, priorHoldCount }), {
+      status: 502, body: { error: "decision unavailable" },
+    });
+  }
+  assert.equal(new Set(invocations).size, 3);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(call => call.authenticated));
 });
