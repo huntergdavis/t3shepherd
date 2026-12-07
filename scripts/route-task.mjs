@@ -4,6 +4,8 @@ import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { createModelTierDecisionClient } from "../lib/decision-transport.mjs";
+import { readFixtureJson } from "./gomodel-qualification-runtime.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 import { encodeModelTierInput } from "../lib/decision-source.mjs";
 import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
@@ -101,9 +103,32 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
   });
 }
 
-// Preserve the existing offline path-based CLI. The structured adapter above
-// is an explicit Coordinator call and does not derive metadata from argv.
+async function runCli(args, env) {
+  const [operation] = args;
+  if (operation !== "--advise" && operation !== "--disposition") {
+    const recommend = createModelTierRouter();
+    return recommend(args);
+  }
+  if (args.length !== 1) throw new Error("Structured mode reads one record from stdin");
+
+  const { DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: environmentId, MODEL_TIER_PROJECT_ID: projectId,
+    MODEL_TIER_ORIGIN: origin, MODEL_TIER_INGRESS_FILE: ingressFile } = env;
+  const requestEvidence = operation === "--advise" && (origin !== undefined || ingressFile !== undefined)
+    ? createModelTierDecisionClient({ origin, ingressFile })
+    : () => undefined;
+  const advisor = createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence });
+  const record = await readFixtureJson(process.stdin, 16_384, { fatalUtf8: true });
+  if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("Expected a record");
+
+  if (operation === "--advise") return advisor.advise(record);
+  return { recorded: advisor.recordDisposition(record) };
+}
+
 if (process.argv[1] && await realpath(process.argv[1]).catch(() => "") === fileURLToPath(import.meta.url)) {
-  const recommend = createModelTierRouter();
-  console.log(JSON.stringify(await recommend(process.argv.slice(2))));
+  try {
+    console.log(JSON.stringify(await runCli(process.argv.slice(2), process.env)));
+  } catch {
+    console.error("route-task: invalid input or operator configuration");
+    process.exitCode = 1;
+  }
 }

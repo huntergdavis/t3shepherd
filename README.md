@@ -27,6 +27,14 @@ Open `http://127.0.0.1:3774/desk/`. Pair using a short-lived code from the same 
 | `T3_CODEX_SESSIONS`, `T3_CLAUDE_PROJECTS`, `T3_PI_SESSIONS` | Optional native transcript roots for their respective providers |
 | `T3_OPENCODE_DB` | OpenCode source database opened read-only, defaults to `~/.local/share/opencode/opencode.db` |
 
+### Manual model-tier advice
+
+The registered Coordinator can run `node scripts/route-task.mjs --advise` with one JSON assignment on standard input. Set `DESK_DATA` to the private Desk root and set `MODEL_TIER_ENVIRONMENT_ID` and `MODEL_TIER_PROJECT_ID` to the registered scope. For typed advice, set `MODEL_TIER_ORIGIN` to the assigned frontend's explicit IPv4 loopback origin and `MODEL_TIER_INGRESS_FILE` to the absolute path of its private typed caller token file. With both transport settings absent, the command uses local fallback.
+
+The assignment contains `assignmentId`, `scope` (the registered environment and project IDs, workflow `model-tier-advice/v1`, and rubric `model_tier_advice_v1`), and optional bounded task `metadata`. Keep the returned `decisionId` intact. To record the first verified outcome, run `node scripts/route-task.mjs --disposition` with a JSON record containing the same assignment ID and scope, the returned decision ID, `verified: true`, the `outcome` and `actualTier`, and native `taskId`, `threadId`, and `runId` under `native`. `outcome` is `success`, `failure`, or `refused`. Use `fast`, `standard`, or `deep` for the actual tier and omit it for a refusal. The disposition command returns `recorded` and uses no transport.
+
+The Coordinator supplies the verified disposition. These commands provide advice and record outcomes without dispatching work. Invoking `route-task.mjs` with repository-relative paths still uses the path-based advisor.
+
 ### OpenCode Go allowance
 
 ```sh
