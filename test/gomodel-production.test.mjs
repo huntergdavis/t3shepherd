@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Readable } from "node:stream";
+import { createInterface } from "node:readline";
 import { readFixtureJson, requestLoopbackJson } from "../scripts/gomodel-qualification-runtime.mjs";
 import { modelTierRoute } from "../lib/gomodel-boundary.mjs";
 import { createFixtureEgress, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
@@ -49,7 +50,7 @@ test("bounded JSON reader counts UTF-8 bytes and accepts text and byte chunks", 
 });
 
 test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped usage",
-  { skip: !binary, timeout: 60_000 }, async t => {
+  { skip: !binary, timeout: 65_000 }, async t => {
     const state = await scratch(t);
     const tls = await scratch(t);
     const certPath = join(tls, "cert"), keyPath = join(tls, "key");
@@ -136,9 +137,43 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
     const arm = { assignmentId, callerToken, expiresAt: Date.now() + 60_000 };
     await assert.rejects(bootstrap("t3shepherd", { ...arm, callerToken: provider }));
     await assert.rejects(bootstrap("t3shepherd", { ...arm, expiresAt: Date.now() - 1 }));
-    const typed = await bootstrap("t3shepherd", arm);
+    const oneShotState = await mkdtemp(join(tmpdir(), "once-"));
+    t.after(() => rm(oneShotState, { recursive: true, force: true }));
+    const privateInput = await scratch(t);
+    const callerIngressFile = join(privateInput, "typed-ingress");
+    const fixtureCredentials = { permit: "enable-jev-decisions-v1", project: "t3shepherd", "jev-provider": provider,
+      "gateway-master": master, "decision-ingress": decision, "desk-ingress": desk, "typed-ingress": callerToken };
+    for (const [name, value] of Object.entries(fixtureCredentials)) {
+      await writeFile(join(privateInput, name), value + "\n", { mode: 0o600 });
+    }
+    const planPath = join(privateInput, "plan");
+    await writeFile(planPath, JSON.stringify({
+      state: oneShotState, credentialDirectory: privateInput, callerIngressFile, assignmentId, expiresAt: Date.now() + 60_000,
+    }), { mode: 0o600 });
+    const launcher = new URL("../scripts/gomodel-model-tier-once.mjs", import.meta.url);
+    const production = new URL("../scripts/gomodel-production.mjs", import.meta.url);
+    const relay = new URL("../lib/gomodel-egress-relay.mjs", import.meta.url);
+    const launch = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { runModelTierOnce } from ${JSON.stringify(launcher.href)};
+      import { startProduction } from ${JSON.stringify(production.href)};
+      import { createFixtureEgress } from ${JSON.stringify(relay.href)};
+      import { readFileSync } from "node:fs";
+      await runModelTierOnce(["--apply", process.argv[1]], {
+        start: config => startProduction({ ...config, binary: process.argv[2] }),
+        makeUpstream: credential => createFixtureEgress({
+          credential, systemOne: true, port: Number(process.argv[3]), ca: readFileSync(process.argv[4]),
+        }),
+      });
+    `, planPath, binary, String(server.address().port), certPath], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const launcherExited = once(launch, "exit");
+    const lines = createInterface({ input: launch.stdout })[Symbol.asyncIterator]();
     try {
-      const origin = "http://127.0.0.1:" + typed.port;
+      const ready = JSON.parse((await lines.next()).value);
+      assert.equal(ready.status, "ready");
+      assert.equal(ready.assignmentId, assignmentId);
+      const { origin } = ready;
       const input = { projectSlug: "t3shepherd", role: "writer", taskCategory: "fix",
         changedFileCount: 1, diffLines: 2, hasSecurityOrAuthTouch: false, priorHoldCount: 0 };
       const scope = {
@@ -179,8 +214,24 @@ test("pinned private gateway handles actual HTTPS relay JSON and keeps scoped us
       assert.deepEqual(JSON.parse(typedRequest.body.state), input);
       assert.equal(typedRequest.body.questions.tier.type, "choice");
       assert.deepEqual(Object.keys(typedRequest.body.questions.tier.criteria), ["fast", "standard", "deep"]);
+      const disarm = spawn(process.execPath, [fileURLToPath(launcher), "--disarm", oneShotState], {
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      const [receipt, [status]] = await Promise.all([readFixtureJson(disarm.stdout), once(disarm, "exit")]);
+      assert.equal(status, 0);
+      assert.deepEqual(receipt, { status: "stopped", teardown: "confirmed" });
+      assert.deepEqual(await launcherExited, [0, null]);
+      await assert.rejects(requestLoopbackJson(origin + "/usage"));
+      assert.ok((await readdir(oneShotState)).includes("one-shot-consumed"));
+      assert.ok(!(await readdir(oneShotState)).includes("stop.sock"));
+      const reapply = spawn(process.execPath, [fileURLToPath(launcher), "--apply", planPath], { stdio: "ignore" });
+      assert.deepEqual(await once(reapply, "exit"), [1, null]);
+      assert.equal(requests.length, 2);
     } finally {
-      assert.equal(await typed.stop(), true);
+      if (launch.exitCode === null && launch.signalCode === null) {
+        launch.kill("SIGTERM");
+        await launcherExited;
+      }
     }
   });
 
@@ -225,6 +276,7 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
     const relay = `
       import { appendFile } from "node:fs/promises";
       import { Readable } from "node:stream";
+import { createInterface } from "node:readline";
       export const systemOneRoute = "/v1/systemone";
       export const systemOneUpstreamPath = "/zen/go/v1/systemone";
       export function createSystemOneEgress(credential) {
