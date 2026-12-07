@@ -566,6 +566,72 @@ custody for the fixed destination and model, and the exact isolated operator
 approval. This command has no credential reader, provider client or fallback
 to either one-use canary.
 
+#### Durable isolated Codex enrollment
+
+Use a fresh private base with the same single-project, single-thread direct
+baseline and artifact pins as the one-turn command. Set the plan purpose
+to `codex-durable-enrollment` and omit `prompt`. Retain the exact loopback
+origin, lane, role, epoch and per-turn budget. The canonical UTC window
+limits activation. Once applied within that window, the enrollment can
+continue until stopped, its supervisor or account child exits, or a turn
+fails. Start requires a new base and account claim after a stopped enrollment.
+
+The VP prepares a distinct canonical mode-0700 account directory outside
+the base. Set `plan.custody` to `{root,identity,accountSha256}`, with the
+absolute directory, its device and inode, and the SHA-256 of the approved
+ChatGPT account ID. The account owner supplies `auth.json` there as a
+single-link mode-0600 Codex OAuth snapshot containing
+`tokens.access_token`. The producer checks account and expiry when it
+applies and again before each egress. The account owner can atomically
+replace the snapshot for the same account before expiry. The launcher
+performs no OAuth login or refresh.
+
+Inspect the exact target using `target BASE PLAN_SHA256` on the script
+below. The operator and account owner authorize that target and the
+accepted release. Place their decision in the account directory as
+single-link mode-0600 `approval.json` containing `{decision:"approved",target}`.
+The producer checks this record and takes an exclusive claim before
+accepting an apply. The launched account child and operator use inherited
+IPC. Stock T3 and Codex app-server receive only the private loopback
+ingress. Directory permissions and this launch arrangement rely on shared
+UID operator custody.
+
+Run from the reviewed checkout with a private sibling TMPDIR. Supply
+`request_json` as a mode-0600 file containing `{"text":"..."}` and use the
+ordinal in `BASE/codex-operator/ordinary-ready.json`. Each ordinal accepts
+one manual request while the supervisor is live. Start dispatches no work.
+
+```sh
+unit="t3shepherd-codex-durable-$plan_sha256"
+script="$checkout/scripts/gomodel-codex-durable.mjs"
+systemd-run --user --unit="$unit" --collect --property=KillMode=mixed \
+  --property=TimeoutStopSec=240s --working-directory="$checkout" \
+  /usr/bin/env -i PATH=/usr/bin:/bin TMPDIR="$private_tmp" /usr/bin/node \
+  "$script" start "$base" "$plan_sha256"
+/usr/bin/node "$script" turn "$base" "$plan_sha256" "$turn" "$request_json"
+systemctl --user stop "$unit.service"
+```
+
+The first manual turn starts a fresh native context. Later turns continue
+it. Each admits one bounded streamed Responses request to the fixed
+ChatGPT Codex endpoint, with no retry. Native work that needs another
+upstream request in the same turn fails closed. The dedicated relay joins
+its scoped SQLite row and the account child's persisted Responses usage by
+request and completion IDs before acknowledging accounting for the native
+run. Read `codex-operator/accounting.json` for turn 1 and
+`accounting-N.json` thereafter. This uses the same project and role
+attribution as the shared route and records usage in dedicated files.
+Validate the actual approved client's Responses envelope and per-turn
+budget in the first authorized ordinary turn.
+
+Stop fences ingress and verifies the account's
+`codex-durable-account/revoked.json` before the operator restores the pinned
+direct settings and publishes `codex-operator/restored.json`. Retain the
+receipts and claims. If either process exits without a positive restore,
+keep the private base stopped and reconcile its saved baseline and
+revocation proof before reuse. The spent fixed-body canary approval cannot
+authorize this enrollment.
+
 ### Dedicated Pilot Pi operator command
 
 `scripts/gomodel-pi-operator.mjs` owns a separate native T3 base, one

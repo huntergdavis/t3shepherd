@@ -17,6 +17,23 @@ function requireScope(ok) {
   if (!ok) throw refused();
 }
 
+export function isCodexRelayBudget({ uploadBytes, outputTokens, totalTokens } = {}) {
+  return [uploadBytes, outputTokens, totalTokens].every(n => Number.isSafeInteger(n) && n > 0) &&
+    uploadBytes <= 1024 * 1024 && outputTokens <= 512 && outputTokens <= totalTokens && totalTokens <= 65536;
+}
+
+export function boundCodexResponses(body, budget, durable) {
+  requireScope(body?.model === codexCanary.model && body.stream === true && body.store !== true);
+  if (durable) requireScope(!Object.hasOwn(body, "previous_response_id") && !Object.hasOwn(body, "conversation"));
+  const output = body.max_output_tokens ?? budget.outputTokens;
+  requireScope(Number.isSafeInteger(output) && output > 0 && output <= budget.outputTokens);
+  const payload = { ...body, store: false, max_output_tokens: output };
+  const bytes = Buffer.byteLength(JSON.stringify(payload));
+  // Reserve encoded input bytes conservatively, then check actual usage at EOF.
+  requireScope(bytes + output <= budget.totalTokens && (!durable || bytes <= budget.uploadBytes));
+  return payload;
+}
+
 export async function waitForRelayOperation(operation, signal) {
   signal.throwIfAborted();
   const canceled = Promise.withResolvers();
@@ -61,7 +78,7 @@ async function readBody(req, signal, limit) {
 // The caller owns this inert resource until acquireRelay returns successfully.
 // The only upstream is the injected offline function. No protected input or
 // provider destination is accepted by this adapter.
-export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, readApplied, openFixtureStream }) {
+export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, readApplied, openFixtureStream, durable = false }) {
   requireScope(base === await realpath(base) &&
     typeof readApplied === "function" && typeof openFixtureStream === "function");
   let port = 0;
@@ -74,7 +91,8 @@ export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, 
   const privateBase = await openAcknowledgementDirectory(base);
   const databaseFile = join(`/proc/self/fd/${privateBase.fd}`, "relay-usage.sqlite");
   const shutdown = new AbortController();
-  let db, server, closing, active, token, receipt, pending, admitted = false;
+  let db, server, closing, active, token, pending;
+  let turn = durable ? undefined : { number: 1 };
 
   function close() {
     return closing ??= (async () => {
@@ -121,36 +139,35 @@ export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, 
       return actual?.length === 1 && actual[0] === value;
     }) || req.headersDistinct["content-type"]?.length !== 1 ||
         req.headers["content-type"]?.split(";")[0] !== "application/json") return res.writeHead(403).end();
-    if (admitted) return res.writeHead(409).end();
+    const reservation = turn;
+    if (!reservation || reservation.admitted) return res.writeHead(409).end();
 
     const disconnected = new AbortController();
     res.once("close", () => { if (!res.writableFinished) disconnected.abort(); });
-    const signal = AbortSignal.any([lease.lifetime, disconnected.signal, AbortSignal.timeout(30_000)]);
+    const signal = AbortSignal.any([lease.lifetime, disconnected.signal, AbortSignal.timeout(30_000),
+      ...(reservation.signal ? [reservation.signal] : []),
+    ]);
     const { budget, epoch, scope, model } = lease.expected;
     const body = await readBody(req, AbortSignal.any([signal, AbortSignal.timeout(5000)]), budget.uploadBytes);
-    requireScope(body?.model === model && body.stream === true && body.store !== true);
-    const output = body.max_output_tokens ?? budget.outputTokens;
-    requireScope(Number.isSafeInteger(output) && output > 0 && output <= budget.outputTokens);
-    const payload = { ...body, store: false, max_output_tokens: output };
-    // For this fixture transport we reserve the encoded input bytes as a
-    // conservative input allowance. Actual accounting is checked before EOF.
-    requireScope(Buffer.byteLength(JSON.stringify(payload)) + output <= budget.totalTokens);
+    const payload = boundCodexResponses(body, budget, durable);
     await confirmApply(signal);
     signal.throwIfAborted();
-    if (admitted) return res.writeHead(409).end();
-    admitted = true;
+    if (turn !== reservation || reservation.admitted) return res.writeHead(409).end();
+    reservation.admitted = true;
     const job = Promise.withResolvers();
     pending = job.promise;
     try {
-      const requestId = randomUUID();
-      const upstream = await waitForRelayOperation(() => openFixtureStream(payload, signal, requestId), signal);
+      const requestId = durable ? reservation.number + "-" + randomUUID() : randomUUID();
+      const upstream = await waitForRelayOperation(() => durable
+        ? openFixtureStream(payload, signal, requestId, reservation.number)
+        : openFixtureStream(payload, signal, requestId), signal);
       signal.throwIfAborted();
       const observed = { firstDeltaMs: null, doneEvents: 0 };
       let responseId;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
       await pipeline(observeCanaryStream(fixtureBytes(upstream, signal), observed, performance.now(), (id, usage) => {
         requireScope(typeof id === "string" && id.length > 0 && id.length <= 256 &&
-          usage.output_tokens <= output && usage.total_tokens <= budget.totalTokens);
+          usage.output_tokens <= payload.max_output_tokens && usage.total_tokens <= budget.totalTokens);
         responseId = id;
       }), res, { signal });
       signal.throwIfAborted();
@@ -159,7 +176,9 @@ export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, 
       const tokens = [input_tokens, output_tokens, total_tokens];
       db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(requestId, responseId, codexCanary.route, codexCanary.provider, model, scope, ...tokens);
-      receipt = { epoch, requestId, responseId, tokens, attempts: 1, retries: 0, cleanEof: true, firstDelta: true };
+      reservation.receipt = { epoch, requestId, responseId, tokens, attempts: 1, retries: 0, cleanEof: true, firstDelta: true,
+        ...(durable && { turn: reservation.number }),
+      };
     } finally { job.resolve(); }
   }
 
@@ -169,6 +188,7 @@ export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, 
     db.exec(`CREATE TABLE usage (request_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, endpoint TEXT NOT NULL,
       provider_name TEXT NOT NULL, model TEXT NOT NULL, user_path TEXT NOT NULL, input_tokens INTEGER NOT NULL,
       output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL)`);
+    if (durable) db.exec("CREATE UNIQUE INDEX unique_response ON usage(provider_id)");
     server = createServer({ headersTimeout: 5000, requestTimeout: 8000 }, (req, res) => {
       void respond(req, res).catch(() => {
         if (!res.headersSent && !res.destroyed) res.writeHead(403).end();
@@ -195,12 +215,12 @@ export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, 
       const headers = buildAttributionHeaders({ project: plan.lane.project, role: plan.lane.role, provider: "codex" });
       const expected = { planSha256, origin, epoch: plan.window.epoch, scope: headers["X-GoModel-User-Path"],
         model: codexCanary.model, maxRequests: 1, budget: plan.budget };
-      const { uploadBytes, outputTokens, totalTokens } = plan.budget;
       requireScope(typeof expected.epoch === "string" && expected.epoch.length > 0 &&
-        typeof expected.scope === "string" && [uploadBytes, outputTokens, totalTokens].every(n => Number.isSafeInteger(n) && n > 0) &&
-        uploadBytes <= 1024 * 1024 && outputTokens <= 512 && outputTokens <= totalTokens && totalTokens <= 65536);
-      const window = stageWindow(plan.window, Date.now, signal);
-      const lifetime = AbortSignal.any([shutdown.signal, window.lifetime()]);
+        typeof expected.scope === "string" && isCodexRelayBudget(plan.budget));
+      const activation = stageWindow(plan.window, Date.now, signal);
+      activation.check();
+      const window = durable ? { start: activation.start, check() { signal?.throwIfAborted(); return Date.now(); } } : activation;
+      const lifetime = AbortSignal.any([shutdown.signal, ...(durable ? (signal ? [signal] : []) : [activation.lifetime()])]);
       claimed = true;
       active = { expected, headers, window, lifetime };
       try {
@@ -208,9 +228,15 @@ export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, 
         token = randomBytes(32).toString("hex");
         return {
           origin, token, confirmApply,
+          ...(durable && { startTurn(number, turnSignal) {
+            lifetime.throwIfAborted();
+            turnSignal.throwIfAborted();
+            requireScope(active && number === (turn?.number ?? 0) + 1 && (!turn || turn.receipt));
+            turn = { number, signal: turnSignal };
+          } }),
           readReceipt(activeSignal) {
             activeSignal?.throwIfAborted();
-            return !closing && structuredClone(receipt);
+            return !closing && structuredClone(turn?.receipt);
           },
           close,
         };

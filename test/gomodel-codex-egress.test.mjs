@@ -124,6 +124,40 @@ test("Codex fixture relay pins its TLS destination, sends the bearer-bound accou
   });
 });
 
+test("durable Codex egress requires complete HTTPS EOF and rejects data after DONE", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-durable-egress-"));
+  await qualifyThenRemoveScratch(dir, async () => {
+    const tls = await certificate(dir, hostname);
+    const credential = bearer(relayAccount);
+    const completed = sse("response.completed", { response: { id: "ordinary", status: "completed" } });
+    const done = "data: [DONE]\n\n";
+    const server = await listen(tls, async (req, res) => {
+      assert.ok(upstreamHeadersMatch(req, credential));
+      const { input } = await readFixtureJson(req);
+      if (input === "truncated") {
+        res.writeHead(200, { "content-type": "text/event-stream", "content-length": 8192 }).end(completed);
+      } else {
+        res.writeHead(200, { "content-type": "text/event-stream" }).end(
+          input === "trailing" ? completed + done + ": late\n\n" : completed);
+      }
+    });
+    try {
+      const relay = createFixtureCodexEgress({ port: server.address().port, credential, ca: tls.cert, cleanEof: true });
+      const read = async input => {
+        const response = await relay("POST", wirePath, { body: { model, input, stream: true, store: false } });
+        try {
+          let data = "";
+          for await (const part of response.body) data += part;
+          return data;
+        } finally { await response.closed; }
+      };
+      assert.match(await read("ordinary"), /response\.completed/);
+      await assert.rejects(() => read("trailing"), /unavailable/);
+      await assert.rejects(() => read("truncated"), /unavailable/);
+    } finally { await close(server); }
+  });
+});
+
 test("Codex relay emits only canonical SSE and rejects ambiguous input before publishing a frame", async t => {
   const dir = await mkdtemp(join(tmpdir(), "codex-sse-"));
   await qualifyThenRemoveScratch(dir, async () => {

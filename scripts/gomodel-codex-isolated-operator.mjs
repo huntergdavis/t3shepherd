@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { openAcknowledgementDirectory, readPrivateJson } from "../lib/gomodel-codex-operator.mjs";
 import { normalizeSlug } from "../lib/gomodel-contract.mjs";
 import { directoryAnchor, fileIdentity, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
-import { openCodexCustody, prepareCustodiedCodexRelay } from "./gomodel-codex-custody.mjs";
+import { codexDurablePurpose, openCodexCustody, prepareCustodiedCodexRelay } from "./gomodel-codex-custody.mjs";
 import { runPrivateCodexOperator } from "./gomodel-codex-private-operator.mjs";
 
 const sha256 = text => createHash("sha256").update(text).digest("hex");
@@ -27,16 +27,14 @@ function requireIsolatedLane(lane) {
   } finally { db.close(); }
 }
 
-export async function applyIsolatedCodex(base, planSha256, {
-  signal, custody, startNative, verifyChild, verifyGroupExited,
-} = {}) {
+export async function readIsolatedCodexPlan(base, planSha256, purpose = "codex-isolated-operator") {
   requirePlan(isAbsolute(base) && base === await realpath(base) && /^[a-f0-9]{64}$/u.test(planSha256));
   const directory = await openAcknowledgementDirectory(base);
   let plan;
   try {
     plan = await readPrivateJson(join(directoryAnchor(directory), "plan.json"), 128 * 1024);
     const lane = plan?.lane;
-    requirePlan(plan?.version === 1 && plan.purpose === "codex-isolated-operator" &&
+    requirePlan(plan?.version === 1 && plan.purpose === purpose &&
       plan.host === hostname() && plan.uid === process.getuid() &&
       plan.baseIdentity === fileIdentity(await directory.stat({ bigint: true })) &&
       sha256(JSON.stringify(plan)) === planSha256 && lane?.base === base &&
@@ -44,6 +42,14 @@ export async function applyIsolatedCodex(base, planSha256, {
       normalizeSlug(lane.role) === lane.role && !["shared", "unassigned"].includes(lane.role) &&
       identity(lane.environmentId) && identity(lane.threadId) && identity(plan.window?.epoch));
   } finally { await directory.close(); }
+  return plan;
+}
+
+export async function applyIsolatedCodex(base, planSha256, {
+  signal, custody, startNative, verifyChild, verifyGroupExited, durable = false,
+} = {}) {
+  requirePlan(!durable || custody);
+  const plan = await readIsolatedCodexPlan(base, planSha256, durable ? codexDurablePurpose : undefined);
   stageWindow(plan.window, Date.now, signal).check();
   requireIsolatedLane(plan.lane);
   const peer = custody ?? await openCodexCustody(plan.custody);
@@ -52,7 +58,8 @@ export async function applyIsolatedCodex(base, planSha256, {
     prepared = await prepareCustodiedCodexRelay(plan, planSha256, peer);
     return await runPrivateCodexOperator(plan, {
       planSha256, acquireRelay: prepared.acquireRelay, closeUnacquiredRelay: prepared.close,
-      signal, startNative, verifyChild, verifyGroupExited,
+      signal, startNative, verifyChild, verifyGroupExited, durable,
+      ...(durable && { checkIsolatedLane: () => requireIsolatedLane(plan.lane) }),
     });
   } finally {
     try {

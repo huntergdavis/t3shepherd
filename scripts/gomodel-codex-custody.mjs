@@ -80,13 +80,24 @@ export async function openCodexCustody({ socket, identity }) {
   }
 }
 
-export async function prepareCustodiedCodexRelay(plan, planSha256, custody) {
+export const codexDurablePurpose = "codex-durable-enrollment";
+export const codexTurnTimeoutMs = 50_000;
+
+export function codexCustodyTarget(plan, planSha256) {
   const { lane, window, budget, relayOrigin: origin } = plan;
-  const leaseScope = { planSha256, origin, epoch: window.epoch, scope: buildUserPath(lane),
-    model: codexCanary.model, maxRequests: 1, budget };
-  const target = structuredClone({ ...leaseScope, lane, purpose: plan.purpose, host: plan.host, uid: plan.uid,
-    notBefore: window.notBefore, deadline: window.deadline,
+  return structuredClone({ planSha256, origin, epoch: window.epoch, scope: buildUserPath(lane),
+    model: codexCanary.model, maxRequests: 1, budget, lane, purpose: plan.purpose, host: plan.host, uid: plan.uid,
+    notBefore: window.notBefore, deadline: window.deadline, ...(plan.purpose === codexDurablePurpose && {
+      custody: plan.custody, turnTimeoutMs: codexTurnTimeoutMs,
+    }),
     upstream: { origin: chatgptCodexOrigin, path: codexResponsesPath, method: "POST" } });
+}
+
+export async function prepareCustodiedCodexRelay(plan, planSha256, custody) {
+  const target = codexCustodyTarget(plan, planSha256);
+  const { origin, epoch, scope, model, maxRequests, budget } = target;
+  const leaseScope = { planSha256, origin, epoch, scope, model, maxRequests, budget };
+  const durable = target.purpose === codexDurablePurpose;
   let applyStarted, appliedAt, closing;
   function call(operation, signal, ...args) {
     const timeout = AbortSignal.timeout(5000);
@@ -94,7 +105,7 @@ export async function prepareCustodiedCodexRelay(plan, planSha256, custody) {
     return waitForRelayOperation(() => custody[operation](structuredClone(target), ...args, bounded), bounded);
   }
   const relay = await prepareOfflineCodexRelay({
-    base: lane.base, origin,
+    base: target.lane.base, origin, durable,
     async readApplied(signal) {
       const status = await call("readStatus", signal);
       const time = Date.parse(status?.appliedAt);
@@ -104,8 +115,9 @@ export async function prepareCustodiedCodexRelay(plan, planSha256, custody) {
       appliedAt = status.appliedAt;
       return { ...leaseScope, ready: true, appliedAt };
     },
-    openFixtureStream: (body, signal, requestId) =>
-      custody.openResponses(structuredClone(target), requestId, body, signal),
+    openFixtureStream: (body, signal, requestId, turn) => durable
+      ? custody.openResponses(structuredClone(target), requestId, body, signal, turn)
+      : custody.openResponses(structuredClone(target), requestId, body, signal),
   });
   function close() {
     return closing ??= (async () => {
@@ -129,10 +141,15 @@ export async function prepareCustodiedCodexRelay(plan, planSha256, custody) {
       return { ...lease, close, async readReceipt(activeSignal) {
         const wire = lease.readReceipt(activeSignal);
         if (!wire) return;
-        const usage = await call("readUsage", activeSignal, wire.requestId);
+        // Keep the original Unix peer's positional contract for one-turn apply.
+        const usage = durable
+          ? await call("readUsage", activeSignal, wire.requestId, wire.turn)
+          : await call("readUsage", activeSignal, wire.requestId);
         if (usage === undefined) return;
         const { requestId, responseId, tokens, attempts, retries } = wire;
-        requireCustody(isDeepStrictEqual(usage, { target, requestId, responseId, tokens, attempts, retries, rows: 1 }),
+        requireCustody(isDeepStrictEqual(usage, { target, requestId, responseId, tokens, attempts, retries, rows: 1,
+          ...(durable && { turn: wire.turn }),
+        }),
           "joined upstream usage");
         return wire;
       } };

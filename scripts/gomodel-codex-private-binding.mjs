@@ -54,6 +54,7 @@ export async function bindPrivateCodex({
   const expected = { project, role: roleSlug, ambiguous: false };
   const window = { epoch: relay.epoch, from: Date.parse(relay.notBefore), to: Date.parse(relay.deadline) };
   const maxRequests = relay.maxRequests;
+  const durable = relay.durable === true;
   const origin = resolveGoModelUrls({ GOMODEL_URL: relay.origin }).gomodelUrl;
   if (!Number.isSafeInteger(maxRequests) || maxRequests < 1 || maxRequests > 16 || !window.epoch || !Number.isFinite(window.from) || !Number.isFinite(window.to) ||
       window.from >= window.to || window.to - window.from > 3600_000) throw refuse();
@@ -64,7 +65,8 @@ export async function bindPrivateCodex({
     const now = Date.now(), applied = Date.parse(confirmed?.appliedAt);
     return !active?.aborted && confirmed?.epoch === window.epoch && confirmed.origin === origin &&
       confirmed.scope === `/projects/${project}/roles/${roleSlug}` && confirmed.model === selection.model &&
-      confirmed.ready === true && applied >= window.from && applied <= now && now < window.to;
+      confirmed.ready === true && applied >= window.from && applied <= now &&
+      (durable ? applied < window.to : now < window.to);
   }
 
   if (!await relayReady(signal)) throw refuse();
@@ -72,25 +74,28 @@ export async function bindPrivateCodex({
   const resolve = createT3AttributionResolver({ ...attribution, ttlMs: 0 });
   const hints = { projectId: project, threadId, provider: instanceId, providerInstanceId: instanceId, environmentId };
   const closed = new AbortController();
-  const deadline = AbortSignal.timeout(Math.max(0, window.to - Date.now()));
-  const lifetime = AbortSignal.any([closed.signal, deadline, ...(signal ? [signal] : [])]);
+  const lifetime = AbortSignal.any([closed.signal, ...(signal ? [signal] : []),
+    ...(durable ? [] : [AbortSignal.timeout(Math.max(0, window.to - Date.now()))]),
+  ]);
   let inFlight = false;
-  let admitted = 0;
+  let admitted = 0, lastRun;
   const shim = await startGoModelAttributionShim({ gomodelUrl: origin, attribution, nativeCodex: {
     shimToken: token, gatewayToken: relay.token, signal: lifetime,
     async resolveProjection(requestSignal, settled) {
-      if (inFlight || admitted >= maxRequests) return;
+      if (inFlight || (!durable && admitted >= maxRequests)) return;
       inFlight = true;
       void settled.then(() => { inFlight = false; });
       const active = AbortSignal.any([lifetime, requestSignal, AbortSignal.timeout(3500)]);
       while (!active.aborted) {
         const run = await observeRun(active);
         if (run && run.threadId === threadId && run.status === "running" && !run.completedAt &&
-            typeof run.id === "string" && isDeepStrictEqual(run.modelSelection, selection)) {
+            typeof run.id === "string" && (!durable || run.id !== lastRun) &&
+            isDeepStrictEqual(run.modelSelection, selection)) {
           const native = () => isDeepStrictEqual(resolve({ ...hints, runId: run.id }), expected);
           if (native() && await verifyAppServer({ run, home, mcpArgs: [...approvedMcp] }, active) === true &&
               await relayReady(active) && native() && !active.aborted) {
             admitted++;
+            lastRun = run.id;
             return expected;
           }
         }
