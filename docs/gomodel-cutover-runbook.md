@@ -418,6 +418,52 @@ diverge, reconcile the isolated settings before overwriting. The existing
 shared app-server, desktop Codex daemon, and both one-use entry points
 stay outside this scope.
 
+#### One-turn private Codex operator entry
+
+`runPrivateCodexOperator(plan, options)` in
+`scripts/gomodel-codex-private-operator.mjs` composes the private binding,
+stock T3 launcher, and an operator-owned relay lease. It accepts an
+already provisioned, stopped private base with a single Codex entry,
+saved native thread selection and exact environment and role binding.
+Pin T3 and Codex executables, direct settings and direct config digests,
+both MCP definitions, the relay origin and epoch, an exact UTC window,
+a short smoke prompt and upload/output/total-token caps. The base, CWD,
+userdata and direct home use mode 0700, and the saved settings, profile
+and environment ID use mode 0600. Bootstrap stock T3 settings and
+ensure the exact staged document survives native readback. The approved
+plan digest covers the UTF-8 bytes of `JSON.stringify(plan)`. The
+private `codex-operator` claim and fresh routed home are single-use.
+
+The caller owns relay custody through preflight and claim creation. The
+operator calls `acquireRelay(signal)` only after those checks and the fresh
+usage baseline pass. Successful return transfers custody to the operator,
+which closes the returned lease on every exit, including validation
+refusal. If acquisition rejects, the caller remains responsible for
+cleaning up any partial acquisition. The returned lease supplies
+`origin`, its scoped relay bearer,
+`confirmApply(signal)`, `readReceipt(signal)` and `close()`.
+`confirmApply` must independently read the actual scoped status and
+return the exact plan digest, epoch, origin, scope, model, apply time,
+budget and a ready one-request allowance. The relay enforces those caps
+before forwarding, owns upstream auth and keeps a fresh
+`BASE/relay-usage.sqlite` under custody. `readReceipt` supplies the
+observed event-stream epoch, request/response IDs, first delta, clean EOF,
+attempt and retry counts and token tuple. `close()` fences the lease and
+returns true after revocation. Any live custody adapter and activation
+require separate review and authorization. The checked-in inert test
+uses the real operator entry, attribution shim and SQLite accounting
+with a native RPC stub and synthetic loopback relay.
+
+The operator dispatches one turn, joins the verified running native
+identity to one completed native attempt and one scoped Responses row,
+and then rolls back. Cancellation, expiry, or refusal take the same
+rollback path. The rollback resets the saved selection, verifies the
+owned T3 process group exited, compares the stopped staged settings
+and routed profile, and restores the exact direct settings. It verifies
+the direct profile and native selection by readback. Preserve the claim
+and receipts. A `restore-refused.json` keeps the isolated base stopped
+for reconciliation.
+
 ### Dedicated Pilot Pi operator command
 
 `scripts/gomodel-pi-operator.mjs` owns a separate native T3 base, one
