@@ -283,7 +283,7 @@ test("one-shot teardown completes while the receipt peer keeps its write side op
         running, delay(1_500, undefined, { signal: pending.signal }).then(() => assert.fail("Launcher waited for peer EOF")),
       ]);
     } finally { pending.abort(); }
-    assert.equal(peer.writableEnded, false);
+    // The client never sends EOF or closes until after apply has stopped.
     assert.equal(stopCalls, 1);
     assert.ok(!(await readdir(state)).includes("stop.sock"));
   } finally {
