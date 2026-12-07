@@ -595,8 +595,11 @@ smoke. Submit the first actual work request using `turn ROOT REQUEST_JSON`.
 Verify `run/accounting.json` binds the exact plan and native run to a single
 new scoped gateway row with matching request/completion identity and token
 totals. Continue using the next ready marker. Each accepted work turn has
-one exclusive submission, a fresh scoped native RPC session, one accounted
-attempt and zero retries. New
+one exclusive submission acknowledged by the live supervisor through a
+private Unix socket, a fresh scoped native RPC session, one accounted
+attempt and zero retries. The ready marker alone cannot acknowledge work.
+The supervisor keeps durable request text in memory and a stale marker
+after abrupt exit cannot accept or persist input. New
 intake opens after the previous usage join. Subsequent receipts are named
 `accounting-N.json`.
 

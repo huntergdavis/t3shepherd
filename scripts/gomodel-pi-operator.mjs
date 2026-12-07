@@ -16,6 +16,7 @@ import { createPiStageEgress, isPiSessionId, piOpencodeOrigin, piOpencodePath, p
 import { startNativePiGateway } from "./gomodel-pi-native-gateway.mjs";
 import { NativePiT3StartupError, startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
 import { planPilotPiLaunch } from "./gomodel-provider-config.mjs";
+import { serveDurableIntake, submitDurableIntake } from "./gomodel-pi-durable-intake.mjs";
 import { createPilotPiLaneBinding } from "./gomodel-pi-lane-binding.mjs";
 import { openPiGatewayBridge } from "./gomodel-pi-site-binding.mjs";
 import { publishPilotPiJson, samePilotPiRequest } from "../lib/gomodel-pi-lane-protocol.mjs";
@@ -239,13 +240,20 @@ async function submitTurn(root, input) {
     !await readAcknowledgement(join(work, "rollback.json")) &&
     !await readAcknowledgement(join(work, "restored.json")) &&
     !await readAcknowledgement(join(work, "restore-refused.json")), "ordinary work unavailable");
-  // Exclusive reservation for this turn, then publish the complete request.
-  // Keep the directory so the same turn cannot be submitted again.
   const request = { planSha256: claim.planSha256, turn: ready.turn, text };
   requireScope(Buffer.byteLength(JSON.stringify(request)) <= acknowledgementMaxBytes, "ordinary work request size");
-  const submission = join(work, `turn-${ready.turn}`);
-  await mkdir(submission, { mode: 0o700 });
-  await publishPilotPiJson(join(submission, "request.json"), request);
+  if (durable) {
+    const supervisor = claim.supervisor;
+    const live = await processIdentity(supervisor?.pid).catch(() => undefined);
+    requireScope(live && live.start === supervisor.start && live.namespace === supervisor.namespace,
+      "durable supervisor unavailable");
+    await submitDurableIntake(work, request);
+  } else {
+    // Keep the exclusive reservation so a bounded turn cannot be submitted again.
+    const submission = join(work, `turn-${ready.turn}`);
+    await mkdir(submission, { mode: 0o700 });
+    await publishPilotPiJson(join(submission, "request.json"), request);
+  }
   process.stdout.write(JSON.stringify({ result: "queued", turn: ready.turn,
     receipt: join(work, ready.turn === 1 ? "accounting.json" : `accounting-${ready.turn}.json`) }) + "\n");
 }
@@ -276,10 +284,10 @@ export async function apply(root, plan, signal, openEgress, {
   await mkdir(work, { mode: 0o700 });
   await save(join(work, "claimed.json"), { version: 1, host: hostname(), uid: process.getuid(),
     planSha256: plan.planSha256, baselineSha256: plan.baselineSha256, custody, run: await privateDirectory(work),
-    ...(durable && { durableEnrollment: true }) });
+    ...(durable && { durableEnrollment: true, supervisor: await processIdentity(process.pid) }) });
   const gatewayPlan = { ...plan, lane: { ...lane, mappedProvider: "opencode-go", mappedModel: piOpencodeModel } };
   let bridge, gateway, native, binding, child, session, materialized = false, launched = false;
-  let turnOpen = false, turnRpc;
+  let turnOpen = false, turnRpc, closeIntake, readyTurn, pendingTurn;
   const accounting = createPiTurnAccounting(plan);
   const rollback = new AbortController();
   const lifetime = AbortSignal.any([signal, rollback.signal,
@@ -422,19 +430,34 @@ export async function apply(root, plan, signal, openEgress, {
       });
     }
 
-    if (!durable) {
+    if (durable) {
+      closeIntake = await serveDurableIntake(work, async (submission, connected) => {
+        const { planSha256, turn, text } = submission ?? {};
+        checkOrdinaryText(text);
+        if (await readAcknowledgement(join(work, "rollback.json")) ||
+            lifetime.aborted || !connected() || !Number.isSafeInteger(turn) || turn !== readyTurn || pendingTurn ||
+            planSha256 !== plan.planSha256) return false;
+        // The live supervisor takes one in-memory reservation. A crash leaves
+        // no durable request text or acknowledged file for another run.
+        pendingTurn = { planSha256, turn, text };
+        return true;
+      });
+    } else {
       await runTurn(plan.prompt, 1);
       process.stdout.write(JSON.stringify({ result: "accounted", planSha256: plan.planSha256 }) + "\n");
     }
     if (durable || plan.ordinaryWork) {
       for (let turn = durable ? 1 : 2; accounting.available() && !lifetime.aborted; turn++) {
         phase = "ordinary work intake";
+        readyTurn = turn;
         await publishPilotPiJson(readyFile, { planSha256: plan.planSha256, turn, ...(!durable && { deadline: plan.to }) });
         let request;
         while (!request && !lifetime.aborted) {
-          request = await readAcknowledgement(join(work, `turn-${turn}`, "request.json"));
+          request = durable ? pendingTurn : await readAcknowledgement(join(work, `turn-${turn}`, "request.json"));
           if (!request) await delay(100);
         }
+        readyTurn = undefined;
+        pendingTurn = undefined;
         await rm(readyFile, { force: true });
         if (lifetime.aborted) break;
         requireScope(request.planSha256 === plan.planSha256 && request.turn === turn, "ordinary work claim");
@@ -461,7 +484,7 @@ export async function apply(root, plan, signal, openEgress, {
   } finally {
     rollback.abort();
     await control;
-    const fenced = await Promise.allSettled([binding?.close(), bridge?.close()]);
+    const fenced = await Promise.allSettled([binding?.close(), bridge?.close(), closeIntake?.()]);
     const reset = launched && fenced.every(result => result.status === "fulfilled") ? await Promise.allSettled([(async () => {
       requireScope(isDeepStrictEqual(await processIdentity(native.pid), native.identity) &&
         await readStageExecutable(native.pid) === plan.pins.t3, "owned rollback T3");
