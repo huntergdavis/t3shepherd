@@ -541,3 +541,57 @@ main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"]
 .report-groups { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr)); gap: .35rem .55rem; }
 .report-unit { align-self: start; border-top: 1px solid var(--border, #3a414b); min-width: 0; }
 .report-unit .report-chips { grid-template-columns: repeat(auto-fill, 6px); }
+
+/* Materia UI's classic blue palette (https://github.com/bruceblay/materia-ui).
+   Keep theme declarations paint-only so existing Desk geometry stays intact. */
+@media (forced-colors: none) {
+  :root[data-desk-theme="materia"] {
+    --materia-window: linear-gradient(153deg, #0000b0, #000068 50%, #000020);
+    --materia-ink: #f0f0f4;
+    --materia-accent: #7cf4ff;
+    --materia-muted: #c4cbed;
+    --materia-bevel: inset 0 0 0 1px #989aa8, inset 0 0 0 2px #44466c, 0 0 0 1px #7e808a;
+    --border: #989aa8;
+    color: var(--materia-ink);
+    background: #101016;
+  }
+
+  [data-desk-theme="materia"] #desk-strip {
+    background: #000020;
+    border-bottom-color: #7e808a;
+  }
+
+  [data-desk-theme="materia"] :is(#panels-popover, #desk-upper :is(.card, .metric-card, .report-panel, details, fieldset)) {
+    background: var(--materia-window);
+    border-color: #eceef2;
+    box-shadow: var(--materia-bevel);
+  }
+
+  [data-desk-theme="materia"] #desk-upper :is(h1, h2, h3, h4, summary, a, .metric-card svg) {
+    color: var(--materia-accent);
+  }
+
+  [data-desk-theme="materia"] #desk-upper :is(.meta, .muted, small, time, .snippet, .roi-status, .roi-totals dt) {
+    color: var(--materia-muted);
+  }
+
+  [data-desk-theme="materia"] #desk-upper .roi-status[data-degraded="true"] {
+    color: #ffc883;
+  }
+
+  [data-desk-theme="materia"] :where(#desk-strip, #desk-upper) :is(button, select, textarea, input) {
+    background: #121244;
+    border-color: #989aa8;
+    color: var(--materia-ink);
+  }
+
+  [data-desk-theme="materia"] :where(#desk-strip, #desk-upper) button[aria-expanded="true"] {
+    color: var(--materia-accent);
+  }
+
+  [data-desk-theme="materia"] #notice:not(:empty) {
+    background: #202064;
+    color: var(--materia-ink);
+    box-shadow: var(--materia-bevel);
+  }
+}
