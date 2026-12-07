@@ -51,7 +51,8 @@ export async function applyIsolatedCodex(base, planSha256, {
   try {
     prepared = await prepareCustodiedCodexRelay(plan, planSha256, peer);
     return await runPrivateCodexOperator(plan, {
-      planSha256, acquireRelay: prepared.acquireRelay, signal, startNative, verifyChild, verifyGroupExited,
+      planSha256, acquireRelay: prepared.acquireRelay, closeUnacquiredRelay: prepared.close,
+      signal, startNative, verifyChild, verifyGroupExited,
     });
   } finally {
     try {

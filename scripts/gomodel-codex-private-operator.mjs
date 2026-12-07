@@ -99,7 +99,8 @@ async function checkStoppedBase(base) {
 // owns transport, the one-request reservation, budget enforcement, SSE
 // evidence and revocation. No upstream credential enters this worker.
 export async function runPrivateCodexOperator(input, {
-  planSha256, acquireRelay, signal, startNative = startNativePiT3, verifyChild = verifyAppServer,
+  planSha256, acquireRelay, closeUnacquiredRelay = () => true,
+  signal, startNative = startNativePiT3, verifyChild = verifyAppServer,
   verifyGroupExited = nativeProcessGroupExited,
 } = {}) {
   const plan = structuredClone(input);
@@ -239,7 +240,9 @@ export async function runPrivateCodexOperator(input, {
     try {
       const stopOwned = async () => {
         try {
-          if (lease) requireScope(await lease.close() === true, "relay revocation");
+          // An unsuccessful handoff may still have applied producer state.
+          const revoked = lease ? await lease.close() : await closeUnacquiredRelay();
+          requireScope(revoked === true, "relay revocation");
           if (native) {
             requireScope(native.environmentId === lane.environmentId &&
               isDeepStrictEqual(await processIdentity(native.pid), identity), "owned native stop");

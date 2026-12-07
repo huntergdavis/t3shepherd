@@ -17,11 +17,12 @@ const digest = value => createHash("sha256").update(value).digest("hex");
 const save = (path, value) => writeFile(path, value, { mode: 0o600 });
 const delta = 'data: {"type":"response.output_text.delta","delta":"fixture"}\n\n';
 const completion = 'data: {"type":"response.completed","response":{"id":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\ndata: [DONE]\n\n';
+const wrongApplyStatus = variant => ["custody-scope", "custody-failed-handoff"].includes(variant);
 
 async function custodyFixture(t, base, variant, callbacks) {
   const directory = await open(base);
   const socket = join(base, "account.sock");
-  let appliedAt, revoked = false, requestId, problem;
+  let appliedAt, readStatus = false, revoked = false, requestId, problem;
   const server = createServer((req, res) => {
     void (async () => {
       const chunks = [];
@@ -36,8 +37,9 @@ async function custodyFixture(t, base, variant, callbacks) {
           appliedAt = new Date().toISOString();
           return res.writeHead(204).end();
         case "/v1/codex/status":
+          readStatus = true;
           return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(
-            revoked ? { target, state: "revoked" } : { state: "applied", appliedAt, target: variant === "custody-scope" ?
+            revoked ? { target, state: "revoked" } : { state: "applied", appliedAt, target: wrongApplyStatus(variant) ?
               { ...target, lane: { ...target.lane, threadId: "wrong" } } : target }));
         case "/v1/codex/responses":
           assert.ok(appliedAt && !revoked && !requestId);
@@ -54,8 +56,9 @@ async function custodyFixture(t, base, variant, callbacks) {
             attempts: 1, retries: 0, rows: 1,
           }));
         case "/v1/codex/revoke":
+          assert.ok(appliedAt && readStatus);
           await callbacks.revoke();
-          revoked = variant !== "custody-unverified";
+          revoked = !["custody-unverified", "custody-failed-handoff"].includes(variant);
           return res.writeHead(204).end();
         default: assert.fail("unknown custody operation");
       }
@@ -74,7 +77,7 @@ async function custodyFixture(t, base, variant, callbacks) {
 }
 
 for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverified-stop", "stale-baseline", "wrong-role",
-  "wrong-relay", "custody-accounted", "custody-scope", "custody-usage", "custody-unverified", "custody-stop"]) {
+  "wrong-relay", "custody-accounted", "custody-scope", "custody-failed-handoff", "custody-usage", "custody-unverified", "custody-stop"]) {
   test("private Codex operator scoped entry and rollback: " + variant, { timeout: 18000 }, async t => {
     const base = await mkdtemp(join(tmpdir(), "codex-operator-"));
     t.after(() => rm(base, { recursive: true, force: true }));
@@ -185,6 +188,9 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
           if (stalled) cancellation.abort(new Error("cancel stalled fixture"));
         },
         async revoke() {
+          if (wrongApplyStatus(variant)) {
+            await assert.rejects(stat(join(base, "codex-operator/restored.json")), { code: "ENOENT" });
+          }
           await assert.rejects(fetch(origin + "/v1/responses"), error => error.cause?.code === "ECONNREFUSED");
           if (variant === "custody-accounted") {
             const accounting = JSON.parse(await readFile(join(base, "codex-operator/accounting.json"), "utf8"));
@@ -296,16 +302,29 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
       "wrong-role": /exact private role binding/,
       "wrong-relay": /acquired relay contract/,
       "custody-scope": /apply status/,
+      "custody-failed-handoff": /revocation readback/,
     };
     if (earlyErrors[variant]) {
       await assert.rejects(execute, earlyErrors[variant]);
-      const transferred = ["wrong-relay", "custody-scope"].includes(variant);
-      assert.equal(acquisitions, Number(transferred));
-      assert.equal(leaseClosed, transferred);
+      const attempted = variant === "wrong-relay" || wrongApplyStatus(variant);
+      assert.equal(acquisitions, Number(attempted));
+      assert.equal(leaseClosed, attempted);
       assert.equal(spawns, 0);
       assert.equal(requests, 0);
       assert.deepEqual(await readFile(settings), baseline);
       assert.deepEqual(await readFile(directPath), profile);
+      if (wrongApplyStatus(variant)) {
+        const restored = join(base, "codex-operator/restored.json");
+        const refused = join(base, "codex-operator/restore-refused.json");
+        if (variant === "custody-failed-handoff") {
+          await assert.rejects(stat(restored), { code: "ENOENT" });
+          assert.deepEqual(JSON.parse(await readFile(refused)), { planSha256, result: "restore-refused" });
+        } else {
+          assert.equal(JSON.parse(await readFile(restored)).planSha256, planSha256);
+          await assert.rejects(stat(refused), { code: "ENOENT" });
+        }
+        await assert.rejects(stat(join(base, "codex-operator/accounting.json")), { code: "ENOENT" });
+      }
       return;
     }
     if (["accounted", "custody-accounted"].includes(variant)) assert.deepEqual((await execute).tokens, [7, 3, 10]);
