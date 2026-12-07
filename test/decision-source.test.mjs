@@ -571,7 +571,11 @@ test("typed frontend admits only the registered caller and returns host evidence
   assert.equal(cliAdvice.decisionId.assignmentId, assignment.assignmentId);
   assert.deepEqual(cliAdvice.decisionId.scope, scope);
   const callsAfterAdvice = calls.length;
-  const cliFallback = await runCli("--advise", { assignmentId: "missing-metadata", scope });
+  // A standalone typed client can use the conventional shim port.
+  // Missing metadata guarantees this case never opens a socket there.
+  const cliFallback = await runCli("--advise", { assignmentId: "missing-metadata", scope }, {
+    MODEL_TIER_ORIGIN: "http://127.0.0.1:3775",
+  });
   assert.equal(cliFallback.action, "tier.standard");
   assert.equal(calls.length, callsAfterAdvice);
   const cliDisposition = { ...disposition, decisionId: cliAdvice.decisionId };
