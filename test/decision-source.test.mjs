@@ -11,7 +11,7 @@ import test from "node:test";
 import {
   createFixtureModelTierProofClient, createModelTierAdviceWorkflow, createModelTierProofRelay,
   createSyntheticTypedDecisionWorkflow, startFixtureModelTierProofTransport,
-  createModelTierHostBinding,
+  createModelTierHostBinding, createProductionModelTierHostBinding,
 } from "../lib/decision-source.mjs";
 import { createGoModelBoundary, modelTierHostOperation, modelTierRoute } from "../lib/gomodel-boundary.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
@@ -475,7 +475,15 @@ test("typed frontend admits only the registered caller and returns host evidence
     return { status: response.status, body: await response.json() };
   };
   assert.equal((await send(callerToken)).status, 403);
-  handler = createGoModelBoundary({ ...options, modelTier: binding.frontend(hostPeer) });
+  const frontend = binding.frontend(hostPeer);
+  const receivedScopes = [];
+  handler = createGoModelBoundary({ ...options, modelTier: {
+    ...frontend,
+    invoke(id, input, deadline, assignmentId, scope) {
+      receivedScopes.push({ assignmentId, scope });
+      return frontend.invoke(id, input, deadline, assignmentId, scope);
+    },
+  } });
   assert.equal((await send(decisionToken)).status, 403);
   assert.equal((await send(deskToken)).status, 403);
   assert.equal(calls.length, 0);
@@ -570,6 +578,7 @@ test("typed frontend admits only the registered caller and returns host evidence
   assert.equal(cliAdvice.action, "tier.fast");
   assert.equal(cliAdvice.decisionId.assignmentId, assignment.assignmentId);
   assert.deepEqual(cliAdvice.decisionId.scope, scope);
+  assert.deepEqual(receivedScopes.at(-1), { assignmentId: assignment.assignmentId, scope });
   const callsAfterAdvice = calls.length;
   // A standalone typed client can use the conventional shim port.
   // Missing metadata guarantees this case never opens a socket there.
@@ -623,4 +632,37 @@ test("a stale decision receipt cannot update a replacement ledger with the same 
   assert.equal(ledger.queryDecisions()[0].outcome_ok, 1);
   const prior = createTypedDecisionLedger(join(deskData, "previous-decisions", "model-tier-advice-v1.sqlite"));
   assert.equal(prior.queryDecisions()[0].outcome_at, null);
+});
+
+test("production typed arm expires, disarms and stays spent after an upstream failure", async t => {
+  const clock = t.mock.method(performance, "now", () => 1000);
+  const callerToken = randomBytes(24).toString("base64url");
+  const assignmentId = "fixture-one-attempt";
+  let calls = 0;
+  const arm = () => createProductionModelTierHostBinding({
+    callerToken, assignmentId, expiresAt: Date.now() + 1_000,
+  }, async () => {
+    calls++;
+    throw new Error("synthetic unavailable");
+  });
+  const scope = {
+    environmentId: "934455b2-2867-4221-8734-2365fb68eec4",
+    projectId: "e450c6c4-11ea-48d8-a11e-1aacf1bae809", workflow: "model-tier-advice/v1", rubric: "model_tier_advice_v1",
+  };
+  const invoke = (binding, deadline) =>
+    binding.frontend({ call: binding.dispatch }).invoke("fixture-invocation", task, deadline, assignmentId, scope);
+
+  const expired = arm();
+  clock.mock.mockImplementation(() => 3000);
+  assert.equal(await invoke(expired, 4000), undefined);
+
+  const disarmed = arm();
+  disarmed.disarm();
+  assert.equal(await invoke(disarmed, 4000), undefined);
+  assert.equal(calls, 0);
+
+  const spent = arm();
+  assert.equal(await invoke(spent, 4000), undefined);
+  assert.equal(await invoke(spent, 4000), undefined);
+  assert.equal(calls, 1);
 });

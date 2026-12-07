@@ -61,7 +61,7 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
       };
       if (encoded !== null) {
         try {
-          const evidence = await requestEvidence(JSON.parse(encoded));
+          const evidence = await requestEvidence(JSON.parse(encoded), assignmentId, scope);
           if (evidence?.source === source && evidence.rubric === rubric &&
               scopeMatches(evidence.scope, ["environmentId", "projectId", "workflow"]) &&
               identifier(evidence.invocationId) && tiers.has(evidence.choice) &&
