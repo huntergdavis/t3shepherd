@@ -79,55 +79,72 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
     const disconnected = new AbortController();
     res.once("close", () => { if (!res.writableFinished) disconnected.abort(); });
     const active = AbortSignal.any([lifetime, current.signal, disconnected.signal, AbortSignal.timeout(30_000)]);
+    let stage = "request-headers", ownsRequest = false;
     function header(key, required = true) {
       const values = req.headersDistinct[key];
       if ((required || values) && values?.length !== 1) throw refuse();
       return values?.[0];
     }
-    const authorization = header("authorization"), account = header("chatgpt-account-id"), sessionId = header("session-id", false);
-    if (!authorization.startsWith("Bearer ") || header("content-type").split(";")[0] !== "application/json") throw refuse();
-    const chunks = [];
-    let bytes = 0;
-    for await (const chunk of addAbortSignal(active, req)) {
-      bytes += chunk.length;
-      if (bytes > budget.uploadBytes) throw refuse();
-      chunks.push(chunk);
-    }
-    const body = JSON.parse(Buffer.concat(chunks));
-    if (!permitsNativeResponses(body, budget) ||
-        !await authorize(active, req.socket) || current !== turn || current.admitted) throw refuse();
-    active.throwIfAborted();
-    current.admitted = true;
-    const done = Promise.withResolvers();
-    current.pending = done.promise;
     try {
-      const requestId = randomUUID();
-      const upstream = await openUpstream({ turn: current.number, body, authorization, account, sessionId }, active);
-      active.throwIfAborted();
-      if (upstream.status === 401) {
-        // The stock client reloads cached auth before it reaches refresh.
-        // Reject its retries locally with the same status to preserve recovery.
-        current.authRejected = true;
-        return unauthorized();
+      const authorization = header("authorization"), account = header("chatgpt-account-id"), sessionId = header("session-id", false);
+      if (!authorization.startsWith("Bearer ") || header("content-type").split(";")[0] !== "application/json") throw refuse();
+      stage = "request-body";
+      const chunks = [];
+      let bytes = 0;
+      for await (const chunk of addAbortSignal(active, req)) {
+        bytes += chunk.length;
+        if (bytes > budget.uploadBytes) throw refuse();
+        chunks.push(chunk);
       }
-      const wire = { firstDeltaMs: null, doneEvents: 0 };
-      let responseId;
-      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-      await pipeline(observeCanaryStream(upstream.body, wire, performance.now(), (id, usage) => {
-        if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id) ||
-            usage.output_tokens > (body.max_output_tokens ?? budget.outputTokens) ||
-            usage.total_tokens > budget.totalTokens) throw refuse();
-        responseId = id;
-      }, { requireDone: false }), res, { signal: active });
+      const body = JSON.parse(Buffer.concat(chunks));
+      if (!permitsNativeResponses(body, budget)) throw refuse();
+      stage = "run-admission";
+      if (!await authorize(active, req.socket) || current !== turn || current.admitted) throw refuse();
       active.throwIfAborted();
-      if (!wire.cleanEof || !responseId) throw refuse();
-      const { input_tokens, output_tokens, total_tokens } = wire.responseUsage;
-      const tokens = [input_tokens, output_tokens, total_tokens];
-      db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(requestId, responseId, route, "codex", codexNativeModel, scope, ...tokens, 200);
-      current.receipt = { epoch: window.epoch, turn: current.number, requestId, responseId, tokens,
-        attempts: 1, retries: 0, cleanEof: true, firstDelta: true };
-    } finally { done.resolve(); }
+      current.admitted = true;
+      ownsRequest = true;
+      current.failure = undefined;
+      const done = Promise.withResolvers();
+      current.pending = done.promise;
+      try {
+        stage = "upstream-response";
+        const requestId = randomUUID();
+        const upstream = await openUpstream({ turn: current.number, body, authorization, account, sessionId }, active);
+        active.throwIfAborted();
+        if (upstream.status === 401) {
+          // The stock client reloads cached auth before it reaches refresh.
+          // Reject its retries locally with the same status to preserve recovery.
+          current.authRejected = true;
+          current.failure = { turn: current.number, stage, failureClass: "http-status", httpStatus: 401 };
+          return unauthorized();
+        }
+        stage = "response-stream";
+        const wire = { firstDeltaMs: null, doneEvents: 0 };
+        let responseId;
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+        await pipeline(observeCanaryStream(upstream.body, wire, performance.now(), (id, usage) => {
+          if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id) ||
+              usage.output_tokens > (body.max_output_tokens ?? budget.outputTokens) ||
+              usage.total_tokens > budget.totalTokens) throw refuse();
+          responseId = id;
+        }, { requireDone: false }), res, { signal: active });
+        active.throwIfAborted();
+        if (!wire.cleanEof || !responseId) throw refuse();
+        stage = "usage-record";
+        const { input_tokens, output_tokens, total_tokens } = wire.responseUsage;
+        const tokens = [input_tokens, output_tokens, total_tokens];
+        db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+          .run(requestId, responseId, route, "codex", codexNativeModel, scope, ...tokens, 200);
+        current.receipt = { epoch: window.epoch, turn: current.number, requestId, responseId, tokens,
+          attempts: 1, retries: 0, cleanEof: true, firstDelta: true };
+      } finally { done.resolve(); }
+    } catch (error) {
+      // A concurrent request cannot overwrite the admitted request's outcome.
+      if (ownsRequest || !current.admitted) current.failure ??= {
+        turn: current.number, stage, failureClass: active.aborted ? "cancelled" : "refused",
+      };
+      throw error;
+    }
   }
 
   try {
@@ -149,6 +166,7 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
 
   return {
     close,
+    readFailure() { return structuredClone(turn?.failure); },
     async acquireRelay(activeSignal) {
       if (acquired || closing) throw refuse();
       stageWindow(window, Date.now, activeSignal).check();

@@ -127,8 +127,10 @@ for (const [scenario, description] of [
   ["foreign", "refuse a foreign turn"],
   ["held", "fence active owned transport before interrupt and restore"],
   ["unauthorized", "preserve a sanitized 401 and fence the replay"],
+  ["upstream-rejected", "retain the bounded upstream status behind a local refusal"],
 ]) {
-  const foreign = scenario === "foreign", held = scenario === "held", unauthorized = scenario === "unauthorized";
+  const foreign = scenario === "foreign", held = scenario === "held";
+  const upstreamStatus = { unauthorized: 401, "upstream-rejected": 422 }[scenario];
   test("public native-login Codex CLI and ticket RPC " + description,
     { skip: !canNamespace, timeout: 65_000 }, async t => {
       const root = await mkdtemp(join(tmpdir(), "codex-native-login-"));
@@ -154,9 +156,9 @@ for (const [scenario, description] of [
           body.model === "gpt-6.2-sol" && body.input === "Synthetic turn " + number && body.store === false &&
           body.stream === true && !Object.hasOwn(body, "max_output_tokens");
         calls.push(exact);
-        if (exact && unauthorized) {
+        if (exact && upstreamStatus) {
           res.once("close", () => { transportClosed = true; });
-          res.writeHead(401, {
+          res.writeHead(upstreamStatus, {
             "content-type": "application/json",
             "www-authenticate": 'Bearer error="invalid_token"',
             "set-cookie": "upstream-fixture=" + bearer,
@@ -215,20 +217,21 @@ for (const [scenario, description] of [
           "foreign app-server refusal", 12_000);
         else if (held) await until(async () => (await events()).some(event => event.event === "app-response" && event.held),
           "owned app-server received a delta", 12_000);
-        else if (unauthorized) {
+        else if (upstreamStatus) {
           const outcome = await until(async () => (await events()).find(event => event.event === "app-response"),
-            "app-server received authorization result", 12_000);
-          const rejection = { status: 401, empty: true, copiedHeaders: false };
-          assert.deepEqual(outcome, { event: "app-response", ...rejection, retries: [rejection, rejection] });
+            "app-server received a Responses refusal", 12_000);
+          const rejection = { status: upstreamStatus === 401 ? 401 : 403, empty: true, copiedHeaders: false };
+          const retries = upstreamStatus === 401 ? [rejection, rejection] : [{ ...rejection, status: 409 }];
+          assert.deepEqual(outcome, { event: "app-response", ...rejection, retries });
         } else await ready(n + 1);
       }
       if (held) {
         assert.deepEqual(calls, [true]);
         assert.equal(transportClosed, false);
       }
-      if (!unauthorized) assert.ok(child.kill("SIGTERM"));
+      if (!upstreamStatus) assert.ok(child.kill("SIGTERM"));
       const [code, signal] = await exited;
-      assert.deepEqual([code, signal], [foreign || unauthorized ? 1 : 0, null], stderr);
+      assert.deepEqual([code, signal], [foreign || upstreamStatus ? 1 : 0, null], stderr);
       assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
       const trace = await events();
       assert.deepEqual(trace.find(item => item.event === "stopping"),
@@ -238,6 +241,15 @@ for (const [scenario, description] of [
       const usage = new DatabaseSync(join(f.base, "relay-usage.sqlite"), { readOnly: true });
       const rows = usage.prepare("SELECT * FROM usage ORDER BY rowid").all();
       usage.close();
+      const failure = join(f.work, "failure.json");
+      if (foreign || upstreamStatus) {
+        assert.equal((await stat(failure)).mode & 0o777, 0o600);
+        assert.deepEqual(await json(failure), {
+          planSha256: f.pin, turn: 1, stage: foreign ? "run-admission" : "upstream-response",
+          failureClass: foreign ? "refused" : "http-status",
+          ...(upstreamStatus && { httpStatus: upstreamStatus }),
+        });
+      } else assert.equal(await exists(failure), false);
       if (foreign) {
         assert.deepEqual(calls, []);
         assert.deepEqual(rows, []);
