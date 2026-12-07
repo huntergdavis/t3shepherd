@@ -1,5 +1,5 @@
 #!/usr/bin/node
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { access, readFile, lstat, mkdir, realpath, rm, writeFile, open } from "node:fs/promises";
 import { hostname } from "node:os";
 import { constants } from "node:fs";
@@ -15,6 +15,7 @@ import { buildUserPath } from "../lib/gomodel-contract.mjs";
 import { createPiStageEgress, isPiSessionId, piOpencodeOrigin, piOpencodePath, piOpencodeModel } from "../lib/gomodel-egress-relay.mjs";
 import { startNativePiGateway } from "./gomodel-pi-native-gateway.mjs";
 import { NativePiT3StartupError, startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
+import { planPilotPiLaunch } from "./gomodel-provider-config.mjs";
 import { createPilotPiLaneBinding } from "./gomodel-pi-lane-binding.mjs";
 import { openPiGatewayBridge } from "./gomodel-pi-site-binding.mjs";
 import { publishPilotPiJson, samePilotPiRequest } from "../lib/gomodel-pi-lane-protocol.mjs";
@@ -165,13 +166,13 @@ async function ownedChildExited(child) {
   }
 }
 
-async function restoreOwnedSettings(settings, plan) {
+async function restoreOwnedSettings(settings, plan, settingsAtLaunch) {
   const file = await open(settings, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const st = await file.stat();
     requireScope(st.isFile() && st.uid === process.getuid() && st.nlink === 1 &&
       (st.mode & 0o077) === 0 && st.size <= 128 * 1024, "unsafe stopped settings");
-    verifyStoppedPiSettings(plan.candidate, JSON.parse(await file.readFile()));
+    verifyStoppedPiSettings(settingsAtLaunch, JSON.parse(await file.readFile()));
     const current = await lstat(settings);
     requireScope(current.dev === st.dev && current.ino === st.ino, "settings identity changed");
     let offset = 0;
@@ -239,13 +240,9 @@ async function submitTurn(root, input) {
 }
 
 export async function apply(root, plan, signal, openEgress, {
-  startGateway = startNativePiGateway, startT3 = startNativePiT3,
+  startGateway = startNativePiGateway, startT3 = startNativePiT3, launchEnv = process.env,
 } = {}) {
   const work = join(root, "run");
-  const custody = await privateDirectory(root);
-  await mkdir(work, { mode: 0o700 });
-  await save(join(work, "claimed.json"), { version: 1, host: hostname(), uid: process.getuid(),
-    planSha256: plan.planSha256, baselineSha256: plan.baselineSha256, custody, run: await privateDirectory(work) });
   const base = join(work, "t3");
   const data = join(base, "userdata");
   const profile = join(work, "profile");
@@ -255,7 +252,17 @@ export async function apply(root, plan, signal, openEgress, {
   const registryDbPath = join(work, "registry.sqlite");
   const directHome = join(root, "direct-profile");
   const { lane, budget, artifacts } = plan;
-  const selection = { instanceId: "pilot-pi", model: "gomodel/" + model };
+  const directEnv = { PI_CODING_AGENT_DIR: directHome };
+  const bypass = launchEnv.T3SHEPHERD_BYPASS_GOMODEL === "1";
+  const directLaunch = bypass ? planPilotPiLaunch(plan.baseline, {
+    stagedAgentDir: profile, shimToken: randomBytes(32).toString("hex"),
+    directModelSelection: plan.direct, directEnv,
+  }).prepareBypass(plan.baseline, { T3SHEPHERD_BYPASS_GOMODEL: "1" }) : undefined;
+  const settingsAtLaunch = directLaunch?.settings ?? plan.candidate;
+  const custody = await privateDirectory(root);
+  await mkdir(work, { mode: 0o700 });
+  await save(join(work, "claimed.json"), { version: 1, host: hostname(), uid: process.getuid(),
+    planSha256: plan.planSha256, baselineSha256: plan.baselineSha256, custody, run: await privateDirectory(work) });
   const gatewayPlan = { ...plan, lane: { ...lane, mappedProvider: "opencode-go", mappedModel: piOpencodeModel } };
   let bridge, gateway, native, binding, child, session, materialized = false, launched = false;
   let turnOpen = false;
@@ -276,10 +283,44 @@ export async function apply(root, plan, signal, openEgress, {
   let nativeStartup = "not-spawned";
   let phase = "prepare";
   let gatewayUnclean = false;
+
+  async function launchNative(selection) {
+    if (directLaunch) await writeFile(settings, plan.baselineBytes, { flag: "wx", mode: 0o600 });
+    else await save(settings, settingsAtLaunch);
+    materialized = true;
+    phase = "native launch";
+    nativeStartup = "unverified";
+    native = await startT3({ bin: artifacts.t3, base, cwd: lane.cwd, env: {
+      PATH: dirname(artifacts.node) + ":/usr/bin:/bin", HOME: work, TMPDIR: work, XDG_RUNTIME_DIR: work,
+      T3CODE_DISABLE_TELEMETRY: "1",
+      ...(directLaunch ? directLaunch.env : { T3SHEPHERD_PI_CHILD_CONFIG: childFile }),
+    } });
+    native.identity = await processIdentity(native.pid);
+    requireScope(native.environmentId === lane.environment && await readStageExecutable(native.pid) === plan.pins.t3, "native isolate");
+    await native.rpc("projects.mutate", { type: "project.create", commandId: randomUUID(), projectId: lane.project,
+      title: lane.project, workspaceRoot: lane.cwd });
+    await native.rpc("orchestration.launchThread", { commandId: randomUUID(), projectId: lane.project, threadId: lane.thread,
+      title: "Pilot Pi scoped route", generateTitle: false, modelSelection: selection, runtimeMode: "approval-required",
+      interactionMode: "default", workspaceStrategy: { type: "root" } });
+    launched = true;
+    verifyStoppedPiSettings(settingsAtLaunch, JSON.parse(await readFile(settings)));
+    lifetime.throwIfAborted();
+  }
+
   try {
     await mkdir(data, { recursive: true, mode: 0o700 });
-    await mkdir(profile, { mode: 0o700 });
     await writeFile(join(data, "environment-id"), lane.environment, { mode: 0o600, flag: "wx" });
+    if (directLaunch) {
+      await launchNative(directLaunch.modelSelection);
+      phase = "retained direct lane";
+      await publishPilotPiJson(join(work, "bypassed.json"), {
+        planSha256: plan.planSha256, directModel: directLaunch.modelSelection.model,
+      });
+      await control;
+      if (rollback.signal.reason instanceof Error && rollback.signal.reason.name !== "AbortError") throw rollback.signal.reason;
+      return;
+    }
+    await mkdir(profile, { mode: 0o700 });
     const open = await openEgress();
     bridge = await openPiGatewayBridge({ plan: gatewayPlan, signal: lifetime, async forward(body, abort) {
       requireScope(turnOpen && session && !lifetime.aborted, "scoped turn egress");
@@ -305,7 +346,7 @@ export async function apply(root, plan, signal, openEgress, {
     binding = createPilotPiLaneBinding({ lane: { projectId: lane.project, role: lane.role, threadId: lane.thread,
       cwd: lane.cwd, environmentId: lane.environment }, projection: { environmentId: lane.environment, registryDbPath, stateDbPath },
       gateway: { origin: gateway.origin, token: gateway.key, allowedModels: [model] }, snapshot: plan.baseline,
-      directModelSelection: plan.direct, stagedAgentDir: profile, directEnv: { PI_CODING_AGENT_DIR: directHome },
+      directModelSelection: plan.direct, stagedAgentDir: profile, directEnv,
       async verifyChild(request, expected) {
         if (lifetime.aborted || request.cli !== artifacts.pi) return false;
         const current = await readProjection();
@@ -321,25 +362,9 @@ export async function apply(root, plan, signal, openEgress, {
         child = proof;
         return true;
       } });
-    await save(childFile, { cli: artifacts.pi, thread: lane.thread, childEnv: binding.prepareLaunch(plan.baseline).childEnv });
-    await save(settings, plan.candidate);
-    materialized = true;
-    phase = "native launch";
-    nativeStartup = "unverified";
-    native = await startT3({ bin: artifacts.t3, base, cwd: lane.cwd, env: {
-      PATH: dirname(artifacts.node) + ":/usr/bin:/bin", HOME: work, TMPDIR: work, XDG_RUNTIME_DIR: work,
-      T3CODE_DISABLE_TELEMETRY: "1", T3SHEPHERD_PI_CHILD_CONFIG: childFile,
-    } });
-    native.identity = await processIdentity(native.pid);
-    requireScope(native.environmentId === lane.environment && await readStageExecutable(native.pid) === plan.pins.t3, "native isolate");
-    await native.rpc("projects.mutate", { type: "project.create", commandId: randomUUID(), projectId: lane.project,
-      title: lane.project, workspaceRoot: lane.cwd });
-    await native.rpc("orchestration.launchThread", { commandId: randomUUID(), projectId: lane.project, threadId: lane.thread,
-      title: "Pilot Pi scoped route", generateTitle: false, modelSelection: selection, runtimeMode: "approval-required",
-      interactionMode: "default", workspaceStrategy: { type: "root" } });
-    launched = true;
-    verifyStoppedPiSettings(plan.candidate, JSON.parse(await readFile(settings)));
-    lifetime.throwIfAborted();
+    const routedLaunch = binding.prepareLaunch(plan.baseline);
+    await save(childFile, { cli: artifacts.pi, thread: lane.thread, childEnv: routedLaunch.childEnv });
+    await launchNative(routedLaunch.modelSelection);
     async function runTurn(text, turn) {
       phase = turn === 1 ? "launch accounting" : "ordinary work accounting";
       lifetime.throwIfAborted();
@@ -445,7 +470,7 @@ export async function apply(root, plan, signal, openEgress, {
           try { await access(path, constants.X_OK); }
           catch { refuse("saved direct entry point is not executable"); }
         }));
-        const restored = await binding.bypass(plan.baseline, { T3SHEPHERD_BYPASS_GOMODEL: "1" });
+        const restored = directLaunch ?? await binding.bypass(plan.baseline, { T3SHEPHERD_BYPASS_GOMODEL: "1" });
         requireScope(isDeepStrictEqual(restored.settings, plan.baseline) && isDeepStrictEqual(restored.modelSelection, plan.direct),
           "saved direct selection");
         requireScope(reset.every(result => result.status === "fulfilled"), "direct thread selection reset");
@@ -456,7 +481,7 @@ export async function apply(root, plan, signal, openEgress, {
             requireScope(saved && isDeepStrictEqual(JSON.parse(saved.payload_json).modelSelection, plan.direct), "direct thread selection readback");
           } finally { state.close(); }
         }
-        await restoreOwnedSettings(settings, plan);
+        await restoreOwnedSettings(settings, plan, settingsAtLaunch);
       }
       await publishPilotPiJson(join(work, "restored.json"), { planSha256: plan.planSha256, baselineSha256: plan.baselineSha256,
         directModel: plan.direct.model, ...(gatewayUnclean && { gatewayExit: "verified-unclean" }) });
