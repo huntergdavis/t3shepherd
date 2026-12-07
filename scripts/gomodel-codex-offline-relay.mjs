@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { addAbortSignal } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
-import { buildAttributionHeaders } from "../lib/gomodel-contract.mjs";
+import { buildAttributionHeaders, loopbackOrigin } from "../lib/gomodel-contract.mjs";
 import { openAcknowledgementDirectory } from "../lib/gomodel-codex-operator.mjs";
 import { codexCanary, observeCanaryStream } from "../lib/gomodel-codex-canary.mjs";
 import { stageWindow } from "../lib/gomodel-stage-supervision.mjs";
@@ -17,7 +17,7 @@ function requireScope(ok) {
   if (!ok) throw refused();
 }
 
-async function waitForFixture(operation, signal) {
+export async function waitForRelayOperation(operation, signal) {
   signal.throwIfAborted();
   const canceled = Promise.withResolvers();
   const abort = () => canceled.reject(signal.reason);
@@ -37,7 +37,7 @@ async function* fixtureBytes(source, signal) {
   let done = false;
   try {
     while (!done) {
-      const next = await waitForFixture(() => iterator.next(), signal);
+      const next = await waitForRelayOperation(() => iterator.next(), signal);
       done = next.done;
       if (!done) yield next.value;
     }
@@ -61,9 +61,16 @@ async function readBody(req, signal, limit) {
 // The caller owns this inert resource until acquireRelay returns successfully.
 // The only upstream is the injected offline function. No protected input or
 // provider destination is accepted by this adapter.
-export async function prepareOfflineCodexRelay({ base, readApplied, openFixtureStream }) {
+export async function prepareOfflineCodexRelay({ base, origin: requestedOrigin, readApplied, openFixtureStream }) {
   requireScope(base === await realpath(base) &&
     typeof readApplied === "function" && typeof openFixtureStream === "function");
+  let port = 0;
+  if (requestedOrigin !== undefined) {
+    requireScope(loopbackOrigin(requestedOrigin, "Codex relay") === requestedOrigin &&
+      requestedOrigin.startsWith("http://127.0.0.1:"));
+    port = Number(new URL(requestedOrigin).port || 80);
+    requireScope(port >= 1024);
+  }
   const privateBase = await openAcknowledgementDirectory(base);
   const databaseFile = join(`/proc/self/fd/${privateBase.fd}`, "relay-usage.sqlite");
   const shutdown = new AbortController();
@@ -93,7 +100,7 @@ export async function prepareOfflineCodexRelay({ base, readApplied, openFixtureS
     requireScope(lease && !closing);
     const now = lease.window.check();
     const bounded = AbortSignal.any([lease.lifetime, AbortSignal.timeout(5000), ...(signal ? [signal] : [])]);
-    const record = await waitForFixture(() => readApplied(bounded), bounded);
+    const record = await waitForRelayOperation(() => readApplied(bounded), bounded);
     const applied = Date.parse(record?.appliedAt);
     requireScope(active === lease && !closing && !signal?.aborted && applied >= lease.window.start && applied <= now &&
       isDeepStrictEqual(record, { ...lease.expected, ready: true, appliedAt: record?.appliedAt }));
@@ -136,7 +143,7 @@ export async function prepareOfflineCodexRelay({ base, readApplied, openFixtureS
     pending = job.promise;
     try {
       const requestId = randomUUID();
-      const upstream = await waitForFixture(() => openFixtureStream(payload, signal), signal);
+      const upstream = await waitForRelayOperation(() => openFixtureStream(payload, signal, requestId), signal);
       signal.throwIfAborted();
       const observed = { firstDeltaMs: null, doneEvents: 0 };
       let responseId;
@@ -168,7 +175,7 @@ export async function prepareOfflineCodexRelay({ base, readApplied, openFixtureS
         else res.destroy();
       });
     });
-    server.listen(0, "127.0.0.1");
+    server.listen(port, "127.0.0.1");
     await once(server, "listening");
   } catch (error) {
     await close();
