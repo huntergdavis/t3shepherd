@@ -34,6 +34,20 @@ const content = document.querySelector("#content"),
   hostDetails = document.querySelector("#desk-host"),
   hostDetailMetrics = document.querySelector("#host-detail-metrics"),
   hostToggle = document.querySelector("#host-toggle");
+
+const themePicker = document.querySelector("#desk-theme");
+if (themePicker) {
+  const storageKey = "t3shepherd.deskTheme";
+  try {
+    themePicker.value = globalThis.localStorage?.getItem(storageKey) === "materia" ? "materia" : "default";
+  } catch { /* Storage may be disabled. */ }
+  document.documentElement.dataset.deskTheme = themePicker.value;
+  themePicker.addEventListener("change", () => {
+    document.documentElement.dataset.deskTheme = themePicker.value;
+    try { globalThis.localStorage?.setItem(storageKey, themePicker.value); } catch { /* Keep the current page's theme. */ }
+  });
+}
+
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
 let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderExpiry, compactProviderRenderer;
 let compactPoolradPercent;

@@ -61,6 +61,7 @@ async function mountDesk(t, read, { paired = true } = {}) {
   const events = new Map();
   const on = (event, listener) => events.set(event, listener);
   const document = {
+    documentElement: new Element("html"),
     querySelector: selector => elements.get(selector),
     createElement: name => new Element(name),
     visibilityState: "visible",
