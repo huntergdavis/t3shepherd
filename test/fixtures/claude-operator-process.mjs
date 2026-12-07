@@ -88,7 +88,8 @@ if (kind === "gateway") {
         assert.equal(process.env.HOME, join(base, "claude-home"));
         assert.equal(env.CLAUDE_CONFIG_DIR, join(process.env.HOME, ".claude"));
         assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
-        Object.assign(env, { HOME: process.env.HOME, FIXTURE_EVENTS: events });
+        Object.assign(env, { HOME: process.env.HOME, FIXTURE_EVENTS: events,
+          FIXTURE_BUDGET_FAILURE: String(plan.budgetFailure) });
       }
       child = spawn(process.execPath, ["./claude.mjs", "stream-json", String(turn)], { env, stdio: "ignore" });
       if (nativeLogin && turn === 1) child.once("close", code => {

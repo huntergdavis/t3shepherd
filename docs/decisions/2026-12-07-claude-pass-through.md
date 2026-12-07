@@ -38,7 +38,7 @@ The native-login route needs verified native run and child admission independent
 of the client credential, a fixed TLS egress path preserving the headers,
 and a credential-free join with the actual usage record for that same
 turn. Preserve the isolated private base, manual serial admission, Sonnet
-4.6, 256 output and 16,640 total tokens per turn, zero retries, and exact
+4.6, 1,024 output and 66,560 total tokens per turn, zero retries, and exact
 fail-closed restore. Prove forwarding and marker absence in actual usage
 storage and logs using synthetic inputs. A fresh plan follows acceptance
 of that implementation. The VP owns secret-card handling and live
