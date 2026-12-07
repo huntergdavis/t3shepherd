@@ -15,6 +15,7 @@ import {
 } from "../lib/decision-source.mjs";
 import { createGoModelBoundary, modelTierHostOperation, modelTierRoute } from "../lib/gomodel-boundary.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
+import { createCoordinatorTaskAdvisor } from "../scripts/route-task.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 
 const answer = {
@@ -429,7 +430,7 @@ test("proof client rejects mismatched and oversized replies even from its TLS pe
 });
 
 test("typed frontend admits only the registered caller and returns host evidence for one IPC invocation", async t => {
-  const { config, calls } = await fixture(t, ({ state }) => {
+  const { config, calls, dir } = await fixture(t, ({ state }) => {
     const { priorHoldCount } = JSON.parse(state);
     if (priorHoldCount === 1) return tierBody({ ...tierAnswer, probabilities: { fast: 0.8, standard: 0.2 } });
     if (priorHoldCount === 2) {
@@ -495,5 +496,53 @@ test("typed frontend admits only the registered caller and returns host evidence
   }
   assert.equal(new Set(invocations).size, 3);
   assert.equal(calls.length, 3);
+  const advisorOptions = {
+    deskData: dir, environmentId: project.environmentId, projectId: project.projectId,
+    async requestEvidence(input) {
+      const result = await send(callerToken, input);
+      return result.status === 200 ? result.body : undefined;
+    },
+  };
+  const advisor = createCoordinatorTaskAdvisor(advisorOptions);
+  const scope = { ...evidence.scope, rubric: evidence.rubric };
+  const assignment = { assignmentId: "assignment-203", scope, metadata: task };
+  const { decisionId, ...advice } = await advisor.advise(assignment);
+  assert.deepEqual(advice, { action: "tier.fast", effort: "low" });
+  assert.deepEqual(decisionId, { id: 1, assignmentId: assignment.assignmentId, scope });
+  const fallback = await advisor.advise({ assignmentId: "assignment-204", scope });
+  assert.equal(fallback.action, "tier.standard");
+  assert.equal(fallback.decisionId.id, 2);
+  assert.equal(calls.length, 4, "Missing metadata must not reach the source");
+
+  const disposition = {
+    assignmentId: assignment.assignmentId, scope, decisionId, verified: true, actualTier: "deep", outcome: "success",
+    native: { taskId: "task-203", threadId: "writer-thread", runId: "writer-run", receiptId: "receipt-203" },
+  };
+  const ledgerPath = join(dir, "decisions", "model-tier-advice-v1.sqlite");
+  const ledger = createTypedDecisionLedger(ledgerPath);
+  const reopened = createCoordinatorTaskAdvisor(advisorOptions);
+  assert.equal(reopened.recordDisposition({ ...disposition, verified: false }), false);
+  assert.equal(reopened.recordDisposition({ ...disposition, native: { status: "completed" } }), false);
+  assert.equal(reopened.recordDisposition({ ...disposition, scope: { ...scope, projectId: "other" } }), false);
+  assert.equal(reopened.recordDisposition({
+    ...disposition, assignmentId: "assignment-204", decisionId: { ...decisionId, assignmentId: "assignment-204" },
+  }), false);
+  assert.equal(ledger.recordOutcome(decisionId.id, { action: "fast", ok: false }), false);
+  assert.ok(ledger.queryDecisions().every(row => row.outcome_at === null));
+  assert.equal(reopened.recordDisposition(disposition), true);
+  assert.equal(reopened.recordDisposition({ ...disposition, actualTier: "fast", outcome: "failure" }), false);
+  const [pending, recorded] = ledger.queryDecisions();
+  assert.equal(pending.outcome_at, null);
+  assert.equal(recorded.chosen_action, "fast");
+  assert.equal(recorded.outcome_action, "deep");
+  assert.equal(recorded.outcome_ok, 1);
+  assert.equal(recorded.outcome_notes, "");
+  assert.equal(recorded.subject_ref, null);
+  assert.equal(recorded.state_text, "");
+  const refused = { ...disposition, assignmentId: fallback.decisionId.assignmentId, decisionId: fallback.decisionId,
+    outcome: "refused", actualTier: undefined };
+  assert.equal(reopened.recordDisposition(refused), true);
+  assert.equal(ledger.queryDecisions()[0].outcome_action, "refused");
+  assert.equal(ledger.queryDecisions()[0].outcome_ok, 0);
   assert.ok(calls.every(call => call.authenticated));
 });
