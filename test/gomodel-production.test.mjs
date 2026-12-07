@@ -9,7 +9,6 @@ import { join } from "node:path";
 import test from "node:test";
 import { Readable } from "node:stream";
 import { createInterface } from "node:readline";
-import { createConnection } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFixtureJson, requestLoopbackJson } from "../scripts/gomodel-qualification-runtime.mjs";
 import { modelTierRoute } from "../lib/gomodel-boundary.mjs";
@@ -271,23 +270,32 @@ test("one-shot teardown completes while the receipt peer keeps its write side op
     report: value => { if (value.status === "ready") ready.resolve(); },
   });
   await Promise.race([ready.promise, running.then(() => assert.fail("Launcher stopped before ready"))]);
-  const peer = createConnection(join(state, "stop.sock"), { allowHalfOpen: true });
+  // Use a raw Unix socket peer that deliberately never sends EOF while
+  // apply is running. The stdin pipe lets the test release it after readback.
+  const peer = spawn("python3", ["-c", `
+import socket, sys
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.connect(sys.argv[1])
+    with peer.makefile("rb") as receipt:
+        print(receipt.readline().decode().strip(), flush=True)
+        sys.stdin.read()
+`, join(state, "stop.sock")], { stdio: ["pipe", "pipe", "inherit"] });
+  const peerExited = once(peer, "exit");
   try {
-    let bytes = "";
-    peer.on("data", chunk => { bytes += chunk; });
-    await once(peer, "end", { signal: AbortSignal.timeout(2_000) });
-    assert.deepEqual(JSON.parse(bytes), { status: "stopped", teardown: "confirmed" });
+    const [line] = await once(createInterface({ input: peer.stdout }), "line", { signal: AbortSignal.timeout(2_000) });
+    assert.deepEqual(JSON.parse(line), { status: "stopped", teardown: "confirmed" });
     const pending = new AbortController();
     try {
       await Promise.race([
         running, delay(1_500, undefined, { signal: pending.signal }).then(() => assert.fail("Launcher waited for peer EOF")),
       ]);
     } finally { pending.abort(); }
-    // The client never sends EOF or closes until after apply has stopped.
+    assert.equal(peer.exitCode, null);
     assert.equal(stopCalls, 1);
     assert.ok(!(await readdir(state)).includes("stop.sock"));
   } finally {
-    peer.destroy();
+    peer.stdin.end();
+    await peerExited;
     await running;
   }
 });
@@ -334,7 +342,6 @@ test("FD 3 smoke CLI uses one synthetic upstream call, redacts output and cleans
       import { appendFile } from "node:fs/promises";
       import { Readable } from "node:stream";
 import { createInterface } from "node:readline";
-import { createConnection } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
       export const systemOneRoute = "/v1/systemone";
       export const systemOneUpstreamPath = "/zen/go/v1/systemone";
