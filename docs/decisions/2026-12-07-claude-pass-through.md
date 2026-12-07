@@ -21,7 +21,7 @@ Use remains subject to Anthropic's credential-use terms and Usage Policy.
 [Credential-use policy](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) ·
 [Usage Policy](https://www.anthropic.com/legal/aup)
 
-## Implementation blocker
+## Former GoModel route
 
 The #369 private binding injects a synthetic Claude login token, and the
 attribution shim replaces Authorization with its GoModel ingress token.
@@ -34,7 +34,7 @@ This chain cannot forward the native client's Authorization unchanged.
 Removing the synthetic token or FD 3 alone would leave the chain unable
 to admit a valid turn.
 
-A replacement needs verified native run and child admission independent
+The native-login route needs verified native run and child admission independent
 of the client credential, a fixed TLS egress path preserving the headers,
 and a credential-free join with the actual usage record for that same
 turn. Preserve the isolated private base, manual serial admission, Sonnet

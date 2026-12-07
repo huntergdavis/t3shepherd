@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
+import { createServer } from "node:net";
 import { test } from "node:test";
 import { NativePiT3StartupError } from "../scripts/gomodel-pi-native-t3.mjs";
 import { submitDurableIntake } from "../scripts/gomodel-pi-durable-intake.mjs";
@@ -21,7 +22,7 @@ const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const selection = { instanceId: "claudeAgent", model: "claude-sonnet-4-6" };
 const direct = { ...selection, model: "direct-model" };
 
-async function fixture(t, binaryPath = "/synthetic/claude") {
+async function fixture(t, binaryPath = "/synthetic/claude", role = "vp-claude") {
   const base = mkdtempSync(join(tmpdir(), "claude-operator-"));
   mkdirSync(join(base, "project"));
   mkdirSync(join(base, "userdata"));
@@ -29,7 +30,7 @@ async function fixture(t, binaryPath = "/synthetic/claude") {
   const registry = new DatabaseSync(join(base, "roles.sqlite"));
   t.after(() => { state.close(); registry.close(); rmSync(base, { recursive: true, force: true }); });
   const lane = { base, cwd: join(base, "project"), project: "t3shepherd",
-    role: "vp-claude", threadId: "claude-thread", environmentId: "private-claude" };
+    role, threadId: "claude-thread", environmentId: "private-claude" };
   state.exec(`
     CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, archived_at TEXT, deleted_at TEXT);
     CREATE TABLE orchestration_v2_projection_threads (
@@ -75,13 +76,25 @@ async function fixture(t, binaryPath = "/synthetic/claude") {
 }
 
 async function exerciseOperator(t, drift, cancelAt, durable = false) {
-  const { base, lane, state, settings, baseline, work, saveSelection } = await fixture(t);
+  const nativeLogin = durable === "native-login";
+  const marker = "synthetic-pass-through-marker-204";
+  const { base, lane, state, settings, baseline, work, saveSelection } = await fixture(t, undefined,
+    nativeLogin ? "vp-claude-persistent" : undefined);
+  if (nativeLogin) {
+    await mkdir(join(base, "claude-home/.claude"), { recursive: true, mode: 0o700 });
+    const registry = new DatabaseSync(join(base, "roles.sqlite"));
+    registry.prepare("UPDATE bindings SET role = ? WHERE environment_id = ?").run(lane.role, lane.environmentId);
+    registry.close();
+    saveSelection(selection);
+  }
   const controller = new AbortController();
   t.after(() => controller.abort());
   const plan = { lane, artifacts: { claude: "/synthetic/claude" }, direct, baselineSha256: sha(baseline),
     maxOutput: 20, maxTokens: 4020, inputReserve: 4000,
     ...(durable ? { durableEnrollment: true } :
       { expires: new Date(Date.now() + 12000).toISOString(), prompt: "Synthetic request" }) };
+  if (nativeLogin) Object.assign(plan, { credentialRoute: "native-login-pass-through", direct: selection,
+    maxOutput: 256, maxTokens: 16640, inputReserve: 16384 });
   const planPath = join(base, "plan.json");
   const planBytes = JSON.stringify(plan);
   const planSha = sha(planBytes);
@@ -101,18 +114,19 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
         controller.abort();
       }
     },
-    findChild: async () => ({ pid: 1 }), verifyChild: async () => true,
+    findChild: async () => ({ pid: nativeLogin ? process.pid : 1 }), verifyChild: async () => true,
     async startNative() {
       nativeStarts++;
       if (cancelAt === "startup-failure") {
         throw new NativePiT3StartupError("inert diagnostic marker", "unverified", undefined, "environment discovery");
       }
-      const profile = join(base, "claude-routed");
+      const profile = join(base, nativeLogin ? "claude-home/.claude" : "claude-routed");
       const env = Object.fromEntries(JSON.parse(await readFile(settings)).providerInstances.claudeAgent.environment
         .map(({ name, value }) => [name, value]));
-      assert.match(env.CLAUDE_CODE_OAUTH_TOKEN, /^sk-ant-oat01-/);
+      if (nativeLogin) assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+      else assert.match(env.CLAUDE_CODE_OAUTH_TOKEN, /^sk-ant-oat01-/);
       send = () => fetch(env.ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
-        method: "POST", headers: { authorization: "Bearer " + env.CLAUDE_CODE_OAUTH_TOKEN,
+        method: "POST", headers: { authorization: "Bearer " + (nativeLogin ? marker : env.CLAUDE_CODE_OAUTH_TOKEN),
           "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20", "content-type": "application/json" },
         body: JSON.stringify({ model: selection.model, stream: true, max_tokens: 20, messages: [] }),
       });
@@ -197,7 +211,8 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
       return { origin: loopback(gateway), key: "fixture-gateway", db: path,
         async stop() { await closeListener(gateway); db.close(); gatewayStopped = true; } };
     },
-    async openUpstream(method, path, { beta }, _signal, admittedTurn) {
+    async openUpstream(method, path, { beta, authorization }, _signal, admittedTurn) {
+      assert.equal(authorization, nativeLogin ? "Bearer " + marker : undefined);
       assert.deepEqual([method, path, beta], ["POST", "/v1/messages?beta=true", "oauth-2025-04-20"]);
       upstreamCalls++;
       assert.equal(admittedTurn, upstreamCalls);
@@ -278,13 +293,27 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
     await writeFile(input, JSON.stringify({ text: maxText + "a" }), { mode: 0o600 });
     await assert.rejects(cli("turn", planPath, planSha, input));
     await writeFile(input, JSON.stringify({ text: maxText }), { mode: 0o600 });
-    await ready(1);
+    await Promise.race([ready(1), operation.then(() => assert.fail("Stopped before readiness"), async error => {
+      throw new Error(String(await readFile(join(work, "restored.json")).catch(() => error)));
+    })]);
     assert.equal((await send()).status, 403);
     assert.equal(upstreamCalls, 0);
     const { stdout } = await cli("turn", planPath, planSha, input);
     assert.equal(JSON.parse(stdout).turn, 1);
     await assert.rejects(submitDurableIntake(work, { planSha256: planSha, turn: 1, text: "duplicate" }));
     const first = await readReceipt("accounting-1.json");
+    if (nativeLogin) {
+      const db = new DatabaseSync(join(work, "usage.sqlite"), { readOnly: true });
+      try {
+        const rows = db.prepare("SELECT * FROM usage").all().map(row => ({ ...row }));
+        assert.deepEqual(rows, [{ request_id: "upstream", model: selection.model, status: 200,
+          input_tokens: 3, output_tokens: 5, cache_create: null, cache_read: null }]);
+      } finally { db.close(); }
+      for (const file of ["usage.sqlite", "accounting-1.json", "staged.json"]) {
+        assert.ok(!(await readFile(join(work, file))).includes(marker));
+      }
+      assert.equal(gatewayStarts, 0);
+    }
     await ready(2);
     await assert.rejects(submitDurableIntake(work, { planSha256: "0".repeat(64), turn: 2, text: "wrong plan" }));
     await cli("turn", planPath, planSha, input);
@@ -294,9 +323,11 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
     assert.notEqual(first.row, second.row);
     assert.deepEqual([first.input, first.output, second.input, second.output], [3, 5, 3, 5]);
     assert.equal(upstreamCalls, 2);
+    if (!nativeLogin) {
     await cli("turn", planPath, planSha, input);
     for (let attempt = 0; attempt < 100 && upstreamCalls < 3; attempt++) await delay(40);
     assert.equal(upstreamCalls, 3);
+    }
     // Pause the actual writer with an empty staging file. The public stop
     // command must wait while the final name is absent.
     const restored = join(work, "restored.json");
@@ -323,15 +354,16 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
       syncBuiltinESMExports();
     }
     assert.deepEqual(await stop, { stopped: true });
-    assert.ok(upstreamCanceled);
-    assert.equal(view.runs[2].status, "interrupted");
+    assert.equal(upstreamCanceled, !nativeLogin);
+    if (!nativeLogin) assert.equal(view.runs[2].status, "interrupted");
     await assert.rejects(readFile(join(work, "accounting-3.json")), { code: "ENOENT" });
     await operation;
     await assert.rejects(cli("turn", planPath, planSha, input));
     assert.deepEqual(await readFile(settings), baseline);
-    assert.deepEqual((await readReceipt("restored.json")).direct, direct);
+    assert.deepEqual((await readReceipt("restored.json")).direct, plan.direct);
     assert.equal((await readReceipt("claim.json")).planSha256, planSha);
-    assert.ok(nativeStopped && gatewayStopped);
+    assert.ok(nativeStopped);
+    assert.equal(gatewayStopped, !nativeLogin);
     return;
   }
   let accounting;
@@ -400,7 +432,7 @@ for (const phase of ["gateway", "native"]) {
     t => exerciseOperator(t, false, phase));
 }
 
-const publicApply = refuseRestore =>
+const publicApply = (refuseRestore, nativeLogin = false) =>
   async t => {
     const exec = promisify(execFile);
     const namespace = await exec("/usr/bin/unshare", ["--map-root-user", "--net", "--pid", "--fork",
@@ -410,7 +442,15 @@ const publicApply = refuseRestore =>
     if (!namespace) return t.skip("Host lacks unprivileged PID/network/mount namespace support");
 
     const node = await realpath(process.execPath);
-    const { base, lane, settings, baseline, work } = await fixture(t, node);
+    const { base, lane, settings, baseline, work, saveSelection } = await fixture(t, node,
+      nativeLogin ? "vp-claude-persistent" : undefined);
+    if (nativeLogin) {
+      const registry = new DatabaseSync(join(base, "roles.sqlite"));
+      registry.prepare("UPDATE bindings SET role=? WHERE environment_id=?").run(lane.role, lane.environmentId);
+      registry.close();
+      saveSelection(selection);
+      await mkdir(join(base, "claude-home/.claude"), { recursive: true, mode: 0o700 });
+    }
     const marker = join(base, "outer-custody");
     const relayMarker = join(base, "outer-relay-state");
     const refuseUpstream = join(base, "refuse-upstream");
@@ -425,7 +465,7 @@ const publicApply = refuseRestore =>
     await writeFile(companion, companionBytes);
     const fixturePlan = join(lane.cwd, "fixture.json");
     await writeFile(fixturePlan, JSON.stringify({ ...lane, marker, relayMarker, companion, companionBytes,
-      events, settings, baseline: baseline.toString() }));
+      events, settings, baseline: baseline.toString(), nativeLogin }));
     const source = await readFile(new URL("./fixtures/claude-operator-process.mjs", import.meta.url), "utf8");
     const websocket = join(lane.cwd, "bound-websocket.mjs");
     await copyFile(new URL("./fixtures/bound-websocket.mjs", import.meta.url), websocket);
@@ -435,7 +475,9 @@ const publicApply = refuseRestore =>
       .replace('new URL("./fixture.json", import.meta.url)', JSON.stringify(fixturePlan)), { mode: 0o700 });
     const gateway = join(lane.cwd, "gateway.mjs");
     await writeFile(gateway, "#!" + node + "\n" + source, { mode: 0o700 });
-    await writeFile(join(lane.cwd, "claude.mjs"), `
+    if (nativeLogin) {
+      await copyFile(new URL("./fixtures/claude-native-login-client.mjs", import.meta.url), join(lane.cwd, "claude.mjs"));
+    } else await writeFile(join(lane.cwd, "claude.mjs"), `
 import { appendFileSync } from "node:fs";
 const { ANTHROPIC_BASE_URL, CLAUDE_CODE_OAUTH_TOKEN } = process.env;
 process.on("SIGTERM", () => { appendFileSync(${JSON.stringify(events)}, "claude-stopped\\n"); process.exit(0); });
@@ -452,6 +494,11 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
     const plan = { lane, artifacts, pins, direct, baselineSha256: sha(baseline), gatewayPort: 32947,
       starts: new Date(Date.now() - 1000).toISOString(), expires: new Date(Date.now() + 60000).toISOString(),
       maxOutput: 20, maxTokens: 4020, inputReserve: 4000, prompt: "Synthetic request" };
+    if (nativeLogin) {
+      for (const key of ["starts", "expires", "prompt"]) delete plan[key];
+      Object.assign(plan, { direct: selection, maxOutput: 256, maxTokens: 16640, inputReserve: 16384,
+        durableEnrollment: true, credentialRoute: "native-login-pass-through" });
+    }
     const planPath = join(base, "plan.json");
     const writePlan = async value => {
       const bytes = JSON.stringify(value);
@@ -469,6 +516,11 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
         return { child, closed };
       } finally { await file.close(); }
     };
+    if (nativeLogin) {
+      await exercisePublicNativeLogin(t, { exec, node, script, planPath, writePlan, plan, events, settings, baseline, base, work });
+      return;
+    }
+
     const pin = await writePlan(plan);
     assert.equal((await (await apply("0".repeat(64))).closed)[0], 1);
     const wrongArtifact = await writePlan({ ...plan, pins: { ...pins, t3: "0".repeat(64) } });
@@ -612,3 +664,147 @@ test("VP Claude enrollment and turn stop at the subscription pass-through fence"
   }
   await assert.rejects(readFile(join(base, "claude-operator", "claim.json")), { code: "ENOENT" });
 });
+
+test("native Claude login route accounts two manual turns without GoModel and restores", { timeout: 30000 },
+  t => exerciseOperator(t, false, undefined, "native-login"));
+
+async function exercisePublicNativeLogin(t, { exec, node, script, planPath, writePlan, plan, events, settings, baseline, base, work }) {
+  const sockets = new Set();
+  const hello = Promise.withResolvers();
+  const tunnelClosed = Promise.withResolvers();
+  const auth = createServer(socket => {
+    sockets.add(socket);
+    socket.once("data", data => hello.resolve(data[0]));
+    socket.once("close", () => { sockets.delete(socket); tunnelClosed.resolve(); });
+  }).listen(0, "127.0.0.1");
+  await once(auth, "listening");
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    auth.close();
+  });
+
+  const marker = "synthetic-native-login-marker-204";
+  const messages = `
+import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
+let attempt = 0;
+const note = event => appendFileSync(${JSON.stringify(events)}, event + "\\n");
+export function createClaudeStageEgress(custody, model, mode) {
+  assert.deepEqual([custody, model, mode], [undefined, "claude-sonnet-4-6", "native"]);
+  return async (method, path, input, signal) => {
+    assert.deepEqual([method, path, input.authorization, input.beta],
+      ["POST", "/v1/messages?beta=true", "Bearer " + ${JSON.stringify(marker)}, "oauth-2025-04-20"]);
+    note("outer-ipc-open-" + ++attempt);
+    if (attempt === 2) return new Promise((resolve, reject) => {
+      signal.addEventListener("abort", () => {
+        note("outer-ipc-cancelled");
+        reject(signal.reason);
+      }, { once: true });
+    });
+    const frames = [
+      { type: "message_start", message: { id: "message", model, usage: { input_tokens: 3 } } },
+      { type: "content_block_delta", delta: { type: "text_delta", text: "fixture" } },
+      { type: "message_delta", usage: { output_tokens: 5 } },
+      { type: "message_stop" },
+    ];
+    return { requestId: "upstream", type: "text/event-stream", body: (async function* () {
+      for (const frame of frames) yield Buffer.from("data: " + JSON.stringify(frame) + "\\n\\n");
+    })() };
+  };
+}
+`;
+  const authModule = new URL("../scripts/gomodel-claude-native-auth.mjs", import.meta.url).href;
+  const authDial = `
+import { connect } from "node:net";
+import { startClaudeAuthRelay as start } from ${JSON.stringify(authModule)};
+export { ownsClaudeSocket, startClaudeAuthConnect } from ${JSON.stringify(authModule)};
+export const startClaudeAuthRelay = (directory, options) => start(directory, {
+  ...options, dial: () => connect(${auth.address().port}, "127.0.0.1"),
+});
+`;
+  const loader = join(base, "native-loader.mjs");
+  const substitutions = Object.fromEntries(Object.entries({
+    "../lib/gomodel-egress-relay.mjs": messages, "./gomodel-claude-native-auth.mjs": authDial,
+  }).map(([specifier, source]) => [specifier, "data:text/javascript," + encodeURIComponent(source)]));
+  await writeFile(loader, `
+const substitutions = ${JSON.stringify(substitutions)};
+export function resolve(specifier, context, next) {
+  if (context.parentURL?.endsWith("/gomodel-claude-operator.mjs") && Object.hasOwn(substitutions, specifier)) {
+    return { url: substitutions[specifier], shortCircuit: true };
+  }
+  return next(specifier, context);
+}
+`);
+  const pin = await writePlan(plan);
+  const child = spawn(node, ["--experimental-loader", loader, script, "enroll", planPath, pin],
+    { stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { output += data; });
+  const closed = once(child, "close");
+  t.after(() => { if (child.exitCode === null) child.kill("SIGTERM"); });
+  function cli(action, ...args) { return exec(node, [script, action, planPath, pin, ...args]); }
+  async function waitFor(path, accept) {
+    for (let attempt = 0; attempt < 400 && child.exitCode === null; attempt++) {
+      const value = await readFile(path, "utf8").catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return "";
+      });
+      if (value && accept(value)) return value;
+      await delay(50);
+    }
+    const receipts = await Promise.all(["restored", "restore-refused", "messages-refused"].map(name =>
+      readFile(join(work, name + ".json"), "utf8").catch(() => "")));
+    assert.fail("Missing " + path + "\n" + output + "\n" + receipts.join("\n") + "\n" +
+      await readFile(events, "utf8").catch(() => ""));
+  }
+  const ready = turn => waitFor(join(work, "ordinary-ready.json"), value => JSON.parse(value).turn === turn);
+  const input = join(base, "turn.json");
+  await writeFile(input, JSON.stringify({ text: "synthetic public turn" }), { mode: 0o600 });
+  await ready(1);
+  assert.equal(JSON.parse((await cli("turn", input)).stdout).turn, 1);
+  const receipt = JSON.parse(await waitFor(join(work, "accounting-1.json"), Boolean));
+  assert.deepEqual(receipt, { planSha256: pin, run: sha("owned-run"), attempt: sha("attempt"),
+    session: sha("session"), row: sha("upstream"), input: 3, output: 5, create: null, read: null });
+  await ready(2);
+  assert.equal(JSON.parse((await cli("turn", input)).stdout).turn, 2);
+  await waitFor(events, value => value.includes("outer-ipc-open-2"));
+  assert.equal(await hello.promise, 22, "auth tunnel carried the TLS ClientHello");
+  assert.equal(sockets.size, 1);
+  await assert.rejects(cli("turn", input), "serial admission refuses another turn while active");
+  await cli("stop");
+  await tunnelClosed.promise;
+  assert.deepEqual(await closed, [0, null]);
+  const log = await readFile(events, "utf8");
+  for (const event of ["custody-t3", "readonly-companion", "outer-ipc-cancelled", "native-interrupted",
+    "claude-exited", "native-stopped"]) assert.ok(log.includes(event), log);
+  assert.doesNotMatch(log, /gateway/);
+  assert.equal(sockets.size, 0);
+  assert.deepEqual(await readFile(settings), baseline);
+  const state = new DatabaseSync(join(base, "userdata/statev2.sqlite"), { readOnly: true });
+  try {
+    const row = state.prepare("SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ?")
+      .get(plan.lane.threadId);
+    assert.deepEqual(JSON.parse(row.payload_json).modelSelection, plan.direct);
+  } finally { state.close(); }
+  assert.deepEqual(JSON.parse(await readFile(join(work, "restored.json"), "utf8")),
+    { planSha256: pin, baselineSha256: sha(baseline), direct: plan.direct });
+  await assert.rejects(readFile(join(work, "accounting-2.json")), { code: "ENOENT" });
+  await assert.rejects(cli("turn", input));
+  const usage = new DatabaseSync(join(work, "usage.sqlite"), { readOnly: true });
+  try {
+    assert.deepEqual(usage.prepare("SELECT request_id, input_tokens, output_tokens FROM usage").all().map(row => ({ ...row })),
+      [{ request_id: "upstream", input_tokens: 3, output_tokens: 5 }]);
+  } finally { usage.close(); }
+  const authLog = await readFile(join(work, "auth.ndjson"), "utf8");
+  const [entry] = authLog.trim().split("\n").map(JSON.parse);
+  assert.deepEqual(Object.keys(entry), ["host", "time", "sentBytes", "receivedBytes"]);
+  assert.equal(entry.host, "platform.claude.com");
+  assert.ok(entry.sentBytes > 0);
+  assert.ok(![authLog, log, output].some(text => text.includes(marker)));
+  for (const file of ["usage.sqlite", "accounting-1.json", "claim.json", "staged.json", "restored.json"]) {
+    assert.ok(!(await readFile(join(work, file))).includes(marker), file);
+  }
+}
+
+test("public native login enrolls without FD 3, joins a turn, and stops both transports before exact restore",
+  { timeout: 65000, skip: process.platform !== "linux" }, publicApply(false, true));
