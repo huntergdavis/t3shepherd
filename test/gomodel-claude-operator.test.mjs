@@ -400,8 +400,8 @@ for (const phase of ["gateway", "native"]) {
     t => exerciseOperator(t, false, phase));
 }
 
-test("public apply hides custody, refuses host ownership, and joins IPC cancellation before restoring",
-  { timeout: 70000, skip: process.platform !== "linux" }, async t => {
+const publicApply = refuseRestore =>
+  async t => {
     const exec = promisify(execFile);
     const namespace = await exec("/usr/bin/unshare", ["--map-root-user", "--net", "--pid", "--fork",
       "/usr/bin/bwrap", "--unshare-user", "--disable-userns", "--unshare-pid",
@@ -413,6 +413,7 @@ test("public apply hides custody, refuses host ownership, and joins IPC cancella
     const { base, lane, settings, baseline, work } = await fixture(t, node);
     const marker = join(base, "outer-custody");
     const relayMarker = join(base, "outer-relay-state");
+    const refuseUpstream = join(base, "refuse-upstream");
     const events = join(lane.cwd, "events.log");
     await writeFile(marker, "inert-synthetic-marker", { mode: 0o600 });
     await writeFile(relayMarker, "outer-only relay state");
@@ -508,14 +509,21 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
     const transport = `
 import assert from "node:assert/strict";
 import { appendFileSync, existsSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 export function createClaudeStageEgress(custody, model, mode) {
   assert.equal(custody, "inert-synthetic-marker");
   assert.ok(existsSync(${JSON.stringify(marker)}));
   assert.ok(existsSync(${JSON.stringify(relayMarker)}));
   assert.deepEqual([model, mode], ["claude-sonnet-4-6", "oauth"]);
-  return async (method, route, input, signal) => {
+  return async (method, route, input, signal, observe) => {
     assert.deepEqual([method, route, input.body.model], ["POST", "/v1/messages?beta=true", model]);
     appendFileSync(${JSON.stringify(events)}, "outer-ipc-open\\n");
+    if (${refuseRestore}) {
+      while (!existsSync(${JSON.stringify(refuseUpstream)})) await delay(25, undefined, { signal });
+      observe("http_status", 403);
+      observe("unrecognized", "synthetic-sensitive-header");
+      throw new Error("synthetic-sensitive-body");
+    }
     return new Promise((resolve, reject) => signal.addEventListener("abort", () => {
       appendFileSync(${JSON.stringify(events)}, "outer-ipc-cancelled\\n");
       reject(signal.reason);
@@ -544,6 +552,32 @@ export function resolve(specifier, context, next) {
     assert.match(log, /outer-ipc-open/);
     assert.match(log, /custody-t3/);
     assert.match(log, /custody-gateway/);
+    if (refuseRestore) {
+      const staged = await readFile(settings);
+      assert.notDeepEqual(staged, baseline);
+      const holder = spawn("/usr/bin/sleep", ["45"], { cwd: lane.cwd, stdio: "ignore" });
+      const exited = once(holder, "close");
+      try {
+        await once(holder, "spawn");
+        await writeFile(refuseUpstream, "");
+        assert.equal((await closed)[0], 1, "restore failed closed");
+        const receipt = async name => JSON.parse(await readFile(join(work, name + ".json")));
+        assert.deepEqual(await receipt("messages-refused"),
+          { planSha256: pin, policyStage: "relay HTTP status", httpStatus: 403 });
+        assert.deepEqual(await receipt("host-restore-refused"),
+          { planSha256: pin, hostStage: "host lane process cwd" });
+        assert.deepEqual(await receipt("restore-refused"), {
+          planSha256: pin, failure: "strict stopped-state verification",
+          restoreStage: "host stopped-state verification", operationStage: "Messages transport or policy",
+          messagesStage: "private relay open",
+        });
+        assert.deepEqual(await readFile(settings), staged);
+        for (const name of ["restored", "accounting"]) {
+          await assert.rejects(readFile(join(work, name + ".json")), { code: "ENOENT" });
+        }
+      } finally { holder.kill(); await exited; }
+      return;
+    }
     await exec(node, [script, "rollback", planPath, pin]);
     assert.equal((await closed)[0], 1, "cancelled before joined accounting");
     log = await readFile(events, "utf8");
@@ -556,4 +590,10 @@ export function resolve(specifier, context, next) {
     assert.deepEqual({ plan: restored.planSha256, settings: restored.baselineSha256, direct: restored.direct },
       { plan: pin, settings: sha(baseline), direct });
     await assert.rejects(readFile(join(work, "accounting.json")), { code: "ENOENT" });
-  });
+  };
+
+test("public apply hides custody, refuses host ownership, and joins IPC cancellation before restoring",
+  { timeout: 70000, skip: process.platform !== "linux" }, publicApply(false));
+
+test("public apply records relay and host restore refusals with staged settings intact",
+  { timeout: 70000, skip: process.platform !== "linux" }, publicApply(true));
