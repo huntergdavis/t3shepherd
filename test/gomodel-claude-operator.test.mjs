@@ -4,6 +4,8 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { mkdir, open, readFile, copyFile, realpath, writeFile } from "node:fs/promises";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -128,6 +130,7 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
           }
           assert.equal(command.type, "message.dispatch");
           lastMessage = command.messageId;
+          if (durable) assert.equal(command.text, "\0".repeat(2048));
           turn++;
           const suffix = turn === 1 ? "" : "-" + turn;
           const run = { id: "owned-run" + suffix, userMessageId: command.messageId,
@@ -270,7 +273,10 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
     };
     const ready = number => readReceipt("ordinary-ready.json", value => value.turn === number);
     const input = join(base, "turn.json");
-    await writeFile(input, JSON.stringify({ text: "Synthetic work" }), { mode: 0o600 });
+    const maxText = "\0".repeat(2048);
+    await writeFile(input, JSON.stringify({ text: maxText + "a" }), { mode: 0o600 });
+    await assert.rejects(cli("turn", planPath, planSha, input));
+    await writeFile(input, JSON.stringify({ text: maxText }), { mode: 0o600 });
     await ready(1);
     assert.equal((await send()).status, 403);
     assert.equal(upstreamCalls, 0);
@@ -290,7 +296,32 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
     await cli("turn", planPath, planSha, input);
     for (let attempt = 0; attempt < 100 && upstreamCalls < 3; attempt++) await delay(40);
     assert.equal(upstreamCalls, 3);
-    await cli("stop", planPath, planSha);
+    // Pause the actual writer with an empty staging file. The public stop
+    // command must wait while the final name is absent.
+    const restored = join(work, "restored.json");
+    const { promise: writing, resolve: atWrite } = Promise.withResolvers();
+    const { promise: resume, resolve: finishWrite } = Promise.withResolvers();
+    const originalWrite = fsPromises.writeFile;
+    const write = t.mock.method(fsPromises, "writeFile", async (path, bytes, options) => {
+      if (path !== restored && !path.startsWith(restored + ".")) return originalWrite(path, bytes, options);
+      await originalWrite(path, "", options);
+      atWrite();
+      await resume;
+      return originalWrite(path, bytes);
+    });
+    syncBuiltinESMExports();
+    const stop = cli("stop", planPath, planSha).then(
+      () => ({ stopped: true }), error => ({ error }));
+    try {
+      assert.equal(await Promise.race([writing.then(() => "writing"), stop, delay(3500, "timeout")]), "writing");
+      await assert.rejects(readFile(restored), { code: "ENOENT" });
+      assert.equal(await Promise.race([stop, delay(300, "waiting")]), "waiting");
+    } finally {
+      finishWrite();
+      write.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await stop, { stopped: true });
     assert.ok(upstreamCanceled);
     assert.equal(view.runs[2].status, "interrupted");
     await assert.rejects(readFile(join(work, "accounting-3.json")), { code: "ENOENT" });
@@ -334,7 +365,7 @@ test("Claude operator joins one scoped Messages turn and rollback restores exact
   { timeout: 15000 }, t => exerciseOperator(t, false));
 
 test("Claude durable operator accounts two manual turns and fences intake on stop",
-  { timeout: 15000 }, t => exerciseOperator(t, false, undefined, true));
+  { timeout: 25000 }, t => exerciseOperator(t, false, undefined, true));
 
 test("Claude rollback delivers cancellation and refuses restoration over settings drift",
   { timeout: 15000 }, t => exerciseOperator(t, true));

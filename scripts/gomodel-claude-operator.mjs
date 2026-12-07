@@ -2,7 +2,7 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { constants } from "node:fs";
-import { access, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { access, link, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
@@ -33,13 +33,13 @@ function requireScope(value, stage) {
   if (!value) throw new Error("Claude operator refused " + stage);
 }
 
-async function privateBytes(path) {
+async function privateBytes(path, publishing = false) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
-    requireScope(info.isFile() && info.uid === process.getuid() && info.nlink === 1 &&
+    requireScope(info.isFile() && info.uid === process.getuid() && (info.nlink === 1 || (publishing && info.nlink === 2)) &&
       (info.mode & 0o777) === 0o600 && info.size <= 256 * 1024, "private file");
-    return await file.readFile();
+    if (info.nlink === 1) return await file.readFile();
   } finally { await file.close(); }
 }
 
@@ -47,6 +47,15 @@ async function privateDirectory(path) {
   const info = await lstat(path);
   requireScope(await realpath(path) === path && info.isDirectory() && info.uid === process.getuid() &&
     (info.mode & 0o777) === 0o700, "private directory");
+}
+
+async function publishTerminalReceipt(path, bytes) {
+  const temporary = path + "." + randomUUID();
+  try {
+    await writeFile(temporary, bytes, { flag: "wx", mode: 0o600 });
+    // Linking publishes complete bytes and refuses an existing terminal name.
+    await link(temporary, path);
+  } finally { await rm(temporary, { force: true }); }
 }
 
 async function replaceSettings(path, expected, bytes) {
@@ -68,7 +77,11 @@ async function verifyArtifacts(plan, names = ["t3", "claude", "gateway"]) {
   }
 }
 
-const validTurnText = text => typeof text === "string" && text.trim() && Buffer.byteLength(text) <= 2048;
+const maxTurnTextBytes = 2048;
+// A control byte can expand to six JSON bytes. Turn numbers are limited to 16.
+const maxTurnWireBytes = 6 * maxTurnTextBytes +
+  Buffer.byteLength(JSON.stringify({ planSha256: "0".repeat(64), turn: 16, text: "" }));
+const validTurnText = text => typeof text === "string" && text.trim() && Buffer.byteLength(text) <= maxTurnTextBytes;
 
 async function validatePlan(plan, durable) {
   const { lane, gatewayPort, maxOutput, inputReserve, maxTokens, expires, starts } = plan;
@@ -319,8 +332,12 @@ export async function runClaudeOperator(plan, {
   await verifyExited(lane.cwd);
   // The one-use directory is retained, including on refusal.
   if (!claimed) await mkdir(work, { mode: 0o700 });
-  const publish = (name, value) => writeFile(join(work, name + ".json"),
-    JSON.stringify({ planSha256: planSha, ...value }) + "\n", { flag: "wx", mode: 0o600 });
+  const publish = (name, value) => {
+    const path = join(work, name + ".json");
+    const bytes = JSON.stringify({ planSha256: planSha, ...value }) + "\n";
+    return name === "restored" || name === "restore-refused" ?
+      publishTerminalReceipt(path, bytes) : writeFile(path, bytes, { flag: "wx", mode: 0o600 });
+  };
   if (!claimed) await publish("claim", {});
   const cancel = new AbortController();
   const lifetime = AbortSignal.any([cancel.signal,
@@ -462,7 +479,7 @@ export async function runClaudeOperator(plan, {
             pendingTurn || planSha256 !== planSha || !validTurnText(text)) return false;
         pendingTurn = { text };
         return true;
-      });
+      }, maxTurnWireBytes);
       for (let turn = 1; turn <= plan.maxTurns && !lifetime.aborted; turn++) {
         phase = "ordinary work intake";
         readyTurn = turn;
@@ -577,7 +594,13 @@ async function cli([action, path, planSha, ...extra]) {
     if (durable) {
       const terminal = await until(async () => {
         for (const name of ["restore-refused", "restored"]) {
-          try { return { name, receipt: JSON.parse(await privateBytes(join(work, name + ".json"))) }; }
+          try {
+            const bytes = await privateBytes(join(work, name + ".json"), true);
+            // The publisher still holds the temporary link. Read only after it
+            // is removed, as for all other private operator files.
+            if (bytes === undefined) return;
+            return { name, receipt: JSON.parse(bytes) };
+          }
           catch (error) { if (error.code !== "ENOENT") throw error; }
         }
       }, "Claude restoration", 90_000);
