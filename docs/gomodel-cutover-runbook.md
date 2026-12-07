@@ -578,6 +578,37 @@ rollback. Exhaustion closes further intake for the window. The rollback
 command still addresses the original claim and can fence work during
 intake or an active turn.
 
+#### Durable enrollment for the named Pilot Pi lane
+
+Use a fresh private root and exact plan for the isolated
+`t3shepherd/vp-pi-persistent` lane. Set `durableEnrollment: true` and omit
+`notBefore`, `deadline`, `prompt` and `ordinaryWork`. Pin the same direct
+baseline, artifacts, per-turn budget, exact environment/thread IDs and
+dedicated port as for bounded apply. The distinct approval purpose is
+`pi-durable-enrollment`, with the exact plan digest and immutable owner
+decision. A spent or bounded approval cannot enroll the lane.
+
+Run `plan ROOT`, then `apply ROOT` under operator supervision from the
+accepted release. The routed apply starts the private lane and publishes
+`run/ordinary-ready.json` for turn 1 without dispatching an automatic
+smoke. Submit the first actual work request using `turn ROOT REQUEST_JSON`.
+Verify `run/accounting.json` binds the exact plan and native run to a single
+new scoped gateway row with matching request/completion identity and token
+totals. Continue using the next ready marker. Each accepted work turn has
+one exclusive submission, a fresh scoped native RPC session, one accounted
+attempt and zero retries. New
+intake opens after the previous usage join. Subsequent receipts are named
+`accounting-N.json`.
+
+The enrollment stays active as long as its owned supervisor remains live,
+until explicit `rollback ROOT`, operator shutdown, or a failed health or
+accounting check. The supervisor fences admission and applies the existing
+stopped-state restore checks. There is no automatic restart or claim reuse
+after a supervisor crash. Preserve the claim and resolve any unverified
+shutdown before starting anything in that private base. Explicit bypass at
+initial apply uses the saved direct launch and dispatches no work. Shared
+T3, other provider instances and Antigravity remain outside this operation.
+
 ### Private Claude operator command
 
 Use the accepted release of `scripts/gomodel-claude-operator.mjs` on Linux
