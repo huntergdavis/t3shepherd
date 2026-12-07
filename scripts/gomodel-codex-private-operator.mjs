@@ -95,24 +95,23 @@ async function checkStoppedBase(base) {
   }
 }
 
-// The custody caller supplies a dedicated, already scoped relay lease. It
+// The custody caller transfers a dedicated relay lease through acquireRelay. It
 // owns transport, the one-request reservation, budget enforcement, SSE
 // evidence and revocation. No upstream credential enters this worker.
 export async function runPrivateCodexOperator(input, {
-  planSha256, relay, signal, startNative = startNativePiT3, verifyChild = verifyAppServer,
+  planSha256, acquireRelay, signal, startNative = startNativePiT3, verifyChild = verifyAppServer,
   verifyGroupExited = nativeProcessGroupExited,
 } = {}) {
   const plan = structuredClone(input);
   const { lane, artifacts, pins, direct, budget, window, mcpArgs } = plan;
-  const lease = { ...relay };
   requireScope(digest(JSON.stringify(plan)) === planSha256 && plan.version === 1 &&
     lane.cwd === join(lane.base, "project") && lane.project === "t3shepherd" &&
-    lane.role === normalizeSlug(lane.role) && typeof plan.relayOrigin === "string" && lease.origin === plan.relayOrigin &&
+    lane.role === normalizeSlug(lane.role) && typeof plan.relayOrigin === "string" &&
     typeof plan.prompt === "string" && Buffer.byteLength(plan.prompt) > 0 && Buffer.byteLength(plan.prompt) <= 512 &&
     [budget.uploadBytes, budget.outputTokens, budget.totalTokens].every(n => Number.isSafeInteger(n) && n > 0) &&
     budget.uploadBytes <= 1024 * 1024 && budget.outputTokens <= 512 &&
     budget.outputTokens <= budget.totalTokens && budget.totalTokens <= 65536 &&
-    typeof lease.confirmApply === "function" && typeof lease.readReceipt === "function" && typeof lease.close === "function",
+    typeof acquireRelay === "function",
   "plan and relay contract");
   const lifetime = stageWindow(window, Date.now, signal).lifetime();
   const { base } = lane;
@@ -148,7 +147,7 @@ export async function runPrivateCodexOperator(input, {
     JSON.stringify({ planSha256, ...record }) + "\n", privateWrite);
   await publish("claim", {});
   const usageDb = join(base, "relay-usage.sqlite");
-  let native, binding, staged, routedConfig, startup = "not-spawned", identity, queued, admittedRun, joined;
+  let lease, native, binding, staged, routedConfig, startup = "not-spawned", identity, queued, admittedRun, joined;
   const scope = "/projects/" + lane.project + "/roles/" + lane.role;
   const project = signal => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, 5000, signal);
   const dispatch = (rpc, type, fields) => rpc("orchestration.dispatchCommand", {
@@ -156,6 +155,10 @@ export async function runPrivateCodexOperator(input, {
   }, 5000);
   try {
     requireScope(readUsage(usageDb).length === 0, "fresh relay usage");
+    lifetime.throwIfAborted();
+    lease = await acquireRelay(lifetime);
+    requireScope(lease?.origin === plan.relayOrigin && typeof lease.confirmApply === "function" &&
+      typeof lease.readReceipt === "function" && typeof lease.close === "function", "acquired relay contract");
     binding = await bindPrivateCodex({ lane, directSettings: baseline, directProfile: profile,
       directSelection: direct, mcpArgs, signal: lifetime,
       relay: { origin: lease.origin, token: lease.token, epoch: window.epoch, maxRequests: 1,
@@ -236,7 +239,7 @@ export async function runPrivateCodexOperator(input, {
     try {
       const stopOwned = async () => {
         try {
-          requireScope(await lease.close() === true, "relay revocation");
+          if (lease) requireScope(await lease.close() === true, "relay revocation");
           if (native) {
             requireScope(native.environmentId === lane.environmentId &&
               isDeepStrictEqual(await processIdentity(native.pid), identity), "owned native stop");

@@ -434,7 +434,13 @@ ensure the exact staged document survives native readback. The approved
 plan digest covers the UTF-8 bytes of `JSON.stringify(plan)`. The
 private `codex-operator` claim and fresh routed home are single-use.
 
-The custody adapter supplies `origin`, its scoped relay bearer,
+The caller owns relay custody through preflight and claim creation. The
+operator calls `acquireRelay(signal)` only after those checks and the fresh
+usage baseline pass. Successful return transfers custody to the operator,
+which closes the returned lease on every exit, including validation
+refusal. If acquisition rejects, the caller remains responsible for
+cleaning up any partial acquisition. The returned lease supplies
+`origin`, its scoped relay bearer,
 `confirmApply(signal)`, `readReceipt(signal)` and `close()`.
 `confirmApply` must independently read the actual scoped status and
 return the exact plan digest, epoch, origin, scope, model, apply time,

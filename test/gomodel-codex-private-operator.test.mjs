@@ -13,7 +13,7 @@ import { runPrivateCodexOperator } from "../scripts/gomodel-codex-private-operat
 const digest = value => createHash("sha256").update(value).digest("hex");
 const save = (path, value) => writeFile(path, value, { mode: 0o600 });
 
-for (const variant of ["accounted", "row-mismatch", "unverified-stop"]) {
+for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-baseline", "wrong-role", "wrong-relay"]) {
   test("private Codex operator scoped entry and rollback: " + variant, { timeout: 18000 }, async t => {
     const base = await mkdtemp(join(tmpdir(), "codex-operator-"));
     t.after(() => rm(base, { recursive: true, force: true }));
@@ -53,10 +53,10 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop"]) {
     state.prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, 'codex', 'provider-thread', ?, NULL, NULL)")
       .run(lane.threadId, lane.project, JSON.stringify({ modelSelection: direct }));
     registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
-    registry.prepare("INSERT INTO bindings VALUES (?, ?, ?, ?, NULL)").run(lane.environmentId, lane.project, lane.role, lane.threadId);
+    registry.prepare("INSERT INTO bindings VALUES (?, ?, ?, ?, NULL)").run(lane.environmentId, lane.project, variant === "wrong-role" ? "other" : lane.role, lane.threadId);
     usage.exec(`CREATE TABLE usage (request_id TEXT, provider_id TEXT, endpoint TEXT, provider_name TEXT, model TEXT,
       user_path TEXT, input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER)`);
-    let leaseClosed = false, nativeStopped = false, requests = 0, reads = 0;
+    let leaseClosed = false, nativeStopped = false, requests = 0, reads = 0, acquisitions = 0, spawns = 0;
     const server = createServer(async (request, response) => {
       requests++;
       assert.equal(request.url, "/v1/responses");
@@ -76,21 +76,26 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop"]) {
       deadline: new Date(Date.now() + 15000).toISOString() };
     const mcpArgs = ["mcp_servers.sheep-recall={enabled=false}", "mcp_servers.t3shepard-team={enabled=false}"];
     const plan = { version: 1, lane, artifacts: { t3: bin, codex: bin }, pins: { t3: pin, codex: pin },
-      direct, budget, window, relayOrigin: origin, mcpArgs, baselineSha256: digest(baseline), directProfileSha256: digest(profile), prompt: "Inert smoke." };
+      direct, budget, window, relayOrigin: origin, mcpArgs, baselineSha256: digest(variant === "stale-baseline" ? "stale" : baseline), directProfileSha256: digest(profile), prompt: "Inert smoke." };
     const planSha256 = digest(JSON.stringify(plan));
     let run;
+    const relay = {
+      origin: variant === "wrong-relay" ? "http://127.0.0.1:1" : origin,
+      token: "synthetic-relay",
+      confirmApply() {
+        reads++;
+        return { planSha256, budget, maxRequests: 1, origin, epoch: window.epoch, ready: true,
+          scope: "/projects/t3shepherd/roles/fixture", model: "gpt-6.2-sol", appliedAt: window.notBefore };
+      },
+      readReceipt: () => ({ epoch: window.epoch, attempts: 1, retries: 0, cleanEof: true, firstDelta: true,
+        requestId: "gateway", responseId: "response", tokens: [7, 3, 10] }),
+      close() { leaseClosed = true; return true; },
+    };
     const execute = runPrivateCodexOperator(plan, {
       planSha256,
-      relay: {
-        origin, token: "synthetic-relay",
-        confirmApply() {
-          reads++;
-          return { planSha256, budget, maxRequests: 1, origin, epoch: window.epoch, ready: true,
-            scope: "/projects/t3shepherd/roles/fixture", model: "gpt-6.2-sol", appliedAt: window.notBefore };
-        },
-        readReceipt: () => ({ epoch: window.epoch, attempts: 1, retries: 0, cleanEof: true, firstDelta: true,
-          requestId: "gateway", responseId: "response", tokens: [7, 3, 10] }),
-        close() { leaseClosed = true; return true; },
+      acquireRelay() {
+        acquisitions++;
+        return relay;
       },
       verifyChild(_native, proof, executable, expectedPin) {
         assert.equal(proof.home, join(base, "codex-routed"));
@@ -105,6 +110,7 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop"]) {
         return true;
       },
       async startNative({ env, detached }) {
+        spawns++;
         assert.ok(detached);
         const staged = JSON.parse(await readFile(settings));
         assert.equal(staged.providerInstances.codex.config.homePath, join(base, "codex-routed"));
@@ -134,8 +140,25 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop"]) {
           stop() { assert.ok(leaseClosed); nativeStopped = true; }, processState: () => "exited" };
       },
     });
+    const earlyErrors = {
+      "stale-baseline": /saved direct baseline/,
+      "wrong-role": /exact private role binding/,
+      "wrong-relay": /acquired relay contract/,
+    };
+    if (earlyErrors[variant]) {
+      await assert.rejects(execute, earlyErrors[variant]);
+      const transferred = variant === "wrong-relay";
+      assert.equal(acquisitions, Number(transferred));
+      assert.equal(leaseClosed, transferred);
+      assert.equal(spawns, 0);
+      assert.equal(requests, 0);
+      assert.deepEqual(await readFile(settings), baseline);
+      assert.deepEqual(await readFile(directPath), profile);
+      return;
+    }
     if (variant === "accounted") assert.deepEqual((await execute).tokens, [7, 3, 10]);
     else await assert.rejects(execute, variant === "row-mismatch" ? /joined relay accounting/ : /group ownership unresolved/);
+    assert.equal(acquisitions, 1);
     assert.equal(requests, 1);
     assert.ok(reads >= 2);
     assert.equal(nativeStopped, true);
