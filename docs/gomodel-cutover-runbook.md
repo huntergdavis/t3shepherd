@@ -486,9 +486,81 @@ listener and waits for the accounted stream to settle.
 
 This entry has no provider destination or credential reader. The
 end-to-end test supplies an inert stream and a fresh applied record.
-Production needs an independently authorized apply/readback producer and
-upstream custody binding. The fixed-body Codex canary keeps its own
-approval and receipt path.
+The fixed-body Codex canary keeps its own approval and receipt path.
+
+#### Isolated Codex apply and revert
+
+The VP runs one post-apply turn on an already provisioned, stopped private
+T3 base with exactly one active project and thread. Use the #356 plan above
+as mode-0600 `BASE/plan.json` and include
+`purpose: "codex-isolated-operator"`, the exact `host` and numeric `uid`,
+`baseIdentity` (`stat -c '%d:%i' "$base"`), and a `custody` object with
+the canonical absolute Unix `socket` and its `identity` (device and inode).
+Choose the exact unused IPv4 loopback `relayOrigin` before approving the
+plan. The listener binds that port and refuses a collision. Pin the
+approved digest of `JSON.stringify(JSON.parse(plan.json))`. The digest
+verifies the selected plan bytes after parsing. The VP verifies the actual
+approval before launch, and the custody producer authorizes that exact plan
+before applying or forwarding.
+
+From the reviewed checkout, with a private sibling TMPDIR and the approved
+plan and base, start the dedicated operator unit. For early revert, stop
+that same unit. Its main process handles SIGTERM and SIGINT through the
+operator's normal rollback. A finished successful run already reverted.
+
+```sh
+unit="t3shepherd-codex-$plan_sha256"
+systemd-run --user --unit="$unit" --collect --property=KillMode=mixed \
+  --property=TimeoutStopSec=240s --working-directory="$checkout" \
+  /usr/bin/env -i PATH=/usr/bin:/bin TMPDIR="$private_tmp" /usr/bin/node \
+  "$checkout/scripts/gomodel-codex-isolated-operator.mjs" apply "$base" "$plan_sha256"
+# Early revert while this exact unit is running
+systemctl --user stop "$unit.service"
+```
+
+Check `BASE/codex-operator/accounting.json` and `restored.json`. The first
+records the joined turn. The second records verified restore. An early
+stop can produce a restore receipt alone. Retain the claim and receipts.
+On a restore refusal or missing proof, keep that base stopped and reconcile
+it against the saved settings and observed teardown. A unit exit alone
+does not establish restore or revocation.
+
+The account-side producer owns an owner-only mode-0600 socket in a canonical
+mode-0700 directory. The consumer anchors it to that directory and checks
+socket ownership, mode and the approved inode on each exchange. This uses
+operator custody within the shared UID. The protocol provides no independent
+same-UID caller authentication. The producer must authenticate the approved
+operator invocation independently, such as by checking the kernel peer PID
+and its registered process start and unit. The native T3 and app-server
+processes must have no producer authority. The producer verifies this
+binding and the exact target before applying, forwarding or reporting usage.
+
+The consumer sends JSON over HTTP on the socket. Every POST carries `target`
+with the full lane, host, UID, purpose, plan digest, loopback origin, epoch,
+window, model, scope, budget, one-request limit, and fixed upstream method,
+origin and path. Its upstream is `POST https://chatgpt.com/backend-api/codex/responses`.
+The producer owns and validates TLS and the authorized account, strips
+credential echoes, bounds the request independently, and makes at most one
+attempt with zero retries. Only the producer sees the OAuth bearer and account.
+
+| POST path | Required producer response |
+| --- | --- |
+| `/v1/codex/apply` | HTTP 204 after applying the exact target. |
+| `/v1/codex/status` | HTTP 200 JSON `{target,state:"applied",appliedAt}`, or `{target,state:"revoked"}` after closure. The apply timestamp is canonical UTC and stable for this lease. |
+| `/v1/codex/responses` | Also receives `requestId` and `body`. Return HTTP 200 Responses SSE with the admitted request's validated completion, usage and clean terminal EOF. |
+| `/v1/codex/usage` | Also receives `requestId`. Return HTTP 204 until the real scoped usage record flushes, then HTTP 200 JSON `{target,requestId,responseId,tokens,attempts:1,retries:0,rows:1}` with `tokens` ordered input/output/total. |
+| `/v1/codex/revoke` | HTTP 204 after fencing the exact target, including an uncertain or partial apply. Support idempotent revocation for that target. |
+
+The consumer rereads applied status before forwarding. It joins the producer's
+usage readback with the locally observed stream and the completed native run
+before closing. On revert it closes local ingress and asks the producer to
+revoke, then rereads the exact revoked status separately. A mismatched or
+unavailable proof leaves restore unconfirmed. Use the same interface with an
+inert socket producer for offline work. A live start requires a named,
+reviewed provider/account-owner producer for this protocol, assigned OAuth
+custody for the fixed destination and model, and the exact isolated operator
+approval. This command has no credential reader, provider client or fallback
+to either one-use canary.
 
 ### Dedicated Pilot Pi operator command
 

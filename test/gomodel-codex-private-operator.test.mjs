@@ -1,20 +1,80 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
+import { directoryAnchor, fileIdentity } from "../lib/gomodel-stage-supervision.mjs";
+import { applyIsolatedCodex } from "../scripts/gomodel-codex-isolated-operator.mjs";
 import { prepareOfflineCodexRelay } from "../scripts/gomodel-codex-offline-relay.mjs";
 import { runPrivateCodexOperator } from "../scripts/gomodel-codex-private-operator.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
 const save = (path, value) => writeFile(path, value, { mode: 0o600 });
+const delta = 'data: {"type":"response.output_text.delta","delta":"fixture"}\n\n';
+const completion = 'data: {"type":"response.completed","response":{"id":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\ndata: [DONE]\n\n';
 
-for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverified-stop", "stale-baseline", "wrong-role", "wrong-relay"]) {
+async function custodyFixture(t, base, variant, callbacks) {
+  const directory = await open(base);
+  const socket = join(base, "account.sock");
+  let appliedAt, revoked = false, requestId, problem;
+  const server = createServer((req, res) => {
+    void (async () => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const { target, requestId: id, body } = JSON.parse(Buffer.concat(chunks));
+      assert.equal(req.method, "POST");
+      assert.deepEqual(target, callbacks.target());
+      switch (req.url) {
+        case "/v1/codex/apply":
+          assert.equal(appliedAt, undefined);
+          callbacks.apply();
+          appliedAt = new Date().toISOString();
+          return res.writeHead(204).end();
+        case "/v1/codex/status":
+          return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(
+            revoked ? { target, state: "revoked" } : { state: "applied", appliedAt, target: variant === "custody-scope" ?
+              { ...target, lane: { ...target.lane, threadId: "wrong" } } : target }));
+        case "/v1/codex/responses":
+          assert.ok(appliedAt && !revoked && !requestId);
+          requestId = id;
+          assert.equal(body.input, "Ordinary fixture work");
+          assert.equal(body.store, false);
+          assert.equal(body.max_output_tokens, 32);
+          callbacks.forward();
+          return res.writeHead(200, { "content-type": "text/event-stream" }).end(delta + completion);
+        case "/v1/codex/usage":
+          assert.equal(id, requestId);
+          return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+            target, requestId, responseId: "response", tokens: variant === "custody-usage" ? [7, 4, 11] : [7, 3, 10],
+            attempts: 1, retries: 0, rows: 1,
+          }));
+        case "/v1/codex/revoke":
+          await callbacks.revoke();
+          revoked = variant !== "custody-unverified";
+          return res.writeHead(204).end();
+        default: assert.fail("unknown custody operation");
+      }
+    })().catch(error => { problem = error; res.writeHead(500).end(); });
+  });
+  const address = join(directoryAnchor(directory), "account.sock");
+  server.listen(address);
+  await once(server, "listening");
+  await chmod(socket, 0o600);
+  t.after(async () => {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    await directory.close();
+    assert.equal(problem, undefined);
+  });
+  return { socket, identity: fileIdentity(await lstat(socket, { bigint: true })) };
+}
+
+for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverified-stop", "stale-baseline", "wrong-role",
+  "wrong-relay", "custody-accounted", "custody-scope", "custody-usage", "custody-unverified", "custody-stop"]) {
   test("private Codex operator scoped entry and rollback: " + variant, { timeout: 18000 }, async t => {
     const base = await mkdtemp(join(tmpdir(), "codex-operator-"));
     t.after(() => rm(base, { recursive: true, force: true }));
@@ -38,8 +98,9 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
     await save(join(base, "userdata/environment-id"), lane.environmentId);
     const state = new DatabaseSync(join(base, "userdata/statev2.sqlite"));
     const registry = new DatabaseSync(join(base, "roles.sqlite"));
-    const stalled = variant === "stalled-fixture";
-    const realLease = variant === "accounted" || stalled;
+    const custodied = variant.startsWith("custody-");
+    const stalled = variant === "stalled-fixture" || variant === "custody-stop";
+    const realLease = variant === "accounted" || stalled || custodied;
     const cancellation = new AbortController();
     const lateStream = Promise.withResolvers();
     let lateReads = 0;
@@ -64,7 +125,7 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
       user_path TEXT, input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER)`);
     let leaseClosed = false, nativeStopped = false, requests = 0, reads = 0, acquisitions = 0, spawns = 0;
     const appliedPath = join(base, "relay-applied.json");
-    const prepared = realLease ? await prepareOfflineCodexRelay({
+    const prepared = realLease && !custodied ? await prepareOfflineCodexRelay({
       base,
       async readApplied() {
         reads++;
@@ -80,10 +141,7 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
           cancellation.abort(new Error("cancel stalled fixture"));
           return lateStream.promise;
         }
-        return [
-          Buffer.from('data: {"type":"response.output_text.delta","delta":"fixture"}\n\n'),
-          Buffer.from('data: {"type":"response.completed","response":{"id":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\ndata: [DONE]\n\n'),
-        ];
+        return [Buffer.from(delta), Buffer.from(completion)];
       },
     }) : undefined;
     if (prepared) t.after(prepared.close);
@@ -102,14 +160,54 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
       t.after(() => { server.close(); server.closeAllConnections(); });
       await once(server, "listening");
     }
-    const origin = prepared?.origin ?? "http://127.0.0.1:" + server.address().port;
+    const portProbe = custodied ? createServer().listen(0, "127.0.0.1") : undefined;
+    if (portProbe) await once(portProbe, "listening");
+    const origin = prepared?.origin ?? "http://127.0.0.1:" + (server ?? portProbe).address().port;
+    if (portProbe) await new Promise(resolve => portProbe.close(resolve));
     const budget = { uploadBytes: 65536, outputTokens: 32, totalTokens: 300 };
     const window = { epoch: "fixture-epoch", notBefore: new Date(Date.now() - 1000).toISOString(),
       deadline: new Date(Date.now() + 15000).toISOString() };
     const mcpArgs = ["mcp_servers.sheep-recall={enabled=false}", "mcp_servers.t3shepard-team={enabled=false}"];
     const plan = { version: 1, lane, artifacts: { t3: bin, codex: bin }, pins: { t3: pin, codex: pin },
       direct, budget, window, relayOrigin: origin, mcpArgs, baselineSha256: digest(variant === "stale-baseline" ? "stale" : baseline), directProfileSha256: digest(profile), prompt: "Inert smoke." };
-    const planSha256 = digest(JSON.stringify(plan));
+    let planSha256;
+    if (custodied) {
+      Object.assign(plan, { purpose: "codex-isolated-operator", host: hostname(), uid: process.getuid(),
+        baseIdentity: fileIdentity(await stat(base, { bigint: true })) });
+      plan.custody = await custodyFixture(t, base, variant, {
+        target: () => ({ planSha256, origin, epoch: window.epoch, model: "gpt-6.2-sol", maxRequests: 1, budget, lane,
+          purpose: plan.purpose, host: plan.host, uid: plan.uid, notBefore: window.notBefore, deadline: window.deadline,
+          scope: "/projects/t3shepherd/roles/fixture",
+          upstream: { origin: "https://chatgpt.com", path: "/backend-api/codex/responses", method: "POST" } }),
+        apply() { acquisitions++; },
+        forward() {
+          requests++;
+          if (stalled) cancellation.abort(new Error("cancel stalled fixture"));
+        },
+        async revoke() {
+          await assert.rejects(fetch(origin + "/v1/responses"), error => error.cause?.code === "ECONNREFUSED");
+          if (variant === "custody-accounted") {
+            const accounting = JSON.parse(await readFile(join(base, "codex-operator/accounting.json"), "utf8"));
+            assert.deepEqual(accounting.tokens, [7, 3, 10]);
+          }
+          leaseClosed = true;
+        },
+      });
+      await save(join(base, "plan.json"), JSON.stringify(plan));
+    }
+    planSha256 = digest(JSON.stringify(plan));
+    if (variant === "custody-accounted") {
+      const oneUse = { ...plan, purpose: "codex-shared-stage" };
+      await save(join(base, "plan.json"), JSON.stringify(oneUse));
+      await assert.rejects(applyIsolatedCodex(base, digest(JSON.stringify(oneUse))), /plan refused/);
+      await save(join(base, "plan.json"), JSON.stringify(plan));
+      state.exec("INSERT INTO orchestration_v2_projection_threads SELECT 'other', project_id, provider_instance_id, " +
+        "active_provider_thread_id, payload_json, NULL, NULL FROM orchestration_v2_projection_threads LIMIT 1");
+      await assert.rejects(applyIsolatedCodex(base, planSha256), /plan refused/);
+      state.exec("DELETE FROM orchestration_v2_projection_threads WHERE thread_id='other'");
+      assert.equal(acquisitions, 0);
+      await assert.rejects(stat(join(base, "relay-usage.sqlite")), { code: "ENOENT" });
+    }
     const applied = { planSha256, budget, maxRequests: 1, origin, epoch: window.epoch, ready: true,
       scope: "/projects/t3shepherd/roles/fixture", model: "gpt-6.2-sol", appliedAt: window.notBefore };
     if (prepared) await save(appliedPath, JSON.stringify(applied));
@@ -125,7 +223,7 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
         requestId: "gateway", responseId: "response", tokens: [7, 3, 10] }),
       close() { leaseClosed = true; return true; },
     };
-    const execute = runPrivateCodexOperator(plan, {
+    const options = {
       planSha256, signal: cancellation.signal,
       async acquireRelay(signal) {
         acquisitions++;
@@ -184,22 +282,24 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
             const result = await responsePromise;
             assert.equal(result.status, 200);
             const response = await result.text();
-            if (prepared) assert.match(response, /response.output_text.delta[\s\S]*response.completed[\s\S]*\[DONE\]/u);
+            if (realLease) assert.match(response, /response.output_text.delta[\s\S]*response.completed[\s\S]*\[DONE\]/u);
             run = { ...run, status: "completed", completedAt: new Date().toISOString() };
           }
         };
         return { pid: process.pid, environmentId: lane.environmentId, rpc, withRollbackRpc: callback => callback(rpc),
           stop() { assert.ok(leaseClosed); nativeStopped = true; }, processState: () => "exited" };
       },
-    });
+    };
+    const execute = custodied ? applyIsolatedCodex(base, planSha256, options) : runPrivateCodexOperator(plan, options);
     const earlyErrors = {
       "stale-baseline": /saved direct baseline/,
       "wrong-role": /exact private role binding/,
       "wrong-relay": /acquired relay contract/,
+      "custody-scope": /apply status/,
     };
     if (earlyErrors[variant]) {
       await assert.rejects(execute, earlyErrors[variant]);
-      const transferred = variant === "wrong-relay";
+      const transferred = ["wrong-relay", "custody-scope"].includes(variant);
       assert.equal(acquisitions, Number(transferred));
       assert.equal(leaseClosed, transferred);
       assert.equal(spawns, 0);
@@ -208,7 +308,7 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
       assert.deepEqual(await readFile(directPath), profile);
       return;
     }
-    if (variant === "accounted") assert.deepEqual((await execute).tokens, [7, 3, 10]);
+    if (["accounted", "custody-accounted"].includes(variant)) assert.deepEqual((await execute).tokens, [7, 3, 10]);
     else if (stalled) {
       await assert.rejects(execute, /cancel stalled fixture/);
       assert.equal(run.status, "interrupted");
@@ -220,19 +320,28 @@ for (const variant of ["accounted", "stalled-fixture", "row-mismatch", "unverifi
       const db = new DatabaseSync(join(base, "relay-usage.sqlite"), { readOnly: true });
       try { assert.equal(db.prepare("SELECT count(*) AS count FROM usage").get().count, 0); }
       finally { db.close(); }
-    } else await assert.rejects(execute, variant === "row-mismatch" ? /joined relay accounting/ : /group ownership unresolved/);
+    } else await assert.rejects(execute, {
+      "row-mismatch": /joined relay accounting/,
+      "unverified-stop": /group ownership unresolved/,
+      "custody-usage": /joined upstream usage/,
+      "custody-unverified": /revocation readback/,
+    }[variant]);
     assert.equal(acquisitions, 1);
     assert.equal(requests, 1);
-    assert.ok(reads >= (prepared ? 4 : 2));
+    if (!custodied) assert.ok(reads >= (prepared ? 4 : 2));
     assert.equal(nativeStopped, true);
-    assert.deepEqual(selected, direct);
+    if (variant !== "custody-unverified") assert.deepEqual(selected, direct);
     assert.deepEqual(await readFile(directPath), profile);
-    if (variant === "unverified-stop") {
+    if (["unverified-stop", "custody-unverified"].includes(variant)) {
       assert.notDeepEqual(await readFile(settings), baseline);
       await assert.rejects(readFile(join(base, "codex-operator/restored.json")), { code: "ENOENT" });
+      assert.equal(JSON.parse(await readFile(join(base, "codex-operator/restore-refused.json"))).result, "restore-refused");
     } else {
       assert.deepEqual(await readFile(settings), baseline);
       assert.equal(JSON.parse(await readFile(join(base, "codex-operator/restored.json"))).planSha256, planSha256);
+    }
+    if (variant === "custody-usage") {
+      await assert.rejects(readFile(join(base, "codex-operator/accounting.json")), { code: "ENOENT" });
     }
   });
 }
