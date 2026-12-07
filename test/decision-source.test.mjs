@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -546,6 +546,48 @@ test("typed frontend admits only the registered caller and returns host evidence
   assert.equal(reopened.recordDisposition(refused), true);
   assert.equal(ledger.queryDecisions()[0].outcome_action, "refused");
   assert.equal(ledger.queryDecisions()[0].outcome_ok, 0);
+  const cliDesk = join(dir, "cli-desk");
+  mkdirSync(cliDesk, { mode: 0o700 });
+  const ingress = join(dir, "cli-ingress");
+  writeFileSync(ingress, callerToken + "\n", { mode: 0o600 });
+  const cli = new URL("../scripts/route-task.mjs", import.meta.url);
+  async function runCli(mode, record, config = {}) {
+    const child = spawn(process.execPath, [cli.pathname, mode], {
+      env: {
+        DESK_DATA: cliDesk, MODEL_TIER_ENVIRONMENT_ID: project.environmentId,
+        MODEL_TIER_PROJECT_ID: project.projectId, MODEL_TIER_ORIGIN: new URL(url).origin,
+        MODEL_TIER_INGRESS_FILE: ingress, ...config,
+      },
+      stdio: ["pipe", "pipe", "pipe"], signal: AbortSignal.timeout(10_000),
+    });
+    const exited = once(child, "close");
+    child.stdin.end(JSON.stringify(record));
+    const [stdout, stderr, [status]] = await Promise.all([child.stdout.toArray(), child.stderr.toArray(), exited]);
+    assert.equal(status, 0, Buffer.concat(stderr).toString());
+    return JSON.parse(Buffer.concat(stdout).toString());
+  }
+  const cliAdvice = await runCli("--advise", assignment);
+  assert.equal(cliAdvice.action, "tier.fast");
+  assert.equal(cliAdvice.decisionId.assignmentId, assignment.assignmentId);
+  assert.deepEqual(cliAdvice.decisionId.scope, scope);
+  const callsAfterAdvice = calls.length;
+  const cliFallback = await runCli("--advise", { assignmentId: "missing-metadata", scope });
+  assert.equal(cliFallback.action, "tier.standard");
+  assert.equal(calls.length, callsAfterAdvice);
+  const cliDisposition = { ...disposition, decisionId: cliAdvice.decisionId };
+  assert.deepEqual(await runCli("--disposition", { ...cliDisposition, assignmentId: "wrong-assignment" }),
+    { recorded: false });
+  assert.deepEqual(await runCli("--disposition", cliDisposition, { MODEL_TIER_INGRESS_FILE: "/absent" }),
+    { recorded: true });
+  assert.deepEqual(await runCli("--disposition", { ...cliDisposition, actualTier: "standard" }), { recorded: false });
+  assert.equal(calls.length, callsAfterAdvice);
+  const cliLedger = createTypedDecisionLedger(join(cliDesk, "decisions", "model-tier-advice-v1.sqlite"));
+  const [cliPending, cliRecorded] = cliLedger.queryDecisions();
+  assert.equal(cliPending.id, cliFallback.decisionId.id);
+  assert.equal(cliPending.outcome_at, null);
+  assert.equal(cliRecorded.id, cliAdvice.decisionId.id);
+  assert.equal(cliRecorded.outcome_action, "deep");
+  assert.equal(cliRecorded.outcome_ok, 1);
   assert.ok(calls.every(call => call.authenticated));
 });
 
