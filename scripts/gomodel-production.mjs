@@ -7,7 +7,7 @@ import { createServer } from "node:http";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { createGoModelBoundary, decisionsRoute, modelTierHostOperation, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute, modelTierHostOperation, modelTierRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
 import { createProductionModelTierHostBinding } from "../lib/decision-source.mjs";
 import { GOMODEL_URL, normalizeSlug, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 import { createSystemOneEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
@@ -202,7 +202,8 @@ async function runWorker(state, binary, project) {
 }
 
 export async function startProduction({ binary, state, credentials, port = publicPort, upstream, onTeardown = () => {}, smokeOutcome, modelTierHost, modelTierArm }) {
-  if (modelTierArm !== undefined) {
+  const typedOnly = modelTierArm !== undefined;
+  if (typedOnly) {
     if (modelTierHost || credentials.project !== "t3shepherd" ||
         [credentials.master, credentials.provider, credentials.decision, credentials.desk].includes(modelTierArm?.callerToken)) {
       throw failure();
@@ -217,6 +218,7 @@ export async function startProduction({ binary, state, credentials, port = publi
   if (hash.digest("hex") !== binarySha) throw failure();
   let privateWorker, handler, active = 0, stopping;
   const server = createServer({ requestTimeout: 10_000, headersTimeout: 5000 }, (req, res) => {
+    if (typedOnly && (req.method !== "POST" || req.url !== modelTierRoute)) return json(res, 403, { error: "denied" });
     if (!handler || active >= 8) return json(res, 503, { error: "gateway unavailable" });
     active++;
     void handler(req, res).finally(() => active--);
@@ -249,7 +251,7 @@ export async function startProduction({ binary, state, credentials, port = publi
     privateWorker.stdin.end(Buffer.from(credentials.master));
     const peer = createQualificationPeer(privateWorker, async (operation, body) => {
       if (handler && modelTierHost && operation === modelTierHostOperation) return modelTierHost.dispatch(operation, body);
-      if (!handler || operation !== "system-one" || !acceptsSystemOne(body)) return { status: 403, body: null };
+      if (typedOnly || !handler || operation !== "system-one" || !acceptsSystemOne(body)) return { status: 403, body: null };
       const result = await upstream("POST", systemOneRoute, body, AbortSignal.timeout(30_000));
       return { status: 200, body: await readFixtureJson(result.body) };
     }, undefined, 38_000);

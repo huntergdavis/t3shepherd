@@ -64,14 +64,35 @@ The runner checks the exact translated request, returned predicate and token tot
 
 ## Option A rollout candidate
 
-The typed model-tier producer is available only to an explicit one-shot
-`startProduction` caller with a named assignment, a distinct ingress bearer,
-and an expiry at most ten minutes away. The installed `--serve` entry does
-not supply an arm. A qualifying request spends the arm before egress,
-including on failure. The private host validates the original choice evidence
-before normalization. An arm belongs to one process lifetime and must not be
-recreated after a restart. Live provisioning requires a separate operator
-decision.
+The installed `--serve` entry does not supply a typed model-tier arm.
+A separately authorized operator can use the dedicated foreground launcher
+for one named Coordinator assignment. The launcher selects a separate IPv4
+loopback port that accepts only the typed advisory route. It owns shutdown on expiry, SIGTERM, SIGINT, or an explicit
+disarm request. The private host consumes the arm before the first upstream
+attempt and validates the original choice evidence before normalization.
+
+```sh
+node scripts/gomodel-model-tier-once.mjs --apply "$private_plan"
+node scripts/gomodel-model-tier-once.mjs --disarm "$one_shot_state"
+```
+
+Run disarm from a second terminal after the advice attempt, or earlier to
+cancel. Its receipt confirms shutdown only after the listener and worker
+stop. The stock unit is outside this lifecycle. The plan is an operator-owned
+0400 or 0600 JSON file with absolute `state`, `credentialDirectory` and
+`callerIngressFile` paths, the approved `assignmentId`, and integer epoch
+milliseconds `expiresAt` within ten minutes. The credential directory is
+private and dedicated to this operation. Use the existing production
+credential contract there and a distinct private typed ingress file. Pass
+file paths only. The ready receipt provides the selected origin for the
+registered Coordinator's `route-task.mjs --advise` call.
+
+The one-shot state must be a fresh, private 0700 directory. Its absolute
+`stop.sock` path must fit in 107 bytes. The reservation
+marker persists after shutdown or failed setup. Retain the directory and
+receipt on exit, especially when teardown is unconfirmed. Reusing the
+state is refused. Creating another state directory requires a separate
+authorization for another attempt.
 
 Only Jev Decisions and one project's read-only Desk usage are exposed on 127.0.0.1:8080. Chat remains a disposable qualification. The production system unit generates a fixed GoModel config inside its dedicated state directory. GoModel binds within a separate Linux network namespace, with no host TCP port or filesystem socket for raw access. Its only egress is loopback to the inherited IPC adapter. The host relay validates the translated System One text predicate and uses the fixed HTTPS path, checked DNS address and endpoint certificate. There is no client-selected upstream, fallback route or automatic upstream retry.
 
