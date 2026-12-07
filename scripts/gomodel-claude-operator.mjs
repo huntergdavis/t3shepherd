@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { constants } from "node:fs";
+import { constants, createReadStream } from "node:fs";
 import { access, link, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -31,6 +31,10 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const release = dirname(dirname(fileURLToPath(import.meta.url)));
 const inside = (path, root) => path === root || path.startsWith(root + "/");
 const nativeLoginRoute = "native-login-pass-through";
+const nativeLoginBudget = { inputReserve: 65536, maxOutput: 1024, maxTokens: 66560 };
+// Restore rechecks both pinned executables in the host after the worker has
+// independently checked them. This must fit inside the public stop deadline.
+const hostRestoreTimeoutMs = 30_000;
 const isNativeLogin = plan => plan.credentialRoute === nativeLoginRoute;
 const privateHome = base => join(base, "claude-home");
 const unfinished = run => !run.completedAt;
@@ -76,8 +80,10 @@ async function replaceSettings(path, expected, bytes) {
 async function verifyArtifacts(plan, names = ["t3", "claude", "gateway"]) {
   for (const name of names) {
     const path = plan.artifacts[name];
-    requireScope(isAbsolute(path) && path === await realpath(path) &&
-      digest(await readFile(path)) === plan.pins[name], "artifact " + name);
+    requireScope(isAbsolute(path) && path === await realpath(path), "artifact " + name);
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(path)) hash.update(chunk);
+    requireScope(hash.digest("hex") === plan.pins[name], "artifact " + name);
     await access(path, constants.X_OK);
   }
 }
@@ -99,7 +105,7 @@ async function validatePlan(plan, durable) {
     [lane.threadId, lane.environmentId].every(value => typeof value === "string" && value.length > 0) &&
     Number.isSafeInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535 &&
     [maxOutput, inputReserve, maxTokens].every(value => Number.isSafeInteger(value) && value > 0) &&
-    maxOutput + inputReserve <= maxTokens && maxTokens <= 64_000 &&
+    maxOutput + inputReserve <= maxTokens && maxTokens <= (isNativeLogin(plan) ? nativeLoginBudget.maxTokens : 64_000) &&
     (durable ? plan.durableEnrollment === true && plan.prompt === undefined &&
       (unboundedEnrollment || (launchWindow && Number.isSafeInteger(plan.maxTurns) && plan.maxTurns >= 1 && plan.maxTurns <= 16)) :
       launchWindow && plan.durableEnrollment === undefined && typeof plan.prompt === "string" &&
@@ -107,7 +113,8 @@ async function validatePlan(plan, durable) {
   "plan");
   for (const path of [lane.base, lane.cwd, join(lane.base, "userdata")]) await privateDirectory(path);
   requireScope(plan.credentialRoute === undefined || (isNativeLogin(plan) && durable &&
-    lane.role === "vp-claude-persistent" && inputReserve === 16384 && maxOutput === 256 && maxTokens === 16640 &&
+    lane.role === "vp-claude-persistent" && inputReserve === nativeLoginBudget.inputReserve &&
+    maxOutput === nativeLoginBudget.maxOutput && maxTokens === nativeLoginBudget.maxTokens &&
     isDeepStrictEqual(plan.direct, selection)), "credential route");
   if (isNativeLogin(plan)) {
     await privateDirectory(privateHome(lane.base));
@@ -801,7 +808,9 @@ async function cli([action, path, planSha, ...extra]) {
       let hostStage = "host direct artifact verification";
       try {
         if (phase === "restore") {
+          hostStage = "host auth relay stop";
           await closeAuth();
+          hostStage = "host direct artifact verification";
           await verifyArtifacts(plan, ["claude", "t3"]);
         }
         await requireHostStopped(plan, stage => { hostStage = stage; });
@@ -876,7 +885,8 @@ async function worker(path, planSha, hostNet) {
   try {
     await runClaudeOperator(plan, { planSha, signal: stop.signal, claimed: true, durable: plan.durableEnrollment === true,
       async verifyHost(phase) {
-        requireScope(await peer.call("host-stopped", { phase }) === true, "host stopped-state");
+        const deadline = phase === "restore" ? hostRestoreTimeoutMs : undefined;
+        requireScope(await peer.call("host-stopped", { phase }, deadline) === true, "host stopped-state");
       },
       openUpstream: (method, route, input, signal, turn) => peer.stream("messages", { method, route, input, turn }, signal,
         { openTimeoutMs: 45_000, pullTimeoutMs: 20_000 }) });

@@ -875,7 +875,7 @@ The `vp-claude-persistent` lane accepts only an exact reviewed plan with
 hit the #370 fence. A fresh plan must pin the T3 and Claude executables
 and companion manifest. Use the exact saved Sonnet 4.6 selection, the
 native project ID `t3shepherd`, its registered thread and role, and the
-16,384 input / 256 output / 16,640 total token ceilings.
+65,536 input / 1,024 output / 66,560 total token ceilings.
 
 The VP completes native Claude sign-in with the private lane HOME
 `BASE/claude-home` before enrollment. Keep that directory and its
