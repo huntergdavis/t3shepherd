@@ -12,7 +12,7 @@ async function openSocketDirectory(work) {
   return open(work, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
 }
 
-export async function serveDurableIntake(work, admit) {
+export async function serveDurableIntake(work, admit, maxBytes = acknowledgementMaxBytes) {
   const directory = await openSocketDirectory(work);
   const server = createServer({ headersTimeout: 5000, requestTimeout: 5000 }, async (req, res) => {
     try {
@@ -21,7 +21,7 @@ export async function serveDurableIntake(work, admit) {
       let bytes = 0;
       for await (const chunk of req) {
         bytes += chunk.length;
-        if (bytes > acknowledgementMaxBytes) throw refused();
+        if (bytes > maxBytes) throw refused();
         chunks.push(chunk);
       }
       const submission = JSON.parse(Buffer.concat(chunks));
