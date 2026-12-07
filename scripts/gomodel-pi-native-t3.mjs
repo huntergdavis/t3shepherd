@@ -66,7 +66,15 @@ export class NativePiT3StartupError extends Error {
   }
 }
 
-export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false }) {
+export function nativeProcessGroupExited(pid) {
+  try { process.kill(-pid, 0); return false; }
+  catch (error) {
+    if (error.code === "ESRCH") return true;
+    throw error;
+  }
+}
+
+export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false, detached = false }) {
   const issue = async scopes => {
     const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
       ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], { cwd, env, timeout: 35_000 });
@@ -81,7 +89,7 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     const port = await freePort();
     origin = "http://127.0.0.1:" + port;
     child = spawn(bin, ["serve", "--base-dir", base, "--host", "127.0.0.1",
-      "--port", String(port), "--no-browser"], { cwd, env, stdio: "ignore" });
+      "--port", String(port), "--no-browser"], { cwd, env, stdio: "ignore", detached });
     closed = new Promise(resolve => child.once("close", (_code, signal) => resolve(signal)));
     await once(child, "spawn");
   } catch (error) {
@@ -96,6 +104,7 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     try {
       child.kill("SIGTERM");
       assert.notEqual(await closed, "SIGKILL", "Disposable T3 shut down cleanly");
+      if (detached) await until(() => nativeProcessGroupExited(child.pid), "disposable T3 group exit", 5000);
     } finally {
       clearTimeout(deadline);
     }
