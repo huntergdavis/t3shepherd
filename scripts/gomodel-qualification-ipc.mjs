@@ -21,6 +21,11 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
       streams.set(input.id, controller);
       try {
         const stream = await openStream(input.op, input.input, controller.signal);
+        controller.signal.throwIfAborted();
+        if (stream.status === 401) {
+          streams.delete(input.id);
+          return { status: 401 };
+        }
         controller.iterator = stream.body[Symbol.asyncIterator]();
         const requestId = stream.requestId;
         return { type: stream.type, ...(typeof requestId === "string" && requestIdentity.test(requestId) && { requestId }) };
@@ -86,7 +91,9 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
     });
   }
 
-  async function stream(op, input, signal, { openTimeoutMs = timeoutMs, pullTimeoutMs = timeoutMs } = {}) {
+  async function stream(op, input, signal, {
+    openTimeoutMs = timeoutMs, pullTimeoutMs = timeoutMs, reportUnauthorized = false,
+  } = {}) {
     signal.throwIfAborted();
     const id = ++sequence;
     const close = () => { void call("stream-close", { id }).catch(() => {}); };
@@ -94,6 +101,10 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
     try {
       const result = await call("stream-open", { id, op, input }, openTimeoutMs, signal);
       signal.throwIfAborted();
+      if (reportUnauthorized && result.status === 401) {
+        signal.removeEventListener("abort", close);
+        return { status: 401 };
+      }
       if (result.type !== "text/event-stream") throw new Error("Private stream unavailable");
       async function* body() {
         try {

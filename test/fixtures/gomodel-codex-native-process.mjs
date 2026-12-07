@@ -12,7 +12,8 @@ import { installBoundWebSocket } from "./bound-websocket.mjs";
 const mode = basename(process.argv[1]), base = dirname(process.cwd());
 const read = path => JSON.parse(readFileSync(path));
 const { lane, relayOrigin, mcpArgs, baselineSha256 } = read(join(base, "plan.json"));
-const { foreign } = read(join(lane.cwd, "fixture.json"));
+const { scenario } = read(join(lane.cwd, "fixture.json"));
+const foreign = scenario === "foreign";
 const note = (event, details) => appendFileSync(join(base, "native-events.jsonl"),
   JSON.stringify({ event, ...details }) + "\n", { mode: 0o600 });
 const arg = flag => process.argv[process.argv.indexOf(flag) + 1];
@@ -35,12 +36,35 @@ if (mode === "auth") {
   process.on("message", async ({ text }) => {
     // This process represents the stock client in the synthetic lifecycle.
     const auth = read(join(home, "auth.json")).tokens;
-    const response = await fetch(origin + "/responses", {
+    const post = () => fetch(origin + "/responses", {
       method: "POST", headers: { "content-type": "application/json",
         authorization: "Bearer " + auth.access_token, "chatgpt-account-id": auth.account_id },
       body: JSON.stringify({ model: "gpt-6.2-sol", input: text, stream: true, store: false }),
     });
+    const response = await post();
+    if (scenario === "held" && response.status === 200) {
+      const reader = response.body.getReader();
+      const first = await reader.read();
+      assert.match(Buffer.from(first.value).toString("utf8"), /response\.output_text\.delta/u);
+      process.send({ status: 200, held: true });
+      try { while (!(await reader.read()).done) { /* wait for the relay to fence this stream */ } }
+      catch { /* stop can destroy a partially delivered SSE response */ }
+      return;
+    }
     const stream = await response.text();
+    if (scenario === "unauthorized" && response.status === 401) {
+      // Model the replay after local reload and again after refresh. The
+      // operator must already have spent this ordinal on the original request.
+      const copiesHeaders = response => ["www-authenticate", "set-cookie", "x-fixture-private", "content-type"]
+        .some(name => response.headers.has(name));
+      const retries = [];
+      for (let i = 0; i < 2; i++) {
+        const retry = await post();
+        retries.push({ status: retry.status, empty: await retry.text() === "", copiedHeaders: copiesHeaders(retry) });
+      }
+      process.send({ status: 401, empty: stream === "", copiedHeaders: copiesHeaders(response), retries });
+      return;
+    }
     if (response.status === 200) assert.match(stream, /response\.completed.*\n\ndata: \[DONE\]\n\n$/u);
     process.send({ status: response.status });
   });
@@ -99,9 +123,10 @@ if (mode === "auth") {
           env: { ...process.env, CODEX_HOME: config.homePath },
           stdio: ["ignore", "ignore", "ignore", "ipc"],
         });
-        app.on("message", ({ status }) => {
-          if (status === 200) complete("completed");
-          note("app-response", { status });
+        app.on("message", outcome => {
+          if (outcome.status === 200 && !outcome.held) complete("completed");
+          if (outcome.status === 401 && scenario === "unauthorized") complete("failed");
+          note("app-response", outcome);
         });
       }
       note("dispatch", { messageId: command.messageId, userMessageId, fresh: command.freshContext });

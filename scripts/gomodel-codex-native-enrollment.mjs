@@ -84,11 +84,7 @@ async function start(base, pin, signal) {
     return fencing ??= (async () => {
       state = "revoking";
       stop.abort();
-      const active = current;
-      await Promise.all([closeAuth(), (async () => {
-        await active?.body.return().catch(() => {});
-        await active?.transportClosed;
-      })()]);
+      await Promise.all([closeAuth(), current?.close()]);
       state = "revoked";
       return true;
     })();
@@ -118,37 +114,53 @@ async function start(base, pin, signal) {
       await checkStoppedBase(base);
       await checkNativeHome(plan);
       return true;
-    }, (operation, input, ioSignal) => {
+    }, async (operation, input, ioSignal) => {
       const { turn, ...request } = input ?? {};
       requireScope(operation === "responses" && state === "applied" && !signal.aborted &&
         (!current || current.finished) && Number.isSafeInteger(turn) && turn === lastTurn + 1 &&
         permitsNativeResponses(request.body, plan.budget));
       lastTurn = turn;
-      const slot = { finished: false };
-      current = slot;
       const active = AbortSignal.any([stop.signal, ioSignal, AbortSignal.timeout(30_000)]);
-      slot.body = (async function* () {
-        active.throwIfAborted();
-        const closed = Promise.withResolvers();
-        slot.transportClosed = closed.promise;
-        void closed.promise.catch(() => {});
-        let upstream;
-        try {
-          upstream = await open("POST", codexResponsesPath, request, active);
-          yield* upstream.body;
-        } finally {
+      active.throwIfAborted();
+      let opening = open("POST", codexResponsesPath, request, active), closing;
+      const slot = {
+        finished: false,
+        close: () => closing ??= (async () => {
           try {
-            if (upstream) {
+            // The TLS opener settles failures and status-only 401s after the
+            // request closes. A successful stream transfers that close proof.
+            const upstream = await opening.catch(() => undefined);
+            if (upstream && upstream.status !== 401) {
               requireScope(typeof upstream.closed?.then === "function");
               upstream.cancel();
               await upstream.closed;
             }
             slot.finished = true;
-            closed.resolve();
-          } catch (error) { closed.reject(error); throw error; }
+          } finally {
+            opening = undefined;
+            active.removeEventListener("abort", abort);
+          }
+        })(),
+      };
+      current = slot;
+      const abort = () => { void slot.close().catch(() => {}); };
+      active.addEventListener("abort", abort, { once: true });
+      try {
+        const upstream = await opening;
+        active.throwIfAborted();
+        if (upstream.status === 401) {
+          await slot.close();
+          return { status: 401 };
         }
-      })();
-      return { type: "text/event-stream", body: slot.body };
+        async function* body() {
+          try { yield* upstream.body; }
+          finally { await slot.close(); }
+        }
+        return { type: upstream.type, body: body() };
+      } catch (error) {
+        await slot.close();
+        throw error;
+      }
     });
     if (signal.aborted) cancel();
     const [code, killed] = await exited;
@@ -183,7 +195,7 @@ async function worker(base, pin, hostNetwork) {
   let relay;
   try {
     relay = await prepareNativeCodexRelay(plan, pin, { readStatus, stopProxy: proxy.stop, signal: stop.signal,
-      openUpstream: (request, signal) => peer.stream("responses", request, signal),
+      openUpstream: (request, signal) => peer.stream("responses", request, signal, { reportUnauthorized: true }),
       async revoke() {
         await peer.call("fence", { pin }).catch(() => {});
         const status = await readStatus();

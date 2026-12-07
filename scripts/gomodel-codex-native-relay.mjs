@@ -73,7 +73,9 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
   async function respond(req, res) {
     if (req.method !== "POST" || req.url !== route) return res.writeHead(404).end();
     const current = turn;
-    if (!current || current.admitted || closing || !authorize) return res.writeHead(409).end();
+    if (!current || closing || !authorize || lifetime.aborted || current.signal.aborted) return res.writeHead(409).end();
+    const unauthorized = () => res.writeHead(401, { "cache-control": "no-store", "content-length": "0" }).end();
+    if (current.admitted) return current.authRejected ? unauthorized() : res.writeHead(409).end();
     const disconnected = new AbortController();
     res.once("close", () => { if (!res.writableFinished) disconnected.abort(); });
     const active = AbortSignal.any([lifetime, current.signal, disconnected.signal, AbortSignal.timeout(30_000)]);
@@ -101,6 +103,13 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
     try {
       const requestId = randomUUID();
       const upstream = await openUpstream({ turn: current.number, body, authorization, account, sessionId }, active);
+      active.throwIfAborted();
+      if (upstream.status === 401) {
+        // The stock client reloads cached auth before it reaches refresh.
+        // Reject its retries locally with the same status to preserve recovery.
+        current.authRejected = true;
+        return unauthorized();
+      }
       const wire = { firstDeltaMs: null, doneEvents: 0 };
       let responseId;
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });

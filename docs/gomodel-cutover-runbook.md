@@ -633,6 +633,12 @@ response and scoped usage. Intake reopens after the join. Treat a missing
 receipt as unresolved and submit subsequent work only through the next
 ready ordinal.
 
+An upstream 401 returns an empty, locally generated 401 and spends the
+ordinal. Stock Codex reloads its login and can then refresh it through the
+auth tunnel. The lane rejects each subsequent Responses request for that
+ordinal locally with an empty 401, so recovery can advance without another
+upstream Responses attempt. The rejected turn writes no usage or accounting.
+
 On stop, check `codex-operator/restored.json` for the exact plan and
 baseline digests. The operator fences Responses and auth egress,
 interrupts only an owned active run, checks process exit, restores the

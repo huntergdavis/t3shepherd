@@ -51,7 +51,7 @@ async function close(server) {
   await new Promise(resolve => { server.close(resolve); server.closeAllConnections?.(); });
 }
 
-async function provision(root, foreign, authorization, account) {
+async function provision(root, scenario, authorization, account) {
   const base = join(root, "lane"), cwd = join(base, "project"), userdata = join(base, "userdata");
   const home = join(base, "codex-home"), directHome = join(base, "codex-direct");
   for (const path of [base, cwd, userdata, home, directHome]) await mkdir(path, { mode: 0o700 });
@@ -67,7 +67,7 @@ async function provision(root, foreign, authorization, account) {
   await save(settings, baseline);
   await save(join(directHome, "config.toml"), profile);
   await save(join(userdata, "environment-id"), lane.environmentId);
-  await save(join(cwd, "fixture.json"), JSON.stringify({ foreign }));
+  await save(join(cwd, "fixture.json"), JSON.stringify({ scenario }));
   for (const name of ["auth", "serve", "app-server"]) await save(join(cwd, name), 'void import("./native-fixture.mjs");\n');
   await copyFile(new URL("./fixtures/gomodel-codex-native-process.mjs", import.meta.url), join(cwd, "native-fixture.mjs"));
   await copyFile(new URL("./fixtures/bound-websocket.mjs", import.meta.url), join(cwd, "bound-websocket.mjs"));
@@ -122,8 +122,14 @@ async function scanPrivateFiles(root, exempt, values) {
   }
 }
 
-for (const foreign of [false, true]) {
-  test("public native-login Codex CLI and ticket RPC " + (foreign ? "refuse a foreign turn" : "join serial turns and restore"),
+for (const [scenario, description] of [
+  ["serial", "join serial turns and restore"],
+  ["foreign", "refuse a foreign turn"],
+  ["held", "fence active owned transport before interrupt and restore"],
+  ["unauthorized", "preserve a sanitized 401 and fence the replay"],
+]) {
+  const foreign = scenario === "foreign", held = scenario === "held", unauthorized = scenario === "unauthorized";
+  test("public native-login Codex CLI and ticket RPC " + description,
     { skip: !canNamespace, timeout: 65_000 }, async t => {
       const root = await mkdtemp(join(tmpdir(), "codex-native-login-"));
       let stopChild, upstream;
@@ -137,6 +143,7 @@ for (const foreign of [false, true]) {
       const bearer = randomBytes(32).toString("base64url"), account = "fixture-" + randomBytes(16).toString("hex");
       const tls = await certificate(root, fixtureUpstreamHost);
       const calls = [];
+      let transportClosed = false;
       upstream = httpsServer(tls, async (req, res) => {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
@@ -147,6 +154,22 @@ for (const foreign of [false, true]) {
           body.model === "gpt-6.2-sol" && body.input === "Synthetic turn " + number && body.store === false &&
           body.stream === true && !Object.hasOwn(body, "max_output_tokens");
         calls.push(exact);
+        if (exact && unauthorized) {
+          res.once("close", () => { transportClosed = true; });
+          res.writeHead(401, {
+            "content-type": "application/json",
+            "www-authenticate": 'Bearer error="invalid_token"',
+            "set-cookie": "upstream-fixture=" + bearer,
+            "x-fixture-private": account,
+          }).write(JSON.stringify({ blocked: bearer }));
+          return;
+        }
+        if (exact && held) {
+          res.once("close", () => { transportClosed = true; });
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write('data: {"type":"response.output_text.delta","delta":"synthetic"}\n\n');
+          return;
+        }
         const response = { status: "completed", id: "response-" + number,
           usage: { input_tokens: 7 + number, output_tokens: 3, total_tokens: 10 + number } };
         res.writeHead(exact ? 200 : 403, { "content-type": "text/event-stream" }).end(
@@ -154,10 +177,13 @@ for (const foreign of [false, true]) {
           "data: " + JSON.stringify({ type: "response.completed", response }) + "\n\n");
       });
       const port = await listen(upstream);
-      const f = await provision(root, foreign, bearer, account);
+      const f = await provision(root, scenario, bearer, account);
+      const pidFile = join(root, "native-host.pid");
       const child = spawn(process.execPath, ["--import", hook, cli, "start", f.base, f.pin], {
         env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", TMPDIR: tmpdir(),
-          CODEX_FIXTURE_TLS_PORT: String(port), CODEX_FIXTURE_TLS_CA: tls.certPath },
+          CODEX_FIXTURE_TLS_PORT: String(port), CODEX_FIXTURE_TLS_CA: tls.certPath,
+          ...(held && { CODEX_FIXTURE_NATIVE_PID_FILE: pidFile }),
+        },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let stdout = "", stderr = "";
@@ -178,25 +204,37 @@ for (const foreign of [false, true]) {
       await ready(1).catch(error => { throw new Error(stderr || error.message); });
       const pid = await nativePid(f.base);
       assert.ok(pid);
+      if (held) await save(pidFile, String(pid));
       assert.equal((await events()).some(event => event.event === "dispatch"), false);
-      for (let n = 1; n <= (foreign ? 1 : 2); n++) {
+      for (let n = 1; n <= (scenario === "serial" ? 2 : 1); n++) {
         const input = join(root, "turn-" + n + ".json");
         await save(input, JSON.stringify({ text: "Synthetic turn " + n }));
         const queued = await exec(process.execPath, [cli, "turn", f.base, f.pin, String(n), input]);
         assert.equal(JSON.parse(queued.stdout).turn, n);
         if (foreign) await until(async () => (await events()).some(event => event.event === "app-response" && event.status === 403),
           "foreign app-server refusal", 12_000);
-        else await ready(n + 1);
+        else if (held) await until(async () => (await events()).some(event => event.event === "app-response" && event.held),
+          "owned app-server received a delta", 12_000);
+        else if (unauthorized) {
+          const outcome = await until(async () => (await events()).find(event => event.event === "app-response"),
+            "app-server received authorization result", 12_000);
+          const rejection = { status: 401, empty: true, copiedHeaders: false };
+          assert.deepEqual(outcome, { event: "app-response", ...rejection, retries: [rejection, rejection] });
+        } else await ready(n + 1);
       }
-      child.kill("SIGTERM");
+      if (held) {
+        assert.deepEqual(calls, [true]);
+        assert.equal(transportClosed, false);
+      }
+      if (!unauthorized) assert.ok(child.kill("SIGTERM"));
       const [code, signal] = await exited;
-      assert.deepEqual([code, signal], [foreign ? 1 : 0, null], stderr);
+      assert.deepEqual([code, signal], [foreign || unauthorized ? 1 : 0, null], stderr);
       assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
       const trace = await events();
       assert.deepEqual(trace.find(item => item.event === "stopping"),
         { event: "stopping", authFenced: true, responsesFenced: true, receipt: false, baselineRestored: false });
-      assert.equal(trace.some(event => event.event === "interrupt"), false);
-      assert.equal(trace.filter(event => event.event === "rpc").length, foreign ? 3 : 4);
+      assert.deepEqual(trace.filter(event => event.event === "interrupt"), held ? [{ event: "interrupt", run: "fixture-run-1" }] : []);
+      assert.equal(trace.filter(event => event.event === "rpc").length, scenario === "serial" ? 4 : 3);
       const usage = new DatabaseSync(join(f.base, "relay-usage.sqlite"), { readOnly: true });
       const rows = usage.prepare("SELECT * FROM usage ORDER BY rowid").all();
       usage.close();
@@ -206,7 +244,7 @@ for (const foreign of [false, true]) {
         assert.equal(await exists(join(f.work, "accounting.json")), false);
         assert.equal(await exists(join(f.work, "restored.json")), false);
         assert.equal((await json(join(f.work, "restore-refused.json"))).planSha256, f.pin);
-      } else {
+      } else if (scenario === "serial") {
         assert.deepEqual(calls, [true, true]);
         assert.equal(JSON.parse(stdout).result, "restored");
         assert.equal(await readFile(f.settings, "utf8"), f.baseline);
@@ -222,6 +260,23 @@ for (const foreign of [false, true]) {
           assert.deepEqual(receipt.tokens, [row.input_tokens, row.output_tokens, row.total_tokens]);
           assert.equal(row.http_status, 200);
           assert.equal(row.user_path, "/projects/t3shepherd/roles/fixture");
+        }
+      } else {
+        assert.deepEqual(calls, [true]);
+        assert.equal(transportClosed, true);
+        assert.deepEqual(rows, []);
+        for (const name of ["accounting.json", "accounting-2.json", "ordinary-ready.json", "restore-refused.json"]) {
+          assert.equal(await exists(join(f.work, name)), false, name);
+        }
+        assert.equal((await json(join(f.work, "restored.json"))).baselineSha256, hash(f.baseline));
+        assert.equal(await readFile(f.settings, "utf8"), f.baseline);
+        assert.equal(await exists(join(f.home, "config.toml")), false);
+        if (held) {
+          assert.equal(JSON.parse(stdout).result, "restored");
+          const [closedIndex, interruptIndex, exitIndex] = ["outer-transport-closed", "interrupt", "native-exited-before-restore"]
+            .map(event => trace.findIndex(item => item.event === event));
+          assert.ok(closedIndex >= 0 && closedIndex < interruptIndex && interruptIndex < exitIndex,
+            "the actual outer request closed before the owned interrupt, and the native group exited before restore");
         }
       }
       assert.ok([bearer, account].every(value => !stdout.includes(value) && !stderr.includes(value)));
@@ -268,7 +323,7 @@ test("Codex auth CONNECT requires the pinned authority and matching TLS name", {
 test("native enrollment refuses loose auth file permissions before opening ingress", async t => {
   const root = await mkdtemp(join(tmpdir(), "codex-native-metadata-"));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const f = await provision(root, false, "synthetic-fixture", "fixture-account");
+  const f = await provision(root, "serial", "synthetic-fixture", "fixture-account");
   await chmod(f.auth, 0o644);
   await assert.rejects(exec(process.execPath, [cli, "start", f.base, f.pin]), { code: 1 });
   assert.equal(await exists(join(f.base, "codex-native-auth")), false);
