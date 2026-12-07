@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -508,7 +508,9 @@ test("typed frontend admits only the registered caller and returns host evidence
   const assignment = { assignmentId: "assignment-203", scope, metadata: task };
   const { decisionId, ...advice } = await advisor.advise(assignment);
   assert.deepEqual(advice, { action: "tier.fast", effort: "low" });
-  assert.deepEqual(decisionId, { id: 1, assignmentId: assignment.assignmentId, scope });
+  const { token, ...decisionRef } = decisionId;
+  assert.match(token, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(decisionRef, { id: 1, assignmentId: assignment.assignmentId, scope });
   const fallback = await advisor.advise({ assignmentId: "assignment-204", scope });
   assert.equal(fallback.action, "tier.standard");
   assert.equal(fallback.decisionId.id, 2);
@@ -545,4 +547,34 @@ test("typed frontend admits only the registered caller and returns host evidence
   assert.equal(ledger.queryDecisions()[0].outcome_action, "refused");
   assert.equal(ledger.queryDecisions()[0].outcome_ok, 0);
   assert.ok(calls.every(call => call.authenticated));
+});
+
+test("a stale decision receipt cannot update a replacement ledger with the same ID and assignment", async t => {
+  const deskData = mkdtempSync(join(tmpdir(), "typed-ledger-replacement-"));
+  t.after(() => rmSync(deskData, { recursive: true, force: true }));
+  const scope = { environmentId: project.environmentId, projectId: project.projectId,
+    workflow: "model-tier-advice/v1", rubric: "model_tier_advice_v1" };
+  const advisor = createCoordinatorTaskAdvisor({
+    deskData, ...project, requestEvidence: () => assert.fail("Local default must not call upstream"),
+  });
+  const assignment = { assignmentId: "same-assignment", scope };
+  const old = (await advisor.advise(assignment)).decisionId;
+  renameSync(join(deskData, "decisions"), join(deskData, "previous-decisions"));
+  const replacement = (await advisor.advise(assignment)).decisionId;
+
+  assert.equal(old.id, replacement.id);
+  assert.equal(old.assignmentId, replacement.assignmentId);
+  assert.deepEqual(old.scope, replacement.scope);
+  const disposition = {
+    ...assignment, verified: true, outcome: "success", actualTier: "standard",
+    native: { taskId: "task-203", threadId: "writer-thread", runId: "writer-run" },
+  };
+  const ledger = createTypedDecisionLedger(join(deskData, "decisions", "model-tier-advice-v1.sqlite"));
+  assert.equal(advisor.recordDisposition({ ...disposition, decisionId: old }), false);
+  assert.notEqual(old.token, replacement.token);
+  assert.equal(ledger.queryDecisions()[0].outcome_at, null);
+  assert.equal(advisor.recordDisposition({ ...disposition, decisionId: replacement }), true);
+  assert.equal(ledger.queryDecisions()[0].outcome_ok, 1);
+  const prior = createTypedDecisionLedger(join(deskData, "previous-decisions", "model-tier-advice-v1.sqlite"));
+  assert.equal(prior.queryDecisions()[0].outcome_at, null);
 });

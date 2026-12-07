@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { realpath } from "node:fs/promises";
@@ -14,6 +15,8 @@ const source = "opencode-decisions/gpt-6-luna-decision";
 const tiers = new Map([["fast", "low"], ["standard", "medium"], ["deep", "high"]]);
 const defaultAdvice = Object.freeze({ action: "tier.standard", effort: "medium" });
 const identifier = value => typeof value === "string" && /^[a-zA-Z0-9_.:/-]{1,256}$/.test(value);
+const isDecisionToken = value => typeof value === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const typed = { schema_version: 1, spec_id: rubric, type: "choice" };
 
 /**
@@ -31,7 +34,7 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
   const scopeMatches = (candidate, keys = Object.keys(scope)) =>
     candidate && Object.keys(candidate).length === keys.length &&
     keys.every(key => Object.hasOwn(candidate, key) && candidate[key] === scope[key]);
-  function ledger(assignmentId, create = false) {
+  function ledger(assignmentId, decisionToken, create = false) {
     const root = lstatSync(deskRoot);
     if (!root.isDirectory() || realpathSync(deskRoot) !== deskRoot || root.uid !== process.getuid() ||
         (root.mode & 0o7777) !== 0o700) throw new Error("Desk root must be private");
@@ -41,7 +44,7 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
       catch (error) { if (error.code !== "EEXIST") throw error; }
     }
     return createTypedDecisionLedger(join(directory, "model-tier-advice-v1.sqlite"), {
-      binding: [environmentId, projectId, workflow, rubric, assignmentId],
+      binding: [environmentId, projectId, workflow, rubric, assignmentId, decisionToken],
     });
   }
 
@@ -70,8 +73,9 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
       }
       const advice = { action: "tier." + decision.action, effort: tiers.get(decision.action) };
       try {
-        const id = ledger(assignmentId, true).recordDecision({ workflow: "model-tier-advice-v1", project, decision });
-        return { ...advice, decisionId: { id, assignmentId, scope } };
+        const token = randomUUID();
+        const id = ledger(assignmentId, token, true).recordDecision({ workflow: "model-tier-advice-v1", project, decision });
+        return { ...advice, decisionId: { id, token, assignmentId, scope } };
       } catch {
         return advice;
       }
@@ -79,7 +83,7 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
     recordDisposition(disposition) {
       const { assignmentId, scope: receiptScope, decisionId, verified, outcome, actualTier, native } = disposition ?? {};
       if (verified !== true || !identifier(assignmentId) || !scopeMatches(receiptScope) ||
-          decisionId?.assignmentId !== assignmentId || !scopeMatches(decisionId.scope) ||
+          decisionId?.assignmentId !== assignmentId || !scopeMatches(decisionId.scope) || !isDecisionToken(decisionId.token) ||
           !Number.isSafeInteger(decisionId.id) || decisionId.id < 1 ||
           !identifier(native?.taskId) || !identifier(native?.threadId) || !identifier(native?.runId) ||
           (native.receiptId !== undefined && !identifier(native.receiptId)) ||
@@ -87,7 +91,7 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
           (outcome === "refused" ? actualTier !== undefined : !tiers.has(actualTier))) return false;
 
       try {
-        return ledger(assignmentId).recordOutcome(decisionId.id, {
+        return ledger(assignmentId, decisionId.token).recordOutcome(decisionId.id, {
           action: actualTier ?? "refused", ok: outcome === "success",
         });
       } catch {
