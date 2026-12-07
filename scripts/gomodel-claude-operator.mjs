@@ -78,13 +78,16 @@ async function verifyArtifacts(plan, names = ["t3", "claude", "gateway"]) {
 }
 
 const maxTurnTextBytes = 2048;
-// A control byte can expand to six JSON bytes. Turn numbers are limited to 16.
+// A control byte can expand to six JSON bytes. Reserve room for a safe integer turn.
 const maxTurnWireBytes = 6 * maxTurnTextBytes +
-  Buffer.byteLength(JSON.stringify({ planSha256: "0".repeat(64), turn: 16, text: "" }));
+  Buffer.byteLength(JSON.stringify({ planSha256: "0".repeat(64), turn: Number.MAX_SAFE_INTEGER, text: "" }));
 const validTurnText = text => typeof text === "string" && text.trim() && Buffer.byteLength(text) <= maxTurnTextBytes;
 
 async function validatePlan(plan, durable) {
   const { lane, gatewayPort, maxOutput, inputReserve, maxTokens, expires, starts } = plan;
+  const launchWindow = Date.parse(starts) <= Date.now() && Date.now() < Date.parse(expires) &&
+    Date.parse(expires) - Date.parse(starts) <= 3_600_000;
+  const unboundedEnrollment = !["starts", "expires", "maxTurns"].some(key => Object.hasOwn(plan, key));
   requireScope(isAbsolute(lane.base) && lane.cwd === join(lane.base, "project") &&
     lane.project === "t3shepherd" && /^[a-z0-9-]+$/.test(lane.role) &&
     !["shared", "unassigned"].includes(lane.role) &&
@@ -92,11 +95,9 @@ async function validatePlan(plan, durable) {
     Number.isSafeInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535 &&
     [maxOutput, inputReserve, maxTokens].every(value => Number.isSafeInteger(value) && value > 0) &&
     maxOutput + inputReserve <= maxTokens && maxTokens <= 64_000 &&
-    Date.parse(starts) <= Date.now() && Date.now() < Date.parse(expires) &&
-    Date.parse(expires) - Date.parse(starts) <= 3_600_000 &&
     (durable ? plan.durableEnrollment === true && plan.prompt === undefined &&
-      Number.isSafeInteger(plan.maxTurns) && plan.maxTurns >= 1 && plan.maxTurns <= 16 :
-      plan.durableEnrollment === undefined && typeof plan.prompt === "string" &&
+      (unboundedEnrollment || (launchWindow && Number.isSafeInteger(plan.maxTurns) && plan.maxTurns >= 1 && plan.maxTurns <= 16)) :
+      launchWindow && plan.durableEnrollment === undefined && typeof plan.prompt === "string" &&
       plan.prompt.length > 0 && plan.prompt.length <= 4096),
   "plan");
   for (const path of [lane.base, lane.cwd, join(lane.base, "userdata")]) await privateDirectory(path);
@@ -480,7 +481,8 @@ export async function runClaudeOperator(plan, {
         pendingTurn = { text };
         return true;
       }, maxTurnWireBytes);
-      for (let turn = 1; turn <= plan.maxTurns && !lifetime.aborted; turn++) {
+      const turnLimit = plan.maxTurns ?? Number.MAX_SAFE_INTEGER;
+      for (let turn = 1; turn <= turnLimit && !lifetime.aborted; turn++) {
         phase = "ordinary work intake";
         readyTurn = turn;
         await publishPilotPiJson(join(work, "ordinary-ready.json"), { planSha256: planSha, turn });
@@ -659,7 +661,8 @@ async function cli([action, path, planSha, ...extra]) {
           if (error.code !== "ENOENT") throw error;
           return false;
         });
-        requireScope(!canceled && turn === opened + 1 && turn <= plan.maxTurns, "durable OAuth admission");
+        requireScope(!canceled && Number.isSafeInteger(turn) && turn === opened + 1 &&
+          turn <= (plan.maxTurns ?? Number.MAX_SAFE_INTEGER), "durable OAuth admission");
       }
       requireScope(operation === "messages" && method === "POST" && messagePath(route) &&
         (durable || (Date.now() < Date.parse(plan.expires) && !opened)) &&

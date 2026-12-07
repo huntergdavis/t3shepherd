@@ -789,12 +789,12 @@ does not dispatch a direct provider turn.
 #### Durable isolated Claude enrollment
 
 Use a fresh private base and a separately approved, digest-pinned plan
-with `durableEnrollment: true` and `maxTurns` from 1 to 16. Omit
-`prompt`. The start and expiration timestamps bound when enrollment
-can begin. After enrollment, the isolated process waits for manual
-work until explicit stop, the turn ceiling, or a failed check. Each
-turn uses fresh context and the existing Messages input and output
-ceilings. Keep the stock settings defaults in the stopped,
+with `durableEnrollment: true`. For enrollment that lasts until explicit
+stop or a failed check, omit `starts`, `expires`, and `maxTurns`. Omit
+`prompt` in either enrollment mode. A capped enrollment still requires
+all three limit fields. Its start window is at most one hour and
+`maxTurns` is from 1 to 16. Each manually admitted turn uses fresh context
+and the existing Messages input and output ceilings. Keep the stock settings defaults in the stopped,
 post-bootstrap baseline and verify the saved direct selection before
 pinning the plan.
 

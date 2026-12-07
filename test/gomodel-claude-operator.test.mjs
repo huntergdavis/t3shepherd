@@ -79,8 +79,9 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
   const controller = new AbortController();
   t.after(() => controller.abort());
   const plan = { lane, artifacts: { claude: "/synthetic/claude" }, direct, baselineSha256: sha(baseline),
-    expires: new Date(Date.now() + 12000).toISOString(), maxOutput: 20, maxTokens: 4020, inputReserve: 4000,
-    ...(durable ? { durableEnrollment: true, maxTurns: 3 } : { prompt: "Synthetic request" }) };
+    maxOutput: 20, maxTokens: 4020, inputReserve: 4000,
+    ...(durable ? { durableEnrollment: true } :
+      { expires: new Date(Date.now() + 12000).toISOString(), prompt: "Synthetic request" }) };
   const planPath = join(base, "plan.json");
   const planBytes = JSON.stringify(plan);
   const planSha = sha(planBytes);
@@ -364,7 +365,7 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
 test("Claude operator joins one scoped Messages turn and rollback restores exact bytes",
   { timeout: 15000 }, t => exerciseOperator(t, false));
 
-test("Claude durable operator accounts two manual turns and fences intake on stop",
+test("Claude uncapped enrollment accounts manual turns and fences intake on stop",
   { timeout: 25000 }, t => exerciseOperator(t, false, undefined, true));
 
 test("Claude rollback delivers cancellation and refuses restoration over settings drift",
