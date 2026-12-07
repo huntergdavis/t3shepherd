@@ -464,6 +464,32 @@ the direct profile and native selection by readback. Preserve the claim
 and receipts. A `restore-refused.json` keeps the isolated base stopped
 for reconciliation.
 
+#### Inert Codex relay custody adapter
+
+`prepareOfflineCodexRelay({base, readApplied, openFixtureStream})` in
+`scripts/gomodel-codex-offline-relay.mjs` prepares a fresh loopback
+listener and private usage database. Include its returned origin in the
+exact #356 plan. Wire the operator's `acquireRelay(signal)` to
+`prepared.acquireRelay(plan, planSha256, signal)`. The caller closes its
+prepared resources if acquisition fails or preflight refuses before
+acquisition. On successful return the operator owns the lease.
+
+The readback supplier must return the exact current plan digest, origin,
+epoch, lane scope, model, one-request allowance, budgets, ready flag and
+apply time. The adapter reads it during acquisition and again before
+spending the request. The injected fixture stream supplies an output
+delta, a completed response with an ID and token counts, and a clean
+terminal frame and EOF. The adapter matches one scoped request,
+verifies its wire accounting, commits one scoped usage row, and publishes
+the receipt before close. Close fences the loopback bearer, closes the
+listener and waits for the accounted stream to settle.
+
+This entry has no provider destination or credential reader. The
+end-to-end test supplies an inert stream and a fresh applied record.
+Production needs an independently authorized apply/readback producer and
+upstream custody binding. The fixed-body Codex canary keeps its own
+approval and receipt path.
+
 ### Dedicated Pilot Pi operator command
 
 `scripts/gomodel-pi-operator.mjs` owns a separate native T3 base, one

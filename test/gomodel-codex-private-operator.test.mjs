@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
+import { prepareOfflineCodexRelay } from "../scripts/gomodel-codex-offline-relay.mjs";
 import { runPrivateCodexOperator } from "../scripts/gomodel-codex-private-operator.mjs";
 
 const digest = value => createHash("sha256").update(value).digest("hex");
@@ -37,8 +38,9 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
     await save(join(base, "userdata/environment-id"), lane.environmentId);
     const state = new DatabaseSync(join(base, "userdata/statev2.sqlite"));
     const registry = new DatabaseSync(join(base, "roles.sqlite"));
-    const usage = new DatabaseSync(join(base, "relay-usage.sqlite"));
-    t.after(() => { state.close(); registry.close(); usage.close(); });
+    const realLease = variant === "accounted";
+    const usage = realLease ? undefined : new DatabaseSync(join(base, "relay-usage.sqlite"));
+    t.after(() => { state.close(); registry.close(); usage?.close(); });
     state.exec(`
       CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, archived_at TEXT, deleted_at TEXT);
       CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT, project_id TEXT, provider_instance_id TEXT,
@@ -54,10 +56,28 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
       .run(lane.threadId, lane.project, JSON.stringify({ modelSelection: direct }));
     registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
     registry.prepare("INSERT INTO bindings VALUES (?, ?, ?, ?, NULL)").run(lane.environmentId, lane.project, variant === "wrong-role" ? "other" : lane.role, lane.threadId);
-    usage.exec(`CREATE TABLE usage (request_id TEXT, provider_id TEXT, endpoint TEXT, provider_name TEXT, model TEXT,
+    usage?.exec(`CREATE TABLE usage (request_id TEXT, provider_id TEXT, endpoint TEXT, provider_name TEXT, model TEXT,
       user_path TEXT, input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER)`);
     let leaseClosed = false, nativeStopped = false, requests = 0, reads = 0, acquisitions = 0, spawns = 0;
-    const server = createServer(async (request, response) => {
+    const appliedPath = join(base, "relay-applied.json");
+    const prepared = realLease ? await prepareOfflineCodexRelay({
+      base,
+      async readApplied() {
+        reads++;
+        return JSON.parse(await readFile(appliedPath, "utf8"));
+      },
+      async *openFixtureStream(payload) {
+        requests++;
+        assert.equal(payload.model, "gpt-6.2-sol");
+        assert.equal(payload.input, "Ordinary fixture work");
+        assert.equal(payload.store, false);
+        assert.equal(payload.max_output_tokens, 32);
+        yield Buffer.from('data: {"type":"response.output_text.delta","delta":"fixture"}\n\n');
+        yield Buffer.from('data: {"type":"response.completed","response":{"id":"response","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}\n\ndata: [DONE]\n\n');
+      },
+    }) : undefined;
+    if (prepared) t.after(prepared.close);
+    const server = realLease ? undefined : createServer(async (request, response) => {
       requests++;
       assert.equal(request.url, "/v1/responses");
       assert.equal(request.headers.authorization, "Bearer synthetic-relay");
@@ -68,9 +88,11 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
           "codex", "gpt-6.2-sol", "/projects/t3shepherd/roles/fixture", 7, 3, 10);
       response.writeHead(200, { "content-type": "text/event-stream" }).end("data: [DONE]\n\n");
     }).listen(0, "127.0.0.1");
-    t.after(() => { server.close(); server.closeAllConnections(); });
-    await once(server, "listening");
-    const origin = "http://127.0.0.1:" + server.address().port;
+    if (server) {
+      t.after(() => { server.close(); server.closeAllConnections(); });
+      await once(server, "listening");
+    }
+    const origin = prepared?.origin ?? "http://127.0.0.1:" + server.address().port;
     const budget = { uploadBytes: 65536, outputTokens: 32, totalTokens: 300 };
     const window = { epoch: "fixture-epoch", notBefore: new Date(Date.now() - 1000).toISOString(),
       deadline: new Date(Date.now() + 15000).toISOString() };
@@ -78,14 +100,16 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
     const plan = { version: 1, lane, artifacts: { t3: bin, codex: bin }, pins: { t3: pin, codex: pin },
       direct, budget, window, relayOrigin: origin, mcpArgs, baselineSha256: digest(variant === "stale-baseline" ? "stale" : baseline), directProfileSha256: digest(profile), prompt: "Inert smoke." };
     const planSha256 = digest(JSON.stringify(plan));
+    const applied = { planSha256, budget, maxRequests: 1, origin, epoch: window.epoch, ready: true,
+      scope: "/projects/t3shepherd/roles/fixture", model: "gpt-6.2-sol", appliedAt: window.notBefore };
+    if (prepared) await save(appliedPath, JSON.stringify(applied));
     let run;
     const relay = {
       origin: variant === "wrong-relay" ? "http://127.0.0.1:1" : origin,
       token: "synthetic-relay",
       confirmApply() {
         reads++;
-        return { planSha256, budget, maxRequests: 1, origin, epoch: window.epoch, ready: true,
-          scope: "/projects/t3shepherd/roles/fixture", model: "gpt-6.2-sol", appliedAt: window.notBefore };
+        return applied;
       },
       readReceipt: () => ({ epoch: window.epoch, attempts: 1, retries: 0, cleanEof: true, firstDelta: true,
         requestId: "gateway", responseId: "response", tokens: [7, 3, 10] }),
@@ -93,9 +117,19 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
     };
     const execute = runPrivateCodexOperator(plan, {
       planSha256,
-      acquireRelay() {
+      async acquireRelay(signal) {
         acquisitions++;
-        return relay;
+        if (!prepared) return relay;
+        const lease = await prepared.acquireRelay(plan, planSha256, signal);
+        return { ...lease, async close() {
+          assert.deepEqual(lease.readReceipt()?.tokens, [7, 3, 10]);
+          assert.equal(await lease.close(), true);
+          await assert.rejects(fetch(origin + "/v1/responses", { method: "POST",
+            headers: { authorization: "Bearer " + lease.token } }),
+          error => error.cause?.code === "ECONNREFUSED");
+          leaseClosed = true;
+          return true;
+        } };
       },
       verifyChild(_native, proof, executable, expectedPin) {
         assert.equal(proof.home, join(base, "codex-routed"));
@@ -129,10 +163,11 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
           if (type === "message.dispatch") {
             run = { id: "fresh-run", status: "running", modelSelection: selected };
             state.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('fresh-run', 'thread', 1, 'running', 'codex', 'provider-thread', NULL)");
-            const result = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + key },
-              body: JSON.stringify({ model: selected.model, stream: true }) });
+            const result = await fetch(url + "/responses", { method: "POST", headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+              body: JSON.stringify({ model: selected.model, stream: true, input: "Ordinary fixture work" }) });
             assert.equal(result.status, 200);
-            await result.text();
+            const response = await result.text();
+            if (prepared) assert.match(response, /response.output_text.delta[\s\S]*response.completed[\s\S]*\[DONE\]/u);
             run = { ...run, status: "completed", completedAt: new Date().toISOString() };
           }
         };
@@ -160,7 +195,7 @@ for (const variant of ["accounted", "row-mismatch", "unverified-stop", "stale-ba
     else await assert.rejects(execute, variant === "row-mismatch" ? /joined relay accounting/ : /group ownership unresolved/);
     assert.equal(acquisitions, 1);
     assert.equal(requests, 1);
-    assert.ok(reads >= 2);
+    assert.ok(reads >= (prepared ? 4 : 2));
     assert.equal(nativeStopped, true);
     assert.deepEqual(selected, direct);
     assert.deepEqual(await readFile(directPath), profile);
