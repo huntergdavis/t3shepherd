@@ -821,3 +821,11 @@ Activation requires separate approval for the exact isolated lane,
 pinned runtime and companion manifest, baseline, limits, and
 operator-held OAuth source. A restore refusal requires reconciliation
 of the private base before any direct start.
+
+On a Messages refusal, inspect the worker's terminal receipt for
+`messagesStage` and the outer `messages-refused.json` if present. The
+outer receipt records only a fixed `policyStage` and a numeric HTTP
+status when observed. A host restore refusal may have a separate
+`host-restore-refused.json` with the failed host check. A missing
+receipt cannot establish that a request reached Anthropic, that the
+credential was refused, or that the host was stopped.
