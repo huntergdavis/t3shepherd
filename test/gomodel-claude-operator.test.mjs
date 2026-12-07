@@ -4,6 +4,8 @@ import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { mkdir, open, readFile, copyFile, realpath, writeFile } from "node:fs/promises";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
 import { test } from "node:test";
 import { NativePiT3StartupError } from "../scripts/gomodel-pi-native-t3.mjs";
+import { submitDurableIntake } from "../scripts/gomodel-pi-durable-intake.mjs";
 import { runClaudeOperator } from "../scripts/gomodel-claude-operator.mjs";
 import { closeListener, listener, loopback } from "../scripts/gomodel-claude-site-binding.mjs";
 
@@ -71,13 +74,13 @@ async function fixture(t, binaryPath = "/synthetic/claude") {
   return { base, lane, state, settings, baseline, work, saveSelection };
 }
 
-async function exerciseOperator(t, drift, cancelAt) {
+async function exerciseOperator(t, drift, cancelAt, durable = false) {
   const { base, lane, state, settings, baseline, work, saveSelection } = await fixture(t);
   const controller = new AbortController();
   t.after(() => controller.abort());
   const plan = { lane, artifacts: { claude: "/synthetic/claude" }, direct, baselineSha256: sha(baseline),
     expires: new Date(Date.now() + 12000).toISOString(), maxOutput: 20, maxTokens: 4020, inputReserve: 4000,
-    prompt: "Synthetic request" };
+    ...(durable ? { durableEnrollment: true, maxTurns: 3 } : { prompt: "Synthetic request" }) };
   const planPath = join(base, "plan.json");
   const planBytes = JSON.stringify(plan);
   const planSha = sha(planBytes);
@@ -87,9 +90,9 @@ async function exerciseOperator(t, drift, cancelAt) {
   const view = { runs: [], attempts: [], providerTurns: [] };
   const mutations = [];
   if (cancelAt === "foreign-run") view.runs.push({ id: "foreign-run", status: "running" });
-  let send;
+  let send, turn = 0, upstreamCanceled = false;
   const operation = runClaudeOperator(plan, {
-    planSha, signal: controller.signal,
+    planSha, signal: controller.signal, durable,
     checkArtifacts: async () => {}, verifyExited: async () => {},
     async verifyHost(phase) {
       if (cancelAt === "native" && phase === "native") {
@@ -112,28 +115,57 @@ async function exerciseOperator(t, drift, cancelAt) {
           "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20", "content-type": "application/json" },
         body: JSON.stringify({ model: selection.model, stream: true, max_tokens: 20, messages: [] }),
       });
+      let lastMessage;
       return { environmentId: lane.environmentId, async stop() { nativeStopped = true; },
         processState: () => nativeStopped ? "exited" : "exit-not-observed",
         async rpc(method, command) {
           if (method.endsWith("getThreadProjection")) return view;
           mutations.push(command.type);
           if (command.type === "thread.model-selection.set") return saveSelection(command.modelSelection);
+          if (command.type === "run.interrupt" && durable) {
+            const run = view.runs.find(item => item.id === command.runId);
+            assert.equal(run.userMessageId, lastMessage);
+            Object.assign(run, { status: "interrupted", completedAt: "done" });
+            return;
+          }
           assert.equal(command.type, "message.dispatch");
-          state.exec("INSERT INTO orchestration_v2_projection_runs VALUES ('owned-run', 'claude-thread', 1, 'running', 'claudeAgent', 'provider-thread', NULL)");
-          view.runs.push({ id: "owned-run", status: "running", modelSelection: selection });
-          view.attempts.push({ id: "attempt", runId: "owned-run" });
+          lastMessage = command.messageId;
+          if (durable) assert.equal(command.text, "\0".repeat(2048));
+          turn++;
+          const suffix = turn === 1 ? "" : "-" + turn;
+          const run = { id: "owned-run" + suffix, userMessageId: command.messageId,
+            status: "running", modelSelection: selection };
+          const attempt = { id: "attempt" + suffix, runId: run.id };
+          const providerTurn = { id: "turn" + suffix, runAttemptId: attempt.id };
+          const messageId = "message" + suffix;
+          state.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, 'claude-thread', ?, 'running', 'claudeAgent', 'provider-thread', NULL)")
+            .run(run.id, turn);
+          if (turn > 1) {
+            state.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES ('claude-thread', ?, ?, ?)")
+              .run(run.id, providerTurn.id, JSON.stringify({ nativeItemRef: { nativeId: messageId + ":text:0" } }));
+            state.prepare("INSERT INTO orchestration_v2_projection_provider_turns VALUES ('claude-thread', ?, ?, ?)")
+              .run(providerTurn.id, attempt.id, JSON.stringify({ nativeTurnRef: { nativeId: "uuid" + suffix } }));
+          }
+          view.runs.push(run);
+          view.attempts.push(attempt);
           sent = (async () => {
             const response = await send();
+            if (durable && suffix === "-3") {
+              await response.body?.cancel();
+              return;
+            }
             assert.equal(response.status, 200);
             await response.text();
-            mkdirSync(join(profile, "projects"));
+            await mkdir(join(profile, "projects"), { recursive: true });
             await writeFile(join(profile, "projects/session.jsonl"), JSON.stringify({
-              type: "assistant", requestId: response.headers.get("request-id"), message: { id: "message" },
-              sessionId: "session", uuid: "uuid",
-            }));
-            Object.assign(view.runs[0], { status: "completed", completedAt: "done" });
-            view.attempts[0].completedAt = "done";
-            view.providerTurns.push({ id: "turn", runAttemptId: "attempt" });
+              type: "assistant", requestId: response.headers.get("request-id"), message: { id: messageId },
+              sessionId: "session", uuid: "uuid" + suffix,
+            }) + "\n", { flag: "a" });
+            Object.assign(run, { status: "completed", completedAt: "done" });
+            state.prepare("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = 'done' WHERE run_id = ?")
+              .run(run.id);
+            attempt.completedAt = "done";
+            view.providerTurns.push(providerTurn);
           })();
           void sent.catch(() => controller.abort());
         },
@@ -153,9 +185,10 @@ async function exerciseOperator(t, drift, cancelAt) {
             "anthropic-version": req.headers["anthropic-version"], "anthropic-beta": req.headers["anthropic-beta"] },
         });
         const body = await reply.text();
+        if (durable && turn === 3) return res.writeHead(reply.status).end(body);
         assert.equal(reply.status, 200);
         db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
-          "row", "message", "/p/anthropic/v1/messages", "anthropic", selection.model,
+          turn === 1 ? "row" : "row-" + turn, turn === 1 ? "message" : "message-" + turn, "/p/anthropic/v1/messages", "anthropic", selection.model,
           req.headers["x-gomodel-user-path"], JSON.stringify(req.headers["x-gomodel-labels"].split(",")),
           null, 3, 5, 8, "{}");
         res.writeHead(200, { "content-type": "text/event-stream", "request-id": reply.headers.get("request-id") }).end(body);
@@ -163,11 +196,21 @@ async function exerciseOperator(t, drift, cancelAt) {
       return { origin: loopback(gateway), key: "fixture-gateway", db: path,
         async stop() { await closeListener(gateway); db.close(); gatewayStopped = true; } };
     },
-    async openUpstream(method, path, { beta }) {
+    async openUpstream(method, path, { beta }, _signal, admittedTurn) {
       assert.deepEqual([method, path, beta], ["POST", "/v1/messages?beta=true", "oauth-2025-04-20"]);
       upstreamCalls++;
-      return { type: "text/event-stream", requestId: "upstream", body: [
-        { type: "message_start", message: { id: "message", model: selection.model, usage: { input_tokens: 3 } } },
+      assert.equal(admittedTurn, upstreamCalls);
+      if (durable && admittedTurn === 3) {
+        await new Promise((resolve, reject) => {
+          _signal.addEventListener("abort", () => {
+            upstreamCanceled = true;
+            reject(_signal.reason);
+          }, { once: true });
+        });
+      }
+      const suffix = upstreamCalls === 1 ? "" : "-" + upstreamCalls;
+      return { type: "text/event-stream", requestId: "upstream" + suffix, body: [
+        { type: "message_start", message: { id: "message" + suffix, model: selection.model, usage: { input_tokens: 3 } } },
         { type: "content_block_delta", delta: { type: "text_delta", text: "ok" } },
         { type: "message_delta", usage: { output_tokens: 5 } },
         { type: "message_stop" },
@@ -215,6 +258,81 @@ async function exerciseOperator(t, drift, cancelAt) {
     assert.deepEqual(await readFile(settings), baseline);
     return;
   }
+  if (durable) {
+    const cli = (...args) => promisify(execFile)(process.execPath,
+      ["scripts/gomodel-claude-operator.mjs", ...args]);
+    const readReceipt = async (name, predicate = () => true) => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const value = await readFile(join(work, name), "utf8").then(JSON.parse, error => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (value && predicate(value)) return value;
+        await delay(40);
+      }
+      assert.fail("Missing receipt " + name);
+    };
+    const ready = number => readReceipt("ordinary-ready.json", value => value.turn === number);
+    const input = join(base, "turn.json");
+    const maxText = "\0".repeat(2048);
+    await writeFile(input, JSON.stringify({ text: maxText + "a" }), { mode: 0o600 });
+    await assert.rejects(cli("turn", planPath, planSha, input));
+    await writeFile(input, JSON.stringify({ text: maxText }), { mode: 0o600 });
+    await ready(1);
+    assert.equal((await send()).status, 403);
+    assert.equal(upstreamCalls, 0);
+    const { stdout } = await cli("turn", planPath, planSha, input);
+    assert.equal(JSON.parse(stdout).turn, 1);
+    await assert.rejects(submitDurableIntake(work, { planSha256: planSha, turn: 1, text: "duplicate" }));
+    const first = await readReceipt("accounting-1.json");
+    await ready(2);
+    await assert.rejects(submitDurableIntake(work, { planSha256: "0".repeat(64), turn: 2, text: "wrong plan" }));
+    await cli("turn", planPath, planSha, input);
+    const second = await readReceipt("accounting-2.json");
+    await ready(3);
+    assert.notEqual(first.run, second.run);
+    assert.notEqual(first.row, second.row);
+    assert.deepEqual([first.input, first.output, second.input, second.output], [3, 5, 3, 5]);
+    assert.equal(upstreamCalls, 2);
+    await cli("turn", planPath, planSha, input);
+    for (let attempt = 0; attempt < 100 && upstreamCalls < 3; attempt++) await delay(40);
+    assert.equal(upstreamCalls, 3);
+    // Pause the actual writer with an empty staging file. The public stop
+    // command must wait while the final name is absent.
+    const restored = join(work, "restored.json");
+    const { promise: writing, resolve: atWrite } = Promise.withResolvers();
+    const { promise: resume, resolve: finishWrite } = Promise.withResolvers();
+    const originalWrite = fsPromises.writeFile;
+    const write = t.mock.method(fsPromises, "writeFile", async (path, bytes, options) => {
+      if (path !== restored && !path.startsWith(restored + ".")) return originalWrite(path, bytes, options);
+      await originalWrite(path, "", options);
+      atWrite();
+      await resume;
+      return originalWrite(path, bytes);
+    });
+    syncBuiltinESMExports();
+    const stop = cli("stop", planPath, planSha).then(
+      () => ({ stopped: true }), error => ({ error }));
+    try {
+      assert.equal(await Promise.race([writing.then(() => "writing"), stop, delay(3500, "timeout")]), "writing");
+      await assert.rejects(readFile(restored), { code: "ENOENT" });
+      assert.equal(await Promise.race([stop, delay(300, "waiting")]), "waiting");
+    } finally {
+      finishWrite();
+      write.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(await stop, { stopped: true });
+    assert.ok(upstreamCanceled);
+    assert.equal(view.runs[2].status, "interrupted");
+    await assert.rejects(readFile(join(work, "accounting-3.json")), { code: "ENOENT" });
+    await operation;
+    await assert.rejects(cli("turn", planPath, planSha, input));
+    assert.deepEqual(await readFile(settings), baseline);
+    assert.deepEqual((await readReceipt("restored.json")).direct, direct);
+    assert.equal((await readReceipt("claim.json")).planSha256, planSha);
+    assert.ok(nativeStopped && gatewayStopped);
+    return;
+  }
   let accounting;
   for (let attempt = 0; attempt < 100 && !accounting; attempt++) {
     accounting = await readFile(join(work, "accounting.json"), "utf8").catch(error => {
@@ -245,6 +363,9 @@ async function exerciseOperator(t, drift, cancelAt) {
 
 test("Claude operator joins one scoped Messages turn and rollback restores exact bytes",
   { timeout: 15000 }, t => exerciseOperator(t, false));
+
+test("Claude durable operator accounts two manual turns and fences intake on stop",
+  { timeout: 25000 }, t => exerciseOperator(t, false, undefined, true));
 
 test("Claude rollback delivers cancellation and refuses restoration over settings drift",
   { timeout: 15000 }, t => exerciseOperator(t, true));

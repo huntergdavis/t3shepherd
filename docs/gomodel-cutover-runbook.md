@@ -781,3 +781,39 @@ staged settings, verified shutdown, pinned executable direct entry points
 and native direct-selection readback. A `restore-refused.json` receipt
 requires reconciliation of that private base before direct start. Restore
 does not dispatch a direct provider turn.
+
+#### Durable isolated Claude enrollment
+
+Use a fresh private base and a separately approved, digest-pinned plan
+with `durableEnrollment: true` and `maxTurns` from 1 to 16. Omit
+`prompt`. The start and expiration timestamps bound when enrollment
+can begin. After enrollment, the isolated process waits for manual
+work until explicit stop, the turn ceiling, or a failed check. Each
+turn uses fresh context and the existing Messages input and output
+ceilings. Keep the stock settings defaults in the stopped,
+post-bootstrap baseline and verify the saved direct selection before
+pinning the plan.
+
+```bash
+node "$RELEASE/scripts/gomodel-claude-operator.mjs" enroll "$PLAN" "$PLAN_SHA256" 3< "$OUTER_OAUTH_FILE"
+node "$RELEASE/scripts/gomodel-claude-operator.mjs" turn "$PLAN" "$PLAN_SHA256" "$TURN_FILE"
+node "$RELEASE/scripts/gomodel-claude-operator.mjs" stop "$PLAN" "$PLAN_SHA256"
+```
+
+Run `enroll` in the foreground under operator custody. Use a separate
+shell for `turn` and `stop`. The first turn becomes available when
+`ordinary-ready.json` appears in the private claim directory.
+`TURN_FILE` is an absolute path to a private 0600 JSON file with a
+`text` field of at most 2048 UTF-8 bytes. The intake reserves one turn
+in memory and returns the corresponding `accounting-N.json` path.
+Wait for that receipt and the next readiness marker before submitting
+more work. Treat a missing accounting receipt as unverified and do not
+automatically retry a submission. Use `stop` to fence admission,
+interrupt any owned active turn, and wait for the direct restore receipt.
+Also confirm the enrollment process has exited before a direct start.
+Retain the claim and receipts after stop or refusal.
+
+Activation requires separate approval for the exact isolated lane,
+pinned runtime and companion manifest, baseline, limits, and
+operator-held OAuth source. A restore refusal requires reconciliation
+of the private base before any direct start.
