@@ -852,9 +852,9 @@ Also confirm the enrollment process has exited before a direct start.
 Retain the claim and receipts after stop or refusal.
 
 Activation requires separate approval for the exact isolated lane,
-pinned runtime and companion manifest, baseline, limits, and
-operator-held OAuth source. A restore refusal requires reconciliation
-of the private base before any direct start.
+pinned runtime and companion manifest, baseline, limits, and credential route.
+An operator-held OAuth source applies only to legacy FD 3 enrollment.
+A restore refusal requires reconciliation of the private base before any direct start.
 
 On a Messages refusal, inspect the worker's terminal receipt for
 `messagesStage` and the outer `messages-refused.json` if present. The
