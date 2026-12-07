@@ -202,6 +202,7 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
     subscribe(channel, watch);
     return {
       origin, key: receipt.value, pid: child.pid, stop, stopForRollback: shutdown,
+      processState: () => child.exitCode === null && child.signalCode === null ? "exit-not-observed" : "exited",
       traffic: () => packets,
       progress: () => ({ gatewayStatus: observation?.status, gatewayCleanEof: observation?.cleanEof,
         gatewayObservation: observation?.duplicate ? "duplicate-response" : observation?.state, gatewayStream: observation?.stream }),
