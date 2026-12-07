@@ -788,6 +788,15 @@ does not dispatch a direct provider turn.
 
 #### Durable isolated Claude enrollment
 
+The `vp-claude-persistent` lane is fenced at enrollment and turn admission
+pending the
+[December 7 pass-through decision](decisions/2026-12-07-claude-pass-through.md).
+The existing GoModel bridge replaces Authorization and cannot provide this
+lane's pass-through. The FD 3 instructions below apply to the legacy
+enrollment path outside this lane. Preserve the stop path and historical
+restore evidence. Prepare a fresh plan after the pass-through release is
+accepted.
+
 Use a fresh private base and a separately approved, digest-pinned plan
 with `durableEnrollment: true`. For enrollment that lasts until explicit
 stop or a failed check, omit `starts`, `expires`, and `maxTurns`. Omit
