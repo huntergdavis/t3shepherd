@@ -612,6 +612,11 @@ async function cli([action, path, planSha, ...extra]) {
   requireScope(digest(bytes) === planSha, "plan digest");
   const plan = JSON.parse(bytes);
   requireScope(durable ? plan.durableEnrollment === true : plan.durableEnrollment === undefined, "operator mode");
+  if (["enroll", "turn"].includes(action) && plan.lane?.role === "vp-claude-persistent") {
+    process.stderr.write("Claude subscription pass-through unavailable for this lane.\n");
+    process.exitCode = 1;
+    return;
+  }
   if (["rollback", "stop", "turn"].includes(action)) {
     const base = plan.lane.base;
     requireScope(isAbsolute(base) && dirname(path) === base, "rollback scope");

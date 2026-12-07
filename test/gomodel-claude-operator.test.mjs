@@ -597,3 +597,18 @@ test("public apply hides custody, refuses host ownership, and joins IPC cancella
 
 test("public apply records relay and host restore refusals with staged settings intact",
   { timeout: 70000, skip: process.platform !== "linux" }, publicApply(true));
+
+test("VP Claude enrollment and turn stop at the subscription pass-through fence", async t => {
+  const base = mkdtempSync(join(tmpdir(), "claude-pass-through-fence-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const path = join(base, "plan.json");
+  const bytes = JSON.stringify({ durableEnrollment: true, lane: { base, role: "vp-claude-persistent" } });
+  await writeFile(path, bytes, { mode: 0o600 });
+  const operator = new URL("../scripts/gomodel-claude-operator.mjs", import.meta.url).pathname;
+  for (const [action, ...extra] of [["enroll"], ["turn", join(base, "missing-turn.json")]]) {
+    await assert.rejects(promisify(execFile)(process.execPath, [operator, action, path, sha(bytes), ...extra]),
+      error => error.code === 1 && error.stdout === "" &&
+        error.stderr.includes("Claude subscription pass-through unavailable for this lane."));
+  }
+  await assert.rejects(readFile(join(base, "claude-operator", "claim.json")), { code: "ENOENT" });
+});
