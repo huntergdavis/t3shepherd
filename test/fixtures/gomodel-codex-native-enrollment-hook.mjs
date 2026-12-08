@@ -6,17 +6,36 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFixtureCodexNativeEgress } from "../../lib/gomodel-egress-relay.mjs";
 import { checkStoppedBase as checkBase } from "../../scripts/gomodel-codex-private-operator.mjs";
+import { createQualificationPeer as createPeer } from "../../scripts/gomodel-qualification-ipc.mjs";
 
 const target = new URL("../../scripts/gomodel-codex-native-enrollment.mjs", import.meta.url);
 const port = Number(process.env.CODEX_FIXTURE_TLS_PORT);
 const ca = process.env.CODEX_FIXTURE_TLS_CA;
 const pidFile = process.env.CODEX_FIXTURE_NATIVE_PID_FILE;
+const pullDelay = Number(process.env.CODEX_FIXTURE_UPLOAD_PULL_DELAY ?? 0);
 const base = process.argv[3];
 assert.ok(process.argv[1] === fileURLToPath(target) && process.argv[2] === "start" && port > 0 && ca);
 const note = event => appendFileSync(join(base, "native-events.jsonl"), JSON.stringify({ event }) + "\n", { mode: 0o600 });
 
 export { chatgptCodexOrigin, codexResponsesPath } from "../../lib/gomodel-egress-relay.mjs";
 export { isCodexTurnText, runPrivateCodexOperator } from "../../scripts/gomodel-codex-private-operator.mjs";
+export function createQualificationPeer(channel, ...options) {
+  let delayed = 0;
+  const send = channel.send.bind(channel);
+  channel.send = (message, done) => {
+    if (message.type !== "call" || message.op !== "responses-upload" || delayed >= 3) return send(message, done);
+    delayed++;
+    note("upload-pull-delayed");
+    const clear = () => clearTimeout(timer);
+    const timer = setTimeout(() => {
+      channel.removeListener("disconnect", clear);
+      if (channel.connected) { note("upload-pull-forwarded"); send(message, done); }
+    }, pullDelay);
+    channel.once("disconnect", clear);
+    timer.unref();
+  };
+  return createPeer(channel, ...options);
+}
 export function createCodexNativeEgress(model) {
   const open = createFixtureCodexNativeEgress({ port, ca: readFileSync(ca) }, model);
   return async (...args) => {
@@ -42,7 +61,8 @@ export async function checkStoppedBase(path) {
 const loader = `
   export function resolve(specifier, context, next) {
     if (context.parentURL === ${JSON.stringify(target.href)} && (specifier === "../lib/gomodel-egress-relay.mjs" ||
-        (${Boolean(pidFile)} && specifier === "./gomodel-codex-private-operator.mjs"))) {
+        (${Boolean(pidFile)} && specifier === "./gomodel-codex-private-operator.mjs") ||
+        (${Boolean(pullDelay)} && specifier === "./gomodel-qualification-ipc.mjs"))) {
       return { url: ${JSON.stringify(import.meta.url)}, shortCircuit: true };
     }
     return next(specifier, context);

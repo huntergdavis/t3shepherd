@@ -114,6 +114,7 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       }, { requireDone: false, nativeEnrollment: true }), res, { signal: active });
       active.throwIfAborted();
       if (!wire.cleanEof || !responseId) throw refuse();
+      await upstream.verifyUpload();
       stage = "usage-record";
       if (!wire.responseUsage) throw refuse();
       const { input_tokens, output_tokens, total_tokens } = wire.responseUsage;

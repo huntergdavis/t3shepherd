@@ -128,8 +128,13 @@ for (const [scenario, description] of [
   ["unauthorized", "preserve a sanitized 401 and fence the replay"],
   ["upstream-rejected", "retain the bounded upstream status behind a local refusal"],
   ["uncapped", "stream a large native request and record usage above the retired ceilings"],
+  ["slow-upload", "admit an active upload across the old five-second cutoff"],
+  ["cancel-upload", "cancel an in-flight upload pull and restore before upstream opening"],
+  ["slow-headers", "retain the original provider header deadline after upload preparation"],
 ]) {
-  const foreign = scenario === "foreign", held = scenario === "held", uncapped = scenario === "uncapped";
+  const foreign = scenario === "foreign", held = scenario === "held", slow = scenario === "slow-upload";
+  const uncapped = scenario === "uncapped" || slow, cancelUpload = scenario === "cancel-upload";
+  const slowHeaders = scenario === "slow-headers";
   const firstText = uncapped ? "Synthetic manual input ".repeat(760) : "Synthetic turn 1";
   const usageExpected = uncapped ? [67_000, 1_024, 68_024] : undefined;
   const upstreamStatus = { unauthorized: 401, "upstream-rejected": 422 }[scenario];
@@ -147,7 +152,7 @@ for (const [scenario, description] of [
       const bearer = randomBytes(32).toString("base64url"), account = "fixture-" + randomBytes(16).toString("hex");
       const tls = await certificate(root, fixtureUpstreamHost);
       const calls = [];
-      let transportClosed = false;
+      let transportClosed = false, fixtureHeadersSent = false;
       upstream = httpsServer(tls, async (req, res) => {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
@@ -161,6 +166,14 @@ for (const [scenario, description] of [
             payload.length > 2 * 1024 * 1024 && !payload.includes('"model":"wrong-model"') :
             !Object.hasOwn(body, "max_output_tokens"));
         calls.push(exact);
+        if (exact && slowHeaders) {
+          const late = setTimeout(() => {
+            fixtureHeadersSent = true;
+            res.writeHead(422).end();
+          }, 6500);
+          res.once("close", () => { clearTimeout(late); transportClosed = true; });
+          return;
+        }
         if (exact && upstreamStatus) {
           res.once("close", () => { transportClosed = true; });
           res.writeHead(upstreamStatus, {
@@ -190,7 +203,8 @@ for (const [scenario, description] of [
       const child = spawn(process.execPath, ["--import", hook, cli, "start", f.base, f.pin], {
         env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", TMPDIR: tmpdir(),
           CODEX_FIXTURE_TLS_PORT: String(port), CODEX_FIXTURE_TLS_CA: tls.certPath,
-          ...(held && { CODEX_FIXTURE_NATIVE_PID_FILE: pidFile }),
+          ...((held || cancelUpload) && { CODEX_FIXTURE_NATIVE_PID_FILE: pidFile }),
+          ...((slow || cancelUpload) && { CODEX_FIXTURE_UPLOAD_PULL_DELAY: slow ? "2000" : "20000" }),
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -212,7 +226,7 @@ for (const [scenario, description] of [
       await ready(1).catch(error => { throw new Error(stderr || error.message); });
       const pid = await nativePid(f.base);
       assert.ok(pid);
-      if (held) await save(pidFile, String(pid));
+      if (held || cancelUpload) await save(pidFile, String(pid));
       assert.equal((await events()).some(event => event.event === "dispatch"), false);
       for (let n = 1; n <= (scenario === "serial" ? 2 : 1); n++) {
         const input = join(root, "turn-" + n + ".json");
@@ -223,6 +237,10 @@ for (const [scenario, description] of [
           "foreign app-server refusal", 12_000);
         else if (held) await until(async () => (await events()).some(event => event.event === "app-response" && event.held),
           "owned app-server received a delta", 12_000);
+        else if (cancelUpload) await until(async () => (await events()).some(event => event.event === "upload-pull-delayed"),
+          "upload pull is pending", 12_000);
+        else if (slowHeaders) await until(async () => (await events()).some(event => event.event === "app-response" && event.status === 403),
+          "original header deadline refused", 12_000);
         else if (upstreamStatus) {
           const outcome = await until(async () => (await events()).find(event => event.event === "app-response"),
             "app-server received a Responses refusal", 12_000);
@@ -235,24 +253,25 @@ for (const [scenario, description] of [
         assert.deepEqual(calls, [true]);
         assert.equal(transportClosed, false);
       }
-      if (!upstreamStatus) assert.ok(child.kill("SIGTERM"));
+      if (!upstreamStatus && !slowHeaders) assert.ok(child.kill("SIGTERM"));
       const [code, signal] = await exited;
-      assert.deepEqual([code, signal], [foreign || upstreamStatus ? 1 : 0, null], stderr);
+      assert.deepEqual([code, signal], [foreign || upstreamStatus || slowHeaders ? 1 : 0, null], stderr);
       assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
       const trace = await events();
       assert.deepEqual(trace.find(item => item.event === "stopping"),
         { event: "stopping", authFenced: true, responsesFenced: true, receipt: false, baselineRestored: false });
-      assert.deepEqual(trace.filter(event => event.event === "interrupt"), held ? [{ event: "interrupt", run: "fixture-run-1" }] : []);
+      assert.deepEqual(trace.filter(event => event.event === "interrupt"),
+        held || cancelUpload ? [{ event: "interrupt", run: "fixture-run-1" }] : []);
       assert.equal(trace.filter(event => event.event === "rpc").length, scenario === "serial" ? 4 : 3);
       const usage = new DatabaseSync(join(f.base, "relay-usage.sqlite"), { readOnly: true });
       const rows = usage.prepare("SELECT * FROM usage ORDER BY rowid").all();
       usage.close();
       const failure = join(f.work, "failure.json");
-      if (foreign || upstreamStatus) {
+      if (foreign || upstreamStatus || slowHeaders) {
         assert.equal((await stat(failure)).mode & 0o777, 0o600);
         assert.deepEqual(await json(failure), {
           planSha256: f.pin, turn: 1, stage: foreign ? "run-admission" : "upstream-response",
-          failureClass: foreign ? "refused" : "http-status",
+          failureClass: upstreamStatus ? "http-status" : "refused",
           ...(foreign && { admissionCheck: "run-message" }),
           ...(upstreamStatus && { httpStatus: upstreamStatus }),
         });
@@ -265,6 +284,7 @@ for (const [scenario, description] of [
         assert.equal((await json(join(f.work, "restore-refused.json"))).planSha256, f.pin);
       } else if (scenario === "serial" || uncapped) {
         assert.deepEqual(calls, uncapped ? [true] : [true, true]);
+        if (slow) assert.equal(trace.filter(item => item.event === "upload-pull-forwarded").length, 3);
         assert.equal(JSON.parse(stdout).result, "restored");
         assert.equal(await readFile(f.settings, "utf8"), f.baseline);
         assert.equal(await exists(join(f.home, "config.toml")), false);
@@ -282,8 +302,9 @@ for (const [scenario, description] of [
           assert.equal(row.user_path, "/projects/t3shepherd/roles/fixture");
         }
       } else {
-        assert.deepEqual(calls, [true]);
-        assert.equal(transportClosed, true);
+        assert.deepEqual(calls, cancelUpload ? [] : [true]);
+        assert.equal(transportClosed, !cancelUpload);
+        if (slowHeaders) assert.equal(fixtureHeadersSent, false);
         assert.deepEqual(rows, []);
         for (const name of ["accounting.json", "accounting-2.json", "ordinary-ready.json", "restore-refused.json"]) {
           assert.equal(await exists(join(f.work, name)), false, name);
@@ -297,6 +318,11 @@ for (const [scenario, description] of [
             .map(event => trace.findIndex(item => item.event === event));
           assert.ok(closedIndex >= 0 && closedIndex < interruptIndex && interruptIndex < exitIndex,
             "the actual outer request closed before the owned interrupt, and the native group exited before restore");
+        }
+        if (cancelUpload) {
+          assert.equal(JSON.parse(stdout).result, "restored");
+          assert.equal(trace.some(item => item.event === "upload-pull-forwarded"), false);
+          assert.ok(trace.some(item => item.event === "native-exited-before-restore"));
         }
       }
       assert.ok([bearer, account].every(value => !stdout.includes(value) && !stderr.includes(value)));

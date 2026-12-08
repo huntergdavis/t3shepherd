@@ -179,19 +179,13 @@ function responseBodyFilter(model) {
   };
 }
 
-export async function stageNativeCodexUpload(source, directory, model, signal) {
+export async function spoolCodexUpload(directory, chunks) {
   const path = join(directoryAnchor(directory), ".codex-upload-" + randomUUID());
   const spool = await open(path, "wx+", 0o600);
   try {
     // No named request file survives a cancelled turn or a process exit.
     await unlink(path);
-    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-    const filter = responseBodyFilter(model);
-    for await (const chunk of addAbortSignal(signal, source)) {
-      await spool.writeFile(filter.write(decoder.decode(chunk, { stream: true })));
-    }
-    await spool.writeFile(filter.write(decoder.decode()));
-    filter.finish();
+    for await (const chunk of chunks) await spool.writeFile(chunk);
     const { size } = await spool.stat();
     return {
       size,
@@ -200,10 +194,25 @@ export async function stageNativeCodexUpload(source, directory, model, signal) {
         const { bytesRead } = await spool.read(bytes, 0, bytes.length, offset);
         return bytes.subarray(0, bytesRead);
       },
+      stream: () => spool.createReadStream({ start: 0, autoClose: false }),
       close: () => spool.close(),
     };
   } catch (error) {
     await spool.close();
     throw error;
   }
+}
+
+export function stageNativeCodexUpload(source, directory, model, signal) {
+  async function* normalize() {
+    const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+    const filter = responseBodyFilter(model);
+    for await (const chunk of addAbortSignal(signal, source)) {
+      yield filter.write(decoder.decode(chunk, { stream: true }));
+    }
+    const tail = filter.write(decoder.decode());
+    filter.finish();
+    yield tail;
+  }
+  return spoolCodexUpload(directory, normalize());
 }
