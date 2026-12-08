@@ -10,7 +10,7 @@ import { createClaudeRuntime } from "../scripts/gomodel-claude-runtime.mjs";
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 
-async function setup(t, role, { swapProcesses = false, aliasSettings = false, refuseDirectProcess = false, controlStatus, nodeExecutable = "/usr/bin/node" } = {}) {
+async function setup(t, role, { swapProcesses = false, aliasSettings = false, refuseDirectProcess = false, controlStatus, configurationBytes, nodeExecutable = "/usr/bin/node" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "claude-worker-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const epoch = "epoch";
@@ -35,8 +35,15 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, re
     return `${info.dev}:${info.ino}`;
   };
   const settingsIdentity = await identity(settings);
-  const config = JSON.stringify({ ...layout, swapProcesses, refuseDirectProcess, controlStatus, registrySha256: sha(await readFile(registry)),
-    registryIdentity: await identity(registry), settingsIdentity });
+  const configurationData = { ...layout, swapProcesses, refuseDirectProcess, controlStatus,
+    registrySha256: sha(await readFile(registry)), registryIdentity: await identity(registry), settingsIdentity };
+  if (configurationBytes) {
+    configurationData.site = { prompts: ["", "synthetic second prompt"] };
+    const overhead = Buffer.byteLength(JSON.stringify(configurationData));
+    configurationData.site.prompts[0] = "x".repeat(configurationBytes - overhead);
+  }
+  const config = JSON.stringify(configurationData);
+  if (configurationBytes) assert.equal(Buffer.byteLength(config), configurationBytes);
   await writeFile(configuration, config, { mode: 0o600 });
   const node = await realpath(nodeExecutable);
   const pin = sha(await readFile(node));
@@ -86,7 +93,7 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, re
 
 const namespaceTest = { timeout: 50_000, skip: process.env.T3SHEPHERD_CLAUDE_WORKER_TEST !== "1" };
 test("disposable Claude worker binds exact descendants, routes over IPC, stops and restores", namespaceTest, async t => {
-  const { receipt, attempts, stagedEvents } = await setup(t, "Writer");
+  const { receipt, attempts, stagedEvents } = await setup(t, "Writer", { configurationBytes: 263070 });
   assert.equal(attempts, 2);
   assert.equal(stagedEvents, "cancel run-3\nstop\n");
   assert.equal(receipt.result, "qualified");

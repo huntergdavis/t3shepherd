@@ -819,11 +819,11 @@ The plan carries `lane` with `base`, `cwd`, `project` (t3shepherd),
 with `t3`, `claude` and `gateway` pathname and SHA-256 entries respectively,
 `direct` with the saved model selection, `baselineSha256` with the exact
 settings digest, and `gatewayPort` for the dedicated namespace. Set
-`starts` and `expires` to the approved UTC times, `inputReserve`,
-`maxOutput` and `maxTokens` to the operator-approved ceilings, and
-`prompt` to the approved single acceptance message. The reservation
-includes the serialized Messages body plus framing and is checked against
-the actual input and cache usage on completion.
+`starts` and `expires` to the approved UTC times and `prompt` to the
+approved single acceptance message. The operator joins provider-reported
+input, output, and cache usage for accounting. The legacy routed path
+still traverses stock GoModel, whose ingress rejects request bodies over
+10 MiB by default. [Gateway follow-up](https://github.com/huntergdavis/t3shepherd/issues/383)
 
 Under operator custody, use the pinned executable and pass the approved
 plan digest and a 0600 OAuth file descriptor to the outer relay:
@@ -941,7 +941,7 @@ Also confirm the enrollment process has exited before a direct start.
 Retain the claim and receipts after stop or refusal.
 
 Activation requires separate approval for the exact isolated lane,
-pinned runtime and companion manifest, baseline, limits, and credential route.
+pinned runtime and companion manifest, baseline, enrollment scope, and credential route.
 An operator-held OAuth source applies only to legacy FD 3 enrollment.
 A restore refusal requires reconciliation of the private base before any direct start.
 
