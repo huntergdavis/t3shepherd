@@ -97,7 +97,6 @@ async function provision(root, scenario, authorization, account) {
       deadline: new Date(Date.now() + 60_000).toISOString() },
     artifacts: { t3: bin, codex: bin }, pins: { t3: binPin, codex: binPin },
     mcpArgs: ['mcp_servers.sheep-recall={command="/bin/false"}', 'mcp_servers.t3shepard-team={command="/bin/false"}'],
-    budget: { uploadBytes: 1024 * 1024, outputTokens: 32, totalTokens: 4096 },
   };
   const pin = hash(JSON.stringify(plan));
   await save(join(base, "plan.json"), JSON.stringify(plan));
@@ -128,8 +127,16 @@ for (const [scenario, description] of [
   ["held", "fence active owned transport before interrupt and restore"],
   ["unauthorized", "preserve a sanitized 401 and fence the replay"],
   ["upstream-rejected", "retain the bounded upstream status behind a local refusal"],
+  ["uncapped", "stream a large native request and record usage above the retired ceilings"],
+  ["slow-upload", "admit an active upload across the old five-second cutoff"],
+  ["cancel-upload", "cancel an in-flight upload pull and restore before upstream opening"],
+  ["slow-headers", "retain the original provider header deadline after upload preparation"],
 ]) {
-  const foreign = scenario === "foreign", held = scenario === "held";
+  const foreign = scenario === "foreign", held = scenario === "held", slow = scenario === "slow-upload";
+  const uncapped = scenario === "uncapped" || slow, cancelUpload = scenario === "cancel-upload";
+  const slowHeaders = scenario === "slow-headers";
+  const firstText = uncapped ? "Synthetic manual input ".repeat(760) : "Synthetic turn 1";
+  const usageExpected = uncapped ? [67_000, 1_024, 68_024] : undefined;
   const upstreamStatus = { unauthorized: 401, "upstream-rejected": 422 }[scenario];
   test("public native-login Codex CLI and ticket RPC " + description,
     { skip: !canNamespace, timeout: 65_000 }, async t => {
@@ -145,17 +152,28 @@ for (const [scenario, description] of [
       const bearer = randomBytes(32).toString("base64url"), account = "fixture-" + randomBytes(16).toString("hex");
       const tls = await certificate(root, fixtureUpstreamHost);
       const calls = [];
-      let transportClosed = false;
+      let transportClosed = false, fixtureHeadersSent = false;
       upstream = httpsServer(tls, async (req, res) => {
         const chunks = [];
         for await (const chunk of req) chunks.push(chunk);
-        const body = JSON.parse(Buffer.concat(chunks));
+        const payload = Buffer.concat(chunks);
+        const body = JSON.parse(payload);
         const number = calls.length + 1;
         const exact = req.method === "POST" && req.url === codexResponsesPath && req.socket.servername === fixtureUpstreamHost &&
           req.headers.authorization === "Bearer " + bearer && req.headers["chatgpt-account-id"] === account &&
-          body.model === "gpt-6.2-sol" && body.input === "Synthetic turn " + number && body.store === false &&
-          body.stream === true && !Object.hasOwn(body, "max_output_tokens");
+          body.model === "gpt-6.2-sol" && body.input === (number === 1 ? firstText : "Synthetic turn " + number) && body.store === false &&
+          body.stream === true && (uncapped ? body.max_output_tokens === 1536 && body.instructions?.length === 2 * 1024 * 1024 &&
+            payload.length > 2 * 1024 * 1024 && !payload.includes('"model":"wrong-model"') :
+            !Object.hasOwn(body, "max_output_tokens"));
         calls.push(exact);
+        if (exact && slowHeaders) {
+          const late = setTimeout(() => {
+            fixtureHeadersSent = true;
+            res.writeHead(422).end();
+          }, 6500);
+          res.once("close", () => { clearTimeout(late); transportClosed = true; });
+          return;
+        }
         if (exact && upstreamStatus) {
           res.once("close", () => { transportClosed = true; });
           res.writeHead(upstreamStatus, {
@@ -172,11 +190,12 @@ for (const [scenario, description] of [
           res.write('data: {"type":"response.output_text.delta","delta":"synthetic"}\n\n');
           return;
         }
-        const response = { status: "completed", id: "response-" + number,
-          usage: { input_tokens: 7 + number, output_tokens: 3, total_tokens: 10 + number } };
-        res.writeHead(exact ? 200 : 403, { "content-type": "text/event-stream" }).end(
-          'data: {"type":"response.output_text.delta","delta":"synthetic"}\n\n' +
-          "data: " + JSON.stringify({ type: "response.completed", response }) + "\n\n");
+        const [input_tokens, output_tokens, total_tokens] = usageExpected ?? [7 + number, 3, 10 + number];
+        const response = { status: "completed", id: "response-" + number, usage: { input_tokens, output_tokens, total_tokens } };
+        const delta = "data: " + JSON.stringify({ type: "response.output_text.delta",
+          delta: uncapped ? "d".repeat(48 * 1024) : "synthetic" }) + "\n\n";
+        res.writeHead(exact ? 200 : 403, { "content-type": "text/event-stream" });
+        res.end(delta.repeat(uncapped ? 24 : 1) + "data: " + JSON.stringify({ type: "response.completed", response }) + "\n\n");
       });
       const port = await listen(upstream);
       const f = await provision(root, scenario, bearer, account);
@@ -184,7 +203,8 @@ for (const [scenario, description] of [
       const child = spawn(process.execPath, ["--import", hook, cli, "start", f.base, f.pin], {
         env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8", TMPDIR: tmpdir(),
           CODEX_FIXTURE_TLS_PORT: String(port), CODEX_FIXTURE_TLS_CA: tls.certPath,
-          ...(held && { CODEX_FIXTURE_NATIVE_PID_FILE: pidFile }),
+          ...((held || cancelUpload) && { CODEX_FIXTURE_NATIVE_PID_FILE: pidFile }),
+          ...((slow || cancelUpload) && { CODEX_FIXTURE_UPLOAD_PULL_DELAY: slow ? "2000" : "20000" }),
         },
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -206,17 +226,21 @@ for (const [scenario, description] of [
       await ready(1).catch(error => { throw new Error(stderr || error.message); });
       const pid = await nativePid(f.base);
       assert.ok(pid);
-      if (held) await save(pidFile, String(pid));
+      if (held || cancelUpload) await save(pidFile, String(pid));
       assert.equal((await events()).some(event => event.event === "dispatch"), false);
       for (let n = 1; n <= (scenario === "serial" ? 2 : 1); n++) {
         const input = join(root, "turn-" + n + ".json");
-        await save(input, JSON.stringify({ text: "Synthetic turn " + n }));
+        await save(input, JSON.stringify({ text: n === 1 ? firstText : "Synthetic turn " + n }));
         const queued = await exec(process.execPath, [cli, "turn", f.base, f.pin, String(n), input]);
         assert.equal(JSON.parse(queued.stdout).turn, n);
         if (foreign) await until(async () => (await events()).some(event => event.event === "app-response" && event.status === 403),
           "foreign app-server refusal", 12_000);
         else if (held) await until(async () => (await events()).some(event => event.event === "app-response" && event.held),
           "owned app-server received a delta", 12_000);
+        else if (cancelUpload) await until(async () => (await events()).some(event => event.event === "upload-pull-delayed"),
+          "upload pull is pending", 12_000);
+        else if (slowHeaders) await until(async () => (await events()).some(event => event.event === "app-response" && event.status === 403),
+          "original header deadline refused", 12_000);
         else if (upstreamStatus) {
           const outcome = await until(async () => (await events()).find(event => event.event === "app-response"),
             "app-server received a Responses refusal", 12_000);
@@ -229,24 +253,26 @@ for (const [scenario, description] of [
         assert.deepEqual(calls, [true]);
         assert.equal(transportClosed, false);
       }
-      if (!upstreamStatus) assert.ok(child.kill("SIGTERM"));
+      if (!upstreamStatus && !slowHeaders) assert.ok(child.kill("SIGTERM"));
       const [code, signal] = await exited;
-      assert.deepEqual([code, signal], [foreign || upstreamStatus ? 1 : 0, null], stderr);
+      assert.deepEqual([code, signal], [foreign || upstreamStatus || slowHeaders ? 1 : 0, null], stderr);
       assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
       const trace = await events();
       assert.deepEqual(trace.find(item => item.event === "stopping"),
         { event: "stopping", authFenced: true, responsesFenced: true, receipt: false, baselineRestored: false });
-      assert.deepEqual(trace.filter(event => event.event === "interrupt"), held ? [{ event: "interrupt", run: "fixture-run-1" }] : []);
+      assert.deepEqual(trace.filter(event => event.event === "interrupt"),
+        held || cancelUpload ? [{ event: "interrupt", run: "fixture-run-1" }] : []);
       assert.equal(trace.filter(event => event.event === "rpc").length, scenario === "serial" ? 4 : 3);
       const usage = new DatabaseSync(join(f.base, "relay-usage.sqlite"), { readOnly: true });
       const rows = usage.prepare("SELECT * FROM usage ORDER BY rowid").all();
       usage.close();
       const failure = join(f.work, "failure.json");
-      if (foreign || upstreamStatus) {
+      if (foreign || upstreamStatus || slowHeaders) {
         assert.equal((await stat(failure)).mode & 0o777, 0o600);
         assert.deepEqual(await json(failure), {
           planSha256: f.pin, turn: 1, stage: foreign ? "run-admission" : "upstream-response",
-          failureClass: foreign ? "refused" : "http-status",
+          failureClass: upstreamStatus ? "http-status" : "refused",
+          ...(foreign && { admissionCheck: "run-message" }),
           ...(upstreamStatus && { httpStatus: upstreamStatus }),
         });
       } else assert.equal(await exists(failure), false);
@@ -256,26 +282,29 @@ for (const [scenario, description] of [
         assert.equal(await exists(join(f.work, "accounting.json")), false);
         assert.equal(await exists(join(f.work, "restored.json")), false);
         assert.equal((await json(join(f.work, "restore-refused.json"))).planSha256, f.pin);
-      } else if (scenario === "serial") {
-        assert.deepEqual(calls, [true, true]);
+      } else if (scenario === "serial" || uncapped) {
+        assert.deepEqual(calls, uncapped ? [true] : [true, true]);
+        if (slow) assert.equal(trace.filter(item => item.event === "upload-pull-forwarded").length, 3);
         assert.equal(JSON.parse(stdout).result, "restored");
         assert.equal(await readFile(f.settings, "utf8"), f.baseline);
         assert.equal(await exists(join(f.home, "config.toml")), false);
         const dispatch = trace.filter(event => event.event === "dispatch");
-        assert.deepEqual(dispatch.map(event => event.fresh), [true, false]);
-        assert.equal(rows.length, 2);
+        assert.deepEqual(dispatch.map(event => event.fresh), uncapped ? [true] : [true, false]);
+        assert.equal(rows.length, uncapped ? 1 : 2);
         for (let i = 0; i < rows.length; i++) {
           const row = rows[i], receipt = await json(join(f.work, i ? "accounting-2.json" : "accounting.json"));
           assert.equal(receipt.userMessageSha256, hash(dispatch[i].messageId));
           assert.equal(receipt.requestSha256, hash(row.request_id));
           assert.equal(receipt.responseSha256, hash(row.provider_id));
           assert.deepEqual(receipt.tokens, [row.input_tokens, row.output_tokens, row.total_tokens]);
+          if (uncapped) assert.deepEqual(receipt.tokens, usageExpected);
           assert.equal(row.http_status, 200);
           assert.equal(row.user_path, "/projects/t3shepherd/roles/fixture");
         }
       } else {
-        assert.deepEqual(calls, [true]);
-        assert.equal(transportClosed, true);
+        assert.deepEqual(calls, cancelUpload ? [] : [true]);
+        assert.equal(transportClosed, !cancelUpload);
+        if (slowHeaders) assert.equal(fixtureHeadersSent, false);
         assert.deepEqual(rows, []);
         for (const name of ["accounting.json", "accounting-2.json", "ordinary-ready.json", "restore-refused.json"]) {
           assert.equal(await exists(join(f.work, name)), false, name);
@@ -289,6 +318,11 @@ for (const [scenario, description] of [
             .map(event => trace.findIndex(item => item.event === event));
           assert.ok(closedIndex >= 0 && closedIndex < interruptIndex && interruptIndex < exitIndex,
             "the actual outer request closed before the owned interrupt, and the native group exited before restore");
+        }
+        if (cancelUpload) {
+          assert.equal(JSON.parse(stdout).result, "restored");
+          assert.equal(trace.some(item => item.event === "upload-pull-forwarded"), false);
+          assert.ok(trace.some(item => item.event === "native-exited-before-restore"));
         }
       }
       assert.ok([bearer, account].every(value => !stdout.includes(value) && !stderr.includes(value)));

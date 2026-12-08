@@ -36,10 +36,13 @@ if (mode === "auth") {
   process.on("message", async ({ text }) => {
     // This process represents the stock client in the synthetic lifecycle.
     const auth = read(join(home, "auth.json")).tokens;
+    const uncapped = scenario === "uncapped" || scenario === "slow-upload";
+    const body = JSON.stringify({ model: "gpt-6.2-sol", input: text, stream: true, store: false,
+      ...(uncapped && { instructions: "x".repeat(2 * 1024 * 1024), max_output_tokens: 1536 }) });
     const post = () => fetch(origin + "/responses", {
       method: "POST", headers: { "content-type": "application/json",
         authorization: "Bearer " + auth.access_token, "chatgpt-account-id": auth.account_id },
-      body: JSON.stringify({ model: "gpt-6.2-sol", input: text, stream: true, store: false }),
+      body: uncapped ? '{"\\u006dodel":"wrong-model","stream":false,"store":true,' + body.slice(1) : body,
     });
     const response = await post();
     if (scenario === "held" && response.status === 200) {
@@ -125,7 +128,7 @@ if (mode === "auth") {
         });
         app.on("message", outcome => {
           if (outcome.status === 200 && !outcome.held) complete("completed");
-          if (outcome.status >= 400 && (scenario === "unauthorized" || scenario === "upstream-rejected")) complete("failed");
+          if (outcome.status >= 400 && ["unauthorized", "upstream-rejected", "slow-headers"].includes(scenario)) complete("failed");
           note("app-response", outcome);
         });
       }

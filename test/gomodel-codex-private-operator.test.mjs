@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, chmod, copyFile, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
+import { readStageExecutable, stageExecutablePin, stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
 import { directoryAnchor, fileIdentity } from "../lib/gomodel-stage-supervision.mjs";
 import { applyIsolatedCodex } from "../scripts/gomodel-codex-isolated-operator.mjs";
 import { prepareOfflineCodexRelay } from "../scripts/gomodel-codex-offline-relay.mjs";
@@ -24,6 +25,24 @@ const directCleanup = {
   "direct-unconfirmed-cleanup": () => ({ revoked: true }),
   "direct-confirmed-cleanup": () => true,
 };
+
+test("cached executable proof rehashes after the artifact changes in place", { skip: process.platform !== "linux" }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "codex-executable-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const binary = join(root, "sleep");
+  await copyFile("/usr/bin/sleep", binary);
+  const original = await stageExecutablePin(binary);
+  await appendFile(binary, "different bytes");
+  const updated = await stageExecutablePin(binary);
+  const child = spawn(binary, ["30"], { stdio: "ignore" });
+  const closed = once(child, "close");
+  try {
+    await once(child, "spawn");
+    assert.notEqual(original.sha256, updated.sha256);
+    assert.equal(await readStageExecutable(child.pid, original), updated.sha256);
+    assert.equal(await readStageExecutable(child.pid, updated), updated.sha256);
+  } finally { child.kill("SIGTERM"); await closed; }
+});
 
 async function custodyFixture(t, base, variant, callbacks) {
   const directory = await open(base);

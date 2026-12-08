@@ -5,12 +5,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { readStageExecutable, stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
+import { readStageExecutable, stageExecutablePin } from "../lib/gomodel-approved-stage.mjs";
 import { openAcknowledgementDirectory, writeAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
 import { normalizeSlug } from "../lib/gomodel-contract.mjs";
 import { directoryAnchor, processIdentity, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
 import { ownsClaudeSocket as ownsLoopbackSocket } from "./gomodel-claude-native-auth.mjs";
-import { codexTurnTimeoutMs, nativeCodexPurpose, validCodexBudget } from "./gomodel-codex-native-relay.mjs";
+import { codexTurnTimeoutMs, nativeCodexPurpose } from "./gomodel-codex-native-relay.mjs";
 import { bindPrivateCodex } from "./gomodel-codex-private-binding.mjs";
 import { serveDurableIntake } from "./gomodel-pi-durable-intake.mjs";
 import { NativePiT3StartupError, nativeProcessGroupExited, startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
@@ -22,8 +22,14 @@ function requireScope(ok, phase) {
   if (!ok) throw new Error("Private Codex operator refused: " + phase);
 }
 
+function validQualificationBudget(budget) {
+  const { uploadBytes, outputTokens, totalTokens } = budget ?? {};
+  return [uploadBytes, outputTokens, totalTokens].every(n => Number.isSafeInteger(n) && n > 0) &&
+    uploadBytes <= 1024 * 1024 && outputTokens <= 512 && outputTokens <= totalTokens && totalTokens <= 65536;
+}
+
 export function isCodexTurnText(text) {
-  return typeof text === "string" && text.trim().length > 0 && Buffer.byteLength(text) <= 2048;
+  return typeof text === "string" && /\S/u.test(text);
 }
 
 async function privateBytes(path) {
@@ -78,18 +84,25 @@ function readUsage(path, durable) {
   } finally { db.close(); }
 }
 
-async function verifyAppServer(native, { home, mcpArgs, socket }, binary, pin, ingress) {
+async function verifyAppServer(native, { home, mcpArgs, socket }, binary, pin, ingress, check, cached) {
+  check("app-server-process");
   for (const pid of (await readdir("/proc")).filter(entry => /^\d+$/u.test(entry)).map(Number)) {
     const identity = await processIdentity(pid).catch(() => undefined);
     if (identity?.parent !== native.pid) continue;
     const args = (await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")).split("\0");
     if (args[0] !== binary || args[1] !== "app-server") continue;
+    check("app-server-arguments");
+    if (!mcpArgs.every(arg => args.some((value, index) => value === arg && args[index - 1] === "-c"))) return false;
+    check("app-server-environment");
     const env = (await readFile(`/proc/${pid}/environ`, "utf8")).split("\0");
-    return mcpArgs.every(arg => args.some((value, index) => value === arg && args[index - 1] === "-c")) &&
-      env.includes("CODEX_HOME=" + home) && Object.entries(ingress).every(([key, value]) => env.includes(key + "=" + value)) &&
-      !env.some(row => /^(OPENAI_API_KEY|CODEX_API_KEY|CHATGPT_API_KEY)=/u.test(row)) &&
-      await readStageExecutable(pid) === pin && (!socket || await ownsLoopbackSocket(pid, socket)) &&
-      isDeepStrictEqual(await processIdentity(pid), identity);
+    if (!env.includes("CODEX_HOME=" + home) || !Object.entries(ingress).every(([key, value]) => env.includes(key + "=" + value)) ||
+        env.some(row => /^(OPENAI_API_KEY|CODEX_API_KEY|CHATGPT_API_KEY)=/u.test(row))) return false;
+    check("app-server-executable");
+    if (await readStageExecutable(pid, cached) !== pin) return false;
+    check("app-server-socket");
+    if (socket && !await ownsLoopbackSocket(pid, socket)) return false;
+    check("app-server-identity");
+    return isDeepStrictEqual(await processIdentity(pid), identity);
   }
   return false;
 }
@@ -122,7 +135,7 @@ export async function runPrivateCodexOperator(input, {
     (durable ? plan.purpose === nativeCodexPurpose && !Object.hasOwn(plan, "prompt") && typeof checkIsolatedLane === "function" :
       plan.purpose !== nativeCodexPurpose && typeof plan.prompt === "string" &&
       Buffer.byteLength(plan.prompt) > 0 && Buffer.byteLength(plan.prompt) <= 512) &&
-    validCodexBudget(budget) &&
+    (durable || validQualificationBudget(budget)) &&
     typeof acquireRelay === "function",
   "plan and relay contract");
   const activation = stageWindow(window, Date.now, signal);
@@ -136,11 +149,14 @@ export async function runPrivateCodexOperator(input, {
     await handle.close();
   }
   const checkPins = async () => {
+    const verified = {};
     for (const key of ["t3", "codex"]) {
-      requireScope(await stageFileDigest(artifacts[key], { executable: true }) === pins[key], "artifact " + key);
+      verified[key] = await stageExecutablePin(artifacts[key]);
+      requireScope(verified[key].sha256 === pins[key], "artifact " + key);
     }
+    return verified;
   };
-  await checkPins();
+  const executablePins = await checkPins();
   const settings = join(base, "userdata/settings.json");
   const directConfig = join(base, "codex-direct/config.toml");
   const baseline = await privateBytes(settings), profile = await privateBytes(directConfig);
@@ -194,20 +210,31 @@ export async function runPrivateCodexOperator(input, {
       async confirmApply(activeSignal) {
         const receipt = await lease.confirmApply(activeSignal);
         if (receipt?.planSha256 === planSha256 && receipt.maxRequests === 1 &&
-            isDeepStrictEqual(receipt.budget, budget)) return receipt;
+            (durable || isDeepStrictEqual(receipt.budget, budget))) return receipt;
       },
-      async observeRun(activeSignal) {
+      async observeRun(activeSignal, check) {
+        check("turn-dispatch");
         if (queued && identity && (!durable || liveTurnRpc)) {
+          check("run-projection");
           const runs = (await project(activeSignal, liveTurnRpc)).runs.filter(active);
-          if (runs.length === 1 && ownsRun(runs[0])) return { ...runs[0], threadId: lane.threadId };
+          check("run-count");
+          if (runs.length !== 1) return;
+          check("run-message");
+          if (ownsRun(runs[0])) return { ...runs[0], threadId: lane.threadId };
         }
       },
-      async verifyAppServer(proof, activeSignal) {
+      async verifyAppServer(proof, activeSignal, check) {
+        check("t3-identity");
         if (!isDeepStrictEqual(await processIdentity(native.pid), identity) ||
-            await readStageExecutable(native.pid) !== pins.t3 ||
-            !await verifyChild(native, proof, artifacts.codex, pins.codex, binding.appEnv)) return false;
+            await readStageExecutable(native.pid, executablePins.t3) !== pins.t3) return false;
+        check("app-server-process");
+        if (!await verifyChild(native, proof, artifacts.codex, pins.codex, binding.appEnv, check, executablePins.codex)) return false;
+        check("lane-scope");
         if (durable) checkIsolatedLane();
-        if (activeSignal.aborted || !ownsRun(proof.run)) return false;
+        check("admission-timing");
+        if (activeSignal.aborted) return false;
+        check("run-message");
+        if (!ownsRun(proof.run)) return false;
         admittedRun = proof.run.id;
         return true;
       },
@@ -228,7 +255,7 @@ export async function runPrivateCodexOperator(input, {
       throw error;
     }
     identity = await processIdentity(native.pid);
-    requireScope(native.environmentId === lane.environmentId && await readStageExecutable(native.pid) === pins.t3 &&
+    requireScope(native.environmentId === lane.environmentId && await readStageExecutable(native.pid, executablePins.t3) === pins.t3 &&
       (await privateBytes(settings)).equals(staged), "native launch identity");
     const before = await project(lifetime);
     requireScope(!before.runs.some(active), "private lane idle");
@@ -274,7 +301,7 @@ export async function runPrivateCodexOperator(input, {
             row.endpoint === "/v1/responses" && row.user_path === scope && row.provider_name === "codex" &&
             row.model === binding.selection.model && isDeepStrictEqual(wire.tokens, tokens) &&
             tokens.every(n => Number.isSafeInteger(n) && n >= 0) && tokens[0] + tokens[1] === tokens[2] &&
-            tokens[1] <= budget.outputTokens && tokens[2] <= budget.totalTokens, "joined relay accounting");
+            (durable || (tokens[1] <= budget.outputTokens && tokens[2] <= budget.totalTokens)), "joined relay accounting");
           return { runSha256: digest(run.id), requestSha256: digest(row.request_id), tokens, attempts: 1, retries: 0,
             ...(durable && { turn: number, userMessageSha256: digest(turnMessageId),
               responseSha256: digest(row.provider_id), scope, epoch: window.epoch }),
@@ -296,7 +323,7 @@ export async function runPrivateCodexOperator(input, {
             submission?.planSha256 !== planSha256 || submission.turn !== ready || !isCodexTurnText(submission.text)) return false;
         reservation = submission.text;
         return true;
-      });
+      }, Infinity);
       const readyPath = join(work, "ordinary-ready.json");
       for (let number = 1; !lifetime.aborted; number++) {
         await lease.confirmApply(lifetime);

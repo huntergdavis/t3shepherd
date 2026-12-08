@@ -84,7 +84,9 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
         else resolve(result);
       };
       const abort = () => finish(undefined);
-      const timer = setTimeout(abort, deadlineMs);
+      // Turn-owned transfers already have a cancellation signal. Other calls
+      // keep the existing per-operation deadline.
+      const timer = deadlineMs === null ? undefined : setTimeout(abort, deadlineMs);
       signal?.addEventListener("abort", abort, { once: true });
       pending.set(id, finish);
       send({ type: "call", id, op, input });

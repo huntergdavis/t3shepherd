@@ -82,19 +82,31 @@ export async function bindPrivateCodex({
   ]);
   let inFlight = false;
   let admitted = 0, lastRun;
-  async function authorize(requestSignal, socket) {
+  async function authorize(requestSignal, socket, check = () => {}) {
     const active = AbortSignal.any([lifetime, requestSignal, AbortSignal.timeout(3500)]);
+    async function admittedRun() {
+      const run = await observeRun(active, check);
+      if (!run) return;
+      check("run-state");
+      if (run.threadId !== threadId || run.status !== "running" || run.completedAt ||
+          typeof run.id !== "string" || (nativeLogin && run.id === lastRun)) return;
+      check("run-model");
+      if (!isDeepStrictEqual(run.modelSelection, selection)) return;
+      const native = () => isDeepStrictEqual(resolve({ ...hints, runId: run.id }), expected);
+      check("run-attribution");
+      if (!native() || await verifyAppServer({ run, home, mcpArgs: [...approvedMcp], ...(socket && { socket }) }, active, check) !== true) return;
+      check("relay-apply");
+      if (!await relayReady(active)) return;
+      check("run-attribution");
+      if (!native()) return;
+      check("turn-reservation");
+      if (!active.aborted && (!nativeLogin || run.id !== lastRun)) return run;
+    }
     while (!active.aborted) {
-      const run = await observeRun(active);
-      if (run && run.threadId === threadId && run.status === "running" && !run.completedAt &&
-          typeof run.id === "string" && (!nativeLogin || run.id !== lastRun) &&
-          isDeepStrictEqual(run.modelSelection, selection)) {
-        const native = () => isDeepStrictEqual(resolve({ ...hints, runId: run.id }), expected);
-        if (native() && await verifyAppServer({ run, home, mcpArgs: [...approvedMcp], ...(socket && { socket }) }, active) === true &&
-            await relayReady(active) && native() && !active.aborted && (!nativeLogin || run.id !== lastRun)) {
-          lastRun = run.id;
-          return expected;
-        }
+      const run = await admittedRun();
+      if (run) {
+        lastRun = run.id;
+        return expected;
       }
       await delay(35, undefined, { signal: active });
     }
