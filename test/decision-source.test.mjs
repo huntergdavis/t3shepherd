@@ -571,7 +571,7 @@ test("typed frontend admits only the registered caller and returns host evidence
       env: {
         DESK_DATA: cliDesk, MODEL_TIER_ENVIRONMENT_ID: project.environmentId,
         MODEL_TIER_PROJECT_ID: project.projectId, MODEL_TIER_ORIGIN: new URL(url).origin,
-        MODEL_TIER_INGRESS_FILE: ingress, ...config,
+        MODEL_TIER_INGRESS_FILE: ingress, MODEL_TIER_PACING: "off", ...config,
       },
       stdio: ["pipe", "pipe", "pipe"], signal: AbortSignal.timeout(10_000),
     });

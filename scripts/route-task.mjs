@@ -10,6 +10,8 @@ import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 import { encodeModelTierInput } from "../lib/decision-source.mjs";
 import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
 import { createModelTierPolicyReader, recommendModelTier, rosterForAction } from "../lib/decisions/model-tier-policy.mjs";
+import { readTierProvider } from "../lib/decisions/model-tier-provider.mjs";
+import { readProviderPacing } from "../lib/provider-pacing.mjs";
 
 const workflow = "model-tier-advice/v1";
 const rubric = "model_tier_advice_v1";
@@ -34,7 +36,7 @@ const usesLocalPolicy = record => ["taskKind", "tierSignals", "priorLowerTierFai
  * authoritative assignment/disposition records and an already bound typed
  * frontend client. Native receipt references corroborate the disposition.
  */
-export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence, tierTablePath }) {
+export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence, tierTablePath, readPacing }) {
   if (typeof deskData !== "string" || !isAbsolute(deskData) ||
       !identifier(environmentId) || !identifier(projectId) || typeof requestEvidence !== "function") {
     throw new TypeError("Explicit Desk root, Coordinator scope and typed client are required");
@@ -131,6 +133,7 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
         ...(rule.score !== undefined && { score: rule.score }),
         ...(rule.typicalScore !== undefined && { typicalScore: rule.typicalScore }),
       } : { action: "tier." + decision.action, effort: tiers.get(decision.action) };
+      if (rule && readPacing) Object.assign(advice, await readTierProvider(rule.choice, rule.roster, readPacing));
       if (warning) advice.policyWarning = warning;
       try {
         const token = randomUUID();
@@ -147,10 +150,12 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
   });
 }
 
-async function runCli(args, env) {
+export async function runCli(args, env, dependencies = {}) {
+  const readPacing = Object.hasOwn(dependencies, "readPacing") ? dependencies.readPacing :
+    env.MODEL_TIER_PACING === "off" ? undefined : readProviderPacing;
   const [operation] = args;
   if (operation !== "--advise" && operation !== "--disposition") {
-    const recommend = createModelTierRouter(undefined, { tierTablePath: env.MODEL_TIER_TABLE_PATH });
+    const recommend = createModelTierRouter(undefined, { tierTablePath: env.MODEL_TIER_TABLE_PATH, readPacing });
     return recommend(args);
   }
   if (args.length !== 1) throw new Error("Structured mode reads one record from stdin");
@@ -161,7 +166,7 @@ async function runCli(args, env) {
   if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("Expected a record");
   const requestEvidence = operation === "--advise" && !usesLocalPolicy(record) &&
     (origin !== undefined || ingressFile !== undefined) ? createModelTierDecisionClient({ origin, ingressFile }) : () => undefined;
-  const advisor = createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence, tierTablePath });
+  const advisor = createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence, tierTablePath, readPacing });
 
   if (operation === "--advise") return advisor.advise(record);
   return advisor.reportDisposition(record);

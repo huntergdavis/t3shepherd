@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { createTypedDecisionLedger, queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
 import { parseModelTierPolicy, recommendModelTier } from "../lib/decisions/model-tier-policy.mjs";
 import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
-import { createCoordinatorTaskAdvisor } from "../scripts/route-task.mjs";
+import { providerForTier } from "../lib/decisions/model-tier-provider.mjs";
+import { createCoordinatorTaskAdvisor, runCli } from "../scripts/route-task.mjs";
 
 const questionName = "needs_strong_reviewer";
 const ambiguous = ["lib/widget.mjs"];
@@ -209,7 +210,7 @@ test("positional CLI keeps the docs tier and returns the roster fixture's model"
   const script = fileURLToPath(new URL("../scripts/route-task.mjs", import.meta.url));
   const run = (...paths) => JSON.parse(execFileSync(process.execPath, [script, ...paths], {
     encoding: "utf8", timeout: 15_000,
-    env: { MODEL_TIER_TABLE_PATH: tierTablePath, TMPDIR: tmpdir() },
+    env: { MODEL_TIER_TABLE_PATH: tierTablePath, MODEL_TIER_PACING: "off", TMPDIR: tmpdir() },
   }));
 
   assert.deepEqual(run("docs/guide.md"), {
@@ -289,18 +290,103 @@ const positionalTablePath = join(positionalFixture, "model-tiers.md");
 writeFileSync(positionalTablePath, positionalTable);
 after(() => rmSync(positionalFixture, { force: true, recursive: true }));
 
-function localAdvisor(t, contents = table) {
+function localAdvisor(t, contents = table, options = {}) {
   const deskData = mkdtempSync(join(tmpdir(), "deterministic-tier-"));
   const tierTablePath = join(deskData, "model-tiers.md");
   if (contents !== null) writeFileSync(tierTablePath, contents);
   t.after(() => rmSync(deskData, { force: true, recursive: true }));
   let providerCalls = 0;
   const advisor = createCoordinatorTaskAdvisor({
-    deskData, tierTablePath, ...scope, requestEvidence() { providerCalls++; },
+    deskData, tierTablePath, ...scope, ...options, requestEvidence() { providerCalls++; },
   });
   const ledger = createTypedDecisionLedger(join(deskData, "decisions", "model-tier-advice-v1.sqlite"));
   return { advisor, deskData, tierTablePath, ledger, providerCalls: () => providerCalls };
 }
+
+const pacingReport = service => ({
+  version: 1,
+  checkedAt: "2026-12-08T22:45:00.000Z",
+  recommendations: {
+    FREE: { tier: "FREE", service: "free-roster", freeFirst: true },
+    MID: { tier: "MID", service: "opencode-go", h: 0.2 },
+    FRONTIER: { tier: "FRONTIER", service, h: 0.1, basis: "fixture recommendation" },
+  },
+});
+
+test("provider pacing maps each service to T3 without changing the tier roster contract", () => {
+  assert.deepEqual(providerForTier("fast", roster("free"), pacingReport("claude")), {
+    provider: "pilot-pi", model: "fixture/free",
+    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "free-roster", freeFirst: true },
+  });
+  assert.deepEqual(providerForTier("standard", roster("mid"), pacingReport("claude")), {
+    provider: "pilot-pi", model: "fixture/mid",
+    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "opencode-go", h: 0.2 },
+  });
+  for (const [service, provider, model] of [
+    ["claude", "claudeAgent", "claude-opus-5-5"],
+    ["antigravity-gemini", "antigravity", "gemini-4-carbon"],
+    ["antigravity-claude-gpt", "antigravity", "claude-opus-5-5"],
+  ]) {
+    assert.deepEqual(providerForTier("deep", roster("frontier"), pacingReport(service)), {
+      provider, model,
+      pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service, h: 0.1, basis: "fixture recommendation" },
+    });
+  }
+  assert.deepEqual(providerForTier("deep", { defaultModel: "codex gpt-6.2-sol / gpt-6.2-astra" }, pacingReport("codex")), {
+    provider: "codex", model: "gpt-6.2-sol",
+    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "codex", h: 0.1, basis: "fixture recommendation" },
+  });
+  const none = pacingReport(null);
+  none.recommendations.FRONTIER.reason = "No eligible FRONTIER service.";
+  assert.deepEqual(providerForTier("deep", roster("frontier"), none), {
+    provider: null, model: null,
+    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: null, h: 0.1,
+      basis: "fixture recommendation", reason: "No eligible FRONTIER service." },
+  });
+});
+
+test("path and CLI advisors consume injected pacing and degrade to an explicit null provider", async () => {
+  const recommend = createModelTierRouter(undefined, {
+    tierTablePath: positionalTablePath, readPacing: async () => pacingReport("claude"),
+  });
+  assert.deepEqual(await recommend(["docs/security.md"]), {
+    workflow: "model_tier", ...deep, provider: "claudeAgent", model: "claude-opus-5-5",
+    needs_strong_reviewer: true, source: "rule", confidence: 1, reason: null, ruleId: "sensitive-path",
+    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "claude", h: 0.1, basis: "fixture recommendation" },
+  });
+  const cliAdvice = await runCli(["docs/guide.md"], { MODEL_TIER_TABLE_PATH: positionalTablePath }, {
+    readPacing: async () => pacingReport("claude"),
+  });
+  assert.deepEqual(cliAdvice, {
+    workflow: "model_tier", ...standard, provider: "pilot-pi",
+    needs_strong_reviewer: false, source: "rule", confidence: 1, reason: null, ruleId: "single-doc",
+    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "opencode-go", h: 0.2 },
+  });
+  const unavailable = createModelTierRouter(undefined, {
+    tierTablePath: positionalTablePath, readPacing: async () => { throw new Error("private reader detail"); },
+  });
+  const advice = await unavailable(["docs/guide.md"]);
+  assert.deepEqual([advice.provider, advice.model, advice.pacing], [null, null,
+    { service: null, reason: "Provider pacing unavailable." }]);
+});
+
+test("structured advisor adds the selected provider while preserving its tier and local decision", async t => {
+  let pacingCalls = 0;
+  const { advisor, providerCalls } = localAdvisor(t, table, {
+    readPacing: async () => { pacingCalls++; return pacingReport("antigravity-claude-gpt"); },
+  });
+  const { decisionId, ...advice } = await advisor.advise({
+    assignmentId: "paced-design", scope, taskKind: "novel-design", metadata,
+  });
+  assert.deepEqual(advice, {
+    ...frontier, provider: "antigravity", model: "claude-opus-5-5", typicalScore: "4",
+    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "antigravity-claude-gpt", h: 0.1,
+      basis: "fixture recommendation" },
+  });
+  assert.ok(decisionId);
+  assert.equal(pacingCalls, 1);
+  assert.equal(providerCalls(), 0);
+});
 
 test("catalog and fixed placements are local and the ledger records only metadata", async t => {
   const { advisor, ledger, providerCalls } = localAdvisor(t);
@@ -431,7 +517,7 @@ test("structured CLI leaves a CI failure pending until policy returns, then esca
   const run = (mode, input) => JSON.parse(execFileSync(process.execPath, [script, mode], {
     input: JSON.stringify(input), encoding: "utf8", timeout: 15_000,
     env: { TMPDIR: tmpdir(), DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: scope.environmentId, MODEL_TIER_PROJECT_ID: scope.projectId,
-      MODEL_TIER_TABLE_PATH: tierTablePath, MODEL_TIER_ORIGIN: "unusable-without-a-local-rule" },
+      MODEL_TIER_TABLE_PATH: tierTablePath, MODEL_TIER_ORIGIN: "unusable-without-a-local-rule", MODEL_TIER_PACING: "off" },
   }));
   const assignment = { assignmentId: "offline-ci", scope, taskKind: "ci-triage", metadata };
   const { decisionId, ...advice } = run("--advise", assignment);
