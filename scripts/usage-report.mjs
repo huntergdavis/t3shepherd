@@ -1,9 +1,8 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { createInterface } from "node:readline";
+import { lstat, mkdtemp, open, readdir, realpath, rm, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -18,10 +17,6 @@ const one = values => {
   return distinct.length === 1 ? distinct[0] : null;
 };
 const providerOf = driver => driver === "claudeAgent" || driver === "claude" ? "claude" : driver === "codex" ? "codex" : null;
-const contains = (root, cwd) => {
-  const path = relative(root, cwd);
-  return !isAbsolute(path) && path !== ".." && !path.startsWith(".." + sep);
-};
 const parse = line => {
   try { return JSON.parse(line); }
   catch { return null; }
@@ -35,9 +30,12 @@ async function readMetadata(path) {
   } catch { return null; }
 }
 
-function queryDatabase(path, statements) {
+function queryDatabase(path, statements, { rollbackOnly = false } = {}) {
   const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
   try {
+    // In exclusive locking mode SQLite will not open WAL without an
+    // exclusive database lock. An O_RDONLY database cannot take that lock.
+    if (rollbackOnly) db.exec("PRAGMA locking_mode=EXCLUSIVE");
     db.exec("BEGIN");
     return statements.map(sql => {
       try { return db.prepare(sql).all(); }
@@ -81,6 +79,18 @@ async function queryMounted(path, statements, { quiet = false } = {}) {
   return await closed === 0 ? parse(output) : null;
 }
 
+async function queryQuietFallback(path, statements) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const header = Buffer.alloc(20);
+    const { bytesRead } = await file.read(header);
+    if (bytesRead === header.length && header[18] === 1 && header[19] === 1) {
+      return queryDatabase(path, statements, { rollbackOnly: true });
+    }
+  } finally { await file.close(); }
+  return queryMounted(path, statements, { quiet: true });
+}
+
 async function query(path, ...statements) {
   const unavailable = statements.map(() => []);
   try {
@@ -97,7 +107,7 @@ async function query(path, ...statements) {
     uri.searchParams.set("immutable", "1");
     let rows;
     try { rows = queryDatabase(uri.href, statements); }
-    catch { rows = await queryMounted(path, statements, { quiet: true }); }
+    catch { rows = await queryQuietFallback(path, statements); }
     if ((await sidecars()).some(Boolean) || await version(path) !== signature) return unavailable;
     return rows ?? unavailable;
   } catch { return unavailable; }
@@ -148,7 +158,7 @@ async function discover(home, env, extraHomes) {
       if (customClaudeHome) {
         add(provider, customClaudeHome, instance);
       } else {
-        for (const row of overrides) add(provider, configuredHome(row.value, home), instance);
+        for (const row of overrides) add(provider, known(row.value)?.trim(), instance);
         if (provider === "codex") add(provider, config.config?.homePath, instance);
       }
     }
@@ -189,35 +199,107 @@ async function discover(home, env, extraHomes) {
       }
     }
   }
-  return { roots: [...roots.values()], sessions, projects };
+  const projectsByRoot = new Map();
+  for (const row of projects) {
+    if (!isAbsolute(row.cwd ?? "")) continue;
+    const root = resolve(row.cwd);
+    const matches = projectsByRoot.get(root) ?? new Set();
+    matches.add(row.project);
+    projectsByRoot.set(root, matches);
+  }
+  return { roots: [...roots.values()], sessions, projectsByRoot };
 }
 
-async function* logs(path) {
+async function* logs(path, since) {
   try {
     if (!(await lstat(path)).isDirectory()) return;
     for (const entry of await readdir(path, { withFileTypes: true })) {
       const child = join(path, entry.name);
-      if (entry.isDirectory()) yield* logs(child);
-      else if (entry.isFile() && entry.name.endsWith(".jsonl")) yield child;
+      if (entry.isDirectory()) yield* logs(child, since);
+      else if (entry.isFile() && entry.name.endsWith(".jsonl") &&
+          (since === null || (await lstat(child)).mtimeMs >= since)) yield child;
     }
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
 }
 
-async function* records(path) {
-  let file;
+const recordMarkers = {
+  claude: ["assistant"],
+  codex: ["session_meta", "turn_context", "token_count"],
+};
+const markerTail = Math.max(...Object.values(recordMarkers).flat().map(value => value.length + 2)) - 1;
+
+async function* records(path, provider) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    if (!(await file.stat()).isFile()) return;
-    const lines = createInterface({ input: file.createReadStream({ autoClose: false }), crlfDelay: Infinity });
+    const info = await file.stat();
+    if (!info.isFile() || !info.size) return;
+    const markers = recordMarkers[provider].map(value => Buffer.from(JSON.stringify(value)));
+    let offset = 0, carryStart = 0, pending = false, tail = Buffer.alloc(0);
+    const input = file.createReadStream({ autoClose: false, end: info.size - 1, highWaterMark: 256 * 1024 });
+    function parseRecord(buffer) {
+      if (provider === "claude" && !buffer.includes('"usage"')) return null;
+      return parse(buffer.toString("utf8"));
+    }
+    async function readRecord(start, end) {
+      const record = Buffer.allocUnsafe(end - start);
+      let read = 0;
+      while (read < record.length) {
+        const { bytesRead } = await file.read(record, read, record.length - read, start + read);
+        if (!bytesRead) return null;
+        read += bytesRead;
+      }
+      return parseRecord(record);
+    }
     try {
-      for await (const line of lines) {
-        const row = parse(line);
+      for await (const chunk of input) {
+        let cursor = 0;
+        const firstEnd = chunk.indexOf(10);
+        if (tail.length) {
+          const boundary = Buffer.concat([tail, chunk.subarray(0, markerTail)]);
+          pending ||= markers.some(marker => {
+            const index = boundary.indexOf(marker);
+            return index >= 0 && index < tail.length && index + marker.length > tail.length;
+          });
+        }
+        if (pending && firstEnd >= 0) {
+          const row = await readRecord(carryStart, offset + firstEnd);
+          if (row && typeof row === "object") yield row;
+          pending = false;
+          cursor = firstEnd + 1;
+        }
+        const positions = markers.map(marker => chunk.indexOf(marker, cursor));
+        for (;;) {
+          let next = chunk.length;
+          for (const position of positions) if (position >= 0 && position < next) next = position;
+          if (next === chunk.length) break;
+          const previous = next > 0 ? chunk.lastIndexOf(10, next - 1) : -1;
+          const end = chunk.indexOf(10, next);
+          if (end < 0) {
+            pending = true;
+            break;
+          }
+          const row = previous >= 0 || carryStart === offset ?
+            parseRecord(chunk.subarray(previous + 1, end)) : await readRecord(carryStart, offset + end);
+          if (row && typeof row === "object") yield row;
+          for (let i = 0; i < positions.length; i++) {
+            if (positions[i] >= 0 && positions[i] <= end) positions[i] = chunk.indexOf(markers[i], end + 1);
+          }
+        }
+        const lastEnd = chunk.lastIndexOf(10);
+        if (lastEnd >= 0) carryStart = offset + lastEnd + 1;
+        const remainder = chunk.subarray(lastEnd + 1);
+        tail = lastEnd >= 0 || remainder.length >= markerTail ? remainder.subarray(-markerTail) :
+          Buffer.concat([tail, remainder]).subarray(-markerTail);
+        offset += chunk.length;
+      }
+      if (pending && carryStart < offset) {
+        const row = await readRecord(carryStart, offset);
         if (row && typeof row === "object") yield row;
       }
-    } finally { lines.close(); }
-  } finally { await file?.close(); }
+    } finally { input.destroy(); }
+  } finally { await file.close(); }
 }
 
 function claudeUsage(value) {
@@ -246,27 +328,60 @@ function combine(target, sample) {
   target.instances = unique([...target.instances, ...sample.instances]);
 }
 
-function addClaude(samples, aliases, sample, ids) {
-  const existing = unique(ids.map(id => aliases.get(id)));
-  const target = existing[0] ?? { ...sample, ids: new Set() };
-  if (!existing.length) samples.add(target);
-  else combine(target, sample);
-  for (const other of existing.slice(1)) {
-    combine(target, other);
-    for (const id of other.ids) target.ids.add(id);
-    samples.delete(other);
+function sampleStore(db) {
+  db.exec(`
+    PRAGMA journal_mode = OFF;
+    PRAGMA cache_size = -2048;
+    CREATE TABLE samples(id INTEGER PRIMARY KEY, sample TEXT NOT NULL);
+    CREATE TABLE aliases(key TEXT PRIMARY KEY, sample_id INTEGER NOT NULL);
+    CREATE INDEX aliases_by_sample ON aliases(sample_id);
+  `);
+  const lookup = db.prepare("SELECT sample_id FROM aliases WHERE key = ?");
+  const read = db.prepare("SELECT sample FROM samples WHERE id = ?");
+  const insert = db.prepare("INSERT INTO samples(sample) VALUES (?)");
+  const write = db.prepare("UPDATE samples SET sample = ? WHERE id = ?");
+  const link = db.prepare("INSERT OR IGNORE INTO aliases VALUES (?, ?)");
+  const move = db.prepare("UPDATE aliases SET sample_id = ? WHERE sample_id = ?");
+  const remove = db.prepare("DELETE FROM samples WHERE id = ?");
+  function add(sample, keys) {
+    const existing = unique(keys.map(key => lookup.get(key)?.sample_id));
+    let id = existing[0];
+    if (id === undefined) id = insert.run(JSON.stringify(sample)).lastInsertRowid;
+    else {
+      const target = JSON.parse(read.get(id).sample);
+      combine(target, sample);
+      for (const other of existing.slice(1)) {
+        combine(target, JSON.parse(read.get(other).sample));
+        move.run(id, other);
+        remove.run(other);
+      }
+      write.run(JSON.stringify(target), id);
+    }
+    for (const key of keys) link.run(key, id);
   }
-  for (const id of ids) target.ids.add(id);
-  for (const id of target.ids) aliases.set(id, target);
+  const page = db.prepare("SELECT id, sample FROM samples WHERE id > ? ORDER BY id LIMIT 512");
+  function* rows() {
+    let last = 0;
+    for (;;) {
+      const batch = page.all(last);
+      if (!batch.length) return;
+      yield* batch;
+      last = batch.at(-1).id;
+    }
+  }
+  return { add, rows };
 }
 
-async function collect(metadata) {
-  const claude = new Set(), aliases = new Map(), codex = new Map();
+async function collect(metadata, since, samples, progress) {
+  let files = 0;
+  let lastProgress = Date.now();
+  progress("Scanning local usage logs");
   for (const { provider, path, instances } of metadata.roots) {
-    for await (const filename of logs(path)) {
+    for await (const filename of logs(path, since)) {
+      files++;
       let session = null, cwd = null, model = null, agent = null, scope = null;
       const fallback = basename(filename, ".jsonl");
-      for await (const row of records(filename)) {
+      for await (const row of records(filename, provider)) {
         const time = instant(row.timestamp);
         if (provider === "claude") {
           if (row.type !== "assistant" || !row.message?.usage || time === null) continue;
@@ -276,8 +391,8 @@ async function collect(metadata) {
           const ids = [known(row.message.id), known(row.requestId)].flatMap((id, index) =>
             id ? [JSON.stringify([index, id])] : []);
           if (!ids.length) ids.push(JSON.stringify(["snapshot", session ?? fallback, time, usage]));
-          addClaude(claude, aliases, { provider, session, cwd: known(row.cwd), model: known(row.message.model),
-            agent: known(row.agentId), time, usage, instances }, ids);
+          samples.add({ provider, session, cwd: known(row.cwd), model: known(row.message.model),
+            agent: known(row.agentId), time, usage, instances }, ids.map(id => "claude:" + id));
           continue;
         }
         const payload = row.payload;
@@ -304,13 +419,16 @@ async function collect(metadata) {
           const fingerprint = signature.some(value => value > 0) ? signature : [time, usage];
           const key = JSON.stringify([scope, fingerprint]);
           const sample = { provider, session, cwd, model, agent, time, usage, instances };
-          if (codex.has(key)) combine(codex.get(key), sample);
-          else codex.set(key, sample);
+          samples.add(sample, ["codex:" + key]);
         }
+      }
+      if (Date.now() - lastProgress >= 2000) {
+        progress(`Scanned ${files} log files`);
+        lastProgress = Date.now();
       }
     }
   }
-  return [...claude, ...codex.values()];
+  progress(`Scanned ${files} log files; aggregating usage`);
 }
 
 function attribution(metadata, sample) {
@@ -321,26 +439,29 @@ function attribution(metadata, sample) {
     role: thread && project ? one(exact.map(item => item.role)) : null,
     agent: sample.agent ?? one(exact.map(item => item.agent)) ?? one(sample.instances) };
 
-  let longest = 0;
-  const projects = [];
+  let projectFromCwd = null;
   if (isAbsolute(sample.cwd ?? "")) {
-    for (const row of metadata.projects) {
-      if (!isAbsolute(row.cwd ?? "")) continue;
-      const root = resolve(row.cwd);
-      if (root.length < longest || !contains(root, sample.cwd)) continue;
-      if (root.length > longest) projects.length = 0;
-      longest = root.length;
-      projects.push(row.project);
+    let path = resolve(sample.cwd);
+    for (;;) {
+      const projects = metadata.projectsByRoot.get(path);
+      if (projects) {
+        projectFromCwd = one([...projects]);
+        break;
+      }
+      const parent = dirname(path);
+      if (parent === path) break;
+      path = parent;
     }
   }
-  return { project: one(projects), thread: null, role: null, agent: sample.agent ?? one(sample.instances) };
+  return { project: projectFromCwd, thread: null, role: null, agent: sample.agent ?? one(sample.instances) };
 }
 
-async function report({ home, env, t3Homes, bucket }) {
-  const metadata = await discover(home, env, t3Homes);
+function summarize(metadata, samples, since, bucket) {
   const rows = new Map();
   const duration = bucket === "hour" ? 3_600_000 : 86_400_000;
-  for (const sample of await collect(metadata)) {
+  for (const stored of samples.rows()) {
+    const sample = JSON.parse(stored.sample);
+    if (since !== null && sample.time < since) continue;
     const start = new Date(Math.floor(sample.time / duration) * duration).toISOString();
     const dimensions = { start, provider: sample.provider, model: sample.model, ...attribution(metadata, sample) };
     const key = JSON.stringify(dimensions);
@@ -354,18 +475,39 @@ async function report({ home, env, t3Homes, bucket }) {
   return [...rows.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, row]) => row);
 }
 
+async function report({ home, env, t3Homes, bucket, since, progress }) {
+  progress("Discovering local usage sources");
+  const metadata = await discover(home, env, t3Homes);
+  const dir = await mkdtemp(join(tmpdir(), "usage-projection-"));
+  try {
+    const db = new DatabaseSync(join(dir, "samples.sqlite"));
+    try {
+      const samples = sampleStore(db);
+      db.exec("BEGIN");
+      await collect(metadata, since, samples, progress);
+      db.exec("COMMIT");
+      return summarize(metadata, samples, since, bucket);
+    } finally { db.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
 try {
   const { values } = parseArgs({ options: {
-    json: { type: "boolean" }, bucket: { type: "string", default: "day" },
+    json: { type: "boolean" }, since: { type: "string" }, "all-history": { type: "boolean" }, bucket: { type: "string", default: "day" },
     "t3-home": { type: "string", multiple: true, default: [] }, help: { type: "boolean" },
   } });
   if (values.help) {
-    console.log("Usage: scripts/usage-report [--bucket hour|day] [--json] [--t3-home PATH]");
+    console.log("Usage: scripts/usage-report [--bucket hour|day] [--json] [--since YYYY-MM-DD|--all-history] [--t3-home PATH]");
     console.log("Buckets use UTC. Omitted or unresolved fields appear as unknown (JSON null).");
     console.log("Input is uncached. Cache writes and reads are separate. Reasoning is a subset of output.");
   } else {
     if (!["hour", "day"].includes(values.bucket)) throw new Error("invalid bucket");
-    const rows = await report({ home: homedir(), env: process.env, t3Homes: values["t3-home"], bucket: values.bucket });
+    if (values["all-history"] && values.since !== undefined) throw new Error("conflicting time range");
+    const since = values["all-history"] ? null : values.since !== undefined ? instant(values.since) :
+      Date.now() - 7 * 86_400_000;
+    if (values.since !== undefined && since === null) throw new Error("invalid start time");
+    const rows = await report({ home: homedir(), env: process.env, t3Homes: values["t3-home"],
+      bucket: values.bucket, since, progress: message => console.error(message) });
     if (values.json) console.log(JSON.stringify(rows, null, 2));
     else if (rows.length) console.table(rows.map(row => Object.fromEntries(
       Object.entries(row).map(([key, value]) => [key, value ?? "unknown"]))));

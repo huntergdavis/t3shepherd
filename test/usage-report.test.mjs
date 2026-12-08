@@ -73,10 +73,11 @@ async function fixture(t, { wal = false } = {}) {
         .then(() => true, () => false);
     }
   }
-  async function invoke(...args) {
+  async function invokeRange(...args) {
     return run(cli, ["--t3-home", t3, ...args], { env });
   }
-  return { home, claude, codex, workspace, jsonl, invoke, t3, env, canReadQuiet };
+  const invoke = (...args) => invokeRange("--all-history", ...args);
+  return { home, claude, codex, workspace, jsonl, invoke, t3, env, canReadQuiet, invokeRange };
 }
 
 const claudeRow = ({ time = before, id, request, sessionId = "claude-session", cwd, usage }) => ({
@@ -202,7 +203,7 @@ test("reads active committed WAL rows through a read-only mount or leaves attrib
     assert.equal(row.input, 7);
     assert.deepEqual(await Promise.all(files.map(file => readFile(file))), before);
     const directCli = fileURLToPath(new URL("../scripts/usage-report.mjs", import.meta.url));
-    const { stdout } = await run(process.execPath, [directCli, "--t3-home", f.t3, "--json"],
+    const { stdout } = await run(process.execPath, [directCli, "--t3-home", f.t3, "--json", "--all-history"],
       { env: { ...f.env, PATH: join(f.home, "missing-tools") } });
     const [unavailable] = JSON.parse(stdout);
     assert.equal(unavailable.thread, null);
@@ -210,4 +211,61 @@ test("reads active committed WAL rows through a read-only mount or leaves attrib
     assert.equal(unavailable.input, 7);
     assert.deepEqual(await Promise.all(files.map(file => readFile(file))), before);
   } finally { writer.close(); }
+});
+
+test("defaults to recent usage, supports explicit ranges and full history, and keeps progress on stderr", async t => {
+  const f = await fixture(t);
+  const file = join(f.claude, "projects/range/usage.jsonl");
+  await f.jsonl(file, claudeRow({ id: "old", time: "2000-01-01T00:00:00Z", usage: { input_tokens: 4 } }),
+    claudeRow({ id: "recent", time: new Date().toISOString(), usage: { input_tokens: 7 } }));
+  const report = await f.invokeRange("--json");
+  assert.equal(JSON.parse(report.stdout).reduce((sum, row) => sum + row.input, 0), 7);
+  assert.match(report.stderr, /Scanned 1 log files/);
+  assert.equal(JSON.parse((await f.invokeRange("--since", "1999-01-01", "--json")).stdout)
+    .reduce((sum, row) => sum + row.input, 0), 11);
+  assert.equal(JSON.parse((await f.invoke("--json")).stdout).reduce((sum, row) => sum + row.input, 0), 11);
+});
+
+test("does not expand a literal tilde in an instance environment override", async t => {
+  const f = await fixture(t);
+  const settings = join(f.t3, "userdata/settings.json");
+  const config = JSON.parse(await readFile(settings, "utf8"));
+  const row = config.providerInstances["anthropic-lane"].environment.find(entry => entry.name === "CLAUDE_CONFIG_DIR");
+  row.value = "~/claude-provider";
+  await writeFile(settings, JSON.stringify(config));
+  await f.jsonl(join(f.claude, "projects/unrelated/sample.jsonl"),
+    claudeRow({ id: "unrelated", usage: { input_tokens: 999 } }));
+  assert.deepEqual(JSON.parse((await f.invoke("--json")).stdout), []);
+});
+
+test("preserves quiet rollback database attribution without bwrap", async t => {
+  const f = await fixture(t);
+  const state = join(f.t3, "userdata/statev2.sqlite");
+  const userdata = (await readdir(dirname(state))).sort();
+  const before = await readFile(state);
+  await f.jsonl(join(f.claude, "projects/rollback/sample.jsonl"),
+    claudeRow({ id: "rollback", usage: { input_tokens: 7 } }));
+  const directCli = fileURLToPath(new URL("../scripts/usage-report.mjs", import.meta.url));
+  const { stdout } = await run(process.execPath, [directCli, "--t3-home", f.t3, "--json", "--all-history"],
+    { env: { ...f.env, PATH: join(f.home, "missing-tools"), TMPDIR: tmpdir() } });
+  const [row] = JSON.parse(stdout);
+  assert.equal(row.project, "p1");
+  assert.equal(row.thread, "t1");
+  assert.equal(row.role, "writer");
+  assert.deepEqual((await readdir(dirname(state))).sort(), userdata);
+  assert.deepEqual(await readFile(state), before);
+});
+
+test("finds usage markers split across chunks and an unterminated last record", async t => {
+  const f = await fixture(t);
+  const path = join(f.codex, "sessions", "boundary.jsonl");
+  await mkdir(dirname(path), { recursive: true });
+  const first = JSON.stringify({ type: "session_meta", payload: { id: "codex-session" } }) + "\n";
+  const event = JSON.stringify(codexEvent(after, { input_tokens: 9, cached_input_tokens: 2 }, { total_tokens: 9 }));
+  const pad = 256 * 1024 - first.length - event.indexOf('"token_count"') - 4;
+  await writeFile(path, first + " ".repeat(pad) + event);
+  const [row] = JSON.parse((await f.invoke("--json")).stdout);
+  assert.equal(row.events, 1);
+  assert.equal(row.input, 7);
+  assert.equal(row.cacheRead, 2);
 });
