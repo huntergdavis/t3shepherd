@@ -452,7 +452,7 @@ test("typed frontend admits only the registered caller and returns host evidence
     assert.equal(operation, modelTierHostOperation);
     assert.match(invocationId, /^[a-f0-9-]{36}$/);
     invocations.push(invocationId);
-    const result = await workerPeer.call(operation, invocationId);
+    const result = await workerPeer.call(operation, invocationId, null);
     assert.deepEqual(await workerPeer.call(operation, invocationId), { status: 403 });
     return result;
   });
@@ -665,4 +665,45 @@ test("production typed arm expires, disarms and stays spent after an upstream fa
   assert.equal(await invoke(spent, 4000), undefined);
   assert.equal(await invoke(spent, 4000), undefined);
   assert.equal(calls, 1);
+});
+
+test("a claimed production typed request survives the pre-claim expiry and the former 8s wait", async t => {
+  const clock = t.mock.method(performance, "now", () => 1000);
+  const callerToken = randomBytes(24).toString("base64url");
+  const assignmentId = "fixture-delayed-claim";
+  const scope = {
+    environmentId: "934455b2-2867-4221-8734-2365fb68eec4",
+    projectId: "e450c6c4-11ea-48d8-a11e-1aacf1bae809",
+    workflow: "model-tier-advice/v1", rubric: "model_tier_advice_v1",
+  };
+  for (const disconnect of [false, true]) {
+    clock.mock.mockImplementation(() => 1000);
+    const controller = new AbortController();
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const binding = createProductionModelTierHostBinding({ callerToken, assignmentId, expiresAt: Date.now() + 1000 },
+      async (_method, _path, _input, signal) => {
+        started.resolve(signal);
+        await finish.promise;
+        signal.throwIfAborted();
+        return { body: [tierBody(tierAnswer)], cancel() {} };
+      });
+    const frontend = binding.frontend({ call(operation, invocationId, timeout, signal) {
+      assert.equal(operation, modelTierHostOperation);
+      assert.equal(timeout, null);
+      assert.equal(signal, controller.signal);
+      return binding.dispatch(operation, invocationId);
+    } });
+    const result = frontend.invoke("fixture-invocation", task, controller.signal, assignmentId, scope);
+    const upstreamSignal = await Promise.race([started.promise, result.then(() => assert.fail("upstream was never claimed"))]);
+    clock.mock.mockImplementation(() => 12000);
+    assert.equal(upstreamSignal.aborted, false);
+    if (disconnect) controller.abort();
+    assert.equal(upstreamSignal.aborted, disconnect);
+    finish.resolve();
+    const evidence = await result;
+    if (disconnect) assert.equal(evidence, undefined);
+    else assert.equal(evidence?.choice, tierAnswer.choice);
+    assert.equal(await frontend.invoke("later-invocation", task, controller.signal, assignmentId, scope), undefined);
+  }
 });
