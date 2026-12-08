@@ -31,6 +31,9 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const release = dirname(dirname(fileURLToPath(import.meta.url)));
 const inside = (path, root) => path === root || path.startsWith(root + "/");
 const nativeLoginRoute = "native-login-pass-through";
+// Stock 2.1.326 sent up to 128,908 bytes in the offline Messages fixture.
+// Allow a 2 KiB turn even with JSON escaping, plus room for envelope variation.
+const nativeLoginBodyBytes = 144 * 1024;
 const nativeLoginBudget = { inputReserve: 65536, maxOutput: 1024, maxTokens: 66560 };
 // Restore rechecks both pinned executables in the host after the worker has
 // independently checked them. This must fit inside the public stop deadline.
@@ -240,10 +243,14 @@ export async function workerMounts(plan, path) {
   };
 }
 
-function permitsMessages(body, plan) {
-  return body?.model === model && body.stream === true &&
-    Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0 && body.max_tokens <= plan.maxOutput &&
-    Buffer.byteLength(JSON.stringify(body)) + 1024 <= plan.inputReserve;
+function messagesBudgetPredicate(body, plan) {
+  if (body?.model !== model) return "model";
+  if (body.stream !== true) return "stream";
+  if (!Number.isSafeInteger(body.max_tokens) || body.max_tokens <= 0 || body.max_tokens > plan.maxOutput) {
+    return "max_tokens";
+  }
+  const cap = isNativeLogin(plan) ? nativeLoginBodyBytes : plan.inputReserve - 1024;
+  if (Buffer.byteLength(JSON.stringify(body)) > cap) return "body_bytes";
 }
 
 function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstream, fail }) {
@@ -252,7 +259,7 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
     if (pass ? !currentTurn() || currentTurn().admitted : !tokenEquals(req.headers["x-api-key"], key)) {
       return res.writeHead(403).end();
     }
-    let policyStage = "worker request admission";
+    let policyStage = "worker request admission", messagesPredicate;
     try {
       lifetime.throwIfAborted();
       const turn = currentTurn();
@@ -261,7 +268,8 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
       policyStage = "worker request body";
       const body = await readBody(req);
       policyStage = "worker request budget";
-      requireScope(permitsMessages(body, plan), "Messages budget");
+      messagesPredicate = messagesBudgetPredicate(body, plan);
+      requireScope(!messagesPredicate, "Messages budget");
       policyStage = "worker native run join";
       const run = await observe(undefined, req);
       requireScope(run && (!pass || (currentTurn() === turn && !turn.admitted)), "admitted native run");
@@ -288,7 +296,7 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
       await pipeline(Readable.from(observeSse(bodyStream, wire, async () => {}, model)), res);
       return observe({ ...run, wire });
     } catch (error) {
-      fail(policyStage);
+      fail(policyStage, messagesPredicate);
       throw error;
     }
   });
@@ -405,7 +413,7 @@ export async function runClaudeOperator(plan, {
   let closeIntake, activeTurn, readyTurn, pendingTurn, authConnect, usage;
   const ownsRun = run => queued && (!durable || run.userMessageId === activeTurn?.messageId);
   let materialized = false, startup = "not-spawned", startupStep, failure, joined;
-  let restoreStage = "admission fence", messagesStage;
+  let restoreStage = "admission fence", messagesStage, messagesPredicate;
   const key = randomBytes(32).toString("hex");
   const project = () => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, 5000);
   const dispatch = (type, fields) => native.rpc("orchestration.dispatchCommand", {
@@ -426,10 +434,11 @@ export async function runClaudeOperator(plan, {
     await fence();
     bridge = await openOAuthBridge({
       key, plan, lifetime, openUpstream, currentTurn: () => activeTurn,
-      fail: stage => {
+      fail: (stage, predicate) => {
         if (!durable || !lifetime.aborted) {
           failure = "Messages transport or policy";
           messagesStage = stage;
+          messagesPredicate = predicate;
         }
         cancel.abort();
       },
@@ -651,10 +660,10 @@ export async function runClaudeOperator(plan, {
       }
       restoreStage = "restore receipt";
       await publish("restored", { baselineSha256: plan.baselineSha256, direct: plan.direct, ...(failure && { failure }),
-        ...(messagesStage && { messagesStage }) });
+        ...(messagesStage && { messagesStage }), ...(messagesPredicate && { messagesPredicate }) });
     } catch {
       await publish("restore-refused", { failure: "strict stopped-state verification", restoreStage,
-        ...(failure && { operationStage: failure }), ...(messagesStage && { messagesStage }), ...(startupStep && { nativeStartupStep: startupStep }) });
+        ...(failure && { operationStage: failure }), ...(messagesStage && { messagesStage }), ...(messagesPredicate && { messagesPredicate }), ...(startupStep && { nativeStartupStep: startupStep }) });
       throw new Error("Claude operator restore refused");
     }
   }
@@ -821,7 +830,7 @@ async function cli([action, path, planSha, ...extra]) {
       }
     },
       async (operation, { method, route, input, turn }, signal) => {
-        let policyStage = "outer cancellation read";
+        let policyStage = "outer cancellation read", messagesPredicate;
         try {
           if (durable) {
             const canceled = await lstat(join(work, "cancel.json")).then(() => true, error => {
@@ -837,9 +846,10 @@ async function cli([action, path, planSha, ...extra]) {
             (durable || (Date.now() < Date.parse(plan.expires) && !opened)) && !stopping && !signal.aborted,
           "outer OAuth admission");
           policyStage = "outer request budget";
-          requireScope(permitsMessages(input?.body, plan), "outer OAuth budget");
+          messagesPredicate = messagesBudgetPredicate(input?.body, plan);
+          requireScope(!messagesPredicate, "outer OAuth budget");
         } catch (error) {
-          if (!signal.aborted) await diagnose("messages-refused", { policyStage });
+          if (!signal.aborted) await diagnose("messages-refused", { policyStage, ...(messagesPredicate && { messagesPredicate }) });
           throw error;
         }
         opened++;

@@ -28,7 +28,7 @@ const response = await fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
   method: "POST", headers: { authorization: "Bearer synthetic-native-login-marker-204",
     "anthropic-version": "2023-06-01", "anthropic-beta": "oauth-2025-04-20", "content-type": "application/json" },
   body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, max_tokens: 1024,
-    messages: [{ role: "user", content: "x".repeat(rejectedTurn ? 65536 : 32768) }] }),
+    messages: [{ role: "user", content: "x".repeat(rejectedTurn ? 144 * 1024 : 128 * 1024) }] }),
 });
 assert.equal(response.status, 200);
 await response.text();
