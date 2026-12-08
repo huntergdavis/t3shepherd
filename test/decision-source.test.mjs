@@ -64,7 +64,7 @@ async function fixture(t, reply) {
       case "duplicate": return res.end(body().replace('"queue_a":0.75', '"queue_a":0.5,"queue\\u005fa":0.75'));
       case "malformed": return res.end('{"answers":');
       case "utf8": return res.end(Buffer.from([0xff]));
-      case "oversized":
+      case "padded":
         res.write(" ".repeat(65_536));
         return res.end(body());
       case "refusal": return res.end(body({ type: "refusal", reason: "synthetic-refusal-detail" }));
@@ -117,9 +117,16 @@ test("registered fixture scope pins the authenticated source request and retains
   assert.deepEqual(JSON.parse(ledger.queryDecisions()[0].answers_json), [{ choice_id: "queue_b" }]);
 });
 
+test("typed source validates the same answer when transport JSON exceeds the former byte ceiling", async t => {
+  const { workflow } = await fixture(t);
+  const valid = await workflow.route(workflow.scope, "valid");
+  assert.equal(valid.source, "gomodel");
+  assert.deepEqual(await workflow.route(workflow.scope, "padded"), valid);
+});
+
 test("unproven source bodies and auth failures select the fixed local fallback", async t => {
   const { workflow, calls, config, dir } = await fixture(t);
-  for (const input of ["missing", "extra", "null", "normalized", "duplicate", "malformed", "utf8", "oversized", "echo", "refusal"]) {
+  for (const input of ["missing", "extra", "null", "normalized", "duplicate", "malformed", "utf8", "echo", "refusal"]) {
     const decision = await workflow.route(workflow.scope, input);
     assert.equal(decision.source, "fallback", input);
     assert.equal(decision.action, "defer", input);
