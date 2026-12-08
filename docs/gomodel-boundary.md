@@ -87,13 +87,23 @@ credential contract there and a distinct private typed ingress file. Pass
 file paths only. The ready receipt provides the selected origin for the
 registered Coordinator's `route-task.mjs --advise` call.
 
-For rules-first advice, pass a `taskKind` alongside the existing scoped
-assignment and metadata. The local rule returns a virtual model and effort
-for the Coordinator to use when choosing a route.
+For rules-first advice, pass a `taskKind`, a `tierSignals` list or a
+`priorLowerTierFailures` count alongside the scoped assignment and
+metadata. The Coordinator's advisor reloads the VP-maintained
+`~/.local/share/t3shepard/knowledge/model-tiers.md` for each recommendation.
+The `t3-tier` HTML comments identify the inputs. The visible cells define
+the fixed placements, weights, thresholds, task catalog and roster.
+`MODEL_TIER_TABLE_PATH` lets the CLI use a fixture.
 
-- `log-triage`, `crash-triage`, `ci-triage`, `status`, `summary`, and `regeneration` recommend `shepherd/free`.
-- `pr-fixup`, `docs`, and `test-scaffolding` recommend `shepherd/mid`.
-- `security-judgment`, `permission-judgment`, `novel-design`, and `hard-reverse-engineering` recommend `shepherd/frontier`. Review work or security/auth metadata also recommends frontier.
+Fixed placements take precedence. A catalog entry supplies its listed
+tier, and the computed score picks among multiple listed tiers. Other
+tasks with explicit scoring inputs use the score thresholds. A fixed
+minimum raises a cheaper recommendation to its floor. The result includes
+the virtual model, effort and current human-readable roster entry.
+
+An invalid or missing table adds a `policyWarning`. A long-lived advisor
+keeps the last valid VP snapshot until the next valid read. A cold advisor
+uses its existing default. The Coordinator controls dispatch.
 
 Use `--disposition` with the existing scoped decision receipt and the
 Coordinator's verified outcome. An `objectiveCheck` of `tests`, `ci`, or

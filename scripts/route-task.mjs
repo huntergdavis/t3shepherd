@@ -8,7 +8,8 @@ import { createModelTierDecisionClient } from "../lib/decision-transport.mjs";
 import { readFixtureJson } from "./gomodel-qualification-runtime.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 import { encodeModelTierInput } from "../lib/decision-source.mjs";
-import { createModelTierRouter, matchTaskTier } from "../lib/decisions/model-tier-router.mjs";
+import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
+import { createModelTierPolicyReader, recommendModelTier, rosterForAction } from "../lib/decisions/model-tier-policy.mjs";
 
 const workflow = "model-tier-advice/v1";
 const rubric = "model_tier_advice_v1";
@@ -23,19 +24,23 @@ const identifier = value => typeof value === "string" && /^[a-zA-Z0-9_.:/-]{1,25
 const isDecisionToken = value => typeof value === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const typed = { schema_version: 1, spec_id: rubric, type: "choice" };
-const virtualAdvice = tier => ({ action: "tier." + tier, effort: tiers.get(tier), virtualModel: virtualModels[tier] });
+const virtualAdvice = (tier, roster) =>
+  ({ action: "tier." + tier, effort: tiers.get(tier), virtualModel: virtualModels[tier], roster: { ...roster } });
+const usesLocalPolicy = record => ["taskKind", "tierSignals", "priorLowerTierFailures"]
+  .some(field => Object.hasOwn(record, field));
 
 /**
  * Manually invoked by the registered Coordinator. The caller provides the
  * authoritative assignment/disposition records and an already bound typed
  * frontend client. Native receipt references corroborate the disposition.
  */
-export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence }) {
+export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence, tierTablePath }) {
   if (typeof deskData !== "string" || !isAbsolute(deskData) ||
       !identifier(environmentId) || !identifier(projectId) || typeof requestEvidence !== "function") {
     throw new TypeError("Explicit Desk root, Coordinator scope and typed client are required");
   }
   const deskRoot = resolve(deskData);
+  const readPolicy = createModelTierPolicyReader(tierTablePath);
   const scope = Object.freeze({ environmentId, projectId, workflow, rubric });
   const scopeMatches = (candidate, keys = Object.keys(scope)) =>
     candidate && Object.keys(candidate).length === keys.length &&
@@ -76,11 +81,16 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
   return Object.freeze({
     async advise(assignment) {
       if (!identifier(assignment?.assignmentId) || !scopeMatches(assignment.scope)) return defaultAdvice;
-      const { assignmentId } = assignment;
-      const encoded = encodeModelTierInput(assignment.metadata, project);
+      const { assignmentId, taskKind, tierSignals, priorLowerTierFailures } = assignment;
+      const local = usesLocalPolicy(assignment);
+      const isLocalVp = local && assignment.metadata?.role === "vp";
+      const encoded = encodeModelTierInput(isLocalVp ? { ...assignment.metadata, role: "coordinator" } : assignment.metadata, project);
       const metadata = encoded === null ? undefined : JSON.parse(encoded);
-      const local = Object.hasOwn(assignment, "taskKind");
-      const rule = local && metadata ? matchTaskTier(assignment.taskKind, metadata) : undefined;
+      if (metadata && isLocalVp) metadata.role = "vp";
+      const { policy, warning } = local ? readPolicy() : {};
+      const rule = policy && metadata
+        ? recommendModelTier(policy, taskKind, metadata, tierSignals, priorLowerTierFailures)
+        : undefined;
       let decision = {
         typed, source: "fallback", action: "standard", confidence: 0,
         reason: local || !metadata ? "invalid-input" : "client-unavailable",
@@ -101,7 +111,11 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
           // An unavailable scoped client leaves the advisory default in force.
         }
       }
-      const advice = rule ? virtualAdvice(rule.choice) : { action: "tier." + decision.action, effort: tiers.get(decision.action) };
+      const advice = rule ? { ...virtualAdvice(rule.choice, rule.roster),
+        ...(rule.score !== undefined && { score: rule.score }),
+        ...(rule.typicalScore !== undefined && { typicalScore: rule.typicalScore }),
+      } : { action: "tier." + decision.action, effort: tiers.get(decision.action) };
+      if (warning) advice.policyWarning = warning;
       try {
         const token = randomUUID();
         const id = ledger(assignmentId, token, true).recordDecision({ workflow: "model-tier-advice-v1", project, decision });
@@ -119,7 +133,11 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
       if (decision?.source === "rule" && disposition.outcome === "failure" && objectiveChecks.has(disposition.objectiveCheck)) {
         const next = nextTier[disposition.actualTier];
         // A failed override cannot put frontier work back in the mid tier.
-        if (next && (decision.chosen_action !== "deep" || next === "deep")) return { recorded, escalation: virtualAdvice(next) };
+        if (next && (decision.chosen_action !== "deep" || next === "deep")) {
+          const { policy, warning } = readPolicy();
+          return { recorded, ...(policy && { escalation: virtualAdvice(next, rosterForAction(policy, next)) }),
+            ...(warning && { policyWarning: warning }) };
+        }
       }
       return { recorded };
     },
@@ -135,12 +153,12 @@ async function runCli(args, env) {
   if (args.length !== 1) throw new Error("Structured mode reads one record from stdin");
 
   const { DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: environmentId, MODEL_TIER_PROJECT_ID: projectId,
-    MODEL_TIER_ORIGIN: origin, MODEL_TIER_INGRESS_FILE: ingressFile } = env;
+    MODEL_TIER_ORIGIN: origin, MODEL_TIER_INGRESS_FILE: ingressFile, MODEL_TIER_TABLE_PATH: tierTablePath } = env;
   const record = await readFixtureJson(process.stdin, 16_384, { fatalUtf8: true });
   if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("Expected a record");
-  const requestEvidence = operation === "--advise" && !Object.hasOwn(record, "taskKind") &&
+  const requestEvidence = operation === "--advise" && !usesLocalPolicy(record) &&
     (origin !== undefined || ingressFile !== undefined) ? createModelTierDecisionClient({ origin, ingressFile }) : () => undefined;
-  const advisor = createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence });
+  const advisor = createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence, tierTablePath });
 
   if (operation === "--advise") return advisor.advise(record);
   return advisor.reportDisposition(record);

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTypedDecisionLedger, queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
+import { parseModelTierPolicy, recommendModelTier } from "../lib/decisions/model-tier-policy.mjs";
 import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
 import { createCoordinatorTaskAdvisor } from "../scripts/route-task.mjs";
 
@@ -13,6 +14,7 @@ const questionName = "needs_strong_reviewer";
 const ambiguous = ["lib/widget.mjs"];
 const standard = { tier: "standard_impl", provider: "codex", model: "gpt-6.2-sol", effort: "medium" };
 const deep = { tier: "deep_design_debug", provider: "codex", model: "gpt-6.2-astra", effort: "high" };
+const mechanical = { tier: "mechanical_cheap", provider: "codex", model: "gpt-6.1-terra", effort: "low" };
 
 const response = answer => ({ status: 200, body: { answers: [{ name: questionName, ...answer }] } });
 const predicate = probability => response({ type: "predicate", probability });
@@ -39,7 +41,7 @@ test("rules prioritize sensitive paths over docs and bypass the synthetic client
 
   for (const path of ["README.md", "docs/guide/install.md"]) {
     assert.deepEqual(await recommend([path]), {
-      workflow: "model_tier", ...standard, needs_strong_reviewer: false, source: "rule",
+      workflow: "model_tier", ...mechanical, needs_strong_reviewer: false, source: "rule",
       confidence: 1, reason: null, ruleId: "single-doc",
     });
   }
@@ -208,7 +210,7 @@ test("CLI emits one JSON recommendation in offline mode", () => {
     encoding: "utf8", timeout: 15_000,
   }));
 
-  assert.equal(run("docs/guide.md").tier, standard.tier);
+  assert.equal(run("docs/guide.md").tier, mechanical.tier);
   assert.equal(run("docs/permissions.md").tier, deep.tier);
   assert.deepEqual(run(...ambiguous), fallback("client-unavailable"));
   assert.deepEqual(run(), fallback("invalid-input"));
@@ -222,32 +224,71 @@ const metadata = {
   projectSlug: "t3shepherd", role: "writer", taskCategory: "triage", changedFileCount: 0,
   diffLines: 0, hasSecurityOrAuthTouch: false, priorHoldCount: 0,
 };
-const fast = { action: "tier.fast", effort: "low", virtualModel: "shepherd/free" };
-const mid = { action: "tier.standard", effort: "medium", virtualModel: "shepherd/mid" };
-const frontier = { action: "tier.deep", effort: "high", virtualModel: "shepherd/frontier" };
+const roster = tier => ({ defaultModel: "fixture/" + tier, alternates: "fixture-spare", howToRun: "synthetic" });
+const fast = { action: "tier.fast", effort: "low", virtualModel: "shepherd/free", roster: roster("free") };
+const mid = { action: "tier.standard", effort: "medium", virtualModel: "shepherd/mid", roster: roster("mid") };
+const frontier = { action: "tier.deep", effort: "high", virtualModel: "shepherd/frontier", roster: roster("frontier") };
 
-function localAdvisor(t) {
+// Synthetic roster and weights keep the tests independent of the VP's weekly edits.
+const table = [
+  "| Who / what | Tier |",
+  "|---|---|",
+  "| Leadership<!-- t3-tier: role=vp,coordinator --> | FRONTIER |",
+  "| Safety<!-- t3-tier: signal=security --> | FRONTIER |",
+  "| Strict review<!-- t3-tier: project=poolrad task=strict-credit-review --> | FRONTIER |",
+  "| Recovery<!-- t3-tier: project=poolrad signal=recovered-code --> | never FREE; MID at the lowest |",
+  "",
+  "| Signal | Points |",
+  "|---|---|",
+  "| Work size<!-- t3-tier: signal=large-change --> | +1 |",
+  "| Earlier failure<!-- t3-tier: signal=prior-lower-tier-failure --> | +1 |",
+  "| Objective<!-- t3-tier: signal=objective-check --> | −1 |",
+  "",
+  "| Score | Tier |",
+  "|---|---|",
+  "| 0 or less | **FREE** |",
+  "| 1 to 2 | **MID** |",
+  "| 3 or more | **FRONTIER** |",
+  "",
+  "| Task | Typical score | Tier |",
+  "|---|---|---|",
+  "| Triage<!-- t3-tier: task=log-triage,crash-triage,ci-triage --> | −2 | FREE |",
+  "| Status<!-- t3-tier: task=status,summary --> | −2 | FREE |",
+  "| Routine review<!-- t3-tier: task=routine-review-mid --> | 1 | MID |",
+  "| Flexible docs<!-- t3-tier: task=pr-fixup,docs,test-scaffolding --> | −1 to 0 | FREE or MID |",
+  "| Design<!-- t3-tier: task=novel-design --> | 4 | FRONTIER |",
+  "",
+  "| Tier | Default | Alternates | How to run it |",
+  "|---|---|---|---|",
+  ...["free", "mid", "frontier"].map(tier => "| " + tier.toUpperCase() + " | " +
+    Object.values(roster(tier)).join(" | ") + " |"),
+].join("\n");
+
+function localAdvisor(t, contents = table) {
   const deskData = mkdtempSync(join(tmpdir(), "deterministic-tier-"));
+  const tierTablePath = join(deskData, "model-tiers.md");
+  if (contents !== null) writeFileSync(tierTablePath, contents);
   t.after(() => rmSync(deskData, { force: true, recursive: true }));
   let providerCalls = 0;
   const advisor = createCoordinatorTaskAdvisor({
-    deskData, ...scope, requestEvidence() { providerCalls++; },
+    deskData, tierTablePath, ...scope, requestEvidence() { providerCalls++; },
   });
   const ledger = createTypedDecisionLedger(join(deskData, "decisions", "model-tier-advice-v1.sqlite"));
-  return { advisor, deskData, ledger, providerCalls: () => providerCalls };
+  return { advisor, deskData, tierTablePath, ledger, providerCalls: () => providerCalls };
 }
 
-test("declared task rules are local, preserve frontier judgment and record only metadata", async t => {
+test("catalog and fixed placements are local and the ledger records only metadata", async t => {
   const { advisor, ledger, providerCalls } = localAdvisor(t);
   const cases = [
-    [fast, ["log-triage", "crash-triage", "ci-triage", "status", "summary", "regeneration"]],
-    [mid, ["pr-fixup", "docs", "test-scaffolding"]],
-    [frontier, ["security-judgment", "permission-judgment", "novel-design", "hard-reverse-engineering"]],
+    [fast, "−2", ["log-triage", "crash-triage", "ci-triage", "status", "summary"]],
+    [fast, "−1 to 0", ["pr-fixup", "docs", "test-scaffolding"]],
+    [mid, "1", ["routine-review-mid"]],
+    [frontier, "4", ["novel-design"]],
   ];
-  for (const [expected, kinds] of cases) {
+  for (const [expected, typicalScore, kinds] of cases) {
     for (const kind of kinds) {
       const { decisionId, ...advice } = await advisor.advise({ assignmentId: kind, scope, taskKind: kind, metadata });
-      assert.deepEqual(advice, expected);
+      assert.deepEqual(advice, { ...expected, typicalScore });
       const row = ledger.queryDecisions({ limit: 1 })[0];
       assert.equal(row.id, decisionId.id);
       assert.equal(row.rule_id, kind);
@@ -256,16 +297,76 @@ test("declared task rules are local, preserve frontier judgment and record only 
       assert.equal(row.state_text, "");
     }
   }
-  for (const overrides of [{ hasSecurityOrAuthTouch: true }, { role: "reviewer" }, { taskCategory: "review" }]) {
+  for (const overrides of [{ hasSecurityOrAuthTouch: true }, { role: "coordinator" }, { role: "vp" }]) {
     const { decisionId, ...advice } = await advisor.advise({
       assignmentId: "sensitive-summary", scope, taskKind: "summary", metadata: { ...metadata, ...overrides },
     });
-    assert.deepEqual(advice, frontier);
+    assert.deepEqual(advice, { ...frontier, typicalScore: "−2" });
     assert.ok(decisionId);
   }
   const { decisionId, ...fallback } = await advisor.advise({ assignmentId: "unknown-kind", scope, taskKind: "unknown", metadata });
   assert.deepEqual(fallback, { action: "tier.standard", effort: "medium" });
   assert.ok(decisionId);
+  assert.equal(providerCalls(), 0);
+
+  const policy = parseModelTierPolicy(table);
+  const poolrad = { ...metadata, projectSlug: "poolrad" };
+  assert.equal(recommendModelTier(policy, "strict-credit-review", poolrad).choice, "deep");
+  assert.equal(recommendModelTier(policy, "summary", poolrad, ["recovered-code"]).choice, "standard");
+  assert.equal(recommendModelTier(policy, "summary", metadata, ["recovered-code"]).choice, "fast");
+});
+
+test("the same advisor reloads edited weights, thresholds, catalog and roster on the next call", async t => {
+  const { advisor, tierTablePath } = localAdvisor(t);
+  const assignment = { assignmentId: "reload", scope, metadata, tierSignals: ["large-change"] };
+  let { decisionId, ...advice } = await advisor.advise(assignment);
+  assert.deepEqual(advice, { ...mid, score: 1 });
+
+  const updated = table.replace("large-change --> | +1", "large-change --> | +3")
+    .replace("fixture/frontier", "fixture/new-frontier");
+  writeFileSync(tierTablePath, updated);
+  ({ decisionId, ...advice } = await advisor.advise(assignment));
+  assert.deepEqual(advice, { ...frontier, roster: roster("new-frontier"), score: 3 });
+
+  writeFileSync(tierTablePath, updated.replace("1 to 2", "1 to 4").replace("3 or more", "5 or more")
+    .replace("routine-review-mid --> | 1 | MID", "routine-review-mid --> | 5 | FRONTIER"));
+  ({ decisionId, ...advice } = await advisor.advise({ ...assignment, tierSignals: ["large-change", "objective-check"],
+    priorLowerTierFailures: 2 }));
+  assert.deepEqual(advice, { ...mid, score: 4 });
+  const changedCatalog = await advisor.advise({ assignmentId: "review", scope, metadata, taskKind: "routine-review-mid" });
+  assert.equal(changedCatalog.action, "tier.deep");
+  assert.equal(changedCatalog.typicalScore, "5");
+});
+
+test("bad markers and missing tables warn, retaining a prior policy only when it was valid", async t => {
+  const { advisor, tierTablePath, providerCalls } = localAdvisor(t, null);
+  const assignment = { assignmentId: "table-warning", scope, metadata, taskKind: "summary" };
+  let { decisionId, ...advice } = await advisor.advise(assignment);
+  assert.deepEqual(advice, { action: "tier.standard", effort: "medium",
+    policyWarning: { code: "tier-table-missing", usingPrevious: false } });
+
+  writeFileSync(tierTablePath, table);
+  assert.equal((await advisor.advise(assignment)).action, "tier.fast");
+  const id = "<!-- t3-tier: task=status,summary -->";
+  for (const [edited, code] of [
+    [table.replace(id, ""), "tier-table-missing-marker"],
+    [table.replace(id, id + id), "tier-table-duplicate-marker"],
+    [table.replace(id, id.replace("task=", "unknown=")), "tier-table-unknown-marker"],
+    [table.replace("1 to 2", "2 to 2"), "tier-table-malformed"],
+  ]) {
+    writeFileSync(tierTablePath, edited);
+    ({ decisionId, ...advice } = await advisor.advise(assignment));
+    assert.equal(advice.action, "tier.fast");
+    assert.equal(advice.roster.defaultModel, "fixture/free");
+    assert.equal(advice.policyWarning.code, code);
+    assert.equal(advice.policyWarning.usingPrevious, true);
+  }
+  rmSync(tierTablePath);
+  assert.deepEqual((await advisor.advise(assignment)).policyWarning, { code: "tier-table-missing", usingPrevious: true });
+  writeFileSync(tierTablePath, table.replace("fixture/free", "fixture/next-free"));
+  const recovered = await advisor.advise(assignment);
+  assert.equal(recovered.roster.defaultModel, "fixture/next-free");
+  assert.equal(recovered.policyWarning, undefined);
   assert.equal(providerCalls(), 0);
 });
 
@@ -283,9 +384,9 @@ test("the first scoped objectively failed check records its outcome and offers o
   assert.deepEqual(advisor.reportDisposition(cheap), { recorded: false });
   const standard = await make("standard", "test-scaffolding", "standard");
   assert.deepEqual(advisor.reportDisposition(standard), { recorded: true, escalation: frontier });
-  const high = await make("frontier", "security-judgment", "deep");
+  const high = await make("frontier", "novel-design", "deep");
   assert.deepEqual(advisor.reportDisposition(high), { recorded: true });
-  const override = await make("override", "permission-judgment", "fast");
+  const override = await make("override", "novel-design", "fast");
   assert.deepEqual(advisor.reportDisposition(override), { recorded: true });
   const success = await make("success", "summary", "fast");
   assert.deepEqual(advisor.reportDisposition({ ...success, outcome: "success", objectiveCheck: "tests" }), { recorded: true });
@@ -300,16 +401,16 @@ test("the first scoped objectively failed check records its outcome and offers o
 });
 
 test("structured CLI returns local advice and an objective-check escalation", t => {
-  const { deskData } = localAdvisor(t);
+  const { deskData, tierTablePath } = localAdvisor(t);
   const script = fileURLToPath(new URL("../scripts/route-task.mjs", import.meta.url));
   const run = (mode, input) => JSON.parse(execFileSync(process.execPath, [script, mode], {
     input: JSON.stringify(input), encoding: "utf8", timeout: 15_000,
     env: { DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: scope.environmentId, MODEL_TIER_PROJECT_ID: scope.projectId,
-      MODEL_TIER_ORIGIN: "unusable-without-a-local-rule" },
+      MODEL_TIER_TABLE_PATH: tierTablePath, MODEL_TIER_ORIGIN: "unusable-without-a-local-rule" },
   }));
   const assignment = { assignmentId: "offline-ci", scope, taskKind: "ci-triage", metadata };
   const { decisionId, ...advice } = run("--advise", assignment);
-  assert.deepEqual(advice, fast);
+  assert.deepEqual(advice, { ...fast, typicalScore: "−2" });
   const result = { ...assignment, decisionId, verified: true, actualTier: "fast", outcome: "failure", objectiveCheck: "ci",
     native: { taskId: "fixture-task", threadId: "fixture-thread", runId: "fixture-run" } };
   assert.deepEqual(run("--disposition", result), { recorded: true, escalation: mid });
