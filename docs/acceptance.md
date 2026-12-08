@@ -52,6 +52,16 @@ cannot verify that a verdict exists, that it was favourable, or that two verdict
 are distinct, so the attestation is the Coordinator's and a hand-made approval
 bypasses every mechanical check.
 
+Under [review-severity], the VP resolves each remaining finding after the
+two-HOLD-round cap. The merge broker records the ruling against the exact
+repository, PR, head, verdict ID and finding, with the VP message citation and
+reason. When the VP dispositions every BLOCKER on a HOLD as FOLLOW-UP and no
+effective BLOCKER remains, the HOLD stops blocking. The original verdict
+remains a HOLD. Two independent non-author PASSes at that head and the live
+merge checks are still required. The dispositioned follow-ups travel as
+recorded evidence gaps. Acceptance uses the verdicts and dispositions pinned
+at the start of the attempt. Later rulings apply to the next attempt. See [the broker command and trust model](merge-broker.md#vp-severity-dispositions).
+
 ## What an app approval does and does not assert
 
 It asserts that project acceptance is granted on the strength of two recorded

@@ -83,6 +83,7 @@ async function scenario(t, { hook, merged = true, verdicts = [R1, R2] }) {
   for (const sub of ["scripts", "lib", "desk/merge-broker"]) mkdirSync(join(dir, sub), { recursive: true });
   copyFileSync(new URL("../scripts/merge-broker.mjs", import.meta.url), join(dir, "scripts/merge-broker.mjs"));
   copyFileSync(new URL("../lib/merge-broker.mjs", import.meta.url), join(dir, "lib/merge-broker.mjs"));
+  copyFileSync(new URL("../lib/approval-role-registry.mjs", import.meta.url), join(dir, "lib/approval-role-registry.mjs"));
   if (hook) writeFileSync(join(dir, "scripts/status-label.mjs"), HOOKS[hook]);
   writeFileSync(join(dir, "scripts/fake-gh.mjs"), FAKE_GH);
   writeFileSync(join(dir, "app.pem"), PEM, { mode: 0o600 });

@@ -2,6 +2,8 @@
 // Deterministic merge broker CLI (#120). One JSON line per command on stdout.
 //   verdict --repo R --pr N --head SHA --verdict PASS|HOLD --reviewer THREAD --author THREAD
 //           [--finding 'BLOCKER: <summary>' | --finding 'FOLLOW-UP: <summary>' ...] [--evidence TEXT]
+//   dispose --repo R --pr N --head SHA --verdict-id ID --finding EXACT --disposition FOLLOW-UP|BLOCKER
+//           --environment ENV --actor VP_THREAD --ruling MESSAGE_REF --reason TEXT
 //   accept  --repo R --pr N --head SHA --author THREAD
 //   status  --repo R --pr N
 // Exit 0 on success outcomes, 2 on a refusal, 1 on an internal failure.
@@ -10,10 +12,12 @@ import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, resolve } from "node:path";
+import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { BrokerRefusal, createMergeBroker } from "../lib/merge-broker.mjs";
 
 const FLAGS = {
   verdict: { required: ["repo", "pr", "head", "verdict", "reviewer", "author"], optional: ["evidence", "finding"], repeatable: ["finding"] },
+  dispose: { required: ["repo", "pr", "head", "verdict-id", "finding", "disposition", "environment", "actor", "ruling", "reason"], optional: [] },
   accept: { required: ["repo", "pr", "head", "author"], optional: [] },
   status: { required: ["repo", "pr"], optional: [] },
 };
@@ -21,7 +25,7 @@ const FLAGS = {
 function parse(argv) {
   const [command, ...rest] = argv;
   const spec = FLAGS[command];
-  if (!spec) return { error: "Usage: merge-broker.mjs verdict|accept|status --repo R --pr N ..." };
+  if (!spec) return { error: "Usage: merge-broker.mjs verdict|dispose|accept|status --repo R --pr N ..." };
   const values = {};
   for (let i = 0; i < rest.length; i += 2) {
     const flag = rest[i];
@@ -118,6 +122,7 @@ if (parsed.error) {
     process.umask(0o077);
     const desk = process.env.DESK_DATA || join(homedir(), ".local/share/t3shepard/desk");
     broker = createMergeBroker({
+      ...approvalRoleRegistry(join(desk, "roles.db")),
       dbPath: resolve(desk, "merge-broker", "merge.db"),
       appConfigPath: process.env.MERGE_BROKER_APP_CONFIG || join(homedir(), ".config/dunkingsheep/github-app-reviewer.json"),
       // Loopback-only override for the fake GitHub in tests; anything else is refused.
@@ -125,7 +130,7 @@ if (parsed.error) {
       pollDelayMs: /^[0-9]{1,5}$/.test(process.env.MERGE_BROKER_POLL_MS ?? "") ? Number(process.env.MERGE_BROKER_POLL_MS) : undefined,
     });
     const { finding, ...rest } = parsed.values;
-    result = await broker[parsed.command](finding ? { ...rest, findings: finding } : rest);
+    result = await broker[parsed.command](parsed.command === "verdict" ? { ...rest, findings: finding } : parsed.values);
     emit(result);
   } catch (error) {
     const known = error instanceof BrokerRefusal;
