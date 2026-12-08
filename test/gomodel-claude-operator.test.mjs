@@ -698,7 +698,7 @@ export function createClaudeStageEgress(custody, model, mode) {
       ["POST", "/v1/messages?beta=true", "Bearer " + ${JSON.stringify(marker)}, "oauth-2025-04-20"]);
     note("outer-ipc-open-" + ++attempt);
     assert.equal(input.body.max_tokens, 1024);
-    assert.ok(input.body.messages[0].content.length > 16384);
+    assert.equal(input.body.messages[0].content.length, 128 * 1024);
     if (attempt === 2) return new Promise((resolve, reject) => {
       signal.addEventListener("abort", () => {
         note("outer-ipc-cancelled");
@@ -816,7 +816,7 @@ export function resolve(specifier, context, next) {
   } finally { state.close(); }
   assert.deepEqual(JSON.parse(await readFile(join(work, "restored.json"), "utf8")),
     { planSha256: pin, baselineSha256: sha(baseline), direct: plan.direct,
-      ...(budgetFailure && { failure: "Messages transport or policy", messagesStage: "worker request budget" }) });
+      ...(budgetFailure && { failure: "Messages transport or policy", messagesStage: "worker request budget", messagesPredicate: "body_bytes" }) });
   await assert.rejects(readFile(join(work, "restore-refused.json")), { code: "ENOENT" });
   await assert.rejects(readFile(join(work, "accounting-2.json")), { code: "ENOENT" });
   await assert.rejects(cli("turn", input));

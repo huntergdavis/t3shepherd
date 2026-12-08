@@ -925,7 +925,11 @@ node "$RELEASE/scripts/gomodel-claude-operator.mjs" turn "$PLAN" "$PLAN_SHA256" 
 node "$RELEASE/scripts/gomodel-claude-operator.mjs" stop "$PLAN" "$PLAN_SHA256"
 ```
 
-Run `enroll` in the foreground under operator custody. Use a separate
+Run `enroll` in the foreground under operator custody from a working
+directory outside the entire lane base, including its project directory.
+Native login admits up to 144 KiB of serialized Messages JSON independently
+of the unchanged token limits. A budget refusal identifies the failed check
+as `model`, `stream`, `max_tokens`, or `body_bytes`. Use a separate
 shell for `turn` and `stop`. The first turn becomes available when
 `ordinary-ready.json` appears in the private claim directory.
 `TURN_FILE` is an absolute path to a private 0600 JSON file with a
