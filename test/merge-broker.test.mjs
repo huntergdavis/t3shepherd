@@ -866,3 +866,49 @@ test("retry records a new approval if the prior approval lacks an effective VP d
   assert.equal(gh.reviews.length, 2);
   assert.ok(gh.reviews[1].body.includes(`VP disposition #${ruling.dispositionId}`));
 });
+
+test("retry replaces approval after a dispositioned HOLD is superseded at the same head", async t => {
+  const { gh, broker, pass, accept } = await setup(t, undefined, rulingOptions);
+  const firstPass = await pass(R1);
+  await pass(R2);
+  const hold = await pass(R3, HEAD, "HOLD");
+  const ruling = await broker.dispose(disposition(hold));
+  gh.mergeFailures = 1;
+  assert.equal((await accept()).outcome, "merge-failed");
+  assert.ok(gh.reviews[0].body.includes(`VP disposition #${ruling.dispositionId}`));
+
+  await pass(R3, HEAD, "HOLD", ["FOLLOW-UP: replacement evidence gap"]);
+  gh.mergeFailures = 1;
+  assert.equal((await accept()).outcome, "merge-failed");
+  assert.equal(gh.reviews.length, 2);
+  assert.ok(gh.reviews[1].body.includes(`verdict #${firstPass.verdictId}: PASS`));
+  assert.ok(gh.reviews[1].body.includes("replacement evidence gap"));
+  assert.ok(!gh.reviews[1].body.includes(`VP disposition #${ruling.dispositionId}`));
+
+  const replacementPass = await pass(R1);
+  const merged = await accept();
+  assert.equal(merged.outcome, "merged");
+  assert.equal(gh.reviews.length, 3);
+  assert.equal(merged.reviewId, gh.reviews[2].id);
+  assert.ok(gh.reviews[2].body.includes(`verdict #${replacementPass.verdictId}: PASS`));
+  assert.ok(!gh.reviews[2].body.includes(`verdict #${firstPass.verdictId}: PASS`));
+});
+
+test("a PR lease serializes dispositions at its pinned head and allows another head", async t => {
+  const { gh, broker, pass, accept } = await setup(t, undefined, rulingOptions);
+  await pass(R1);
+  await pass(R2);
+  const hold = await pass(R3, HEAD, "HOLD");
+  await broker.dispose(disposition(hold));
+  const otherHold = await pass(R3, OTHER, "HOLD");
+  gh.pr.draft = true;
+  let writes;
+  gh.onReady = () => {
+    writes = Promise.all([
+      broker.dispose(disposition(hold, { disposition: "BLOCKER" })),
+      broker.dispose(disposition(otherHold)),
+    ]);
+  };
+  assert.equal((await accept()).outcome, "merged");
+  assert.deepEqual((await writes).map(result => result.outcome), ["accept-in-progress", "disposition-recorded"]);
+});

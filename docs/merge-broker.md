@@ -119,7 +119,10 @@ then. The base SHA is recorded in the audit at each gate and at the merge.
    never mark their own PR ready (owner ruling i49030).
 2. Re-verify every gate, including that the head is unchanged.
 3. APPROVE as the app at the head, citing the verdict IDs and stating that the
-   app did not review the code. Skipped if the app already approved this head.
+   app did not review the code. A retry reuses the latest app approval at the
+   pinned head only when its recorded PASS IDs and complete effective evidence
+   gaps match the current set. The body includes a digest covering the gaps
+   beyond the displayed excerpt.
 4. Commit status `dunkingsheep/review` = `success` on the head. Skipped if
    already present.
 5. Re-read the head, then merge with `merge_method=merge` and `sha=head`.
@@ -133,6 +136,8 @@ that head.
 `accept` takes a per-PR lease (10 minutes, renewed at every write). While the
 lease is live, a second `accept` refuses with `busy` and `verdict` refuses with
 `accept-in-progress`; the caller records the verdict after the attempt ends.
+`dispose` refuses while the lease covers the disposition's exact head. It can
+record a ruling for a different head while the accept attempt runs.
 Immediately before each write (ready, approve, status, merge) a fence runs in
 one SQLite `BEGIN IMMEDIATE` transaction: it confirms this attempt still holds
 the lease, renews it, re-applies the acceptance rule to the verdicts recorded
