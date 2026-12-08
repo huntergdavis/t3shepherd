@@ -12,7 +12,6 @@ import { directoryAnchor, stageWindow } from "../lib/gomodel-stage-supervision.m
 import { stageNativeCodexUpload } from "./gomodel-codex-native-upload.mjs";
 
 export const nativeCodexPurpose = "codex-native-login-enrollment";
-export const codexTurnTimeoutMs = 50_000;
 export const codexNativeModel = codexCanary.model;
 const route = "/v1/responses";
 const refuse = () => new Error("Native Codex relay refused");
@@ -20,7 +19,7 @@ const refuse = () => new Error("Native Codex relay refused");
 const admissionChecks = new Set([
   "turn-dispatch", "run-projection", "run-count", "run-message", "run-state", "run-model", "run-attribution",
   "t3-identity", "app-server-process", "app-server-arguments", "app-server-environment", "app-server-executable",
-  "app-server-socket", "app-server-identity", "lane-scope", "admission-timing", "relay-apply", "turn-reservation",
+  "app-server-socket", "app-server-identity", "lane-scope", "admission-cancelled", "relay-apply", "turn-reservation",
 ]);
 
 export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, readStatus, revoke, stopProxy, signal }) {
@@ -76,9 +75,8 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
     const noteStream = (streamCheck, failureClass = "refused") => { streamFailure ??= { streamCheck, failureClass }; };
     const noteCancellation = () => {
       if (lifetime.aborted) noteStream("operator-stop", "cancelled");
-      else if (current.signal.aborted) {
-        noteStream(current.signal.reason?.name === "TimeoutError" ? "turn-deadline" : "turn-cancelled", "cancelled");
-      } else noteStream("client-disconnect", "cancelled");
+      else if (current.signal.aborted) noteStream("turn-cancelled", "cancelled");
+      else noteStream("client-disconnect", "cancelled");
     };
     active.addEventListener("abort", noteCancellation, { once: true });
     function header(key, required = true) {
@@ -103,7 +101,7 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       current.pending = done.promise;
       stage = "upstream-response";
       const requestId = randomUUID();
-      const upstream = await openUpstream({ turn: current.number, upload, authorization, account, sessionId }, active, noteStream);
+      const upstream = await openUpstream({ turn: current.number, upload, authorization, account, sessionId }, active);
       active.throwIfAborted();
       if (upstream.status === 401) {
         // The stock client reloads cached auth before it reaches refresh.
@@ -131,9 +129,7 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
         }
       }
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-      current.setStreaming?.(true);
-      try { await pipeline(responseBody(), res, { signal: active }); }
-      finally { current.setStreaming?.(false); }
+      await pipeline(responseBody(), res, { signal: active });
       active.throwIfAborted();
       if (!wire.cleanEof || !responseId) { noteStream("stream-completion-proof"); throw refuse(); }
       try { await upstream.verifyUpload(); }
@@ -168,7 +164,7 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
     db.exec(`CREATE TABLE usage (request_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL UNIQUE, endpoint TEXT NOT NULL,
       provider_name TEXT NOT NULL, model TEXT NOT NULL, user_path TEXT NOT NULL, input_tokens INTEGER NOT NULL,
       output_tokens INTEGER NOT NULL, total_tokens INTEGER NOT NULL, http_status INTEGER NOT NULL)`);
-    server = createServer({ headersTimeout: 5000, requestTimeout: 8000, maxHeaderSize: 32768 }, (req, res) => {
+    server = createServer({ headersTimeout: 0, requestTimeout: 0, keepAliveTimeout: 0, maxHeaderSize: 32768 }, (req, res) => {
       void respond(req, res).catch(() => {
         if (!res.headersSent && !res.destroyed) res.writeHead(403).end();
         else res.destroy();
@@ -189,10 +185,10 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       return {
         origin, close, confirmApply,
         bindAdmission(check) { if (authorize || closing) throw refuse(); authorize = check; },
-        startTurn(number, signal, setStreaming) {
+        startTurn(number, signal) {
           if (closing || (turn && !turn.receipt) || number !== (turn?.number ?? 0) + 1) throw refuse();
           signal.throwIfAborted();
-          turn = { number, signal, setStreaming };
+          turn = { number, signal };
         },
         readReceipt(active) { active.throwIfAborted(); return !closing && structuredClone(turn?.receipt); },
       };

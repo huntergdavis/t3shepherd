@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { installBoundWebSocket } from "./bound-websocket.mjs";
 
 const mode = basename(process.argv[1]), base = dirname(process.cwd());
@@ -50,8 +51,9 @@ if (mode === "auth") {
       const first = await reader.read();
       assert.match(Buffer.from(first.value).toString("utf8"), /response\.output_text\.delta/u);
       process.send({ status: 200, held: true });
-      try { while (!(await reader.read()).done) { /* wait for the relay to fence this stream */ } }
-      catch { /* stop can destroy a partially delivered SSE response */ }
+      // Keep the fetch live without pulling any more response data.
+      await new Promise(resolve => process.once("SIGTERM", resolve));
+      await reader.cancel().catch(() => {});
       return;
     }
     let stream;
@@ -85,7 +87,7 @@ if (mode === "auth") {
   const state = new DatabaseSync(join(base, "userdata/statev2.sqlite"));
   const settings = join(base, "userdata/settings.json");
   const tickets = new Set(), runs = [];
-  let run, app, modelSelection;
+  let run, app, modelSelection, projectionDelay, initialTicket = true;
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: lane.environmentId }));
@@ -94,8 +96,14 @@ if (mode === "auth") {
     assert.equal(req.headers.authorization, "Bearer fixture-native-session");
     assert.equal(req.headers["x-t3-orchestration-protocol"], "2");
     const ticket = randomUUID();
-    tickets.add(ticket);
-    res.end(JSON.stringify({ ticket }));
+    const sendTicket = () => {
+      tickets.add(ticket);
+      res.end(JSON.stringify({ ticket }));
+    };
+    if (scenario === "slow-headers" && initialTicket) {
+      initialTicket = false;
+      void delay(15_500).then(() => { if (!res.destroyed) sendTicket(); });
+    } else sendTicket();
   });
   server.on("upgrade", req => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -121,10 +129,16 @@ if (mode === "auth") {
     } else if (command.type === "message.dispatch") {
       const userMessageId = foreign ? "foreign-same-thread-message" : command.messageId;
       const number = runs.length + 1;
-      run = { id: "fixture-run-" + number, userMessageId, modelSelection, status: "running" };
+      const pending = scenario === "slow-headers";
+      run = { id: "fixture-run-" + number, userMessageId, modelSelection, status: pending ? "starting" : "running" };
       runs.push(run);
-      state.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, 'running', 'codex', 'provider-thread', NULL)")
-        .run(run.id, lane.threadId, number);
+      state.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, 'codex', 'provider-thread', NULL)")
+        .run(run.id, lane.threadId, number, run.status);
+      if (pending) projectionDelay = setTimeout(() => {
+        run.status = "running";
+        state.prepare("UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = ?").run(run.id);
+        note("delayed-admission-ready");
+      }, 4500);
       if (!app) {
         const { config } = read(settings).providerInstances.codex;
         const args = [...config.launchArgs.matchAll(/-c '([^']+)'/gu)].flatMap(([, value]) => ["-c", value]);
@@ -135,7 +149,7 @@ if (mode === "auth") {
         app.on("message", outcome => {
           if (outcome.streamReset) complete("failed");
           else if (outcome.status === 200 && !outcome.held) complete("completed");
-          if (outcome.status >= 400 && ["unauthorized", "upstream-rejected", "slow-headers"].includes(scenario)) complete("failed");
+          if (outcome.status >= 400 && ["unauthorized", "upstream-rejected"].includes(scenario)) complete("failed");
           note("app-response", outcome);
         });
       }
@@ -155,6 +169,7 @@ if (mode === "auth") {
     finally { socket.destroy(); }
   }
   process.once("SIGTERM", async () => {
+    clearTimeout(projectionDelay);
     note("stopping", {
       authFenced: await fenced(process.env.HTTPS_PROXY), responsesFenced: await fenced(relayOrigin),
       receipt: existsSync(join(base, "codex-operator/restored.json")),

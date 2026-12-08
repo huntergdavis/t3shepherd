@@ -601,23 +601,25 @@ and token limits. The dedicated SQLite ledger records usage for accounting.
 The loopback auth CONNECT listener permits only `auth.openai.com:443`, the
 issuer and refresh destination in pinned Codex 0.171.0. It corroborates
 that host with the TLS ClientHello and passes the TLS exchange through
-opaque. Up to two connections can run at once, with 30 seconds and 1 MiB
-in each direction per connection. Processes sharing this lane namespace
-and UID rely on the approved procedural trust model.
+opaque. Up to two connections can run at once, with 1 MiB in each
+direction per connection. Tunnel connections close on disconnect or lane
+shutdown. Processes sharing this lane namespace and UID rely on the
+approved procedural trust model.
 [Pinned issuer](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/server.rs#L78)
 · [Pinned refresh destination](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/auth/manager.rs#L241)
 
 Run on the reviewed release under operator supervision with a private
-sibling TMPDIR. The activation window controls start. The enrolled lane
-stays idle until a manual request arrives and remains enrolled until
-explicit stop or a failed check.
+sibling TMPDIR. The approved activation window controls start. The CLI
+reports startup phases while it waits for the native server and ticket
+RPC. The enrolled lane stays idle until a manual request arrives and
+remains enrolled until explicit stop or a failed check.
 
 ```sh
 script="$checkout/scripts/gomodel-codex-native-enrollment.mjs"
 unit="t3shepherd-codex-native-$plan_sha256"
 /usr/bin/node "$script" target "$base" "$plan_sha256"
 systemd-run --user --unit="$unit" --collect --property=KillMode=mixed \
-  --property=TimeoutStopSec=240s --working-directory="$checkout" \
+  --property=TimeoutStopSec=infinity --working-directory="$checkout" \
   /usr/bin/env -i PATH=/usr/bin:/bin TMPDIR="$private_tmp" /usr/bin/node \
   "$script" start "$base" "$plan_sha256"
 /usr/bin/node "$script" turn "$base" "$plan_sha256" "$turn" "$request_json"
@@ -632,10 +634,10 @@ response and scoped usage. Intake reopens after the join. Treat a missing
 receipt as unresolved and submit subsequent work only through the next
 ready ordinal.
 
-The relay has no absolute response-stream deadline. The existing turn
-clock pauses while an admitted response streams, then resumes with its
-remaining time for accounting. The existing open and inactivity checks
-and operator or client cancellation still apply.
+Request intake, run admission, upstream open, streaming and accounting
+wait for progress without a lane deadline. Provider completion and
+disconnect settle the stream. An explicit stop cancels an in-flight turn
+and verifies transport revocation before the owned run is interrupted.
 
 An upstream 401 returns an empty, locally generated 401 and spends the
 ordinal. Stock Codex reloads its login and can then refresh it through the

@@ -23,7 +23,10 @@ const marker = "codex-native-auth";
 const refuse = () => new Error("Codex native enrollment refused");
 const requireScope = condition => { if (!condition) throw refuse(); };
 const isHttpStatus = status => Number.isInteger(status) && status >= 100 && status <= 599;
-const upstreamStreamChecks = new Set(["upstream-transport", "upstream-frame", "upstream-eof", "upstream-idle"]);
+const upstreamStreamChecks = new Set(["upstream-transport", "upstream-frame", "upstream-eof"]);
+const startupPhases = new Set(["session issue", "serve spawn", "environment discovery", "RPC ticket", "RPC websocket", "manual turn"]);
+const reportProgress = phase => process.stderr.write("Codex enrollment waiting for " + phase + "\n");
+const stopNamespace = child => stopQualification(child, { graceMs: Infinity });
 
 async function getPlan(base, pin, host = true) {
   const plan = await readIsolatedCodexPlan(base, pin, nativeCodexPurpose, host);
@@ -75,6 +78,7 @@ async function start(base, pin, signal) {
   await checkNativeHome(plan);
   await checkStoppedBase(base);
   requireIsolatedLane(plan.lane);
+  reportProgress("release verification");
   const mounts = await workerMounts(plan);
   activation.check();
   const authDirectory = join(base, marker);
@@ -110,6 +114,7 @@ async function start(base, pin, signal) {
     const appliedAt = new Date(activation.check()).toISOString();
     const hostNetwork = await readlink("/proc/self/ns/net");
     const open = createCodexNativeEgress(codexNativeModel);
+    reportProgress("isolated worker startup");
     child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-ec",
       '/usr/bin/ip link set lo up && exec "$@"', "codex-native-login", "/usr/bin/bwrap", ...mounts,
       process.execPath, script, "worker", base, pin, hostNetwork], {
@@ -131,6 +136,10 @@ async function start(base, pin, signal) {
     peer = createQualificationPeer(child, async (operation, input) => {
       requireScope(input?.pin === pin);
       if (operation === "status") return { state, planSha256: pin, ...(state === "applied" && { appliedAt }) };
+      if (operation === "progress") {
+        if (startupPhases.has(input.phase)) reportProgress(input.phase);
+        return true;
+      }
       if (operation === "responses-prepare") {
         const { turn, contentLength } = input;
         requireScope(state === "applied" && !signal.aborted && !pendingUpload && (!current || current.finished) &&
@@ -229,21 +238,21 @@ async function start(base, pin, signal) {
         await slot.close();
         throw error;
       }
-    });
+    }, null);
     if (signal.aborted) cancel();
     const [code, killed] = await exited;
     const receipt = await readAcknowledgement(join(base, "codex-operator/restored.json"));
-    requireScope(code === 0 && killed === null && !await stopQualification(child) && state === "revoked" &&
+    requireScope(code === 0 && killed === null && !await stopNamespace(child) && state === "revoked" &&
       receipt?.planSha256 === pin && receipt.baselineSha256 === plan.baselineSha256);
     return { result: "restored", planSha256: pin };
   } finally {
     signal.removeEventListener("abort", cancel);
-    try { if (child?.pid) await stopQualification(child); }
+    try { if (child?.pid) await stopNamespace(child); }
     finally { await fence(); }
   }
 }
 
-async function worker(base, pin, hostNetwork) {
+async function worker(base, pin, hostNetwork, signal) {
   requireScope(process.connected && /^net:\[\d+\]$/u.test(hostNetwork ?? "") &&
     await readlink("/proc/self/ns/net") !== hostNetwork);
   const interfaces = (await readFile("/proc/net/dev", "utf8")).trimEnd().split("\n").slice(2)
@@ -253,6 +262,7 @@ async function worker(base, pin, hostNetwork) {
   await checkNativeHome(plan);
   const stop = new AbortController();
   process.once("disconnect", () => stop.abort());
+  const lifetime = AbortSignal.any([stop.signal, signal]);
   let activeUpload;
   const peer = createQualificationPeer(process, async (operation, input) => {
     requireScope(input?.pin === pin);
@@ -272,30 +282,27 @@ async function worker(base, pin, hostNetwork) {
     requireScope(operation === "cancel");
     stop.abort();
     return true;
-  });
+  }, undefined, null);
   const proxy = await startCodexAuthConnect(join(base, marker));
-  const readStatus = signal => peer.call("status", { pin }, 5000, signal);
+  const readStatus = active => peer.call("status", { pin }, null, active);
   let relay;
   try {
-    relay = await prepareNativeCodexRelay(plan, pin, { readStatus, stopProxy: proxy.stop, signal: stop.signal,
-      async openUpstream({ upload, ...request }, signal, noteStream) {
+    relay = await prepareNativeCodexRelay(plan, pin, { readStatus, stopProxy: proxy.stop, signal: lifetime,
+      async openUpstream({ upload, ...request }, signal) {
         const { turn } = request;
         const source = { upload, signal, turn, offset: 0, pulling: false };
         activeUpload = source;
         try {
-          // Prepare the local body under the turn signal. The original stream
-          // open deadline begins only when the prepared request can open.
+          // Prepare the body before opening the upstream request. Both phases
+          // end on disconnect or explicit shutdown rather than elapsed time.
           const prepared = await peer.call("responses-prepare", { pin, turn, contentLength: upload.size }, null, signal);
           requireScope(prepared?.ready === true);
-          const upstream = await peer.stream("responses", request, signal, {
-            reportUnauthorized: true,
-            onPullTimeout: () => noteStream("ipc-pull-deadline"),
-          });
+          const upstream = await peer.stream("responses", request, signal, { reportUnauthorized: true });
           return { ...upstream, async verifyUpload() {
             requireScope(await peer.call("responses-uploaded", { pin, turn }, null, signal) === true);
           } };
         } catch (error) {
-          if (!stop.signal.aborted) void peer.call("responses-discard", { pin, turn }, null, stop.signal).catch(() => {});
+          if (!lifetime.aborted) void peer.call("responses-discard", { pin, turn }, null, lifetime).catch(() => {});
           throw error;
         } finally { if (activeUpload === source) activeUpload = undefined; }
       },
@@ -306,17 +313,18 @@ async function worker(base, pin, hostNetwork) {
       },
     });
     await runPrivateCodexOperator(plan, { planSha256: pin, acquireRelay: relay.acquireRelay,
-      closeUnacquiredRelay: relay.close, signal: stop.signal,
+      closeUnacquiredRelay: relay.close, signal: lifetime,
       checkIsolatedLane: () => requireIsolatedLane(plan.lane),
       nativeLogin: {
         proxyUrl: proxy.url,
+        progress(phase) { void peer.call("progress", { pin, phase }, null, lifetime).catch(() => {}); },
         async verifyHostStopped() { requireScope(await peer.call("host-stopped", { pin }) === true); },
         async readFailure() {
           const failure = relay.readFailure();
           const missingStatus = failure?.stage === "upstream-response" && failure.httpStatus === undefined;
           const missingStreamCheck = failure?.stage === "response-stream" && failure.streamCheck === "upstream-stream";
           if (!missingStatus && !missingStreamCheck) return failure;
-          const observed = await peer.call("responses-status", { pin, turn: failure.turn }, 1000).catch(() => undefined);
+          const observed = await peer.call("responses-status", { pin, turn: failure.turn }).catch(() => undefined);
           if (missingStreamCheck) {
             return upstreamStreamChecks.has(observed?.streamCheck) ? { ...failure, streamCheck: observed.streamCheck } : failure;
           }
@@ -329,7 +337,7 @@ async function worker(base, pin, hostNetwork) {
   } finally { await (relay ? relay.close() : proxy.stop()); }
 }
 
-async function turn(base, pin, ordinal, input) {
+async function turn(base, pin, ordinal, input, signal) {
   await getPlan(base, pin);
   const work = join(base, "codex-operator");
   const number = Number(ordinal);
@@ -337,7 +345,7 @@ async function turn(base, pin, ordinal, input) {
   const text = (await readPrivateJson(input, Infinity))?.text;
   requireScope(Number.isSafeInteger(number) && number > 0 && String(number) === ordinal &&
     ready?.planSha256 === pin && ready.turn === number && isCodexTurnText(text));
-  await submitDurableIntake(work, { planSha256: pin, turn: number, text });
+  await submitDurableIntake(work, { planSha256: pin, turn: number, text }, { signal });
   return { result: "queued", turn: number, receipt: join(work, number === 1 ? "accounting.json" : "accounting-" + number + ".json") };
 }
 
@@ -348,11 +356,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   process.on("SIGTERM", cancel);
   process.on("SIGINT", cancel);
   try {
-    if (mode === "worker" && extra.length === 1) await worker(base, pin, extra[0]);
+    if (mode === "worker" && extra.length === 1) await worker(base, pin, extra[0], stop.signal);
     else {
       let receipt;
       if (mode === "start" && !extra.length) receipt = await start(base, pin, stop.signal);
-      else if (mode === "turn" && extra.length === 2) receipt = await turn(base, pin, ...extra);
+      else if (mode === "turn" && extra.length === 2) receipt = await turn(base, pin, ...extra, stop.signal);
       else if (mode === "target" && !extra.length) {
         const plan = await getPlan(base, pin);
         receipt = { purpose: nativeCodexPurpose, planSha256: pin, lane: plan.lane,
