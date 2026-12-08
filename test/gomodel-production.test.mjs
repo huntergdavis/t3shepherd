@@ -300,6 +300,52 @@ with socket.socket(socket.AF_UNIX) as peer:
   }
 });
 
+test("a claimed one-shot can complete after assignment expiry and still requires explicit disarm", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 120_000 });
+  const state = await mkdtemp(join(tmpdir(), "once-claimed-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const privateInput = await scratch(t);
+  const callerToken = "synthetic-claimed-assignment-ingress";
+  const callerIngressFile = join(privateInput, "ingress");
+  const plan = join(privateInput, "plan");
+  const assignmentId = "fixture-claimed-assignment";
+  const expiresAt = Date.now() + 60_000;
+  await writeFile(callerIngressFile, callerToken + "\n", { mode: 0o600 });
+  await writeFile(plan, JSON.stringify({ state, credentialDirectory: privateInput, callerIngressFile, assignmentId, expiresAt }),
+    { mode: 0o600 });
+  const ready = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  let stopped = false;
+  const launcher = runModelTierOnce(["--apply", plan], {
+    loadCredentials: async () => ({}),
+    makeUpstream: () => () => assert.fail("Unexpected upstream request"),
+    async start({ modelTierArm }) {
+      assert.deepEqual(modelTierArm, { callerToken, assignmentId, expiresAt });
+      return { port: 1, exited: new Promise(() => {}), async stop() { stopped = true; return true; } };
+    },
+    report(record) { if (record.status === "ready") ready.resolve(); },
+  });
+  await Promise.race([ready.promise, launcher.then(() => assert.fail("Stopped before ready"))]);
+  try {
+    // The synthetic backend has claimed the bound assignment before its expiry.
+    assert.ok(Date.now() < expiresAt);
+    const claimedRun = complete.promise.then(() => {
+      assert.equal(stopped, false);
+      return "completed";
+    });
+    t.mock.timers.tick(60_001);
+    await new Promise(setImmediate);
+    assert.ok(Date.now() > expiresAt);
+    complete.resolve();
+    assert.equal(await claimedRun, "completed");
+    assert.equal(stopped, false);
+  } finally {
+    await runModelTierOnce(["--disarm", state], { report() {} });
+    await launcher;
+  }
+  assert.equal(stopped, true);
+});
+
 test("systemd credential group-class bit permits only the named service reader", async t => {
   const dir = await scratch(t);
   const path = join(dir, "credential");

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { createGoModelBoundary, decisionsRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
+import { createGoModelBoundary, decisionsRoute, modelTierRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import { qualifyThenRemoveScratch, startQualification, stopQualification } from "../scripts/gomodel-qualification-runtime.mjs";
 
@@ -460,4 +460,27 @@ test("Decisions allows only the distinct token and one text predicate under trus
       "X-GoModel-Labels": "project:fixture-alpha,role:decision-router,provider:opencode-decisions,vmodel:shepherd/decision",
     },
   }]);
+});
+
+test("typed model-tier evidence completes after the former frontend deadline with assignment intact", async t => {
+  const token = "synthetic-model-tier-caller";
+  const requestScope = { projectId: "fixture-project", environmentId: "fixture-env" };
+  const method = "POST";
+  const body = { input: { task: "synthetic" }, assignmentId: "fixture-assignment", scope: requestScope };
+  let clock = 100;
+  t.mock.method(performance, "now", () => clock);
+  const { call } = await fixture(t, { modelTier: {
+    token, projectSlug: attribution.project,
+    async invoke(id, input, signal, assignmentId, receivedScope) {
+      assert.ok(signal instanceof AbortSignal);
+      assert.equal(signal.aborted, false);
+      assert.deepEqual({ input, assignmentId, scope: receivedScope }, body);
+      clock += 8_001;
+      return { invocationId: id, choice: "mid" };
+    },
+  } });
+  assert.equal((await call(modelTierRoute, deskToken, { method, body })).status, 403);
+  const result = await call(modelTierRoute, token, { method, body });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.choice, "mid");
 });

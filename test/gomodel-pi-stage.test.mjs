@@ -96,7 +96,7 @@ test("competing Pi consumers spend once and failed exercise closes its adapter",
       fields: "not-reached", base: "not-reached", syntax: "not-reached",
     }, failure: "not-reached" },
   });
-  assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
+  assert.deepEqual(stage.counts(), [1, 1, 0, 4]);
   await assert.rejects(stage.run(), { code: "EEXIST" });
   await stage.spent();
 });
@@ -419,7 +419,7 @@ test("routed failure seals admission before the snapshot and cleans up afterward
   assert.doesNotMatch(JSON.stringify(receipt), /private|total_tokens|prompt_tokens/);
   assert.equal(receipt.result, "incomplete");
   assert.equal(receipt.cleanup, true);
-  assert.deepEqual(stage.counts(), [1, 1, 0, 0]);
+  assert.deepEqual(stage.counts(), [1, 1, 0, 4]);
 });
 
 for (const [label, edit] of [

@@ -80,7 +80,6 @@ async function apply(planPath, { start, loadCredentials, makeUpstream, report })
   server.on("error", requestStop);
   process.on("SIGTERM", requestStop);
   process.on("SIGINT", requestStop);
-  const timer = setTimeout(requestStop, Math.max(0, expiresAt - Date.now()));
   let listening = false;
   let outcome = "not_started";
   try {
@@ -101,25 +100,17 @@ async function apply(planPath, { start, loadCredentials, makeUpstream, report })
       await Promise.race([requested, service.exited]);
     }
   } finally {
-    clearTimeout(timer);
     try {
       if (service) outcome = await service.stop() ? "confirmed" : "unconfirmed";
     } finally {
       const receipt = { status: "stopped", teardown: outcome };
       if (listening) {
         const closed = new Promise(resolve => server.close(resolve));
-        const drainDeadline = setTimeout(() => {
-          for (const socket of clients) socket.destroy();
-        }, 1_000);
-        try {
-          for (const socket of clients) {
-            socket.end(JSON.stringify(receipt) + "\n");
-            socket.destroySoon();
-          }
-          await closed;
-        } finally {
-          clearTimeout(drainDeadline);
+        for (const socket of clients) {
+          socket.end(JSON.stringify(receipt) + "\n");
+          socket.destroySoon();
         }
+        await closed;
         // Node removes its Unix socket on close. Retain the state and marker
         // for readback even when private worker teardown is uncertain.
       }
@@ -136,7 +127,7 @@ async function disarm(state, report) {
   const socketPath = controlPath(state);
   const socketInfo = await lstat(socketPath);
   if (!socketInfo.isSocket() || !privateMode(socketInfo, 0o600)) throw refuse();
-  const socket = createConnection(socketPath, { signal: AbortSignal.timeout(60_000) });
+  const socket = createConnection(socketPath);
   try {
     const receipt = await readFixtureJson(socket, 256, { fatalUtf8: true });
     report(receipt);
