@@ -682,7 +682,7 @@ async function cli([action, path, planSha, ...extra]) {
   requireScope((durable || ["apply", "rollback"].includes(action)) && isAbsolute(path ?? "") &&
     /^[a-f0-9]{64}$/.test(planSha ?? "") &&
     (action === "turn" ? extra.length === 1 && isAbsolute(extra[0]) : !extra.length), "command");
-  const bytes = await privateBytes(path);
+  const bytes = await privateBytes(path, false, durable ? undefined : Infinity);
   requireScope(digest(bytes) === planSha, "plan digest");
   const plan = JSON.parse(bytes);
   const pass = isNativeLogin(plan);
@@ -787,7 +787,7 @@ async function cli([action, path, planSha, ...extra]) {
     }
     const child = startQualification(["--fork", "--mount-proc", "/bin/sh", "-c",
       '/usr/bin/ip link set lo up && exec "$@"', "claude-operator", "/usr/bin/bwrap", ...mounts.args,
-      process.execPath, fileURLToPath(import.meta.url), "worker", path, planSha, hostNet], {
+      process.execPath, fileURLToPath(import.meta.url), "worker", path, planSha, hostNet, action], {
       cwd: "/", env: { PATH: "/usr/bin:/bin", HOME: plan.lane.base, LANG: "C.UTF-8" },
       stdio: ["ignore", "ignore", "ignore", "ipc"],
     });
@@ -857,13 +857,13 @@ async function cli([action, path, planSha, ...extra]) {
   } finally { await closeAuth(); }
 }
 
-async function worker(path, planSha, hostNet) {
+async function worker(path, planSha, hostNet, action) {
   requireScope(process.connected && typeof hostNet === "string" &&
     await readlink("/proc/self/ns/net") !== hostNet, "private network namespace");
   const interfaces = (await readFile("/proc/net/dev", "utf8")).trimEnd().split("\n").slice(2)
     .map(line => line.split(":")[0].trim());
   requireScope(isDeepStrictEqual(interfaces, ["lo"]), "loopback-only worker");
-  const bytes = await privateBytes(path);
+  const bytes = await privateBytes(path, false, action === "apply" ? Infinity : undefined);
   requireScope(digest(bytes) === planSha, "worker plan digest");
   const plan = JSON.parse(bytes);
   await verifyT3Companions(plan);

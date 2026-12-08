@@ -75,6 +75,7 @@ if (kind === "gateway") {
     assert.equal(tag, "orchestration.dispatchCommand");
     if (command.type === "thread.model-selection.set") saveSelection(modelSelection = command.modelSelection);
     if (command.type === "message.dispatch") {
+      if (plan.promptBytes) assert.equal(Buffer.byteLength(command.text), plan.promptBytes);
       assertStaged();
       note("native-running");
       turn++;

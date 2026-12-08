@@ -465,7 +465,8 @@ const publicApply = (refuseRestore, nativeLogin = false, shapeFailure = false) =
     await writeFile(companion, companionBytes);
     const fixturePlan = join(lane.cwd, "fixture.json");
     await writeFile(fixturePlan, JSON.stringify({ ...lane, marker, relayMarker, companion, companionBytes,
-      events, settings, baseline: baseline.toString(), nativeLogin, shapeFailure }));
+      events, settings, baseline: baseline.toString(), nativeLogin, shapeFailure,
+      promptBytes: nativeLogin ? undefined : 8192 }));
     const source = await readFile(new URL("./fixtures/claude-operator-process.mjs", import.meta.url), "utf8");
     const websocket = join(lane.cwd, "bound-websocket.mjs");
     await copyFile(new URL("./fixtures/bound-websocket.mjs", import.meta.url), websocket);
@@ -493,7 +494,7 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
     for (const [name, path] of Object.entries(artifacts)) pins[name] = sha(await readFile(path));
     const plan = { lane, artifacts, pins, direct, baselineSha256: sha(baseline), gatewayPort: 32947,
       starts: new Date(Date.now() - 1000).toISOString(), expires: new Date(Date.now() + 60000).toISOString(),
-      prompt: "Synthetic request" };
+      prompt: "x".repeat(8192) };
     if (nativeLogin) {
       for (const key of ["starts", "expires", "prompt"]) delete plan[key];
       Object.assign(plan, { direct: selection,
@@ -501,7 +502,9 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
     }
     const planPath = join(base, "plan.json");
     const writePlan = async value => {
-      const bytes = JSON.stringify(value);
+      // Keep the prompt-bearing one-shot plan above the former file ceiling
+      // without relying on extended-length support in the RPC fixture.
+      const bytes = JSON.stringify(value) + (nativeLogin ? "" : " ".repeat(256 * 1024));
       await writeFile(planPath, bytes, { mode: 0o600 });
       return sha(bytes);
     };

@@ -401,7 +401,7 @@ function sitePlan(plan, config) {
   const { lane } = plan;
   requireSite(site && Number.isInteger(site.gatewayPort) && site.gatewayPort >= 1024 && site.gatewayPort <= 65535 &&
     bounded(site.directThread, 128) && site.directThread !== lane.thread &&
-    Array.isArray(site.prompts) && site.prompts.length === 2 && site.prompts.every(text => bounded(text, 4096)) &&
+    Array.isArray(site.prompts) && site.prompts.length === 2 && site.prompts.every(text => typeof text === "string" && text.length > 0) &&
     /^claude-[a-z0-9.-]+$/.test(site.outsideModel) && site.outsideModel !== lane.model &&
     /^[a-z0-9][a-z0-9-]*$/.test(lane.project) && /^[a-z0-9][a-z0-9-]*$/.test(lane.role) &&
     lane.scope === "/projects/" + lane.project + "/roles/" + lane.role);
