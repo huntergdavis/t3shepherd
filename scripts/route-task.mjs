@@ -8,18 +8,22 @@ import { createModelTierDecisionClient } from "../lib/decision-transport.mjs";
 import { readFixtureJson } from "./gomodel-qualification-runtime.mjs";
 import { createTypedDecisionLedger } from "../lib/decision-ledger.mjs";
 import { encodeModelTierInput } from "../lib/decision-source.mjs";
-import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
+import { createModelTierRouter, matchTaskTier } from "../lib/decisions/model-tier-router.mjs";
 
 const workflow = "model-tier-advice/v1";
 const rubric = "model_tier_advice_v1";
 const project = "t3shepherd";
 const source = "opencode-decisions/gpt-6-luna-decision";
 const tiers = new Map([["fast", "low"], ["standard", "medium"], ["deep", "high"]]);
+const virtualModels = { fast: "shepherd/free", standard: "shepherd/mid", deep: "shepherd/frontier" };
+const nextTier = { fast: "standard", standard: "deep" };
+const objectiveChecks = new Set(["tests", "ci", "verifier"]);
 const defaultAdvice = Object.freeze({ action: "tier.standard", effort: "medium" });
 const identifier = value => typeof value === "string" && /^[a-zA-Z0-9_.:/-]{1,256}$/.test(value);
 const isDecisionToken = value => typeof value === "string" &&
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const typed = { schema_version: 1, spec_id: rubric, type: "choice" };
+const virtualAdvice = tier => ({ action: "tier." + tier, effort: tiers.get(tier), virtualModel: virtualModels[tier] });
 
 /**
  * Manually invoked by the registered Coordinator. The caller provides the
@@ -50,18 +54,42 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
     });
   }
 
+  function writeDisposition(disposition) {
+    const { assignmentId, scope: receiptScope, decisionId, verified, outcome, actualTier, native } = disposition ?? {};
+    if (verified !== true || !identifier(assignmentId) || !scopeMatches(receiptScope) ||
+        decisionId?.assignmentId !== assignmentId || !scopeMatches(decisionId.scope) || !isDecisionToken(decisionId.token) ||
+        !Number.isSafeInteger(decisionId.id) || decisionId.id < 1 ||
+        !identifier(native?.taskId) || !identifier(native?.threadId) || !identifier(native?.runId) ||
+        (native.receiptId !== undefined && !identifier(native.receiptId)) ||
+        !["success", "failure", "refused"].includes(outcome) ||
+        (outcome === "refused" ? actualTier !== undefined : !tiers.has(actualTier))) return null;
+
+    try {
+      return ledger(assignmentId, decisionId.token).recordOutcome(decisionId.id, {
+        action: actualTier ?? "refused", ok: outcome === "success",
+      }, { returnDecision: true });
+    } catch {
+      return null;
+    }
+  }
+
   return Object.freeze({
     async advise(assignment) {
       if (!identifier(assignment?.assignmentId) || !scopeMatches(assignment.scope)) return defaultAdvice;
       const { assignmentId } = assignment;
       const encoded = encodeModelTierInput(assignment.metadata, project);
+      const metadata = encoded === null ? undefined : JSON.parse(encoded);
+      const local = Object.hasOwn(assignment, "taskKind");
+      const rule = local && metadata ? matchTaskTier(assignment.taskKind, metadata) : undefined;
       let decision = {
         typed, source: "fallback", action: "standard", confidence: 0,
-        reason: encoded === null ? "invalid-input" : "client-unavailable",
+        reason: local || !metadata ? "invalid-input" : "client-unavailable",
       };
-      if (encoded !== null) {
+      if (rule) {
+        decision = { typed, source: "rule", action: rule.choice, confidence: 1, ruleId: rule.ruleId, costUsd: 0 };
+      } else if (!local && metadata) {
         try {
-          const evidence = await requestEvidence(JSON.parse(encoded), assignmentId, scope);
+          const evidence = await requestEvidence(metadata, assignmentId, scope);
           if (evidence?.source === source && evidence.rubric === rubric &&
               scopeMatches(evidence.scope, ["environmentId", "projectId", "workflow"]) &&
               identifier(evidence.invocationId) && tiers.has(evidence.choice) &&
@@ -73,7 +101,7 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
           // An unavailable scoped client leaves the advisory default in force.
         }
       }
-      const advice = { action: "tier." + decision.action, effort: tiers.get(decision.action) };
+      const advice = rule ? virtualAdvice(rule.choice) : { action: "tier." + decision.action, effort: tiers.get(decision.action) };
       try {
         const token = randomUUID();
         const id = ledger(assignmentId, token, true).recordDecision({ workflow: "model-tier-advice-v1", project, decision });
@@ -83,22 +111,17 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
       }
     },
     recordDisposition(disposition) {
-      const { assignmentId, scope: receiptScope, decisionId, verified, outcome, actualTier, native } = disposition ?? {};
-      if (verified !== true || !identifier(assignmentId) || !scopeMatches(receiptScope) ||
-          decisionId?.assignmentId !== assignmentId || !scopeMatches(decisionId.scope) || !isDecisionToken(decisionId.token) ||
-          !Number.isSafeInteger(decisionId.id) || decisionId.id < 1 ||
-          !identifier(native?.taskId) || !identifier(native?.threadId) || !identifier(native?.runId) ||
-          (native.receiptId !== undefined && !identifier(native.receiptId)) ||
-          !["success", "failure", "refused"].includes(outcome) ||
-          (outcome === "refused" ? actualTier !== undefined : !tiers.has(actualTier))) return false;
-
-      try {
-        return ledger(assignmentId, decisionId.token).recordOutcome(decisionId.id, {
-          action: actualTier ?? "refused", ok: outcome === "success",
-        });
-      } catch {
-        return false;
+      return writeDisposition(disposition) !== null;
+    },
+    reportDisposition(disposition) {
+      const decision = writeDisposition(disposition);
+      const recorded = decision !== null;
+      if (decision?.source === "rule" && disposition.outcome === "failure" && objectiveChecks.has(disposition.objectiveCheck)) {
+        const next = nextTier[disposition.actualTier];
+        // A failed override cannot put frontier work back in the mid tier.
+        if (next && (decision.chosen_action !== "deep" || next === "deep")) return { recorded, escalation: virtualAdvice(next) };
       }
+      return { recorded };
     },
   });
 }
@@ -113,15 +136,14 @@ async function runCli(args, env) {
 
   const { DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: environmentId, MODEL_TIER_PROJECT_ID: projectId,
     MODEL_TIER_ORIGIN: origin, MODEL_TIER_INGRESS_FILE: ingressFile } = env;
-  const requestEvidence = operation === "--advise" && (origin !== undefined || ingressFile !== undefined)
-    ? createModelTierDecisionClient({ origin, ingressFile })
-    : () => undefined;
-  const advisor = createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence });
   const record = await readFixtureJson(process.stdin, 16_384, { fatalUtf8: true });
   if (!record || typeof record !== "object" || Array.isArray(record)) throw new Error("Expected a record");
+  const requestEvidence = operation === "--advise" && !Object.hasOwn(record, "taskKind") &&
+    (origin !== undefined || ingressFile !== undefined) ? createModelTierDecisionClient({ origin, ingressFile }) : () => undefined;
+  const advisor = createCoordinatorTaskAdvisor({ deskData, environmentId, projectId, requestEvidence });
 
   if (operation === "--advise") return advisor.advise(record);
-  return { recorded: advisor.recordDisposition(record) };
+  return advisor.reportDisposition(record);
 }
 
 if (process.argv[1] && await realpath(process.argv[1]).catch(() => "") === fileURLToPath(import.meta.url)) {

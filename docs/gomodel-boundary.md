@@ -87,6 +87,19 @@ credential contract there and a distinct private typed ingress file. Pass
 file paths only. The ready receipt provides the selected origin for the
 registered Coordinator's `route-task.mjs --advise` call.
 
+For rules-first advice, pass a `taskKind` alongside the existing scoped
+assignment and metadata. The local rule returns a virtual model and effort
+for the Coordinator to use when choosing a route.
+
+- `log-triage`, `crash-triage`, `ci-triage`, `status`, `summary`, and `regeneration` recommend `shepherd/free`.
+- `pr-fixup`, `docs`, and `test-scaffolding` recommend `shepherd/mid`.
+- `security-judgment`, `permission-judgment`, `novel-design`, and `hard-reverse-engineering` recommend `shepherd/frontier`. Review work or security/auth metadata also recommends frontier.
+
+Use `--disposition` with the existing scoped decision receipt and the
+Coordinator's verified outcome. An `objectiveCheck` of `tests`, `ci`, or
+`verifier` can add a next-tier recommendation to a failed local rule's
+first recorded outcome. The CLI returns advice for manual follow-through.
+
 The one-shot state must be a fresh, private 0700 directory. Its absolute
 `stop.sock` path must fit in 107 bytes. The reservation
 marker persists after shutdown or failed setup. Retain the directory and
