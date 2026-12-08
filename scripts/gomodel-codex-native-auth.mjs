@@ -93,8 +93,7 @@ export async function startCodexAuthRelay(directory, dial = dialAuth) {
   server.on("connection", client => {
     if (pending.size >= 2) return client.destroy();
     const lifetime = new AbortController();
-    const timer = setTimeout(() => client.destroy(), 30_000);
-    client.once("close", () => { clearTimeout(timer); lifetime.abort(); });
+    client.once("close", () => lifetime.abort());
     const job = (async () => {
       const hello = await firstHello(client);
       lifetime.signal.throwIfAborted();
@@ -136,10 +135,10 @@ export async function startCodexAuthRelay(directory, dial = dialAuth) {
 export async function startCodexAuthConnect(directory) {
   const root = await openAcknowledgementDirectory(directory);
   const path = directoryAnchor(root) + "/auth.sock";
-  const server = httpServer({ headersTimeout: 5000, maxHeaderSize: 4096 }, (_req, res) => res.writeHead(405).end());
+  const server = httpServer({ headersTimeout: 0, requestTimeout: 0, keepAliveTimeout: 0, maxHeaderSize: 4096 },
+    (_req, res) => res.writeHead(405).end());
   server.maxConnections = 4;
   server.on("connect", (req, client, head) => {
-    client.setTimeout(30_000, () => client.destroy());
     if (req.url !== authority || req.headersDistinct.host?.length !== 1 || req.headers.host !== authority ||
         req.headers["proxy-authorization"] || req.headers["content-length"] || req.headers["transfer-encoding"]) {
       return client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");

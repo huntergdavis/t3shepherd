@@ -83,7 +83,7 @@ export async function bindPrivateCodex({
   let inFlight = false;
   let admitted = 0, lastRun;
   async function authorize(requestSignal, socket, check = () => {}) {
-    const active = AbortSignal.any([lifetime, requestSignal, AbortSignal.timeout(3500)]);
+    const active = AbortSignal.any([lifetime, requestSignal, ...(nativeLogin ? [] : [AbortSignal.timeout(3500)])]);
     async function admittedRun() {
       const run = await observeRun(active, check);
       if (!run) return;
