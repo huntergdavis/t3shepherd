@@ -330,7 +330,7 @@ async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows,
     requireScope(typeof nativeTurn === "string" && nativeTurn, "native transcript join");
   } finally { db.close(); }
   mark("transcript message, request and turn");
-  const [sessionId] = await transcriptIdentity(profile, wire.messageId, wire.requestId, pass, nativeTurn);
+  const [sessionId] = await transcriptIdentity(profile, wire.messageId, wire.requestId, pass, nativeTurn, mark);
   return { run: digest(run.id), attempt: digest(attempt.id), session: digest(sessionId),
     row: digest(row.request_id), input: wire.baseInput, output: wire.output, create: wire.create, read: wire.read };
 }

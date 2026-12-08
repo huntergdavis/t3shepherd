@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { once } from "node:events";
 import { test } from "node:test";
-import { bindWorker, interruptRun, joinLegacyTranscript, managedChild, nativeRpc } from "../scripts/gomodel-claude-site-binding.mjs";
+import { bindWorker, interruptRun, joinLegacyTranscript, managedChild, nativeRpc, transcriptIdentity } from "../scripts/gomodel-claude-site-binding.mjs";
 import { rpcClient } from "../scripts/gomodel-pi-native-t3.mjs";
 
 for (const t3Shutdown of [false, true]) {
@@ -99,4 +99,9 @@ test("legacy transcript join uses the projected snapshot UUID and the actual tex
   assert.deepEqual(await joinLegacyTranscript(db, profile, scope), ["synthetic-session", "projected"]);
   await assert.rejects(joinLegacyTranscript(db, profile, { ...scope, attemptId: "other" }), /claude_site_refused/);
   await assert.rejects(joinLegacyTranscript(db, profile, { ...scope, requestId: "other" }), /claude_site_refused/);
+  const fields = [];
+  const mark = field => fields.push(field);
+  await assert.rejects(transcriptIdentity(profile, scope.messageId, "other", true, "projected", mark), /claude_site_refused/);
+  await assert.rejects(transcriptIdentity(profile, scope.messageId, scope.requestId, true, "missing", mark), /claude_site_refused/);
+  assert.deepEqual(fields, ["transcript request id", "transcript projected snapshot"]);
 });

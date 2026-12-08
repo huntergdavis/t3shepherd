@@ -337,7 +337,7 @@ export function usageRows(path) {
   } finally { db.close(); }
 }
 
-export async function transcriptIdentity(profile, messageId, requestId, privateLogin = false, nativeTurn) {
+export async function transcriptIdentity(profile, messageId, requestId, privateLogin = false, nativeTurn, mark) {
   const root = join(profile, "projects");
   const ids = new Set();
   if (privateLogin) requireSite(await realpath(root) === root);
@@ -360,12 +360,18 @@ export async function transcriptIdentity(profile, messageId, requestId, privateL
       const row = JSON.parse(line);
       if (row.type === "assistant" && row.message?.id === messageId &&
           (nativeTurn === undefined || row.uuid === nativeTurn)) {
-        requireSite(row.requestId === requestId);
+        if (row.requestId !== requestId) {
+          mark?.("transcript request id");
+          throw reject();
+        }
         ids.add(JSON.stringify([row.sessionId, row.uuid]));
       }
     }
   }
-  requireSite(ids.size === 1);
+  if (ids.size !== 1) {
+    mark?.(ids.size === 0 ? "transcript projected snapshot" : "transcript identity cardinality");
+    throw reject();
+  }
   return JSON.parse([...ids][0]);
 }
 
