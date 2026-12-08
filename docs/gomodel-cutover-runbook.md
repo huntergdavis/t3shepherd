@@ -758,6 +758,13 @@ GoModel ingress or provider credential. For an already claimed routed root,
 use `rollback ROOT`; keep that root and its receipts. Stock T3 has no
 instance-level interpretation of this environment flag on its own.
 
+Ordinary rollback sends SIGTERM to the owned GoModel child and waits for
+verified exit. If the gateway ignores SIGTERM, explicitly run
+`rollback ROOT --force` from another shell. The supervisor signals only
+that same child and verifies its exit before restoring the saved settings.
+A forced gateway exit appears in `run/restored.json` as
+`gatewayExit: "verified-unclean"` and `gatewayForced: true`.
+
 Run apply under operator supervision. The second command runs separately
 and addresses only the supervisor owning this root. It requests rollback
 and waits for `run/restored.json` or `run/restore-refused.json`. The request

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { stat, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { test } from "node:test";
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
@@ -18,7 +19,9 @@ const save = (path, bytes) => writeFile(path, bytes, { mode: 0o600 });
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const exec = promisify(execFile);
 
-async function fixture(t) {
+const operator = fileURLToPath(new URL("../scripts/gomodel-pi-operator.mjs", import.meta.url));
+
+async function fixture(t, { ignoreTerm = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "pi-operator-rollback-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "project"), { mode: 0o700 });
@@ -36,7 +39,10 @@ createServer((req, res) => {
   res.writeHead(201).end(JSON.stringify({ allowed_models: ["shepherd/worker"],
     passthrough_access: false, dashboard_access: false, value: "synthetic-fixture-gateway-key" }));
 }).listen(Number(config.server.port), "127.0.0.1");
-process.once("SIGTERM", () => process.exit(9));
+process.on("SIGTERM", () => {
+  require("node:fs").writeFileSync("sigterm", "");
+  if (!${ignoreTerm}) process.exit(9);
+});
 `, { mode: 0o700 });
   const baseline = { providerInstances: { "pilot-pi": {
     enabled: true, driver: "pi", config: { binaryPath: executable },
@@ -95,6 +101,7 @@ test("failed apply recovers the exact baseline after the owned gateway already e
         try { process.kill(gateway.pid, 0); }
         catch (error) { if (error.code === "ESRCH") return true; throw error; }
       }, "owned fixture exit", 4000);
+      await save(join(f.root, "run/force-rollback.json"), JSON.stringify({ planSha256: f.plan.planSha256 }));
       throw new NativePiT3StartupError("native launch failed", "not-spawned");
     },
   }), /native launch/);
@@ -102,6 +109,39 @@ test("failed apply recovers the exact baseline after the owned gateway already e
   assert.deepEqual(await readAcknowledgement(join(f.root, "run/restored.json")), {
     planSha256: f.plan.planSha256, baselineSha256: f.plan.baselineSha256,
     directModel: f.plan.direct.model, gatewayExit: "verified-unclean",
+  });
+});
+
+test("force rollback during graceful shutdown signals only the owned gateway and verifies restore", async t => {
+  const f = await fixture(t, { ignoreTerm: true });
+  const foreign = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  t.after(() => foreign.kill("SIGKILL"));
+  await once(foreign, "spawn");
+  const nativeStarting = Promise.withResolvers();
+  const applied = assert.rejects(f.run({
+    async startT3({ signal }) {
+      nativeStarting.resolve();
+      if (!signal.aborted) await once(signal, "abort");
+      throw new NativePiT3StartupError("native launch cancelled", "not-spawned");
+    },
+  }), /native launch/);
+  await nativeStarting.promise;
+  const graceful = exec(process.execPath, [operator, "rollback", f.root]);
+  await until(() => stat(join(f.root, "run/gateway/sigterm")).catch(error => {
+    if (error.code !== "ENOENT") throw error;
+  }), "owned gateway SIGTERM");
+  assert.equal(await readAcknowledgement(join(f.root, "run/restored.json")), null);
+  await save(join(f.root, "run/force-rollback.json"), JSON.stringify({ planSha256: "0".repeat(64), pid: foreign.pid }));
+  assert.equal(await readAcknowledgement(join(f.root, "run/restored.json")), null);
+  await exec(process.execPath, [operator, "rollback", f.root, "--force"]);
+  await Promise.all([graceful, applied]);
+  assert.equal(foreign.exitCode, null);
+  assert.equal(foreign.signalCode, null);
+  assert.doesNotThrow(() => process.kill(foreign.pid, 0));
+  assert.deepEqual(await readFile(f.settings), f.plan.baselineBytes);
+  assert.deepEqual(await readAcknowledgement(join(f.root, "run/restored.json")), {
+    planSha256: f.plan.planSha256, baselineSha256: f.plan.baselineSha256,
+    directModel: f.plan.direct.model, gatewayExit: "verified-unclean", gatewayForced: true,
   });
 });
 

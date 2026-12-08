@@ -197,9 +197,10 @@ async function readClaim(root) {
   return { work, claim };
 }
 
-async function requestRollback(root) {
+async function requestRollback(root, force) {
   const { work, claim } = await readClaim(root);
   await publishPilotPiJson(join(work, "rollback.json"), { planSha256: claim.planSha256 });
+  if (force) await publishPilotPiJson(join(work, "force-rollback.json"), { planSha256: claim.planSha256 });
   const terminal = await until(async () => await readAcknowledgement(join(work, "restored.json")) ??
     await readAcknowledgement(join(work, "restore-refused.json")), "scoped restoration", null);
   requireScope(terminal.planSha256 === claim.planSha256, "rollback receipt claim");
@@ -294,6 +295,7 @@ export async function apply(root, plan, signal, openEgress, {
   let nativeStartup = "not-spawned";
   let phase = "prepare";
   let gatewayUnclean = false;
+  let gatewayForced = false;
 
   async function launchNative(selection) {
     if (directLaunch) await writeFile(settings, plan.baselineBytes, { flag: "wx", mode: 0o600 });
@@ -340,7 +342,13 @@ export async function apply(root, plan, signal, openEgress, {
       return open("POST", "/v1/chat/completions", payload, abort, undefined, session);
     } });
     phase = "gateway";
-    gateway = await startGateway({ plan: gatewayPlan, bridge, work, gatewayPort: plan.gatewayPort, signal: lifetime });
+    gateway = await startGateway({ plan: gatewayPlan, bridge, work, gatewayPort: plan.gatewayPort, signal: lifetime,
+      async forceRequested() {
+        const request = await readAcknowledgement(join(work, "force-rollback.json")).catch(() => null);
+        return request?.planSha256 === plan.planSha256;
+      },
+      onForcedExit() { gatewayForced = true; },
+    });
     const registry = new DatabaseSync(registryDbPath);
     try {
       registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
@@ -492,7 +500,7 @@ export async function apply(root, plan, signal, openEgress, {
         (!gateway || typeof gatewayExit.value?.clean === "boolean") &&
         (native ? native.identity && await ownedChildExited(native.identity) :
           ["not-spawned", "stopped"].includes(nativeStartup)) && await ownedChildExited(child), "scoped process exit");
-      gatewayUnclean = gatewayExit.value?.clean === false;
+      gatewayUnclean = gatewayForced || gatewayExit.value?.clean === false;
       if (materialized) {
         requireScope(await stageFileDigest(join(directHome, "settings.json")) === plan.directProfileSha256 &&
           await stageFileDigest(join(root, "settings.direct.json")) === plan.baselineSha256 &&
@@ -516,7 +524,8 @@ export async function apply(root, plan, signal, openEgress, {
         await restoreOwnedSettings(settings, plan, settingsAtLaunch);
       }
       await publishPilotPiJson(join(work, "restored.json"), { planSha256: plan.planSha256, baselineSha256: plan.baselineSha256,
-        directModel: plan.direct.model, ...(gatewayUnclean && { gatewayExit: "verified-unclean" }) });
+        directModel: plan.direct.model, ...(gatewayUnclean && { gatewayExit: "verified-unclean" }),
+        ...(gatewayForced && { gatewayForced: true }) });
     } catch (error) {
       await publishPilotPiJson(join(work, "restore-refused.json"), { planSha256: plan.planSha256,
         result: "restore-refused" });
@@ -528,8 +537,9 @@ export async function apply(root, plan, signal, openEgress, {
 
 async function main([mode, root, ...extra]) {
   if (mode === "turn" && extra.length === 1) return submitTurn(root, extra[0]);
+  if (mode === "rollback" && extra.length === 1 && extra[0] === "--force") return requestRollback(root, true);
   requireScope(extra.length === 0 && ["plan", "apply", "rollback"].includes(mode),
-    "usage: plan|apply|rollback ROOT; turn ROOT REQUEST_JSON");
+    "usage: plan|apply|rollback ROOT; rollback ROOT --force; turn ROOT REQUEST_JSON");
   if (mode === "rollback") return requestRollback(root);
   const plan = await getPlan(root);
   if (mode === "plan") {

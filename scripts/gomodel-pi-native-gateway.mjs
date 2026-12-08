@@ -97,7 +97,7 @@ export function watchPiGatewayResponse(response) {
   return captured;
 }
 
-export async function startNativePiGateway({ plan, bridge, work, gatewayPort, signal }) {
+export async function startNativePiGateway({ plan, bridge, work, gatewayPort, signal, forceRequested, onForcedExit }) {
   const dir = join(work, "gateway");
   await mkdir(dir, { mode: 0o700 });
   const probe = createServer().listen(0, "127.0.0.1");
@@ -158,10 +158,17 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort, si
         for (const socket of sockets) socket.destroy();
         await closed;
       }
-      const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
+      const running = () => child.exitCode === null && child.signalCode === null;
+      const signalled = running() && child.kill("SIGTERM");
+      let forced = false;
+      const force = forceRequested && signalled && until(forceRequested, "explicit gateway force rollback", null, childExit.signal)
+        .then(() => { forced = running() && child.kill("SIGKILL"); })
+        .catch(() => {});
       const [code, exitSignal] = await exited;
+      await force;
       if (!(Number.isInteger(code) && exitSignal === null) &&
           !(code === null && typeof exitSignal === "string")) throw refuse("unverified-exit");
+      if (forced && exitSignal === "SIGKILL") onForcedExit?.();
       return { clean: signalled && code === 0 && exitSignal === null };
     })();
   }
