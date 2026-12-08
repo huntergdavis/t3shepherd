@@ -703,9 +703,10 @@ export function createClaudeStageEgress(custody, model, mode) {
     assert.equal(input.body.max_tokens, 100_000);
     assert.equal(input.body.messages[0].content.length, 2 * 1024 * 1024 + 1);
     const frames = [
-      { type: "message_start", message: { id: "message", model, usage: { input_tokens: 90_000 } } },
+      { type: "message_start", message: { id: "message", model, usage: { input_tokens: 3, cache_creation_input_tokens: 26_168 } } },
       { type: "content_block_delta", delta: { type: "text_delta", text: "fixture" } },
-      { type: "message_delta", usage: { output_tokens: 10_000 } },
+      { type: "content_block_delta", delta: { type: "text_delta", text: "second fixture chunk" } },
+      { type: "message_delta", usage: { output_tokens: 1445 } },
       { type: "message_stop" },
     ];
     return { requestId: "upstream", type: "text/event-stream", body: (async function* () {
@@ -794,7 +795,7 @@ export function resolve(specifier, context, next) {
   assert.equal(JSON.parse((await cli("turn", input)).stdout).turn, 1);
   const receipt = JSON.parse(await waitFor(join(work, "accounting-1.json"), Boolean));
   assert.deepEqual(receipt, { planSha256: pin, run: sha("owned-run"), attempt: sha("attempt"),
-    session: sha("session"), row: sha("upstream"), input: 90_000, output: 10_000, create: null, read: null });
+    session: sha("session"), row: sha("upstream"), input: 3, output: 1445, create: 26_168, read: null });
   await ready(2);
   assert.equal(JSON.parse((await cli("turn", input)).stdout).turn, 2);
   if (shapeFailure) {
@@ -831,8 +832,8 @@ export function resolve(specifier, context, next) {
   await assert.rejects(cli("turn", input));
   const usage = new DatabaseSync(join(work, "usage.sqlite"), { readOnly: true });
   try {
-    assert.deepEqual(usage.prepare("SELECT request_id, input_tokens, output_tokens FROM usage").all().map(row => ({ ...row })),
-      [{ request_id: "upstream", input_tokens: 90_000, output_tokens: 10_000 }]);
+    assert.deepEqual(usage.prepare("SELECT request_id, input_tokens, output_tokens, cache_create FROM usage").all().map(row => ({ ...row })),
+      [{ request_id: "upstream", input_tokens: 3, output_tokens: 1445, cache_create: 26_168 }]);
   } finally { usage.close(); }
   const authLog = await readFile(join(work, "auth.ndjson"), "utf8");
   if (shapeFailure) assert.equal(authLog, "");
