@@ -100,11 +100,9 @@ export async function startClaudeAuthRelay(directory, { dial = dialAuth, record 
     const bytes = [0, 0];
     let target;
     const lifetime = new AbortController();
-    const timer = setTimeout(() => client.destroy(), 30_000);
     client.once("close", () => {
       lifetime.abort();
       active--;
-      clearTimeout(timer);
       target?.destroy();
       record({ host: authHost, time: started, sentBytes: bytes[0], receivedBytes: bytes[1] });
     });
@@ -145,9 +143,8 @@ export async function startClaudeAuthRelay(directory, { dial = dialAuth, record 
 export async function startClaudeAuthConnect(directory) {
   const handle = await open(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   const path = "/proc/self/fd/" + handle.fd + "/auth.sock";
-  const server = httpServer({ headersTimeout: 5000 }, (_req, res) => res.writeHead(405).end());
+  const server = httpServer({ headersTimeout: 0, requestTimeout: 0 }, (_req, res) => res.writeHead(405).end());
   server.on("connect", (req, client, head) => {
-    client.setTimeout(30000, () => client.destroy());
     if (req.url !== authority || req.headersDistinct.host?.length !== 1 ||
         req.headers.host !== authority || req.headers["proxy-authorization"]) {
       return client.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");

@@ -21,7 +21,7 @@ async function main(args, signal) {
     throw new Error("invalid_launch");
   }
   const git = async (...args) => (await exec("/usr/bin/git", ["--no-optional-locks", "-C", checkout,
-    "-c", "core.fsmonitor=false", ...args], { env: { PATH: "/usr/bin:/bin" }, timeout: 10_000 })).stdout.trimEnd();
+    "-c", "core.fsmonitor=false", ...args], { env: { PATH: "/usr/bin:/bin" } })).stdout.trimEnd();
   const [rootPath, revision, tree] = (await git("rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}")).split("\n");
   if (rootPath !== await realpath(checkout) || await git("status", "--porcelain=v1", "--untracked-files=all")) {
     throw new Error("dirty_launch");

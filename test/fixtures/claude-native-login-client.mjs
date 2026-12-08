@@ -35,7 +35,8 @@ assert.equal(response.status, 200);
 await response.text();
 const dir = join(CLAUDE_CONFIG_DIR, "projects");
 mkdirSync(dir, { recursive: true });
-writeFileSync(join(dir, "session.jsonl"), JSON.stringify({
+const transcript = ["stream-fragment", "uuid"].map(uuid => JSON.stringify({
   type: "assistant", requestId: response.headers.get("request-id"), message: { id: "message" },
-  sessionId: "session", uuid: "uuid",
-}) + "\n");
+  sessionId: "session", uuid,
+}));
+writeFileSync(join(dir, "session.jsonl"), transcript.join("\n") + "\n");

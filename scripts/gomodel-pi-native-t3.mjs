@@ -9,12 +9,13 @@ import { openLoopback, readFixtureJson } from "./gomodel-qualification-runtime.m
 
 const exec = promisify(execFile);
 
-export async function until(probe, description, timeout = 35_000) {
-  const deadline = performance.now() + timeout;
+export async function until(probe, description, timeout = 35_000, signal) {
+  const deadline = timeout === null ? Infinity : performance.now() + timeout;
   while (performance.now() < deadline) {
+    signal?.throwIfAborted();
     const value = await probe();
     if (value) return value;
-    await delay(40);
+    await delay(40, undefined, { signal });
   }
   throw new Error("Timed out waiting for " + description);
 }
@@ -111,13 +112,13 @@ const loopbackUpgrade = {
 };
 
 export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false,
-  detached = false, useDeadlines = true, startupRpc = true, signal, progress,
+  detached = false, useDeadlines = true, startupRpc = true, sessionTtl = "5m", signal, progress,
 }) {
   const waitSignal = (ms, active) => useDeadlines
     ? AbortSignal.any([AbortSignal.timeout(ms), ...(active ? [active] : [])]) : active;
   const issue = async (scopes, active) => {
     const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
-      ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], {
+      ...scopes.flatMap(scope => ["--scope", scope]), ...(sessionTtl === null ? [] : ["--ttl", sessionTtl]), "--token-only"], {
       cwd, env, signal: active, ...(useDeadlines && { timeout: 35_000 }),
     });
     return stdout.trim();

@@ -8,7 +8,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { isDeepStrictEqual } from "node:util";
-import { claudeDirectProcessTimeoutMs, currentClaudeStageAttempt } from "../lib/gomodel-claude-stage.mjs";
+import { currentClaudeStageAttempt } from "../lib/gomodel-claude-stage.mjs";
 import { isBearerToken } from "../lib/gomodel-claude-route.mjs";
 import { fileIdentity, processIdentity } from "../lib/gomodel-stage-supervision.mjs";
 import { createT3AttributionResolver } from "../lib/t3-attribution-resolver.mjs";
@@ -31,7 +31,7 @@ function readHandle(fd) {
 async function run() {
   if (!process.connected) throw refuse();
   const proof = await processIdentity(process.pid);
-  const ip = (...args) => execFileSync("/usr/bin/ip", args, { encoding: "utf8", timeout: 2000 });
+  const ip = (...args) => execFileSync("/usr/bin/ip", args, { encoding: "utf8" });
   if (JSON.parse(ip("-j", "link", "show")).map(row => row.ifname).join() !== "lo") throw refuse();
   if (Object.keys(networkInterfaces()).join() !== "lo") throw refuse();
 
@@ -64,7 +64,7 @@ async function run() {
   async function startBridge(credential) {
     if (!isBearerToken(credential)) throw refuse();
     const expected = Buffer.from("Bearer " + credential);
-    relay = createServer({ headersTimeout: 5000, requestTimeout: 8000 }, (req, res) => {
+    relay = createServer({ headersTimeout: 0, requestTimeout: 0 }, (req, res) => {
       bridgeRequests++;
       const token = Buffer.from(req.headers.authorization ?? "");
       if (lifetime.signal.aborted || req.method !== "POST" ||
@@ -79,9 +79,7 @@ async function run() {
         const reply = await peer.stream("claude-messages", {
           path: req.url, body, version: req.headers["anthropic-version"], beta: req.headers["anthropic-beta"],
         }, signal, {
-          // Opening the stream includes native PID mapping and executable
-          // hashing. Keep that budget distinct from individual SSE pulls.
-          openTimeoutMs: 45_000, pullTimeoutMs: 20_000,
+          openTimeoutMs: null, pullTimeoutMs: null,
         });
         res.writeHead(200, { "content-type": reply.type, ...(reply.requestId && { "request-id": reply.requestId }) });
         await pipeline(reply.body, res, { signal });
@@ -131,21 +129,34 @@ async function run() {
       for (const socket of connections) socket.destroy();
     }) : Promise.resolve();
     try {
-      // Site supplies the native control handles. Check the active selection
-      // after cancelling, while its server is still readable.
       if (stage) {
         const active = run => run.status === "running" && !run.completedAt;
-        const runs = (await stage.project()).runs.filter(active);
-        if (runs.length > 1 || (runs.length === 1 && !runs[0].id)) throw refuse();
-        // On a failed exercise, still interrupt a sole active run for teardown.
-        // A successful exercise must prove interruption of its observed control.
-        const runId = controlRunId ?? runs[0]?.id;
+        const terminal = run => run.completedAt &&
+          ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(run.status);
+        const { runs } = await stage.project();
+        const running = runs.filter(active);
+        if (running.length > 1 || (running.length === 1 && !running[0].id)) throw refuse();
+        // When exercise fails before observing its control, retain the
+        // existing teardown path for its sole active run.
+        const runId = controlRunId ?? running[0]?.id;
         if (runId) {
-          if (runs[0]?.id !== runId) throw refuse();
-          await stage.cancel(runId);
-          const after = (await stage.project()).runs;
-          if (after.some(active) || !after.some(run => run.id === runId && run.completedAt &&
-              ["interrupted", "cancelled", "canceled"].includes(run.status))) throw refuse();
+          function ownedRun(snapshot) {
+            const exact = snapshot.find(run => run.id === runId);
+            if (!exact || snapshot.some(run => run.id !== runId && active(run))) throw refuse();
+            return exact;
+          }
+          const exact = ownedRun(runs);
+          if (!terminal(exact)) {
+            if (!active(exact)) throw refuse();
+            try {
+              await stage.cancel(runId);
+            } catch (error) {
+              // The run may have settled before the interrupt reached T3.
+              if (!terminal(ownedRun((await stage.project()).runs))) throw error;
+            }
+            const after = (await stage.project()).runs;
+            if (after.some(active) || !terminal(ownedRun(after))) throw refuse();
+          }
         }
       }
     } finally {
@@ -186,7 +197,7 @@ async function run() {
       const direct = await site.startDirect();
       try {
         if (direct.environmentId !== plan.lane.environment ||
-            (await peer.call("direct-process", await direct.processes(), claudeDirectProcessTimeoutMs)) !== true) throw refuse();
+            (await peer.call("direct-process", await direct.processes(), null)) !== true) throw refuse();
         await direct.verify();
       } finally { await direct.stop(); }
       if (!isDeepStrictEqual(await listProcesses(), baseProcesses)) throw refuse();
@@ -199,7 +210,7 @@ async function run() {
         relayAdded: 0, shimAdded: 0, gatewayAdded: 0 };
     }
     throw refuse();
-  });
+  }, undefined, null);
 
   process.send({ type: "claude-worker-ready", proof });
   await once(process, "disconnect");

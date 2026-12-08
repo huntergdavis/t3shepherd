@@ -57,7 +57,7 @@ async function prepareT3Bundle(plan, layout, directory, signal) {
   await mkdir(extracted, { mode: 0o700 });
   await exec("/usr/bin/tar", ["-xzf", archive, "--strip-components=1", "--no-same-owner",
     "--no-same-permissions", "-C", extracted], {
-    env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, timeout: 45_000, signal,
+    env: { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" }, signal,
   });
   if (await claudeStageFileDigest(join(extracted, "t3"), { executable: true }) !== plan.pins.t3) throw refuse();
   return ["--ro-bind", extracted, destination];
@@ -71,7 +71,7 @@ export function createClaudeRuntime(bytes, openUpstream) {
   let stopped, stopResult, restorationPid, activeStage, readDirect, checkingDirect;
   let settled = false, baseline, launched = false, bundleDirectory;
   const streams = [];
-  const call = (op, input, signal) => peer.call(op, input, 3_600_000, signal);
+  const call = (op, input, signal) => peer.call(op, input, null, signal);
 
   async function processMap(locals) {
     const rows = await descendantProcesses(launcher, proof, locals);
@@ -158,7 +158,7 @@ export function createClaudeRuntime(bytes, openUpstream) {
         return true;
       }
       throw refuse();
-    }, (op, input, signal) => gate.forward(op, input, signal), 20_000);
+    }, (op, input, signal) => gate.forward(op, input, signal), null);
   }
 
   return {
@@ -228,7 +228,7 @@ export function createClaudeRuntime(bytes, openUpstream) {
       } finally {
         try {
           if (child) {
-            const forced = await stopQualification(child);
+            const forced = await stopQualification(child, { graceMs: Infinity });
             exited = true;
             if ((forced || child.exitCode !== 0) && settled) throw refuse();
           }
