@@ -60,21 +60,37 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
   }
 
   function writeDisposition(disposition) {
-    const { assignmentId, scope: receiptScope, decisionId, verified, outcome, actualTier, native } = disposition ?? {};
+    const { assignmentId, scope: receiptScope, decisionId, verified, outcome, actualTier, objectiveCheck, native } = disposition ?? {};
     if (verified !== true || !identifier(assignmentId) || !scopeMatches(receiptScope) ||
         decisionId?.assignmentId !== assignmentId || !scopeMatches(decisionId.scope) || !isDecisionToken(decisionId.token) ||
         !Number.isSafeInteger(decisionId.id) || decisionId.id < 1 ||
         !identifier(native?.taskId) || !identifier(native?.threadId) || !identifier(native?.runId) ||
         (native.receiptId !== undefined && !identifier(native.receiptId)) ||
         !["success", "failure", "refused"].includes(outcome) ||
-        (outcome === "refused" ? actualTier !== undefined : !tiers.has(actualTier))) return null;
+        (outcome === "refused" ? actualTier !== undefined : !tiers.has(actualTier))) return { recorded: false };
 
     try {
-      return ledger(assignmentId, decisionId.token).recordOutcome(decisionId.id, {
+      const scopedLedger = ledger(assignmentId, decisionId.token);
+      const next = outcome === "failure" && objectiveChecks.has(objectiveCheck) ? nextTier[actualTier] : undefined;
+      let escalation, policyWarning;
+      if (next) {
+        const decision = scopedLedger.readPendingDecision(decisionId.id);
+        if (!decision) return { recorded: false };
+        // A failed override cannot put frontier work back in the mid tier.
+        if (decision.source === "rule" && (decision.chosen_action !== "deep" || next === "deep")) {
+          const { policy, warning } = readPolicy();
+          if (!policy) return { recorded: false, pending: true, policyWarning: warning };
+          escalation = virtualAdvice(next, rosterForAction(policy, next));
+          policyWarning = warning;
+        }
+      }
+      const recorded = scopedLedger.recordOutcome(decisionId.id, {
         action: actualTier ?? "refused", ok: outcome === "success",
-      }, { returnDecision: true });
+      });
+      if (!recorded) return { recorded };
+      return { recorded, ...(escalation && { escalation }), ...(policyWarning && { policyWarning }) };
     } catch {
-      return null;
+      return { recorded: false };
     }
   }
 
@@ -125,29 +141,16 @@ export function createCoordinatorTaskAdvisor({ deskData, environmentId, projectI
       }
     },
     recordDisposition(disposition) {
-      return writeDisposition(disposition) !== null;
+      return writeDisposition(disposition).recorded;
     },
-    reportDisposition(disposition) {
-      const decision = writeDisposition(disposition);
-      const recorded = decision !== null;
-      if (decision?.source === "rule" && disposition.outcome === "failure" && objectiveChecks.has(disposition.objectiveCheck)) {
-        const next = nextTier[disposition.actualTier];
-        // A failed override cannot put frontier work back in the mid tier.
-        if (next && (decision.chosen_action !== "deep" || next === "deep")) {
-          const { policy, warning } = readPolicy();
-          return { recorded, ...(policy && { escalation: virtualAdvice(next, rosterForAction(policy, next)) }),
-            ...(warning && { policyWarning: warning }) };
-        }
-      }
-      return { recorded };
-    },
+    reportDisposition: writeDisposition,
   });
 }
 
 async function runCli(args, env) {
   const [operation] = args;
   if (operation !== "--advise" && operation !== "--disposition") {
-    const recommend = createModelTierRouter();
+    const recommend = createModelTierRouter(undefined, { tierTablePath: env.MODEL_TIER_TABLE_PATH });
     return recommend(args);
   }
   if (args.length !== 1) throw new Error("Structured mode reads one record from stdin");

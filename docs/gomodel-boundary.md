@@ -108,7 +108,14 @@ uses its existing default. The Coordinator controls dispatch.
 Use `--disposition` with the existing scoped decision receipt and the
 Coordinator's verified outcome. An `objectiveCheck` of `tests`, `ci`, or
 `verifier` can add a next-tier recommendation to a failed local rule's
-first recorded outcome. The CLI returns advice for manual follow-through.
+first recorded outcome. If the caller has no validated policy for an
+eligible escalation, the result is `pending: true` with a policy warning.
+Submit the same receipt after restoring the policy to record the outcome
+and get the escalation once.
+
+The positional `route-task.mjs <path> ...` form reads the roster for its
+selected tier. Documentation paths use the MID roster default. A policy
+warning with no validated table leaves the model fields empty.
 
 The one-shot state must be a fresh, private 0700 directory. Its absolute
 `stop.sock` path must fit in 107 bytes. The reservation

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createTypedDecisionLedger, queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
 import { parseModelTierPolicy, recommendModelTier } from "../lib/decisions/model-tier-policy.mjs";
@@ -12,9 +12,9 @@ import { createCoordinatorTaskAdvisor } from "../scripts/route-task.mjs";
 
 const questionName = "needs_strong_reviewer";
 const ambiguous = ["lib/widget.mjs"];
-const standard = { tier: "standard_impl", provider: "codex", model: "gpt-6.2-sol", effort: "medium" };
-const deep = { tier: "deep_design_debug", provider: "codex", model: "gpt-6.2-astra", effort: "high" };
-const mechanical = { tier: "mechanical_cheap", provider: "codex", model: "gpt-6.1-terra", effort: "low" };
+const standard = { tier: "standard_impl", provider: "fixture", model: "fixture/mid", effort: "medium" };
+const deep = { tier: "deep_design_debug", provider: "fixture-native", model: "fixture-frontier", effort: "high" };
+const fixtureRouter = (client, options) => createModelTierRouter(client, { ...options, tierTablePath: positionalTablePath });
 
 const response = answer => ({ status: 200, body: { answers: [{ name: questionName, ...answer }] } });
 const predicate = probability => response({ type: "predicate", probability });
@@ -24,7 +24,7 @@ const fallback = (reason, confidence = 0) => ({
 
 test("rules prioritize sensitive paths over docs and bypass the synthetic client", async () => {
   let calls = 0;
-  const recommend = createModelTierRouter(() => { calls++; return predicate(0); });
+  const recommend = fixtureRouter(() => { calls++; return predicate(0); });
 
   for (const paths of [
     ["docs/security.md"],
@@ -41,18 +41,18 @@ test("rules prioritize sensitive paths over docs and bypass the synthetic client
 
   for (const path of ["README.md", "docs/guide/install.md"]) {
     assert.deepEqual(await recommend([path]), {
-      workflow: "model_tier", ...mechanical, needs_strong_reviewer: false, source: "rule",
+      workflow: "model_tier", ...standard, needs_strong_reviewer: false, source: "rule",
       confidence: 1, reason: null, ruleId: "single-doc",
     });
   }
   assert.equal(calls, 0);
 });
 
-test("accepts one synthetic predicate and maps either confident result to local Codex advice", async () => {
+test("accepts one synthetic predicate and maps either confident result to roster advice", async () => {
   const paths = ["docs/guide.md", "docs/reference.md"];
   for (const [probability, advice, needsStrongReviewer] of [[0.8, deep, true], [0.2, standard, false]]) {
     const requests = [];
-    const recommend = createModelTierRouter((request, signal) => {
+    const recommend = fixtureRouter((request, signal) => {
       requests.push({ request, signal });
       const reply = response({
         type: "predicate", probability, tier: "mechanical_cheap", model: "synthetic-provider-value",
@@ -79,7 +79,7 @@ test("accepts one synthetic predicate and maps either confident result to local 
 test("bounds input before rules or the predicate without dropping the tail of a valid plan", async () => {
   const paths = Array.from({ length: 16 }, (_, index) => String(index).padStart(3, "0") + "x".repeat(252));
   const inputs = [];
-  const recommend = createModelTierRouter(({ body }) => { inputs.push(body.input); return predicate(1); });
+  const recommend = fixtureRouter(({ body }) => { inputs.push(body.input); return predicate(1); });
 
   for (const invalid of [
     undefined, "README.md", [], new Array(1), ["README.md", null], ["README.md", "/lib/auth.mjs"],
@@ -94,9 +94,9 @@ test("bounds input before rules or the predicate without dropping the tail of a 
 });
 
 test("uses the strong-review fallback for offline, low-confidence and rejected predicate inputs", async () => {
-  assert.deepEqual(await createModelTierRouter()(ambiguous), fallback("client-unavailable"));
+  assert.deepEqual(await fixtureRouter()(ambiguous), fallback("client-unavailable"));
   for (const probability of [0.5, 0.4, 0.6]) {
-    const recommend = createModelTierRouter(() => predicate(probability));
+    const recommend = fixtureRouter(() => predicate(probability));
     assert.deepEqual(await recommend(ambiguous), fallback("low-confidence", Math.max(probability, 1 - probability)));
   }
 
@@ -109,13 +109,13 @@ test("uses the strong-review fallback for offline, low-confidence and rejected p
     [() => predicate("0.9"), "invalid-response"],
     [() => { throw new Error(privateDetail); }, "client-unavailable"],
   ]) {
-    assert.deepEqual(await createModelTierRouter(client)(ambiguous), fallback(reason));
+    assert.deepEqual(await fixtureRouter(client)(ambiguous), fallback(reason));
   }
 });
 
 test("propagates the predicate deadline and returns the safe recommendation", { timeout: 5_000 }, async () => {
   let signal;
-  const recommend = createModelTierRouter((_request, abortSignal) => {
+  const recommend = fixtureRouter((_request, abortSignal) => {
     signal = abortSignal;
     return new Promise(() => {});
   });
@@ -133,7 +133,7 @@ test("a local decision ID binds advice to a separately supplied synthetic outcom
   const upstreamId = "untrusted-fixture-decision-id";
   const plannedPath = `lib/${token}.mjs`;
   const requested = [];
-  const recommend = createModelTierRouter(({ body }) => {
+  const recommend = fixtureRouter(({ body }) => {
     requested.push(body.input);
     const reply = predicate(body.input === plannedPath ? 0.9 : 0.6);
     reply.body.decisionId = upstreamId;
@@ -199,21 +199,39 @@ test("a failed fixture recorder keeps the offline fallback and hides private err
     () => "untrusted-id",
     () => 0,
   ]) {
-    const recommend = createModelTierRouter(undefined, { recordAdvice });
+    const recommend = fixtureRouter(undefined, { recordAdvice });
     assert.deepEqual(await recommend(ambiguous), { ...fallback("client-unavailable"), ledger_status: "unavailable" });
   }
 });
 
-test("CLI emits one JSON recommendation in offline mode", () => {
+test("positional CLI keeps the docs tier and returns the roster fixture's model", t => {
+  const { tierTablePath } = localAdvisor(t, positionalTable.replace("fixture/mid", "fixture/custom-docs"));
   const script = fileURLToPath(new URL("../scripts/route-task.mjs", import.meta.url));
   const run = (...paths) => JSON.parse(execFileSync(process.execPath, [script, ...paths], {
     encoding: "utf8", timeout: 15_000,
+    env: { MODEL_TIER_TABLE_PATH: tierTablePath, TMPDIR: tmpdir() },
   }));
 
-  assert.equal(run("docs/guide.md").tier, mechanical.tier);
-  assert.equal(run("docs/permissions.md").tier, deep.tier);
-  assert.deepEqual(run(...ambiguous), fallback("client-unavailable"));
-  assert.deepEqual(run(), fallback("invalid-input"));
+  assert.deepEqual(run("docs/guide.md"), {
+    workflow: "model_tier", ...standard, model: "fixture/custom-docs",
+    needs_strong_reviewer: false, source: "rule", confidence: 1, reason: null, ruleId: "single-doc",
+  });
+  assert.deepEqual(run("docs/permissions.md"), {
+    workflow: "model_tier", ...deep, needs_strong_reviewer: true, source: "rule",
+    confidence: 1, reason: null, ruleId: "sensitive-path",
+  });
+  assert.deepEqual(run(...ambiguous), { ...fallback("client-unavailable"), model: "fixture/custom-docs" });
+  assert.deepEqual(run(), { ...fallback("invalid-input"), model: "fixture/custom-docs" });
+});
+
+test("positional advice warns and supplies no model when the roster is unavailable", async t => {
+  const { tierTablePath } = localAdvisor(t, null);
+  const recommend = createModelTierRouter(undefined, { tierTablePath });
+  assert.deepEqual(await recommend(["docs/guide.md"]), {
+    workflow: "model_tier", ...standard, provider: null, model: null,
+    needs_strong_reviewer: false, source: "rule", confidence: 1, reason: null, ruleId: "single-doc",
+    policyWarning: { code: "tier-table-missing", usingPrevious: false },
+  });
 });
 
 const scope = {
@@ -263,6 +281,13 @@ const table = [
   ...["free", "mid", "frontier"].map(tier => "| " + tier.toUpperCase() + " | " +
     Object.values(roster(tier)).join(" | ") + " |"),
 ].join("\n");
+
+const positionalTable = table.replace("fixture/mid", "fixture/mid (docs default)")
+  .replace("fixture/frontier", "fixture-native fixture-frontier / fixture-alternate");
+const positionalFixture = mkdtempSync(join(tmpdir(), "positional-tier-"));
+const positionalTablePath = join(positionalFixture, "model-tiers.md");
+writeFileSync(positionalTablePath, positionalTable);
+after(() => rmSync(positionalFixture, { force: true, recursive: true }));
 
 function localAdvisor(t, contents = table) {
   const deskData = mkdtempSync(join(tmpdir(), "deterministic-tier-"));
@@ -400,12 +425,12 @@ test("the first scoped objectively failed check records its outcome and offers o
   assert.equal(cheapRow.outcome_notes, "");
 });
 
-test("structured CLI returns local advice and an objective-check escalation", t => {
-  const { deskData, tierTablePath } = localAdvisor(t);
+test("structured CLI leaves a CI failure pending until policy returns, then escalates once", t => {
+  const { deskData, tierTablePath, ledger } = localAdvisor(t);
   const script = fileURLToPath(new URL("../scripts/route-task.mjs", import.meta.url));
   const run = (mode, input) => JSON.parse(execFileSync(process.execPath, [script, mode], {
     input: JSON.stringify(input), encoding: "utf8", timeout: 15_000,
-    env: { DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: scope.environmentId, MODEL_TIER_PROJECT_ID: scope.projectId,
+    env: { TMPDIR: tmpdir(), DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: scope.environmentId, MODEL_TIER_PROJECT_ID: scope.projectId,
       MODEL_TIER_TABLE_PATH: tierTablePath, MODEL_TIER_ORIGIN: "unusable-without-a-local-rule" },
   }));
   const assignment = { assignmentId: "offline-ci", scope, taskKind: "ci-triage", metadata };
@@ -413,5 +438,20 @@ test("structured CLI returns local advice and an objective-check escalation", t 
   assert.deepEqual(advice, { ...fast, typicalScore: "−2" });
   const result = { ...assignment, decisionId, verified: true, actualTier: "fast", outcome: "failure", objectiveCheck: "ci",
     native: { taskId: "fixture-task", threadId: "fixture-thread", runId: "fixture-run" } };
+  const [pendingRow] = ledger.queryDecisions();
+  assert.equal(pendingRow.outcome_at, null);
+  rmSync(tierTablePath);
+  assert.deepEqual(run("--disposition", result), {
+    recorded: false, pending: true, policyWarning: { code: "tier-table-missing", usingPrevious: false },
+  });
+  assert.deepEqual(ledger.queryDecisions(), [pendingRow]);
+
+  writeFileSync(tierTablePath, table);
   assert.deepEqual(run("--disposition", result), { recorded: true, escalation: mid });
+  const [recordedRow] = ledger.queryDecisions();
+  assert.equal(recordedRow.outcome_action, "fast");
+  assert.equal(recordedRow.outcome_ok, 0);
+  assert.ok(recordedRow.outcome_at);
+  assert.deepEqual(run("--disposition", result), { recorded: false });
+  assert.deepEqual(ledger.queryDecisions(), [recordedRow]);
 });
