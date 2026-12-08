@@ -16,6 +16,15 @@ T3 workspace or worktree as the project-only cwd fallback. Unknown and
 ambiguous fields display as `unknown` or JSON `null`. An agent is a
 provider-reported subagent identity when available, or a known T3 provider
 instance. Current role bindings cannot reconstruct historical ownership.
+Claude's configured `homePath` takes precedence over its instance
+`CLAUDE_CONFIG_DIR`, matching the T3 launcher.
+
+Metadata databases are opened without creating or updating source
+sidecars. For an active journal, the report uses a read-only mount via
+`bwrap`. A quiet database uses SQLite immutable mode, or an ephemeral
+`bwrap` overlay on Node builds without SQLite URI support. If a safe read
+is unavailable, attribution from that database is unknown. Usage records
+still appear in the report.
 
 - `input` is uncached input. Claude reports it directly. For Codex the
   report subtracts cached input from reported input when both are available.

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -13,7 +13,7 @@ const cli = fileURLToPath(new URL("../scripts/usage-report", import.meta.url));
 const before = "2026-12-08T10:59:59Z";
 const after = "2026-12-08T11:00:00Z";
 const privateMarker = "SECRET-SYNTHETIC-NEVER-PRINT";
-async function fixture(t) {
+async function fixture(t, { wal = false } = {}) {
   const home = await mkdtemp(join(tmpdir(), "usage-report-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const t3 = join(home, "isolated-t3");
@@ -38,6 +38,7 @@ async function fixture(t) {
   } }));
   await put(join(t3, "userdata/environment-id"), "env");
   const state = new DatabaseSync(join(t3, "userdata/statev2.sqlite"));
+  if (wal) state.exec("PRAGMA journal_mode=WAL");
   state.exec(`
     CREATE TABLE projection_projects(project_id, workspace_root);
     CREATE TABLE orchestration_v2_projection_threads(thread_id, project_id, payload_json);
@@ -59,10 +60,23 @@ async function fixture(t) {
       ('another-env','p1','t1','wrong-environment',NULL);
   `);
   roles.close();
+  async function canReadQuiet() {
+    const uri = pathToFileURL(join(t3, "userdata/statev2.sqlite"));
+    uri.searchParams.set("immutable", "1");
+    try {
+      const probe = new DatabaseSync(uri.href, { readOnly: true });
+      probe.close();
+      return true;
+    } catch {
+      return run("bwrap", ["--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev",
+        "--overlay-src", join(t3, "userdata"), "--tmp-overlay", "/dev/usage-fixture", "--", "/usr/bin/true"])
+        .then(() => true, () => false);
+    }
+  }
   async function invoke(...args) {
     return run(cli, ["--t3-home", t3, ...args], { env });
   }
-  return { home, claude, codex, workspace, jsonl, invoke };
+  return { home, claude, codex, workspace, jsonl, invoke, t3, env, canReadQuiet };
 }
 
 const claudeRow = ({ time = before, id, request, sessionId = "claude-session", cwd, usage }) => ({
@@ -96,12 +110,14 @@ test("deduplicates streamed Claude usage and Codex snapshots without summing cum
     { type: "session_meta", payload: { id: "codex-session" } }, first);
   const { stdout, stderr } = await f.invoke("--bucket", "hour", "--json");
   const rows = JSON.parse(stdout);
+  const haveMetadata = await f.canReadQuiet();
+  const known = value => haveMetadata ? value : null;
   assert.deepEqual(rows, [
-    { start: "2026-12-08T10:00:00.000Z", provider: "claude", model: "claude-test", project: "p1",
-      thread: "t1", role: "writer", agent: "anthropic-lane", events: 1, input: 8, output: 10,
+    { start: "2026-12-08T10:00:00.000Z", provider: "claude", model: "claude-test", project: known("p1"),
+      thread: known("t1"), role: known("writer"), agent: "anthropic-lane", events: 1, input: 8, output: 10,
       cacheWrite: 20, cacheRead: 30, reasoning: null },
     ...["10", "11"].map(hour => ({ start: `2026-12-08T${hour}:00:00.000Z`,
-      provider: "codex", model: "codex-test", project: "p2", thread: "t2", role: "researcher",
+      provider: "codex", model: "codex-test", project: known("p2"), thread: known("t2"), role: known("researcher"),
       agent: "codex-lane", events: 1, input: 30, output: 9, cacheWrite: null, cacheRead: 12, reasoning: 4 })),
   ]);
   assert.doesNotMatch(stdout + stderr, new RegExp(privateMarker));
@@ -120,7 +136,7 @@ test("uses longest known cwd project, leaves absent identity unknown, and skips 
   await f.jsonl(skipped, claudeRow({ id: "skipped", usage: { input_tokens: 999 } }));
   await symlink(skipped, join(dirname(path), "symlink.jsonl"));
   const [row] = JSON.parse((await f.invoke("--json")).stdout);
-  assert.equal(row.project, "p2");
+  assert.equal(row.project, await f.canReadQuiet() ? "p2" : null);
   assert.equal(row.thread, null);
   assert.equal(row.role, null);
   assert.equal(row.agent, null);
@@ -131,4 +147,67 @@ test("uses longest known cwd project, leaves absent identity unknown, and skips 
   assert.match(stdout, /unknown/);
   assert.match(stdout, /cacheWrite/);
   assert.doesNotMatch(stdout, /999|SECRET-SYNTHETIC/);
+});
+
+test("discovers Claude homePath using launcher precedence and tilde expansion", async t => {
+  const f = await fixture(t);
+  const settings = join(f.t3, "userdata/settings.json");
+  const config = JSON.parse(await readFile(settings, "utf8"));
+  config.providerInstances["anthropic-lane"].config = { homePath: "  ~/claude-home-only  " };
+  await writeFile(settings, JSON.stringify(config));
+  await f.jsonl(join(f.home, "claude-home-only/projects/example/used.jsonl"),
+    claudeRow({ id: "used", usage: { input_tokens: 7 } }));
+  await f.jsonl(join(f.claude, "projects/example/overridden.jsonl"),
+    claudeRow({ id: "overridden", usage: { input_tokens: 999 } }));
+  const rows = JSON.parse((await f.invoke("--json")).stdout);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].input, 7);
+  assert.equal(rows[0].agent, "anthropic-lane");
+});
+
+test("reports quiet WAL-mode databases without creating source sidecars", async t => {
+  const f = await fixture(t, { wal: true });
+  const userdata = join(f.t3, "userdata");
+  const before = (await readdir(userdata)).sort();
+  assert.deepEqual(before, ["environment-id", "settings.json", "statev2.sqlite"]);
+  await f.jsonl(join(f.claude, "projects/quiet/used.jsonl"),
+    claudeRow({ id: "quiet", usage: { input_tokens: 7 } }));
+  const [row] = JSON.parse((await f.invoke("--json")).stdout);
+  const haveMetadata = await f.canReadQuiet();
+  assert.equal(row.project, haveMetadata ? "p1" : null);
+  assert.equal(row.thread, haveMetadata ? "t1" : null);
+  assert.equal(row.role, haveMetadata ? "writer" : null);
+  assert.deepEqual((await readdir(userdata)).sort(), before);
+});
+
+test("reads active committed WAL rows through a read-only mount or leaves attribution unknown", async t => {
+  const f = await fixture(t, { wal: true });
+  const state = join(f.t3, "userdata/statev2.sqlite");
+  const writer = new DatabaseSync(state);
+  try {
+    writer.exec(`PRAGMA wal_autocheckpoint=0;
+      UPDATE orchestration_v2_projection_threads SET thread_id = 'new-thread' WHERE thread_id = 't1';
+      UPDATE orchestration_v2_projection_provider_threads SET thread_id = 'new-thread' WHERE thread_id = 't1';`);
+    await f.jsonl(join(f.claude, "projects/active/used.jsonl"),
+      claudeRow({ id: "active", usage: { input_tokens: 7 } }));
+    const files = [state, state + "-wal", state + "-shm"];
+    const before = await Promise.all(files.map(file => readFile(file)));
+    assert.ok(before[1].length > 0);
+    // Check the same mount capability used by the production query without local data.
+    const available = await run("bwrap", ["--unshare-net", "--ro-bind", "/", "/", "--", "/usr/bin/true"])
+      .then(() => true, () => false);
+    const [row] = JSON.parse((await f.invoke("--json")).stdout);
+    assert.equal(row.thread, available ? "new-thread" : null);
+    assert.equal(row.project, available ? "p1" : null);
+    assert.equal(row.input, 7);
+    assert.deepEqual(await Promise.all(files.map(file => readFile(file))), before);
+    const directCli = fileURLToPath(new URL("../scripts/usage-report.mjs", import.meta.url));
+    const { stdout } = await run(process.execPath, [directCli, "--t3-home", f.t3, "--json"],
+      { env: { ...f.env, PATH: join(f.home, "missing-tools") } });
+    const [unavailable] = JSON.parse(stdout);
+    assert.equal(unavailable.thread, null);
+    assert.equal(unavailable.project, null);
+    assert.equal(unavailable.input, 7);
+    assert.deepEqual(await Promise.all(files.map(file => readFile(file))), before);
+  } finally { writer.close(); }
 });

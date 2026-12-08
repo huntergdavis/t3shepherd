@@ -1,9 +1,11 @@
+import { spawn } from "node:child_process";
 import { constants } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
+import { lstat, open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 const metrics = ["input", "output", "cacheWrite", "cacheRead", "reasoning"];
@@ -33,12 +35,79 @@ async function readMetadata(path) {
   } catch { return null; }
 }
 
-function query(path, sql) {
+function queryDatabase(path, statements) {
+  const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
   try {
-    const db = new DatabaseSync(path, { readOnly: true, timeout: 0 });
-    try { return db.prepare(sql).all(); }
-    finally { db.close(); }
-  } catch { return []; }
+    db.exec("BEGIN");
+    return statements.map(sql => {
+      try { return db.prepare(sql).all(); }
+      catch { return []; }
+    });
+  } finally { db.close(); }
+}
+
+async function version(path) {
+  try {
+    const { dev, ino, size, mtimeNs, ctimeNs } = await stat(path, { bigint: true });
+    return [dev, ino, size, mtimeNs, ctimeNs].join(":");
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function queryMounted(path, statements, { quiet = false } = {}) {
+  // SQLite may open the WAL index read-write even with a read-only DB handle.
+  // A read-only mount lets it use an existing WAL/SHM without modifying either.
+  const program = `import { DatabaseSync } from "node:sqlite";
+    const query = ${queryDatabase.toString()};
+    console.log(JSON.stringify(query(process.argv[1], JSON.parse(process.argv[2]))));`;
+  const mount = "/dev/usage-metadata";
+  // Older node:sqlite builds lack URI support. For a quiet database, keep
+  // anything SQLite creates in an ephemeral overlay, never beside the source.
+  const mountArgs = quiet ? ["--overlay-src", dirname(path), "--tmp-overlay", mount] :
+    ["--ro-bind", dirname(path), mount];
+  const child = spawn("bwrap", ["--die-with-parent", "--unshare-net", "--ro-bind", "/", "/",
+    "--dev", "/dev", "--proc", "/proc", ...mountArgs,
+    "--", process.execPath, "--disable-warning=ExperimentalWarning", "--input-type=module",
+    "-e", program, join(mount, basename(path)), JSON.stringify(statements)],
+    { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, stdio: ["ignore", "pipe", "ignore"] });
+  const closed = new Promise(resolve => {
+    child.once("error", () => resolve(null));
+    child.once("close", code => resolve(code));
+  });
+  let output = "";
+  for await (const chunk of child.stdout.setEncoding("utf8")) output += chunk;
+  return await closed === 0 ? parse(output) : null;
+}
+
+async function query(path, ...statements) {
+  const unavailable = statements.map(() => []);
+  try {
+    path = await realpath(path);
+    const signature = await version(path);
+    if (!signature) return unavailable;
+    const sidecars = () => Promise.all([version(path + "-wal"), version(path + "-journal")]);
+    if ((await sidecars()).some(Boolean)) {
+      return await queryMounted(path, statements) ?? unavailable;
+    }
+    // Immutable mode avoids sidecar creation on clean WAL-mode databases.
+    // It ignores WAL and locking, so discard the result if a writer intervened.
+    const uri = pathToFileURL(path);
+    uri.searchParams.set("immutable", "1");
+    let rows;
+    try { rows = queryDatabase(uri.href, statements); }
+    catch { rows = await queryMounted(path, statements, { quiet: true }); }
+    if ((await sidecars()).some(Boolean) || await version(path) !== signature) return unavailable;
+    return rows ?? unavailable;
+  } catch { return unavailable; }
+}
+
+function configuredHome(value, home) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const path = value.trim();
+  if (path === "~") return home;
+  return resolve(path.startsWith("~/") || path.startsWith("~\\") ? join(home, path.slice(2)) : path);
 }
 
 async function discover(home, env, extraHomes) {
@@ -73,18 +142,32 @@ async function discover(home, env, extraHomes) {
       const provider = providerOf(config?.driver);
       if (!provider) continue;
       const name = provider === "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME";
-      for (const row of Array.isArray(config.environment) ? config.environment : []) {
-        if (row?.name === name && !row.sensitive) add(provider, row.value, instance);
+      const environment = Array.isArray(config.environment) ? config.environment : [];
+      const overrides = environment.filter(row => row?.name === name && !row.sensitive);
+      const customClaudeHome = provider === "claude" && configuredHome(config.config?.homePath, home);
+      if (customClaudeHome) {
+        add(provider, customClaudeHome, instance);
+      } else {
+        for (const row of overrides) add(provider, configuredHome(row.value, home), instance);
+        if (provider === "codex") add(provider, config.config?.homePath, instance);
       }
-      if (provider === "codex") add(provider, config.config?.homePath, instance);
     }
-    projects.push(...query(state, "SELECT project_id AS project, workspace_root AS cwd FROM projection_projects"));
-    projects.push(...query(state, `SELECT project_id AS project,
+    const [workspaceRows, worktreeRows, sessionRows] = await query(state,
+      "SELECT project_id AS project, workspace_root AS cwd FROM projection_projects",
+      `SELECT project_id AS project,
         CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.worktreePath') END AS cwd
-        FROM orchestration_v2_projection_threads`));
+        FROM orchestration_v2_projection_threads`,
+      `SELECT pt.driver, pt.provider_thread_id, pt.provider_session_id,
+        pt.provider_instance_id AS agent, pt.thread_id AS thread, t.project_id AS project
+        FROM orchestration_v2_projection_provider_threads pt
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id`);
+    projects.push(...workspaceRows, ...worktreeRows);
     const environment = known((await readMetadata(join(userdata, "environment-id")))?.trim());
-    const bindings = [...query(desk, "SELECT environment_id, project, thread, role FROM bindings WHERE until IS NULL"),
-      ...query(join(base, "roles.sqlite"), "SELECT environment_id, project, thread, role FROM bindings WHERE until IS NULL")];
+    const bindingsSql = "SELECT environment_id, project, thread, role FROM bindings WHERE until IS NULL";
+    const [[deskBindings], [laneBindings]] = await Promise.all([
+      query(desk, bindingsSql), query(join(base, "roles.sqlite"), bindingsSql),
+    ]);
+    const bindings = [...deskBindings, ...laneBindings];
     const lanes = new Map();
     for (const row of bindings) {
       if (!environment || row.environment_id !== environment) continue;
@@ -93,10 +176,7 @@ async function discover(home, env, extraHomes) {
       roles.push(row.role);
       lanes.set(key, roles);
     }
-    for (const row of query(state, `SELECT pt.driver, pt.provider_thread_id, pt.provider_session_id,
-        pt.provider_instance_id AS agent, pt.thread_id AS thread, t.project_id AS project
-        FROM orchestration_v2_projection_provider_threads pt
-        JOIN orchestration_v2_projection_threads t ON t.thread_id = pt.thread_id`)) {
+    for (const row of sessionRows) {
       const provider = providerOf(row.driver);
       if (!provider) continue;
       const entry = { project: row.project, thread: row.thread, agent: row.agent,
