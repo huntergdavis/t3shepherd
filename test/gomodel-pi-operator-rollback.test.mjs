@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { stat, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { hostname, tmpdir } from "node:os";
@@ -161,10 +161,12 @@ test("native startup failure carries owned shutdown proof into rollback", async 
     await t.test(shutdown, async t => {
       const f = await fixture(t);
       const nativeBin = join(f.root, "native-fixture");
+      const serving = join(f.root, "native-serving");
       await writeFile(nativeBin, `#!${process.execPath}
 if (process.argv[2] === "auth") console.log("synthetic-fixture-token");
 else {
   process.on("SIGTERM", () => { ${shutdown === "stopped" ? "process.exit(0);" : ""} });
+  require("node:fs").writeFileSync(${JSON.stringify(serving)}, "");
   setInterval(() => {}, 1000);
 }
 `, { mode: 0o700 });
@@ -172,8 +174,15 @@ else {
         startGateway: async () => ({ origin: "http://127.0.0.1:1", key: "synthetic-gateway",
           stopForRollback: async () => ({ clean: true }) }),
         async startT3(options) {
+          const abort = new AbortController();
+          const startup = startNativePiT3({ ...options, bin: nativeBin, useDeadlines: true, discoveryTimeout: Infinity,
+            signal: AbortSignal.any([options.signal, abort.signal]), discoveryDiagnostics: true });
+          void startup.catch(() => {});
           try {
-            return await startNativePiT3({ ...options, bin: nativeBin, deadlines: true, discoveryTimeout: 2000, discoveryDiagnostics: true });
+            await until(() => stat(serving).catch(error => { if (error.code !== "ENOENT") throw error; }), "fixture signal handler");
+          } finally { abort.abort(); }
+          try {
+            return await startup;
           } catch (error) {
             assert.ok(error instanceof NativePiT3StartupError);
             assert.equal(error.shutdown, shutdown);

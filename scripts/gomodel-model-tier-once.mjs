@@ -63,10 +63,11 @@ async function apply(planPath, { start, loadCredentials, makeUpstream, report })
   try { await directory.sync(); }
   finally { await directory.close(); }
 
-  let stopping = false, service, answerStop;
+  let service, answerStop;
+  const startup = new AbortController();
   const requested = new Promise(resolve => { answerStop = resolve; });
   function requestStop() {
-    stopping = true;
+    startup.abort();
     answerStop();
   }
   const clients = new Set();
@@ -89,16 +90,19 @@ async function apply(planPath, { start, loadCredentials, makeUpstream, report })
     await chmod(socketPath, 0o600);
     const credentials = await loadCredentials(credentialDirectory);
     const callerToken = await readIngressToken(callerIngressFile);
-    if (!callerToken || stopping || Date.now() >= expiresAt) throw refuse();
+    if (!callerToken || startup.signal.aborted || Date.now() >= expiresAt) throw refuse();
     outcome = "unconfirmed";
     service = await start({
       binary, state, credentials, port: 0, upstream: makeUpstream(credentials.provider),
-      modelTierArm: { callerToken, assignmentId, expiresAt },
+      modelTierArm: { callerToken, assignmentId, expiresAt }, signal: startup.signal,
+      onTeardown: status => { outcome = status === "graceful" ? "confirmed" : "unconfirmed"; },
     });
-    if (!stopping && Date.now() < expiresAt) {
+    if (!startup.signal.aborted && Date.now() < expiresAt) {
       report({ status: "ready", origin: "http://127.0.0.1:" + service.port, assignmentId, expiresAt });
       await Promise.race([requested, service.exited]);
     }
+  } catch (error) {
+    if (error !== startup.signal.reason || outcome !== "confirmed") throw error;
   } finally {
     try {
       if (service) outcome = await service.stop() ? "confirmed" : "unconfirmed";
