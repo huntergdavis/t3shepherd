@@ -632,6 +632,11 @@ response and scoped usage. Intake reopens after the join. Treat a missing
 receipt as unresolved and submit subsequent work only through the next
 ready ordinal.
 
+The relay has no absolute response-stream deadline. The existing turn
+clock pauses while an admitted response streams, then resumes with its
+remaining time for accounting. The existing open and inactivity checks
+and operator or client cancellation still apply.
+
 An upstream 401 returns an empty, locally generated 401 and spends the
 ordinal. Stock Codex reloads its login and can then refresh it through the
 auth tunnel. The lane rejects each subsequent Responses request for that
@@ -641,8 +646,10 @@ upstream Responses attempt. The rejected turn writes no usage or accounting.
 After a claimed run fails, read the private `codex-operator/failure.json`.
 It records the plan digest, failure stage and class, and the turn ordinal
 when available. A `run-admission` failure includes the last specific
-`admissionCheck` reached. The optional `httpStatus` comes from the upstream
-Responses connection. Use the restore receipt to verify recovery.
+`admissionCheck` reached. A `response-stream` failure includes a fixed
+`streamCheck` identifying the cancellation, transport, or validation
+check. The optional `httpStatus` comes from the upstream Responses
+connection. Use the restore receipt to verify recovery.
 
 On stop, check `codex-operator/restored.json` for the exact plan and
 baseline digests. The operator fences Responses and auth egress,

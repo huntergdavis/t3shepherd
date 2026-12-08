@@ -54,7 +54,13 @@ if (mode === "auth") {
       catch { /* stop can destroy a partially delivered SSE response */ }
       return;
     }
-    const stream = await response.text();
+    let stream;
+    try { stream = await response.text(); }
+    catch (error) {
+      if (!["long-stream", "stream-eof"].includes(scenario)) throw error;
+      process.send({ status: response.status, streamReset: true });
+      return;
+    }
     if (scenario === "unauthorized" || scenario === "upstream-rejected") {
       // Model the client's next requests after refusal. A 401 exercises both
       // the reload and refresh paths, using the same spent ordinal.
@@ -127,7 +133,8 @@ if (mode === "auth") {
           stdio: ["ignore", "ignore", "ignore", "ipc"],
         });
         app.on("message", outcome => {
-          if (outcome.status === 200 && !outcome.held) complete("completed");
+          if (outcome.streamReset) complete("failed");
+          else if (outcome.status === 200 && !outcome.held) complete("completed");
           if (outcome.status >= 400 && ["unauthorized", "upstream-rejected", "slow-headers"].includes(scenario)) complete("failed");
           note("app-response", outcome);
         });

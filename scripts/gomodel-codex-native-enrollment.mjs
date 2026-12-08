@@ -23,6 +23,7 @@ const marker = "codex-native-auth";
 const refuse = () => new Error("Codex native enrollment refused");
 const requireScope = condition => { if (!condition) throw refuse(); };
 const isHttpStatus = status => Number.isInteger(status) && status >= 100 && status <= 599;
+const upstreamStreamChecks = new Set(["upstream-transport", "upstream-frame", "upstream-eof", "upstream-idle"]);
 
 async function getPlan(base, pin, host = true) {
   const plan = await readIsolatedCodexPlan(base, pin, nativeCodexPurpose, host);
@@ -80,7 +81,7 @@ async function start(base, pin, signal) {
   await mkdir(authDirectory, { mode: 0o700 });
   const closeAuth = await startCodexAuthRelay(authDirectory);
   const stop = new AbortController();
-  let child, peer, current, pendingUpload, fencing, upstreamStatus, lastTurn = 0, state = "applied";
+  let child, peer, current, pendingUpload, fencing, upstreamStatus, upstreamStreamCheck, lastTurn = 0, state = "applied";
   function discardUpload(upload) {
     if (!upload) return;
     return upload.closing ??= (async () => {
@@ -136,6 +137,7 @@ async function start(base, pin, signal) {
           Number.isSafeInteger(turn) && turn === lastTurn + 1 && Number.isSafeInteger(contentLength) && contentLength > 0);
         lastTurn = turn;
         upstreamStatus = undefined;
+        upstreamStreamCheck = undefined;
         const reservation = { turn, contentLength, stop: new AbortController() };
         pendingUpload = reservation;
         const active = AbortSignal.any([stop.signal, reservation.stop.signal]);
@@ -162,7 +164,9 @@ async function start(base, pin, signal) {
         await current.uploading;
         return true;
       }
-      if (operation === "responses-status") return input.turn === lastTurn ? { httpStatus: upstreamStatus } : {};
+      if (operation === "responses-status") {
+        return input.turn === lastTurn ? { httpStatus: upstreamStatus, streamCheck: upstreamStreamCheck } : {};
+      }
       if (operation === "fence") return fence();
       requireScope(operation === "host-stopped" && state === "revoked");
       await checkStoppedBase(base);
@@ -173,14 +177,15 @@ async function start(base, pin, signal) {
       const upload = pendingUpload;
       requireScope(operation === "responses" && state === "applied" && !signal.aborted &&
         (!current || current.finished) && upload?.turn === turn && upload.spool && !upload.stop.signal.aborted);
-      const active = AbortSignal.any([stop.signal, ioSignal, AbortSignal.timeout(30_000)]);
+      const active = AbortSignal.any([stop.signal, ioSignal]);
       active.throwIfAborted();
       pendingUpload = undefined;
       const uploadReader = upload.spool.stream();
       const body = { model: codexNativeModel, stream: true, store: false };
       let opening = open("POST", codexResponsesPath, { ...request, body, upload: uploadReader,
-        contentLength: upload.contentLength }, active, (event, status) => {
-        if (event === "http_status" && isHttpStatus(status)) upstreamStatus = status;
+        contentLength: upload.contentLength }, active, (event, detail) => {
+        if (event === "http_status" && isHttpStatus(detail)) upstreamStatus = detail;
+        if (event === "stream_check" && upstreamStreamChecks.has(detail)) upstreamStreamCheck ??= detail;
       }), closing;
       const slot = {
         turn, finished: false,
@@ -273,7 +278,7 @@ async function worker(base, pin, hostNetwork) {
   let relay;
   try {
     relay = await prepareNativeCodexRelay(plan, pin, { readStatus, stopProxy: proxy.stop, signal: stop.signal,
-      async openUpstream({ upload, ...request }, signal) {
+      async openUpstream({ upload, ...request }, signal, noteStream) {
         const { turn } = request;
         const source = { upload, signal, turn, offset: 0, pulling: false };
         activeUpload = source;
@@ -282,7 +287,10 @@ async function worker(base, pin, hostNetwork) {
           // open deadline begins only when the prepared request can open.
           const prepared = await peer.call("responses-prepare", { pin, turn, contentLength: upload.size }, null, signal);
           requireScope(prepared?.ready === true);
-          const upstream = await peer.stream("responses", request, signal, { reportUnauthorized: true });
+          const upstream = await peer.stream("responses", request, signal, {
+            reportUnauthorized: true,
+            onPullTimeout: () => noteStream("ipc-pull-deadline"),
+          });
           return { ...upstream, async verifyUpload() {
             requireScope(await peer.call("responses-uploaded", { pin, turn }, null, signal) === true);
           } };
@@ -305,8 +313,13 @@ async function worker(base, pin, hostNetwork) {
         async verifyHostStopped() { requireScope(await peer.call("host-stopped", { pin }) === true); },
         async readFailure() {
           const failure = relay.readFailure();
-          if (failure?.stage !== "upstream-response" || failure.httpStatus !== undefined) return failure;
+          const missingStatus = failure?.stage === "upstream-response" && failure.httpStatus === undefined;
+          const missingStreamCheck = failure?.stage === "response-stream" && failure.streamCheck === "upstream-stream";
+          if (!missingStatus && !missingStreamCheck) return failure;
           const observed = await peer.call("responses-status", { pin, turn: failure.turn }, 1000).catch(() => undefined);
+          if (missingStreamCheck) {
+            return upstreamStreamChecks.has(observed?.streamCheck) ? { ...failure, streamCheck: observed.streamCheck } : failure;
+          }
           if (!isHttpStatus(observed?.httpStatus)) return failure;
           return { ...failure, httpStatus: observed.httpStatus,
             ...(observed.httpStatus !== 200 && { failureClass: "http-status" }) };

@@ -12,6 +12,7 @@ const target = new URL("../../scripts/gomodel-codex-native-enrollment.mjs", impo
 const port = Number(process.env.CODEX_FIXTURE_TLS_PORT);
 const ca = process.env.CODEX_FIXTURE_TLS_CA;
 const pidFile = process.env.CODEX_FIXTURE_NATIVE_PID_FILE;
+const pacedStream = process.env.CODEX_FIXTURE_PACED_STREAM === "1";
 const pullDelay = Number(process.env.CODEX_FIXTURE_UPLOAD_PULL_DELAY ?? 0);
 const base = process.argv[3];
 assert.ok(process.argv[1] === fileURLToPath(target) && process.argv[2] === "start" && port > 0 && ca);
@@ -37,7 +38,7 @@ export function createQualificationPeer(channel, ...options) {
   return createPeer(channel, ...options);
 }
 export function createCodexNativeEgress(model) {
-  const open = createFixtureCodexNativeEgress({ port, ca: readFileSync(ca) }, model);
+  const open = createFixtureCodexNativeEgress({ port, ca: readFileSync(ca), ...(pacedStream && { idleMs: 15_000 }) }, model);
   return async (...args) => {
     const upstream = await open(...args);
     if (pidFile && upstream.closed) void upstream.closed.then(() => note("outer-transport-closed")).catch(() => {});

@@ -70,9 +70,17 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
     if (current.admitted) return current.authRejected ? unauthorized() : res.writeHead(409).end();
     const disconnected = new AbortController();
     res.once("close", () => { if (!res.writableFinished) disconnected.abort(); });
-    const active = AbortSignal.any([lifetime, current.signal, disconnected.signal, AbortSignal.timeout(30_000)]);
-    let stage = "request-headers", ownsRequest = false, upload, done, admissionCheck;
+    const active = AbortSignal.any([lifetime, current.signal, disconnected.signal]);
+    let stage = "request-headers", ownsRequest = false, upload, done, admissionCheck, streamFailure;
     const noteAdmission = check => { if (admissionChecks.has(check)) admissionCheck = check; };
+    const noteStream = (streamCheck, failureClass = "refused") => { streamFailure ??= { streamCheck, failureClass }; };
+    const noteCancellation = () => {
+      if (lifetime.aborted) noteStream("operator-stop", "cancelled");
+      else if (current.signal.aborted) {
+        noteStream(current.signal.reason?.name === "TimeoutError" ? "turn-deadline" : "turn-cancelled", "cancelled");
+      } else noteStream("client-disconnect", "cancelled");
+    };
+    active.addEventListener("abort", noteCancellation, { once: true });
     function header(key, required = true) {
       const values = req.headersDistinct[key];
       if ((required || values) && values?.length !== 1) throw refuse();
@@ -95,7 +103,7 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       current.pending = done.promise;
       stage = "upstream-response";
       const requestId = randomUUID();
-      const upstream = await openUpstream({ turn: current.number, upload, authorization, account, sessionId }, active);
+      const upstream = await openUpstream({ turn: current.number, upload, authorization, account, sessionId }, active, noteStream);
       active.throwIfAborted();
       if (upstream.status === 401) {
         // The stock client reloads cached auth before it reaches refresh.
@@ -107,14 +115,29 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       stage = "response-stream";
       const wire = { firstDeltaMs: null, doneEvents: 0 };
       let responseId;
+      async function* responseBody() {
+        try {
+          yield* observeCanaryStream(upstream.body, wire, performance.now(), id => {
+            if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id)) {
+              noteStream("sse-completion-id");
+              throw refuse();
+            }
+            responseId = id;
+          }, { requireDone: false, nativeEnrollment: true, onRefusal: noteStream });
+        } catch (error) {
+          // Establish the source before pipeline closes the downstream socket.
+          noteStream("upstream-stream");
+          throw error;
+        }
+      }
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-      await pipeline(observeCanaryStream(upstream.body, wire, performance.now(), id => {
-        if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id)) throw refuse();
-        responseId = id;
-      }, { requireDone: false, nativeEnrollment: true }), res, { signal: active });
+      current.setStreaming?.(true);
+      try { await pipeline(responseBody(), res, { signal: active }); }
+      finally { current.setStreaming?.(false); }
       active.throwIfAborted();
-      if (!wire.cleanEof || !responseId) throw refuse();
-      await upstream.verifyUpload();
+      if (!wire.cleanEof || !responseId) { noteStream("stream-completion-proof"); throw refuse(); }
+      try { await upstream.verifyUpload(); }
+      catch (error) { noteStream("upload-verification"); throw error; }
       stage = "usage-record";
       if (!wire.responseUsage) throw refuse();
       const { input_tokens, output_tokens, total_tokens } = wire.responseUsage;
@@ -128,9 +151,11 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       if (ownsRequest || !current.admitted) current.failure ??= {
         turn: current.number, stage, failureClass: active.aborted ? "cancelled" : "refused",
         ...(stage === "run-admission" && admissionCheck && { admissionCheck }),
+        ...(stage === "response-stream" && (streamFailure ?? { streamCheck: "response-write" })),
       };
       throw error;
     } finally {
+      active.removeEventListener("abort", noteCancellation);
       try { await upload?.close(); }
       finally { done?.resolve(); }
     }
@@ -164,10 +189,10 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       return {
         origin, close, confirmApply,
         bindAdmission(check) { if (authorize || closing) throw refuse(); authorize = check; },
-        startTurn(number, signal) {
+        startTurn(number, signal, setStreaming) {
           if (closing || (turn && !turn.receipt) || number !== (turn?.number ?? 0) + 1) throw refuse();
           signal.throwIfAborted();
-          turn = { number, signal };
+          turn = { number, signal, setStreaming };
         },
         readReceipt(active) { active.throwIfAborted(); return !closing && structuredClone(turn?.receipt); },
       };

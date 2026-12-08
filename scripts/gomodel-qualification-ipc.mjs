@@ -72,7 +72,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
     send({ type: "reply", id: message.id, result });
   });
 
-  function call(op, input, deadlineMs = timeoutMs, signal) {
+  function call(op, input, deadlineMs = timeoutMs, signal, onTimeout) {
     signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const id = ++sequence;
@@ -86,7 +86,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
       const abort = () => finish(undefined);
       // Turn-owned transfers already have a cancellation signal. Other calls
       // keep the existing per-operation deadline.
-      const timer = deadlineMs === null ? undefined : setTimeout(abort, deadlineMs);
+      const timer = deadlineMs === null ? undefined : setTimeout(() => { onTimeout?.(); abort(); }, deadlineMs);
       signal?.addEventListener("abort", abort, { once: true });
       pending.set(id, finish);
       send({ type: "call", id, op, input });
@@ -94,7 +94,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
   }
 
   async function stream(op, input, signal, {
-    openTimeoutMs = timeoutMs, pullTimeoutMs = timeoutMs, reportUnauthorized = false,
+    openTimeoutMs = timeoutMs, pullTimeoutMs = timeoutMs, reportUnauthorized = false, onPullTimeout,
   } = {}) {
     signal.throwIfAborted();
     const id = ++sequence;
@@ -111,7 +111,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
       async function* body() {
         try {
           while (!signal.aborted) {
-            const next = await call("stream-next", { id }, pullTimeoutMs, signal);
+            const next = await call("stream-next", { id }, pullTimeoutMs, signal, onPullTimeout);
             if (next.done) return;
             if (typeof next.chunk !== "string") throw new Error("Private stream unavailable");
             yield Buffer.from(next.chunk, "base64");

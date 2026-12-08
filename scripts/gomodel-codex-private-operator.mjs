@@ -261,14 +261,14 @@ export async function runPrivateCodexOperator(input, {
     requireScope(!before.runs.some(active), "private lane idle");
     queued = new Set(before.runs.map(run => run.id));
     await dispatch(native.rpc, "thread.model-selection.set", { modelSelection: binding.selection });
-    async function runTurn(text, number, rpc, turnSignal) {
+    async function runTurn(text, number, rpc, turnSignal, setStreaming) {
       turnSignal.throwIfAborted();
       if (durable) {
         checkIsolatedLane();
         const view = await project(turnSignal, rpc);
         requireScope(!view.runs.some(active) && view.runs.every(run => queued.has(run.id)), "private lane idle before next turn");
         queued = new Set(view.runs.map(run => run.id));
-        lease.startTurn(number, turnSignal);
+        lease.startTurn(number, turnSignal, setStreaming);
       }
       admittedRun = undefined;
       liveTurnRpc = rpc;
@@ -306,7 +306,7 @@ export async function runPrivateCodexOperator(input, {
             ...(durable && { turn: number, userMessageSha256: digest(turnMessageId),
               responseSha256: digest(row.provider_id), scope, epoch: window.epoch }),
           };
-        }, "private Codex accounting", codexTurnTimeoutMs);
+        }, "private Codex accounting", durable ? Infinity : codexTurnTimeoutMs);
         await publish(number === 1 ? "accounting" : "accounting-" + number, joined);
         if (durable) {
           queued.add(admittedRun);
@@ -336,8 +336,25 @@ export async function runPrivateCodexOperator(input, {
         ready = undefined;
         await rm(readyPath, { force: true });
         if (lifetime.aborted) break;
-        const turnSignal = AbortSignal.any([lifetime, AbortSignal.timeout(codexTurnTimeoutMs)]);
-        await native.withRollbackRpc(rpc => runTurn(reservation, number, rpc, turnSignal));
+        const deadline = new AbortController();
+        const turnSignal = AbortSignal.any([lifetime, deadline.signal]);
+        let remaining = codexTurnTimeoutMs, started, timer, turnFinished = false;
+        function setStreaming(streaming) {
+          // The existing turn clock covers dispatch and accounting. The admitted
+          // response uses the stream's own cancellation and inactivity checks.
+          if (turnFinished) return;
+          if (streaming) {
+            clearTimeout(timer);
+            remaining -= performance.now() - started;
+          } else {
+            started = performance.now();
+            timer = setTimeout(() => deadline.abort(new DOMException("Codex turn deadline", "TimeoutError")),
+              Math.max(0, remaining));
+          }
+        }
+        setStreaming(false);
+        try { await native.withRollbackRpc(rpc => runTurn(reservation, number, rpc, turnSignal, setStreaming)); }
+        finally { turnFinished = true; clearTimeout(timer); }
         reservation = undefined;
       }
     }
