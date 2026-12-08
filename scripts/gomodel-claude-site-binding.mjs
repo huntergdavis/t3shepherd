@@ -28,8 +28,6 @@ const active = run => run.status === "running" && !run.completedAt;
 const shaFile = bytes => createHash("sha256").update(bytes).digest("hex");
 const environmentMap = rows => Object.fromEntries(rows.map(row => [row.name, row.value]));
 const stoppedEnvironment = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"];
-const maxBodyBytes = 2 * 1024 * 1024;
-const maxStreamBytes = 8 * 1024 * 1024;
 
 function requireSite(value) {
   if (!value) throw reject();
@@ -226,12 +224,7 @@ export async function readBody(req) {
   requireSite(req.headersDistinct["content-type"]?.length === 1 &&
     req.headers["content-type"].split(";")[0] === "application/json" && !req.headers["content-encoding"]);
   const chunks = [];
-  let bytes = 0;
-  for await (const part of req) {
-    bytes += part.length;
-    requireSite(bytes <= maxBodyBytes);
-    chunks.push(part);
-  }
+  for await (const part of req) chunks.push(part);
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
 }
 
@@ -274,13 +267,10 @@ function tokenUsage(usage, next) {
 
 export async function* observeSse(source, wire, onStop, model) {
   let pending = "";
-  let total = 0;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const usage = {};
   let firstText;
   for await (const chunk of source) {
-    total += chunk.length;
-    requireSite(total <= maxStreamBytes);
     pending += decoder.decode(chunk, { stream: true });
     let separator;
     while ((separator = /\r?\n\r?\n/.exec(pending))) {
@@ -299,7 +289,7 @@ export async function* observeSse(source, wire, onStop, model) {
           firstText ??= event.delta.text;
         } else if (event.type === "message_delta") tokenUsage(usage, event.usage);
         else if (event.type === "message_stop") {
-          requireSite(wire.stopEvents === 0 && bounded(firstText, 8192) && wire.messageId);
+          requireSite(wire.stopEvents === 0 && typeof firstText === "string" && firstText.length > 0 && wire.messageId);
           wire.stopEvents++;
           await onStop(wire.messageId, firstText);
           wire.deltaBeforeCompletion = true;
@@ -411,9 +401,7 @@ function sitePlan(plan, config) {
   const { lane } = plan;
   requireSite(site && Number.isInteger(site.gatewayPort) && site.gatewayPort >= 1024 && site.gatewayPort <= 65535 &&
     bounded(site.directThread, 128) && site.directThread !== lane.thread &&
-    Array.isArray(site.prompts) && site.prompts.length === 2 && site.prompts.every(text => bounded(text, 4096)) &&
-    Number.isSafeInteger(site.inputTokenReserve) && site.inputTokenReserve >= 1024 &&
-    2 * (site.inputTokenReserve + plan.budget.maxOutputPerTurn) <= plan.budget.maxTokens &&
+    Array.isArray(site.prompts) && site.prompts.length === 2 && site.prompts.every(text => typeof text === "string" && text.length > 0) &&
     /^claude-[a-z0-9.-]+$/.test(site.outsideModel) && site.outsideModel !== lane.model &&
     /^[a-z0-9][a-z0-9-]*$/.test(lane.project) && /^[a-z0-9][a-z0-9-]*$/.test(lane.role) &&
     lane.scope === "/projects/" + lane.project + "/roles/" + lane.role);
@@ -425,7 +413,7 @@ async function recordFailure(config, phase, error) {
   const line = String(error.stack).split("\n").slice(2)
     .find(frame => frame.includes("data:text/javascript") && !frame.includes("at requireSite "))?.match(/:(\d+):\d+\)?$/)?.[1];
   await appendFile(join(config.tmp, "claude-site-failures.jsonl"),
-    JSON.stringify({ phase, line, status: error.status, bodyBytes: error.bodyBytes,
+    JSON.stringify({ phase, line, status: error.status,
       exitCode: error.exitCode, exitSignal: error.exitSignal }) + "\n", { mode: 0o600 }).catch(() => {});
 }
 
@@ -534,8 +522,7 @@ async function bindSite({ plan, config, signal }) {
         !tokenEquals(req.headers.authorization, "Bearer " + ingressBearer)) return res.writeHead(401).end();
     if (trafficViolation) return res.writeHead(403).end();
     const body = await readBody(req);
-    if (body.model !== lane.model || body.stream !== true || !Number.isSafeInteger(body.max_tokens) ||
-        body.max_tokens <= 0 || body.max_tokens > plan.budget.maxOutputPerTurn) return res.writeHead(403).end();
+    if (body?.model !== lane.model || body.stream !== true) return res.writeHead(403).end();
     if (holdThird && !thirdSeen) { thirdSeen = true; return; }
     requireSite(!holdThird && !current && turns.length < 2);
     const view = await project();
@@ -545,8 +532,7 @@ async function bindSite({ plan, config, signal }) {
     requireSite(attempts.length === 1);
     const headers = messageHeaders(req);
     const gatewayPath = "/p/anthropic" + path;
-    const wire = { path, gatewayPath, ingressId: randomUUID(), startedAt: Date.now(), stopEvents: 0,
-      maxOutput: body.max_tokens };
+    const wire = { path, gatewayPath, ingressId: randomUUID(), startedAt: Date.now(), stopEvents: 0 };
     const observed = { runId: runs[0].id, attemptId: attempts[0].id, body, wire };
     current = observed;
     try {
@@ -679,13 +665,6 @@ async function bindSite({ plan, config, signal }) {
         processes: guard("stage-processes", async () => {
           const claude = await claudeProcess(native, plan);
           return { t3: native.pid, claude: claude.pid, gateway: gateway.pid };
-        }),
-        reserve: guard("reserve", async body => {
-          // Reserve the full approved input ceiling plus requested output.
-          // Require enough room for the entire serialized body and framing.
-          const bodyBytes = Buffer.byteLength(JSON.stringify(body));
-          if (bodyBytes + 1024 > site.inputTokenReserve) throw Object.assign(reject(), { bodyBytes });
-          return site.inputTokenReserve + body.max_tokens;
         }),
         exercise: guard("exercise", exercise), cancel: runId => interruptRun(native, lane.thread, runId),
       };

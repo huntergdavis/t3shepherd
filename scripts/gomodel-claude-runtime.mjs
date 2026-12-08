@@ -24,13 +24,13 @@ export async function readClaudeCredential(runPath, handle) {
   finally { await file.close(); }
 }
 
-async function privateFile(path, flags) {
+async function privateFile(path, flags, maxBytes = 256 * 1024) {
   if (path !== await realpath(path)) throw refuse();
   const handle = await open(path, flags | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await handle.stat();
     if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid() ||
-        (info.mode & 0o777) !== 0o600 || info.size > 256 * 1024 ||
+        (info.mode & 0o777) !== 0o600 || info.size > maxBytes ||
         fileIdentity(await lstat(path)) !== fileIdentity(info)) throw refuse();
     return handle;
   } catch (error) {
@@ -79,7 +79,7 @@ export function createClaudeRuntime(bytes, openUpstream) {
   }
 
   async function prepare(approved, signal) {
-    const file = await privateFile(approved.configuration, constants.O_RDONLY);
+    const file = await privateFile(approved.configuration, constants.O_RDONLY, Infinity);
     try {
       const data = await file.readFile();
       if (sha(data) !== approved.configurationSha256) throw refuse();
@@ -178,14 +178,14 @@ export function createClaudeRuntime(bytes, openUpstream) {
         })() };
       };
       gate = createClaudeMessagesGate({ plan, admit: admitTurn, open, signal: runSignal,
-        observeAttempt: async ({ body, signal }) => {
-          const observed = await call("attempt", { body }, signal);
+        observeAttempt: async ({ signal }) => {
+          const observed = await call("attempt", {}, signal);
           if (!observed?.runId || !observed?.attemptId) throw refuse();
           const pids = await processMap(observed.pids);
           if (Object.keys(pids).length !== 3 || !pids.t3 || !pids.claude || !pids.gateway) throw refuse();
           activeStage = pids;
           return { runId: observed.runId, attemptId: observed.attemptId,
-            tokenReservation: observed.tokenReservation, pids, lane: plan.lane,
+            pids, lane: plan.lane,
             epoch: plan.epoch, configurationSha256: plan.configurationSha256 };
         },
       });

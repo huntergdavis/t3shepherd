@@ -59,7 +59,7 @@ async function fixture(t, ip, name = "fixture-upstream.invalid", captureHeaders 
       res.writeHead(200, { "Content-Type": "text/event-stream", "request-id": "req_fixture_oauth" });
       if (scenario === "claude-oauth-reflection") {
         const token = req.headers.authorization.slice("Bearer ".length);
-        res.write("event: content_block_delta\ndata: " + JSON.stringify({ text: token }) + "\n\n");
+        res.write("event: content_block_delta\ndata: " + JSON.stringify({ text: "x".repeat(70 * 1024) + token }) + "\n\n");
       }
       res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
       return;
@@ -70,6 +70,7 @@ async function fixture(t, ip, name = "fixture-upstream.invalid", captureHeaders 
       assert.equal(req.headers["anthropic-version"], "2023-06-01");
       assert.equal(req.headers["anthropic-beta"], "prompt-caching-2024-07-31");
       res.writeHead(200, { "Content-Type": "text/event-stream", "request-id": "req_fixture_claude" });
+      res.write("event: content_block_delta\ndata: " + JSON.stringify({ delta: { text: "x".repeat(70 * 1024) } }) + "\n\n");
       res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
       return;
     }
@@ -369,14 +370,17 @@ test("Claude relay preserves the literal Messages route and only forwards the se
   const model = "claude-sonnet-4-6";
   const open = createFixtureClaudeStageEgress({ ca: cert, port, credential, model });
   const request = { version: "2023-06-01", beta: "prompt-caching-2024-07-31",
-    body: { model, stream: true, scenario: "claude" } };
+    body: { model, stream: true, scenario: "claude", max_tokens: 100_000,
+      messages: [{ role: "user", content: "x".repeat(2 * 1024 * 1024 + 1) }] } };
   await assert.rejects(open("POST", "/v1/messages?beta=false", request));
   await assert.rejects(open("POST", "/v1/messages?beta=true", { ...request, body: { ...request.body, model: "other" } }));
   assert.deepEqual(calls, []);
   for (const path of ["/v1/messages", "/v1/messages?beta=true"]) {
     const stream = await open("POST", path, request);
     assert.equal(stream.requestId, "req_fixture_claude");
-    assert.match(await consume(stream), /message_stop/);
+    const frames = await consume(stream);
+    assert.match(frames, /message_stop/);
+    assert.ok(frames.includes("x".repeat(70 * 1024)));
   }
   assert.deepEqual(calls.map(({ path }) => path), ["/v1/messages", "/v1/messages?beta=true"]);
 });

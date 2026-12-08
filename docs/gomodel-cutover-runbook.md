@@ -204,7 +204,7 @@ plan when switching modes.
 
 The worker copies the pinned `artifacts.t3Archive` into its private run directory, verifies that copy, and extracts the complete release. It checks the extracted `t3` executable against its own pin and mounts the release read-only at the parent of `artifacts.t3`. Keep that destination outside the checkout and the run, isolate and temporary directories. Adjacent dependencies such as `node_modules/undici` come from the archive, and the operator’s installed directory is never mounted. The supervisor removes its extracted copy after worker exit.
 
-The worker sets the staged Claude output limit from the approved per-turn budget, which remains capped at 4096. Direct settings retain their approved bytes. The direct-process acknowledgement allows up to 30 seconds for namespace ancestry and executable readback. The restore caller allows up to 90 seconds for stock startup, verification, shutdown and stopped-state readback. The Claude Messages stream open allows 45 seconds for staged ancestry, digest checks and response headers, with a 20-second bound for each SSE pull. These budgets grant no further admission after stage stop.
+Claude uses its stock output settings. Direct settings retain their approved bytes. The direct-process acknowledgement allows up to 30 seconds for namespace ancestry and executable readback. The restore caller allows up to 90 seconds for stock startup, verification, shutdown and stopped-state readback. The Claude Messages stream open allows 45 seconds for staged ancestry, digest checks and response headers, with a 20-second bound for each SSE pull. These budgets grant no further admission after stage stop.
 
 
 The checkout supplies the worker and supervisor. The VP supplies the separately reviewed `site-binding.mjs` in the custody directory, pinned by `adapterSha256`. It is a self-contained ES module with a named `bindWorker({ plan, config, signal })` export. The supervisor transfers its approved bytes over inherited IPC. The worker runs it inside a loopback-only network and PID namespace with a private filesystem view. The site binding is trusted operator code under the shared-UID custody model.
@@ -819,11 +819,11 @@ The plan carries `lane` with `base`, `cwd`, `project` (t3shepherd),
 with `t3`, `claude` and `gateway` pathname and SHA-256 entries respectively,
 `direct` with the saved model selection, `baselineSha256` with the exact
 settings digest, and `gatewayPort` for the dedicated namespace. Set
-`starts` and `expires` to the approved UTC times, `inputReserve`,
-`maxOutput` and `maxTokens` to the operator-approved ceilings, and
-`prompt` to the approved single acceptance message. The reservation
-includes the serialized Messages body plus framing and is checked against
-the actual input and cache usage on completion.
+`starts` and `expires` to the approved UTC times and `prompt` to the
+approved single acceptance message. The operator joins provider-reported
+input, output, and cache usage for accounting. The legacy routed path
+still traverses stock GoModel, whose ingress rejects request bodies over
+10 MiB by default. [Gateway follow-up](https://github.com/huntergdavis/t3shepherd/issues/383)
 
 Under operator custody, use the pinned executable and pass the approved
 plan digest and a 0600 OAuth file descriptor to the outer relay:
@@ -879,8 +879,7 @@ The `vp-claude-persistent` lane accepts only an exact reviewed plan with
 `credentialRoute: "native-login-pass-through"`. Other plans for this lane
 hit the #370 fence. A fresh plan must pin the T3 and Claude executables
 and companion manifest. Use the exact saved Sonnet 4.6 selection, the
-native project ID `t3shepherd`, its registered thread and role, and the
-65,536 input / 1,024 output / 66,560 total token ceilings.
+native project ID `t3shepherd`, and its registered thread and role.
 
 The VP completes native Claude sign-in with the private lane HOME
 `BASE/claude-home` before enrollment. Keep that directory and its
@@ -914,8 +913,8 @@ with `durableEnrollment: true`. For enrollment that lasts until explicit
 stop or a failed check, omit `starts`, `expires`, and `maxTurns`. Omit
 `prompt` in either enrollment mode. A capped enrollment still requires
 all three limit fields. Its start window is at most one hour and
-`maxTurns` is from 1 to 16. Each manually admitted turn uses fresh context
-and the existing Messages input and output ceilings. Keep the stock settings defaults in the stopped,
+`maxTurns` is from 1 to 16. Each manually admitted turn uses fresh context. The provider enforces request-size and token limits.
+Keep the stock settings defaults in the stopped,
 post-bootstrap baseline and verify the saved direct selection before
 pinning the plan.
 
@@ -927,13 +926,12 @@ node "$RELEASE/scripts/gomodel-claude-operator.mjs" stop "$PLAN" "$PLAN_SHA256"
 
 Run `enroll` in the foreground under operator custody from a working
 directory outside the entire lane base, including its project directory.
-Native login admits up to 144 KiB of serialized Messages JSON independently
-of the unchanged token limits. A budget refusal identifies the failed check
-as `model`, `stream`, `max_tokens`, or `body_bytes`. Use a separate
+A request shape refusal identifies the failed check as `model` or
+`stream`. Use a separate
 shell for `turn` and `stop`. The first turn becomes available when
 `ordinary-ready.json` appears in the private claim directory.
 `TURN_FILE` is an absolute path to a private 0600 JSON file with a
-`text` field of at most 2048 UTF-8 bytes. The intake reserves one turn
+non-empty `text` field. The intake reserves one turn
 in memory and returns the corresponding `accounting-N.json` path.
 Wait for that receipt and the next readiness marker before submitting
 more work. Treat a missing accounting receipt as unverified and do not
@@ -943,7 +941,7 @@ Also confirm the enrollment process has exited before a direct start.
 Retain the claim and receipts after stop or refusal.
 
 Activation requires separate approval for the exact isolated lane,
-pinned runtime and companion manifest, baseline, limits, and credential route.
+pinned runtime and companion manifest, baseline, enrollment scope, and credential route.
 An operator-held OAuth source applies only to legacy FD 3 enrollment.
 A restore refusal requires reconciliation of the private base before any direct start.
 

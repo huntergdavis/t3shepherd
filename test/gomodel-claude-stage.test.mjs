@@ -32,7 +32,7 @@ async function fixture(t, upstream = { provider: "anthropic", authMode: "api-key
     canaryReceipt: "7403528037", release, lane, pins, artifacts, configuration: artifacts.t3Archive,
     configurationSha256: pins.t3Archive, baseline: artifacts.gatewayArchive, baselineSha256: pins.gatewayArchive,
     adapterSha256: sha("runtime"), upstream, custody: { shim: "shim", inference: "inference", provider: "provider" },
-    budget: { messages: 2, maxOutputPerTurn: 16, maxTokens: 160 }, ttlMs: 300_000, denials: targets,
+    budget: { messages: 2 }, ttlMs: 300_000, denials: targets,
     window: { notBefore: new Date(now - 1000).toISOString(), deadline: new Date(now + 60000).toISOString() },
   };
   const identity = async path => {
@@ -52,11 +52,11 @@ async function fixture(t, upstream = { provider: "anthropic", authMode: "api-key
         const request = {
           lane, epoch: plan.epoch, configurationSha256: plan.configurationSha256, method: "POST",
           path: "/v1/messages?beta=true", stream: true, runId: "run-" + ordinal, attemptId: "attempt-" + ordinal,
-          maxOutput: 16, tokenReservation: 80, pids,
+          pids,
         };
         if (!await admit(request)) break;
         const wire = {
-          path: request.path, gatewayPath: "/p/anthropic" + request.path, upstreamPath: request.path, maxOutput: request.maxOutput, ingressId: "in-" + ordinal, upstreamId: "up-" + ordinal,
+          path: request.path, gatewayPath: "/p/anthropic" + request.path, upstreamPath: request.path, ingressId: "in-" + ordinal, upstreamId: "up-" + ordinal,
           gatewayId: "gw-" + ordinal, requestId: "req-" + ordinal, messageId: "msg-" + ordinal,
           status: 200, sse: true, deltaBeforeCompletion: true, stopEvents: 1, cleanEof: true,
           prefixSha256: sha("prefix"), startedAt: now + ordinal * 2, finishedAt: now + ordinal * 2 + 1,
