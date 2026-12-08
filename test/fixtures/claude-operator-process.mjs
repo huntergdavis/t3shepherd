@@ -75,6 +75,7 @@ if (kind === "gateway") {
     assert.equal(tag, "orchestration.dispatchCommand");
     if (command.type === "thread.model-selection.set") saveSelection(modelSelection = command.modelSelection);
     if (command.type === "message.dispatch") {
+      if (plan.promptBytes) assert.equal(Buffer.byteLength(command.text), plan.promptBytes);
       assertStaged();
       note("native-running");
       turn++;
@@ -89,7 +90,7 @@ if (kind === "gateway") {
         assert.equal(env.CLAUDE_CONFIG_DIR, join(process.env.HOME, ".claude"));
         assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
         Object.assign(env, { HOME: process.env.HOME, FIXTURE_EVENTS: events,
-          FIXTURE_BUDGET_FAILURE: String(plan.budgetFailure) });
+          FIXTURE_SHAPE_FAILURE: String(plan.shapeFailure) });
       }
       child = spawn(process.execPath, ["./claude.mjs", "stream-json", String(turn)], { env, stdio: "ignore" });
       if (nativeLogin && turn === 1) child.once("close", code => {

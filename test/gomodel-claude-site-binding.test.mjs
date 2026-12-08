@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { test } from "node:test";
-import { interruptRun, managedChild } from "../scripts/gomodel-claude-site-binding.mjs";
+import { bindWorker, interruptRun, managedChild } from "../scripts/gomodel-claude-site-binding.mjs";
 
 for (const t3Shutdown of [false, true]) {
   const server = t3Shutdown ? "T3" : "gateway";
@@ -48,3 +48,15 @@ for (const terminal of ["completed", "failed", "interrupted"]) {
     }
   });
 }
+
+test("routed Claude accepts prompts above the former UTF-16 limit", async () => {
+  const plan = { lane: { project: "fixture", role: "writer", thread: "stage", model: "claude-sonnet-4-6",
+    scope: "/projects/fixture/roles/writer" } };
+  const site = { gatewayPort: 32819, directThread: "direct", outsideModel: "claude-opus-4-6",
+    prompts: ["x".repeat(4097), "synthetic"] };
+  // The probe stops at settings readback. It never starts any listener.
+  const config = { site, tmp: "/dev/null", settings: "/dev/null/nonexistent-settings" };
+  await assert.rejects(bindWorker({ plan, config }), { code: "ENOTDIR" });
+  await assert.rejects(bindWorker({ plan, config: { ...config, site: { ...site, prompts: ["", "synthetic"] } } }),
+    /claude_site_refused/);
+});

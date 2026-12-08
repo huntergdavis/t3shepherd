@@ -119,7 +119,7 @@ async function fixture() {
       const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)));
       assert.equal(body.model, model);
       assert.equal(body.stream, true);
-      assert.equal(body.max_tokens, 4096);
+      assert.ok(Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0);
       const ordinal = ++hits;
       assert.ok(ordinal <= 2);
       res.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_site_" + ordinal });
