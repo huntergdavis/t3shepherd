@@ -20,6 +20,7 @@ const AUTHOR = "bdcc7b39-7954-4080-a98c-effcd9303c12";
 const R1 = `team-${"0123456789abcdef".repeat(2)}`;
 const R2 = `mcp:launch:${"0123456789abcdef".repeat(4)}`;
 const R3 = "thread:delegated-task:command%3Amcp%3A2e054e88-e44c-4fa5-8a01-a33335c11a8a%3Adelegate-task%3Af39cf0c1-d584-4bc9-a9e8-b597a2210ad1";
+const VP = "5001a43c-964c-4be0-8414-67270d48bbed";
 const OTHER_AUTHOR = "934455b2-2867-4221-8734-2365fb68eec4";
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const PEM = privateKey.export({ type: "pkcs1", format: "pem" });
@@ -447,6 +448,21 @@ test("CLI prints one JSON line with an outcome and exit code", async t => {
     assert.equal(r.code, 0);
     assert.equal(line(r).outcome, "verdict-recorded");
   }
+  const registry = new DatabaseSync(join(dir, "desk", "roles.db"));
+  registry.exec("CREATE TABLE bindings (environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT)");
+  const bind = registry.prepare("INSERT INTO bindings VALUES ('pilot', 'home', ?, ?, NULL)");
+  bind.run("VP", VP);
+  bind.run("Coordinator", R1);
+  registry.close();
+  const hold = line(await run(["verdict", "--repo", REPO, "--pr", "7", "--head", HEAD, "--verdict", "HOLD",
+    "--reviewer", R3, "--author", AUTHOR, "--finding", "BLOCKER: named finding"]));
+  const disposeArgs = ["dispose", "--repo", REPO, "--pr", "7", "--head", HEAD,
+    "--verdict-id", String(hold.verdictId), "--finding", "BLOCKER: named finding", "--disposition", "FOLLOW-UP",
+    "--environment", "pilot", "--ruling", "T3 message #123", "--reason", "Outside the changed path", "--actor"];
+  const denied = await run([...disposeArgs, R1]);
+  assert.equal(denied.code, 2);
+  assert.equal(line(denied).outcome, "vp-required");
+  assert.equal(line(await run([...disposeArgs, VP])).outcome, "disposition-recorded");
   const accepted = await run(["accept", "--repo", REPO, "--pr", "7", "--head", HEAD, "--author", AUTHOR]);
   assert.equal(accepted.code, 0);
   assert.deepEqual([line(accepted).outcome, line(accepted).mergeSha], ["merged", MERGE_SHA]);
@@ -763,4 +779,90 @@ test("an mcp:<UUID> native thread id (registered lanes such as Poolrad Reviewer 
     "mcp:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2 ", "mcp%3A42f307e5-faa6-4eeb-ac5c-8e418aab9ea2",
     "mcp:42f307e5faa64eebac5c8e418aab9ea2", "mcp:launch:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2",
     "t3-thread://v2/env/mcp:42f307e5-faa6-4eeb-ac5c-8e418aab9ea2", "mcp:"]) assert.equal(isThreadId(alias), false, alias);
+});
+
+const rulingOptions = {
+  withClaimRoles: (environment, claim) => claim(environment === "pilot" ? [
+    { thread: VP, role: "VP" },
+    { thread: R1, role: "Coordinator" },
+  ] : []),
+};
+
+function disposition(verdict, overrides = {}) {
+  const { severity, summary } = verdict.findings[0];
+  return {
+    repo: REPO, pr: 7, head: verdict.head, "verdict-id": verdict.verdictId,
+    finding: `${severity}: ${summary}`, disposition: "FOLLOW-UP",
+    environment: "pilot", actor: VP, ruling: "T3 message #123", reason: "The affected path is outside this change.",
+    ...overrides,
+  };
+}
+
+test("VP dispositions clear each named blocker and travel with two PASSes as evidence gaps", async t => {
+  const { gh, broker, pass, accept } = await setup(t, undefined, rulingOptions);
+  const v1 = await pass(R1);
+  const hold = await pass(R3, HEAD, "HOLD", ["BLOCKER: first", "BLOCKER: second"]);
+  const input = disposition(hold);
+  const ruling = await broker.dispose(input);
+  assert.equal(ruling.outcome, "disposition-recorded");
+  assert.equal((await accept()).outcome, "hold");
+  const audit = broker.db.prepare("SELECT * FROM audit WHERE step = 'disposition'").get();
+  assert.equal(audit.head, HEAD);
+  assert.equal(audit.repo, REPO);
+  assert.equal(audit.pr, 7);
+  assert.equal(audit.attempt_id, ruling.attemptId);
+  assert.deepEqual(JSON.parse(audit.detail), {
+    dispositionId: ruling.dispositionId, verdictId: hold.verdictId, finding: input.finding,
+    disposition: "FOLLOW-UP", environment: "pilot", actor: VP, ruling: input.ruling, reason: input.reason,
+  });
+  assert.throws(() => broker.db.exec("DELETE FROM severity_dispositions"), /append-only/);
+  assert.throws(() => broker.db.exec("UPDATE severity_dispositions SET reason = 'changed'"), /append-only/);
+  await broker.dispose(disposition(hold, { finding: "BLOCKER: second" }));
+  assert.equal((await accept()).outcome, "insufficient-pass");
+  const v2 = await pass(R2);
+  await broker.dispose(disposition(hold, { disposition: "BLOCKER" }));
+  assert.equal((await accept()).outcome, "hold");
+  const restored = await broker.dispose(input);
+  const result = await accept();
+  assert.equal(result.outcome, "merged", JSON.stringify(result));
+  assert.deepEqual(result.verdictIds, [v1.verdictId, v2.verdictId]);
+  assert.ok(gh.reviews[0].body.includes(`HOLD; VP disposition #${restored.dispositionId}, ruling T3 message #123 (full reason in broker audit)): first`));
+  const status = await broker.status({ repo: REPO, pr: 7 });
+  const original = status.verdicts.find(row => row.id === hold.verdictId);
+  assert.equal(original.verdict, "HOLD");
+  assert.equal(original.blocking, 1);
+  assert.deepEqual(original.findings, hold.findings);
+});
+
+test("dispositions require a registered VP, exact target and citation, and a BLOCKER requires HOLD", async t => {
+  const { gh, broker, pass, accept } = await setup(t, undefined, rulingOptions);
+  const hold = await pass(R3, HEAD, "HOLD");
+  const otherHold = await pass(R3, OTHER, "HOLD", [disposition(hold).finding]);
+  const good = await pass(R1, HEAD, "PASS", ["FOLLOW-UP: existing gap"]);
+
+  assert.equal((await broker.dispose(disposition(hold, { actor: R1, role: "VP" }))).outcome, "vp-required");
+  assert.equal((await broker.dispose(disposition(hold, { environment: "wrong" }))).outcome, "vp-required");
+  assert.equal((await broker.dispose(disposition(hold, { head: OTHER }))).outcome, "verdict-not-found");
+  assert.equal((await broker.dispose(disposition(hold, { finding: "BLOCKER: different text" }))).outcome, "invalid-finding");
+  assert.equal((await broker.dispose(disposition(hold, { ruling: " " }))).outcome, "invalid-arguments");
+  assert.equal((await broker.dispose(disposition(good, { disposition: "BLOCKER" }))).outcome, "invalid-disposition");
+  assert.equal(broker.db.prepare("SELECT COUNT(*) AS count FROM severity_dispositions").get().count, 0);
+
+  assert.equal((await broker.dispose(disposition(hold))).outcome, "disposition-recorded");
+  assert.equal((await accept()).outcome, "insufficient-pass");
+  assert.equal((await accept(otherHold.head)).outcome, "hold");
+  assert.equal(gh.requests.length, 0);
+});
+
+test("retry records a new approval if the prior approval lacks an effective VP disposition", async t => {
+  const { gh, broker, pass, accept } = await setup(t, undefined, rulingOptions);
+  await pass(R1);
+  await pass(R2);
+  gh.mergeFailures = 1;
+  assert.equal((await accept()).outcome, "merge-failed");
+  const hold = await pass(R3, HEAD, "HOLD");
+  const ruling = await broker.dispose(disposition(hold));
+  assert.equal((await accept()).outcome, "merged");
+  assert.equal(gh.reviews.length, 2);
+  assert.ok(gh.reviews[1].body.includes(`VP disposition #${ruling.dispositionId}`));
 });

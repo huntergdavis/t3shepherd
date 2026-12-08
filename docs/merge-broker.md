@@ -16,6 +16,9 @@ failure.
 node scripts/merge-broker.mjs verdict --repo R --pr N --head SHA --verdict PASS|HOLD \
   --reviewer THREAD --author THREAD \
   [--finding 'BLOCKER: <summary>' | --finding 'FOLLOW-UP: <summary>' ...] [--evidence TEXT]
+node scripts/merge-broker.mjs dispose --repo R --pr N --head SHA --verdict-id ID \
+  --finding 'BLOCKER: exact recorded summary' --disposition FOLLOW-UP|BLOCKER \
+  --environment ENV --actor VP_THREAD --ruling 'VP message link or reference' --reason 'Ruling rationale'
 node scripts/merge-broker.mjs accept --repo R --pr N --head SHA --author THREAD
 node scripts/merge-broker.mjs status --repo R --pr N
 ```
@@ -51,6 +54,30 @@ rerun) and `mergeSha`.
   Nothing is decoded, case-folded or shortened; anything else, including every
   `t3-thread://` URI, is refused with `invalid-reviewer-id` or
   `invalid-author-id`. No spelling can therefore alias another thread.
+
+## VP severity dispositions
+
+Under [review-severity], the VP rules on each remaining finding after the
+two-HOLD-round cap. Run `dispose` from the registered VP lane. Supply the
+verdict ID and quote the complete recorded finding, including its original
+severity prefix. The command requires a VP ruling message citation and reason.
+
+The broker uses the manual approval broker's role-claim pattern. It resolves
+the exact actor thread against active bindings in the named environment in
+`roles.db`, and holds the registry claim lock through recording. The binding
+must be VP. The invoking process supplies the actor and source citation, so
+caller identity and message provenance are procedural attestations. Same-user
+processes can access the local databases.
+
+Each successful command appends a disposition and a matching audit row in one
+transaction. The latest ruling for that exact verdict and finding controls its
+effective severity. All original BLOCKER findings on a latest HOLD must have
+effective FOLLOW-UP rulings for the HOLD to stop blocking, and an effective
+BLOCKER on any finding keeps the HOLD blocking. A VP BLOCKER requires a HOLD.
+The original verdict stays intact and two distinct non-author PASSes at the
+same head are required. Effective VP follow-ups travel in the app's approval
+with their ruling references. The audit preserves the full finding and reason.
+A ruling on an older verdict or head remains in the audit.
 
 ## Live gates (Reviewer App installation token)
 
@@ -154,7 +181,8 @@ the hook.
 - Anything running as the same Unix user can read and write
   `merge.db` directly. The append-only triggers stop mistakes through the
   broker; they are not tamper-proof. Integrity rests on the same procedural
-  trust as the rest of the desk: only the Coordinator runs the broker.
+  trust as the rest of the desk. The Coordinator records verdicts and runs
+  acceptance, and the registered VP records dispositions.
 - Evidence text is **published** in the app's review body on the PR. Before
   publishing, the broker strips control characters, neutralises `@` mentions,
   removes `<`/`>`, redacts token and private-key shapes and truncates. That is
@@ -163,7 +191,7 @@ the hook.
 
 ## Storage and credentials
 
-SQLite at `$DESK_DATA/merge-broker/merge.db`: `verdicts` and `audit`, both
+SQLite at `$DESK_DATA/merge-broker/merge.db`: `verdicts`, `severity_dispositions` and `audit`, all
 append-only (enforced by triggers), with timestamps and attempt IDs. The app id
 and key are read from `~/.config/dunkingsheep/github-app-reviewer.json` and its
 `.pem`. The JWT and installation token live in memory only; key bytes, tokens
