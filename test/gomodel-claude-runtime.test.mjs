@@ -128,12 +128,25 @@ test("dispatcher refusal skips direct verification and still stops the direct pr
   assert.equal(directEvents, "stop\n");
 });
 
-for (const controlStatus of ["completed", "failed"]) {
-  test("held staged control already " + controlStatus + " refuses stop attestation", namespaceTest, async t => {
+for (const controlStatus of ["completed", "failed", "interrupted", "race"]) {
+  test("legacy worker restores after owned control " + controlStatus, namespaceTest, async t => {
+    const { receipt, attempts, stagedEvents } = await setup(t, "Writer", { controlStatus });
+    assert.equal(attempts, 2);
+    assert.equal(receipt.result, "qualified");
+    assert.equal(receipt.teardown?.nativeStopped, true);
+    assert.equal(receipt.restore?.baselineReadBack, true);
+    assert.equal(receipt.restore?.directProcessExited, true);
+    assert.equal(stagedEvents, controlStatus === "race" ? "cancel run-3\nstop\n" : "stop\n");
+  });
+}
+
+for (const controlStatus of ["foreign", "competing"]) {
+  test("legacy worker refuses restore attestation for a " + controlStatus + " run", namespaceTest, async t => {
     const { receipt, attempts, stagedEvents } = await setup(t, "Writer", { controlStatus });
     assert.equal(attempts, 2);
     assert.equal(receipt.result, "incomplete");
     assert.equal(receipt.teardown, null);
+    assert.equal(receipt.restore, null);
     assert.equal(stagedEvents, "stop\n");
   });
 }
