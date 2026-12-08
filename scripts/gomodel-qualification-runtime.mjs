@@ -31,7 +31,7 @@ export function openLoopback(url, { method = "GET", headers, body, ca, signal, i
       res.once("close", () => agent.destroy());
       resolve(res);
     });
-    req.setTimeout(idleMs, () => req.destroy(new Error("Fixture loopback stalled")));
+    if (idleMs > 0) req.setTimeout(idleMs, () => req.destroy(new Error("Fixture loopback stalled")));
     req.once("error", error => { agent.destroy(); reject(error); });
     req.end(body === undefined ? undefined : JSON.stringify(body));
   });

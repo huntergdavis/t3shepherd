@@ -68,7 +68,7 @@ test("routed Claude accepts prompts above the former UTF-16 limit", async () => 
 test("already closed RPC sockets refuse before attempting either cleanup send", async () => {
   const socket = Object.assign(new EventTarget(), { readyState: WebSocket.CLOSED,
     send() { assert.fail("send on closed socket"); } });
-  await assert.rejects(rpcClient(socket)("orchestration.getThreadProjection", {}, null), /socket closed/);
+  await assert.rejects(rpcClient(socket)("orchestration.getThreadProjection", {}, null), /Native T3 RPC disconnected/);
   await assert.rejects(nativeRpc(socket)("orchestration.getThreadProjection", {}), /claude_site_refused/);
 });
 

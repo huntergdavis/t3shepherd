@@ -516,7 +516,7 @@ export async function runClaudeOperator(plan, {
     await fence();
     startup = "unverified";
     try {
-      native = await startNative({ bin: plan.artifacts.t3, base: lane.base, cwd: lane.cwd, signal: lifetime, deadlines: false,
+      native = await startNative({ bin: plan.artifacts.t3, base: lane.base, cwd: lane.cwd, signal: lifetime, useDeadlines: false, sessionTtl: null,
         env: { PATH: "/usr/bin:/bin", HOME: pass ? privateHome(lane.base) : lane.base, TMPDIR: tmp, XDG_RUNTIME_DIR: tmp, LANG: "C.UTF-8",
           GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", T3CODE_DISABLE_TELEMETRY: "1",
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -573,7 +573,7 @@ export async function runClaudeOperator(plan, {
             pendingTurn || planSha256 !== planSha || !validTurnText(text)) return false;
         pendingTurn = { text };
         return true;
-      }, Infinity, { deadlines: false });
+      }, Infinity, { useDeadlines: false });
       for (let turn = 1; !lifetime.aborted; turn++) {
         phase = "ordinary work intake";
         readyTurn = turn;
@@ -705,7 +705,7 @@ async function cli([action, path, planSha, ...extra]) {
       const { planSha256, turn } = JSON.parse(await privateBytes(join(work, "ordinary-ready.json")));
       requireScope(validTurnText(text) && planSha256 === planSha && Number.isSafeInteger(turn) && turn >= 1,
         "ordinary work unavailable");
-      await submitDurableIntake(work, { planSha256, turn, text }, { deadlines: false });
+      await submitDurableIntake(work, { planSha256, turn, text }, { signal: null });
       process.stdout.write(JSON.stringify({ turn, receipt: join(work, "accounting-" + turn + ".json") }) + "\n");
       return;
     }

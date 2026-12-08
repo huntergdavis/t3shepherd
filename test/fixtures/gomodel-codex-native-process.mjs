@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { connect } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { installBoundWebSocket } from "./bound-websocket.mjs";
 
 const mode = basename(process.argv[1]), base = dirname(process.cwd());
@@ -17,13 +18,22 @@ const foreign = scenario === "foreign";
 const note = (event, details) => appendFileSync(join(base, "native-events.jsonl"),
   JSON.stringify({ event, ...details }) + "\n", { mode: 0o600 });
 const arg = flag => process.argv[process.argv.indexOf(flag) + 1];
+const clock = join(base, "fixture-session-millis");
+const now = () => existsSync(clock) ? Number(readFileSync(clock, "utf8")) : 0;
+const sessionTtl = 300_000;
 
 if (mode === "auth") {
   assert.deepEqual(process.argv.slice(2, 4), ["session", "issue"]);
   assert.equal(arg("--base-dir"), base);
+  assert.equal(arg("--ttl"), "5m");
   assert.ok(process.argv.includes("--token-only"));
-  note("session");
-  process.stdout.write("fixture-native-session\n");
+  const scopes = process.argv.flatMap((value, i) => value === "--scope" ? [process.argv[i + 1]] : []);
+  const kind = scopes.includes("providers:manage") ? "startup" : "scoped";
+  assert.deepEqual(scopes, ["orchestration:operate", "orchestration:read",
+    ...(kind === "startup" ? ["providers:manage"] : [])]);
+  const issuedAt = now();
+  note("session", { issuedAt, scopes });
+  process.stdout.write(`fixture-native-session-${issuedAt}-${kind}-${randomUUID()}\n`);
 } else if (mode === "app-server") {
   const home = process.env.CODEX_HOME;
   assert.equal(home, join(base, "codex-home"));
@@ -50,11 +60,18 @@ if (mode === "auth") {
       const first = await reader.read();
       assert.match(Buffer.from(first.value).toString("utf8"), /response\.output_text\.delta/u);
       process.send({ status: 200, held: true });
-      try { while (!(await reader.read()).done) { /* wait for the relay to fence this stream */ } }
-      catch { /* stop can destroy a partially delivered SSE response */ }
+      // Keep the fetch live without pulling any more response data.
+      await new Promise(resolve => process.once("SIGTERM", resolve));
+      await reader.cancel().catch(() => {});
       return;
     }
-    const stream = await response.text();
+    let stream;
+    try { stream = await response.text(); }
+    catch (error) {
+      if (!["long-stream", "stream-eof"].includes(scenario)) throw error;
+      process.send({ status: response.status, streamReset: true });
+      return;
+    }
     if (scenario === "unauthorized" || scenario === "upstream-rejected") {
       // Model the client's next requests after refusal. A 401 exercises both
       // the reload and refresh paths, using the same spent ordinal.
@@ -78,24 +95,37 @@ if (mode === "auth") {
   assert.equal(arg("--host"), "127.0.0.1");
   const state = new DatabaseSync(join(base, "userdata/statev2.sqlite"));
   const settings = join(base, "userdata/settings.json");
-  const tickets = new Set(), runs = [];
-  let run, app, modelSelection;
+  const tickets = new Map(), sessions = new WeakMap(), runs = [];
+  let run, app, modelSelection, projectionDelay, restoreCommandId;
+  let initialTicket = true, rejoined = false;
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: lane.environmentId }));
     assert.equal(req.url, "/api/auth/websocket-ticket/rpc");
     assert.equal(req.method, "POST");
-    assert.equal(req.headers.authorization, "Bearer fixture-native-session");
+    const match = /^Bearer fixture-native-session-(\d+)-(startup|scoped)-[a-f0-9-]+$/u.exec(req.headers.authorization);
+    assert.ok(match, "a fixture-issued session is required");
+    const session = { issuedAt: Number(match[1]), kind: match[2] };
+    assert.ok(now() < session.issuedAt + sessionTtl, "a fresh session is required");
     assert.equal(req.headers["x-t3-orchestration-protocol"], "2");
     const ticket = randomUUID();
-    tickets.add(ticket);
-    res.end(JSON.stringify({ ticket }));
+    const sendTicket = () => {
+      tickets.set(ticket, session);
+      res.end(JSON.stringify({ ticket }));
+    };
+    if (scenario === "slow-headers" && initialTicket) {
+      initialTicket = false;
+      void delay(15_500).then(() => { if (!res.destroyed) sendTicket(); });
+    } else sendTicket();
   });
-  server.on("upgrade", req => {
+  server.on("upgrade", (req, socket) => {
     const url = new URL(req.url, "http://127.0.0.1");
     assert.equal(url.pathname, "/ws");
     assert.equal(url.searchParams.get("orchestrationProtocol"), "2");
-    assert.ok(tickets.delete(url.searchParams.get("wsTicket")));
+    const ticket = url.searchParams.get("wsTicket");
+    const session = tickets.get(ticket);
+    assert.ok(tickets.delete(ticket));
+    sessions.set(socket, session);
     note("rpc");
   });
   function complete(status) {
@@ -103,22 +133,50 @@ if (mode === "auth") {
     state.prepare("UPDATE orchestration_v2_projection_runs SET status = ?, completed_at = ? WHERE run_id = ?")
       .run(status, run.completedAt, run.id);
   }
-  installBoundWebSocket(server, () => ({ onRequest(tag, command) {
+  installBoundWebSocket(server, socket => ({ onRequest(tag, command) {
     assert.equal(command.threadId, lane.threadId);
+    const session = sessions.get(socket);
+    if (now() >= session.issuedAt + sessionTtl) {
+      note("session-expired", { kind: session.kind, run: run?.id });
+      socket.destroy();
+      return;
+    }
     if (tag === "orchestration.getThreadProjection") {
+      if (!rejoined && session.issuedAt > 0 && run?.status === "running") {
+        rejoined = true;
+        note("session-rejoined", { kind: session.kind, run: run.id });
+      }
       return { runs, attempts: runs.map(run => ({ runId: run.id, completedAt: run.completedAt })) };
     }
     assert.equal(tag, "orchestration.dispatchCommand");
     if (command.type === "thread.model-selection.set") {
+      if (restoreCommandId) {
+        assert.equal(command.commandId, restoreCommandId);
+        note("restore-command-replayed");
+        return {};
+      }
       modelSelection = command.modelSelection;
       state.prepare("UPDATE orchestration_v2_projection_threads SET payload_json = ?").run(JSON.stringify({ modelSelection }));
+      if (scenario === "long-stream" && run?.completedAt) {
+        // Simulate the pinned command receipt surviving a lost acknowledgement.
+        restoreCommandId = command.commandId;
+        note("restore-command-applied");
+        socket.destroy();
+        return;
+      }
     } else if (command.type === "message.dispatch") {
       const userMessageId = foreign ? "foreign-same-thread-message" : command.messageId;
       const number = runs.length + 1;
-      run = { id: "fixture-run-" + number, userMessageId, modelSelection, status: "running" };
+      const pending = scenario === "slow-headers";
+      run = { id: "fixture-run-" + number, userMessageId, modelSelection, status: pending ? "starting" : "running" };
       runs.push(run);
-      state.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, 'running', 'codex', 'provider-thread', NULL)")
-        .run(run.id, lane.threadId, number);
+      state.prepare("INSERT INTO orchestration_v2_projection_runs VALUES (?, ?, ?, ?, 'codex', 'provider-thread', NULL)")
+        .run(run.id, lane.threadId, number, run.status);
+      if (pending) projectionDelay = setTimeout(() => {
+        run.status = "running";
+        state.prepare("UPDATE orchestration_v2_projection_runs SET status = 'running' WHERE run_id = ?").run(run.id);
+        note("delayed-admission-ready");
+      }, 4500);
       if (!app) {
         const { config } = read(settings).providerInstances.codex;
         const args = [...config.launchArgs.matchAll(/-c '([^']+)'/gu)].flatMap(([, value]) => ["-c", value]);
@@ -127,8 +185,9 @@ if (mode === "auth") {
           stdio: ["ignore", "ignore", "ignore", "ipc"],
         });
         app.on("message", outcome => {
-          if (outcome.status === 200 && !outcome.held) complete("completed");
-          if (outcome.status >= 400 && ["unauthorized", "upstream-rejected", "slow-headers"].includes(scenario)) complete("failed");
+          if (outcome.streamReset) complete("failed");
+          else if (outcome.status === 200 && !outcome.held) complete("completed");
+          if (outcome.status >= 400 && ["unauthorized", "upstream-rejected"].includes(scenario)) complete("failed");
           note("app-response", outcome);
         });
       }
@@ -148,6 +207,7 @@ if (mode === "auth") {
     finally { socket.destroy(); }
   }
   process.once("SIGTERM", async () => {
+    clearTimeout(projectionDelay);
     note("stopping", {
       authFenced: await fenced(process.env.HTTPS_PROXY), responsesFenced: await fenced(relayOrigin),
       receipt: existsSync(join(base, "codex-operator/restored.json")),

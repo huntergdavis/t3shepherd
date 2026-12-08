@@ -74,6 +74,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
 
   function call(op, input, deadlineMs = timeoutMs, signal) {
     signal?.throwIfAborted();
+    if (!channel.connected) return Promise.reject(new Error("Private relay unavailable"));
     return new Promise((resolve, reject) => {
       const id = ++sequence;
       const finish = result => {
