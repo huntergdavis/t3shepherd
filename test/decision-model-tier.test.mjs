@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
-import { queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
+import { createTypedDecisionLedger, queryDecisions, recordDecision, recordOutcome } from "../lib/decision-ledger.mjs";
+import { parseModelTierPolicy, recommendModelTier } from "../lib/decisions/model-tier-policy.mjs";
 import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
+import { createCoordinatorTaskAdvisor } from "../scripts/route-task.mjs";
 
 const questionName = "needs_strong_reviewer";
 const ambiguous = ["lib/widget.mjs"];
-const standard = { tier: "standard_impl", provider: "codex", model: "gpt-6.2-sol", effort: "medium" };
-const deep = { tier: "deep_design_debug", provider: "codex", model: "gpt-6.2-astra", effort: "high" };
-const mechanical = { tier: "mechanical_cheap", provider: "codex", model: "gpt-6.1-terra", effort: "low" };
+const standard = { tier: "standard_impl", provider: "fixture", model: "fixture/mid", effort: "medium" };
+const deep = { tier: "deep_design_debug", provider: "fixture-native", model: "fixture-frontier", effort: "high" };
+const fixtureRouter = (client, options) => createModelTierRouter(client, { ...options, tierTablePath: positionalTablePath });
 
 const response = answer => ({ status: 200, body: { answers: [{ name: questionName, ...answer }] } });
 const predicate = probability => response({ type: "predicate", probability });
@@ -20,9 +22,9 @@ const fallback = (reason, confidence = 0) => ({
   workflow: "model_tier", ...standard, needs_strong_reviewer: true, source: "fallback", confidence, reason, ruleId: null,
 });
 
-test("rules prioritize sensitive paths over cheap docs and bypass the synthetic client", async () => {
+test("rules prioritize sensitive paths over docs and bypass the synthetic client", async () => {
   let calls = 0;
-  const recommend = createModelTierRouter(() => { calls++; return predicate(0); });
+  const recommend = fixtureRouter(() => { calls++; return predicate(0); });
 
   for (const paths of [
     ["docs/security.md"],
@@ -39,18 +41,18 @@ test("rules prioritize sensitive paths over cheap docs and bypass the synthetic 
 
   for (const path of ["README.md", "docs/guide/install.md"]) {
     assert.deepEqual(await recommend([path]), {
-      workflow: "model_tier", ...mechanical, needs_strong_reviewer: false, source: "rule",
+      workflow: "model_tier", ...standard, needs_strong_reviewer: false, source: "rule",
       confidence: 1, reason: null, ruleId: "single-doc",
     });
   }
   assert.equal(calls, 0);
 });
 
-test("accepts one synthetic predicate and maps either confident result to local Codex advice", async () => {
+test("accepts one synthetic predicate and maps either confident result to roster advice", async () => {
   const paths = ["docs/guide.md", "docs/reference.md"];
   for (const [probability, advice, needsStrongReviewer] of [[0.8, deep, true], [0.2, standard, false]]) {
     const requests = [];
-    const recommend = createModelTierRouter((request, signal) => {
+    const recommend = fixtureRouter((request, signal) => {
       requests.push({ request, signal });
       const reply = response({
         type: "predicate", probability, tier: "mechanical_cheap", model: "synthetic-provider-value",
@@ -77,7 +79,7 @@ test("accepts one synthetic predicate and maps either confident result to local 
 test("bounds input before rules or the predicate without dropping the tail of a valid plan", async () => {
   const paths = Array.from({ length: 16 }, (_, index) => String(index).padStart(3, "0") + "x".repeat(252));
   const inputs = [];
-  const recommend = createModelTierRouter(({ body }) => { inputs.push(body.input); return predicate(1); });
+  const recommend = fixtureRouter(({ body }) => { inputs.push(body.input); return predicate(1); });
 
   for (const invalid of [
     undefined, "README.md", [], new Array(1), ["README.md", null], ["README.md", "/lib/auth.mjs"],
@@ -92,9 +94,9 @@ test("bounds input before rules or the predicate without dropping the tail of a 
 });
 
 test("uses the strong-review fallback for offline, low-confidence and rejected predicate inputs", async () => {
-  assert.deepEqual(await createModelTierRouter()(ambiguous), fallback("client-unavailable"));
+  assert.deepEqual(await fixtureRouter()(ambiguous), fallback("client-unavailable"));
   for (const probability of [0.5, 0.4, 0.6]) {
-    const recommend = createModelTierRouter(() => predicate(probability));
+    const recommend = fixtureRouter(() => predicate(probability));
     assert.deepEqual(await recommend(ambiguous), fallback("low-confidence", Math.max(probability, 1 - probability)));
   }
 
@@ -107,13 +109,13 @@ test("uses the strong-review fallback for offline, low-confidence and rejected p
     [() => predicate("0.9"), "invalid-response"],
     [() => { throw new Error(privateDetail); }, "client-unavailable"],
   ]) {
-    assert.deepEqual(await createModelTierRouter(client)(ambiguous), fallback(reason));
+    assert.deepEqual(await fixtureRouter(client)(ambiguous), fallback(reason));
   }
 });
 
 test("propagates the predicate deadline and returns the safe recommendation", { timeout: 5_000 }, async () => {
   let signal;
-  const recommend = createModelTierRouter((_request, abortSignal) => {
+  const recommend = fixtureRouter((_request, abortSignal) => {
     signal = abortSignal;
     return new Promise(() => {});
   });
@@ -131,7 +133,7 @@ test("a local decision ID binds advice to a separately supplied synthetic outcom
   const upstreamId = "untrusted-fixture-decision-id";
   const plannedPath = `lib/${token}.mjs`;
   const requested = [];
-  const recommend = createModelTierRouter(({ body }) => {
+  const recommend = fixtureRouter(({ body }) => {
     requested.push(body.input);
     const reply = predicate(body.input === plannedPath ? 0.9 : 0.6);
     reply.body.decisionId = upstreamId;
@@ -197,19 +199,259 @@ test("a failed fixture recorder keeps the offline fallback and hides private err
     () => "untrusted-id",
     () => 0,
   ]) {
-    const recommend = createModelTierRouter(undefined, { recordAdvice });
+    const recommend = fixtureRouter(undefined, { recordAdvice });
     assert.deepEqual(await recommend(ambiguous), { ...fallback("client-unavailable"), ledger_status: "unavailable" });
   }
 });
 
-test("CLI emits one JSON recommendation in offline mode", () => {
+test("positional CLI keeps the docs tier and returns the roster fixture's model", t => {
+  const { tierTablePath } = localAdvisor(t, positionalTable.replace("fixture/mid", "fixture/custom-docs"));
   const script = fileURLToPath(new URL("../scripts/route-task.mjs", import.meta.url));
   const run = (...paths) => JSON.parse(execFileSync(process.execPath, [script, ...paths], {
-    encoding: "utf8", timeout: 5_000,
+    encoding: "utf8", timeout: 15_000,
+    env: { MODEL_TIER_TABLE_PATH: tierTablePath, TMPDIR: tmpdir() },
   }));
 
-  assert.equal(run("docs/guide.md").tier, mechanical.tier);
-  assert.equal(run("docs/permissions.md").tier, deep.tier);
-  assert.deepEqual(run(...ambiguous), fallback("client-unavailable"));
-  assert.deepEqual(run(), fallback("invalid-input"));
+  assert.deepEqual(run("docs/guide.md"), {
+    workflow: "model_tier", ...standard, model: "fixture/custom-docs",
+    needs_strong_reviewer: false, source: "rule", confidence: 1, reason: null, ruleId: "single-doc",
+  });
+  assert.deepEqual(run("docs/permissions.md"), {
+    workflow: "model_tier", ...deep, needs_strong_reviewer: true, source: "rule",
+    confidence: 1, reason: null, ruleId: "sensitive-path",
+  });
+  assert.deepEqual(run(...ambiguous), { ...fallback("client-unavailable"), model: "fixture/custom-docs" });
+  assert.deepEqual(run(), { ...fallback("invalid-input"), model: "fixture/custom-docs" });
+});
+
+test("positional advice warns and supplies no model when the roster is unavailable", async t => {
+  const { tierTablePath } = localAdvisor(t, null);
+  const recommend = createModelTierRouter(undefined, { tierTablePath });
+  assert.deepEqual(await recommend(["docs/guide.md"]), {
+    workflow: "model_tier", ...standard, provider: null, model: null,
+    needs_strong_reviewer: false, source: "rule", confidence: 1, reason: null, ruleId: "single-doc",
+    policyWarning: { code: "tier-table-missing", usingPrevious: false },
+  });
+});
+
+const scope = {
+  environmentId: "fixture-env", projectId: "fixture-project",
+  workflow: "model-tier-advice/v1", rubric: "model_tier_advice_v1",
+};
+const metadata = {
+  projectSlug: "t3shepherd", role: "writer", taskCategory: "triage", changedFileCount: 0,
+  diffLines: 0, hasSecurityOrAuthTouch: false, priorHoldCount: 0,
+};
+const roster = tier => ({ defaultModel: "fixture/" + tier, alternates: "fixture-spare", howToRun: "synthetic" });
+const fast = { action: "tier.fast", effort: "low", virtualModel: "shepherd/free", roster: roster("free") };
+const mid = { action: "tier.standard", effort: "medium", virtualModel: "shepherd/mid", roster: roster("mid") };
+const frontier = { action: "tier.deep", effort: "high", virtualModel: "shepherd/frontier", roster: roster("frontier") };
+
+// Synthetic roster and weights keep the tests independent of the VP's weekly edits.
+const table = [
+  "| Who / what | Tier |",
+  "|---|---|",
+  "| Leadership<!-- t3-tier: role=vp,coordinator --> | FRONTIER |",
+  "| Safety<!-- t3-tier: signal=security --> | FRONTIER |",
+  "| Strict review<!-- t3-tier: project=poolrad task=strict-credit-review --> | FRONTIER |",
+  "| Recovery<!-- t3-tier: project=poolrad signal=recovered-code --> | never FREE; MID at the lowest |",
+  "",
+  "| Signal | Points |",
+  "|---|---|",
+  "| Work size<!-- t3-tier: signal=large-change --> | +1 |",
+  "| Earlier failure<!-- t3-tier: signal=prior-lower-tier-failure --> | +1 |",
+  "| Objective<!-- t3-tier: signal=objective-check --> | −1 |",
+  "",
+  "| Score | Tier |",
+  "|---|---|",
+  "| 0 or less | **FREE** |",
+  "| 1 to 2 | **MID** |",
+  "| 3 or more | **FRONTIER** |",
+  "",
+  "| Task | Typical score | Tier |",
+  "|---|---|---|",
+  "| Triage<!-- t3-tier: task=log-triage,crash-triage,ci-triage --> | −2 | FREE |",
+  "| Status<!-- t3-tier: task=status,summary --> | −2 | FREE |",
+  "| Routine review<!-- t3-tier: task=routine-review-mid --> | 1 | MID |",
+  "| Flexible docs<!-- t3-tier: task=pr-fixup,docs,test-scaffolding --> | −1 to 0 | FREE or MID |",
+  "| Design<!-- t3-tier: task=novel-design --> | 4 | FRONTIER |",
+  "",
+  "| Tier | Default | Alternates | How to run it |",
+  "|---|---|---|---|",
+  ...["free", "mid", "frontier"].map(tier => "| " + tier.toUpperCase() + " | " +
+    Object.values(roster(tier)).join(" | ") + " |"),
+].join("\n");
+
+const positionalTable = table.replace("fixture/mid", "fixture/mid (docs default)")
+  .replace("fixture/frontier", "fixture-native fixture-frontier / fixture-alternate");
+const positionalFixture = mkdtempSync(join(tmpdir(), "positional-tier-"));
+const positionalTablePath = join(positionalFixture, "model-tiers.md");
+writeFileSync(positionalTablePath, positionalTable);
+after(() => rmSync(positionalFixture, { force: true, recursive: true }));
+
+function localAdvisor(t, contents = table) {
+  const deskData = mkdtempSync(join(tmpdir(), "deterministic-tier-"));
+  const tierTablePath = join(deskData, "model-tiers.md");
+  if (contents !== null) writeFileSync(tierTablePath, contents);
+  t.after(() => rmSync(deskData, { force: true, recursive: true }));
+  let providerCalls = 0;
+  const advisor = createCoordinatorTaskAdvisor({
+    deskData, tierTablePath, ...scope, requestEvidence() { providerCalls++; },
+  });
+  const ledger = createTypedDecisionLedger(join(deskData, "decisions", "model-tier-advice-v1.sqlite"));
+  return { advisor, deskData, tierTablePath, ledger, providerCalls: () => providerCalls };
+}
+
+test("catalog and fixed placements are local and the ledger records only metadata", async t => {
+  const { advisor, ledger, providerCalls } = localAdvisor(t);
+  const cases = [
+    [fast, "−2", ["log-triage", "crash-triage", "ci-triage", "status", "summary"]],
+    [fast, "−1 to 0", ["pr-fixup", "docs", "test-scaffolding"]],
+    [mid, "1", ["routine-review-mid"]],
+    [frontier, "4", ["novel-design"]],
+  ];
+  for (const [expected, typicalScore, kinds] of cases) {
+    for (const kind of kinds) {
+      const { decisionId, ...advice } = await advisor.advise({ assignmentId: kind, scope, taskKind: kind, metadata });
+      assert.deepEqual(advice, { ...expected, typicalScore });
+      const row = ledger.queryDecisions({ limit: 1 })[0];
+      assert.equal(row.id, decisionId.id);
+      assert.equal(row.rule_id, kind);
+      assert.equal(row.source, "rule");
+      assert.equal(row.cost_usd, 0);
+      assert.equal(row.state_text, "");
+    }
+  }
+  for (const overrides of [{ hasSecurityOrAuthTouch: true }, { role: "coordinator" }, { role: "vp" }]) {
+    const { decisionId, ...advice } = await advisor.advise({
+      assignmentId: "sensitive-summary", scope, taskKind: "summary", metadata: { ...metadata, ...overrides },
+    });
+    assert.deepEqual(advice, { ...frontier, typicalScore: "−2" });
+    assert.ok(decisionId);
+  }
+  const { decisionId, ...fallback } = await advisor.advise({ assignmentId: "unknown-kind", scope, taskKind: "unknown", metadata });
+  assert.deepEqual(fallback, { action: "tier.standard", effort: "medium" });
+  assert.ok(decisionId);
+  assert.equal(providerCalls(), 0);
+
+  const policy = parseModelTierPolicy(table);
+  const poolrad = { ...metadata, projectSlug: "poolrad" };
+  assert.equal(recommendModelTier(policy, "strict-credit-review", poolrad).choice, "deep");
+  assert.equal(recommendModelTier(policy, "summary", poolrad, ["recovered-code"]).choice, "standard");
+  assert.equal(recommendModelTier(policy, "summary", metadata, ["recovered-code"]).choice, "fast");
+});
+
+test("the same advisor reloads edited weights, thresholds, catalog and roster on the next call", async t => {
+  const { advisor, tierTablePath } = localAdvisor(t);
+  const assignment = { assignmentId: "reload", scope, metadata, tierSignals: ["large-change"] };
+  let { decisionId, ...advice } = await advisor.advise(assignment);
+  assert.deepEqual(advice, { ...mid, score: 1 });
+
+  const updated = table.replace("large-change --> | +1", "large-change --> | +3")
+    .replace("fixture/frontier", "fixture/new-frontier");
+  writeFileSync(tierTablePath, updated);
+  ({ decisionId, ...advice } = await advisor.advise(assignment));
+  assert.deepEqual(advice, { ...frontier, roster: roster("new-frontier"), score: 3 });
+
+  writeFileSync(tierTablePath, updated.replace("1 to 2", "1 to 4").replace("3 or more", "5 or more")
+    .replace("routine-review-mid --> | 1 | MID", "routine-review-mid --> | 5 | FRONTIER"));
+  ({ decisionId, ...advice } = await advisor.advise({ ...assignment, tierSignals: ["large-change", "objective-check"],
+    priorLowerTierFailures: 2 }));
+  assert.deepEqual(advice, { ...mid, score: 4 });
+  const changedCatalog = await advisor.advise({ assignmentId: "review", scope, metadata, taskKind: "routine-review-mid" });
+  assert.equal(changedCatalog.action, "tier.deep");
+  assert.equal(changedCatalog.typicalScore, "5");
+});
+
+test("bad markers and missing tables warn, retaining a prior policy only when it was valid", async t => {
+  const { advisor, tierTablePath, providerCalls } = localAdvisor(t, null);
+  const assignment = { assignmentId: "table-warning", scope, metadata, taskKind: "summary" };
+  let { decisionId, ...advice } = await advisor.advise(assignment);
+  assert.deepEqual(advice, { action: "tier.standard", effort: "medium",
+    policyWarning: { code: "tier-table-missing", usingPrevious: false } });
+
+  writeFileSync(tierTablePath, table);
+  assert.equal((await advisor.advise(assignment)).action, "tier.fast");
+  const id = "<!-- t3-tier: task=status,summary -->";
+  for (const [edited, code] of [
+    [table.replace(id, ""), "tier-table-missing-marker"],
+    [table.replace(id, id + id), "tier-table-duplicate-marker"],
+    [table.replace(id, id.replace("task=", "unknown=")), "tier-table-unknown-marker"],
+    [table.replace("1 to 2", "2 to 2"), "tier-table-malformed"],
+  ]) {
+    writeFileSync(tierTablePath, edited);
+    ({ decisionId, ...advice } = await advisor.advise(assignment));
+    assert.equal(advice.action, "tier.fast");
+    assert.equal(advice.roster.defaultModel, "fixture/free");
+    assert.equal(advice.policyWarning.code, code);
+    assert.equal(advice.policyWarning.usingPrevious, true);
+  }
+  rmSync(tierTablePath);
+  assert.deepEqual((await advisor.advise(assignment)).policyWarning, { code: "tier-table-missing", usingPrevious: true });
+  writeFileSync(tierTablePath, table.replace("fixture/free", "fixture/next-free"));
+  const recovered = await advisor.advise(assignment);
+  assert.equal(recovered.roster.defaultModel, "fixture/next-free");
+  assert.equal(recovered.policyWarning, undefined);
+  assert.equal(providerCalls(), 0);
+});
+
+test("the first scoped objectively failed check records its outcome and offers one higher tier", async t => {
+  const { advisor, ledger } = localAdvisor(t);
+  const native = { taskId: "fixture-task", threadId: "fixture-thread", runId: "fixture-run" };
+  const make = async (assignmentId, taskKind, actualTier) => {
+    const { decisionId } = await advisor.advise({ assignmentId, scope, taskKind, metadata });
+    return { assignmentId, decisionId, scope, native, verified: true, actualTier, outcome: "failure", objectiveCheck: "ci" };
+  };
+  const cheap = await make("cheap", "ci-triage", "fast");
+  assert.deepEqual(advisor.reportDisposition({ ...cheap, verified: false }), { recorded: false });
+  assert.deepEqual(advisor.reportDisposition({ ...cheap, scope: { ...scope, environmentId: "other" } }), { recorded: false });
+  assert.deepEqual(advisor.reportDisposition(cheap), { recorded: true, escalation: mid });
+  assert.deepEqual(advisor.reportDisposition(cheap), { recorded: false });
+  const standard = await make("standard", "test-scaffolding", "standard");
+  assert.deepEqual(advisor.reportDisposition(standard), { recorded: true, escalation: frontier });
+  const high = await make("frontier", "novel-design", "deep");
+  assert.deepEqual(advisor.reportDisposition(high), { recorded: true });
+  const override = await make("override", "novel-design", "fast");
+  assert.deepEqual(advisor.reportDisposition(override), { recorded: true });
+  const success = await make("success", "summary", "fast");
+  assert.deepEqual(advisor.reportDisposition({ ...success, outcome: "success", objectiveCheck: "tests" }), { recorded: true });
+  const subjective = await make("subjective", "pr-fixup", "standard");
+  assert.deepEqual(advisor.reportDisposition({ ...subjective, objectiveCheck: "opinion" }), { recorded: true });
+  const fallback = await make("fallback", "unknown", "fast");
+  assert.deepEqual(advisor.reportDisposition(fallback), { recorded: true });
+  const cheapRow = ledger.queryDecisions().find(row => row.id === cheap.decisionId.id);
+  assert.equal(cheapRow.outcome_action, "fast");
+  assert.equal(cheapRow.outcome_ok, 0);
+  assert.equal(cheapRow.outcome_notes, "");
+});
+
+test("structured CLI leaves a CI failure pending until policy returns, then escalates once", t => {
+  const { deskData, tierTablePath, ledger } = localAdvisor(t);
+  const script = fileURLToPath(new URL("../scripts/route-task.mjs", import.meta.url));
+  const run = (mode, input) => JSON.parse(execFileSync(process.execPath, [script, mode], {
+    input: JSON.stringify(input), encoding: "utf8", timeout: 15_000,
+    env: { TMPDIR: tmpdir(), DESK_DATA: deskData, MODEL_TIER_ENVIRONMENT_ID: scope.environmentId, MODEL_TIER_PROJECT_ID: scope.projectId,
+      MODEL_TIER_TABLE_PATH: tierTablePath, MODEL_TIER_ORIGIN: "unusable-without-a-local-rule" },
+  }));
+  const assignment = { assignmentId: "offline-ci", scope, taskKind: "ci-triage", metadata };
+  const { decisionId, ...advice } = run("--advise", assignment);
+  assert.deepEqual(advice, { ...fast, typicalScore: "−2" });
+  const result = { ...assignment, decisionId, verified: true, actualTier: "fast", outcome: "failure", objectiveCheck: "ci",
+    native: { taskId: "fixture-task", threadId: "fixture-thread", runId: "fixture-run" } };
+  const [pendingRow] = ledger.queryDecisions();
+  assert.equal(pendingRow.outcome_at, null);
+  rmSync(tierTablePath);
+  assert.deepEqual(run("--disposition", result), {
+    recorded: false, pending: true, policyWarning: { code: "tier-table-missing", usingPrevious: false },
+  });
+  assert.deepEqual(ledger.queryDecisions(), [pendingRow]);
+
+  writeFileSync(tierTablePath, table);
+  assert.deepEqual(run("--disposition", result), { recorded: true, escalation: mid });
+  const [recordedRow] = ledger.queryDecisions();
+  assert.equal(recordedRow.outcome_action, "fast");
+  assert.equal(recordedRow.outcome_ok, 0);
+  assert.ok(recordedRow.outcome_at);
+  assert.deepEqual(run("--disposition", result), { recorded: false });
+  assert.deepEqual(ledger.queryDecisions(), [recordedRow]);
 });
