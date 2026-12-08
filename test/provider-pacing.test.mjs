@@ -99,6 +99,34 @@ test("unknown and stale readings stay unknown, never zero headroom", () => {
   assert.equal(report.services.every(service => !service.eligible), true);
 });
 
+test("expired short metadata is stale: no false block, no false near-tie room (review B regressions)", () => {
+  // Repro 1: a 95% 5-hour reading whose window reset an hour ago must not block.
+  const expired = serviceRow("codex", { u: 0.10, e: 0.5, shortU: 0.95 });
+  expired.short.resetsAt = new Date(NOW - HOUR).toISOString();
+  const report = computePacing([expired], { now: NOW });
+  const codex = report.services[0];
+  assert.deepEqual(codex.short, { u: null, resetsAt: new Date(NOW - HOUR).toISOString(), stale: true });
+  assert.equal(codex.shortBlocked, false);
+  assert.equal(codex.eligible, true);
+  assert.equal(codex.action, "under pace");
+  assert.equal(report.recommendations.FRONTIER.service, "codex");
+  // Repro 2: an epoch-sentinel 0% pool reading must not win a near tie on room.
+  const claude = serviceRow("claude", { u: 0.30, e: 0.5, shortU: 0.40 });
+  claude.short.resetsAt = new Date(NOW + 2 * HOUR).toISOString();
+  const pool = serviceRow("antigravity-claude-gpt", { u: 0.32, e: 0.5, shortU: 0 });
+  pool.short.resetsAt = "1970-01-01T00:00:00.000Z";
+  const tied = computePacing([claude, pool], { now: NOW });
+  const poolRow = tied.services.find(service => service.service === "antigravity-claude-gpt");
+  assert.deepEqual(poolRow.short, { u: null, resetsAt: "1970-01-01T00:00:00.000Z", stale: true });
+  assert.equal(tied.recommendations.FRONTIER.service, "claude");
+  // A fresh 95% reading still blocks, and a fresh 0% still wins room.
+  const fresh = serviceRow("codex", { u: 0.10, e: 0.5, shortU: 0.95 });
+  fresh.short.resetsAt = new Date(NOW + HOUR).toISOString();
+  assert.equal(computePacing([fresh], { now: NOW }).services[0].shortBlocked, true);
+  pool.short.resetsAt = new Date(NOW + 2 * HOUR).toISOString();
+  assert.equal(computePacing([claude, pool], { now: NOW }).recommendations.FRONTIER.service, "antigravity-claude-gpt");
+});
+
 test("monthly elapsed derives from the calendar month before reset", () => {
   const report = computePacing([{
     service: "opencode-go", label: "OpenCode Go", tiers: ["MID"], provenance: "fixture", state: "reported",
