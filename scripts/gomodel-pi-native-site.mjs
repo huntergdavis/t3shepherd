@@ -2,6 +2,8 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { cp, lstat, mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { constants } from "node:fs";
+import { createConnection } from "node:net";
+import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { startGoModelAttributionShim } from "../lib/gomodel-attribution-shim.mjs";
@@ -36,9 +38,14 @@ async function readStableJson(path, { maxBytes = 1024n * 1024n, privateFile = fa
 const closedProcess = pid => stat("/proc/" + pid).then(() => false, error => error.code === "ENOENT");
 
 async function portsClosed(origin) {
-  try { await fetch(origin, { signal: AbortSignal.timeout(1500) }); }
-  catch (error) { if (error.cause?.code === "ECONNREFUSED") return; }
-  throw refuse();
+  const { hostname, port } = new URL(origin);
+  const socket = createConnection({ host: hostname, port: Number(port) });
+  try {
+    await once(socket, "connect");
+    throw refuse();
+  } catch (error) {
+    if (error.code !== "ECONNREFUSED") throw error;
+  } finally { socket.destroy(); }
 }
 
 const routeSessionName = "route-session.json";
@@ -187,7 +194,7 @@ export async function stoppedDirect(phase, {
           report();
         }
       });
-    }, "saved direct profile launch");
+    }, "saved direct profile launch", null, signal);
     diagnostics.marker = "observed";
     report();
   } catch (error) {
@@ -236,7 +243,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
   requireSite(baseline.providerInstances?.[lane.instance]?.driver === "pi" &&
     baseline.providerInstances[lane.instance].config?.binaryPath === plan.artifacts.pi);
   requireSite(/^[a-z0-9][a-z0-9-]*$/.test(lane.project) && /^[a-z0-9][a-z0-9-]*$/.test(lane.role) &&
-    [config.prompt, config.directPrompt].every(text => typeof text === "string" && text.length > 0 && text.length <= 4096) &&
+    [config.prompt, config.directPrompt].every(text => typeof text === "string" && text.length > 0) &&
     Number.isInteger(config.gatewayPort) && config.gatewayPort >= 1024 && config.gatewayPort <= 65535);
   const stop = [];
   const ingress = secret();
@@ -262,7 +269,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const file = join(directory, "userdata/settings.json");
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
     await save(file, settings);
-    const server = await startNativePiT3({ bin: plan.artifacts.t3, base: directory, cwd: lane.cwd, env });
+    const server = await startNativePiT3({ bin: plan.artifacts.t3, base: directory, cwd: lane.cwd, env, useDeadlines: false, sessionTtl: null, signal });
     stop.push(server.stop);
     return { ...server, file };
   }
@@ -272,18 +279,18 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     // The direct phases select the model on the thread and keep the saved defaults.
     await server.rpc("projects.mutate", { type: "project.create", commandId: randomUUID(), projectId: lane.project,
       title: lane.project, workspaceRoot: lane.cwd,
-      ...(projectDefault && { defaultModelSelection: projectDefault }) });
+      ...(projectDefault && { defaultModelSelection: projectDefault }) }, null, signal);
     await server.rpc("orchestration.launchThread", { commandId: randomUUID(), projectId: lane.project,
       threadId: lane.thread, title: "Pilot Pi stage", generateTitle: false, modelSelection: selection,
-      runtimeMode: "approval-required", interactionMode: "default", workspaceStrategy: { type: "root" } });
+      runtimeMode: "approval-required", interactionMode: "default", workspaceStrategy: { type: "root" } }, null, signal);
   }
 
-  const projection = (server, signal) => server.rpc("orchestration.getThreadProjection", { threadId: lane.thread }, undefined, signal);
+  const projection = (server, active = signal) => server.rpc("orchestration.getThreadProjection", { threadId: lane.thread }, null, active);
   const turn = (server, text) => server.rpc("orchestration.dispatchCommand", {
     type: "message.dispatch", commandId: randomUUID(), threadId: lane.thread, messageId: randomUUID(), text,
     attachments: [], createdBy: "user", creationSource: "server", freshContext: true,
     dispatchMode: { type: "start_immediately" },
-  });
+  }, null, signal);
   const completed = (server, id, status, observe = () => {}) => until(async () => {
     signal.throwIfAborted();
     const run = (await projection(server)).runs.find(row => row.id === id && row.completedAt);
@@ -292,7 +299,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       requireSite(run.status === status);
     }
     return run;
-  }, "terminal Pilot Pi turn");
+  }, "terminal Pilot Pi turn", null, signal);
 
   let phase = "prepare";
   let progress = () => undefined;
@@ -317,7 +324,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     await mark("gateway");
     const bridge = await openBridge();
     stop.push(bridge.close);
-    const gateway = await startGateway({ bridge, work, gatewayPort: config.gatewayPort, ingress });
+    const gateway = await startGateway({ bridge, work, gatewayPort: config.gatewayPort, ingress, signal });
     stop.push(gateway.stop);
     await mark("T3 startup");
     const native = await start(base, staged, stagedEnv);
@@ -339,7 +346,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
         if (error.code !== "ENOENT") throw error;
       });
       return request?.requestId !== previous && request;
-    }, "Pilot Pi native readiness");
+    }, "Pilot Pi native readiness", null, signal);
     await mark("waiting receipt");
     const request = await waiting();
     requireSite(request.threadId === lane.thread && request.environmentId === lane.environment &&
@@ -413,7 +420,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       first.completionId === done.completionId && first.observedAt < done.observedAt ? "matched" : "refused";
     requireSite(milestones.receiptJoin === "matched");
     await closeAdmission();
-    await until(() => observePiUsageRows(gateway.rows(), milestones), "GoModel flushed usage row");
+    await until(() => observePiUsageRows(gateway.rows(), milestones), "GoModel flushed usage row", null, signal);
 
     const routed = await progress();
     progress = () => routed;
@@ -428,7 +435,9 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
       await unexpected.close();
     } catch (error) { denied = /requires one Pilot Pi lane/.test(error.message); }
     requireSite(denied && wrong.runId !== request.runId);
-    await completed(native, wrong.runId, "failed");
+    await native.rpc("orchestration.dispatchCommand", { type: "run.interrupt", commandId: randomUUID(),
+      threadId: lane.thread, runId: wrong.runId }, null, signal);
+    await completed(native, wrong.runId, "interrupted");
     requireSite(exact([...observe(), shimTraffic, gateway.traffic()], beforeWrong));
     denials.push({ target: "wrong-lane", status: "readiness-refused", upstreamAdded: 0, rowsAdded: 0 });
     await native.stop();

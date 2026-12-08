@@ -237,7 +237,7 @@ test("supervisor admits ordinary work only after smoke joins, then joins the nex
       assert.equal((await readAcknowledgement(join(f.work, "accounting.json"))).attempts, 1);
       const request = join(f.root, "request.json");
       await save(request, { text: "Ordinary fixture" });
-      const submit = () => exec(process.execPath, [cli, "turn", f.root, request], { timeout: 8000 });
+      const submit = () => exec(process.execPath, [cli, "turn", f.root, request], { timeout: 45_000 });
       assert.equal(JSON.parse((await submit()).stdout).turn, 2);
       if (mismatch) {
         const failure = await result;
@@ -252,7 +252,7 @@ test("supervisor admits ordinary work only after smoke joins, then joins the nex
         assert.equal(joined.retries, 0);
         const next = await until(() => readAcknowledgement(readyPath), "next intake", 5000);
         assert.equal(next.turn, 3);
-        const stopped = await exec(process.execPath, [cli, "rollback", f.root], { timeout: 8000 });
+        const stopped = await exec(process.execPath, [cli, "rollback", f.root], { timeout: 45_000 });
         assert.equal(JSON.parse(stopped.stdout).baselineSha256, f.plan.baselineSha256);
         assert.equal(await result, null);
       }

@@ -15,7 +15,6 @@ import { piReleaseDigest, validatePiCustody } from "./gomodel-pi-stage-mounts.mj
 const exec = promisify(execFile);
 const checkout = fileURLToPath(new URL("../", import.meta.url)).replace(/\/$/, "");
 const fixture = join(checkout, "test/fixtures");
-const specMaxBytes = 128 * 1024;
 const settingsMaxBytes = 1024 * 1024;
 const modelsMaxBytes = 1024 * 1024;
 const env = { PATH: "/usr/bin:/bin", LANG: "C.UTF-8" };
@@ -52,7 +51,7 @@ async function seedEnvironment({ stock, t3, node, seed, seedProject }) {
     const server = await startNativePiT3({ bin, base, cwd, env: {
       PATH: "/usr/bin:/bin", HOME: base, TMPDIR: base, LANG: "C.UTF-8",
       T3CODE_DISABLE_TELEMETRY: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-    } });
+    }, useDeadlines: false, sessionTtl: null });
     await server.stop();
     process.stdout.write(server.environmentId);
   `;
@@ -64,12 +63,12 @@ async function seedEnvironment({ stock, t3, node, seed, seedProject }) {
     "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
     "--proc", "/proc", "--dev", "/dev", "--chdir", seedProject,
     node, "--input-type=module", "-e", code, t3, seed, seedProject,
-  ], { env, timeout: 120_000 });
+  ], { env });
   requireInput(identifier(stdout));
   return stdout;
 }
 
-async function provisionProfiles({ stock, direct, directSelection, stagedModel, project, role, packageRoot, outputTokens }) {
+async function provisionProfiles({ stock, direct, directSelection, stagedModel, project, role, packageRoot }) {
   const stageSource = join(stock, "staged-extension.mjs");
   const observer = join(stock, "observer.mjs");
   const rollbackObserver = join(stock, "rollback-observer.mjs");
@@ -79,10 +78,18 @@ async function provisionProfiles({ stock, direct, directSelection, stagedModel, 
     .replace("process.env.PI_FIXTURE_PACKAGE", JSON.stringify(packageRoot))
     .replace("process.env.PI_FIXTURE_PENDING_BASE", '"http://127.0.0.1:1/pending/v1"')
     // The loopback URL would otherwise select Pi's generic OpenAI defaults.
-    // Keep the stock OpenCode Go wire schema while applying the approved cap.
-    // Leave room for the prompt and stock Pi's 4096-token context reserve.
-    .replace("contextWindow: 8192,", "contextWindow: 16384,")
-    .replace("maxTokens: 256,", `maxTokens: ${outputTokens}, compat: {
+    // Keep the stock OpenCode Go wire schema.
+    .replace("performance.now() + 12_000", "Infinity")
+    .replace("...options, maxTokens: Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens),", `...options,
+      async onPayload(payload, selectedModel) {
+        if (!Number.isFinite(options.maxTokens)) {
+          delete payload.max_tokens;
+          delete payload.max_completion_tokens;
+        }
+        return options.onPayload?.(payload, selectedModel);
+      },`)
+    .replace("contextWindow: 8192,", "contextWindow: Infinity,")
+    .replace("maxTokens: 256,", `maxTokens: Infinity, compat: {
         supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: true,
         maxTokensField: "max_tokens",
       },`);
@@ -122,7 +129,7 @@ async function provision(root, spec) {
     spec.directSelection?.instanceId === "pilot-pi" && model(spec.directSelection.model) &&
     !spec.directSelection.model.startsWith("gomodel/") &&
     Number.isInteger(spec.gatewayPort) && spec.gatewayPort >= 1024 && spec.gatewayPort <= 65535 &&
-    [spec.prompt, spec.directPrompt].every(value => typeof value === "string" && value.length > 0 && value.length <= 4096));
+    [spec.prompt, spec.directPrompt].every(value => typeof value === "string" && value.length > 0));
   const directAuth = { handle: spec.directAuthHandle, selection: spec.directSelection };
   requireInput(validPiDirectAuth(directAuth, spec.credential));
   stageWindow(spec.window, Date.now).check();
@@ -176,9 +183,9 @@ async function provision(root, spec) {
     await save(baseline, direct);
     await save(configuration, { gatewayPort: spec.gatewayPort, prompt: spec.prompt, directPrompt: spec.directPrompt,
       directSelection: spec.directSelection });
-    const budget = { turns: 1, bypass: 1, restore: 1, uploadBytes: 131072, outputTokens: 4096, totalTokens: 262144 };
+    const budget = { turns: 1, bypass: 1, restore: 1 };
     await provisionProfiles({ stock, direct: spec.directProfile, directSelection: spec.directSelection, stagedModel: spec.model,
-      project: spec.project, role: spec.role, packageRoot, outputTokens: budget.outputTokens });
+      project: spec.project, role: spec.role, packageRoot });
     const environment = await seedEnvironment({ stock, t3: artifacts.t3, node: artifacts.node, seed, seedProject });
     await rm(seedProject, { recursive: true });
     const plan = {
@@ -214,7 +221,7 @@ async function provision(root, spec) {
 try {
   const [root, spec, ...extra] = process.argv.slice(2);
   requireInput(root && spec && !extra.length && isAbsolute(spec));
-  console.log(JSON.stringify(await provision(root, await readPrivateJson(spec, specMaxBytes))));
+  console.log(JSON.stringify(await provision(root, await readPrivateJson(spec))));
 } catch {
   console.log(JSON.stringify({ event: "pi-provision", result: "refused" }));
   process.exitCode = 1;

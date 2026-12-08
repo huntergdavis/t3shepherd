@@ -62,15 +62,15 @@ test("ordinary Pi re-arms the serial bridge only after smoke and charges both jo
   assert.equal(forwards, 2);
   assert.equal(accounting.tokens, 20);
   assert.equal(accounting.available(), false);
-  assert.throws(() => accounting.reserve(20, 8), /budget/);
+  assert.throws(() => accounting.reserve(20, 8), /approved turn scope/);
 });
 
-test("ordinary Pi reserves cumulative budget before forwarding and never joins stale or duplicate rows", () => {
+test("ordinary Pi joins usage above old ceilings and refuses stale or duplicate rows", () => {
   const accounting = createPiTurnAccounting({ ...plan, ordinaryWork: { maxAttempts: 3, totalTokens: 60 } });
   accounting.reserve(20, 6);
-  const first = evidence(1);
+  const first = evidence(1, [80_000, 70_000, 150_000]);
   accounting.join([first.row], first.wire);
-  assert.throws(() => accounting.reserve(45, 8), /budget/);
+  assert.equal(accounting.tokens, 150_000);
   assert.equal(accounting.attempts, 1);
   accounting.reserve(20, 8);
   assert.throws(() => accounting.join([first.row], first.wire), /row count/);
@@ -80,7 +80,7 @@ test("ordinary Pi reserves cumulative budget before forwarding and never joins s
   const second = evidence(2);
   assert.throws(() => accounting.join([{ ...first.row, scope: "/foreign" }, second.row], second.wire), /rows changed/);
   assert.equal(accounting.available(), false);
-  assert.throws(() => accounting.reserve(10, 5), /budget/);
+  assert.throws(() => accounting.reserve(10, 5), /approved turn scope/);
 });
 
 

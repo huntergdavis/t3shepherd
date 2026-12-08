@@ -300,6 +300,134 @@ with socket.socket(socket.AF_UNIX) as peer:
   }
 });
 
+test("explicit stop reaps the production worker while startup is waiting for ready", { skip: !binary }, async t => {
+  const runtime = new URL("../scripts/gomodel-qualification-runtime.mjs", import.meta.url).href;
+  const launcher = new URL("../scripts/gomodel-model-tier-once.mjs", import.meta.url).href;
+  const production = new URL("../scripts/gomodel-production.mjs", import.meta.url).href;
+  for (const via of ["disarm", "SIGTERM"]) {
+    await t.test(via, { timeout: 30_000 }, async t => {
+      const dir = await scratch(t);
+      const state = await mkdtemp(join(tmpdir(), "once-"));
+      t.after(() => rm(state, { recursive: true, force: true }));
+      const readyMarker = join(dir, "waiting");
+      const callerIngressFile = join(dir, "ingress");
+      const plan = join(dir, "plan");
+      await writeFile(callerIngressFile, "synthetic-startup-stop-ingress\n", { mode: 0o600 });
+      await writeFile(plan, JSON.stringify({
+        state, credentialDirectory: dir, callerIngressFile,
+        assignmentId: "synthetic-startup-stop", expiresAt: Date.now() + 60_000,
+      }), { mode: 0o600 });
+
+      // Use the real host startup and cleanup path with a detached synthetic
+      // worker that consumes its input and deliberately never sends ready.
+      const stalledWorker = `
+        const { writeFileSync } = require("node:fs");
+        process.once("disconnect", () => process.exit(0));
+        process.stdin.once("end", () => writeFileSync(${JSON.stringify(readyMarker)}, String(process.pid)));
+        process.stdin.resume();
+        setInterval(() => {}, 1000);
+      `;
+      const runtimeOverride = `
+        export * from ${JSON.stringify(runtime)};
+        import { spawn } from "node:child_process";
+        export function startQualification() {
+          return spawn(process.execPath, ["-e", ${JSON.stringify(stalledWorker)}],
+            { detached: true, stdio: ["pipe", "ignore", "ignore", "ipc"] });
+        }
+      `;
+      const loader = `
+        export async function resolve(specifier, context, next) {
+          if (specifier === "./gomodel-qualification-runtime.mjs" && context.parentURL === ${JSON.stringify(production)}) {
+            return { url: ${JSON.stringify("data:text/javascript," + encodeURIComponent(runtimeOverride))}, shortCircuit: true };
+          }
+          return next(specifier, context);
+        }
+      `;
+      const preload = 'import { register } from "node:module"; register(' +
+        JSON.stringify("data:text/javascript," + encodeURIComponent(loader)) + ");";
+      const launch = spawn(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(preload),
+        "--input-type=module", "-e", `
+          import { runModelTierOnce } from ${JSON.stringify(launcher)};
+          import { startProduction } from ${JSON.stringify(production)};
+          await runModelTierOnce(["--apply", process.argv[1]], {
+            start: config => startProduction({ ...config, binary: process.argv[2] }),
+            loadCredentials: async () => ({ master: "synthetic-master", project: "t3shepherd" }),
+            makeUpstream: () => () => { throw new Error("Unexpected upstream request"); },
+          });
+        `, plan, binary], { stdio: ["ignore", "pipe", "inherit"] });
+      const exited = once(launch, "exit");
+      t.signal.addEventListener("abort", () => launch.kill("SIGKILL"), { once: true });
+      const stdout = readFixtureJson(launch.stdout);
+      void stdout.catch(() => {});
+      try {
+        let pid;
+        while (!pid) {
+          assert.equal(launch.exitCode, null);
+          pid = Number(await readFile(readyMarker, "utf8").catch(error => {
+            if (error.code !== "ENOENT") throw error;
+          }));
+          if (!pid) await delay(20);
+        }
+        const stopped = { status: "stopped", teardown: "confirmed" };
+        if (via === "SIGTERM") launch.kill("SIGTERM");
+        else await runModelTierOnce(["--disarm", state], { report: receipt => assert.deepEqual(receipt, stopped) });
+        assert.deepEqual(await stdout, stopped);
+        assert.deepEqual(await exited, [0, null]);
+        assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+      } finally {
+        if (launch.exitCode === null && launch.signalCode === null) launch.kill("SIGTERM");
+        await exited;
+      }
+    });
+  }
+});
+
+test("a claimed one-shot can complete after assignment expiry and still requires explicit disarm", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 120_000 });
+  const state = await mkdtemp(join(tmpdir(), "once-claimed-"));
+  t.after(() => rm(state, { recursive: true, force: true }));
+  const privateInput = await scratch(t);
+  const callerToken = "synthetic-claimed-assignment-ingress";
+  const callerIngressFile = join(privateInput, "ingress");
+  const plan = join(privateInput, "plan");
+  const assignmentId = "fixture-claimed-assignment";
+  const expiresAt = Date.now() + 60_000;
+  await writeFile(callerIngressFile, callerToken + "\n", { mode: 0o600 });
+  await writeFile(plan, JSON.stringify({ state, credentialDirectory: privateInput, callerIngressFile, assignmentId, expiresAt }),
+    { mode: 0o600 });
+  const ready = Promise.withResolvers();
+  const complete = Promise.withResolvers();
+  let stopped = false;
+  const launcher = runModelTierOnce(["--apply", plan], {
+    loadCredentials: async () => ({}),
+    makeUpstream: () => () => assert.fail("Unexpected upstream request"),
+    async start({ modelTierArm }) {
+      assert.deepEqual(modelTierArm, { callerToken, assignmentId, expiresAt });
+      return { port: 1, exited: new Promise(() => {}), async stop() { stopped = true; return true; } };
+    },
+    report(record) { if (record.status === "ready") ready.resolve(); },
+  });
+  await Promise.race([ready.promise, launcher.then(() => assert.fail("Stopped before ready"))]);
+  try {
+    // The synthetic backend has claimed the bound assignment before its expiry.
+    assert.ok(Date.now() < expiresAt);
+    const claimedRun = complete.promise.then(() => {
+      assert.equal(stopped, false);
+      return "completed";
+    });
+    t.mock.timers.tick(60_001);
+    await new Promise(setImmediate);
+    assert.ok(Date.now() > expiresAt);
+    complete.resolve();
+    assert.equal(await claimedRun, "completed");
+    assert.equal(stopped, false);
+  } finally {
+    await runModelTierOnce(["--disarm", state], { report() {} });
+    await launcher;
+  }
+  assert.equal(stopped, true);
+});
+
 test("systemd credential group-class bit permits only the named service reader", async t => {
   const dir = await scratch(t);
   const path = join(dir, "credential");

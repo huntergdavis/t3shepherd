@@ -18,7 +18,6 @@ if (pi && process.argv[1] === pi) {
     const dir = await open(directory, "r");
     try {
       const socket = connect("/proc/self/fd/" + dir.fd + "/" + name);
-      socket.setTimeout(1500, () => socket.destroy(new Error()));
       socket.end(nonce);
       const chunks = [];
       let total = 0;

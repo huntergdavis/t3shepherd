@@ -34,13 +34,12 @@ async function readyRoute(profile, scope, signal, sessionId) {
     await publishPilotPiJson(join(profile, "route-session.json"), { request, sessionId });
   }
   await publishPilotPiJson(join(profile, "waiting.json"), request);
-  const deadline = performance.now() + 12_000;
-  while (performance.now() < deadline) {
+  while (true) {
     signal?.throwIfAborted();
     const ready = await readFile(join(profile, "ready.json"), "utf8").then(JSON.parse, error => {
       if (error.code !== "ENOENT") throw error;
     });
-    if (samePilotPiRequest(ready, request) && performance.now() < deadline &&
+    if (samePilotPiRequest(ready, request) &&
         runningRun(stateDbPath, threadId) === runId) {
       const url = new URL(ready.baseUrl);
       if (url.protocol !== "http:" || url.hostname !== "127.0.0.1" || !url.port ||
@@ -50,7 +49,6 @@ async function readyRoute(profile, scope, signal, sessionId) {
     }
     await delay(40, undefined, { signal });
   }
-  throw new Error(routeError);
 }
 
 export default async function registerPilotPiLane(pi) {
@@ -63,8 +61,8 @@ export default async function registerPilotPiLane(pi) {
     api: "openai-completions", apiKey: "$" + tokenName, baseUrl: "http://127.0.0.1:1",
     models: [{
       id: VIRTUAL_MODELS.worker, name: VIRTUAL_MODELS.worker, type: "chat", input: ["text"],
-      contextWindow: scope.accountingSession === true ? 16384 : 8192,
-      maxTokens: scope.outputTokens ?? 256,
+      contextWindow: Infinity,
+      maxTokens: Infinity,
       ...(scope.accountingSession === true && { compat: {
         supportsStore: false, supportsDeveloperRole: false, supportsStrictMode: true, maxTokensField: "max_tokens",
       } }),
@@ -80,7 +78,15 @@ export default async function registerPilotPiLane(pi) {
           const { url, request } = await readyRoute(profile, scope, options.signal, options.sessionId);
           const stream = openAICompletionsApi().streamSimple({ ...model, baseUrl: url }, context, {
             ...options, apiKey: pilotPiRequestBearer(secret, request),
-            maxTokens: Math.min(options.maxTokens ?? model.maxTokens, model.maxTokens),
+            async onPayload(payload, selectedModel) {
+              // Pi's simple API derives a token field from model metadata.
+              // Leave the field absent unless a caller supplied a finite value.
+              if (!Number.isFinite(options.maxTokens)) {
+                delete payload.max_tokens;
+                delete payload.max_completion_tokens;
+              }
+              return options.onPayload?.(payload, selectedModel);
+            },
           });
           for await (const event of stream) result.push(event);
         } catch {

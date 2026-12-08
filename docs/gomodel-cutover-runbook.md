@@ -717,19 +717,15 @@ version 1, exact host and numeric UID, and private mode 0600:
   value stays in the private per-run child launch file and never appears
   in T3 settings.
 - Set `gatewayPort` to a reserved, unused unprivileged loopback port. Pin
-  `notBefore`, `deadline`, the single non-sensitive `prompt`, and
-  `budget: {uploadBytes, outputTokens, totalTokens}`. The command refuses
-  egress outside the accepted window and budgets. The accounting locator
-  is `ROOT/run/gateway/usage.sqlite`. The single gateway key allows
+  `notBefore`, `deadline`, and the non-sensitive `prompt`. The approval
+  window applies before enrollment. The accounting locator is
+  `ROOT/run/gateway/usage.sqlite`. The single gateway key allows
   `shepherd/worker` mapped to `opencode-go/deepseek-v4.1-flash`, with
   admin and passthrough disabled.
-- Optional `ordinaryWork: {maxAttempts, totalTokens}` caps the entire
-  window including the smoke. `maxAttempts` allows 2–16 attempts. The
-  cumulative token ceiling must exceed the output cap and cannot exceed
-  `maxAttempts * budget.totalTokens`. The supervisor reserves upload
-  bytes plus the requested output cap before forwarding, then charges
-  joined actual tokens. One admitted stream can run at a time, with zero
-  retries. A refused or unaccounted turn does not reopen admission.
+- Optional `ordinaryWork: {maxAttempts}` authorizes that many attempts,
+  including the first turn. The supervisor reserves one admitted stream
+  at a time and requires the usage join before opening the next turn.
+  It does not retry. A refused or unaccounted turn closes admission.
 
 From the exact reviewed checkout, run the read-only plan command first:
 
@@ -757,10 +753,17 @@ default for that scope. To choose direct before spawn, run
 `T3SHEPHERD_BYPASS_GOMODEL=1 /usr/bin/node scripts/gomodel-pi-operator.mjs apply ROOT`
 with a fresh approved root. The supervisor starts stock T3 with the saved
 settings, profile and thread model, writes `run/bypassed.json`, and waits for
-rollback or expiry. It dispatches no smoke or ordinary work and opens no
+rollback or explicit cancellation. It dispatches no smoke or ordinary work and opens no
 GoModel ingress or provider credential. For an already claimed routed root,
 use `rollback ROOT`; keep that root and its receipts. Stock T3 has no
 instance-level interpretation of this environment flag on its own.
+
+Ordinary rollback sends SIGTERM to the owned GoModel child and waits for
+verified exit. If the gateway ignores SIGTERM, explicitly run
+`rollback ROOT --force` from another shell. The supervisor signals only
+that same child and verifies its exit before restoring the saved settings.
+A forced gateway exit appears in `run/restored.json` as
+`gatewayExit: "verified-unclean"` and `gatewayForced: true`.
 
 Run apply under operator supervision. The second command runs separately
 and addresses only the supervisor owning this root. It requests rollback
@@ -769,7 +772,7 @@ uses the original private ownership record even if the launch artifacts
 have drifted. Restore still checks the saved direct artifacts, stopped
 configuration and owned shutdown. If a gateway crash is confirmed by
 the owned subprocess exit, the supervisor can safely restore settings
-and records the unclean gateway exit separately. Expiry, cancellation or a failed check
+and records the unclean gateway exit separately. Cancellation or a failed check
 also fences the binding. The supervisor stops its owned child and
 gateway, resets the scoped thread selection, verifies the original
 candidate settings before restoring the exact saved bytes, and verifies
@@ -781,7 +784,7 @@ ID, attribution, mapped model and token totals. Prior rows must stay
 intact before the supervisor rearms admission.
 
 When `run/ordinary-ready.json` appears, submit one private mode-0600
-JSON request file with `{"text":"..."}` (up to 2,048 UTF-8 bytes).
+JSON request file with `{"text":"..."}`.
 The supervisor accepts one submission per published turn and dispatches
 only on the approved lane. The command reports that the turn was queued
 and gives the path to its `run/accounting-N.json` receipt. Wait for that
@@ -791,8 +794,8 @@ receipt and the next ready marker before submitting more work.
 /usr/bin/node scripts/gomodel-pi-operator.mjs turn ROOT REQUEST_JSON
 ```
 
-A mismatch or timeout closes admission and runs the existing scoped
-rollback. Exhaustion closes further intake for the window. The rollback
+A mismatch closes admission and runs the existing scoped rollback. The
+approved attempt count closes further intake when reached. The rollback
 command still addresses the original claim and can fence work during
 intake or an active turn.
 
@@ -801,7 +804,7 @@ intake or an active turn.
 Use a fresh private root and exact plan for the isolated
 `t3shepherd/vp-pi-persistent` lane. Set `durableEnrollment: true` and omit
 `notBefore`, `deadline`, `prompt` and `ordinaryWork`. Pin the same direct
-baseline, artifacts, per-turn budget, exact environment/thread IDs and
+baseline, artifacts, exact environment/thread IDs and
 dedicated port as for bounded apply. The distinct approval purpose is
 `pi-durable-enrollment`, with the exact plan digest and immutable owner
 decision. A spent or bounded approval cannot enroll the lane.
@@ -829,6 +832,12 @@ after a supervisor crash. Preserve the claim and resolve any unverified
 shutdown before starting anything in that private base. Explicit bypass at
 initial apply uses the saved direct launch and dispatches no work. Shared
 T3, other provider instances and Antigravity remain outside this operation.
+
+The provider supplies its token limits. The stock GoModel binary still
+enforces its global body limit and HTTP server deadlines. The application
+does not add request-size or token limits to the Pi route. Stop or rollback
+cancels active work and waits for owned process exit and stopped-state
+verification before restoring settings.
 
 ### Private Claude operator command
 

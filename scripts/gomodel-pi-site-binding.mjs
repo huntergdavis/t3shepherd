@@ -14,12 +14,9 @@ function bearerMatches(value, expected) {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-async function readBody(req, limit) {
-  let bytes = 0;
+async function readBody(req) {
   const chunks = [];
   for await (const chunk of req) {
-    bytes += chunk.length;
-    if (bytes > limit) throw refuse();
     chunks.push(chunk);
   }
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
@@ -27,9 +24,7 @@ async function readBody(req, limit) {
 
 export async function openPiGatewayBridge({ plan, signal, forward }) {
   const { mappedModel } = plan.lane;
-  const limit = plan.budget.uploadBytes;
-  if (typeof forward !== "function" || typeof mappedModel !== "string" ||
-      !Number.isSafeInteger(limit) || limit < 1 || limit > 1024 * 1024) throw refuse();
+  if (typeof forward !== "function" || typeof mappedModel !== "string") throw refuse();
   signal.throwIfAborted();
   const key = randomBytes(32).toString("hex");
   const expected = Buffer.from("Bearer " + key);
@@ -37,7 +32,7 @@ export async function openPiGatewayBridge({ plan, signal, forward }) {
   const alive = AbortSignal.any([lifetime.signal, signal]);
   let accepted = false, streamed = false, generation = 0, requests = 0, closing;
 
-  const server = createServer({ headersTimeout: 5000, requestTimeout: 10_000 }, (req, res) => {
+  const server = createServer({ headersTimeout: 0, requestTimeout: 0 }, (req, res) => {
     requests++;
     const turn = generation;
     if (req.method !== "POST" || req.url !== chat) return res.writeHead(404).end();
@@ -48,9 +43,9 @@ export async function openPiGatewayBridge({ plan, signal, forward }) {
         req.headers["content-type"].split(";", 1)[0] !== "application/json") return res.writeHead(415).end();
     const client = new AbortController();
     res.once("close", () => { if (!res.writableFinished) client.abort(); });
-    const requestSignal = AbortSignal.any([alive, client.signal, AbortSignal.timeout(75_000)]);
+    const requestSignal = AbortSignal.any([alive, client.signal]);
     void (async () => {
-      const body = await readBody(req, limit);
+      const body = await readBody(req);
       requestSignal.throwIfAborted();
       const parsed = JSON.parse(body);
       if (turn !== generation || accepted || parsed?.model !== mappedModel || parsed.stream !== true) {

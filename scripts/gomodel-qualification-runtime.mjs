@@ -59,7 +59,7 @@ function groupMissing(id) {
 }
 
 async function waitForExit(child, ms) {
-  const deadline = performance.now() + ms;
+  const deadline = ms === null ? Infinity : performance.now() + ms;
   do {
     if ((child.exitCode !== null || child.signalCode !== null) && groupMissing(child.pid)) return true;
     if (performance.now() >= deadline) return false;
