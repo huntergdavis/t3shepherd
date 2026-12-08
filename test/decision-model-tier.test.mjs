@@ -227,7 +227,9 @@ test("positional CLI keeps the docs tier and returns the roster fixture's model"
 
 test("positional advice warns and supplies no model when the roster is unavailable", async t => {
   const { tierTablePath } = localAdvisor(t, null);
-  const recommend = createModelTierRouter(undefined, { tierTablePath });
+  const recommend = createModelTierRouter(undefined, { tierTablePath,
+    readPacing: () => assert.fail("Missing policy must not invoke provider pacing"),
+  });
   assert.deepEqual(await recommend(["docs/guide.md"]), {
     workflow: "model_tier", ...standard, provider: null, model: null,
     needs_strong_reviewer: false, source: "rule", confidence: 1, reason: null, ruleId: "single-doc",
