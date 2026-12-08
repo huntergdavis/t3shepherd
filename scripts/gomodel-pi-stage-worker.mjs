@@ -31,12 +31,12 @@ async function dispatch(op, input) {
     async admit(body, observe, signal) {
       if (observing || signal.aborted) return false;
       observing = observe;
-      try { return await peer.call("admit", new TextDecoder("utf-8", { fatal: true }).decode(body), 60_000, signal) === true; }
+      try { return await peer.call("admit", new TextDecoder("utf-8", { fatal: true }).decode(body), null, signal) === true; }
       finally { observing = undefined; }
     },
     closeAdmission: () => peer.call("seal", null),
     async openDirectAuth(phase) {
-      const env = await peer.call("open-direct-auth", phase, 5000, lifetime.signal);
+      const env = await peer.call("open-direct-auth", phase, null, lifetime.signal);
       if (typeof env?.NODE_OPTIONS !== "string" || typeof env.T3SHEPHERD_PI_DIRECT_AUTH !== "string") throw refuse();
       return { env: { NODE_OPTIONS: env.NODE_OPTIONS, T3SHEPHERD_PI_DIRECT_AUTH: env.T3SHEPHERD_PI_DIRECT_AUTH },
         async close() {
@@ -46,13 +46,13 @@ async function dispatch(op, input) {
     reportSubstage,
     reportDirectMarker: (phase, observed) => peer.call("direct-marker", { phase, observed }),
     forward: (body, signal) => peer.stream("pi-chat-completions", { body },
-      AbortSignal.any([signal, lifetime.signal]), { openTimeoutMs: 30_000, pullTimeoutMs: 20_000 }),
+      AbortSignal.any([signal, lifetime.signal]), { openTimeoutMs: null, pullTimeoutMs: null }),
   });
   return runtime.exercise();
 }
 
 if (!process.connected || Object.keys(networkInterfaces()).join() !== "lo" ||
     JSON.parse(execFileSync("/usr/bin/ip", ["-j", "link", "show"], { timeout: 2000 })).map(row => row.ifname).join() !== "lo") throw refuse();
-const peer = createQualificationPeer(process, dispatch, false);
+const peer = createQualificationPeer(process, dispatch, false, null);
 process.once("disconnect", () => { void close().catch(() => { process.exitCode = 1; }); });
 process.send({ type: "pi-worker-ready", proof: await processIdentity(process.pid) });

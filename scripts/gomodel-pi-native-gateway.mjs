@@ -7,25 +7,22 @@ import { createConnection, createServer } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createPiStreamObservation } from "../lib/gomodel-pi-stream-observation.mjs";
+import { openLoopback, readFixtureJson } from "./gomodel-qualification-runtime.mjs";
 import { until } from "./gomodel-pi-native-t3.mjs";
 
 const chat = "/v1/chat/completions";
 const refuse = reason => Object.assign(new Error("pi_native_gateway_refused"), { reason });
 const random = () => randomBytes(32).toString("hex");
 
-const maxFrameBytes = 128 * 1024;
-const maxStreamBytes = 8 * 1024 * 1024;
-
 // Observe the wire without retaining completed frames or altering forwarding.
 export function observePiGatewaySse() {
-  const frame = Buffer.alloc(maxFrameBytes);
   const decode = new TextDecoder("utf-8", { fatal: true });
-  let used = 0, lineStart = 0, total = 0, completionId, tokens;
+  let buffered = "", completionId, tokens;
   let text = false, doneFrames = 0;
   const stream = createPiStreamObservation();
 
-  function observeFrame() {
-    const data = decode.decode(frame.subarray(0, used)).split(/\r?\n/)
+  function observeFrame(frame) {
+    const data = frame.split(/\r?\n/)
       .filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n").trimEnd();
     if (!data) return;
     if (doneFrames) throw refuse("data-after-done");
@@ -47,22 +44,18 @@ export function observePiGatewaySse() {
   return {
     progress: stream.snapshot,
     write(chunk) {
-      total += chunk.length;
-      if (total > maxStreamBytes) throw refuse("stream-limit");
-      for (const byte of chunk) {
-        if (used === frame.length) throw refuse("frame-limit");
-        frame[used++] = byte;
-        if (byte !== 10) continue;
-        const lineLength = used - lineStart - (used >= 2 && frame[used - 2] === 13 ? 2 : 1);
-        if (lineLength === 0) {
-          observeFrame();
-          used = 0;
-        }
-        lineStart = used;
+      const delimiter = /\r?\n\r?\n/g;
+      delimiter.lastIndex = Math.max(0, buffered.length - 3);
+      buffered += decode.decode(chunk, { stream: true });
+      let consumed = 0;
+      for (const match of buffered.matchAll(delimiter)) {
+        observeFrame(buffered.slice(consumed, match.index));
+        consumed = match.index + match[0].length;
       }
+      buffered = buffered.slice(consumed);
     },
     finish() {
-      if (used) throw refuse("partial-frame");
+      if (buffered || decode.decode()) throw refuse("partial-frame");
       if (doneFrames !== 1) throw refuse("missing-done");
       if (!completionId) throw refuse("completion-id");
       if (!text) throw refuse("missing-text");
@@ -104,7 +97,7 @@ export function watchPiGatewayResponse(response) {
   return captured;
 }
 
-export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) {
+export async function startNativePiGateway({ plan, bridge, work, gatewayPort, signal }) {
   const dir = join(work, "gateway");
   await mkdir(dir, { mode: 0o700 });
   const probe = createServer().listen(0, "127.0.0.1");
@@ -116,7 +109,7 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
   const master = random();
   const { lane } = plan;
   await writeFile(join(dir, "config.yaml"), JSON.stringify({
-    server: { port: String(port), auth_verify_enabled: true, master_key: master,
+    server: { port: String(port), stream_stall_timeout: 0, auth_verify_enabled: true, master_key: master,
       user_path_header: "X-GoModel-User-Path", realtime_enabled: false, enable_passthrough_routes: false },
     offline: true,
     resilience: { retry: { max_retries: 0 }, circuit_breaker: { enabled: false } },
@@ -131,7 +124,9 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
   const child = spawn(plan.artifacts.gateway, [], { cwd: dir, stdio: "ignore",
     env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, GOMODEL_OFFLINE: "true" } });
   const exited = once(child, "close");
-  void exited.catch(() => {});
+  const childExit = new AbortController();
+  void exited.then(() => childExit.abort(), error => childExit.abort(error));
+  const starting = signal ? AbortSignal.any([signal, childExit.signal]) : childExit.signal;
   const sockets = new Set();
   let packets = 0;
   const proxy = createServer(socket => {
@@ -163,38 +158,31 @@ export async function startNativePiGateway({ plan, bridge, work, gatewayPort }) 
         for (const socket of sockets) socket.destroy();
         await closed;
       }
-      const forced = setTimeout(() => child.kill("SIGKILL"), 5000);
-      let deadline;
-      try {
-        const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
-        const [code, signal] = await Promise.race([exited, new Promise((_, reject) => {
-          deadline = setTimeout(() => reject(refuse("unverified-exit")), 7000);
-        })]);
-        // A close event from this ChildProcess proves exit even after a crash.
-        if (!(Number.isInteger(code) && signal === null) &&
-            !(code === null && typeof signal === "string")) throw refuse("unverified-exit");
-        return { clean: signalled && code === 0 && signal === null };
-      } finally { clearTimeout(forced); clearTimeout(deadline); }
+      const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
+      const [code, exitSignal] = await exited;
+      if (!(Number.isInteger(code) && exitSignal === null) &&
+          !(code === null && typeof exitSignal === "string")) throw refuse("unverified-exit");
+      return { clean: signalled && code === 0 && exitSignal === null };
     })();
   }
   async function stop() {
     if (!(await shutdown()).clean) throw refuse("unclean-exit");
   }
-  const request = (path, body) => fetch("http://127.0.0.1:" + port + path, {
+  const request = (path, body) => openLoopback("http://127.0.0.1:" + port + path, {
     method: body ? "POST" : "GET", headers: { authorization: "Bearer " + master, "content-type": "application/json" },
-    ...(body && { body: JSON.stringify(body) }), signal: AbortSignal.timeout(4000),
+    body, signal: starting, idleMs: 0,
   });
   try {
     await until(async () => {
       if (child.exitCode !== null || child.signalCode !== null) throw refuse();
       const response = await request("/v1/auth/verify").catch(() => undefined);
-      return response?.ok && (await response.json()).method === "master_key";
-    }, "GoModel startup");
+      return response?.statusCode === 200 && (await readFixtureJson(response)).method === "master_key";
+    }, "GoModel startup", null, starting);
     const response = await request("/admin/auth-keys", {
       name: "pi-stage", allowed_models: [lane.model], passthrough_access: false, dashboard_access: false,
     });
-    const receipt = await response.json();
-    if (response.status !== 201 || receipt.allowed_models?.length !== 1 ||
+    const receipt = await readFixtureJson(response);
+    if (response.statusCode !== 201 || receipt.allowed_models?.length !== 1 ||
         receipt.allowed_models[0] !== lane.model || receipt.passthrough_access || receipt.dashboard_access ||
         receipt.user_path || typeof receipt.value !== "string") throw refuse();
     proxy.listen(gatewayPort, "127.0.0.1");

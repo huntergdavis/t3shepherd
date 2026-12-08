@@ -68,7 +68,6 @@ export async function openPiDirectAuth(plan, credential, phase) {
     sockets.add(socket);
     socket.on("error", () => socket.destroy());
     socket.on("close", () => sockets.delete(socket));
-    socket.setTimeout(1500, () => socket.destroy());
     let bytes = Buffer.alloc(0);
     socket.on("data", chunk => {
       if (bytes.length + chunk.length > expected.length) return socket.destroy();

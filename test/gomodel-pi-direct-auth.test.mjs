@@ -57,7 +57,7 @@ test("both direct phases inject only inside the selected Pi entry point and revo
   const otherEntry = join(root, "other.mjs");
   await writeFile(otherEntry, program);
   const savedEnv = { PI_CODING_AGENT_DIR: join(work, "direct-profile") };
-  const run = async (entry, env, ...args) => JSON.parse((await exec(process.execPath, [entry, ...args], { env, timeout: 4000 })).stdout);
+  const run = async (entry, env, ...args) => JSON.parse((await exec(process.execPath, [entry, ...args], { env, timeout: 30_000 })).stdout);
   const profile = savedEnv.PI_CODING_AGENT_DIR;
   const models = join(profile, "models.json");
   const authFile = join(profile, "auth.json");

@@ -19,18 +19,16 @@ test("Pi gateway observer joins UTF-8, CRLF, JSON and terminal markers across ch
   }
 });
 
-test("Pi gateway observer handles a long stream with bounded incomplete-frame state", () => {
+test("Pi gateway observer handles a large frame and stream above the former ceilings", () => {
   const observer = observePiGatewaySse();
   const chunk = Buffer.from(data({ id: "completion", choices: [{ delta: { content: "x".repeat(4000) } }] }));
-  for (let i = 0; i < 1500; i++) {
+  for (let i = 0; i < 2200; i++) {
     observer.write(chunk.subarray(0, 19));
     observer.write(chunk.subarray(19));
   }
+  observer.write(Buffer.from(data({ id: "completion", choices: [{ delta: { content: "x".repeat(128 * 1024 + 1) } }] })));
   observer.write(Buffer.from(usage + done));
   assert.deepEqual(observer.finish(), receipt);
-
-  const oversized = observePiGatewaySse();
-  assert.throws(() => oversized.write(Buffer.alloc(128 * 1024 + 1, 120)), /pi_native_gateway_refused/);
 });
 
 test("Pi gateway observer refuses truncated, mixed-ID or duplicate completion evidence", () => {

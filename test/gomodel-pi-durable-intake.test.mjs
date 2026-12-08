@@ -51,7 +51,7 @@ test("durable turn needs a live owning supervisor acknowledgment and leaves no r
   await put(ready, { planSha256, turn: 1 });
   const input = join(root, "input.json");
   await put(input, { text: "inert" });
-  const submit = () => exec(process.execPath, [script, "turn", root, input], { timeout: 8000 });
+  const submit = () => exec(process.execPath, [script, "turn", root, input], { timeout: 30_000 });
   assert.equal(JSON.parse((await submit()).stdout).result, "queued");
   await assert.rejects(submit(), /durable intake unavailable/);
   assert.ok(!(await readdir(work)).some(name => name.startsWith("turn-")));

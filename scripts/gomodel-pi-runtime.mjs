@@ -42,16 +42,16 @@ export function createPiRuntime(bytes, { mounts, openUpstream, directCredential 
           await openingDirect?.catch(() => {});
           await directAuth?.close();
           await gate?.close();
-          acknowledged = peer && await peer.call("close", null, 16_000) === true;
+          acknowledged = peer && await peer.call("close", null, null) === true;
         } finally {
-          const forced = await stopQualification(child);
+          const forced = await stopQualification(child, { graceMs: null });
           if (forced || child.exitCode !== 0) acknowledged = false;
         }
         return acknowledged;
       })();
     }
     try {
-      const ready = once(child, "message", { signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]) });
+      const ready = once(child, "message", { signal: signal });
       const exited = once(child, "close").then(() => { throw refuse(); });
       void exited.catch(() => {});
       void ready.catch(() => {});
@@ -93,24 +93,24 @@ export function createPiRuntime(bytes, { mounts, openUpstream, directCredential 
           await gate.close();
           return true;
         }
-        if (op !== "admit" || !open || pending || !exerciseStarted || typeof body !== "string" || Buffer.byteLength(body) > plan.budget.uploadBytes) throw refuse();
+        if (op !== "admit" || !open || pending || !exerciseStarted || typeof body !== "string") throw refuse();
         pending = true;
         try {
           return await admit(Buffer.from(body), async () => {
-            const observed = await peer.call("observe", null, 12_000, signal);
+            const observed = await peer.call("observe", null, null, signal);
             const { t3, node, gateway, pi } = observed.processes;
             const mapped = await descendantProcesses(launcher, proof, { t3, node, gateway });
             return { ...observed, processes: { t3: mapped.t3.pid, node: mapped.node.pid, gateway: mapped.gateway.pid, pi } };
           }, signal, { workerPid: worker.pid, grant: (wire, permit) => gate.grant(wire.toString("utf8"), permit) });
         } finally { pending = false; }
-      }, gate.forward, 20_000);
+      }, gate.forward, null);
 
       return {
         async exercise() {
           if (exerciseStarted) throw refuse();
           exerciseStarted = true;
           const observed = await Promise.race([
-            peer.call("exercise", { plan, binding: bytes.toString("base64") }, 900_000, signal), exited,
+            peer.call("exercise", { plan, binding: bytes.toString("base64") }, null, signal), exited,
           ]);
           const evidence = gate.evidence();
           if (!evidence.completed || evidence.attempts !== 1 || observed?.wire?.upstreamAttempts !== evidence.attempts) throw refuse();

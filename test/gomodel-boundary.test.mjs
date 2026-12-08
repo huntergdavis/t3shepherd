@@ -76,18 +76,19 @@ async function fixture(t, overrides = {}) {
 
 test("inference sends only the trusted scope and declared non-streaming model", async t => {
   const { calls, call } = await fixture(t);
-  const response = await call("/v1/chat/completions", inferenceToken, { method: "POST", headers: spoof, body: chat });
+  const body = { ...chat, messages: [{ role: "user", content: "a".repeat(65_537) }] };
+  const response = await call("/v1/chat/completions", inferenceToken, { method: "POST", headers: spoof, body });
   assert.deepEqual(response, { status: 200, body: { choices: [] } });
   assert.deepEqual(calls, [{ infer: {
     headers: {
       "X-GoModel-User-Path": scope + "/roles/worker",
       "X-GoModel-Labels": "project:fixture-alpha,role:worker,provider:openai,vmodel:shepherd/worker",
     },
-    body: chat,
+    body,
   } }]);
 });
 
-test("inference rejects caller model, tag metadata, unsupported shapes and large requests", async t => {
+test("inference rejects caller model, tag metadata and unsupported shapes", async t => {
   const { calls, call } = await fixture(t);
   for (const body of [
     { ...chat, model: "openai/other-model" },
@@ -95,7 +96,6 @@ test("inference rejects caller model, tag metadata, unsupported shapes and large
     { ...chat, messages: [{ ...chat.messages[0], name: "spoofed-actor" }] },
     { ...chat, stream: "true" },
     { ...chat, messages: [{ role: "tool", content: "fixture" }] },
-    { ...chat, messages: [{ role: "user", content: "a".repeat(65_536) }] },
   ]) {
     assert.equal((await call("/v1/chat/completions", inferenceToken, { method: "POST", body })).status, 400);
   }

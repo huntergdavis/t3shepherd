@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -57,7 +58,9 @@ test("sends the narrow POST contract and returns only local actions and projecte
       headersDistinct: { authorization: [`Bearer ${token}`] },
     });
     const response = {};
-    await handle(req, { writeHead: status => { response.status = status; }, end: text => { response.body = JSON.parse(text); } });
+    await handle(req, Object.assign(new EventEmitter(), {
+      writeHead: status => { response.status = status; }, end: text => { response.body = JSON.parse(text); },
+    }));
     return response;
   });
   assert.deepEqual(await route("blue🎫tail"), {
@@ -100,7 +103,7 @@ test("calls the client zero times for invalid inputs, broken rules and unsupport
     { question: [{ ...question }, { ...question }] }, { question: { ...question, type: "choice" } },
     { question: { ...question, name: "invalid name" } }, { question: { ...question, instructions: "x".repeat(1_025) } },
     { minConfidence: NaN }, { minConfidence: 1.1 }, { timeoutMs: Infinity }, { timeoutMs: 0 },
-    { maxInputChars: 8_193 }, { rules: new Array(33) },
+    { maxInputChars: -1 }, { rules: new Array(33) },
   ]) assert.throws(() => createDecisionRouter({ ...spec, ...overrides }, client), TypeError);
   assert.equal(calls, 0);
 });

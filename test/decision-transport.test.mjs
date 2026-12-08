@@ -124,7 +124,7 @@ test("fails closed before sending for absent configuration, unsafe credential fi
   for (const invalid of [
     { method: "GET" }, { path: "/v1/decisions/" }, { path: "/v1/decisions?x=1" }, { path: "/usage" },
     ...[
-      { model: "shepherd/worker" }, { input: [{ type: "image" }] }, { input: "\u0000".repeat(11_000) },
+      { model: "shepherd/worker" }, { input: [{ type: "image" }] },
       { questions: [question, question] }, { questions: [{ ...question, type: "choice" }] },
       { questions: [{ ...question, type: "score" }] }, { metadata: { project: "other" } },
     ].map(overrides => ({ body: { ...request.body, ...overrides } })),
@@ -152,7 +152,7 @@ test("drops non-200 response content and never follows a redirect or retries", a
   assert.equal(redirected, 0);
 });
 
-test("bounds JSON by declared and actual bytes and rejects unreadable responses", { timeout: 8_000 }, async t => {
+test("accepts responses above the former byte limit and rejects unreadable responses", { timeout: 8_000 }, async t => {
   const valid = JSON.stringify({ answers: [predicate] });
   const limit = 65_536;
   let send, closed;
@@ -163,13 +163,11 @@ test("bounds JSON by declared and actual bytes and rejects unreadable responses"
   });
   const client = createGoModelDecisionClient({ origin, decisionIngressFile: ingressFile(t) });
   const route = createDecisionRouter({ ...spec, timeoutMs: 2_000 }, client);
-  send = res => res.writeHead(200, { "Content-Type": "Application/JSON; charset=utf-8" }).end(valid.padEnd(limit));
+  send = res => res.writeHead(200, { "Content-Type": "Application/JSON; charset=utf-8" }).end(valid.padEnd(limit + 1));
   assert.equal((await route(input)).source, "gomodel");
   await closed;
 
   for (const [label, respond] of [
-    ["declared oversize", res => res.writeHead(200, { ...jsonHeaders, "Content-Length": limit + 1 }).flushHeaders()],
-    ["chunked oversize", res => res.writeHead(200, jsonHeaders).write(valid.padEnd(limit + 1))],
     ["malformed JSON", res => res.writeHead(200, jsonHeaders).end(`{"private":"${decisionToken}`)],
     ["invalid UTF-8 in otherwise valid JSON", res => res.writeHead(200, jsonHeaders).end(Buffer.concat([
       Buffer.from(valid.slice(0, -1) + ',"private":"'), Buffer.from([0xff]), Buffer.from('"}'),
@@ -221,21 +219,25 @@ test("explicit caller cancellation closes a pending response and hides the abort
   assert.equal(await closed.promise, false);
 });
 
-test("the transport has a full-read deadline even while the caller signal stays live", { timeout: 3_000 }, async t => {
-  const nativeTimeout = AbortSignal.timeout;
-  t.mock.method(AbortSignal, "timeout", ms => {
-    assert.equal(ms, 8_000);
-    return nativeTimeout(500);
-  });
+test("the caller explicitly cancels a hung Decisions reply after a large upload", { timeout: 8000 }, async t => {
+  const started = Promise.withResolvers();
   const closed = Promise.withResolvers();
   const origin = await listen(t, (req, res) => {
-    req.resume();
+    let received = 0;
+    req.on("data", part => { received += part.length; });
+    req.once("end", () => {
+      assert.ok(received > 65_536);
+      started.resolve();
+    });
     res.once("close", () => closed.resolve(res.writableFinished));
     res.writeHead(200, jsonHeaders).write('{"answers":[');
   });
   const client = createGoModelDecisionClient({ origin, decisionIngressFile: ingressFile(t) });
-  const callerSignal = new AbortController().signal;
-  await assert.rejects(client(request, callerSignal), { message: "Decisions transport unavailable" });
+  const abort = new AbortController();
+  const oversized = { ...request, body: { ...request.body, input: "z".repeat(65_537) } };
+  const pending = client(oversized, abort.signal);
+  await started.promise;
+  abort.abort();
+  await assert.rejects(pending, { message: "Decisions transport unavailable" });
   assert.equal(await closed.promise, false);
-  assert.equal(callerSignal.aborted, false);
 });

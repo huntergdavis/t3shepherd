@@ -206,6 +206,7 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
     }
     assert.fail("rollback observer did not publish its advisory");
   }
+  const cancellation = new AbortController();
   let clock = 0, probe, projectionCalls = 0, exerciseDone = false, lateReports = 0;
   let publication;
   const observations = [];
@@ -220,7 +221,7 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
   const options = {
     traffic: () => [0, 0, 0], savedEnv, directTemplate, launchPlan, staged, directSelection, work, baseline,
     config: { directPrompt: "synthetic direct prompt" }, lane, plan: { artifacts: { pi: process.argv[1] } },
-    signal: new AbortController().signal,
+    signal: cancellation.signal,
     async start(dir, settings, env) {
       assert.deepEqual(settings, baseline);
       process.env.PI_CODING_AGENT_DIR = env.PI_CODING_AGENT_DIR;
@@ -261,7 +262,7 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
     async projection() {
       projectionCalls++;
       if (mode === "absent") {
-        if (projectionCalls === 2) clock = 35_000;
+        if (projectionCalls === 2) cancellation.abort();
         await releaseProjection.promise;
       }
       if (mode === "later-sample" || mode === "unreadable-registration") return { runs: [{ status: projectionCalls === 1 ? "starting" : "waiting" }] };
@@ -276,10 +277,11 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
       if (mode === "delayed" && !publication) publication = invokeObserver("published");
       if (mode === "absent" && projectionCalls === 1) clock = 25_000;
       if ((mode === "later-sample" && snapshot.observerRegistration === "registered") || mode === "unreadable-registration") {
-        clock = snapshot.laterRunStatus === "waiting" ? 35_000 : 25_000;
+        if (snapshot.laterRunStatus === "waiting") cancellation.abort();
+        else clock = 25_000;
       }
       if ((mode === "publish-failed" || mode === "phase-isolation") &&
-          snapshot.observer === "publish-failed" && snapshot.observerRegistration === "registered") clock = 35_000;
+          snapshot.observer === "publish-failed" && snapshot.observerRegistration === "registered") cancellation.abort();
     },
   };
   return {
@@ -287,7 +289,8 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
     async exercise() {
       try {
         if (mode === "phase-isolation") {
-          await assert.rejects(stoppedDirect("bypass", options), /Timed out/);
+          await assert.rejects(stoppedDirect("bypass", options), { name: "AbortError" });
+          options.signal = new AbortController().signal;
           // The stage would normally stop. The fixture separately invokes restore to
           // check that an earlier bypass observation cannot populate its receipt.
           reportSubstage("restore");
@@ -313,11 +316,11 @@ async function directMarkerFixture(t, work, mode, reportSubstage, reportMarker) 
 }
 
 for (const [mode, marker, observer, proof, phase] of [
-  ["unreadable-registration", "timeout", "unavailable", "unavailable", "bypass"],
-  ["later-sample", "timeout", "unavailable", "unavailable", "bypass"],
+  ["unreadable-registration", "aborted", "unavailable", "unavailable", "bypass"],
+  ["later-sample", "aborted", "unavailable", "unavailable", "bypass"],
   ["delayed", "observed", "unavailable", "refused", "bypass"],
-  ["absent", "timeout", "unavailable", "unavailable", "bypass"],
-  ["publish-failed", "timeout", "publish-failed", "unavailable", "bypass"],
+  ["absent", "aborted", "unavailable", "unavailable", "bypass"],
+  ["publish-failed", "aborted", "publish-failed", "unavailable", "bypass"],
   ["malformed", "read-failed", "unavailable", "unavailable", "bypass"],
   ["phase-isolation", "read-failed", "unavailable", "unavailable", "restore"],
 ]) {

@@ -26,27 +26,14 @@ function fixture(streamBody = ["data: hello\n\n", "data: [DONE]\n\n"],
   return { calls, gate };
 }
 
-test("Pi relay enforces each approved plan's output and combined token bounds before transport", async () => {
-  for (const outputTokens of [512, 4096]) {
-    const admitted = body("pilot", { max_tokens: outputTokens });
-    const mapped = body("mapped", { max_tokens: outputTokens });
-    const { calls, gate } = fixture(undefined, { uploadBytes: 131072, outputTokens, totalTokens: 262144 });
-    const oversized = { max_tokens: outputTokens + 1 };
-    assert.throws(() => gate.grant(body("pilot", oversized), permit));
-    gate.grant(admitted, permit);
-    await assert.rejects(gate.forward(op, { body: body("mapped", oversized) }, signal));
-    assert.equal(calls.length, 0);
-    const stream = await gate.forward(op, { body: mapped }, signal);
-    await Array.fromAsync(stream.body);
-    assert.equal(calls[0].request.max_tokens, outputTokens);
-    await gate.close();
-
-    const limited = fixture(undefined, { uploadBytes: 131072, outputTokens,
-      totalTokens: Buffer.byteLength(admitted) + outputTokens - 1 });
-    assert.throws(() => limited.gate.grant(admitted, permit));
-    assert.equal(limited.calls.length, 0);
-    await limited.gate.close();
-  }
+test("Pi relay preserves a large admitted request and its caller token field", async () => {
+  const { calls, gate } = fixture();
+  const fields = { max_tokens: 70_000, messages: [{ role: "user", content: "x".repeat(1024 * 1024 + 1) }] };
+  gate.grant(body("pilot", fields), permit);
+  const stream = await gate.forward(op, { body: body("mapped", fields) }, signal);
+  await Array.fromAsync(stream.body);
+  assert.deepEqual(calls[0].request, JSON.parse(body("mapped", fields)));
+  await gate.close();
 });
 
 test("only the admitted body can stream through the fixed route once", async () => {
@@ -73,19 +60,48 @@ test("only the admitted body can stream through the fixed route once", async () 
   assert.equal(calls[0].lifetime.aborted, true);
 });
 
-test("disconnect and overflow cannot yield completed evidence or permit a retry", async () => {
+test("disconnect prevents completed evidence while large streams can finish", async () => {
   for (const disconnect of [true, false]) {
     const connection = new AbortController();
     const { calls, gate } = fixture([Buffer.alloc(8 * 1024 * 1024 + 1)]);
     gate.grant(body(), permit);
     const stream = await gate.forward(op, { body: body("mapped") }, connection.signal);
     if (disconnect) connection.abort();
-    await assert.rejects(Array.fromAsync(stream.body));
-    assert.equal(gate.evidence().completed, false);
+    if (disconnect) await assert.rejects(Array.fromAsync(stream.body));
+    else assert.equal((await Array.fromAsync(stream.body)).reduce((size, part) => size + part.length, 0), 8 * 1024 * 1024 + 1);
+    assert.equal(gate.evidence().completed, !disconnect);
     await assert.rejects(gate.forward(op, { body: body("mapped") }, signal));
     assert.equal(calls.length, 1);
     await gate.close();
   }
+});
+
+test("explicit stop closes a hung Pi stream and leaves no completion evidence", async () => {
+  const waiting = Promise.withResolvers();
+  const gate = createPiStageRelay({
+    signal,
+    plan: { lane: { model: "pilot", mappedModel: "mapped" } },
+    async open(_method, _path, _body, active) {
+      const closed = once(active, "abort");
+      return {
+        type: "text/event-stream", closed,
+        body: (async function* () {
+          yield "data: synthetic\n\n";
+          waiting.resolve();
+          await closed;
+        })(),
+      };
+    },
+  });
+  gate.grant(body(), permit);
+  const stream = await gate.forward(op, { body: body("mapped") }, signal);
+  const first = await stream.body.next();
+  assert.equal(first.value.toString(), "data: synthetic\n\n");
+  const blocked = assert.rejects(stream.body.next(), { name: "AbortError" });
+  await waiting.promise;
+  await gate.close();
+  await blocked;
+  assert.equal(gate.evidence().completed, false);
 });
 
 test("inherited IPC only pulls from the granted stream", async t => {

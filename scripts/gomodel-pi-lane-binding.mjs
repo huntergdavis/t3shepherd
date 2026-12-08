@@ -12,7 +12,6 @@ import { planPilotPiLaunch } from "./gomodel-provider-config.mjs";
 const model = VIRTUAL_MODELS.worker;
 const tokenName = "T3SHEPHERD_PI_SHIM_TOKEN";
 const stagedSelection = Object.freeze({ instanceId: "pilot-pi", model: "gomodel/" + model });
-const readyWindowMs = 12_000;
 
 async function readWaiting(profile) {
   const file = await open(join(profile, "waiting.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -119,16 +118,15 @@ export function createPilotPiLaneBinding({
   }
 
   async function startReadyListener(request, checkPreparation) {
-    const idleUntil = performance.now() + readyWindowMs;
     const shim = await startGoModelAttributionShim({ gomodelUrl: gateway.origin, pi: {
       ...projection, cwd, enabledModels: [model], gatewayToken: gateway.token,
       shimToken: pilotPiRequestBearer(shimToken, request),
       async admit(body, signal) {
-        if (JSON.parse(body).stream !== true || signal.aborted || closed || performance.now() >= idleUntil ||
+        if (JSON.parse(body).stream !== true || signal.aborted || closed ||
             pending?.request !== request || lastRun === request.runId) return false;
         assertCurrent(request);
         if (await verifyChild(request, stagedSelection) !== true || signal.aborted || closed ||
-            pending?.request !== request || performance.now() >= idleUntil || lastRun === request.runId) return false;
+            pending?.request !== request || lastRun === request.runId) return false;
         assertCurrent(request);
         lastRun = request.runId;
         return true;
@@ -136,7 +134,7 @@ export function createPilotPiLaneBinding({
     } });
     const ready = { ...request, baseUrl: shim.piBaseUrl };
     const readyPath = join(stagedAgentDir, "ready.json");
-    const turn = { request, shim, timer: undefined };
+    const turn = { request, shim };
     let published = false;
     try {
       checkPreparation();
@@ -146,10 +144,6 @@ export function createPilotPiLaneBinding({
       await publishPilotPiJson(readyPath, ready);
       published = true;
       checkPreparation();
-      turn.timer = setTimeout(() => {
-        if (pending?.request === request && lastRun !== request.runId) void finishTurn().catch(() => { closed = true; });
-      }, readyWindowMs);
-      turn.timer.unref();
       return ready;
     } catch (error) {
       if (pending === turn) pending = undefined;
@@ -164,7 +158,6 @@ export function createPilotPiLaneBinding({
     preparing = undefined;
     const finished = pending;
     pending = undefined;
-    clearTimeout(finished?.timer);
     if (!commit && !finished) return;
     closing = Promise.all([finished?.shim.close(), commit?.catch(() => {})]);
     try { await closing; } finally { closing = undefined; }

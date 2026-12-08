@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
+import { request } from "node:http";
 import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
 
-export async function until(probe, description, timeout = 35_000) {
-  const deadline = performance.now() + timeout;
+export async function until(probe, description, timeout = 35_000, signal) {
+  const deadline = timeout === null ? Infinity : performance.now() + timeout;
   while (performance.now() < deadline) {
+    signal?.throwIfAborted();
     const value = await probe();
     if (value) return value;
-    await delay(40);
+    await delay(40, undefined, { signal });
   }
   throw new Error("Timed out waiting for " + description);
 }
@@ -38,14 +40,18 @@ export function rpcClient(ws) {
       else reply.reject(new Error("Native T3 RPC failed: " + reply.method));
     }
   });
+  ws.addEventListener("close", () => {
+    for (const reply of pending.values()) reply.reject(new Error("Native T3 RPC socket closed"));
+  });
   return async (method, payload, timeout = 40_000, signal) => {
+    if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) throw new Error("Native T3 RPC socket closed");
     const id = String(++sequence);
     let deadline, abort;
     try {
       signal?.throwIfAborted();
       return await new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject, method });
-        deadline = setTimeout(() => reject(new Error("Native T3 RPC timed out: " + method)), timeout);
+        if (timeout !== null) deadline = setTimeout(() => reject(new Error("Native T3 RPC timed out: " + method)), timeout);
         abort = () => reject(signal.reason);
         signal?.addEventListener("abort", abort, { once: true });
         ws.send(JSON.stringify({ _tag: "Request", id, tag: method, payload, headers: [] }));
@@ -74,14 +80,28 @@ export function nativeProcessGroupExited(pid) {
   }
 }
 
-export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false, detached = false }) {
-  const issue = async scopes => {
+async function untimedLocalJson(url, { method = "GET", headers, body, signal }) {
+  const response = await new Promise((resolve, reject) => {
+    const req = request(url, { method, headers, signal, agent: false }, resolve);
+    req.once("error", reject);
+    req.end(body);
+  });
+  return { status: response.statusCode, ok: response.statusCode >= 200 && response.statusCode < 300,
+    async json() {
+      const chunks = [];
+      for await (const chunk of response) chunks.push(chunk);
+      return JSON.parse(Buffer.concat(chunks));
+    } };
+}
+
+export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false, detached = false, deadlines = true, signal }) {
+  const issue = async (scopes, active) => {
     const { stdout } = await exec(bin, ["auth", "session", "issue", "--base-dir", base,
-      ...scopes.flatMap(scope => ["--scope", scope]), "--ttl", "5m", "--token-only"], { cwd, env, timeout: 35_000 });
+      ...scopes.flatMap(scope => ["--scope", scope]), ...(deadlines ? ["--ttl", "5m"] : []), "--token-only"], { cwd, env, signal: active, ...(deadlines && { timeout: 35_000 }) });
     return stdout.trim();
   };
   const resetScopes = ["orchestration:operate", "orchestration:read"];
-  const token = await issue([...resetScopes, "providers:manage"]).catch(error => {
+  const token = await issue([...resetScopes, "providers:manage"], signal).catch(error => {
     throw new NativePiT3StartupError("Unable to issue a disposable T3 RPC session", "not-spawned", error, "session issue");
   });
   let origin, child, closed;
@@ -96,23 +116,28 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     throw new NativePiT3StartupError("Unable to spawn disposable T3",
       child?.pid === undefined ? "not-spawned" : "unverified", error, "serve spawn");
   }
+  const exited = new AbortController();
+  void closed.then(() => exited.abort(new Error("Disposable T3 exited")));
+  const starting = signal ? AbortSignal.any([signal, exited.signal]) : exited.signal;
+  const timedSignal = (active, ms) => deadlines ? AbortSignal.any([active, AbortSignal.timeout(ms)]) : active;
   let ws, stopping;
   let phase = "environment discovery";
   const stop = () => stopping ??= (async () => {
     ws?.close();
-    const deadline = setTimeout(() => child.kill("SIGKILL"), 7000);
+    const deadline = deadlines ? setTimeout(() => child.kill("SIGKILL"), 7000) : undefined;
     try {
       child.kill("SIGTERM");
       assert.notEqual(await closed, "SIGKILL", "Disposable T3 shut down cleanly");
-      if (detached) await until(() => nativeProcessGroupExited(child.pid), "disposable T3 group exit", 5000);
+      if (detached) await until(() => nativeProcessGroupExited(child.pid), "disposable T3 group exit", deadlines ? 5000 : null);
     } finally {
       clearTimeout(deadline);
     }
   })();
 
-  async function connect(bearer, onTicket) {
-    const response = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
-      method: "POST", body: "{}", signal: AbortSignal.timeout(14_000),
+  const localRequest = deadlines ? fetch : untimedLocalJson;
+  async function connect(bearer, active, onTicket) {
+    const response = await localRequest(origin + "/api/auth/websocket-ticket/rpc", {
+      method: "POST", body: "{}", signal: timedSignal(active, 14_000),
       headers: { "content-type": "application/json", authorization: "Bearer " + bearer,
         "x-t3-orchestration-protocol": "2" },
     });
@@ -125,7 +150,7 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
     endpoint.searchParams.set("orchestrationProtocol", "2");
     const socket = new WebSocket(endpoint);
     try {
-      await once(socket, "open", { signal: AbortSignal.timeout(18_000) });
+      await once(socket, "open", { signal: timedSignal(active, 18_000) });
       return socket;
     } catch (error) {
       socket.close();
@@ -139,8 +164,8 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
   try {
     const { environmentId } = await until(async () => {
       assert.equal(child.exitCode, null, "Disposable T3 is running");
-      const response = await fetch(origin + "/.well-known/t3/environment", {
-        signal: AbortSignal.timeout(1000),
+      const response = await localRequest(origin + "/.well-known/t3/environment", {
+        signal: timedSignal(starting, 1000),
       }).catch(() => undefined);
       if (!discoveryDiagnostics) return response?.ok && await response.json().catch(() => undefined);
       httpStatus = response?.status ?? null;
@@ -151,15 +176,15 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
       const payload = await response.json().catch(() => undefined);
       readiness = payload?.environmentId ? "ready" : "invalid-environment";
       return payload;
-    }, "disposable T3 environment", discoveryTimeout);
+    }, "disposable T3 environment", deadlines ? discoveryTimeout : null, deadlines ? signal : starting);
     assert.ok(environmentId, "Disposable T3 reported an environment ID");
     phase = "RPC ticket";
-    ws = await connect(token, () => { phase = "RPC websocket"; });
+    ws = await connect(token, starting, () => { phase = "RPC websocket"; });
     return {
       environmentId, rpc: rpcClient(ws), stop, pid: child.pid,
       async withRollbackRpc(operation) {
         assert.ok(child.exitCode === null && child.signalCode === null && !stopping, "Owned T3 is running");
-        const rollbackSocket = await connect(await issue(resetScopes));
+        const rollbackSocket = await connect(await issue(resetScopes), exited.signal);
         try { return await operation(rpcClient(rollbackSocket)); }
         finally { rollbackSocket.close(); }
       },

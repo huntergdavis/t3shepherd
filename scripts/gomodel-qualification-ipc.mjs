@@ -6,15 +6,17 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
   let sequence = 0;
   const pending = new Map();
   const streams = new Map();
+  const activeCalls = new Map();
 
   const send = message => { if (channel.connected) channel.send(message, () => {}); };
   channel.on("disconnect", () => {
+    for (const controller of activeCalls.values()) controller.abort();
     for (const controller of streams.values()) controller.abort();
     for (const finish of pending.values()) finish(undefined);
   });
 
-  async function invoke(op, input) {
-    if (openStream === false) return dispatch(op, input);
+  async function invoke(op, input, signal) {
+    if (openStream === false) return dispatch(op, input, signal);
     if (op === "stream-open") {
       if (streams.size >= 8 || streams.has(input.id)) throw new Error();
       const controller = new AbortController();
@@ -57,7 +59,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
       await controller?.iterator?.return?.();
       return { done: true };
     }
-    return dispatch(op, input);
+    return dispatch(op, input, signal);
   }
 
   channel.on("message", async message => {
@@ -65,15 +67,23 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
       pending.get(message.id)?.(message.result);
       return;
     }
+    if (message.type === "cancel") {
+      activeCalls.get(message.id)?.abort();
+      return;
+    }
     if (message.type !== "call") return;
+    const cancellation = message.cancellable ? new AbortController() : undefined;
+    if (cancellation) activeCalls.set(message.id, cancellation);
     let result;
-    try { result = await invoke(message.op, message.input); }
+    try { result = await invoke(message.op, message.input, cancellation?.signal); }
     catch { result = { status: 502, body: null }; }
+    finally { if (cancellation) activeCalls.delete(message.id); }
     send({ type: "reply", id: message.id, result });
   });
 
   function call(op, input, deadlineMs = timeoutMs, signal) {
     signal?.throwIfAborted();
+    if (!channel.connected) return Promise.reject(new Error("Private relay unavailable"));
     return new Promise((resolve, reject) => {
       const id = ++sequence;
       const finish = result => {
@@ -83,13 +93,17 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
         if (result === undefined) reject(new Error("Private relay unavailable"));
         else resolve(result);
       };
-      const abort = () => finish(undefined);
+      const cancellable = deadlineMs === null && signal !== undefined;
+      const abort = () => {
+        if (cancellable) send({ type: "cancel", id });
+        finish(undefined);
+      };
       // Turn-owned transfers already have a cancellation signal. Other calls
       // keep the existing per-operation deadline.
       const timer = deadlineMs === null ? undefined : setTimeout(abort, deadlineMs);
       signal?.addEventListener("abort", abort, { once: true });
       pending.set(id, finish);
-      send({ type: "call", id, op, input });
+      send({ type: "call", id, op, input, ...(cancellable && { cancellable }) });
     });
   }
 
@@ -98,7 +112,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
   } = {}) {
     signal.throwIfAborted();
     const id = ++sequence;
-    const close = () => { void call("stream-close", { id }).catch(() => {}); };
+    const close = () => { void call("stream-close", { id }, openTimeoutMs === null && pullTimeoutMs === null ? null : timeoutMs).catch(() => {}); };
     signal.addEventListener("abort", close, { once: true });
     try {
       const result = await call("stream-open", { id, op, input }, openTimeoutMs, signal);

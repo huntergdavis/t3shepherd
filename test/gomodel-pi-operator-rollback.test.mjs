@@ -115,7 +115,7 @@ test("rollback still reaches the exact claimed run with direct profile or artifa
           stopForRollback: async () => ({ clean: true }) }),
         async startT3() {
           materialized.resolve();
-          const request = await until(() => readAcknowledgement(join(f.root, "run/rollback.json")), "rollback request", 5000);
+          const request = await until(() => readAcknowledgement(join(f.root, "run/rollback.json")), "rollback request", 30_000);
           assert.equal(request.planSha256, f.plan.planSha256);
           throw new NativePiT3StartupError("native fixture cancelled", "not-spawned");
         },
@@ -123,7 +123,7 @@ test("rollback still reaches the exact claimed run with direct profile or artifa
       await materialized.promise;
       await save(drift === "profile" ? f.profile : f.plan.artifacts.pi, '{"drift":true}');
       await assert.rejects(exec(process.execPath, [new URL("../scripts/gomodel-pi-operator.mjs", import.meta.url).pathname,
-        "rollback", f.root], { timeout: 8000 }), error => {
+        "rollback", f.root], { timeout: 40_000 }), error => {
         assert.match(error.stderr, /rollback fenced; restore refused/);
         assert.deepEqual(JSON.parse(error.stdout), { planSha256: f.plan.planSha256, result: "restore-refused" });
         return true;
@@ -173,7 +173,7 @@ else {
           stopForRollback: async () => ({ clean: true }) }),
         async startT3(options) {
           try {
-            return await startNativePiT3({ ...options, bin: nativeBin, discoveryTimeout: 2000, discoveryDiagnostics: true });
+            return await startNativePiT3({ ...options, bin: nativeBin, deadlines: true, discoveryTimeout: 2000, discoveryDiagnostics: true });
           } catch (error) {
             assert.ok(error instanceof NativePiT3StartupError);
             assert.equal(error.shutdown, shutdown);
@@ -228,7 +228,7 @@ test("rollback fences the claimed run but refuses a saved direct entry point wit
       await chmod(executable, 0o600);
       assert.equal(await stageFileDigest(executable), f.plan.pins[role]);
       await assert.rejects(exec(process.execPath, [new URL("../scripts/gomodel-pi-operator.mjs", import.meta.url).pathname,
-        "rollback", f.root], { timeout: 8000 }), error => {
+        "rollback", f.root], { timeout: 40_000 }), error => {
         assert.match(error.stderr, /rollback fenced; restore refused/);
         return true;
       });

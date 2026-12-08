@@ -81,7 +81,7 @@ test("Pi pins the lane and relays Chat Completions SSE before upstream EOF", tim
     "session-id": "fixture-session", "cache-control": "no-cache",
   } });
   const body = JSON.stringify({
-    model: providerModel, messages: [{ role: "user", content: "café" }],
+    model: providerModel, messages: [{ role: "user", content: "café" + "x".repeat(1024 * 1024) }],
     stream: true, max_completion_tokens: 64, store: false, stream_options: { include_usage: true },
   });
   // A large integer in a tool schema must survive request inspection.
@@ -188,13 +188,13 @@ test("Pi denies alternate paths, credentials and model selectors before connecti
   }
   assert.equal((await send(shim.url, {}, '{"model":"shepherd/worker","model":"openai/fixture-worker"}')).status, 403);
   assert.equal((await send(shim.url, { headers: { "content-encoding": "gzip" } })).status, 415);
-  assert.equal((await send(shim.url, {}, Buffer.alloc(1024 * 1024 + 1, 32))).status, 413);
+  assert.equal((await send(shim.url, {}, Buffer.alloc(1024 * 1024 + 1, 32))).status, 400);
 
   const oversized = open(shim.url, { headers: { "transfer-encoding": "chunked" } });
   oversized.client.write(Buffer.alloc(1024 * 1024, 32));
   oversized.client.end(" ");
   const response = await oversized.incoming;
-  assert.equal(response.statusCode, 413);
+  assert.equal(response.statusCode, 400);
   await text(response);
 
   const partial = open(shim.url, { headers: { expect: "100-continue", "content-length": "64" } });
