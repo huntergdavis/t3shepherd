@@ -175,7 +175,7 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
       const payload = await response.json().catch(() => undefined);
       readiness = payload?.environmentId ? "ready" : "invalid-environment";
       return payload;
-    }, "disposable T3 environment", deadlines ? discoveryTimeout : null, starting);
+    }, "disposable T3 environment", deadlines ? discoveryTimeout : null, deadlines ? signal : starting);
     assert.ok(environmentId, "Disposable T3 reported an environment ID");
     phase = "RPC ticket";
     ws = await connect(token, starting, () => { phase = "RPC websocket"; });
