@@ -111,7 +111,7 @@ const loopbackUpgrade = {
 };
 
 export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, discoveryDiagnostics = false,
-  detached = false, useDeadlines = true, signal, progress,
+  detached = false, useDeadlines = true, startupRpc = true, signal, progress,
 }) {
   const waitSignal = (ms, active) => useDeadlines
     ? AbortSignal.any([AbortSignal.timeout(ms), ...(active ? [active] : [])]) : active;
@@ -124,7 +124,7 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
   };
   const resetScopes = ["orchestration:operate", "orchestration:read"];
   const startupScopes = [...resetScopes, "providers:manage"];
-  const token = useDeadlines ? await issue(startupScopes, signal).catch(error => {
+  const token = useDeadlines && startupRpc ? await issue(startupScopes, signal).catch(error => {
     throw new NativePiT3StartupError("Unable to issue a disposable T3 RPC session", "not-spawned", error, "session issue");
   }) : undefined;
   let origin, child, closed;
@@ -225,20 +225,71 @@ export async function startNativePiT3({ bin, base, cwd, env, discoveryTimeout, d
       return payload;
     }, "disposable T3 environment", useDeadlines ? discoveryTimeout : Infinity);
     assert.ok(environmentId, "Disposable T3 reported an environment ID");
-    phase = "session issue";
-    if (!token) progress?.(phase);
-    const bearer = token ?? await issue(startupScopes, startup);
-    phase = "RPC ticket";
-    progress?.(phase);
-    ws = await connect(bearer, () => { phase = "RPC websocket"; progress?.(phase); }, startup);
+    if (startupRpc) {
+      phase = "session issue";
+      if (!token) progress?.(phase);
+      const bearer = token ?? await issue(startupScopes, startup);
+      phase = "RPC ticket";
+      progress?.(phase);
+      ws = await connect(bearer, () => { phase = "RPC websocket"; progress?.(phase); }, startup);
+    }
     return {
-      environmentId, rpc: rpcClient(ws), stop, pid: child.pid,
-      async withRollbackRpc(operation, active) {
-        assert.ok(child.exitCode === null && child.signalCode === null && !stopping, "Owned T3 is running");
-        const cancel = rpcSignal(active);
-        const rollbackSocket = await connect(await issue(resetScopes, cancel), undefined, cancel);
-        try { return await operation(rpcClient(rollbackSocket)); }
-        finally { rollbackSocket.close(); }
+      environmentId, rpc: ws && rpcClient(ws), stop, pid: child.pid,
+      async withRollbackRpc(operation, active, verifyOwner) {
+        const open = async cancel => {
+          assert.ok(child.exitCode === null && child.signalCode === null && !stopping, "Owned T3 is running");
+          if (verifyOwner) await verifyOwner();
+          const socket = await connect(await issue(resetScopes, cancel), undefined, cancel);
+          try {
+            if (verifyOwner) {
+              await verifyOwner();
+              cancel.throwIfAborted();
+            }
+            return socket;
+          } catch (error) {
+            socket.close();
+            throw error;
+          }
+        };
+        if (!verifyOwner) {
+          const socket = await open(rpcSignal(active));
+          try { return await operation(rpcClient(socket)); }
+          finally { socket.close(); }
+        }
+        const finished = new AbortController();
+        const cancel = rpcSignal(AbortSignal.any([finished.signal, ...(active ? [active] : [])]));
+        let connection, opening;
+        const call = async (method, payload, timeout, signal) => {
+          const requestSignal = signal ? AbortSignal.any([signal, cancel]) : cancel;
+          // A scoped stock session can expire during a turn. Reissue on
+          // disconnect, preserving the exact command ID for native receipt replay.
+          const replayable = method === "orchestration.getThreadProjection" ||
+            (method === "orchestration.dispatchCommand" && typeof payload?.commandId === "string");
+          for (;;) {
+            requestSignal.throwIfAborted();
+            if (connection?.socket.readyState !== WebSocket.OPEN) {
+              await (opening ??= open(cancel).then(socket => {
+                if (cancel.aborted) {
+                  socket.close();
+                  cancel.throwIfAborted();
+                }
+                connection = { socket, rpc: rpcClient(socket) };
+              }).finally(() => { opening = undefined; }));
+            }
+            const { socket, rpc } = connection;
+            try { return await rpc(method, payload, timeout, requestSignal); }
+            catch (error) {
+              requestSignal.throwIfAborted();
+              if (!replayable || socket.readyState <= WebSocket.OPEN ||
+                  error.message !== "Native T3 RPC disconnected: " + method) throw error;
+            }
+          }
+        };
+        try { return await operation(call); }
+        finally {
+          finished.abort();
+          connection?.socket.close();
+        }
       },
       processState: () => child.exitCode === null && child.signalCode === null ? "exit-not-observed" : "exited",
     };

@@ -639,6 +639,26 @@ wait for progress without a lane deadline. Provider completion and
 disconnect settle the stream. An explicit stop cancels an in-flight turn
 and verifies transport revocation before the owned run is interrupted.
 
+Stock T3 closes RPC sockets when their sessions expire. If a scoped
+socket disconnects, the operator verifies the owned T3 process and uses
+stock session issue and ticket exchange for the same isolated environment
+and scopes. The operator can repeat a projection read or resubmit the same
+native command ID against T3's command receipt. The Responses ordinal
+stays spent and the native run keeps its original message and accounting.
+The existing five-minute expiry for an unused T3 credential remains
+owner-pending.
+[Pinned T3 socket invalidation](https://github.com/pingdotgg/t3code/blob/4b8199987cb63f82912b8f3dbe9de6a96cdb057b/apps/server/src/ws.ts#L4147-L4163)
+· [Pinned command receipt](https://github.com/pingdotgg/t3code/blob/4b8199987cb63f82912b8f3dbe9de6a96cdb057b/apps/server/src/orchestration-v2/Orchestrator.ts#L17375-L17399)
+
+Stock Codex 0.171.0 defaults to a 300,000 ms gap between SSE events and
+uses a 45-second OAuth refresh timeout. The provider setting
+`stream_idle_timeout_ms` accepts a duration in milliseconds without a
+documented disabled value or supported maximum. Zero gives the stream an
+immediate deadline. The stock values are tracked in
+[#389](https://github.com/huntergdavis/t3shepherd/issues/389).
+[Codex provider setting](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/model-provider-info/src/lib.rs#L559-L563)
+· [Pinned OAuth refresh](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/auth/manager.rs#L1815-L1823)
+
 An upstream 401 returns an empty, locally generated 401 and spends the
 ordinal. Stock Codex reloads its login and can then refresh it through the
 auth tunnel. The lane rejects each subsequent Responses request for that

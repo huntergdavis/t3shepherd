@@ -129,7 +129,7 @@ for (const [scenario, description] of [
   ["unauthorized", "preserve a sanitized 401 and fence the replay"],
   ["upstream-rejected", "retain the bounded upstream status behind a local refusal"],
   ["uncapped", "stream a large native request and record usage above the retired ceilings"],
-  ["long-stream", "account a paced multi-chunk response past the old stream and turn deadlines"],
+  ["long-stream", "account a paced multi-chunk response across scoped T3 session expiry"],
   ["stream-eof", "name missing stream completion before teardown"],
   ["slow-upload", "admit an active upload across the old five-second cutoff"],
   ["cancel-upload", "cancel an in-flight upload pull and restore before upstream opening"],
@@ -143,7 +143,7 @@ for (const [scenario, description] of [
   const usageExpected = uncapped || longStream ? [67_000, 1_024, 68_024] : undefined;
   const upstreamStatus = { unauthorized: 401, "upstream-rejected": 422 }[scenario];
   test("public native-login Codex CLI and ticket RPC " + description,
-    { skip: !canNamespace, timeout: 125_000 }, async t => {
+    { skip: !canNamespace, timeout: longStream ? 240_000 : 125_000 }, async t => {
       const root = await mkdtemp(join(tmpdir(), "codex-native-login-"));
       let stopChild, upstream;
       t.after(async () => {
@@ -203,6 +203,8 @@ for (const [scenario, description] of [
         if (exact && longStream) {
           const started = performance.now();
           res.write(delta);
+          // Advance only the fixture's auth clock while this turn is active.
+          await save(join(f.base, "fixture-session-millis"), "300001");
           const pulse = setInterval(() => {
             if (performance.now() - started >= 53_000) {
               clearInterval(pulse);
@@ -297,7 +299,7 @@ for (const [scenario, description] of [
         { event: "stopping", authFenced: true, responsesFenced: true, receipt: false, baselineRestored: false });
       assert.deepEqual(trace.filter(event => event.event === "interrupt"),
         held || cancelUpload ? [{ event: "interrupt", run: "fixture-run-1" }] : []);
-      assert.equal(trace.filter(event => event.event === "rpc").length, scenario === "serial" ? 4 : 3);
+      assert.equal(trace.filter(event => event.event === "rpc").length, longStream ? 5 : scenario === "serial" ? 4 : 3);
       const usage = new DatabaseSync(join(f.base, "relay-usage.sqlite"), { readOnly: true });
       const rows = usage.prepare("SELECT * FROM usage ORDER BY rowid").all();
       usage.close();
@@ -320,7 +322,19 @@ for (const [scenario, description] of [
       } else if (scenario === "serial" || uncapped || longStream || slowHeaders) {
         const serial = scenario === "serial";
         assert.deepEqual(calls, serial ? [true, true] : [true]);
-        if (longStream) assert.ok(sentDeltas > 50);
+        if (longStream) {
+          assert.ok(sentDeltas > 50);
+          const expired = trace.findIndex(event => event.event === "session-expired");
+          const rejoined = trace.findIndex(event => event.event === "session-rejoined");
+          const completed = trace.findIndex(event => event.event === "app-response");
+          assert.ok(expired >= 0 && expired < rejoined && rejoined < completed);
+          assert.deepEqual(trace[expired], { event: "session-expired", kind: "scoped", run: "fixture-run-1" });
+          assert.deepEqual(trace[rejoined], { event: "session-rejoined", kind: "scoped", run: "fixture-run-1" });
+          assert.deepEqual(trace.filter(event => event.event === "session" && event.issuedAt > 0).map(event => event.scopes),
+            Array.from({ length: 3 }, () => ["orchestration:operate", "orchestration:read"]));
+          assert.deepEqual(trace.filter(event => event.event.startsWith("restore-command-")).map(event => event.event),
+            ["restore-command-applied", "restore-command-replayed"]);
+        }
         if (slowHeaders) {
           assert.equal(fixtureHeadersSent, true);
           assert.ok(trace.some(event => event.event === "delayed-admission-ready"));

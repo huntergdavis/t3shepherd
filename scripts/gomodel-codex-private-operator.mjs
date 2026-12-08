@@ -197,6 +197,11 @@ export async function runPrivateCodexOperator(input, {
   const dispatch = (rpc, type, fields, signal) => rpc("orchestration.dispatchCommand", {
     type, commandId: randomUUID(), threadId: lane.threadId, ...fields,
   }, rpcDeadline, signal);
+  const verifyRpcOwner = durable ? async () => {
+    requireScope(native.environmentId === lane.environmentId &&
+      isDeepStrictEqual(await processIdentity(native.pid), identity) &&
+      await readStageExecutable(native.pid, executablePins.t3) === pins.t3, "owned native RPC");
+  } : undefined;
   try {
     requireScope(readUsage(usageDb).length === 0, "fresh relay usage");
     lifetime.throwIfAborted();
@@ -254,7 +259,7 @@ export async function runPrivateCodexOperator(input, {
     startup = "unverified";
     try {
       native = await startNative({ bin: artifacts.t3, base, cwd: lane.cwd, detached: true,
-        ...(durable && { useDeadlines: false, signal: lifetime, progress: nativeLogin.progress }),
+        ...(durable && { useDeadlines: false, startupRpc: false, signal: lifetime, progress: nativeLogin.progress }),
         env: { PATH: "/usr/bin:/bin", HOME: base, TMPDIR: work, LANG: "C.UTF-8",
           T3CODE_DISABLE_TELEMETRY: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", ...binding.appEnv } });
     } catch (error) {
@@ -264,10 +269,16 @@ export async function runPrivateCodexOperator(input, {
     identity = await processIdentity(native.pid);
     requireScope(native.environmentId === lane.environmentId && await readStageExecutable(native.pid, executablePins.t3) === pins.t3 &&
       (await privateBytes(settings)).equals(staged), "native launch identity");
-    const before = await project(lifetime);
-    requireScope(!before.runs.some(active), "private lane idle");
-    queued = new Set(before.runs.map(run => run.id));
-    await dispatch(native.rpc, "thread.model-selection.set", { modelSelection: binding.selection }, durable ? lifetime : undefined);
+    const prepareTurn = async rpc => {
+      const before = await project(lifetime, rpc);
+      requireScope(!before.runs.some(active), "private lane idle");
+      queued = new Set(before.runs.map(run => run.id));
+      await dispatch(rpc, "thread.model-selection.set", { modelSelection: binding.selection }, durable ? lifetime : undefined);
+    };
+    if (durable) {
+      nativeLogin.progress?.("scoped RPC");
+      await native.withRollbackRpc(prepareTurn, lifetime, verifyRpcOwner);
+    } else await prepareTurn(native.rpc);
     async function runTurn(text, number, rpc, turnSignal) {
       turnSignal.throwIfAborted();
       if (durable) {
@@ -344,7 +355,7 @@ export async function runPrivateCodexOperator(input, {
         ready = undefined;
         await rm(readyPath, { force: true });
         if (lifetime.aborted) break;
-        await native.withRollbackRpc(rpc => runTurn(reservation, number, rpc, lifetime), lifetime);
+        await native.withRollbackRpc(rpc => runTurn(reservation, number, rpc, lifetime), lifetime, verifyRpcOwner);
         reservation = undefined;
       }
     }
@@ -382,7 +393,7 @@ export async function runPrivateCodexOperator(input, {
                 await until(async () => !(await view()).runs.some(active), "owned run interrupt", stopWait);
               }
               await dispatch(rpc, "thread.model-selection.set", { modelSelection: direct });
-            });
+            }, undefined, verifyRpcOwner);
           }
         } finally { await native?.stop(); }
         requireScope(native ? native.processState() === "exited" &&

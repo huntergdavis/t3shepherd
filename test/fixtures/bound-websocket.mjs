@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 // Minimal disposable server for the two request/response frames used in tests.
 export function installBoundWebSocket(server, snapshot) {
   server.on('upgrade', (req, socket) => {
-    const captured = snapshot();
+    const captured = snapshot(socket);
     const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
     let buffer = Buffer.alloc(0);
