@@ -23,7 +23,7 @@ const bounded = (value, size) => typeof value === "string" && value.length > 0 &
 export const tokenEquals = (value, expected) => typeof value === "string" &&
   Buffer.byteLength(value) === Buffer.byteLength(expected) && timingSafeEqual(Buffer.from(value), Buffer.from(expected));
 export const loopback = server => "http://127.0.0.1:" + server.address().port;
-const terminalInterrupt = run => run.completedAt && ["interrupted", "cancelled", "canceled"].includes(run.status);
+const terminalRun = run => run.completedAt && ["completed", "failed", "interrupted", "cancelled", "canceled"].includes(run.status);
 const active = run => run.status === "running" && !run.completedAt;
 const shaFile = bytes => createHash("sha256").update(bytes).digest("hex");
 const environmentMap = rows => Object.fromEntries(rows.map(row => [row.name, row.value]));
@@ -42,19 +42,30 @@ async function until(probe, { signal } = {}) {
   }
 }
 
-export async function interruptRun(server, threadId, runId) {
-  const project = () => server.rpc("orchestration.getThreadProjection", { threadId });
-  const running = (await project()).runs.filter(active);
-  requireSite(bounded(runId, 128) && running.length === 1 && running[0].id === runId);
-  await server.rpc("orchestration.dispatchCommand", {
-    type: "run.interrupt", commandId: randomUUID(), threadId, runId,
-  });
-  await until(async () => {
+export async function reconcileRunInterruption(project, interrupt, runId, isActive) {
+  requireSite(typeof runId === "string" && runId);
+  async function settled() {
     const { runs } = await project();
     const exact = runs.find(run => run.id === runId);
-    requireSite(exact && (active(exact) || terminalInterrupt(exact)));
-    return terminalInterrupt(exact) && !runs.some(active);
-  });
+    requireSite(exact && !runs.some(run => run.id !== runId && isActive(run)));
+    return terminalRun(exact);
+  }
+  if (await settled()) return;
+  try { await interrupt(); }
+  catch (error) {
+    // The native command can refuse a run that finished between reads.
+    if (await settled()) return;
+    throw error;
+  }
+  await until(settled);
+}
+
+export async function interruptRun(server, threadId, runId) {
+  requireSite(bounded(runId, 128));
+  const project = () => server.rpc("orchestration.getThreadProjection", { threadId });
+  return reconcileRunInterruption(project, () => server.rpc("orchestration.dispatchCommand", {
+    type: "run.interrupt", commandId: randomUUID(), threadId, runId,
+  }), runId, active);
 }
 
 export async function listener(handler) {
@@ -106,7 +117,7 @@ async function closedPort(origin) {
   throw reject();
 }
 
-function nativeRpc(ws) {
+export function nativeRpc(ws) {
   let sequence = 0;
   const pending = new Map();
   ws.addEventListener("message", ({ data }) => {
@@ -121,6 +132,7 @@ function nativeRpc(ws) {
     for (const finish of pending.values()) finish(null);
   });
   return async (tag, payload) => {
+    requireSite(ws.readyState === WebSocket.OPEN);
     const id = String(++sequence);
     try {
       const reply = await new Promise(resolve => {
@@ -357,6 +369,25 @@ export async function transcriptIdentity(profile, messageId, requestId, privateL
   return JSON.parse([...ids][0]);
 }
 
+export async function joinLegacyTranscript(database, profile, { threadId, runId, attemptId, itemId, providerTurnId,
+  messageId, requestId }) {
+  const matches = database.prepare(`
+    SELECT json_extract(t.payload_json, '$.nativeTurnRef.nativeId') AS nativeTurn,
+      json_extract(i.payload_json, '$.nativeItemRef.nativeId') AS nativeItem
+    FROM orchestration_v2_projection_turn_items i
+    JOIN orchestration_v2_projection_provider_turns t
+      ON t.provider_turn_id = i.provider_turn_id AND t.thread_id = i.thread_id
+    WHERE i.turn_item_id = ? AND i.thread_id = ? AND i.run_id = ?
+      AND t.provider_turn_id = ? AND t.run_attempt_id = ?
+  `).all(itemId, threadId, runId, providerTurnId, attemptId);
+  const [item] = matches;
+  const prefix = messageId + ":text:";
+  requireSite(matches.length === 1 && typeof item.nativeTurn === "string" && item.nativeTurn &&
+    typeof item.nativeItem === "string" && item.nativeItem.startsWith(prefix) &&
+    /^\d+$/u.test(item.nativeItem.slice(prefix.length)));
+  return transcriptIdentity(profile, messageId, requestId, false, item.nativeTurn);
+}
+
 export async function startGateway(plan, config, bridge, apiKey, signal) {
   const dir = join(config.tmp, "claude-gateway");
   const db = join(dir, "usage.sqlite");
@@ -490,7 +521,7 @@ async function bindSite({ plan, config, signal }) {
   const dispatch = (server, threadId, text) => server.rpc("orchestration.dispatchCommand", {
     type: "message.dispatch", commandId: randomUUID(), threadId, messageId: randomUUID(), text,
     attachments: [], createdBy: "user", creationSource: "server", dispatchMode: { type: "start_immediately" },
-  }, 12_000);
+  });
 
   async function forwardBridge(req, res, origin) {
     if (trafficViolation || req.method !== "POST" || !messagePath(req.url) || req.headersDistinct["x-api-key"]?.length !== 1 ||
@@ -618,19 +649,12 @@ async function bindSite({ plan, config, signal }) {
     requireSite(rows.length === 2 && bridgeRequests === 2 && !trafficViolation);
     const joined = [];
     for (const { runId, attemptId, itemId, providerTurnId, wire } of turns) {
-      const [sessionId, nativeTurn] = await transcriptIdentity(profileDir, wire.messageId, wire.requestId);
       const database = new DatabaseSync(join(config.base, "userdata/statev2.sqlite"), { readOnly: true });
+      let sessionId;
       try {
-        const matches = database.prepare(`
-          SELECT json_extract(t.payload_json, '$.nativeTurnRef.nativeId') AS nativeTurn
-          FROM orchestration_v2_projection_turn_items i
-          JOIN orchestration_v2_projection_provider_turns t
-            ON t.provider_turn_id = i.provider_turn_id AND t.thread_id = i.thread_id
-          WHERE i.turn_item_id = ? AND i.thread_id = ? AND i.run_id = ?
-            AND t.provider_turn_id = ? AND t.run_attempt_id = ?
-            AND json_extract(i.payload_json, '$.nativeItemRef.nativeId') = ?
-        `).all(itemId, lane.thread, runId, providerTurnId, attemptId, wire.messageId + ":text:0");
-        requireSite(matches.length === 1 && matches[0].nativeTurn === nativeTurn);
+        [sessionId] = await joinLegacyTranscript(database, profileDir, {
+          threadId: lane.thread, runId, attemptId, itemId, providerTurnId, messageId: wire.messageId, requestId: wire.requestId,
+        });
       } finally { database.close(); }
       const matches = rows.filter(row => row.provider_id === wire.messageId);
       requireSite(matches.length === 1);

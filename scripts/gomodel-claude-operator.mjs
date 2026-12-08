@@ -22,7 +22,7 @@ import { bindPrivateClaude } from "./gomodel-claude-private-binding.mjs";
 import { NativePiT3StartupError, startNativePiT3, until } from "./gomodel-pi-native-t3.mjs";
 import {
   claudeProcess, closeListener, listener, loopback, messageHeaders, messagePath, observeSse,
-  readBody, requestSignal, startGateway, tokenEquals, transcriptIdentity, usageRows,
+  readBody, reconcileRunInterruption, requestSignal, startGateway, tokenEquals, transcriptIdentity, usageRows,
 } from "./gomodel-claude-site-binding.mjs";
 
 const model = "claude-sonnet-4-6";
@@ -604,12 +604,8 @@ export async function runClaudeOperator(plan, {
           requireScope(runs.length <= 1 && (!runs.length || ownsRun(runs[0])), "interrupt ownership");
           if (runs.length) {
             resetStage = "active run interruption";
-            await dispatch("run.interrupt", { runId: runs[0].id }, null);
-            await until(async () => {
-              const view = await project();
-              return !view.runs.some(unfinished) && view.runs.some(run =>
-                run.id === runs[0].id && run.completedAt && ["interrupted", "cancelled", "canceled"].includes(run.status));
-            }, "Claude interruption", null);
+            const id = runs[0].id;
+            await reconcileRunInterruption(project, () => dispatch("run.interrupt", { runId: id }, null), id, unfinished);
           }
           resetStage = "direct selection reset";
           await dispatch("thread.model-selection.set", { modelSelection: plan.direct }, null);

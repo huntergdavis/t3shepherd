@@ -44,6 +44,7 @@ export function rpcClient(ws) {
     for (const reply of pending.values()) reply.reject(new Error("Native T3 RPC socket closed"));
   });
   return async (method, payload, timeout = 40_000, signal) => {
+    if (ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED) throw new Error("Native T3 RPC socket closed");
     const id = String(++sequence);
     let deadline, abort;
     try {
