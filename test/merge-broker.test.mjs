@@ -115,12 +115,13 @@ async function setup(t, overrides, brokerOptions = {}) {
   const gh = await fakeGitHub(overrides);
   writeFileSync(join(dir, "app.pem"), PEM, { mode: 0o600 });
   writeFileSync(join(dir, "app.json"), JSON.stringify({ id: 5531872, slug: "dunkingsheep-reviewer", pem: join(dir, "app.pem") }));
-  const broker = createMergeBroker({ dbPath: join(dir, "merge-broker", "merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase, pollDelayMs: 1, pollAttempts: 3, timeoutMs: 5000, ...brokerOptions });
+  const dbPath = join(dir, "merge-broker", "merge.db");
+  const broker = createMergeBroker({ dbPath, appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase, pollDelayMs: 1, pollAttempts: 3, timeoutMs: 5000, ...brokerOptions });
   t.after(async () => { broker.close(); await gh.close(); rmSync(dir, { recursive: true, force: true }); });
   const pass = (reviewer, head = HEAD, verdict = "PASS", findings = verdict === "HOLD" ? [`BLOCKER: blocking finding from ${reviewer}`] : undefined) =>
     broker.verdict({ repo: REPO, pr: "7", head, verdict, reviewer, author: AUTHOR, evidence: `evidence from ${reviewer}`, findings });
   const accept = (head = HEAD) => broker.accept({ repo: REPO, pr: "7", head, author: AUTHOR });
-  return { dir, gh, broker, pass, accept };
+  return { dir, dbPath, gh, broker, pass, accept };
 }
 
 test("happy path: two distinct non-author PASSes, green checks, approve, status, merge", async t => {
@@ -528,13 +529,13 @@ test("an author id recorded as a reviewer cannot launder acceptance", () => {
 });
 
 test("a HOLD racing the accept: refused while the lease is held, and a raw HOLD is caught at the next write fence", async t => {
-  const { dir, gh, broker, pass, accept } = await setup(t);
+  const { dir, dbPath, gh, pass, accept } = await setup(t);
   gh.pr.draft = true;
   gh.pr.mergeable_state = "draft";
   await pass(R1);
   await pass(R2);
   // A second broker on the same database, as a separate coordinator process would be.
-  const other = createMergeBroker({ dbPath: join(dir, "merge-broker", "merge.db"), appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase });
+  const other = createMergeBroker({ dbPath, appConfigPath: join(dir, "app.json"), apiBase: gh.apiBase });
   t.after(() => other.close());
   let racing;
   gh.onReady = () => { racing = other.verdict({ repo: REPO, pr: 7, head: HEAD, verdict: "HOLD", reviewer: R2, author: AUTHOR, findings: ["BLOCKER: late hold"] }); };
@@ -543,13 +544,13 @@ test("a HOLD racing the accept: refused while the lease is held, and a raw HOLD 
   assert.equal((await racing).outcome, "accept-in-progress", "the HOLD is not silently recorded behind a running accept");
 
   // Bypassing the broker (same-UID raw write) during the ready step is still caught before approval.
-  const { gh: gh2, broker: b2, pass: pass2, accept: accept2 } = await setup(t);
+  const { gh: gh2, dbPath: dbPath2, pass: pass2, accept: accept2 } = await setup(t);
   gh2.pr.draft = true;
   gh2.pr.mergeable_state = "draft";
   await pass2(R1);
   await pass2(R2);
   gh2.onReady = () => {
-    const raw = new DatabaseSync(b2.db.location());
+    const raw = new DatabaseSync(dbPath2);
     raw.prepare("INSERT INTO verdicts (attempt_id, repo, pr, head, reviewer, reviewer_key, author, author_key, verdict, recorded_at) VALUES ('raw', ?, 7, ?, ?, ?, ?, ?, 'HOLD', ?)").run(REPO, HEAD, R2, R2, AUTHOR, AUTHOR, new Date().toISOString());
     raw.close();
   };
@@ -640,14 +641,14 @@ test("a lost merge response with no merge upstream is reported as uncertain, not
 });
 
 test("a locked audit store after the merge still reports merged with the merge SHA", async t => {
-  const { gh, broker, pass, accept } = await setup(t, {}, { busyTimeoutMs: 200 });
+  const { gh, dbPath, pass, accept } = await setup(t, {}, { busyTimeoutMs: 200 });
   await pass(R1);
   await pass(R2);
   let lock;
   const mergeHandler = gh.requests.push.bind(gh.requests);
   gh.requests.push = r => {
     if (r.method === "PUT" && !lock) {
-      lock = new DatabaseSync(broker.db.location());
+      lock = new DatabaseSync(dbPath);
       lock.exec("PRAGMA busy_timeout = 100; BEGIN IMMEDIATE");
     }
     return mergeHandler(r);
