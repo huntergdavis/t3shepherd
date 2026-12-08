@@ -894,21 +894,52 @@ test("retry replaces approval after a dispositioned HOLD is superseded at the sa
   assert.ok(!gh.reviews[2].body.includes(`verdict #${firstPass.verdictId}: PASS`));
 });
 
-test("a PR lease serializes dispositions at its pinned head and allows another head", async t => {
+test("dispositions written during acceptance affect the next snapshot only", async t => {
+  const { gh, broker, pass, accept } = await setup(t, undefined, rulingOptions);
+  await pass(R1);
+  await pass(R2);
+  const hold = await pass(R3, HEAD, "HOLD");
+  const original = await broker.dispose(disposition(hold));
+  const otherHold = await pass(R3, OTHER, "HOLD");
+  gh.pr.draft = true;
+  gh.mergeFailures = 1;
+  let writes;
+  gh.onReady = () => {
+    writes = Promise.all([
+      broker.dispose(disposition(hold, { ruling: "T3 message #456" })),
+      broker.dispose(disposition(otherHold)),
+    ]);
+  };
+  assert.equal((await accept()).outcome, "merge-failed");
+  const [sameHead, otherHead] = await writes;
+  assert.equal(sameHead.outcome, "disposition-recorded");
+  assert.equal(otherHead.outcome, "disposition-recorded");
+  assert.match(gh.reviews[0].body, new RegExp(`VP disposition #${original.dispositionId},`));
+  assert.doesNotMatch(gh.reviews[0].body, new RegExp(`VP disposition #${sameHead.dispositionId},`));
+
+  assert.equal((await accept()).outcome, "merged");
+  assert.equal(gh.reviews.length, 2);
+  assert.match(gh.reviews[1].body, new RegExp(`VP disposition #${sameHead.dispositionId},`));
+  assert.doesNotMatch(gh.reviews[1].body, new RegExp(`VP disposition #${otherHead.dispositionId},`));
+  const status = await broker.status({ repo: REPO, pr: 7 });
+  assert.equal(status.evaluations[OTHER].code, "insufficient-pass");
+  assert.equal(status.evaluations[OTHER].evidenceGaps[0].ruling.id, otherHead.dispositionId);
+});
+
+test("a BLOCKER disposition arriving during accept gates the next attempt", async t => {
   const { gh, broker, pass, accept } = await setup(t, undefined, rulingOptions);
   await pass(R1);
   await pass(R2);
   const hold = await pass(R3, HEAD, "HOLD");
   await broker.dispose(disposition(hold));
-  const otherHold = await pass(R3, OTHER, "HOLD");
   gh.pr.draft = true;
-  let writes;
-  gh.onReady = () => {
-    writes = Promise.all([
-      broker.dispose(disposition(hold, { disposition: "BLOCKER" })),
-      broker.dispose(disposition(otherHold)),
-    ]);
-  };
-  assert.equal((await accept()).outcome, "merged");
-  assert.deepEqual((await writes).map(result => result.outcome), ["accept-in-progress", "disposition-recorded"]);
+  gh.mergeFailures = 1;
+  let ruling;
+  gh.onReady = () => { ruling = broker.dispose(disposition(hold, { disposition: "BLOCKER" })); };
+  assert.equal((await accept()).outcome, "merge-failed");
+  assert.equal((await ruling).outcome, "disposition-recorded");
+  assert.equal(gh.writes().at(-1), "PUT /pulls/7/merge");
+  const requests = gh.requests.length;
+  assert.equal((await accept()).outcome, "hold");
+  assert.equal(gh.requests.length, requests);
 });

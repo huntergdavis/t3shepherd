@@ -133,17 +133,19 @@ that head.
 
 ### Serialisation and write fences
 
-`accept` takes a per-PR lease (10 minutes, renewed at every write). While the
-lease is live, a second `accept` refuses with `busy` and `verdict` refuses with
-`accept-in-progress`; the caller records the verdict after the attempt ends.
-`dispose` refuses while the lease covers the disposition's exact head. It can
-record a ruling for a different head while the accept attempt runs.
-Immediately before each write (ready, approve, status, merge) a fence runs in
-one SQLite `BEGIN IMMEDIATE` transaction: it confirms this attempt still holds
-the lease, renews it, re-applies the acceptance rule to the verdicts recorded
-now, and appends a write-ahead `<step>:attempt` audit row. A HOLD or a lost
-PASS therefore stops the next write, and no write happens without its intent
-on record. If the process dies, the lease lapses at its expiry.
+`accept` takes a per-PR lease (10 minutes, renewed at every write) in the
+same SQLite transaction that snapshots the exact-head verdicts and VP
+dispositions. The attempt uses that snapshot for eligibility, approval
+reuse, evidence and merge. While the lease is live, another eligible
+`accept` refuses with `busy` and `verdict` refuses with `accept-in-progress`.
+`dispose` can record rulings at any head during acceptance. A ruling recorded
+after the snapshot is available to the next attempt.
+
+Immediately before each write (ready, approve, status, merge), a fence checks
+and renews the lease and appends a write-ahead audit row in one transaction.
+The fence also checks for ineligible verdicts written outside the broker,
+using the pinned dispositions. If the process dies, the lease lapses at its
+expiry.
 
 ### Uncertain and post-merge results
 

@@ -59,7 +59,8 @@ reason. When the VP dispositions every BLOCKER on a HOLD as FOLLOW-UP and no
 effective BLOCKER remains, the HOLD stops blocking. The original verdict
 remains a HOLD. Two independent non-author PASSes at that head and the live
 merge checks are still required. The dispositioned follow-ups travel as
-recorded evidence gaps. See [the broker command and trust model](merge-broker.md#vp-severity-dispositions).
+recorded evidence gaps. Acceptance uses the verdicts and dispositions pinned
+at the start of the attempt. Later rulings apply to the next attempt. See [the broker command and trust model](merge-broker.md#vp-severity-dispositions).
 
 ## What an app approval does and does not assert
 
