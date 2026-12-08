@@ -145,7 +145,7 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
           }
           assert.equal(command.type, "message.dispatch");
           lastMessage = command.messageId;
-          if (durable) assert.equal(command.text, "\0".repeat(2048));
+          if (durable) assert.equal(command.text, "\0".repeat(48 * 1024));
           turn++;
           const suffix = turn === 1 ? "" : "-" + turn;
           const run = { id: "owned-run" + suffix, userMessageId: command.messageId,
@@ -289,8 +289,8 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
     };
     const ready = number => readReceipt("ordinary-ready.json", value => value.turn === number);
     const input = join(base, "turn.json");
-    const maxText = "\0".repeat(2048);
-    await writeFile(input, JSON.stringify({ text: maxText + "a" }), { mode: 0o600 });
+    const maxText = "\0".repeat(48 * 1024);
+    await writeFile(input, JSON.stringify({ text: " " }), { mode: 0o600 });
     await assert.rejects(cli("turn", planPath, planSha, input));
     await writeFile(input, JSON.stringify({ text: maxText }), { mode: 0o600 });
     await Promise.race([ready(1), operation.then(() => assert.fail("Stopped before readiness"), async error => {
@@ -432,7 +432,7 @@ for (const phase of ["gateway", "native"]) {
     t => exerciseOperator(t, false, phase));
 }
 
-const publicApply = (refuseRestore, nativeLogin = false, budgetFailure = false) =>
+const publicApply = (refuseRestore, nativeLogin = false, shapeFailure = false) =>
   async t => {
     const exec = promisify(execFile);
     const namespace = await exec("/usr/bin/unshare", ["--map-root-user", "--net", "--pid", "--fork",
@@ -465,7 +465,7 @@ const publicApply = (refuseRestore, nativeLogin = false, budgetFailure = false) 
     await writeFile(companion, companionBytes);
     const fixturePlan = join(lane.cwd, "fixture.json");
     await writeFile(fixturePlan, JSON.stringify({ ...lane, marker, relayMarker, companion, companionBytes,
-      events, settings, baseline: baseline.toString(), nativeLogin, budgetFailure }));
+      events, settings, baseline: baseline.toString(), nativeLogin, shapeFailure }));
     const source = await readFile(new URL("./fixtures/claude-operator-process.mjs", import.meta.url), "utf8");
     const websocket = join(lane.cwd, "bound-websocket.mjs");
     await copyFile(new URL("./fixtures/bound-websocket.mjs", import.meta.url), websocket);
@@ -493,10 +493,10 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
     for (const [name, path] of Object.entries(artifacts)) pins[name] = sha(await readFile(path));
     const plan = { lane, artifacts, pins, direct, baselineSha256: sha(baseline), gatewayPort: 32947,
       starts: new Date(Date.now() - 1000).toISOString(), expires: new Date(Date.now() + 60000).toISOString(),
-      maxOutput: 20, maxTokens: 4020, inputReserve: 4000, prompt: "Synthetic request" };
+      prompt: "Synthetic request" };
     if (nativeLogin) {
       for (const key of ["starts", "expires", "prompt"]) delete plan[key];
-      Object.assign(plan, { direct: selection, maxOutput: 1024, maxTokens: 66560, inputReserve: 65536,
+      Object.assign(plan, { direct: selection,
         durableEnrollment: true, credentialRoute: "native-login-pass-through" });
     }
     const planPath = join(base, "plan.json");
@@ -518,7 +518,7 @@ void fetch(ANTHROPIC_BASE_URL + "/v1/messages?beta=true", {
     };
     if (nativeLogin) {
       await exercisePublicNativeLogin(t, { exec, node, script, planPath, writePlan, plan, events, settings, baseline,
-        base, work, budgetFailure });
+        base, work, shapeFailure });
       return;
     }
 
@@ -670,7 +670,7 @@ test("native Claude login route accounts two manual turns without GoModel and re
   t => exerciseOperator(t, false, undefined, "native-login"));
 
 async function exercisePublicNativeLogin(t, { exec, node, script, planPath, writePlan, plan, events, settings, baseline,
-  base, work, budgetFailure }) {
+  base, work, shapeFailure }) {
   const sockets = new Set();
   const hello = Promise.withResolvers();
   const tunnelClosed = Promise.withResolvers();
@@ -697,8 +697,8 @@ export function createClaudeStageEgress(custody, model, mode) {
     assert.deepEqual([method, path, input.authorization, input.beta],
       ["POST", "/v1/messages?beta=true", "Bearer " + ${JSON.stringify(marker)}, "oauth-2025-04-20"]);
     note("outer-ipc-open-" + ++attempt);
-    assert.equal(input.body.max_tokens, 1024);
-    assert.equal(input.body.messages[0].content.length, 128 * 1024);
+    assert.equal(input.body.max_tokens, 100_000);
+    assert.equal(input.body.messages[0].content.length, 2 * 1024 * 1024 + 1);
     if (attempt === 2) return new Promise((resolve, reject) => {
       signal.addEventListener("abort", () => {
         note("outer-ipc-cancelled");
@@ -706,9 +706,9 @@ export function createClaudeStageEgress(custody, model, mode) {
       }, { once: true });
     });
     const frames = [
-      { type: "message_start", message: { id: "message", model, usage: { input_tokens: 3 } } },
+      { type: "message_start", message: { id: "message", model, usage: { input_tokens: 90_000 } } },
       { type: "content_block_delta", delta: { type: "text_delta", text: "fixture" } },
-      { type: "message_delta", usage: { output_tokens: 5 } },
+      { type: "message_delta", usage: { output_tokens: 10_000 } },
       { type: "message_stop" },
     ];
     return { requestId: "upstream", type: "text/event-stream", body: (async function* () {
@@ -745,7 +745,7 @@ export async function realpath(path, ...args) {
   const loader = join(base, "native-loader.mjs");
   const substitutions = Object.fromEntries(Object.entries({
     "../lib/gomodel-egress-relay.mjs": messages, "./gomodel-claude-native-auth.mjs": authDial,
-    ...(budgetFailure && { "node:fs/promises": slowRestore }),
+    ...(shapeFailure && { "node:fs/promises": slowRestore }),
   }).map(([specifier, source]) => [specifier, "data:text/javascript," + encodeURIComponent(source)]));
   await writeFile(loader, `
 const substitutions = ${JSON.stringify(substitutions)};
@@ -785,10 +785,10 @@ export function resolve(specifier, context, next) {
   assert.equal(JSON.parse((await cli("turn", input)).stdout).turn, 1);
   const receipt = JSON.parse(await waitFor(join(work, "accounting-1.json"), Boolean));
   assert.deepEqual(receipt, { planSha256: pin, run: sha("owned-run"), attempt: sha("attempt"),
-    session: sha("session"), row: sha("upstream"), input: 3, output: 5, create: null, read: null });
+    session: sha("session"), row: sha("upstream"), input: 90_000, output: 10_000, create: null, read: null });
   await ready(2);
   assert.equal(JSON.parse((await cli("turn", input)).stdout).turn, 2);
-  if (budgetFailure) {
+  if (shapeFailure) {
     assert.deepEqual(await closed, [1, null], "failed turn exits unsuccessfully even after safe restoration");
   } else {
     await waitFor(events, value => value.includes("outer-ipc-open-2"));
@@ -800,11 +800,11 @@ export function resolve(specifier, context, next) {
     assert.deepEqual(await closed, [0, null]);
   }
   const log = await readFile(events, "utf8");
-  const transportEvents = budgetFailure ? ["host-restore-check-started", "host-restore-check-finished"] :
+  const transportEvents = shapeFailure ? ["host-restore-check-started", "host-restore-check-finished"] :
     ["outer-ipc-cancelled"];
   for (const event of ["custody-t3", "readonly-companion", "native-interrupted", "claude-exited", "native-stopped",
     ...transportEvents]) assert.ok(log.includes(event), log);
-  if (budgetFailure) assert.doesNotMatch(log, /outer-ipc-open-2/);
+  if (shapeFailure) assert.doesNotMatch(log, /outer-ipc-open-2/);
   assert.doesNotMatch(log, /gateway/);
   assert.equal(sockets.size, 0);
   assert.deepEqual(await readFile(settings), baseline);
@@ -816,17 +816,17 @@ export function resolve(specifier, context, next) {
   } finally { state.close(); }
   assert.deepEqual(JSON.parse(await readFile(join(work, "restored.json"), "utf8")),
     { planSha256: pin, baselineSha256: sha(baseline), direct: plan.direct,
-      ...(budgetFailure && { failure: "Messages transport or policy", messagesStage: "worker request budget", messagesPredicate: "body_bytes" }) });
+      ...(shapeFailure && { failure: "Messages transport or policy", messagesStage: "worker request shape", messagesPredicate: "stream" }) });
   await assert.rejects(readFile(join(work, "restore-refused.json")), { code: "ENOENT" });
   await assert.rejects(readFile(join(work, "accounting-2.json")), { code: "ENOENT" });
   await assert.rejects(cli("turn", input));
   const usage = new DatabaseSync(join(work, "usage.sqlite"), { readOnly: true });
   try {
     assert.deepEqual(usage.prepare("SELECT request_id, input_tokens, output_tokens FROM usage").all().map(row => ({ ...row })),
-      [{ request_id: "upstream", input_tokens: 3, output_tokens: 5 }]);
+      [{ request_id: "upstream", input_tokens: 90_000, output_tokens: 10_000 }]);
   } finally { usage.close(); }
   const authLog = await readFile(join(work, "auth.ndjson"), "utf8");
-  if (budgetFailure) assert.equal(authLog, "");
+  if (shapeFailure) assert.equal(authLog, "");
   else {
     const [entry] = authLog.trim().split("\n").map(JSON.parse);
     assert.deepEqual(Object.keys(entry), ["host", "time", "sentBytes", "receivedBytes"]);
@@ -842,5 +842,5 @@ export function resolve(specifier, context, next) {
 test("public native login enrolls without FD 3, joins a turn, and stops both transports before exact restore",
   { timeout: 65000, skip: process.platform !== "linux" }, publicApply(false, true));
 
-test("public Claude budget refusal restores after a healthy slow host stopped-state check",
+test("public Claude request shape refusal restores after a healthy slow host stopped-state check",
   { timeout: 65000, skip: process.platform !== "linux" }, publicApply(false, true, true));

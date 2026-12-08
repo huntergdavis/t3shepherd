@@ -50,7 +50,7 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, re
       model: "claude-sonnet-4-6", tenant: "tenant", cwd, scope: "/projects/project/roles/writer" },
     configuration, configurationSha256: sha(config), baseline, baselineSha256: sha(saved), adapterSha256: sha(bytes),
     upstream: { provider: "anthropic", authMode: "api-key" }, custody: { shim: "shim", inference: "inference", provider: "provider" },
-    budget: { messages: 2, maxOutputPerTurn: 16, maxTokens: 160 }, ttlMs: 300_000,
+    budget: { messages: 2 }, ttlMs: 300_000,
     window: { notBefore: new Date(now - 1000).toISOString(), deadline: new Date(now + 30_000).toISOString() },
     denials: ["missing-bearer", "outside-model", "outside-model-beta"],
   };
@@ -65,10 +65,14 @@ async function setup(t, role, { swapProcesses = false, aliasSettings = false, re
   let attempts = 0;
   const receipt = await runClaudeStage({
     root, runPath, epoch, approvalId: plan.approvalId, operator: plan.operator, uid: plan.uid, host: plan.host,
-    release, adapterPath, pins, loadAdapter: binding => createClaudeRuntime(binding, async () => async () => ({
-      type: "text/event-stream", requestId: "req-" + ++attempts,
-      body: (async function* () { yield Buffer.from("data: fixture\n\n"); })(),
-    })),
+    release, adapterPath, pins, loadAdapter: binding => createClaudeRuntime(binding, async () => async (_method, _path, input) => {
+      assert.equal(input.body.max_tokens, 100_000);
+      assert.equal(input.body.messages[0].content.length, 2 * 1024 * 1024 + 1);
+      return {
+        type: "text/event-stream", requestId: "req-" + ++attempts,
+        body: (async function* () { yield Buffer.from("data: fixture\n\n"); })(),
+      };
+    }),
   });
   assert.equal(await readFile(settings, "utf8"), saved);
   const directEvents = refuseDirectProcess ? await readFile(join(tmp, "direct-events"), "utf8") : undefined;

@@ -178,14 +178,14 @@ export function createClaudeRuntime(bytes, openUpstream) {
         })() };
       };
       gate = createClaudeMessagesGate({ plan, admit: admitTurn, open, signal: runSignal,
-        observeAttempt: async ({ body, signal }) => {
-          const observed = await call("attempt", { body }, signal);
+        observeAttempt: async ({ signal }) => {
+          const observed = await call("attempt", {}, signal);
           if (!observed?.runId || !observed?.attemptId) throw refuse();
           const pids = await processMap(observed.pids);
           if (Object.keys(pids).length !== 3 || !pids.t3 || !pids.claude || !pids.gateway) throw refuse();
           activeStage = pids;
           return { runId: observed.runId, attemptId: observed.attemptId,
-            tokenReservation: observed.tokenReservation, pids, lane: plan.lane,
+            pids, lane: plan.lane,
             epoch: plan.epoch, configurationSha256: plan.configurationSha256 };
         },
       });

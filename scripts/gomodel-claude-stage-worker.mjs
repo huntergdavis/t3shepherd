@@ -75,7 +75,7 @@ async function run() {
       res.once("close", () => client.abort());
       const signal = AbortSignal.any([client.signal, lifetime.signal]);
       void (async () => {
-        const body = await readFixtureJson(req, 2 * 1024 * 1024, { fatalUtf8: true });
+        const body = await readFixtureJson(req, Infinity, { fatalUtf8: true });
         const reply = await peer.stream("claude-messages", {
           path: req.url, body, version: req.headers["anthropic-version"], beta: req.headers["anthropic-beta"],
         }, signal, {
@@ -110,14 +110,7 @@ async function run() {
     site = await module.bindWorker({ plan, config, signal: lifetime.signal });
     lifetime.signal.throwIfAborted();
     const origin = await startBridge(site.bridgeBearer);
-    let profile = await site.stagedProfile(origin);
-    if (plan.pins.t3Archive) {
-      if (!Array.isArray(profile?.environment)) throw refuse();
-      const environment = profile.environment.filter(row => row.name !== "CLAUDE_CODE_MAX_OUTPUT_TOKENS");
-      environment.push({ name: "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
-        value: String(plan.budget.maxOutputPerTurn), sensitive: false });
-      profile = { ...profile, environment };
-    }
+    const profile = await site.stagedProfile(origin);
     const saved = JSON.parse(baseline);
     const selected = saved.providerInstances?.[plan.lane.instance];
     if (selected?.driver !== "claudeAgent" || profile?.driver !== selected.driver) throw refuse();
@@ -173,7 +166,6 @@ async function run() {
       return result;
     }
     if (op === "attempt" && stage && !stopping) {
-      const { body } = input;
       const resolve = createT3AttributionResolver({
         stateDbPath: join(config.base, "userdata/statev2.sqlite"), registryDbPath: config.registry,
         environmentId: stage.environmentId, ttlMs: 0,
@@ -181,7 +173,7 @@ async function run() {
       const current = currentClaudeStageAttempt({ lane: plan.lane, snapshot: await stage.project(),
         environmentId: stage.environmentId, resolve });
       if (!current || stopping) throw refuse();
-      return { ...current, pids: await stage.processes(), tokenReservation: await stage.reserve(body) };
+      return { ...current, pids: await stage.processes() };
     }
     if (op === "stop") return stop();
     if (op === "restore" && stopping && !restored && baseline) {

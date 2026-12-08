@@ -63,7 +63,6 @@ export async function bindWorker({ plan, config }) {
             { t3: native.t3, claude: gateway.pid, gateway: native.claude } :
             { t3: native.t3, claude: native.claude, gateway: gateway.pid };
         },
-        async reserve() { return 80; },
         async exercise() {
           const turns = [];
           for (const ordinal of [1, 2]) {
@@ -77,7 +76,8 @@ export async function bindWorker({ plan, config }) {
             const path = "/v1/messages?beta=true";
             requests++;
             const response = await fetch(origin + path, { method: "POST", headers, body: JSON.stringify({
-              stream: true, model: lane.model, max_tokens: 16,
+              stream: true, model: lane.model, max_tokens: 100_000,
+              messages: [{ role: "user", content: "x".repeat(2 * 1024 * 1024 + 1) }],
             }) });
             const requestId = response.headers.get("request-id");
             if (response.status !== 200 || requestId !== "req-" + ordinal ||
@@ -89,7 +89,7 @@ export async function bindWorker({ plan, config }) {
             turns.push({ runId, attemptId, itemId: "item-" + ordinal, sessionId: "session",
               providerTurnId: "turn-" + ordinal, wire: {
                 path, upstreamPath: path, gatewayPath: "/p/anthropic" + path, status: 200, sse: true,
-                deltaBeforeCompletion: true, stopEvents: 1, cleanEof: true, maxOutput: 16, requestId, messageId,
+                deltaBeforeCompletion: true, stopEvents: 1, cleanEof: true, requestId, messageId,
                 gatewayId, ingressId: "ingress-" + ordinal, upstreamId: "upstream-" + ordinal,
                 prefixSha256: "a".repeat(64), startedAt, finishedAt: Date.now(), baseInput: 7, output: 3,
                 create, read, create5m: null, create1h: null,

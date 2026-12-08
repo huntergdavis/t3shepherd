@@ -369,7 +369,8 @@ test("Claude relay preserves the literal Messages route and only forwards the se
   const model = "claude-sonnet-4-6";
   const open = createFixtureClaudeStageEgress({ ca: cert, port, credential, model });
   const request = { version: "2023-06-01", beta: "prompt-caching-2024-07-31",
-    body: { model, stream: true, scenario: "claude" } };
+    body: { model, stream: true, scenario: "claude", max_tokens: 100_000,
+      messages: [{ role: "user", content: "x".repeat(2 * 1024 * 1024 + 1) }] } };
   await assert.rejects(open("POST", "/v1/messages?beta=false", request));
   await assert.rejects(open("POST", "/v1/messages?beta=true", { ...request, body: { ...request.body, model: "other" } }));
   assert.deepEqual(calls, []);

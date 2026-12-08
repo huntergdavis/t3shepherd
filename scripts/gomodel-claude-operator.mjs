@@ -31,10 +31,6 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const release = dirname(dirname(fileURLToPath(import.meta.url)));
 const inside = (path, root) => path === root || path.startsWith(root + "/");
 const nativeLoginRoute = "native-login-pass-through";
-// Stock 2.1.326 sent up to 128,908 bytes in the offline Messages fixture.
-// Allow a 2 KiB turn even with JSON escaping, plus room for envelope variation.
-const nativeLoginBodyBytes = 144 * 1024;
-const nativeLoginBudget = { inputReserve: 65536, maxOutput: 1024, maxTokens: 66560 };
 // Restore rechecks both pinned executables in the host after the worker has
 // independently checked them. This must fit inside the public stop deadline.
 const hostRestoreTimeoutMs = 30_000;
@@ -45,12 +41,12 @@ function requireScope(value, stage) {
   if (!value) throw new Error("Claude operator refused " + stage);
 }
 
-async function privateBytes(path, publishing = false) {
+async function privateBytes(path, publishing = false, maxBytes = 256 * 1024) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
     requireScope(info.isFile() && info.uid === process.getuid() && (info.nlink === 1 || (publishing && info.nlink === 2)) &&
-      (info.mode & 0o777) === 0o600 && info.size <= 256 * 1024, "private file");
+      (info.mode & 0o777) === 0o600 && info.size <= maxBytes, "private file");
     if (info.nlink === 1) return await file.readFile();
   } finally { await file.close(); }
 }
@@ -91,14 +87,10 @@ async function verifyArtifacts(plan, names = ["t3", "claude", "gateway"]) {
   }
 }
 
-const maxTurnTextBytes = 2048;
-// A control byte can expand to six JSON bytes. Reserve room for a safe integer turn.
-const maxTurnWireBytes = 6 * maxTurnTextBytes +
-  Buffer.byteLength(JSON.stringify({ planSha256: "0".repeat(64), turn: Number.MAX_SAFE_INTEGER, text: "" }));
-const validTurnText = text => typeof text === "string" && text.trim() && Buffer.byteLength(text) <= maxTurnTextBytes;
+const validTurnText = text => typeof text === "string" && text.trim();
 
 async function validatePlan(plan, durable) {
-  const { lane, gatewayPort, maxOutput, inputReserve, maxTokens, expires, starts } = plan;
+  const { lane, gatewayPort, expires, starts } = plan;
   const launchWindow = Date.parse(starts) <= Date.now() && Date.now() < Date.parse(expires) &&
     Date.parse(expires) - Date.parse(starts) <= 3_600_000;
   const unboundedEnrollment = !["starts", "expires", "maxTurns"].some(key => Object.hasOwn(plan, key));
@@ -107,17 +99,14 @@ async function validatePlan(plan, durable) {
     !["shared", "unassigned"].includes(lane.role) &&
     [lane.threadId, lane.environmentId].every(value => typeof value === "string" && value.length > 0) &&
     Number.isSafeInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535 &&
-    [maxOutput, inputReserve, maxTokens].every(value => Number.isSafeInteger(value) && value > 0) &&
-    maxOutput + inputReserve <= maxTokens && maxTokens <= (isNativeLogin(plan) ? nativeLoginBudget.maxTokens : 64_000) &&
     (durable ? plan.durableEnrollment === true && plan.prompt === undefined &&
       (unboundedEnrollment || (launchWindow && Number.isSafeInteger(plan.maxTurns) && plan.maxTurns >= 1 && plan.maxTurns <= 16)) :
       launchWindow && plan.durableEnrollment === undefined && typeof plan.prompt === "string" &&
-      plan.prompt.length > 0 && plan.prompt.length <= 4096),
+      plan.prompt.length > 0),
   "plan");
   for (const path of [lane.base, lane.cwd, join(lane.base, "userdata")]) await privateDirectory(path);
   requireScope(plan.credentialRoute === undefined || (isNativeLogin(plan) && durable &&
-    lane.role === "vp-claude-persistent" && inputReserve === nativeLoginBudget.inputReserve &&
-    maxOutput === nativeLoginBudget.maxOutput && maxTokens === nativeLoginBudget.maxTokens &&
+    lane.role === "vp-claude-persistent" &&
     isDeepStrictEqual(plan.direct, selection)), "credential route");
   if (isNativeLogin(plan)) {
     await privateDirectory(privateHome(lane.base));
@@ -243,14 +232,9 @@ export async function workerMounts(plan, path) {
   };
 }
 
-function messagesBudgetPredicate(body, plan) {
+function messagesShapePredicate(body) {
   if (body?.model !== model) return "model";
   if (body.stream !== true) return "stream";
-  if (!Number.isSafeInteger(body.max_tokens) || body.max_tokens <= 0 || body.max_tokens > plan.maxOutput) {
-    return "max_tokens";
-  }
-  const cap = isNativeLogin(plan) ? nativeLoginBodyBytes : plan.inputReserve - 1024;
-  if (Buffer.byteLength(JSON.stringify(body)) > cap) return "body_bytes";
 }
 
 function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstream, fail }) {
@@ -267,9 +251,9 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
       if (!pass) turn.admitted = true;
       policyStage = "worker request body";
       const body = await readBody(req);
-      policyStage = "worker request budget";
-      messagesPredicate = messagesBudgetPredicate(body, plan);
-      requireScope(!messagesPredicate, "Messages budget");
+      policyStage = "worker request shape";
+      messagesPredicate = messagesShapePredicate(body);
+      requireScope(!messagesPredicate, "Messages shape");
       policyStage = "worker native run join";
       const run = await observe(undefined, req);
       requireScope(run && (!pass || (currentTurn() === turn && !turn.admitted)), "admitted native run");
@@ -283,7 +267,7 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
         body, version: headers["anthropic-version"], beta: headers["anthropic-beta"],
         ...(pass && { authorization: authorization[0] }),
       }, requestSignal(req, res, lifetime), turn.number);
-      const wire = { path: req.url, requestId: reply.requestId, stopEvents: 0, maxOutput: body.max_tokens };
+      const wire = { path: req.url, requestId: reply.requestId, stopEvents: 0 };
       const bodyStream = {
         complete: false,
         async *[Symbol.asyncIterator]() {
@@ -302,7 +286,7 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
   });
 }
 
-async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows, projection, observed, budget, attribution }) {
+async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows, projection, observed, plan, attribution }) {
   const { run, attempt, wire } = observed;
   const finished = projection.runs.find(row => row.id === run.id);
   const attempts = projection.attempts.filter(row => row.runId === run.id);
@@ -312,13 +296,11 @@ async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows,
     attempts.length === 1 && attempts[0].id === attempt.id && attempts[0].completedAt &&
     turns.length === 1 && fresh.length === 1, "single completed attempt and fresh row");
   const [row] = fresh;
-  const pass = isNativeLogin(budget);
+  const pass = isNativeLogin(plan);
   const raw = pass ? null : JSON.parse(row.raw_data);
   const values = [wire.baseInput, wire.output, wire.create, wire.read];
   requireScope(values.every(value => value === null || (Number.isSafeInteger(value) && value >= 0)) &&
     Number.isSafeInteger(wire.baseInput) && Number.isSafeInteger(wire.output) &&
-    wire.output <= wire.maxOutput && wire.maxOutput <= budget.maxOutput && wire.baseInput + (wire.create ?? 0) + (wire.read ?? 0) <= budget.inputReserve &&
-    values.reduce((sum, value) => sum + (value ?? 0), 0) <= budget.maxTokens &&
     (pass ? row.request_id === wire.requestId && row.model === model && row.status === 200 &&
       row.input_tokens === wire.baseInput && row.output_tokens === wire.output &&
       row.cache_create === wire.create && row.cache_read === wire.read :
@@ -533,7 +515,7 @@ export async function runClaudeOperator(plan, {
       native = await startNative({ bin: plan.artifacts.t3, base: lane.base, cwd: lane.cwd,
         env: { PATH: "/usr/bin:/bin", HOME: pass ? privateHome(lane.base) : lane.base, TMPDIR: tmp, XDG_RUNTIME_DIR: tmp, LANG: "C.UTF-8",
           GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", T3CODE_DISABLE_TELEMETRY: "1",
-          CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(plan.maxOutput), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
           DISABLE_AUTOUPDATER: "1" } });
     } catch (error) {
       startup = error.shutdown ?? "unverified";
@@ -569,7 +551,7 @@ export async function runClaudeOperator(plan, {
         if (completed && rows.some(row => !beforeRows.has(row.request_id))) return { projection, rows };
       }, "Claude accounting", 80_000);
       joined = await joinClaudeAccounting({ ...accounting, base: lane.base, threadId: lane.threadId, profile, beforeRows,
-        observed, budget: plan, attribution });
+        observed, plan, attribution });
       lifetime.throwIfAborted();
       if (durable) {
         queued = false;
@@ -587,7 +569,7 @@ export async function runClaudeOperator(plan, {
             pendingTurn || planSha256 !== planSha || !validTurnText(text)) return false;
         pendingTurn = { text };
         return true;
-      }, maxTurnWireBytes);
+      }, Infinity);
       const turnLimit = plan.maxTurns ?? Number.MAX_SAFE_INTEGER;
       for (let turn = 1; turn <= turnLimit && !lifetime.aborted; turn++) {
         phase = "ordinary work intake";
@@ -720,7 +702,7 @@ async function cli([action, path, planSha, ...extra]) {
     const claim = JSON.parse(await privateBytes(join(work, "claim.json")));
     requireScope(claim.planSha256 === planSha, "rollback claim");
     if (action === "turn") {
-      const { text } = JSON.parse(await privateBytes(extra[0]));
+      const { text } = JSON.parse(await privateBytes(extra[0], false, Infinity));
       const { planSha256, turn } = JSON.parse(await privateBytes(join(work, "ordinary-ready.json")));
       requireScope(validTurnText(text) && planSha256 === planSha && Number.isSafeInteger(turn) && turn >= 1,
         "ordinary work unavailable");
@@ -845,9 +827,9 @@ async function cli([action, path, planSha, ...extra]) {
           requireScope(operation === "messages" && method === "POST" && messagePath(route) &&
             (durable || (Date.now() < Date.parse(plan.expires) && !opened)) && !stopping && !signal.aborted,
           "outer OAuth admission");
-          policyStage = "outer request budget";
-          messagesPredicate = messagesBudgetPredicate(input?.body, plan);
-          requireScope(!messagesPredicate, "outer OAuth budget");
+          policyStage = "outer request shape";
+          messagesPredicate = messagesShapePredicate(input?.body);
+          requireScope(!messagesPredicate, "outer OAuth shape");
         } catch (error) {
           if (!signal.aborted) await diagnose("messages-refused", { policyStage, ...(messagesPredicate && { messagesPredicate }) });
           throw error;
