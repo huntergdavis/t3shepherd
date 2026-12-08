@@ -104,11 +104,15 @@ if (kind === "gateway") {
       assert.equal(command.runId, run.id);
       assert.equal(run.status, "running");
       note("native-interrupted");
-      child.once("close", () => {
+      const markInterrupted = () => {
         if (nativeLogin) note("claude-exited");
         Object.assign(run, { status: "interrupted", completedAt: "done" });
-      });
-      child.kill("SIGTERM");
+      };
+      if (child.exitCode !== null || child.signalCode !== null) markInterrupted();
+      else {
+        child.once("close", markInterrupted);
+        child.kill("SIGTERM");
+      }
     }
     return {};
   } }));

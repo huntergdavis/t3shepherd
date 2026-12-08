@@ -12,9 +12,11 @@ async function openSocketDirectory(work) {
   return open(work, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
 }
 
-export async function serveDurableIntake(work, admit, maxBytes = acknowledgementMaxBytes, { deadlines = true } = {}) {
+export async function serveDurableIntake(work, admit, maxBytes = acknowledgementMaxBytes, { useDeadlines = true } = {}) {
   const directory = await openSocketDirectory(work);
-  const server = createServer({ headersTimeout: deadlines ? 5000 : 0, requestTimeout: deadlines ? 5000 : 0 }, async (req, res) => {
+  const timeouts = useDeadlines ? { headersTimeout: 5000, requestTimeout: 5000 } :
+    { headersTimeout: 0, requestTimeout: 0, keepAliveTimeout: 0 };
+  const server = createServer(timeouts, async (req, res) => {
     try {
       if (req.method !== "POST" || req.url !== "/turn") throw refused();
       const chunks = [];
@@ -48,14 +50,14 @@ export async function serveDurableIntake(work, admit, maxBytes = acknowledgement
   };
 }
 
-export async function submitDurableIntake(work, submission, { deadlines = true } = {}) {
+export async function submitDurableIntake(work, submission, { signal = AbortSignal.timeout(5000) } = {}) {
   const directory = await openSocketDirectory(work);
   try {
     await new Promise((resolve, reject) => {
       const body = JSON.stringify(submission);
       const client = request({
         socketPath: join("/proc/self/fd", String(directory.fd), "intake.sock"),
-        method: "POST", path: "/turn", ...(deadlines && { signal: AbortSignal.timeout(5000) }),
+        method: "POST", path: "/turn", signal,
         headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
       }, response => {
         response.once("error", reject);

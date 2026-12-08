@@ -52,11 +52,19 @@ export async function bindWorker({ plan, config }) {
       gateway.closed = gatewayClosed;
       return {
         environmentId: lane.environment,
-        async project() { return { runs: active ? [active.run] : [], attempts: active ? [active.attempt] : [] }; },
+        async project() {
+          const runs = active ? [active.run] : [];
+          if (active?.run.id === "run-3" && config.controlStatus === "competing") {
+            runs.push({ id: "foreign", status: "running" });
+          }
+          return { runs, attempts: active ? [active.attempt] : [] };
+        },
         async cancel(runId) {
           await appendFile(join(config.tmp, "staged-events"), "cancel " + runId + "\n");
           if (active?.run.id !== runId) throw new Error("wrong disposable run");
-          active.run = { ...active.run, status: "interrupted", completedAt: "now" };
+          const race = config.controlStatus === "race";
+          active.run = { ...active.run, status: race ? "completed" : "interrupted", completedAt: "now" };
+          if (race) throw new Error("synthetic run completed before interruption");
         },
         async processes() {
           return config.swapProcesses ?
@@ -101,8 +109,10 @@ export async function bindWorker({ plan, config }) {
               .run(runId);
             active = undefined;
           }
-          active = { run: { id: "run-3", status: config.controlStatus ?? "running",
-            ...(config.controlStatus && { completedAt: "now" }) } };
+          const status = ["completed", "failed", "interrupted"].includes(config.controlStatus)
+            ? config.controlStatus : "running";
+          active = { run: { id: config.controlStatus === "foreign" ? "foreign" : "run-3", status,
+            ...(status === "running" ? {} : { completedAt: "now" }) } };
           return { controlRunId: "run-3", turns, upstreamAttempts: requests, nativeRows: turns.length,
             denials: plan.denials.map((target, index) => ({ target, status: index ? 400 : 401,
               code: "model_access_denied", upstreamAdded: 0, rowsAdded: 0 })) };

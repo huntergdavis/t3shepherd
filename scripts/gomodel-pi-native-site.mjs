@@ -269,7 +269,7 @@ export async function bindNativePi({ plan, signal, admit, closeAdmission, openBr
     const file = join(directory, "userdata/settings.json");
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
     await save(file, settings);
-    const server = await startNativePiT3({ bin: plan.artifacts.t3, base: directory, cwd: lane.cwd, env, deadlines: false, signal });
+    const server = await startNativePiT3({ bin: plan.artifacts.t3, base: directory, cwd: lane.cwd, env, useDeadlines: false, sessionTtl: null, signal });
     stop.push(server.stop);
     return { ...server, file };
   }

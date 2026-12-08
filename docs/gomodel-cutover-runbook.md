@@ -204,7 +204,7 @@ plan when switching modes.
 
 The worker copies the pinned `artifacts.t3Archive` into its private run directory, verifies that copy, and extracts the complete release. It checks the extracted `t3` executable against its own pin and mounts the release read-only at the parent of `artifacts.t3`. Keep that destination outside the checkout and the run, isolate and temporary directories. Adjacent dependencies such as `node_modules/undici` come from the archive, and the operator’s installed directory is never mounted. The supervisor removes its extracted copy after worker exit.
 
-Claude uses its stock output settings. Direct settings retain their approved bytes. The direct-process acknowledgement allows up to 30 seconds for namespace ancestry and executable readback. The restore caller allows up to 90 seconds for stock startup, verification, shutdown and stopped-state readback. The Claude Messages stream open allows 45 seconds for staged ancestry, digest checks and response headers, with a 20-second bound for each SSE pull. These budgets grant no further admission after stage stop.
+Claude uses its stock output settings. Direct settings retain their approved bytes. Qualification checks the approved launch window before spending the one-use approval. Once started, the lane waits for provider completion or explicit cancellation and verifies shutdown before restoring settings.
 
 
 The checkout supplies the worker and supervisor. The VP supplies the separately reviewed `site-binding.mjs` in the custody directory, pinned by `adapterSha256`. It is a self-contained ES module with a named `bindWorker({ plan, config, signal })` export. The supervisor transfers its approved bytes over inherited IPC. The worker runs it inside a loopback-only network and PID namespace with a private filesystem view. The site binding is trusted operator code under the shared-UID custody model.
@@ -601,23 +601,25 @@ and token limits. The dedicated SQLite ledger records usage for accounting.
 The loopback auth CONNECT listener permits only `auth.openai.com:443`, the
 issuer and refresh destination in pinned Codex 0.171.0. It corroborates
 that host with the TLS ClientHello and passes the TLS exchange through
-opaque. Up to two connections can run at once, with 30 seconds and 1 MiB
-in each direction per connection. Processes sharing this lane namespace
-and UID rely on the approved procedural trust model.
+opaque. Up to two connections can run at once, with 1 MiB in each
+direction per connection. Tunnel connections close on disconnect or lane
+shutdown. Processes sharing this lane namespace and UID rely on the
+approved procedural trust model.
 [Pinned issuer](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/server.rs#L78)
 · [Pinned refresh destination](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/auth/manager.rs#L241)
 
 Run on the reviewed release under operator supervision with a private
-sibling TMPDIR. The activation window controls start. The enrolled lane
-stays idle until a manual request arrives and remains enrolled until
-explicit stop or a failed check.
+sibling TMPDIR. The approved activation window controls start. The CLI
+reports startup phases while it waits for the native server and ticket
+RPC. The enrolled lane stays idle until a manual request arrives and
+remains enrolled until explicit stop or a failed check.
 
 ```sh
 script="$checkout/scripts/gomodel-codex-native-enrollment.mjs"
 unit="t3shepherd-codex-native-$plan_sha256"
 /usr/bin/node "$script" target "$base" "$plan_sha256"
 systemd-run --user --unit="$unit" --collect --property=KillMode=mixed \
-  --property=TimeoutStopSec=240s --working-directory="$checkout" \
+  --property=TimeoutStopSec=infinity --working-directory="$checkout" \
   /usr/bin/env -i PATH=/usr/bin:/bin TMPDIR="$private_tmp" /usr/bin/node \
   "$script" start "$base" "$plan_sha256"
 /usr/bin/node "$script" turn "$base" "$plan_sha256" "$turn" "$request_json"
@@ -632,6 +634,31 @@ response and scoped usage. Intake reopens after the join. Treat a missing
 receipt as unresolved and submit subsequent work only through the next
 ready ordinal.
 
+Request intake, run admission, upstream open, streaming and accounting
+wait for progress without a lane deadline. Provider completion and
+disconnect settle the stream. An explicit stop cancels an in-flight turn
+and verifies transport revocation before the owned run is interrupted.
+
+Stock T3 closes RPC sockets when their sessions expire. If a scoped
+socket disconnects, the operator verifies the owned T3 process and uses
+stock session issue and ticket exchange for the same isolated environment
+and scopes. The operator can repeat a projection read or resubmit the same
+native command ID against T3's command receipt. The Responses ordinal
+stays spent and the native run keeps its original message and accounting.
+The existing five-minute expiry for an unused T3 credential remains
+owner-pending.
+[Pinned T3 socket invalidation](https://github.com/pingdotgg/t3code/blob/4b8199987cb63f82912b8f3dbe9de6a96cdb057b/apps/server/src/ws.ts#L4147-L4163)
+· [Pinned command receipt](https://github.com/pingdotgg/t3code/blob/4b8199987cb63f82912b8f3dbe9de6a96cdb057b/apps/server/src/orchestration-v2/Orchestrator.ts#L17375-L17399)
+
+Stock Codex 0.171.0 defaults to a 300,000 ms gap between SSE events and
+uses a 45-second OAuth refresh timeout. The provider setting
+`stream_idle_timeout_ms` accepts a duration in milliseconds without a
+documented disabled value or supported maximum. Zero gives the stream an
+immediate deadline. The stock values are tracked in
+[#389](https://github.com/huntergdavis/t3shepherd/issues/389).
+[Codex provider setting](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/model-provider-info/src/lib.rs#L559-L563)
+· [Pinned OAuth refresh](https://github.com/openai/codex/blob/ccf9be8cc458bd6b8336fe84d68d8893f2691a5e/codex-rs/login/src/auth/manager.rs#L1815-L1823)
+
 An upstream 401 returns an empty, locally generated 401 and spends the
 ordinal. Stock Codex reloads its login and can then refresh it through the
 auth tunnel. The lane rejects each subsequent Responses request for that
@@ -641,8 +668,10 @@ upstream Responses attempt. The rejected turn writes no usage or accounting.
 After a claimed run fails, read the private `codex-operator/failure.json`.
 It records the plan digest, failure stage and class, and the turn ordinal
 when available. A `run-admission` failure includes the last specific
-`admissionCheck` reached. The optional `httpStatus` comes from the upstream
-Responses connection. Use the restore receipt to verify recovery.
+`admissionCheck` reached. A `response-stream` failure includes a fixed
+`streamCheck` identifying the cancellation, transport, or validation
+check. The optional `httpStatus` comes from the upstream Responses
+connection. Use the restore receipt to verify recovery.
 
 On stop, check `codex-operator/restored.json` for the exact plan and
 baseline digests. The operator fences Responses and auth egress,
@@ -821,8 +850,7 @@ The plan carries `lane` with `base`, `cwd`, `project` (t3shepherd),
 with `t3`, `claude` and `gateway` pathname and SHA-256 entries respectively,
 `direct` with the saved model selection, `baselineSha256` with the exact
 settings digest, and `gatewayPort` for the dedicated namespace. Set
-`starts` and `expires` to the approved UTC times and `prompt` to the
-approved single acceptance message. The operator joins provider-reported
+`prompt` to the approved single acceptance message. The operator joins provider-reported
 input, output, and cache usage for accounting. The legacy routed path
 still traverses stock GoModel, whose ingress rejects request bodies over
 10 MiB by default. [Gateway follow-up](https://github.com/huntergdavis/t3shepherd/issues/383)
@@ -868,7 +896,7 @@ node "$RELEASE/scripts/gomodel-claude-operator.mjs" rollback "$PLAN" "$PLAN_SHA2
 ```
 
 Wait for `BASE/claude-operator/restored.json` and the apply process exit.
-Cancellation and expiry close admission before interrupting any owned
+Explicit cancellation closes admission before interrupting any owned
 active run and stopping the private processes. Restore requires the exact
 staged settings, verified shutdown, pinned executable direct entry points
 and native direct-selection readback. A `restore-refused.json` receipt
@@ -911,11 +939,9 @@ Preserve the historical restore evidence and use the existing strict
 stop and restore readback for the new lane.
 
 Use a fresh private base and a separately approved, digest-pinned plan
-with `durableEnrollment: true`. For enrollment that lasts until explicit
-stop or a failed check, omit `starts`, `expires`, and `maxTurns`. Omit
-`prompt` in either enrollment mode. A capped enrollment still requires
-all three limit fields. Its start window is at most one hour and
-`maxTurns` is from 1 to 16. Each manually admitted turn uses fresh context. The provider enforces request-size and token limits.
+with `durableEnrollment: true` and no `prompt`. Enrollment lasts until
+explicit stop or a failed verification. Each manually admitted turn uses
+fresh context. The provider enforces request-size and token limits.
 Keep the stock settings defaults in the stopped,
 post-bootstrap baseline and verify the saved direct selection before
 pinning the plan.
@@ -948,8 +974,9 @@ An operator-held OAuth source applies only to legacy FD 3 enrollment.
 A restore refusal requires reconciliation of the private base before any direct start.
 
 On a Messages refusal, inspect the worker's terminal receipt for
-`messagesStage` and the outer `messages-refused.json` if present. The
-outer receipt records only a fixed `policyStage` and a numeric HTTP
+`messagesStage` and the outer `messages-refused.json` if present. A
+joined-accounting refusal can include a fixed `accountingField` label.
+The outer receipt records only a fixed `policyStage` and a numeric HTTP
 status when observed. A host restore refusal may have a separate
 `host-restore-refused.json` with the failed host check. A missing
 receipt cannot establish that a request reached Anthropic, that the

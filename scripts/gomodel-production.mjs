@@ -124,7 +124,7 @@ async function runWorker(state, binary, project) {
   execFileSync("/usr/bin/ip", ["link", "set", "lo", "up"], { stdio: "ignore" });
   let keys, smoke;
   const peer = createQualificationPeer(process, async (operation, input, signal) => {
-    if (keys && operation === modelTierHostOperation) return peer.call(operation, input);
+    if (keys && operation === modelTierHostOperation) return peer.call(operation, input, null, signal);
     if (keys && operation === "smoke-decide" && !smoke) {
       // The observer exists only for the isolated, one-shot operator request.
       smoke = { adapterPhase: null, adapterStatus: null, nativePhase: "no_headers", nativeStatus: null };

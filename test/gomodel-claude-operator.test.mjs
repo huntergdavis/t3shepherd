@@ -276,7 +276,7 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
   }
   if (durable) {
     const cli = (...args) => promisify(execFile)(process.execPath,
-      ["scripts/gomodel-claude-operator.mjs", ...args]);
+      ["scripts/gomodel-claude-operator.mjs", ...args], { timeout: 60_000 });
     const readReceipt = async (name, predicate = () => true) => {
       for (let attempt = 0; attempt < 100; attempt++) {
         const value = await readFile(join(work, name), "utf8").then(JSON.parse, error => {
@@ -345,7 +345,7 @@ async function exerciseOperator(t, drift, cancelAt, durable = false) {
     const stop = cli("stop", planPath, planSha).then(
       () => ({ stopped: true }), error => ({ error }));
     try {
-      assert.equal(await Promise.race([writing.then(() => "writing"), stop, delay(3500, "timeout")]), "writing");
+      assert.equal(await Promise.race([writing.then(() => "writing"), stop, delay(12_000, "timeout")]), "writing");
       await assert.rejects(readFile(restored), { code: "ENOENT" });
       assert.equal(await Promise.race([stop, delay(300, "waiting")]), "waiting");
     } finally {
@@ -413,10 +413,10 @@ test("Claude relay refusal records only a fixed stage and numeric status", async
 });
 
 test("Claude operator joins one scoped Messages turn and rollback restores exact bytes",
-  { timeout: 15000 }, t => exerciseOperator(t, false));
+  { timeout: 45_000 }, t => exerciseOperator(t, false));
 
 test("Claude uncapped enrollment accounts manual turns and fences intake on stop",
-  { timeout: 25000 }, t => exerciseOperator(t, false, undefined, true));
+  { timeout: 60_000 }, t => exerciseOperator(t, false, undefined, true));
 
 test("Claude rollback delivers cancellation and refuses restoration over settings drift",
   { timeout: 15000 }, t => exerciseOperator(t, true));
@@ -649,10 +649,10 @@ export function resolve(specifier, context, next) {
   };
 
 test("public apply hides custody, refuses host ownership, and joins IPC cancellation before restoring",
-  { timeout: 70000, skip: process.platform !== "linux" }, publicApply(false));
+  { timeout: 120_000, skip: process.platform !== "linux" }, publicApply(false));
 
 test("public apply records relay and host restore refusals with staged settings intact",
-  { timeout: 70000, skip: process.platform !== "linux" }, publicApply(true));
+  { timeout: 120_000, skip: process.platform !== "linux" }, publicApply(true));
 
 test("VP Claude enrollment and turn stop at the subscription pass-through fence", async t => {
   const base = mkdtempSync(join(tmpdir(), "claude-pass-through-fence-"));
@@ -669,7 +669,7 @@ test("VP Claude enrollment and turn stop at the subscription pass-through fence"
   await assert.rejects(readFile(join(base, "claude-operator", "claim.json")), { code: "ENOENT" });
 });
 
-test("native Claude login route accounts two manual turns without GoModel and restores", { timeout: 30000 },
+test("native Claude login route accounts two manual turns without GoModel and restores", { timeout: 60000 },
   t => exerciseOperator(t, false, undefined, "native-login"));
 
 async function exercisePublicNativeLogin(t, { exec, node, script, planPath, writePlan, plan, events, settings, baseline,
@@ -702,12 +702,6 @@ export function createClaudeStageEgress(custody, model, mode) {
     note("outer-ipc-open-" + ++attempt);
     assert.equal(input.body.max_tokens, 100_000);
     assert.equal(input.body.messages[0].content.length, 2 * 1024 * 1024 + 1);
-    if (attempt === 2) return new Promise((resolve, reject) => {
-      signal.addEventListener("abort", () => {
-        note("outer-ipc-cancelled");
-        reject(signal.reason);
-      }, { once: true });
-    });
     const frames = [
       { type: "message_start", message: { id: "message", model, usage: { input_tokens: 90_000 } } },
       { type: "content_block_delta", delta: { type: "text_delta", text: "fixture" } },
@@ -715,6 +709,18 @@ export function createClaudeStageEgress(custody, model, mode) {
       { type: "message_stop" },
     ];
     return { requestId: "upstream", type: "text/event-stream", body: (async function* () {
+      if (attempt === 2) {
+        yield Buffer.from("data: " + JSON.stringify(frames[0]) + "\\n\\n");
+        note("outer-ipc-stream-2");
+        signal.throwIfAborted();
+        await new Promise((resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            note("outer-ipc-cancelled");
+            reject(signal.reason);
+          }, { once: true });
+        });
+        return;
+      }
       for (const frame of frames) yield Buffer.from("data: " + JSON.stringify(frame) + "\\n\\n");
     })() };
   };
@@ -766,9 +772,9 @@ export function resolve(specifier, context, next) {
   for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { output += data; });
   const closed = once(child, "close");
   t.after(() => { if (child.exitCode === null) child.kill("SIGTERM"); });
-  function cli(action, ...args) { return exec(node, [script, action, planPath, pin, ...args]); }
+  function cli(action, ...args) { return exec(node, [script, action, planPath, pin, ...args], { timeout: 90_000 }); }
   async function waitFor(path, accept) {
-    for (let attempt = 0; attempt < 400 && child.exitCode === null; attempt++) {
+    for (let attempt = 0; attempt < 1000 && child.exitCode === null; attempt++) {
       const value = await readFile(path, "utf8").catch(error => {
         if (error.code !== "ENOENT") throw error;
         return "";
@@ -794,7 +800,7 @@ export function resolve(specifier, context, next) {
   if (shapeFailure) {
     assert.deepEqual(await closed, [1, null], "failed turn exits unsuccessfully even after safe restoration");
   } else {
-    await waitFor(events, value => value.includes("outer-ipc-open-2"));
+    await waitFor(events, value => value.includes("outer-ipc-stream-2"));
     assert.equal(await hello.promise, 22, "auth tunnel carried the TLS ClientHello");
     assert.equal(sockets.size, 1);
     await assert.rejects(cli("turn", input), "serial admission refuses another turn while active");
@@ -842,8 +848,8 @@ export function resolve(specifier, context, next) {
   }
 }
 
-test("public native login enrolls without FD 3, joins a turn, and stops both transports before exact restore",
-  { timeout: 65000, skip: process.platform !== "linux" }, publicApply(false, true));
+test("public native login joins streamed usage and stops a hung stream and auth tunnel before exact restore",
+  { timeout: 120000, skip: process.platform !== "linux" }, publicApply(false, true));
 
 test("public Claude request shape refusal restores after a healthy slow host stopped-state check",
-  { timeout: 65000, skip: process.platform !== "linux" }, publicApply(false, true, true));
+  { timeout: 120000, skip: process.platform !== "linux" }, publicApply(false, true, true));

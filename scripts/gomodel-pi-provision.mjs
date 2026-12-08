@@ -51,7 +51,7 @@ async function seedEnvironment({ stock, t3, node, seed, seedProject }) {
     const server = await startNativePiT3({ bin, base, cwd, env: {
       PATH: "/usr/bin:/bin", HOME: base, TMPDIR: base, LANG: "C.UTF-8",
       T3CODE_DISABLE_TELEMETRY: "1", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-    }, deadlines: false });
+    }, useDeadlines: false, sessionTtl: null });
     await server.stop();
     process.stdout.write(server.environmentId);
   `;

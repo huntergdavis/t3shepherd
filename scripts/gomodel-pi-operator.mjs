@@ -233,7 +233,7 @@ async function submitTurn(root, input) {
     const live = await processIdentity(supervisor?.pid).catch(() => undefined);
     requireScope(live && live.start === supervisor.start && live.namespace === supervisor.namespace,
       "durable supervisor unavailable");
-    await submitDurableIntake(work, request, { deadlines: false });
+    await submitDurableIntake(work, request, { signal: null });
   } else {
     // Keep the exclusive reservation so a bounded turn cannot be submitted again.
     const submission = join(work, `turn-${ready.turn}`);
@@ -305,7 +305,7 @@ export async function apply(root, plan, signal, openEgress, {
       PATH: dirname(artifacts.node) + ":/usr/bin:/bin", HOME: work, TMPDIR: work, XDG_RUNTIME_DIR: work,
       T3CODE_DISABLE_TELEMETRY: "1",
       ...(directLaunch ? directLaunch.env : { T3SHEPHERD_PI_CHILD_CONFIG: childFile }),
-    }, deadlines: false, signal: lifetime });
+    }, useDeadlines: false, sessionTtl: null, signal: lifetime });
     native.identity = await processIdentity(native.pid);
     requireScope(native.environmentId === lane.environment && await readStageExecutable(native.pid) === plan.pins.t3, "native isolate");
     await native.rpc("projects.mutate", { type: "project.create", commandId: randomUUID(), projectId: lane.project,
@@ -423,7 +423,7 @@ export async function apply(root, plan, signal, openEgress, {
         // no durable request text or acknowledged file for another run.
         pendingTurn = { planSha256, turn, text };
         return true;
-      }, Infinity, { deadlines: false });
+      }, Infinity, { useDeadlines: false });
     } else {
       await runTurn(plan.prompt, 1);
       process.stdout.write(JSON.stringify({ result: "accounted", planSha256: plan.planSha256 }) + "\n");
