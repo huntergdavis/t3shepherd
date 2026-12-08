@@ -204,7 +204,7 @@ plan when switching modes.
 
 The worker copies the pinned `artifacts.t3Archive` into its private run directory, verifies that copy, and extracts the complete release. It checks the extracted `t3` executable against its own pin and mounts the release read-only at the parent of `artifacts.t3`. Keep that destination outside the checkout and the run, isolate and temporary directories. Adjacent dependencies such as `node_modules/undici` come from the archive, and the operator’s installed directory is never mounted. The supervisor removes its extracted copy after worker exit.
 
-Claude uses its stock output settings. Direct settings retain their approved bytes. The direct-process acknowledgement allows up to 30 seconds for namespace ancestry and executable readback. The restore caller allows up to 90 seconds for stock startup, verification, shutdown and stopped-state readback. The Claude Messages stream open allows 45 seconds for staged ancestry, digest checks and response headers, with a 20-second bound for each SSE pull. These budgets grant no further admission after stage stop.
+Claude uses its stock output settings. Direct settings retain their approved bytes. Qualification checks the approved launch window before spending the one-use approval. Once started, the lane waits for provider completion or explicit cancellation and verifies shutdown before restoring settings.
 
 
 The checkout supplies the worker and supervisor. The VP supplies the separately reviewed `site-binding.mjs` in the custody directory, pinned by `adapterSha256`. It is a self-contained ES module with a named `bindWorker({ plan, config, signal })` export. The supervisor transfers its approved bytes over inherited IPC. The worker runs it inside a loopback-only network and PID namespace with a private filesystem view. The site binding is trusted operator code under the shared-UID custody model.
@@ -819,8 +819,7 @@ The plan carries `lane` with `base`, `cwd`, `project` (t3shepherd),
 with `t3`, `claude` and `gateway` pathname and SHA-256 entries respectively,
 `direct` with the saved model selection, `baselineSha256` with the exact
 settings digest, and `gatewayPort` for the dedicated namespace. Set
-`starts` and `expires` to the approved UTC times and `prompt` to the
-approved single acceptance message. The operator joins provider-reported
+`prompt` to the approved single acceptance message. The operator joins provider-reported
 input, output, and cache usage for accounting. The legacy routed path
 still traverses stock GoModel, whose ingress rejects request bodies over
 10 MiB by default. [Gateway follow-up](https://github.com/huntergdavis/t3shepherd/issues/383)
@@ -866,7 +865,7 @@ node "$RELEASE/scripts/gomodel-claude-operator.mjs" rollback "$PLAN" "$PLAN_SHA2
 ```
 
 Wait for `BASE/claude-operator/restored.json` and the apply process exit.
-Cancellation and expiry close admission before interrupting any owned
+Explicit cancellation closes admission before interrupting any owned
 active run and stopping the private processes. Restore requires the exact
 staged settings, verified shutdown, pinned executable direct entry points
 and native direct-selection readback. A `restore-refused.json` receipt
@@ -909,11 +908,9 @@ Preserve the historical restore evidence and use the existing strict
 stop and restore readback for the new lane.
 
 Use a fresh private base and a separately approved, digest-pinned plan
-with `durableEnrollment: true`. For enrollment that lasts until explicit
-stop or a failed check, omit `starts`, `expires`, and `maxTurns`. Omit
-`prompt` in either enrollment mode. A capped enrollment still requires
-all three limit fields. Its start window is at most one hour and
-`maxTurns` is from 1 to 16. Each manually admitted turn uses fresh context. The provider enforces request-size and token limits.
+with `durableEnrollment: true` and no `prompt`. Enrollment lasts until
+explicit stop or a failed verification. Each manually admitted turn uses
+fresh context. The provider enforces request-size and token limits.
 Keep the stock settings defaults in the stopped,
 post-bootstrap baseline and verify the saved direct selection before
 pinning the plan.
@@ -946,8 +943,9 @@ An operator-held OAuth source applies only to legacy FD 3 enrollment.
 A restore refusal requires reconciliation of the private base before any direct start.
 
 On a Messages refusal, inspect the worker's terminal receipt for
-`messagesStage` and the outer `messages-refused.json` if present. The
-outer receipt records only a fixed `policyStage` and a numeric HTTP
+`messagesStage` and the outer `messages-refused.json` if present. A
+joined-accounting refusal can include a fixed `accountingField` label.
+The outer receipt records only a fixed `policyStage` and a numeric HTTP
 status when observed. A host restore refusal may have a separate
 `host-restore-refused.json` with the failed host check. A missing
 receipt cannot establish that a request reached Anthropic, that the

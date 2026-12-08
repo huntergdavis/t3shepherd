@@ -98,7 +98,7 @@ export function createQualificationPeer(channel, dispatch, openStream, timeoutMs
   } = {}) {
     signal.throwIfAborted();
     const id = ++sequence;
-    const close = () => { void call("stream-close", { id }).catch(() => {}); };
+    const close = () => { void call("stream-close", { id }, openTimeoutMs === null && pullTimeoutMs === null ? null : timeoutMs).catch(() => {}); };
     signal.addEventListener("abort", close, { once: true });
     try {
       const result = await call("stream-open", { id, op, input }, openTimeoutMs, signal);

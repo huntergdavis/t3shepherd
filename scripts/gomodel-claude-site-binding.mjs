@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { appendFile, mkdir, open, readFile, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { createServer, request } from "node:http";
-import { createServer as createTcpServer } from "node:net";
+import { connect as connectTcp, createServer as createTcpServer } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Readable } from "node:stream";
@@ -33,15 +33,13 @@ function requireSite(value) {
   if (!value) throw reject();
 }
 
-async function until(probe, { timeout = 25_000, signal } = {}) {
-  const end = performance.now() + timeout;
-  while (performance.now() < end) {
+async function until(probe, { signal } = {}) {
+  for (;;) {
     signal?.throwIfAborted();
     const result = await probe();
     if (result) return result;
     await delay(40, undefined, { signal });
   }
-  throw reject();
 }
 
 export async function interruptRun(server, threadId, runId) {
@@ -56,11 +54,11 @@ export async function interruptRun(server, threadId, runId) {
     const exact = runs.find(run => run.id === runId);
     requireSite(exact && (active(exact) || terminalInterrupt(exact)));
     return terminalInterrupt(exact) && !runs.some(active);
-  }, { timeout: 9000 });
+  });
 }
 
 export async function listener(handler) {
-  const server = createServer({ headersTimeout: 5000, requestTimeout: 8000 }, (req, res) => {
+  const server = createServer({ headersTimeout: 0, requestTimeout: 0 }, (req, res) => {
     void handler(req, res).catch(() => {
       if (res.headersSent) res.destroy();
       else res.writeHead(502).end();
@@ -87,25 +85,24 @@ export function managedChild(executable, args, cwd, env, { t3Shutdown = false } 
   });
   let stopping;
   return { child, stop: () => stopping ??= (async () => {
-    const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
-    try {
-      const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
-      const result = await closed;
-      // Stock T3 reports 130 for the requested shutdown of its native command.
-      const expectedExit = result.signal === "SIGTERM" || result.code === 0 || (t3Shutdown && result.code === 130);
-      if (!signalled || !expectedExit) {
-        throw Object.assign(reject(), { exitCode: result.code, exitSignal: result.signal });
-      }
-    } finally { clearTimeout(timer); }
+    const signalled = child.exitCode === null && child.signalCode === null && child.kill("SIGTERM");
+    const result = await closed;
+    // Stock T3 reports 130 for the requested shutdown of its native command.
+    const expectedExit = result.signal === "SIGTERM" || result.code === 0 || (t3Shutdown && result.code === 130);
+    if (!signalled || !expectedExit) {
+      throw Object.assign(reject(), { exitCode: result.code, exitSignal: result.signal });
+    }
   })() };
 }
 
 async function closedPort(origin) {
+  const url = new URL(origin);
+  const socket = connectTcp({ host: url.hostname, port: Number(url.port) });
   try {
-    await fetch(origin, { signal: AbortSignal.timeout(1200) });
+    await once(socket, "connect");
   } catch (error) {
-    if (error.cause?.code === "ECONNREFUSED") return;
-  }
+    if (error.code === "ECONNREFUSED") return;
+  } finally { socket.destroy(); }
   throw reject();
 }
 
@@ -120,39 +117,47 @@ function nativeRpc(ws) {
       }
     } catch { ws.close(); }
   });
-  return async (tag, payload, timeout = 6000) => {
+  ws.addEventListener("close", () => {
+    for (const finish of pending.values()) finish(null);
+  });
+  return async (tag, payload) => {
     const id = String(++sequence);
-    let timer;
     try {
-      const reply = await new Promise((resolve, rejectPromise) => {
+      const reply = await new Promise(resolve => {
         pending.set(id, resolve);
-        timer = setTimeout(() => rejectPromise(reject()), timeout);
         ws.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
       });
-      requireSite(reply._tag === "Success");
+      requireSite(reply?._tag === "Success");
       return reply.value;
     } finally {
-      clearTimeout(timer);
       pending.delete(id);
     }
   };
 }
 
-async function requestJson(url, { method = "GET", token, body, timeout = 6000 } = {}) {
-  const response = await fetch(url, { method, redirect: "error", signal: AbortSignal.timeout(timeout),
-    headers: { ...(token && { authorization: "Bearer " + token }),
-      ...(body && { "content-type": "application/json" }), "x-t3-orchestration-protocol": "2" },
-    ...(body && { body: JSON.stringify(body) }) });
-  return { status: response.status, body: await response.json() };
+async function requestJson(url, { method = "GET", token, body, signal } = {}) {
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const response = await new Promise((resolve, rejectPromise) => {
+    const req = request(url, { method, signal, agent: false, headers: {
+      ...(token && { authorization: "Bearer " + token }),
+      ...(payload && { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }),
+      "x-t3-orchestration-protocol": "2",
+    } }, resolve);
+    req.once("error", rejectPromise);
+    req.end(payload);
+  });
+  const chunks = [];
+  for await (const chunk of response) chunks.push(chunk);
+  return { status: response.statusCode, body: JSON.parse(Buffer.concat(chunks)) };
 }
 
-async function startT3(plan, config, env, token) {
+async function startT3(plan, config, env, token, signal) {
   const { t3 } = plan.artifacts;
   const { cwd, environment } = plan.lane;
   if (!token) {
     const { stdout } = await exec(t3, ["auth", "session", "issue", "--base-dir", config.base,
-      "--scope", "orchestration:operate", "--scope", "orchestration:read", "--ttl", "5m", "--token-only"],
-    { cwd, env, timeout: 35_000 });
+      "--scope", "orchestration:operate", "--scope", "orchestration:read", "--token-only"],
+    { cwd, env, signal });
     token = stdout.trim();
   }
   requireSite(bounded(token, 8192));
@@ -163,6 +168,9 @@ async function startT3(plan, config, env, token) {
   const origin = "http://127.0.0.1:" + port;
   const server = managedChild(t3, ["serve", "--base-dir", config.base, "--host", "127.0.0.1",
     "--port", String(port), "--no-browser"], cwd, env, { t3Shutdown: true });
+  const exited = new AbortController();
+  server.child.once("close", () => exited.abort(reject()));
+  const starting = signal ? AbortSignal.any([signal, exited.signal]) : exited.signal;
   let ws, stopping;
   const stop = () => stopping ??= (async () => {
     ws?.close();
@@ -172,27 +180,29 @@ async function startT3(plan, config, env, token) {
   try {
     const reported = await until(async () => {
       requireSite(server.child.exitCode === null && server.child.signalCode === null);
-      const result = await requestJson(origin + "/.well-known/t3/environment", { timeout: 1000 }).catch(() => null);
+      const result = await requestJson(origin + "/.well-known/t3/environment", { signal: starting }).catch(() => null);
       return result?.status === 200 && result.body.environmentId;
-    }, { timeout: 35_000 });
+    }, { signal: starting });
     requireSite(reported === environment);
     const result = await requestJson(origin + "/api/auth/websocket-ticket/rpc",
-      { token, method: "POST", body: {}, timeout: 25_000 });
+      { token, method: "POST", body: {}, signal: starting });
     requireSite(result.status === 200 && bounded(result.body?.ticket, 8192));
     ws = new WebSocket("ws://127.0.0.1:" + port + "/ws?wsTicket=" +
       encodeURIComponent(result.body.ticket) + "&orchestrationProtocol=2");
-    await once(ws, "open", { signal: AbortSignal.timeout(12_000) });
-    return { token, pid: server.child.pid, rpc: nativeRpc(ws), stop };
+    await once(ws, "open", { signal: starting });
+    return { token, pid: server.child.pid, rpc: nativeRpc(ws), stop,
+      processState: () => server.child.exitCode === null && server.child.signalCode === null ? "running" : "exited" };
   } catch (error) {
     await stop();
     throw error;
   }
 }
 
-export async function claudeProcess(t3, plan) {
+export async function claudeProcess(t3, plan, signal) {
   const { cwd } = plan.lane;
   const binary = plan.artifacts.claude;
   return until(async () => {
+    requireSite(t3.processState?.() !== "exited");
     const matches = [];
     for (const pid of (await readdir("/proc")).filter(name => /^\d+$/.test(name))) {
       const proc = "/proc/" + pid;
@@ -217,7 +227,7 @@ export async function claudeProcess(t3, plan) {
     }
     requireSite(matches.length <= 1);
     return matches[0];
-  }, { timeout: 12_000 });
+  }, { signal });
 }
 
 export async function readBody(req) {
@@ -252,7 +262,7 @@ export function requestSignal(req, res, stageSignal) {
     if (!res.writableFinished) client.abort();
   });
   req.once("aborted", () => client.abort());
-  return AbortSignal.any([client.signal, stageSignal, AbortSignal.timeout(75_000)]);
+  return AbortSignal.any([client.signal, stageSignal]);
 }
 
 function tokenUsage(usage, next) {
@@ -315,7 +325,7 @@ export function usageRows(path) {
   } finally { db.close(); }
 }
 
-export async function transcriptIdentity(profile, messageId, requestId, privateLogin = false) {
+export async function transcriptIdentity(profile, messageId, requestId, privateLogin = false, nativeTurn) {
   const root = join(profile, "projects");
   const ids = new Set();
   if (privateLogin) requireSite(await realpath(root) === root);
@@ -336,7 +346,8 @@ export async function transcriptIdentity(profile, messageId, requestId, privateL
     }
     for (const line of text.split("\n").filter(Boolean)) {
       const row = JSON.parse(line);
-      if (row.type === "assistant" && row.message?.id === messageId) {
+      if (row.type === "assistant" && row.message?.id === messageId &&
+          (nativeTurn === undefined || row.uuid === nativeTurn)) {
         requireSite(row.requestId === requestId);
         ids.add(JSON.stringify([row.sessionId, row.uuid]));
       }
@@ -346,7 +357,7 @@ export async function transcriptIdentity(profile, messageId, requestId, privateL
   return JSON.parse([...ids][0]);
 }
 
-export async function startGateway(plan, config, bridge, apiKey) {
+export async function startGateway(plan, config, bridge, apiKey, signal) {
   const dir = join(config.tmp, "claude-gateway");
   const db = join(dir, "usage.sqlite");
   const master = secret();
@@ -357,7 +368,7 @@ export async function startGateway(plan, config, bridge, apiKey) {
   await writeFile(gatewayConfig, JSON.stringify({
     server: { port: String(port), master_key: master, auth_verify_enabled: true,
       user_path_header: "x-gomodel-user-path", enable_passthrough_routes: true,
-      enabled_passthrough_providers: ["anthropic"], realtime_enabled: false },
+      enabled_passthrough_providers: ["anthropic"], realtime_enabled: false, stream_stall_timeout: 0 },
     offline: true,
     resilience: { retry: { max_retries: 0 }, circuit_breaker: { enabled: false } },
     admin: { endpoints_enabled: true, ui_enabled: false },
@@ -370,14 +381,17 @@ export async function startGateway(plan, config, bridge, apiKey) {
   }), { flag: "wx", mode: 0o600 });
   const { child, stop } = managedChild(plan.artifacts.gateway, [], dir,
     { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir, GOMODEL_OFFLINE: "true" });
+  const exited = new AbortController();
+  child.once("close", () => exited.abort(reject()));
+  const starting = signal ? AbortSignal.any([signal, exited.signal]) : exited.signal;
   try {
     await until(async () => {
       requireSite(child.exitCode === null && child.signalCode === null);
-      const result = await requestJson(origin + "/v1/auth/verify", { token: master, timeout: 1000 }).catch(() => null);
+      const result = await requestJson(origin + "/v1/auth/verify", { token: master, signal: starting }).catch(() => null);
       return result?.status === 200 && result.body.method === "master_key";
-    }, { timeout: 12_000 });
+    }, { signal: starting });
     const allowed = ["anthropic/" + plan.lane.model];
-    const { status, body } = await requestJson(origin + "/admin/auth-keys", { token: master, method: "POST",
+    const { status, body } = await requestJson(origin + "/admin/auth-keys", { token: master, method: "POST", signal: starting,
       body: { name: "claude-stage", allowed_models: allowed, dashboard_access: false, passthrough_access: true } });
     requireSite(status === 201 && isDeepStrictEqual(body.allowed_models, allowed) &&
       body.passthrough_access === true && !body.dashboard_access && bounded(body.value, 512));
@@ -550,7 +564,7 @@ async function bindSite({ plan, config, signal }) {
           return projection.runs.some(row => row.id === observed.runId && active(row)) &&
             projection.turnItems.find(row => row.runId === observed.runId && row.id.includes(messageId) &&
               JSON.stringify(row).includes(escaped));
-        }, { timeout: 8000, signal });
+        }, { signal });
         observed.itemId = item.id;
       }, lane.model)), res);
       wire.finishedAt = Date.now();
@@ -570,7 +584,7 @@ async function bindSite({ plan, config, signal }) {
         missing ? { "content-type": "application/json" } :
           gatewayHeaders({ "content-type": "application/json", "anthropic-version": "2023-06-01" }),
         { model: missing ? lane.model : site.outsideModel, stream: true, max_tokens: 16,
-          messages: [{ role: "user", content: "Bounded model access check." }] }, AbortSignal.timeout(8000));
+          messages: [{ role: "user", content: "Bounded model access check." }] }, signal);
       const body = await Array.fromAsync(response);
       const code = missing ? undefined : JSON.parse(Buffer.concat(body)).error?.code;
       results.push({ target, status: response.statusCode, code, upstreamAdded: bridgeRequests - before,
@@ -587,7 +601,7 @@ async function bindSite({ plan, config, signal }) {
       const observation = await until(() => {
         requireSite(!trafficViolation);
         return turns[expected - 1];
-      }, { timeout: 70_000, signal });
+      }, { signal });
       const projection = await until(async () => {
         const view = await project();
         return view.runs.some(run => run.id === observation.runId && run.status === "completed" && run.completedAt) && view;
@@ -642,7 +656,7 @@ async function bindSite({ plan, config, signal }) {
       requireSite(running.length === 1 && previous && running[0].ordinal === previous.ordinal + 1 &&
         isDeepStrictEqual(running[0].modelSelection, selection) && !joined.some(run => run.runId === running[0].id));
       return running[0];
-    }, { timeout: 15_000, signal });
+    }, { signal });
     return { controlRunId: control.id, turns: joined, upstreamAttempts: bridgeRequests, nativeRows: rows.length, denials };
   }
 
@@ -659,11 +673,11 @@ async function bindSite({ plan, config, signal }) {
       }).map(([name, value]) => ({ name, value, sensitive: false })) };
     }),
     startStage: guard("stage-start", async () => {
-      gateway = await startGateway(plan, config, loopback(upstream), gatewayProviderKey);
-      native = await startT3(plan, config, baseEnv);
+      gateway = await startGateway(plan, config, loopback(upstream), gatewayProviderKey, signal);
+      native = await startT3(plan, config, baseEnv, undefined, signal);
       return { environmentId: lane.environment, project: guard("projection", () => project()),
         processes: guard("stage-processes", async () => {
-          const claude = await claudeProcess(native, plan);
+          const claude = await claudeProcess(native, plan, signal);
           return { t3: native.pid, claude: claude.pid, gateway: gateway.pid };
         }),
         exercise: guard("exercise", exercise), cancel: runId => interruptRun(native, lane.thread, runId),

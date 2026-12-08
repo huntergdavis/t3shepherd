@@ -13,7 +13,7 @@ const privateAuth = new Set(["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTH
 const refuse = () => new Error("Private Claude lane refused");
 
 export async function bindPrivateClaude({
-  lane, directSettings, directSelection, gateway, observeRun, verifyChild, signal,
+  lane, directSettings, directSelection, gateway, observeRun, verifyChild, awaitingRun = () => true, signal,
 }) {
   const { base, cwd, project, role, threadId, environmentId } = { ...lane };
   const roleSlug = normalizeSlug(role);
@@ -43,8 +43,8 @@ export async function bindPrivateClaude({
   const shim = await startGoModelAttributionShim({ gomodelUrl: gateway.origin, claude: {
     shimToken: token, gatewayToken: gateway.token, nativeLane: { project, role: roleSlug,
       async authorize(requestSignal) {
-        const active = AbortSignal.any([lifetime, requestSignal, AbortSignal.timeout(3500)]);
-        while (!active.aborted) {
+        const active = AbortSignal.any([lifetime, requestSignal]);
+        while (!active.aborted && awaitingRun()) {
           const run = await observeRun(active);
           if (run && run.threadId === threadId && run.status === "running" && !run.completedAt &&
               typeof run.id === "string" && isDeepStrictEqual(run.modelSelection, selection)) {

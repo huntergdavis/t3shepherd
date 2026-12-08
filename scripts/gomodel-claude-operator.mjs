@@ -31,12 +31,10 @@ const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 const release = dirname(dirname(fileURLToPath(import.meta.url)));
 const inside = (path, root) => path === root || path.startsWith(root + "/");
 const nativeLoginRoute = "native-login-pass-through";
-// Restore rechecks both pinned executables in the host after the worker has
-// independently checked them. This must fit inside the public stop deadline.
-const hostRestoreTimeoutMs = 30_000;
 const isNativeLogin = plan => plan.credentialRoute === nativeLoginRoute;
 const privateHome = base => join(base, "claude-home");
-const unfinished = run => !run.completedAt;
+const terminalStatuses = new Set(["completed", "failed", "interrupted", "cancelled", "canceled"]);
+const unfinished = run => !run.completedAt && !terminalStatuses.has(run.status);
 function requireScope(value, stage) {
   if (!value) throw new Error("Claude operator refused " + stage);
 }
@@ -90,18 +88,14 @@ async function verifyArtifacts(plan, names = ["t3", "claude", "gateway"]) {
 const validTurnText = text => typeof text === "string" && text.trim();
 
 async function validatePlan(plan, durable) {
-  const { lane, gatewayPort, expires, starts } = plan;
-  const launchWindow = Date.parse(starts) <= Date.now() && Date.now() < Date.parse(expires) &&
-    Date.parse(expires) - Date.parse(starts) <= 3_600_000;
-  const unboundedEnrollment = !["starts", "expires", "maxTurns"].some(key => Object.hasOwn(plan, key));
+  const { lane, gatewayPort } = plan;
   requireScope(isAbsolute(lane.base) && lane.cwd === join(lane.base, "project") &&
     lane.project === "t3shepherd" && /^[a-z0-9-]+$/.test(lane.role) &&
     !["shared", "unassigned"].includes(lane.role) &&
     [lane.threadId, lane.environmentId].every(value => typeof value === "string" && value.length > 0) &&
     Number.isSafeInteger(gatewayPort) && gatewayPort >= 1024 && gatewayPort <= 65535 &&
-    (durable ? plan.durableEnrollment === true && plan.prompt === undefined &&
-      (unboundedEnrollment || (launchWindow && Number.isSafeInteger(plan.maxTurns) && plan.maxTurns >= 1 && plan.maxTurns <= 16)) :
-      launchWindow && plan.durableEnrollment === undefined && typeof plan.prompt === "string" &&
+    (durable ? plan.durableEnrollment === true && plan.prompt === undefined :
+      plan.durableEnrollment === undefined && typeof plan.prompt === "string" &&
       plan.prompt.length > 0),
   "plan");
   for (const path of [lane.base, lane.cwd, join(lane.base, "userdata")]) await privateDirectory(path);
@@ -286,7 +280,8 @@ function openOAuthBridge({ key, plan, lifetime, currentTurn, observe, openUpstre
   });
 }
 
-async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows, projection, observed, plan, attribution }) {
+async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows, projection, observed, plan, attribution, mark }) {
+  mark("completed run, attempt, provider turn and usage row");
   const { run, attempt, wire } = observed;
   const finished = projection.runs.find(row => row.id === run.id);
   const attempts = projection.attempts.filter(row => row.runId === run.id);
@@ -297,6 +292,7 @@ async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows,
     turns.length === 1 && fresh.length === 1, "single completed attempt and fresh row");
   const [row] = fresh;
   const pass = isNativeLogin(plan);
+  mark("usage identity and counters");
   const raw = pass ? null : JSON.parse(row.raw_data);
   const values = [wire.baseInput, wire.output, wire.create, wire.read];
   requireScope(values.every(value => value === null || (Number.isSafeInteger(value) && value >= 0)) &&
@@ -313,19 +309,28 @@ async function joinClaudeAccounting({ base, threadId, profile, beforeRows, rows,
     (raw.cache_creation_input_tokens ?? 0) === (wire.create ?? 0) && (raw.cache_read_input_tokens ?? 0) === (wire.read ?? 0)),
   "usage identity and totals");
 
-  const [sessionId, nativeTurn] = await transcriptIdentity(profile, wire.messageId, wire.requestId, pass);
+  mark("native projection item");
+  let nativeTurn;
   const db = new DatabaseSync(join(base, "userdata/statev2.sqlite"), { readOnly: true });
   try {
     const matches = db.prepare(`
-      SELECT json_extract(t.payload_json, '$.nativeTurnRef.nativeId') AS nativeTurn
+      SELECT json_extract(t.payload_json, '$.nativeTurnRef.nativeId') AS nativeTurn,
+        json_extract(i.payload_json, '$.nativeItemRef.nativeId') AS nativeItem
       FROM orchestration_v2_projection_turn_items i
       JOIN orchestration_v2_projection_provider_turns t
         ON t.provider_turn_id = i.provider_turn_id AND t.thread_id = i.thread_id
       WHERE i.thread_id = ? AND i.run_id = ? AND t.provider_turn_id = ? AND t.run_attempt_id = ?
-        AND json_extract(i.payload_json, '$.nativeItemRef.nativeId') = ?
-    `).all(threadId, run.id, turns[0].id, attempt.id, wire.messageId + ":text:0");
-    requireScope(matches.length === 1 && matches[0].nativeTurn === nativeTurn, "native transcript join");
+    `).all(threadId, run.id, turns[0].id, attempt.id);
+    const prefix = wire.messageId + ":text:";
+    const textItems = matches.filter(({ nativeItem }) =>
+      typeof nativeItem === "string" && nativeItem.startsWith(prefix) && /^\d+$/u.test(nativeItem.slice(prefix.length)));
+    const nativeTurns = new Set(textItems.map(item => item.nativeTurn));
+    requireScope(nativeTurns.size === 1, "native transcript join");
+    [nativeTurn] = nativeTurns;
+    requireScope(typeof nativeTurn === "string" && nativeTurn, "native transcript join");
   } finally { db.close(); }
+  mark("transcript message, request and turn");
+  const [sessionId] = await transcriptIdentity(profile, wire.messageId, wire.requestId, pass, nativeTurn);
   return { run: digest(run.id), attempt: digest(attempt.id), session: digest(sessionId),
     row: digest(row.request_id), input: wire.baseInput, output: wire.output, create: wire.create, read: wire.read };
 }
@@ -376,9 +381,7 @@ export async function runClaudeOperator(plan, {
   };
   if (!claimed) await publish("claim", {});
   const cancel = new AbortController();
-  const lifetime = AbortSignal.any([cancel.signal,
-    ...(!durable ? [AbortSignal.timeout(Math.max(1, Date.parse(plan.expires) - Date.now()))] : []),
-    ...(signal ? [signal] : [])]);
+  const lifetime = signal ? AbortSignal.any([cancel.signal, signal]) : cancel.signal;
   const pollCancel = async () => {
     try {
       if ((await privateBytes(join(work, "cancel.json"))).toString() === planSha) cancel.abort();
@@ -395,12 +398,12 @@ export async function runClaudeOperator(plan, {
   let closeIntake, activeTurn, readyTurn, pendingTurn, authConnect, usage;
   const ownsRun = run => queued && (!durable || run.userMessageId === activeTurn?.messageId);
   let materialized = false, startup = "not-spawned", startupStep, failure, joined;
-  let restoreStage = "admission fence", messagesStage, messagesPredicate;
+  let restoreStage = "admission fence", messagesStage, messagesPredicate, accountingField;
   const key = randomBytes(32).toString("hex");
-  const project = () => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, 5000);
-  const dispatch = (type, fields) => native.rpc("orchestration.dispatchCommand", {
+  const project = (active) => native.rpc("orchestration.getThreadProjection", { threadId: lane.threadId }, null, active);
+  const dispatch = (type, fields, active = lifetime) => native.rpc("orchestration.dispatchCommand", {
     type, commandId: randomUUID(), threadId: lane.threadId, ...fields,
-  }, 5000);
+  }, null, active);
   try {
     await fence();
     await mkdir(tmp, { mode: 0o700 });
@@ -434,7 +437,7 @@ export async function runClaudeOperator(plan, {
           observed = result;
           return;
         }
-        let view = await project();
+        let view = await project(lifetime);
         const runs = view.runs.filter(unfinished);
         if (runs.length !== 1 || !ownsRun(runs[0]) || runs[0].status !== "running") return;
         if (pass) {
@@ -446,9 +449,9 @@ export async function runClaudeOperator(plan, {
             providerInstanceId: selection.instanceId, environmentId: lane.environmentId, runId: run.id,
           }), { project: lane.project, role: lane.role, ambiguous: false });
           if (!matches() || !isDeepStrictEqual(run.modelSelection, selection)) return;
-          child = await findChild(native, { lane, artifacts: plan.artifacts });
+          child = await findChild(native, { lane, artifacts: plan.artifacts }, lifetime);
           if (!await ownsClaudeSocket(child.pid, request.socket) || !matches()) return;
-          view = await project();
+          view = await project(lifetime);
           const current = view.runs.filter(unfinished);
           if (current.length !== 1 || current[0].id !== run.id ||
               current[0].status !== "running" || !ownsRun(current[0]) || lifetime.aborted) return;
@@ -476,18 +479,19 @@ export async function runClaudeOperator(plan, {
       } };
     } else {
       gateway = await launchGateway({ artifacts: plan.artifacts, lane: { model } },
-        { tmp, site: { gatewayPort: plan.gatewayPort } }, loopback(bridge), key);
+        { tmp, site: { gatewayPort: plan.gatewayPort } }, loopback(bridge), key, lifetime);
       lifetime.throwIfAborted();
       binding = await bindPrivateClaude({
         lane, directSettings: baseline, directSelection: plan.direct, signal: lifetime,
         gateway: { origin: gateway.origin, token: gateway.key, model, authMode: "oauth" },
-        async observeRun() {
-          if (!queued || lifetime.aborted) return;
-          const runs = (await project()).runs.filter(unfinished);
+        awaitingRun: () => queued && !lifetime.aborted,
+        async observeRun(active) {
+          if (!queued || active.aborted) return;
+          const runs = (await project(active)).runs.filter(unfinished);
           if (runs.length === 1 && ownsRun(runs[0])) return { ...runs[0], threadId: lane.threadId };
         },
-        async verifyChild(run) {
-          child = await findChild(native, { lane, artifacts: plan.artifacts });
+        async verifyChild(run, active) {
+          child = await findChild(native, { lane, artifacts: plan.artifacts }, active);
           if (!await verifyChild(child, staged)) return false;
           verifiedRun = run;
           return true;
@@ -495,7 +499,7 @@ export async function runClaudeOperator(plan, {
       });
     }
     staged = binding.stagedSettings;
-    await verifyHost("stage");
+    await verifyHost("stage", lifetime);
     await fence();
     // Mark before replacement so a rename followed by readback failure is
     // subject to conservative restoration.
@@ -508,11 +512,11 @@ export async function runClaudeOperator(plan, {
     await publish("staged", { baselineSha256: plan.baselineSha256,
       candidateSanitizedSha256: digest(JSON.stringify(sanitized)) });
     phase = "native startup";
-    await verifyHost("native");
+    await verifyHost("native", lifetime);
     await fence();
     startup = "unverified";
     try {
-      native = await startNative({ bin: plan.artifacts.t3, base: lane.base, cwd: lane.cwd,
+      native = await startNative({ bin: plan.artifacts.t3, base: lane.base, cwd: lane.cwd, signal: lifetime, deadlines: false,
         env: { PATH: "/usr/bin:/bin", HOME: pass ? privateHome(lane.base) : lane.base, TMPDIR: tmp, XDG_RUNTIME_DIR: tmp, LANG: "C.UTF-8",
           GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", T3CODE_DISABLE_TELEMETRY: "1",
           CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -524,7 +528,7 @@ export async function runClaudeOperator(plan, {
       throw error;
     }
     phase = "native projection";
-    requireScope(native.environmentId === lane.environmentId && !(await project()).runs.some(unfinished),
+    requireScope(native.environmentId === lane.environmentId && !(await project(lifetime)).runs.some(unfinished),
       "native identity or active run");
     lifetime.throwIfAborted();
     const attribution = buildAttributionHeaders({ project: lane.project, role: lane.role, provider: "claudeagent" });
@@ -541,23 +545,23 @@ export async function runClaudeOperator(plan, {
         freshContext: true, dispatchMode: { type: "start_immediately" },
       });
       phase = "joined accounting";
+      accountingField = "provider completion and usage row";
       const accounting = await until(async () => {
         lifetime.throwIfAborted();
         if (!observed) return;
-        const projection = await project();
+        const projection = await project(lifetime);
         const rows = readUsage();
         const completed = projection.runs.find(row => row.id === observed.run.id && row.completedAt);
         if (completed?.status !== undefined && completed.status !== "completed") throw new Error("Native turn failed");
         if (completed && rows.some(row => !beforeRows.has(row.request_id))) return { projection, rows };
-      }, "Claude accounting", 80_000);
+      }, "Claude accounting", null, lifetime);
       joined = await joinClaudeAccounting({ ...accounting, base: lane.base, threadId: lane.threadId, profile, beforeRows,
-        observed, plan, attribution });
+        observed, plan, attribution, mark: field => { accountingField = field; } });
       lifetime.throwIfAborted();
-      if (durable) {
-        queued = false;
-        activeTurn = undefined;
-      }
+      queued = false;
+      activeTurn = undefined;
       await publish(durable ? "accounting-" + number : "accounting", joined);
+      accountingField = undefined;
     }
     phase = "routed model selection";
     await dispatch("thread.model-selection.set", { modelSelection: selection });
@@ -569,9 +573,8 @@ export async function runClaudeOperator(plan, {
             pendingTurn || planSha256 !== planSha || !validTurnText(text)) return false;
         pendingTurn = { text };
         return true;
-      }, Infinity);
-      const turnLimit = plan.maxTurns ?? Number.MAX_SAFE_INTEGER;
-      for (let turn = 1; turn <= turnLimit && !lifetime.aborted; turn++) {
+      }, Infinity, { deadlines: false });
+      for (let turn = 1; !lifetime.aborted; turn++) {
         phase = "ordinary work intake";
         readyTurn = turn;
         await publishPilotPiJson(join(work, "ordinary-ready.json"), { planSha256: planSha, turn });
@@ -601,15 +604,15 @@ export async function runClaudeOperator(plan, {
           requireScope(runs.length <= 1 && (!runs.length || ownsRun(runs[0])), "interrupt ownership");
           if (runs.length) {
             resetStage = "active run interruption";
-            await dispatch("run.interrupt", { runId: runs[0].id });
+            await dispatch("run.interrupt", { runId: runs[0].id }, null);
             await until(async () => {
               const view = await project();
               return !view.runs.some(unfinished) && view.runs.some(run =>
                 run.id === runs[0].id && run.completedAt && ["interrupted", "cancelled", "canceled"].includes(run.status));
-            }, "Claude interruption", 9000);
+            }, "Claude interruption", null);
           }
           resetStage = "direct selection reset";
-          await dispatch("thread.model-selection.set", { modelSelection: plan.direct });
+          await dispatch("thread.model-selection.set", { modelSelection: plan.direct }, null);
         }
       } catch { reset = false; }
       const exits = await Promise.allSettled([gateway?.stop(), native?.stop(), closeListener(bridge), closeIntake?.(), authConnect?.stop()]);
@@ -642,10 +645,10 @@ export async function runClaudeOperator(plan, {
       }
       restoreStage = "restore receipt";
       await publish("restored", { baselineSha256: plan.baselineSha256, direct: plan.direct, ...(failure && { failure }),
-        ...(messagesStage && { messagesStage }), ...(messagesPredicate && { messagesPredicate }) });
+        ...(failure === "joined accounting" && accountingField && { accountingField }), ...(messagesStage && { messagesStage }), ...(messagesPredicate && { messagesPredicate }) });
     } catch {
       await publish("restore-refused", { failure: "strict stopped-state verification", restoreStage,
-        ...(failure && { operationStage: failure }), ...(messagesStage && { messagesStage }), ...(messagesPredicate && { messagesPredicate }), ...(startupStep && { nativeStartupStep: startupStep }) });
+        ...(failure && { operationStage: failure }), ...(failure === "joined accounting" && accountingField && { accountingField }), ...(messagesStage && { messagesStage }), ...(messagesPredicate && { messagesPredicate }), ...(startupStep && { nativeStartupStep: startupStep }) });
       throw new Error("Claude operator restore refused");
     }
   }
@@ -706,7 +709,7 @@ async function cli([action, path, planSha, ...extra]) {
       const { planSha256, turn } = JSON.parse(await privateBytes(join(work, "ordinary-ready.json")));
       requireScope(validTurnText(text) && planSha256 === planSha && Number.isSafeInteger(turn) && turn >= 1,
         "ordinary work unavailable");
-      await submitDurableIntake(work, { planSha256, turn, text });
+      await submitDurableIntake(work, { planSha256, turn, text }, { deadlines: false });
       process.stdout.write(JSON.stringify({ turn, receipt: join(work, "accounting-" + turn + ".json") }) + "\n");
       return;
     }
@@ -727,7 +730,7 @@ async function cli([action, path, planSha, ...extra]) {
           }
           catch (error) { if (error.code !== "ENOENT") throw error; }
         }
-      }, "Claude restoration", 90_000);
+      }, "Claude restoration", null);
       requireScope(terminal.name === "restored" && terminal.receipt.planSha256 === planSha &&
         terminal.receipt.baselineSha256 === plan.baselineSha256, "restore receipt");
     }
@@ -820,12 +823,11 @@ async function cli([action, path, planSha, ...extra]) {
               return false;
             });
             policyStage = "outer serial admission";
-            requireScope(!canceled && Number.isSafeInteger(turn) && turn === opened + 1 &&
-              turn <= (plan.maxTurns ?? Number.MAX_SAFE_INTEGER), "durable OAuth admission");
+            requireScope(!canceled && Number.isSafeInteger(turn) && turn === opened + 1, "durable OAuth admission");
           }
           policyStage = "outer request admission";
           requireScope(operation === "messages" && method === "POST" && messagePath(route) &&
-            (durable || (Date.now() < Date.parse(plan.expires) && !opened)) && !stopping && !signal.aborted,
+            (durable || !opened) && !stopping && !signal.aborted,
           "outer OAuth admission");
           policyStage = "outer request shape";
           messagesPredicate = messagesShapePredicate(input?.body);
@@ -837,7 +839,7 @@ async function cli([action, path, planSha, ...extra]) {
         opened++;
         return observeClaudeOpen(upstream, { method, route, input }, signal,
           record => diagnose("messages-refused", record));
-      });
+      }, null);
     const stop = () => {
       stopping = true;
       void peer.call("cancel", {}).catch(() => {});
@@ -873,15 +875,14 @@ async function worker(path, planSha, hostNet, action) {
     requireScope(operation === "cancel", "worker operation");
     stop.abort();
     return true;
-  });
+  }, undefined, null);
   try {
     await runClaudeOperator(plan, { planSha, signal: stop.signal, claimed: true, durable: plan.durableEnrollment === true,
-      async verifyHost(phase) {
-        const deadline = phase === "restore" ? hostRestoreTimeoutMs : undefined;
-        requireScope(await peer.call("host-stopped", { phase }, deadline) === true, "host stopped-state");
+      async verifyHost(phase, active) {
+        requireScope(await peer.call("host-stopped", { phase }, null, active) === true, "host stopped-state");
       },
       openUpstream: (method, route, input, signal, turn) => peer.stream("messages", { method, route, input, turn }, signal,
-        { openTimeoutMs: 45_000, pullTimeoutMs: 20_000 }) });
+        { openTimeoutMs: null, pullTimeoutMs: null }) });
   } finally {
     if (process.connected) process.disconnect();
   }

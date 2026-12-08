@@ -106,16 +106,22 @@ test("native Claude beta Messages admits the owned current run once with a separ
   let owned = false;
   let observedRun = "unprojected-run";
   let ownershipReads = 0;
+  let awaitingRun = true;
   const binding = await bindPrivateClaude({
     lane, directSelection: selection, directSettings: Buffer.from(JSON.stringify({ providerInstances: {
       claudeAgent: { enabled: true, driver: "claudeAgent", config: { binaryPath: "/pinned/claude" }, environment: [] },
     } })),
     gateway: { origin: "http://127.0.0.1:" + server.address().port, token: gatewayToken,
       model: selection.model, authMode: "oauth" },
-    observeRun: () => ({ id: observedRun, threadId: lane.threadId, status: "running", modelSelection: selection }),
+    awaitingRun: () => awaitingRun,
+    observeRun: () => {
+      if (observedRun === "unprojected-run") awaitingRun = false;
+      return { id: observedRun, threadId: lane.threadId, status: "running", modelSelection: selection };
+    },
     verifyChild(run) {
       assert.equal(run.id, "owned-run");
       ownershipReads++;
+      if (!owned) awaitingRun = false;
       return owned;
     },
   });
@@ -133,11 +139,13 @@ test("native Claude beta Messages admits the owned current run once with a separ
   assert.equal((await send()).status, 403);
   assert.equal(ownershipReads, 0);
   observedRun = "owned-run";
+  awaitingRun = true;
   assert.equal((await send()).status, 403);
   assert.ok(ownershipReads > 0);
   assert.deepEqual(calls, []);
 
   owned = true;
+  awaitingRun = true;
   const response = await send();
   assert.equal(response.status, 200);
   assert.equal(await response.text(), responseFrame);
