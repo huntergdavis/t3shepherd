@@ -4,12 +4,12 @@ import { open } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { addAbortSignal } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { codexCanary, observeCanaryStream } from "../lib/gomodel-codex-canary.mjs";
 import { openAcknowledgementDirectory } from "../lib/gomodel-codex-operator.mjs";
 import { buildUserPath, loopbackOrigin } from "../lib/gomodel-contract.mjs";
 import { directoryAnchor, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
+import { stageNativeCodexUpload } from "./gomodel-codex-native-upload.mjs";
 
 export const nativeCodexPurpose = "codex-native-login-enrollment";
 export const codexTurnTimeoutMs = 50_000;
@@ -17,24 +17,16 @@ export const codexNativeModel = codexCanary.model;
 const route = "/v1/responses";
 const refuse = () => new Error("Native Codex relay refused");
 
-export function validCodexBudget(budget) {
-  const { uploadBytes, outputTokens, totalTokens } = budget ?? {};
-  return [uploadBytes, outputTokens, totalTokens].every(n => Number.isSafeInteger(n) && n > 0) &&
-    uploadBytes <= 1024 * 1024 && outputTokens <= 512 && outputTokens <= totalTokens && totalTokens <= 65536;
-}
-
-export function permitsNativeResponses(body, budget) {
-  return body?.model === codexNativeModel && body.stream === true && body.store === false &&
-    !Object.hasOwn(body, "previous_response_id") && !Object.hasOwn(body, "conversation") &&
-    (body.max_output_tokens === undefined ||
-      (Number.isSafeInteger(body.max_output_tokens) && body.max_output_tokens > 0 && body.max_output_tokens <= budget.outputTokens)) &&
-    Buffer.byteLength(JSON.stringify(body)) <= budget.uploadBytes;
-}
+const admissionChecks = new Set([
+  "turn-dispatch", "run-projection", "run-count", "run-message", "run-state", "run-model", "run-attribution",
+  "t3-identity", "app-server-process", "app-server-arguments", "app-server-environment", "app-server-executable",
+  "app-server-socket", "app-server-identity", "lane-scope", "admission-timing", "relay-apply", "turn-reservation",
+]);
 
 export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, readStatus, revoke, stopProxy, signal }) {
-  const { lane, relayOrigin: origin, window, budget } = plan;
+  const { lane, relayOrigin: origin, window } = plan;
   if (loopbackOrigin(origin, "Codex relay") !== origin || !origin.startsWith("http://127.0.0.1:") ||
-      Number(new URL(origin).port) < 1024 || !validCodexBudget(budget)) throw refuse();
+      Number(new URL(origin).port) < 1024) throw refuse();
   const scope = buildUserPath(lane);
   const directory = await openAcknowledgementDirectory(lane.base);
   const shutdown = new AbortController();
@@ -46,7 +38,7 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
     const at = Date.parse(status?.appliedAt);
     if (status?.state !== "applied" || status.planSha256 !== planSha256 ||
         !(Date.parse(window.notBefore) <= at && at < Date.parse(window.deadline) && at <= Date.now())) throw refuse();
-    return { planSha256, epoch: window.epoch, origin, scope, model: codexNativeModel, maxRequests: 1, budget,
+    return { planSha256, epoch: window.epoch, origin, scope, model: codexNativeModel, maxRequests: 1,
       ready: true, appliedAt: status.appliedAt,
     };
   }
@@ -79,7 +71,8 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
     const disconnected = new AbortController();
     res.once("close", () => { if (!res.writableFinished) disconnected.abort(); });
     const active = AbortSignal.any([lifetime, current.signal, disconnected.signal, AbortSignal.timeout(30_000)]);
-    let stage = "request-headers", ownsRequest = false;
+    let stage = "request-headers", ownsRequest = false, upload, done, admissionCheck;
+    const noteAdmission = check => { if (admissionChecks.has(check)) admissionCheck = check; };
     function header(key, required = true) {
       const values = req.headersDistinct[key];
       if ((required || values) && values?.length !== 1) throw refuse();
@@ -89,61 +82,56 @@ export async function prepareNativeCodexRelay(plan, planSha256, { openUpstream, 
       const authorization = header("authorization"), account = header("chatgpt-account-id"), sessionId = header("session-id", false);
       if (!authorization.startsWith("Bearer ") || header("content-type").split(";")[0] !== "application/json") throw refuse();
       stage = "request-body";
-      const chunks = [];
-      let bytes = 0;
-      for await (const chunk of addAbortSignal(active, req)) {
-        bytes += chunk.length;
-        if (bytes > budget.uploadBytes) throw refuse();
-        chunks.push(chunk);
-      }
-      const body = JSON.parse(Buffer.concat(chunks));
-      if (!permitsNativeResponses(body, budget)) throw refuse();
+      upload = await stageNativeCodexUpload(req, directory, codexNativeModel, active);
       stage = "run-admission";
-      if (!await authorize(active, req.socket) || current !== turn || current.admitted) throw refuse();
+      if (!await authorize(active, req.socket, noteAdmission)) throw refuse();
+      noteAdmission("turn-reservation");
+      if (current !== turn || current.admitted) throw refuse();
       active.throwIfAborted();
       current.admitted = true;
       ownsRequest = true;
       current.failure = undefined;
-      const done = Promise.withResolvers();
+      done = Promise.withResolvers();
       current.pending = done.promise;
-      try {
-        stage = "upstream-response";
-        const requestId = randomUUID();
-        const upstream = await openUpstream({ turn: current.number, body, authorization, account, sessionId }, active);
-        active.throwIfAborted();
-        if (upstream.status === 401) {
-          // The stock client reloads cached auth before it reaches refresh.
-          // Reject its retries locally with the same status to preserve recovery.
-          current.authRejected = true;
-          current.failure = { turn: current.number, stage, failureClass: "http-status", httpStatus: 401 };
-          return unauthorized();
-        }
-        stage = "response-stream";
-        const wire = { firstDeltaMs: null, doneEvents: 0 };
-        let responseId;
-        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
-        await pipeline(observeCanaryStream(upstream.body, wire, performance.now(), (id, usage) => {
-          if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id) ||
-              usage.output_tokens > (body.max_output_tokens ?? budget.outputTokens) ||
-              usage.total_tokens > budget.totalTokens) throw refuse();
-          responseId = id;
-        }, { requireDone: false }), res, { signal: active });
-        active.throwIfAborted();
-        if (!wire.cleanEof || !responseId) throw refuse();
-        stage = "usage-record";
-        const { input_tokens, output_tokens, total_tokens } = wire.responseUsage;
-        const tokens = [input_tokens, output_tokens, total_tokens];
-        db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-          .run(requestId, responseId, route, "codex", codexNativeModel, scope, ...tokens, 200);
-        current.receipt = { epoch: window.epoch, turn: current.number, requestId, responseId, tokens,
-          attempts: 1, retries: 0, cleanEof: true, firstDelta: true };
-      } finally { done.resolve(); }
+      stage = "upstream-response";
+      const requestId = randomUUID();
+      const upstream = await openUpstream({ turn: current.number, upload, authorization, account, sessionId }, active);
+      active.throwIfAborted();
+      if (upstream.status === 401) {
+        // The stock client reloads cached auth before it reaches refresh.
+        // Reject its retries locally with the same status to preserve recovery.
+        current.authRejected = true;
+        current.failure = { turn: current.number, stage, failureClass: "http-status", httpStatus: 401 };
+        return unauthorized();
+      }
+      stage = "response-stream";
+      const wire = { firstDeltaMs: null, doneEvents: 0 };
+      let responseId;
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+      await pipeline(observeCanaryStream(upstream.body, wire, performance.now(), id => {
+        if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/u.test(id)) throw refuse();
+        responseId = id;
+      }, { requireDone: false, nativeEnrollment: true }), res, { signal: active });
+      active.throwIfAborted();
+      if (!wire.cleanEof || !responseId) throw refuse();
+      stage = "usage-record";
+      if (!wire.responseUsage) throw refuse();
+      const { input_tokens, output_tokens, total_tokens } = wire.responseUsage;
+      const tokens = [input_tokens, output_tokens, total_tokens];
+      db.prepare("INSERT INTO usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(requestId, responseId, route, "codex", codexNativeModel, scope, ...tokens, 200);
+      current.receipt = { epoch: window.epoch, turn: current.number, requestId, responseId, tokens,
+        attempts: 1, retries: 0, cleanEof: true, firstDelta: true };
     } catch (error) {
       // A concurrent request cannot overwrite the admitted request's outcome.
       if (ownsRequest || !current.admitted) current.failure ??= {
         turn: current.number, stage, failureClass: active.aborted ? "cancelled" : "refused",
+        ...(stage === "run-admission" && admissionCheck && { admissionCheck }),
       };
       throw error;
+    } finally {
+      try { await upload?.close(); }
+      finally { done?.resolve(); }
     }
   }
 

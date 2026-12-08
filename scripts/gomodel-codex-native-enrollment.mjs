@@ -4,13 +4,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
-import { openAcknowledgementDirectory, readAcknowledgement } from "../lib/gomodel-codex-operator.mjs";
+import { openAcknowledgementDirectory, readAcknowledgement, readPrivateJson } from "../lib/gomodel-codex-operator.mjs";
 import { createCodexNativeEgress, chatgptCodexOrigin, codexResponsesPath } from "../lib/gomodel-egress-relay.mjs";
 import { directoryAnchor, fileIdentity, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
 import { readIsolatedCodexPlan, requireIsolatedLane } from "./gomodel-codex-isolated-operator.mjs";
 import { codexAuthHost, startCodexAuthConnect, startCodexAuthRelay } from "./gomodel-codex-native-auth.mjs";
-import { codexNativeModel, nativeCodexPurpose, permitsNativeResponses, prepareNativeCodexRelay,
-  validCodexBudget } from "./gomodel-codex-native-relay.mjs";
+import { codexNativeModel, nativeCodexPurpose, prepareNativeCodexRelay } from "./gomodel-codex-native-relay.mjs";
+import { codexUploadChunkBytes } from "./gomodel-codex-native-upload.mjs";
 import { checkStoppedBase, isCodexTurnText, runPrivateCodexOperator } from "./gomodel-codex-private-operator.mjs";
 import { submitDurableIntake } from "./gomodel-pi-durable-intake.mjs";
 import { piReleaseDigest as releaseDirectoryDigest } from "./gomodel-pi-stage-mounts.mjs";
@@ -27,7 +27,7 @@ const isHttpStatus = status => Number.isInteger(status) && status >= 100 && stat
 async function getPlan(base, pin, host = true) {
   const plan = await readIsolatedCodexPlan(base, pin, nativeCodexPurpose, host);
   requireScope(plan.credentialRoute === "native-login-pass-through" &&
-    !Object.hasOwn(plan, "custody") && !Object.hasOwn(plan, "prompt") && validCodexBudget(plan.budget));
+    !Object.hasOwn(plan, "custody") && !Object.hasOwn(plan, "prompt"));
   return plan;
 }
 
@@ -117,15 +117,26 @@ async function start(base, pin, signal) {
       await checkNativeHome(plan);
       return true;
     }, async (operation, input, ioSignal) => {
-      const { turn, ...request } = input ?? {};
+      const { turn, contentLength, ...request } = input ?? {};
       requireScope(operation === "responses" && state === "applied" && !signal.aborted &&
         (!current || current.finished) && Number.isSafeInteger(turn) && turn === lastTurn + 1 &&
-        permitsNativeResponses(request.body, plan.budget));
+        Number.isSafeInteger(contentLength) && contentLength > 0);
       lastTurn = turn;
       upstreamStatus = undefined;
       const active = AbortSignal.any([stop.signal, ioSignal, AbortSignal.timeout(30_000)]);
       active.throwIfAborted();
-      let opening = open("POST", codexResponsesPath, request, active, (event, status) => {
+      async function* upload() {
+        for (let offset = 0; offset < contentLength;) {
+          const result = await peer.call("responses-upload", { pin, turn, offset }, 5000, active);
+          requireScope(typeof result?.chunk === "string" && result.chunk.length <= Math.ceil(codexUploadChunkBytes / 3) * 4);
+          const bytes = Buffer.from(result.chunk, "base64");
+          requireScope(bytes.length > 0 && bytes.length <= Math.min(codexUploadChunkBytes, contentLength - offset));
+          offset += bytes.length;
+          yield bytes;
+        }
+      }
+      const body = { model: codexNativeModel, stream: true, store: false };
+      let opening = open("POST", codexResponsesPath, { ...request, body, upload: upload(), contentLength }, active, (event, status) => {
         if (event === "http_status" && isHttpStatus(status)) upstreamStatus = status;
       }), closing;
       const slot = {
@@ -190,8 +201,23 @@ async function worker(base, pin, hostNetwork) {
   await checkNativeHome(plan);
   const stop = new AbortController();
   process.once("disconnect", () => stop.abort());
-  const peer = createQualificationPeer(process, (operation, input) => {
-    requireScope(operation === "cancel" && input?.pin === pin);
+  let activeUpload;
+  const peer = createQualificationPeer(process, async (operation, input) => {
+    requireScope(input?.pin === pin);
+    if (operation === "responses-upload") {
+      const current = activeUpload;
+      requireScope(current && current.turn === input.turn && !current.signal.aborted &&
+        !current.pulling && input.offset === current.offset && current.offset < current.upload.size);
+      current.pulling = true;
+      try {
+        const chunk = await current.upload.read(current.offset);
+        requireScope(chunk.length > 0 && activeUpload === current && !current.signal.aborted);
+        current.offset += chunk.length;
+        if (current.offset === current.upload.size) activeUpload = undefined;
+        return { chunk: chunk.toString("base64") };
+      } finally { current.pulling = false; }
+    }
+    requireScope(operation === "cancel");
     stop.abort();
     return true;
   });
@@ -200,7 +226,10 @@ async function worker(base, pin, hostNetwork) {
   let relay;
   try {
     relay = await prepareNativeCodexRelay(plan, pin, { readStatus, stopProxy: proxy.stop, signal: stop.signal,
-      openUpstream: (request, signal) => peer.stream("responses", request, signal, { reportUnauthorized: true }),
+      openUpstream({ upload, ...request }, signal) {
+        activeUpload = { upload, signal, turn: request.turn, offset: 0, pulling: false };
+        return peer.stream("responses", { ...request, contentLength: upload.size }, signal, { reportUnauthorized: true });
+      },
       async revoke() {
         await peer.call("fence", { pin }).catch(() => {});
         const status = await readStatus();
@@ -231,7 +260,7 @@ async function turn(base, pin, ordinal, input) {
   const work = join(base, "codex-operator");
   const number = Number(ordinal);
   const ready = await readAcknowledgement(join(work, "ordinary-ready.json"));
-  const text = (await readAcknowledgement(input))?.text;
+  const text = (await readPrivateJson(input, Infinity))?.text;
   requireScope(Number.isSafeInteger(number) && number > 0 && String(number) === ordinal &&
     ready?.planSha256 === pin && ready.turn === number && isCodexTurnText(text));
   await submitDurableIntake(work, { planSha256: pin, turn: number, text });
@@ -253,7 +282,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       else if (mode === "target" && !extra.length) {
         const plan = await getPlan(base, pin);
         receipt = { purpose: nativeCodexPurpose, planSha256: pin, lane: plan.lane,
-          relayOrigin: plan.relayOrigin, activation: plan.window, budget: plan.budget,
+          relayOrigin: plan.relayOrigin, activation: plan.window,
           upstream: chatgptCodexOrigin + codexResponsesPath, authAuthority: codexAuthHost + ":443" };
       } else throw refuse();
       process.stdout.write(JSON.stringify(receipt) + "\n");

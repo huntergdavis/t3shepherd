@@ -574,7 +574,7 @@ Set the plan purpose to `codex-native-login-enrollment` and the credential
 route to `native-login-pass-through`. Omit the prompt and custody fields.
 Pin the base and `BASE/codex-home` directory identities, the exact unused
 IPv4 loopback Responses origin, the activation epoch and window, and the
-per-turn budget. Pin `pins.t3Companions` using the release-directory digest
+lane's direct baseline. Pin `pins.t3Companions` using the release-directory digest
 of the T3 binary's adjacent `node_modules`, when present. Use a fresh
 approval file with `{decision:"approved",purpose:"codex-native-login-enrollment",planSha256}`.
 The run takes an exclusive claim in this base.
@@ -593,10 +593,9 @@ approved artifacts are mounted read-only in a loopback-only network
 namespace. The relay admits only the app-server's socket and the native
 run for the submitted message. It forwards Authorization and the
 accompanying account header in transit to `POST https://chatgpt.com/backend-api/codex/responses`
-with verified TLS. The upload and stream bounds apply to each request,
-and the original native request body stays intact. The completed usage
-must fit the approved token limits before the operator credits the turn.
-The dedicated SQLite ledger contains usage metadata.
+with verified TLS. The relay streams the native payload after checking
+its model, storage and stream scope. The provider enforces request-size
+and token limits. The dedicated SQLite ledger records usage for accounting.
 [Custom model providers](https://learn.chatgpt.com/docs/config-file/config-advanced#custom-model-providers)
 
 The loopback auth CONNECT listener permits only `auth.openai.com:443`, the
@@ -641,7 +640,8 @@ upstream Responses attempt. The rejected turn writes no usage or accounting.
 
 After a claimed run fails, read the private `codex-operator/failure.json`.
 It records the plan digest, failure stage and class, and the turn ordinal
-when available. The optional `httpStatus` comes from the upstream
+when available. A `run-admission` failure includes the last specific
+`admissionCheck` reached. The optional `httpStatus` comes from the upstream
 Responses connection. Use the restore receipt to verify recovery.
 
 On stop, check `codex-operator/restored.json` for the exact plan and
