@@ -12,11 +12,26 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildLabels, normalizeSlug, resolveGoModelUrls, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 
+// The API access each managed key is issued with and must hold: the canonical
+// api_access list of the pinned release (apiaccess.Normalize). This table is
+// the only definition of the expected groups. The issuing POST requests it
+// through the legacy passthrough flag, and checkRow requires every row to hold
+// exactly it. Granting or removing passthrough on a key is an owner decision
+// and one edit here. An entry is "standard", optionally with "passthrough":
+// the POST cannot request any other group, so issuance refuses its own key.
+const managedApiAccess = Object.freeze({
+  "claude-agent": Object.freeze(["standard", "passthrough"]),
+  codex: Object.freeze(["standard"]),
+  "pilot-pi": Object.freeze(["standard"]),
+  "decision-router": Object.freeze(["standard"]),
+  "project-usage": Object.freeze(["standard"]),
+});
+
 const specs = [
-  { name: "claude-agent", provider: "claudeAgent", models: ["anthropic/"], passthrough: true },
-  { name: "codex", provider: "codex", models: ["chatgpt/"], passthrough: false },
-  { name: "pilot-pi", provider: "pilot-pi", models: ["gemini/"], passthrough: false },
-  { name: "decision-router", models: [VIRTUAL_MODELS.decision], passthrough: false },
+  { name: "claude-agent", provider: "claudeAgent", models: ["anthropic/"] },
+  { name: "codex", provider: "codex", models: ["chatgpt/"] },
+  { name: "pilot-pi", provider: "pilot-pi", models: ["gemini/"] },
+  { name: "decision-router", models: [VIRTUAL_MODELS.decision] },
 ];
 const intent = "GoModel key issuance pending\n";
 const maxKeyBytes = 4096;
@@ -163,7 +178,7 @@ function descriptor(spec) {
     allowed_models: spec.models,
     ...(spec.userPath && { user_path: spec.userPath }),
     dashboard_access: false,
-    passthrough_access: spec.passthrough,
+    passthrough_access: managedApiAccess[spec.name].includes("passthrough"),
     // An explicit "/" would overwrite the shim's X-GoModel-User-Path.
   };
 }
@@ -172,27 +187,31 @@ function sameList(actual, expected) {
   return Array.isArray(actual) && actual.length === expected.length && expected.every(value => actual.includes(value));
 }
 
-// The canonical api_access list the pinned release stores for a descriptor.
-// The POST sends no list, so the server normalizes none to ["standard"] and
-// grants each legacy flag's group in canonical order (createAuthKeyRequest.
-// apiAccess, apiaccess.Normalize, apiaccess.Grant). It is the same list
-// apiaccess.FromFlags derives for a record without one.
-function expectedAccess(desired) {
-  return ["standard", ...(desired.passthrough_access ? ["passthrough"] : []),
-    ...(desired.dashboard_access ? ["admin"] : [])];
+// Server-supplied text in a refusal: JSON-quoted, with the C1 controls and
+// line separators JSON leaves raw escaped too, so a row cannot drive the
+// terminal. Only a key id and access lists are shown, never a key value.
+function shown(value) {
+  return JSON.stringify(value ?? null).replace(/[\u007f-\u009f\u2028\u2029]/g,
+    char => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"));
 }
 
-// v0.2.11 reads every key through AuthKey.effective, so a row always carries
-// api_access. The legacy flags are derived from it and true only for a whole
-// group: an endpoint pattern such as "/p/openai/*" or "POST /v1/embeddings"
-// widens the key without setting either flag, so the flags alone cannot show
-// the scope. A row without the field comes from a release that predates the
-// list; that release reads the key from its flags, which are checked below.
-function sameAccess(row, desired) {
-  if (row.api_access === undefined) return true;
-  const expected = expectedAccess(desired);
-  return Array.isArray(row.api_access) && row.api_access.every(entry => typeof entry === "string") &&
-    sameList(row.api_access, expected);
+// The POST sends no list, so the pinned release normalizes none to
+// ["standard"] and grants the group of each legacy flag in canonical order
+// (createAuthKeyRequest.apiAccess, apiaccess.Normalize, apiaccess.Grant).
+// Every row it returns carries api_access (AuthKey.effective). The legacy
+// flags are derived from the list and true only for a whole group: an
+// endpoint pattern such as "/p/openai/*" or "POST /v1/embeddings" widens the
+// key without setting either flag, so the flags alone cannot show the scope.
+// A row without the field comes from a release that predates the list; that
+// release reads the key from its flags, which checkRow has already checked.
+// This is a credential-correctness check, approved by the VP for #417.
+function checkAccess(row, desired) {
+  if (row.api_access === undefined) return;
+  const expected = managedApiAccess[desired.name];
+  requireCondition(Array.isArray(row.api_access) && row.api_access.every(entry => typeof entry === "string") &&
+    sameList(row.api_access, expected),
+  "A GoModel managed key conflicts with the configured scope: key " + desired.name + " id " + shown(row.id) +
+    " has api_access " + shown(row.api_access) + ", expected " + shown(expected) + ".");
 }
 
 function checkRow(row, desired) {
@@ -200,10 +219,11 @@ function checkRow(row, desired) {
     row.name === desired.name && row.enabled === true && row.active === true &&
     (row.user_path || undefined) === desired.user_path &&
     (row.dashboard_access === undefined || row.dashboard_access === false) &&
-    row.passthrough_access === desired.passthrough_access && sameAccess(row, desired) &&
+    row.passthrough_access === desired.passthrough_access &&
     row.expires_at === undefined && row.deactivated_at === undefined &&
     sameList(row.labels === undefined ? [] : row.labels, desired.labels ?? []) &&
     sameList(row.allowed_models, desired.allowed_models), "A GoModel managed key conflicts with the configured scope.");
+  checkAccess(row, desired);
 }
 
 async function verifyManaged(call, value, id, scope) {
@@ -279,8 +299,8 @@ async function bootstrap(call, master, dir, selected = specs) {
 // Runs only inside the private gateway worker. No managed credential leaves it.
 export async function bootstrapDecisionKeys(origin, master, state, project) {
   const dir = await directory(join(state, "keys"), true);
-  const decision = { name: "decision-router", models: [VIRTUAL_MODELS.decision], passthrough: false };
-  const desk = { name: "project-usage", models: ["desk-usage-only"], passthrough: false,
+  const decision = { name: "decision-router", models: [VIRTUAL_MODELS.decision] };
+  const desk = { name: "project-usage", models: ["desk-usage-only"],
     userPath: "/projects/" + normalizeSlug(project) };
   await bootstrap(gateway(origin), master, dir, [decision, desk]);
   return {

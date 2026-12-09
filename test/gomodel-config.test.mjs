@@ -91,8 +91,16 @@ async function gateway(t, onPost) {
   return { rows, posts, requests, run, cli };
 }
 
-function redacted(result) {
-  assert.doesNotMatch(result.output, /synthetic-private|sk_gom_fixture_|\{"|id-\d/);
+// A scope refusal names the conflicting key's id, which is not a credential;
+// keyId allows exactly that quoted id and nothing else.
+function redacted(result, keyId) {
+  const output = keyId === undefined ? result.output : result.output.replaceAll(JSON.stringify(keyId), "");
+  assert.doesNotMatch(output, /synthetic-private|sk_gom_fixture_|\{"|id-\d/);
+}
+
+function scopeRefusal(name, id, actual, expected) {
+  return "A GoModel managed key conflicts with the configured scope: key " + name + " id " + JSON.stringify(id) +
+    " has api_access " + JSON.stringify(actual) + ", expected " + JSON.stringify(expected) + ".";
 }
 
 test("release configuration follows the merged contract and prevents unsafe service activation", async () => {
@@ -284,10 +292,20 @@ test("an existing key is adopted only when its canonical api_access matches the 
     row.api_access = access;
     const result = await fixture.run(home);
     assert.equal(result.status, 1, JSON.stringify(access));
-    assert.match(result.output, /conflicts with the configured scope/);
-    redacted(result);
+    const [name, expected] = row === codex ? ["codex", ["standard"]] : ["claude-agent", ["standard", "passthrough"]];
+    assert.ok(result.output.includes(scopeRefusal(name, row.id, access, expected)), result.output);
+    redacted(result, row.id);
     row.api_access = saved;
   }
+  // Server text cannot reach the terminal raw: JSON escapes C0 controls, and
+  // the refusal also escapes C1 controls and line separators.
+  codex.api_access = ["standard", "\u009b2J\u001b[2J\u2028\n"];
+  const hostile = await fixture.run(home);
+  assert.equal(hostile.status, 1);
+  assert.ok(hostile.output.includes(String.raw`has api_access ["standard","\u009b2J\u001b[2J\u2028\n"], expected ["standard"].`),
+    hostile.output);
+  assert.doesNotMatch(hostile.output, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029]/);
+  codex.api_access = ["standard"];
   assert.equal(fixture.posts.length, 4);
   assert.equal((await fixture.run(home)).status, 0);
 });
@@ -315,8 +333,8 @@ test("an issued key whose canonical api_access is wider is never stored and its 
   });
   const first = await fixture.run(home);
   assert.equal(first.status, 1);
-  assert.match(first.output, /conflicts with the configured scope/);
-  redacted(first);
+  assert.ok(first.output.includes(scopeRefusal("codex", "id-2", ["standard", "/p/openai/*"], ["standard"])), first.output);
+  redacted(first, "id-2");
   assert.equal(fixture.rows.get(standardToken).passthrough_access, false);
   const retry = await fixture.run(home);
   assert.equal(retry.status, 1);
