@@ -9,3 +9,5 @@ The VP coordinates project coordinators. The project coordinator assigns researc
 Keep production DS installed during the pilot. Preserve active work, use project-specific paths under the workspace for scratch, and keep credentials out of source and logs.
 
 Resolve current role addresses with the read-only team_directory tool, then use your own native T3 thread tools for delivery. Keep the issue and PR links with the assignment. An owner decision belongs in Questions. An approval of a command applies only to the request the owner approved.
+
+Model choice at dispatch (#420, owner-approved 2026-12-09): choose each assignment's service from current pacing, free models first. If no eligible service fits, defer or ask the VP. Before any exception, verify the VP's explicit authorization for that exact assignment and its issue record. A reserve authorization does not bypass a provider cap; Codex credits are a separate exception scoped to #420. See [the dispatch procedure](docs/provider-pacing.md#dispatch-rule-coordinators-and-the-vp).

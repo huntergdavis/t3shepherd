@@ -22,7 +22,7 @@ function serviceRow(service, { u, e, shortU = null, window = "weekly", durationM
     "antigravity-gemini": "Antigravity Gemini", "antigravity-claude-gpt": "Antigravity Claude/GPT pool" };
   return {
     service, label: labels[service], tiers: service === "opencode-go" ? ["MID"] : ["FRONTIER"],
-    provenance: "fixture", state,
+    provenance: "fixture", state, observedAt: new Date(NOW - 60_000).toISOString(),
     primary: state === "reported" && u != null ? { window, usedPercent: u * 100,
       resetsAt: new Date(NOW + (1 - e) * durationMs).toISOString(), durationMs } : null,
     short: shortU == null ? null : { usedPercent: shortU * 100, resetsAt: null },
@@ -66,7 +66,7 @@ test("near-tie within 0.05 prefers the most 5-hour room; unknown 5-hour sorts la
 
 test("reserve-only, short-window block and negative h are never recommended", () => {
   const report = computePacing([
-    serviceRow("claude", { u: 0.85, e: 0.99, shortU: 0 }),      // reserve-only despite huge h
+    serviceRow("claude", { u: 0.85, e: 0.85, shortU: 0 }),      // reserve-only, reset ~25 h out (no final-day release)
     serviceRow("codex", { u: 0.10, e: 0.90, shortU: 0.85 }),    // 5-hour window full
     serviceRow("antigravity-gemini", { u: 0.90, e: 0.5 }),      // over pace and reserve-only
   ], { now: NOW });
@@ -130,7 +130,7 @@ test("expired short metadata is stale: no false block, no false near-tie room (r
 test("monthly elapsed derives from the calendar month before reset", () => {
   const report = computePacing([{
     service: "opencode-go", label: "OpenCode Go", tiers: ["MID"], provenance: "fixture", state: "reported",
-    primary: { window: "monthly", usedPercent: 27, resetsAt: "2026-12-18T00:00:00Z" }, short: null,
+    observedAt: "2026-12-08T00:00:00Z", primary: { window: "monthly", usedPercent: 27, resetsAt: "2026-12-18T00:00:00Z" }, short: null,
   }], { now: Date.parse("2026-12-08T00:00:00Z") });
   // Nov 18 -> Dec 18 is 30 days; Dec 8 is 20 days in.
   assert.ok(Math.abs(report.services[0].primary.e - 20 / 30) < 0.001);
@@ -233,13 +233,14 @@ test("readAntigravityUsage reports Gemini and the separate Claude/GPT pool in on
 
 test("readProviderPacing assembles all five rows; unknown stays distinct from zero", async () => {
   const report = await readProviderPacing({
-    now,
+    env: {}, now,
     readers: {
       claude: () => parseClaudeUsage(claudeEnvelope, NOW),
       codex: () => ({ state: "reported", observedAt: "2026-12-08T22:28:35.096Z", source: "fixture-session.jsonl",
         primary: { usedPercent: 57, windowMinutes: 10080, resetsAt: new Date(NOW + 0.54 * WEEK).toISOString() }, secondary: null }),
       go: () => ({ checkedAt: new Date(NOW).toISOString(), windows: {
         rolling: { usedPercent: 33, remainingPercent: 67, resetsAt: new Date(NOW + 2 * HOUR).toISOString() },
+        weekly: { usedPercent: 10, remainingPercent: 90, resetsAt: new Date(NOW + 0.30 * WEEK).toISOString() },
         monthly: { usedPercent: 27, remainingPercent: 73, resetsAt: "2026-12-18T00:00:00Z" } } }),
       antigravity: () => ({ state: "checked", checkedAt: new Date(NOW).toISOString(),
         gemini: { state: "reported", windows: [
@@ -253,7 +254,9 @@ test("readProviderPacing assembles all five rows; unknown stays distinct from ze
   const by = Object.fromEntries(report.services.map(service => [service.service, service]));
   assert.equal(by.claude.primary.u, 0.53);
   assert.equal(by.claude.short.u, 0.13);
-  assert.deepEqual(by.claude.extraWindows, [{ name: "weekly (Fable)", u: 0.6, resetsAt: "2026-12-10T08:59:00.000Z" }]);
+  assert.deepEqual(by.claude.extraWindows.map(({ name, u, resetsAt }) => ({ name, u, resetsAt })),
+    [{ name: "weekly (Fable)", u: 0.6, resetsAt: "2026-12-10T08:59:00.000Z" }]);
+  assert.ok(by.claude.extraWindows[0].h != null, "model-scoped windows are paced too, though not binding");
   assert.equal(by.codex.short, null);
   assert.equal(by["opencode-go"].primary.window, "monthly");
   assert.equal(by["antigravity-gemini"].primary.u, 0.77);
@@ -275,8 +278,8 @@ test("CLI --json and table work end to end with fixture readers on PATH", async 
   await writeFile(join(sessions, "rollout-fixture.jsonl"), codexEvent("2026-12-08T22:28:35.096Z",
     { used_percent: 57, window_minutes: 10080, resets_at: Math.floor(Date.now() / 1000) + 3 * 24 * 3600 }, null) + "\n");
   const agy = await agyFixture(t);
-  const env = { ...process.env, PATH: binDir + ":/usr/bin:/bin", HOME: home, CODEX_HOME: join(home, "codex"),
-    DESK_ANTIGRAVITY_CLI: agy.env.DESK_ANTIGRAVITY_CLI, OPENCODE_GO_API_KEY: "", OPENCODE_GO_API_KEY_FILE: "",
+  const env = { PATH: binDir + ":/usr/bin:/bin", HOME: home, CODEX_HOME: join(home, "codex"),
+    DESK_ANTIGRAVITY_CLI: agy.env.DESK_ANTIGRAVITY_CLI, XDG_CONFIG_HOME: join(home, "absent"),
     XDG_DATA_HOME: join(home, "absent"), PI_CODING_AGENT_DIR: join(home, "absent") };
   const json = await exec(process.execPath, [cli, "--json"], { env, cwd: home });
   const report = JSON.parse(json.stdout);

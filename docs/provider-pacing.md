@@ -1,0 +1,127 @@
+# Provider pacing, alarm and dispatch (#420)
+
+`node scripts/provider-pacing.mjs [--json]` reports, for each paid service, how
+much of each usage window is used and whether the service may take new work.
+`node scripts/route-task.mjs` (the #400 recommender) and the desk's Providers →
+Pacing card use the same report. It implements the owner's
+`[provider-balancing]` rule (reserve r = 15%, target T = (1 − r) × e,
+headroom h = T − u) with the fixes from #420. The existing reserve-only
+threshold is u ≥ 1 − r (85%), applied to each service-wide long window.
+
+**Final-day release** (owner `[provider-balancing]` addendum, 2026-12-09):
+within the final 24 hours before a weekly or monthly window resets,
+its reserve is released and the service may use that window up to 100%. For
+that window T = 1 and h = 1 − u, and its 85% reserve-only threshold does not
+apply; the action reads `reserve released` when it binds. The boundary is
+inclusive: exactly 24 hours to reset is released. Other long windows keep
+their reserve, 100% (or a reported limit) is still `capped`, and 5-hour
+windows still block at 85%. Only weekly and monthly windows are released: a
+daily or other custom long window (for example a Codex window of 1 day) keeps
+its reserve. A Codex window is monthly only when it lasts exactly 28, 29, 30
+or 31 days. Claude's per-model weekly windows are display-only: they carry the same
+`released` flag and headroom, but never bind the service or make it reserve-only.
+
+## What changed in #420
+
+| Problem on 2026-12-08/09 | Fix |
+|---|---|
+| Codex usage came from Codex CLI rollouts, which stopped when agents moved to Pi. A Nov 20 rollout was still treated as fresh while the account was at 100%. | Codex usage is read live from ChatGPT (`GET https://chatgpt.com/backend-api/wham/usage`) with Pi's `openai-codex` login, read in place and read-only (`lib/codex-live-usage.mjs`). The rollout reader stays as a fallback and is labelled `rollout-fallback` with the live failure reason. |
+| No staleness rule. | Every service: a reading older than 30 minutes, without an observation time, or whose observed long window has reset is `stale`. Stale is never recommended. The desk recomputes age and reset validity even when it serves cached observations during a refresh. |
+| Claude's weekly reset was unread, so e, T and h were null. | The `/usage` reset parser reads every format Claude Code prints: on-the-hour times without minutes (`Dec 10, 1am`), a year when it differs (`Jan 2, 2027, 1:30am`) and time-only (`8:49am`). |
+| Only one window was paced. The OpenCode Go weekly cap stopped work while pacing looked at its monthly window. | Every long window (weekly, monthly) is paced; the binding window is the one with the least h, shown as BINDING. A service at 100% in any window, or reported `limit_reached`, is `capped`. A long window at 85% or more is reserve-only, except in its final 24 hours (see Final-day release). Five-hour windows keep the owner's rule: blocked at 85%, and room breaks near ties. Claude's per-model weekly windows are shown and paced but do not bind the whole service. Both Go long windows must be observed to recommend Go; an explicit Codex refusal is still a live cap even without windows. |
+| Antigravity showed "not-configured" outside the desk. | One env file, read by the CLI, route-task, the alarm and the desk route, supplies `DESK_ANTIGRAVITY_CLI` and the Claude CLI path (`lib/pacing-env.mjs`). |
+| Nothing alerted. | `scripts/provider-pacing-alarm.mjs` tells the VP thread once per state change (see Alarm). |
+
+## Credential rules
+
+- Pi's `~/.pi/agent/auth.json` is read in place. It is never copied, moved or
+  written ([no-copied-oauth-probes]).
+- Only the `openai-codex` access token, its expiry and account id are used, in
+  memory, for one GET. The refresh token is never sent. An expired login (or one
+  within two minutes of expiry) is skipped: this tool never refreshes a login;
+  Pi renews its own.
+- No token, header, account email or response body is printed, logged or
+  returned. Gateway log messages (which can name an account) are never
+  forwarded; the alarm reads only provider, status and type.
+
+## Env file
+
+`~/.config/t3shepherd/provider-pacing.env` (override with
+`PROVIDER_PACING_ENV_FILE`). Plain `KEY=VALUE` lines; only these keys are read,
+and values already in the process environment win:
+`DESK_ANTIGRAVITY_CLI`, `DESK_ANTIGRAVITY_ENVIRONMENT_ID`, `PACING_CLAUDE_CLI`,
+`PI_CODING_AGENT_DIR`, `CODEX_HOME`, `PROVIDER_PACING_ALARM_THREAD`,
+`PROVIDER_PACING_ALARM_STATE`, `PROVIDER_PACING_T3_CLI`,
+`PROVIDER_PACING_T3_HOME`, `PROVIDER_PACING_GATEWAY_UNIT`. It holds paths and
+IDs only. See `packaging/provider-pacing.env.example`. To display host quota in
+the desk, set `DESK_ANTIGRAVITY_ENVIRONMENT_ID` to the local T3 environment, as
+for the Antigravity quota route. The desk will not read or return this host's
+pacing data for an unbound, remote or re-paired environment.
+
+## Alarm
+
+`node scripts/provider-pacing-alarm.mjs [--dry-run]`, run every 10 minutes by
+`packaging/t3shepherd-provider-alarm.{service,timer}`. Conditions per service:
+
+- `high:<window>`: at or above 85% in any window (long, 5-hour or per-model);
+- `capped`: 100% in a window, or the provider reports its limit reached;
+- `stale`: reading older than 30 minutes, without an observation time, or past
+  a long-window reset;
+- `unavailable`: no reading;
+- `limit-refusal`: a 429 or `rate_limit_error` for that provider in the
+  gateway journal (`journalctl --user -u t3shepherd-gateway`) in the last hour.
+
+When a service's set of conditions differs from the last delivered set
+(including when it clears), one message goes to the VP thread through T3's own
+`t3 thread send`. The state file is written only after a successful send, so a
+failed delivery is retried on the next run. `--dry-run` prints the message and
+saves nothing.
+
+## Dispatch rule (coordinators and the VP)
+
+**Owner-approved 2026-12-09 (#420).** Coordinators add this procedure to
+their RUNBOOKs and assignment briefs, and the VP adds it to the hourly audit.
+This is a dispatch procedure, not a T3 permission check:
+`route-task` still returns advice only and neither CLI dispatches or grants an
+exception.
+
+1. **Select from current pacing before each assignment.** Use
+   `node scripts/route-task.mjs --advise` with the assignment record or
+   `node scripts/provider-pacing.mjs --json`. Choose FREE when suitable;
+   otherwise use the recommendation for the required MID or FRONTIER tier and
+   the current roster's provider instance and model for that service. Claude
+   and Codex recommendations use `pilot-pi` with concrete Anthropic and OpenAI
+   models, not the native T3 Claude or Codex instances. Record
+   the tier, provider/model, pacing check time and recommendation in the brief.
+   If nothing eligible fits, defer or ask the VP; do not default to Opus or Codex.
+2. **Verify and record a VP override before dispatching an exception.** The VP
+   explicitly authorizes one named assignment for one service and model, with
+   the mode (`reserve` or `Codex credits`) and reason. Record those fields on
+   the work issue before dispatch and cite the comment in the brief. Verify
+   the decision directly from the VP in native T3; a shared GitHub account or
+   an issue comment claiming VP approval is not proof of identity. No blanket
+   grants or reuse for another assignment, retry or session. If authorization
+   is missing, unclear or doesn't match the assignment, don't use the exception.
+3. **Keep subscription capacity separate from credits.** A reserve override
+   may spend verified remaining subscription capacity for a flagged spike; it
+   does not make stale or unavailable data reliable or reopen a capped window.
+   A Codex-credit override uses the separately enabled paid-credit path; verify
+   that path is available before dispatch. The current Codex-credit permission
+   is for #420 only, not a default fallback or a grant for other issues. The
+   pacing report still shows the subscription as capped and does not recommend
+   it. Do not alter credentials or credit settings to obtain an exception.
+4. **VP hourly audit.** Compare the last hour's assignments with the recorded
+   recommendations and issue-linked overrides, correct drift in the next
+   assignments, and act on open provider alarms.
+
+## Deploy (after merge, by the VP)
+
+1. Write `~/.config/t3shepherd/provider-pacing.env` from the example, with the
+   local T3 environment ID, VP thread, `/home/<owner>/.local/bin/{agy,claude,t3}`,
+   the T3 data directory and a state path under the desk data directory (mode
+   600, directory 700).
+2. Check `node scripts/provider-pacing.mjs` shows all five rows and
+   `node scripts/provider-pacing-alarm.mjs --dry-run` prints the expected change.
+3. Install and start `t3shepherd-provider-alarm.timer`. The first run tells the
+   VP the current state once.
+4. Restart the desk service so it serves the Pacing card.

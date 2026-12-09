@@ -13,6 +13,8 @@ import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
+import { loadPacingEnv } from "./lib/pacing-env.mjs";
+import { cachedProviderPacing, readProviderPacingRows } from "./lib/provider-pacing.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
 import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
@@ -98,7 +100,7 @@ const rememberProject = db.prepare(
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "roi-panel.js", "reports.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "provider-pacing-card.js", "roi-panel.js", "reports.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
@@ -278,7 +280,15 @@ const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStor
 });
 
 const antigravityLifetime = new AbortController();
-const antigravityQuota = cachedAntigravityQuota({ cwd: dir, signal: antigravityLifetime.signal });
+const pacingEnv = loadPacingEnv();
+const localQuotaOrigin = ["127.0.0.1", "[::1]"].includes(t3.hostname);
+const antigravityQuota = cachedAntigravityQuota({ env: pacingEnv, cwd: dir, signal: antigravityLifetime.signal });
+// Host observations (and their in-flight/cache entries) belong only to the
+// local, operator-bound environment, never to a newly paired environment.
+const pacingEnvironment = pacingEnv.DESK_ANTIGRAVITY_ENVIRONMENT_ID;
+const providerPacing = cachedProviderPacing(() => readProviderPacingRows({
+  env: pacingEnv, cwd: dir, signal: antigravityLifetime.signal,
+}));
 
 async function antigravityQuotaRoute(req, res) {
   const { environmentId } = await descriptor();
@@ -291,12 +301,36 @@ async function antigravityQuotaRoute(req, res) {
     await checkEnvironment();
   };
   await verifyOwner();
-  const usage = ["127.0.0.1", "[::1]"].includes(t3.hostname)
-    ? await antigravityQuota(environmentId) : { state: "scope-unverified" };
+  const usage = localQuotaOrigin ? await antigravityQuota(environmentId) : { state: "scope-unverified" };
   await checkEnvironment();
   await verifyOwner();
   res.setHeader("cache-control", "no-store");
   return json(res, { environmentId, usage });
+}
+
+// Owner-only pacing report (#420): each service's binding window, action and
+// reading age, so a stale or capped service is visible on the desk.
+async function providerPacingRoute(req, res) {
+  const { environmentId } = await descriptor();
+  const verifyOwner = async () => {
+    requireDeskOwner(await deskSession({ cookie: req.headers.cookie || "" }));
+    if ((await descriptor()).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the pacing read. Retry.");
+  };
+  await verifyOwner();
+  let snapshot, unavailable;
+  if (!localQuotaOrigin || !pacingEnvironment || environmentId !== pacingEnvironment) {
+    unavailable = { state: "scope-unverified", unavailable: "Provider pacing is not bound to this desk environment." };
+  } else {
+    try {
+      snapshot = await providerPacing();
+    } catch {
+      unavailable = { unavailable: "Provider pacing could not be read." };
+    }
+  }
+  await verifyOwner();
+  res.setHeader("cache-control", "no-store");
+  return json(res, { environmentId, usage: snapshot ? snapshot() : unavailable });
 }
 
 // Owner-only, environment-bound relay to the GoModel dashboard sidecar (#403).
@@ -325,6 +359,7 @@ async function goModelDashboardRoute(req, res, target) {
 
 async function api(req, res, route) {
   if (route === "antigravity-quota" && req.method === "GET") return antigravityQuotaRoute(req, res);
+  if (route === "provider-pacing" && req.method === "GET") return providerPacingRoute(req, res);
   // Reserve ordering before authentication or request-body reads can suspend.
   // Reserving does not publish an environment; only authenticated results do.
   const observation = route === "bootstrap" ? ++observationSerial : null;

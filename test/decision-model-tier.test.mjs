@@ -9,6 +9,7 @@ import { createTypedDecisionLedger, queryDecisions, recordDecision, recordOutcom
 import { parseModelTierPolicy, recommendModelTier } from "../lib/decisions/model-tier-policy.mjs";
 import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
 import { providerForTier } from "../lib/decisions/model-tier-provider.mjs";
+import { readProviderPacing } from "../lib/provider-pacing.mjs";
 import { createCoordinatorTaskAdvisor, runCli } from "../scripts/route-task.mjs";
 
 const questionName = "needs_strong_reviewer";
@@ -325,7 +326,8 @@ test("provider pacing maps each service to T3 without changing the tier roster c
     pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "opencode-go", h: 0.2 },
   });
   for (const [service, provider, model] of [
-    ["claude", "claudeAgent", "claude-opus-5-5"],
+    ["claude", "pilot-pi", "anthropic/claude-opus-5-5"],
+    ["codex", "pilot-pi", "openai/gpt-6.2-sol"],
     ["antigravity-gemini", "antigravity", "gemini-4-carbon"],
     ["antigravity-claude-gpt", "antigravity", "claude-opus-5-5"],
   ]) {
@@ -334,10 +336,6 @@ test("provider pacing maps each service to T3 without changing the tier roster c
       pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service, h: 0.1, basis: "fixture recommendation" },
     });
   }
-  assert.deepEqual(providerForTier("deep", { defaultModel: "codex gpt-6.2-sol / gpt-6.2-astra" }, pacingReport("codex")), {
-    provider: "codex", model: "gpt-6.2-sol",
-    pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "codex", h: 0.1, basis: "fixture recommendation" },
-  });
   const none = pacingReport(null);
   none.recommendations.FRONTIER.reason = "No eligible FRONTIER service.";
   assert.deepEqual(providerForTier("deep", roster("frontier"), none), {
@@ -352,7 +350,7 @@ test("path and CLI advisors consume injected pacing and degrade to an explicit n
     tierTablePath: positionalTablePath, readPacing: async () => pacingReport("claude"),
   });
   assert.deepEqual(await recommend(["docs/security.md"]), {
-    workflow: "model_tier", ...deep, provider: "claudeAgent", model: "claude-opus-5-5",
+    workflow: "model_tier", ...deep, provider: "pilot-pi", model: "anthropic/claude-opus-5-5",
     needs_strong_reviewer: true, source: "rule", confidence: 1, reason: null, ruleId: "sensitive-path",
     pacing: { checkedAt: "2026-12-08T22:45:00.000Z", service: "claude", h: 0.1, basis: "fixture recommendation" },
   });
@@ -370,6 +368,34 @@ test("path and CLI advisors consume injected pacing and degrade to an explicit n
   const advice = await unavailable(["docs/guide.md"]);
   assert.deepEqual([advice.provider, advice.model, advice.pacing], [null, null,
     { service: null, reason: "Provider pacing unavailable." }]);
+});
+
+test("FRONTIER path CLI and structured advice turn live-shape quota into concrete Pi models", async t => {
+  const checkedAt = "2026-12-08T22:45:00.000Z", resetsAt = "2026-12-10T22:45:00.000Z";
+  const unavailable = () => ({ state: "unavailable" });
+  const readPacing = selected => () => readProviderPacing({
+    env: {}, now: () => Date.parse(checkedAt),
+    readers: {
+      claude: selected === "claude" ? () => ({ state: "reported", checkedAt, weeklyAll: { usedPercent: 25, resetsAt } }) : unavailable,
+      codex: selected === "codex" ? () => ({ state: "reported", observedAt: checkedAt,
+        primary: { usedPercent: 25, windowMinutes: 10080, resetsAt } }) : unavailable,
+      go: unavailable, antigravity: unavailable,
+    },
+  });
+  for (const [service, model] of [["claude", "anthropic/claude-opus-5-5"], ["codex", "openai/gpt-6.2-sol"]]) {
+    const read = readPacing(service);
+    const pathAdvice = await runCli(["docs/security.md"], { MODEL_TIER_TABLE_PATH: positionalTablePath }, { readPacing: read });
+    const { advisor } = localAdvisor(t, table, { readPacing: read });
+    const advice = await advisor.advise({ assignmentId: "paced-" + service, scope, taskKind: "novel-design", metadata });
+    assert.equal(pathAdvice.tier, "deep_design_debug");
+    assert.equal(advice.action, "tier.deep");
+    assert.ok(advice.decisionId);
+    for (const result of [pathAdvice, advice]) {
+      assert.equal(result.pacing.service, service);
+      assert.equal(result.provider, "pilot-pi");
+      assert.equal(result.model, model);
+    }
+  }
 });
 
 test("structured advisor adds the selected provider while preserving its tier and local decision", async t => {
