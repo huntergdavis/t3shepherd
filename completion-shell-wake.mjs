@@ -120,8 +120,11 @@ const projection = threadId => ({ tag: "orchestration.getThreadProjection", payl
 // the original task, so the run's task is resolved from the parent's records: the latest
 // app-owned record for this child that started by the run's end, else the original. When
 // another record for this child has no start time, the mapping is ambiguous and no task
-// record suppresses the wake. A native report for any of this child's tasks created after
-// the run was requested still does.
+// record suppresses the wake. A native report for that resolved task created after the run
+// was requested also suppresses it; when the mapping is ambiguous, a report for any of this
+// child's tasks does (#413). T3 also writes the exact task on each follow-up or continuation
+// run (run.delegatedTaskId). When the watcher has read it (item.delegate_run_task), that task
+// decides instead of the start-time rule.
 const settledDelivery = new Set(["acknowledged", "delivered", "disposed"]);
 function delegateRecords(view, item) {
   return (view?.subagents ?? []).filter(task => task?.origin === "app_owned" && task.childThreadId === item.source &&
@@ -143,12 +146,13 @@ function resolvedDelegateTask(records, item) {
 }
 const nativeDelegateReport = (view, item) => {
   const records = delegateRecords(view, item);
-  const tasks = new Set([item.delegate_task, ...records.map(task => task.id)]);
-  if ((view?.messages ?? []).some(message => message.threadId === item.delegate_parent &&
-      Array.isArray(message.delegatedCompletion?.taskIds) && message.delegatedCompletion.taskIds.some(task => tasks.has(task)) &&
-      Date.parse(message.createdAt) >= item.delegate_requested_at)) return true;
-  const resolved = resolvedDelegateTask(records, item);
-  return resolved !== null && records.some(task => task.id === resolved && settledDelivery.has(task.completionDelivery?.state));
+  const reported = task => (view?.messages ?? []).some(message => message.threadId === item.delegate_parent &&
+    Array.isArray(message.delegatedCompletion?.taskIds) && message.delegatedCompletion.taskIds.includes(task) &&
+    Date.parse(message.createdAt) >= item.delegate_requested_at);
+  const settled = task => records.some(record => record.id === task && settledDelivery.has(record.completionDelivery?.state));
+  const resolved = id(item.delegate_run_task) ? item.delegate_run_task : resolvedDelegateTask(records, item);
+  if (resolved === null) return [item.delegate_task, ...records.map(task => task.id)].some(reported);
+  return reported(resolved) || settled(resolved);
 };
 const wakeKind = item => item.event ? JSON.parse(item.event).kind
   : item.delegate_parent ? "delegate" : item.sweep_status ? "sweep" : "live";
@@ -316,6 +320,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const projects = new Map(), threads = new Map(), running = new Set(), queue = new Set(), staged = new Map();
   const obscured = new Map();
   let obscuredFlight;
+  // A delegate child's ended run and the exact task T3 recorded on it (#413), read once.
+  const runTasks = new Map();
+  const runKey = (source, run) => source + "\n" + run;
   const counts = Object.create(null);
   const count = (reason, amount = 1) => { counts[reason] = (counts[reason] ?? 0) + amount; };
   const laneDiagnostics = new Map();
@@ -335,6 +342,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     let row;
     try { row = ledgerRow.get(item.command_id); } catch { row = undefined; }
     const since = row ? row.terminal_at ?? row.observed_at : null;
+    if (item.delegate_parent) runTasks.delete(runKey(item.source, item.run));
     count("outcome." + outcome);
     log("Completion wake delivery " + JSON.stringify({
       outcome, kind: row?.kind ?? wakeKind(item), sends: row?.sends ?? null,
@@ -784,28 +792,58 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     })().finally(() => { obscuredFlight = null; });
   }
 
+  // T3 records the exact task on a delegate's follow-up or continuation run
+  // (run.delegatedTaskId). The read runs on its own, once per ended run, during the grace
+  // period, so the send path adds no read. A failed read, or a run without the field,
+  // leaves the start-time rule in place (#413).
+  function readRunTask(thread, current) {
+    const key = runKey(thread.id, thread.latestRunId);
+    if (runTasks.has(key)) return;
+    const entry = { at: current, task: null }, signal = controller.signal;
+    runTasks.set(key, entry);
+    entry.flight = (async () => {
+      try {
+        const [view] = await exchange(environment, [projection(thread.id)], signal);
+        const [run, extra] = byId(view?.runs, thread.latestRunId);
+        if (active(view?.thread) && view.thread.id === thread.id && view.thread.projectId === thread.projectId &&
+            run && !extra && run.threadId === thread.id && id(run.delegatedTaskId)) entry.task = run.delegatedTaskId;
+      } catch {
+        if (signal.aborted) runTasks.delete(key);
+        else count("defer.delegate-run-read");
+      } finally { entry.flight = null; }
+    })();
+  }
+  async function withRunTask(item) {
+    const entry = runTasks.get(runKey(item.source, item.run));
+    if (entry?.flight) await entry.flight;
+    return { ...item, delegate_run_task: entry?.task ?? null };
+  }
+
   // Delegate children of registered lanes are staged from the shell alone: its latest
   // run ID, status, request and end times identify the run, so staging needs no read.
   // The 15 s scan and every sweep call this; the outbox row dedupes each run.
   function stageDelegates() {
     if (lastSequence === null) return 0;
     const current = now();
-    const due = [...threads.values()].filter(thread => {
+    for (const [key, entry] of runTasks) if (entry.at < current - sweepWindowMs) runTasks.delete(key);
+    const ended = [...threads.values()].filter(thread => {
       const parent = thread.lineage?.parentThreadId, finished = timeOf(thread.latestRunCompletedAt);
       return allowedProjects.has(thread.projectId) && delegateLane(thread, parent) && id(thread.latestRunId) &&
         ["completed", "failed"].includes(thread.status) && finished !== null && finished > firstStart &&
-        finished >= current - sweepWindowMs && finished <= current - delegateGraceMs &&
+        finished >= current - sweepWindowMs && finished <= current &&
         !existing.get(environment, thread.projectId, thread.id, thread.latestRunId);
     });
-    if (!due.length) return 0;
+    if (!ended.length) return 0;
     let roles;
     try { roles = readRoles(environment); } catch { count("defer.delegate-roles"); return 0; }
     let staged = 0;
-    for (const thread of due) {
+    for (const thread of ended) {
       const project = thread.projectId, parent = thread.lineage.parentThreadId;
       const item = { environment, project, source: thread.id, delegate_parent: parent, run: thread.latestRunId,
         coordinator: delegateDestination(roles, project, parent, thread.id) };
       if (!item.coordinator || !bound(item, controller.signal)) continue;
+      readRunTask(thread, current);
+      if (timeOf(thread.latestRunCompletedAt) > current - delegateGraceMs) continue;
       try {
         staged += withRoles(environment, current => {
           if (delegateDestination(current, project, parent, thread.id) !== item.coordinator) return 0;
@@ -910,6 +948,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     if (!bound(item, signal) || route(readRoles(environment), item) !== item.coordinator)
       return count("defer.delivery-scope");
     inspectCompletion(item, signal);
+    if (item.delegate_parent) item = await withRunTask(item);
     let result = getResult.get(item.command_id)?.result_message;
     const source = {
       ...projection(item.source),
@@ -921,9 +960,13 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           // A shell-staged run is first read here (#413). Once the active source shows this
           // exact ended run and refuses it for a reason later reads cannot undo (lineage,
           // owner, delegated task, progress wake, start cutoff or age), settle the row.
-          // An end time still in the future may become eligible, so that keeps deferring.
-          if (item.ledger_kind === "shell" && active(view?.thread) && view.thread.id === item.source &&
-              view.thread.projectId === item.project && !(Date.parse(run.completedAt) > now()))
+          // A missing end time, or one still in the future, may become eligible, so that
+          // keeps deferring. A row the sweep staged was eligible when read, so its refusal
+          // is final only once its run is older than the sweep window.
+          const finished = Date.parse(run.completedAt), current = now();
+          if (active(view?.thread) && view.thread.id === item.source && view.thread.projectId === item.project &&
+              Number.isFinite(finished) && finished <= current &&
+              (item.ledger_kind === "shell" || finished < current - sweepWindowMs))
             throw new Settled("missed:ineligible");
           throw new Error("Completion sweep run no longer eligible.");
         }
@@ -1017,6 +1060,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     if (signal.aborted || lastSequence === null) return count("defer.redelivery-baseline");
     const lost = scopeLoss(item);
     if (lost) return settle(item, "missed:" + lost);
+    if (item.delegate_parent) item = await withRunTask(item);
     const event = item.event && JSON.parse(item.event);
     const result = getResult.get(item.command_id)?.result_message;
     if (!event && !item.sweep_status && !result) return settle(item, "missed:result-unavailable");
@@ -1131,7 +1175,10 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       staged.clear();
       obscured.clear();
     },
-    async idle() { await Promise.all([sweepFlight, eventFlight, obscuredFlight]); await flight; },
+    async idle() {
+      await Promise.all([sweepFlight, eventFlight, obscuredFlight, ...[...runTasks.values()].map(entry => entry.flight)]);
+      await flight;
+    },
     sweep() {
       if (lastSequence === null) return Promise.resolve();
       const runSweep = sweepFlight ??= sweepRuns(controller.signal).finally(() => { sweepFlight = null; });

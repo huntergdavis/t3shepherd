@@ -432,9 +432,13 @@ test("a native in-run subagent without a delegate task is not a delegate wake", 
 test("a delegate of an unregistered parent is not a delegate wake", async t => {
   const orphan = delegateFixture(t, { parent: "team-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" });
   orphan.t3.view("team-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+  const reads = [];
+  orphan.t3.control.delay = request => { reads.push(request.payload.threadId); };
   await orphan.wake.ingest(snapshot([...orphan.threads, shellThread("team-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "idle")]));
   await orphan.wake.sweep(); await orphan.wake.idle();
+  await orphan.wake.checkReadbacks(); await orphan.wake.idle();
   assert.deepEqual(orphan.rows(), []);
+  assert.ok(!reads.includes(delegate), "the run-task read is limited to routed delegates");
 });
 
 const repo = "huntergdavis/poolrad-decomp";
@@ -648,7 +652,11 @@ for (const parentRole of ["Coordinator", "Writer"]) {
     const child = status => shellThread(delegate, status, { lineage, forkedFrom, latestRunId: run,
       latestRunRequestedAt: iso(boot), ...(status === "completed" ? { latestRunCompletedAt: iso(completed) } : {}) });
     f.t3.view(delegate, { thread: { id: delegate, projectId: project, lineage, forkedFrom } });
-    f.t3.control.delay = () => new Promise(resolve => setTimeout(resolve, 14_900));
+    const childReads = [];
+    f.t3.control.delay = request => {
+      if (request.payload.threadId === delegate) childReads.push(Date.now());
+      return new Promise(resolve => setTimeout(resolve, 14_900));
+    };
     f.t3.control.mode = (_payload, n) => n === 1 ? "drop" : "ok";
     const wake = f.make(), stop = new AbortController();
     // Record the 15 s scan ticks so the run can end in their worst phase.
@@ -671,6 +679,8 @@ for (const parentRole of ["Coordinator", "Writer"]) {
       t.mock.timers.tick(100);
       await flush();
       completed = Date.now();
+      // #413 (7): the run carries its exact task, read once during the grace period.
+      f.t3.views.get(delegate).runs = [{ ...runOf(delegate, run, "completed", boot, completed), delegatedTaskId: delegateNode }];
       receive(update(child("completed"), 2));
       await flush();
       while (!f.t3.commits.length && Date.now() - completed <= threeMinutes) {
@@ -687,6 +697,9 @@ for (const parentRole of ["Coordinator", "Writer"]) {
       // send, redelivery due 20 s after the claim and taken at the next 15 s tick, one read
       // and the resend: 119,700 ms. A Writer parent adds one 14.9 s read per attempt: 149,600 ms.
       assert.equal(elapsed, parent === coordinator ? 119_700 : 149_600);
+      // The run's task was read once, inside the grace period: the send path added no read.
+      assert.equal(childReads.length, 1);
+      assert.ok(childReads[0] - completed < 30_000, `read ${childReads[0] - completed} ms after the run ended`);
     } finally {
       stop.abort();
       t.mock.timers.tick(30_000);
@@ -988,7 +1001,9 @@ test("an obscured run among ten slow, obscured lanes commits within 125 s: the s
 // its own task record (same childThreadId, new ID); forkedFrom still names the original
 // task. The run's own task decides suppression, in both directions and for both parents.
 const followNode = `node:delegated-task:command%3Amcp%3A${uuid(9)}%3Asend%3A${uuid(10)}`;
-function followUp(t, { parent, original = "delivered", follow, startedAt = true, report = false, laterFollow = false }) {
+const heldNode = `node:delegated-task:command%3Amcp%3A${uuid(11)}%3Asend%3A${uuid(12)}`;
+function followUp(t, { parent, original = "delivered", follow, startedAt = true, report = false, laterFollow = false,
+  originalReport = false, held, childUnreadable = false }) {
   const f = delegateFixture(t, { parent });
   const now = f.time();
   const ended = Date.parse(f.threads[2].latestRunCompletedAt);
@@ -1005,6 +1020,16 @@ function followUp(t, { parent, original = "delivered", follow, startedAt = true,
     if (report) f.t3.views.get(parent).messages.push({ id: "native-followup", threadId: parent, role: "user",
       createdAt: iso(done2 + 8_000), text: "Delegated task finished.",
       delegatedCompletion: { parentRunId: "parent-run", generation: 2, taskIds: [followNode] } });
+    // #413 (6): the original task's own report, posted after this follow-up run was requested.
+    if (originalReport) f.t3.views.get(parent).messages.push({ id: "native-original", threadId: parent, role: "user",
+      createdAt: iso(req2 + 10_000), text: "Delegated task finished.",
+      delegatedCompletion: { parentRunId: "parent-run", generation: 1, taskIds: [delegateNode] } });
+    // #413 (7): a newer held-queue follow-up created while this run was still running.
+    if (held) f.t3.views.get(parent).subagents.push(record(heldNode, held, done2 - 10_000));
+    if (childUnreadable) f.t3.control.delay = request => {
+      if (request.tag === "orchestration.getThreadProjection" && request.payload.threadId === delegate)
+        throw new Error("T3 connection closed before confirmation.");
+    };
     threads = f.threads.map(thread => thread.id !== delegate ? thread
       : { ...thread, latestRunId: run2, latestRunRequestedAt: iso(req2), latestRunCompletedAt: iso(done2) });
   }
@@ -1020,6 +1045,16 @@ for (const parentRole of ["Coordinator", "Writer"]) {
     ["follow-up reported natively", { original: "delivered", follow: "delivered", report: true }, false],
     ["follow-up reported natively, record still pending", { original: "acknowledged", follow: "pending", report: true }, false],
     ["original run pending, a later follow-up acknowledged", { original: "pending", follow: "acknowledged", laterFollow: true }, true],
+    // #413 (8): the original-task rule would wake these (reviewer PROBE2).
+    ["original pending, follow-up acknowledged in-run", { original: "pending", follow: "acknowledged" }, false],
+    ["original claimed, follow-up acknowledged in-run", { original: "claimed", follow: "acknowledged" }, false],
+    // #413 (6): only the resolved task's report counts (reviewer LATE-ORIGINAL).
+    ["follow-up pending, a later report for the original task only", { original: "delivered", follow: "pending", originalReport: true }, true],
+    // #413 (7): the run's native delegatedTaskId decides over the start-time rule.
+    ["run's own task acknowledged, a newer held follow-up pending", { original: "delivered", follow: "acknowledged", held: "pending" }, false],
+    ["run's own task pending, a newer held follow-up acknowledged", { original: "delivered", follow: "pending", held: "acknowledged" }, true],
+    ["run's own task acknowledged, a newer held follow-up pending, child unreadable (start-time rule)",
+      { original: "delivered", follow: "acknowledged", held: "pending", childUnreadable: true }, true],
   ]) {
     test(`follow-up delegate (${parentRole} parent): ${name} ${wakes ? "wakes" : "does not wake"}`, async t => {
       const f = followUp(t, { parent, ...options });
@@ -1097,6 +1132,90 @@ test("a shell-staged row whose run aged past the sweep window while unreadable s
   await f.wake.recheck();
   assert.equal(f.t3.sends.length, 0);
   assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["shell", "missed:ineligible"]]);
+});
+
+// #413 (9): an end time is required before a refusal is final.
+test("a shell-staged run the projection shows ended without an end time stays pending, then is delivered once", async t => {
+  const f = shellStaging(t);
+  await f.wake.ingest(idleShell());
+  const ended = f.time();
+  f.lane.runs = [runOf(reviewer, shellRun, "completed", ended - 60_000)];
+  await f.wake.ingest(update(endedShell("completed", ended), 2));
+  await f.wake.recheck();
+  assert.equal(f.t3.sends.length, 0);
+  assert.deepEqual(f.rows().map(row => row.status), ["pending"]);
+  assert.deepEqual(f.ledger().map(row => row.outcome), [null]);
+  f.lane.runs = [runOf(reviewer, shellRun, "completed", ended - 60_000, ended)];
+  await f.wake.recheck();
+  assert.equal(f.t3.sends.length, 1);
+  assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["shell", "delivered"]]);
+});
+
+// #413 (10): the settle needs the active source thread itself, in the row's project.
+for (const [name, change] of [
+  ["archived", thread => ({ ...thread, archivedAt: iso(Date.now()) })],
+  ["another thread", thread => ({ ...thread, id: writer })],
+  ["in another project", thread => ({ ...thread, projectId: "project-other" })],
+]) {
+  test(`a shell-staged row is not settled when the source projection's thread is ${name}`, async t => {
+    const f = shellStaging(t);
+    await f.wake.ingest(idleShell());
+    const ended = f.time();
+    f.lane.runs = [runOf(reviewer, shellRun, "completed", ended - 60_000, ended)];
+    f.lane.thread = change(f.lane.thread);
+    await f.wake.ingest(update(endedShell("completed", ended), 2));
+    await f.wake.recheck();
+    assert.equal(f.t3.sends.length, 0);
+    assert.deepEqual(f.rows().map(row => row.status), ["pending"]);
+    assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["shell", null]]);
+  });
+}
+
+// #413: a sweep-staged row was eligible when staged. A later refusal settles it only once
+// the run is past the sweep window, which no later read can undo; until then it stays pending.
+test("a sweep-staged row refused at send stays pending until its run ages past the window, then settles", async t => {
+  const f = shellStaging(t);
+  await f.wake.ingest(idleShell());
+  const ended = f.time();
+  f.lane.runs = [runOf(reviewer, shellRun, "completed", ended - 60_000, ended)];
+  // The Coordinator's projection is unavailable, so the staged row cannot be sent yet.
+  const recipient = f.t3.views.get(coordinator);
+  recipient.thread = { ...recipient.thread, archivedAt: iso(ended) };
+  await f.wake.sweep(); await f.wake.idle();
+  assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["sweep", null]]);
+  delete recipient.thread.archivedAt;
+  // Refused for a reason other than age (the shell-kind guard): still pending.
+  f.lane.runs = [{ ...runOf(reviewer, shellRun, "completed", ended - 60_000, ended), delegatedTaskId: "task-413" }];
+  await f.wake.recheck();
+  assert.deepEqual(f.rows().map(row => row.status), ["pending"]);
+  assert.deepEqual(f.ledger().map(row => row.outcome), [null]);
+  // Past the window, the same refusal is final.
+  f.advance(6 * 60 * 60_000 + 1);
+  await f.wake.recheck();
+  assert.equal(f.t3.sends.length, 0);
+  assert.deepEqual(f.rows().map(row => row.status), ["denied"]);
+  assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["sweep", "missed:ineligible"]]);
+  const reads = f.sourceReads();
+  await f.wake.recheck();
+  assert.equal(f.sourceReads(), reads);
+});
+
+test("a sweep-staged row whose send was deferred past the window settles as missed:ineligible", async t => {
+  const f = shellStaging(t);
+  await f.wake.ingest(idleShell());
+  const ended = f.time();
+  f.lane.runs = [runOf(reviewer, shellRun, "failed", ended - 60_000, ended)];
+  const recipient = f.t3.views.get(coordinator);
+  recipient.thread = { ...recipient.thread, archivedAt: iso(ended) };
+  await f.wake.sweep(); await f.wake.idle();
+  f.advance(6 * 60 * 60_000 + 1);
+  await f.wake.recheck();
+  assert.deepEqual(f.rows().map(row => row.status), ["pending"], "the recipient is still unavailable");
+  delete recipient.thread.archivedAt;
+  await f.wake.recheck();
+  assert.equal(f.t3.sends.length, 0);
+  assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["sweep", "missed:ineligible"]]);
+  assert.equal(completionWakeReport(f.db).kinds.sweep["missed:ineligible"], 1);
 });
 
 for (const status of ["completed", "failed"]) {
