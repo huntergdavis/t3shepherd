@@ -10,7 +10,15 @@ case "$(uname -s):$(uname -m)" in
   *) fail "GoModel installer supports Linux x86_64 and aarch64." ;;
 esac
 pin_module="$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/../lib/gomodel-release.mjs"
-pin() { env -i PATH=/usr/bin:/bin node -- "$pin_module" "$@" || fail "Cannot read the GoModel pin."; }
+# Node comes from the caller's PATH, like bash, curl, tar and sha256sum below:
+# the installer trusts its invoking user's environment and installs only into
+# that user's own HOME. Under sudo, PATH is sudo's secure_path. A relative
+# result (a relative PATH entry) is refused, and env -i runs the pin reader
+# with no ambient NODE_OPTIONS, NODE_PATH or other runtime settings.
+node_bin=$(command -v node) || fail "Node.js is required to read the GoModel pin."
+[[ $node_bin == /* && -f $node_bin && -x $node_bin ]] ||
+  fail "Node.js must resolve to an absolute executable path to read the GoModel pin."
+pin() { env -i "$node_bin" -- "$pin_module" "$@" || fail "Cannot read the GoModel pin."; }
 version=$(pin version)
 tag=$(pin tag)
 archive_size=$(pin archiveSize "$arch")
