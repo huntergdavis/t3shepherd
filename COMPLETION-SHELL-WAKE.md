@@ -46,7 +46,7 @@ The 15-second scan and every sweep stage active `subagent` children of a registe
 
 ### Timing bound and proposed timing controls (#405)
 
-These timing values are new or changed relative to main 8f7226ae. They are proposals pending owner approval of scope, and no live service or schedule has been changed.
+These timing values are new or changed relative to main 8f7226ae. The VP approved them on 2026-12-08 as internal parameters, not constraints. No live service or schedule was changed by this change.
 
 | Control | main 8f7226ae | Proposed |
 |---|---|---|
@@ -65,7 +65,7 @@ The bound assumes that each RPC confirms or fails within its 15-second window, t
 - **Lane completion the shell did not show running.** When coalescing hides the running state, or a run ends while the watcher is disconnected, the update or the next baseline still names the ended run (`latestRunId`, `status`, `latestRunCompletedAt`). The watcher stages it from the shell at once, with no read; the send re-reads that one source run. The bound is the live one: at most 95 s. The fixture with ten registered lanes, every read at 14.9 s and the safety sweep mid-scan measures 88.8 s.
 - **Obscured run.** A queued follow-up can replace a run seen running before its end appears. The watcher records that lane, and the 15 s scan reads every such lane concurrently until the old run ends. Detection waits at most one tick plus one 15 s window, so the wake commits within 125 s with a lost send. The fixture with ten slow lanes, all obscured, measures 104.7 s.
 - **Serial safety sweep.** The 90 s sweep still reads registered lanes one at a time. It is a safety net for runs the shell and the obscured-run record both missed, for example across a watcher restart, and it is not on the bounded path.
-- **Assumption for an owner ruling.** Deliveries drain one at a time, each taking at most three 15 s RPC windows (recipient, source, send). The bounds above are per wake. With K wakes due at once and every RPC at its full window, the K-th waits up to about (K − 1) × 45 s longer. Bounding that would need concurrent delivery, which is unbounded load or a new concurrency limit. That choice needs an owner ruling and is not implemented. All bounds also assume the proposed per-RPC window (e), scan interval (b), first redelivery (c) and delegate grace (f).
+- **Burst caveat (VP ruling, 2026-12-08).** The three-minute target is per wake, without queue contention. Deliveries drain one at a time, each taking at most three 15 s RPC windows (recipient, source, send). With K wakes due at once and every RPC at its full window, the K-th waits up to about (K − 1) × 45 s longer. There is no burst SLA, and delivery concurrency is unchanged.
 
 
 ### Delivery ledger and report (#405)
