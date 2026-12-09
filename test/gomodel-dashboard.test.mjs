@@ -684,6 +684,23 @@ test("#422: secret redaction masks secret fields at any depth and partial masks,
     plain: "https://example.invalid/docs",
     input_tokens: 5, max_tokens: 9, tokens: 3, key: "budget-key", token_count: 4, empty_secret: "", count: null,
   });
+  // Review A regressions (#428 at ff98df67): quotes inside userinfo or a query value, word-glued schemes,
+  // a fragment-like character in the password, and markup around a URL.
+  const quote = "'";
+  for (const [text, masked] of [
+    ["https://svc:pa" + quote + "SYNTHPW@mcp.invalid/sse?tok=a" + quote + "SYNTHQ", "https://" + REDACTED + "@mcp.invalid/sse?tok=" + REDACTED],
+    ["foo_https://user:pw@h/x?k=v", "foo_https://" + REDACTED + "@h/x?k=" + REDACTED],
+    ["https://u:pa#ss@host/p", "https://" + REDACTED + "@host/p"],
+    // Review B (#428 at ff98df67): "@" in the password; Go takes the last "@" before the path.
+    ["https://user:p@ss@host.invalid/x", "https://" + REDACTED + "@host.invalid/x"],
+    ["wss://a@b:c@d@host.invalid:8443?x=1", "wss://" + REDACTED + "@host.invalid:8443?x=" + REDACTED],
+    ["https://registry.invalid/@scope/pkg", "https://registry.invalid/@scope/pkg"],
+    ['x <a href="https://h/p?sig=abc">link</a> y', 'x <a href="https://h/p?sig=' + REDACTED + " y"],
+    ["see `https://h/?token=abc` end", "see `https://h/?token=" + REDACTED + " end"],
+  ]) {
+    assert.equal(redactSecrets({ text }).text, masked, text);
+    assert.ok(!/SYNTH|pw@|sig=abc|token=abc|pa#ss|p@ss|b:c/.test(redactSecrets({ text }).text), text);
+  }
   assert.equal(redactSecrets("text"), undefined);
   assert.equal(redactSecrets(null), undefined);
   let deep = {};
