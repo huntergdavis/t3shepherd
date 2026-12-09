@@ -138,6 +138,56 @@ test("final-day release: a long window within 24 h of reset is usable to 100%; 5
   assert.equal(goOk.binding, "weekly", "the released weekly window (h 0.10) still binds when it has the least headroom");
 });
 
+test("display-only Claude per-model weekly windows carry the same released flag and never bind", async () => {
+  const envelope = reset => JSON.stringify({ is_error: false, num_turns: 0, subtype: "success", local_command: "usage",
+    result: "Current session: 30% used · resets Dec 9, 8:49am (America/Los_Angeles)\n" +
+      "Current week (all models): 40% used · resets Dec 12, 1am (America/Los_Angeles)\n" +
+      "Current week (Fable): 95% used · resets " + reset + " (America/Los_Angeles)\n" });
+  const read = reset => readProviderPacing({ env: {}, now, readers: { ...unavailableReaders,
+    claude: () => parseClaudeUsage(envelope(reset), NOW) } });
+  // Model window resets in 17 h: released (T 1, h 0.05); the service binds on its all-models weekly window.
+  const inside = by(await read("Dec 10, 1am")).claude;
+  assert.deepEqual(inside.extraWindows.map(({ name, T, h, released }) => ({ name, T, h, released })),
+    [{ name: "weekly (Fable)", T: 1, h: 0.05, released: true }]);
+  assert.equal(inside.binding, "weekly");
+  assert.equal(inside.primary.released, undefined);
+  assert.equal(inside.action, "under pace");
+  // Outside its final day the model window has no flag, and still does not make the service reserve-only.
+  const outside = by(await read("Dec 11, 1am")).claude;
+  assert.equal(outside.extraWindows[0].released, undefined);
+  assert.equal(outside.action, "under pace");
+});
+
+test("final-day release is weekly/monthly only: a daily Codex window keeps its reserve, parser to recommendation", async () => {
+  const codexAt = (seconds, used = 90, after = 12 * 3600) => () => ({ ...parseCodexUsage({ rate_limit: { allowed: true,
+    primary_window: { used_percent: used, limit_window_seconds: seconds, reset_after_seconds: after } } }, NOW), sourceKind: "live" });
+  const read = codex => readProviderPacing({ env: {}, now, readers: { ...unavailableReaders, codex } });
+  // Daily (86400 s) at 90% with 12 h to reset: not released, reserve-only, nothing recommended.
+  const daily = await read(codexAt(86400));
+  const dailyRow = by(daily).codex;
+  assert.equal(dailyRow.primary.window, "custom-1440m");
+  assert.equal(dailyRow.primary.released, undefined);
+  assert.deepEqual({ action: dailyRow.action, eligible: dailyRow.eligible, recommended: daily.recommendations.FRONTIER.service },
+    { action: "reserve-only", eligible: false, recommended: null });
+  // Two days and 30 days minus a minute are also custom, never released.
+  for (const seconds of [2 * 86400, 30 * 86400 - 60])
+    assert.equal(by(await read(codexAt(seconds))).codex.action, "reserve-only", String(seconds));
+  // Calendar-month durations (28-31 days) are monthly and released in the final day; weekly too.
+  for (const days of [28, 29, 30, 31]) {
+    const report = await read(codexAt(days * 86400));
+    const row = by(report).codex;
+    assert.equal(row.primary.window, "monthly", days + " days");
+    assert.equal(row.primary.released, true);
+    assert.equal(row.action, "reserve released");
+    assert.equal(report.recommendations.FRONTIER.service, "codex");
+  }
+  const weekly = by(await read(codexAt(604800))).codex;
+  assert.equal(weekly.primary.window, "weekly");
+  assert.equal(weekly.action, "reserve released");
+  // A monthly window outside its final day keeps the 85% reserve.
+  assert.equal(by(await read(codexAt(30 * 86400, 90, 25 * 3600))).codex.action, "reserve-only");
+});
+
 test("either missing Go long window prevents a recommendation, but a measured cap still counts", async () => {
   for (const missing of ["weekly", "monthly"]) {
     const sample = goReading({ weekly: 10, monthly: 10 });

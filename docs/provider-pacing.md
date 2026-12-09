@@ -9,13 +9,17 @@ headroom h = T − u) with the fixes from #420. The existing reserve-only
 threshold is u ≥ 1 − r (85%), applied to each service-wide long window.
 
 **Final-day release** (owner `[provider-balancing]` addendum, 2026-12-09):
-within the final 24 hours before a long (weekly or monthly) window resets,
+within the final 24 hours before a weekly or monthly window resets,
 its reserve is released and the service may use that window up to 100%. For
 that window T = 1 and h = 1 − u, and its 85% reserve-only threshold does not
 apply; the action reads `reserve released` when it binds. The boundary is
 inclusive: exactly 24 hours to reset is released. Other long windows keep
 their reserve, 100% (or a reported limit) is still `capped`, and 5-hour
-windows still block at 85%.
+windows still block at 85%. Only weekly and monthly windows are released: a
+daily or other custom long window (for example a Codex window of 1 day) keeps
+its reserve. A Codex window is monthly only when it lasts exactly 28, 29, 30
+or 31 days. Claude's per-model weekly windows are display-only: they carry the same
+`released` flag and headroom, but never bind the service or make it reserve-only.
 
 ## What changed in #420
 
