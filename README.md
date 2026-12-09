@@ -35,6 +35,8 @@ The assignment contains `assignmentId`, `scope` (the registered environment and 
 
 The Coordinator supplies the verified disposition. These commands provide advice and record outcomes without dispatching work. Invoking `route-task.mjs` with repository-relative paths still uses the path-based advisor.
 
+By default, advice also reads `lib/provider-pacing.mjs` and adds a sanitized `pacing` recommendation plus the selected T3 `provider` and concrete `model` within the chosen tier. FREE remains roster-first. A pacing read failure or a tier with no eligible service produces null provider/model fields and a reason; it does not dispatch or escalate automatically. Set `MODEL_TIER_PACING=off` only for legacy offline fixtures that must not read provider quota metadata.
+
 ### OpenCode Go allowance
 
 ```sh

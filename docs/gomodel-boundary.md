@@ -115,6 +115,15 @@ The positional `route-task.mjs <path> ...` form reads the roster for its
 selected tier. Documentation paths use the MID roster default. A policy
 warning with no validated table leaves the model fields empty.
 
+Both advice forms consume the read-only provider-pacing report by default.
+The result adds only the selected service's sanitized recommendation and
+maps it to a T3 provider instance and concrete model within the tier. FREE
+uses the free roster first. Unknown pacing or no eligible service leaves
+provider and model null with a reason; the Coordinator still decides any
+escalation and dispatch. `MODEL_TIER_PACING=off` preserves legacy offline
+fixtures without reading quota metadata. Dispositions and their synchronous
+escalation contract are unchanged.
+
 The one-shot state must be a fresh, private 0700 directory. Its absolute
 `stop.sock` path must fit in 107 bytes. The reservation
 marker persists after shutdown or failed setup. Retain the directory and
