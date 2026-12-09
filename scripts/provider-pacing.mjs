@@ -57,7 +57,7 @@ if (args.includes("--help") || args.some(arg => arg !== "--json")) {
         (pick.reason ? " · " + pick.reason : ""));
     }
     console.log("Unknown is not zero; stale, capped and reserve-only services are never recommended. Reserve-only services need a " +
-      "VP/owner-flagged spike. Role moves use hysteresis " + report.policy.hysteresis + " at idle moments (coordinator decision).");
+      "VP/owner-flagged spike, except that the final 24 h before a long window resets may use it up to 100% (5-hour windows still block at 85%). Role moves use hysteresis " + report.policy.hysteresis + " at idle moments (coordinator decision).");
   }
   if (!report.services.some(service => service.state === "reported")) process.exitCode = 1;
 }

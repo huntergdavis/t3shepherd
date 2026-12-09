@@ -8,6 +8,15 @@ Pacing card use the same report. It implements the owner's
 headroom h = T − u) with the fixes from #420. The existing reserve-only
 threshold is u ≥ 1 − r (85%), applied to each service-wide long window.
 
+**Final-day release** (owner `[provider-balancing]` addendum, 2026-12-09):
+within the final 24 hours before a long (weekly or monthly) window resets,
+its reserve is released and the service may use that window up to 100%. For
+that window T = 1 and h = 1 − u, and its 85% reserve-only threshold does not
+apply; the action reads `reserve released` when it binds. The boundary is
+inclusive: exactly 24 hours to reset is released. Other long windows keep
+their reserve, 100% (or a reported limit) is still `capped`, and 5-hour
+windows still block at 85%.
+
 ## What changed in #420
 
 | Problem on 2026-12-08/09 | Fix |
@@ -15,7 +24,7 @@ threshold is u ≥ 1 − r (85%), applied to each service-wide long window.
 | Codex usage came from Codex CLI rollouts, which stopped when agents moved to Pi. A Nov 20 rollout was still treated as fresh while the account was at 100%. | Codex usage is read live from ChatGPT (`GET https://chatgpt.com/backend-api/wham/usage`) with Pi's `openai-codex` login, read in place and read-only (`lib/codex-live-usage.mjs`). The rollout reader stays as a fallback and is labelled `rollout-fallback` with the live failure reason. |
 | No staleness rule. | Every service: a reading older than 30 minutes, without an observation time, or whose observed long window has reset is `stale`. Stale is never recommended. The desk recomputes age and reset validity even when it serves cached observations during a refresh. |
 | Claude's weekly reset was unread, so e, T and h were null. | The `/usage` reset parser reads every format Claude Code prints: on-the-hour times without minutes (`Dec 10, 1am`), a year when it differs (`Jan 2, 2027, 1:30am`) and time-only (`8:49am`). |
-| Only one window was paced. The OpenCode Go weekly cap stopped work while pacing looked at its monthly window. | Every long window (weekly, monthly) is paced; the binding window is the one with the least h, shown as BINDING. A service at 100% in any window, or reported `limit_reached`, is `capped`. A long window at 85% or more is reserve-only. Five-hour windows keep the owner's rule: blocked at 85%, and room breaks near ties. Claude's per-model weekly windows are shown and paced but do not bind the whole service. Both Go long windows must be observed to recommend Go; an explicit Codex refusal is still a live cap even without windows. |
+| Only one window was paced. The OpenCode Go weekly cap stopped work while pacing looked at its monthly window. | Every long window (weekly, monthly) is paced; the binding window is the one with the least h, shown as BINDING. A service at 100% in any window, or reported `limit_reached`, is `capped`. A long window at 85% or more is reserve-only, except in its final 24 hours (see Final-day release). Five-hour windows keep the owner's rule: blocked at 85%, and room breaks near ties. Claude's per-model weekly windows are shown and paced but do not bind the whole service. Both Go long windows must be observed to recommend Go; an explicit Codex refusal is still a live cap even without windows. |
 | Antigravity showed "not-configured" outside the desk. | One env file, read by the CLI, route-task, the alarm and the desk route, supplies `DESK_ANTIGRAVITY_CLI` and the Claude CLI path (`lib/pacing-env.mjs`). |
 | Nothing alerted. | `scripts/provider-pacing-alarm.mjs` tells the VP thread once per state change (see Alarm). |
 
@@ -66,9 +75,9 @@ saves nothing.
 
 ## Dispatch rule (coordinators and the VP)
 
-**Pending owner approval.** Once approved and deployed, coordinators add this
-procedure to their RUNBOOKs and assignment briefs, and the VP adds it to the
-hourly audit. This is a dispatch procedure, not a T3 permission check:
+**Owner-approved 2026-12-09 (#420).** Coordinators add this procedure to
+their RUNBOOKs and assignment briefs, and the VP adds it to the hourly audit.
+This is a dispatch procedure, not a T3 permission check:
 `route-task` still returns advice only and neither CLI dispatches or grants an
 exception.
 

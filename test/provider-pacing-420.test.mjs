@@ -88,6 +88,56 @@ test("an OpenCode Go weekly window at 100% blocks Go even when the monthly windo
   assert.equal(okGo.primary.h, least.h);
 });
 
+test("final-day release: a long window within 24 h of reset is usable to 100%; 5-hour still blocks at 85%", () => {
+  const row = ({ service = "claude", weekly = 90, toReset, short = 10, monthly } = {}) => ({
+    service, label: service, tiers: ["FRONTIER"], provenance: "fixture", state: "reported", observedAt: iso(NOW),
+    windows: [
+      { window: "weekly", kind: "long", usedPercent: weekly, resetsAt: iso(NOW + toReset) },
+      ...(monthly ? [{ window: "monthly", kind: "long", ...monthly }] : []),
+      { window: "5h", kind: "short", usedPercent: short, resetsAt: iso(NOW + HOUR) },
+    ],
+  });
+  const pace = input => computePacing([row(input)], { now: NOW });
+  // 90% weekly, under 24 h to reset: released, eligible, h = 1 - u.
+  const released = pace({ toReset: 23 * HOUR });
+  const [claude] = released.services;
+  assert.equal(claude.windows[0].released, true);
+  assert.equal(claude.primary.T, 1);
+  assert.equal(claude.primary.h, 0.1);
+  assert.equal(claude.reserveOnly, false);
+  assert.equal(claude.eligible, true);
+  assert.equal(claude.action, "reserve released");
+  assert.equal(released.recommendations.FRONTIER.service, "claude");
+  // Exactly 24 h: released (inclusive). 24 h + 1 ms, and 25 h: reserve-only.
+  assert.equal(pace({ toReset: 24 * HOUR }).services[0].eligible, true);
+  assert.equal(pace({ toReset: 24 * HOUR }).services[0].windows[0].released, true);
+  for (const toReset of [24 * HOUR + 1, 25 * HOUR]) {
+    const [held] = pace({ toReset }).services;
+    assert.equal(held.windows[0].released, undefined);
+    assert.equal(held.reserveOnly, true);
+    assert.equal(held.action, "reserve-only");
+    assert.equal(held.eligible, false);
+  }
+  // The 5-hour window still blocks at 85% inside the release.
+  const [shortFull] = pace({ toReset: 2 * HOUR, short: 85 }).services;
+  assert.equal(shortFull.shortBlocked, true);
+  assert.equal(shortFull.action, "short-window full");
+  assert.equal(shortFull.eligible, false);
+  assert.equal(pace({ toReset: 2 * HOUR, short: 84 }).services[0].eligible, true);
+  // 100% is still capped, and an elapsed reset is still stale.
+  assert.equal(pace({ toReset: 2 * HOUR, weekly: 100 }).services[0].action, "capped");
+  assert.equal(pace({ toReset: 0 }).services[0].action, "stale reading");
+  // Release is per window: a monthly window outside its final day keeps its reserve.
+  const [go] = computePacing([row({ service: "opencode-go", toReset: 2 * HOUR,
+    monthly: { usedPercent: 90, resetsAt: iso(NOW + 9 * 24 * HOUR) } })], { now: NOW }).services;
+  assert.equal(go.reserveOnly, true);
+  assert.equal(go.eligible, false);
+  const [goOk] = computePacing([row({ service: "opencode-go", toReset: 2 * HOUR,
+    monthly: { usedPercent: 30, resetsAt: iso(NOW + 9 * 24 * HOUR) } })], { now: NOW }).services;
+  assert.equal(goOk.eligible, true);
+  assert.equal(goOk.binding, "weekly", "the released weekly window (h 0.10) still binds when it has the least headroom");
+});
+
 test("either missing Go long window prevents a recommendation, but a measured cap still counts", async () => {
   for (const missing of ["weekly", "monthly"]) {
     const sample = goReading({ weekly: 10, monthly: 10 });
@@ -134,7 +184,8 @@ test("Claude with a reset time computes h, in every reset format Claude Code pri
   assert.equal(parseClaudeReset("8:49am (" + LA + ")", NOW), "2026-12-09T16:49:00.000Z");
   assert.equal(parseClaudeReset("7am (" + LA + ")", NOW), "2026-12-10T15:00:00.000Z");
   assert.equal(parseClaudeReset("13:00pm (" + LA + ")", NOW), null);
-  for (const weekly of ["Dec 10, 1am (" + LA + ")", "Dec 10, 12:59am (" + LA + ")"]) {
+  // Resets more than 24 h out, so ordinary reserve pacing applies (no final-day release).
+  for (const weekly of ["Dec 11, 1am (" + LA + ")", "Dec 11, 12:59am (" + LA + ")"]) {
     const report = await readProviderPacing({ env: {}, now, readers: { ...unavailableReaders,
       claude: () => parseClaudeUsage(claudeEnvelope(weekly), NOW) } });
     const claude = by(report).claude;

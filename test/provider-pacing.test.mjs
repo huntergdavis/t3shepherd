@@ -66,7 +66,7 @@ test("near-tie within 0.05 prefers the most 5-hour room; unknown 5-hour sorts la
 
 test("reserve-only, short-window block and negative h are never recommended", () => {
   const report = computePacing([
-    serviceRow("claude", { u: 0.85, e: 0.99, shortU: 0 }),      // reserve-only despite huge h
+    serviceRow("claude", { u: 0.85, e: 0.85, shortU: 0 }),      // reserve-only, reset ~25 h out (no final-day release)
     serviceRow("codex", { u: 0.10, e: 0.90, shortU: 0.85 }),    // 5-hour window full
     serviceRow("antigravity-gemini", { u: 0.90, e: 0.5 }),      // over pace and reserve-only
   ], { now: NOW });
