@@ -6,7 +6,8 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settle } from "node:timers/promises";
 import test from "node:test";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
-import { eventText, finishedBuilds, journalBuilds, localEventReaders, validateEventSources } from "../completion-events.mjs";
+import { eventText, exactHeadChecks, finishedBuilds, journalBuilds, localEventReaders, validateEventSources } from "../completion-events.mjs";
+import { checksGreen } from "../lib/merge-broker.mjs";
 import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 
 const environment = "fixture";
@@ -241,6 +242,9 @@ test("a new shell baseline drops in-flight fixture advice without replaying the 
   assert.equal(f.sent.length, 1);
 });
 
+// These shell rows carry no latestRunCompletedAt, so nothing can be staged from the shell.
+// Staging with an end time (gap baseline and failed update) is covered in
+// completion-wake-delivery.test.mjs (#413).
 for (const transition of ["initial completed", "gap", "different run", "background wake", "delegated child", "failed"]) {
   test(`completion watcher sends nothing for ${transition}`, async t => {
     const f = fixture(t);
@@ -1242,4 +1246,78 @@ test("GitHub CLI projects oversized pull and check-suite pages before the child 
   });
   assert.deepEqual(await readers.github(pullEndpoint), pulls);
   assert.deepEqual(await readers.github(suiteEndpoint), suites);
+});
+
+// #413: the exact-head reader pages check runs and statuses through `gh --paginate`,
+// which prints one projected page per line. Every page is merged; anything short of a
+// complete, well-formed page set fails closed.
+const checkRunsEndpoint = `repos/example/widget/commits/${headA}/check-runs?filter=latest&per_page=100`;
+const statusEndpoint = `repos/example/widget/commits/${headA}/status?per_page=100`;
+const checkRunsJq = "{total_count, check_runs: [.check_runs[] | {name, status, conclusion}]}";
+const statusJq = "{state, total_count, statuses: [.statuses[] | {context, state}]}";
+const checkRun = n => ({ name: `check-${n}`, status: "completed", conclusion: "success" });
+const commitStatus = n => ({ context: `status-${n}`, state: "success" });
+const pagesOf = (list, key, total, extra = {}) => list.map(items => JSON.stringify({ ...extra, total_count: total, [key]: items })).join("\n") + "\n";
+function pagedReader(output) {
+  const calls = [];
+  const readers = localEventReaders({
+    async runGitHub(binary, args, { maxBuffer, timeout }) {
+      assert.equal(binary, "/usr/bin/gh");
+      assert.equal(timeout, 5000);
+      assert.ok(maxBuffer > 0);
+      const endpoint = args.at(-1);
+      calls.push(endpoint);
+      assert.deepEqual(args.slice(0, -1), ["api", "--hostname", "github.com", "--method", "GET", "--paginate",
+        "--jq", endpoint === checkRunsEndpoint ? checkRunsJq : statusJq]);
+      const stdout = output(endpoint);
+      if (stdout instanceof Error) throw stdout;
+      return { stdout };
+    },
+  });
+  return { calls, read: () => exactHeadChecks("example/widget", headA, readers.github) };
+}
+
+test("paginated exact-head check runs and statuses merge every page before classification", async () => {
+  const runs = Array.from({ length: 101 }, (_, n) => checkRun(n));
+  const statuses = Array.from({ length: 3 }, (_, n) => commitStatus(n));
+  const reader = pagedReader(endpoint => endpoint === checkRunsEndpoint
+    ? pagesOf([runs.slice(0, 100), runs.slice(100)], "check_runs", 101)
+    : pagesOf([statuses.slice(0, 2), statuses.slice(2)], "statuses", 3, { state: "success" }));
+  const checks = await reader.read();
+  assert.deepEqual(reader.calls, [checkRunsEndpoint, statusEndpoint]);
+  assert.deepEqual(checks.checkRuns, runs);
+  assert.deepEqual(checks.commitStatuses, statuses);
+  assert.equal(checks.combinedState, "success");
+  assert.deepEqual([checks.pending, checks.failing], [[], []]);
+  assert.equal(checksGreen(checks), true);
+
+  // A failing run or pending status on a later page is not lost by the merge.
+  const failing = pagedReader(endpoint => endpoint === checkRunsEndpoint
+    ? pagesOf([runs.slice(0, 100), [{ ...checkRun(100), conclusion: "failure" }]], "check_runs", 101)
+    : pagesOf([statuses.slice(0, 2), [{ context: "status-2", state: "pending" }]], "statuses", 3, { state: "pending" }));
+  const failed = await failing.read();
+  assert.deepEqual([failed.failing, failed.pending], [["check-100"], ["status-2"]]);
+  assert.equal(checksGreen(failed), false);
+});
+
+test("a paginated exact-head read that is incomplete, malformed or failed fails closed", async () => {
+  const runs = Array.from({ length: 101 }, (_, n) => checkRun(n));
+  const fullRuns = pagesOf([runs.slice(0, 100), runs.slice(100)], "check_runs", 101);
+  const fullStatus = pagesOf([[commitStatus(0)]], "statuses", 1, { state: "success" });
+  for (const [name, runsOutput, statusOutput, error] of [
+    ["a missing check-run page", pagesOf([runs.slice(0, 100)], "check_runs", 101), fullStatus, /Incomplete check read/],
+    ["a missing status page", fullRuns, pagesOf([[commitStatus(0)]], "statuses", 2, { state: "success" }), /Incomplete check read/],
+    ["a page without its list", fullRuns.replace(/\n$/, "\n{\"total_count\":101}\n"), fullStatus, /Invalid GitHub page set/],
+    ["a page with a non-array list", fullRuns, fullStatus + JSON.stringify({ total_count: 1, statuses: {} }) + "\n", /Invalid GitHub page set/],
+    ["no output", "", fullStatus, /Invalid GitHub page set/],
+    ["a truncated page", fullRuns.slice(0, -20), fullStatus, SyntaxError],
+    ["a failed gh call", new Error("gh: HTTP 502"), fullStatus, /HTTP 502/],
+    ["a failed later read", fullRuns, new Error("gh: rate limited"), /rate limited/],
+  ]) {
+    const reader = pagedReader(endpoint => endpoint === checkRunsEndpoint ? runsOutput : statusOutput);
+    await assert.rejects(reader.read(), error, name);
+  }
+  await assert.rejects(exactHeadChecks("example/widget", "HEAD", () => assert.fail("no read")), /Invalid head/);
+  await assert.rejects(localEventReaders({ runGitHub: () => assert.fail("no gh call") })
+    .github(`repos/example/widget/commits/${headA}/statuses?per_page=100`), /Unsupported GitHub event read/);
 });
