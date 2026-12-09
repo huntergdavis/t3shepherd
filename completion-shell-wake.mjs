@@ -115,19 +115,41 @@ function resultPointer(projection, { project, source, run }) {
 }
 
 const projection = threadId => ({ tag: "orchestration.getThreadProjection", payload: { threadId } });
-// T3 settled the delegate's result with its parent: a native report message for the task
-// after the run was requested, or the parent's own task record says the result was
-// acknowledged in-run (task_status or a waited delegate_task), delivered, or disposed.
-// An acknowledged result has no report message, so the task record is checked too.
+// T3 settled the delegate's result with its parent. A follow-up run on a finished child
+// gets its own task record (same childThreadId, a new ID) while forkedFrom still names
+// the original task, so the run's task is resolved from the parent's records: the latest
+// app-owned record for this child that started by the run's end, else the original. When
+// another record for this child has no start time, the mapping is ambiguous and no task
+// record suppresses the wake. A native report for any of this child's tasks created after
+// the run was requested still does.
 const settledDelivery = new Set(["acknowledged", "delivered", "disposed"]);
-const nativeDelegateReport = (view, item) => (view?.messages ?? []).some(message =>
-  message.threadId === item.delegate_parent && Array.isArray(message.delegatedCompletion?.taskIds) &&
-  message.delegatedCompletion.taskIds.includes(item.delegate_task) &&
-  Date.parse(message.createdAt) >= item.delegate_requested_at) ||
-  (view?.subagents ?? []).some(task => task?.id === item.delegate_task &&
-    (task.threadId == null || task.threadId === item.delegate_parent) &&
-    (task.childThreadId == null || task.childThreadId === item.source) &&
-    settledDelivery.has(task.completionDelivery?.state));
+function delegateRecords(view, item) {
+  return (view?.subagents ?? []).filter(task => task?.origin === "app_owned" && task.childThreadId === item.source &&
+    (task.threadId == null || task.threadId === item.delegate_parent) && id(task.id));
+}
+function resolvedDelegateTask(records, item) {
+  const end = Number.isFinite(item.delegate_completed_at) ? item.delegate_completed_at : Infinity;
+  const timed = [];
+  for (const task of records) {
+    const started = Date.parse(task.startedAt);
+    if (!Number.isFinite(started)) {
+      if (task.id !== item.delegate_task) return null;
+      continue;
+    }
+    if (started <= end) timed.push([started, task.id]);
+  }
+  timed.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? -1 : Number(a[1] > b[1])));
+  return timed[0]?.[1] ?? item.delegate_task;
+}
+const nativeDelegateReport = (view, item) => {
+  const records = delegateRecords(view, item);
+  const tasks = new Set([item.delegate_task, ...records.map(task => task.id)]);
+  if ((view?.messages ?? []).some(message => message.threadId === item.delegate_parent &&
+      Array.isArray(message.delegatedCompletion?.taskIds) && message.delegatedCompletion.taskIds.some(task => tasks.has(task)) &&
+      Date.parse(message.createdAt) >= item.delegate_requested_at)) return true;
+  const resolved = resolvedDelegateTask(records, item);
+  return resolved !== null && records.some(task => task.id === resolved && settledDelivery.has(task.completionDelivery?.state));
+};
 const wakeKind = item => item.event ? JSON.parse(item.event).kind
   : item.delegate_parent ? "delegate" : item.sweep_status ? "sweep" : "live";
 const messageText = (item, result) => item.event ? eventText(JSON.parse(item.event), item.environment) : item.delegate_parent ? [
@@ -235,10 +257,12 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
   const detail = `s.sweep_status, e.event, c.rowid AS observation_order,
-    d.parent AS delegate_parent, d.task_node AS delegate_task, d.requested_at AS delegate_requested_at`;
+    d.parent AS delegate_parent, d.task_node AS delegate_task, d.requested_at AS delegate_requested_at,
+    CASE WHEN d.command_id IS NULL THEN NULL ELSE l.terminal_at END AS delegate_completed_at`;
   const joins = `LEFT JOIN completion_shell_swept s USING (command_id)
     LEFT JOIN completion_shell_events e USING (command_id)
-    LEFT JOIN completion_shell_delegates d USING (command_id)`;
+    LEFT JOIN completion_shell_delegates d USING (command_id)
+    LEFT JOIN completion_shell_ledger l USING (command_id)`;
   const list = db.prepare(`SELECT c.*, ${detail}
     FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
     ${joins}

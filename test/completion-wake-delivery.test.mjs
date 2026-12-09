@@ -983,3 +983,51 @@ test("an obscured run among ten slow, obscured lanes commits within 125 s: the s
     assert.ok(elapsed <= 125_000, `committed at ${elapsed} ms`);
   });
 });
+
+// #411 reviews 939/940 (VP: BLOCKER). A follow-up run on a finished delegate child gets
+// its own task record (same childThreadId, new ID); forkedFrom still names the original
+// task. The run's own task decides suppression, in both directions and for both parents.
+const followNode = `node:delegated-task:command%3Amcp%3A${uuid(9)}%3Asend%3A${uuid(10)}`;
+function followUp(t, { parent, original = "delivered", follow, startedAt = true, report = false, laterFollow = false }) {
+  const f = delegateFixture(t, { parent });
+  const now = f.time();
+  const ended = Date.parse(f.threads[2].latestRunCompletedAt);
+  const record = (id, state, started) => ({ id, threadId: parent, childThreadId: delegate, origin: "app_owned",
+    status: "completed", ...(startedAt ? { startedAt: iso(started) } : {}), completionDelivery: { state, observedByRunId: null } });
+  let threads = f.threads;
+  if (laterFollow) {
+    // The original run is the one being woken; a follow-up started only after it ended.
+    f.t3.views.get(parent).subagents = [record(delegateNode, original, now - 120_000), record(followNode, follow, ended + 5_000)];
+  } else {
+    const run2 = f.run.replace(/ordinal:1$/, "ordinal:2"), req2 = now - 100_000, done2 = now - 40_000;
+    f.t3.views.get(delegate).runs.push({ ...runOf(delegate, run2, "completed", req2, done2), delegatedTaskId: followNode });
+    f.t3.views.get(parent).subagents = [record(delegateNode, original, now - 300_000), record(followNode, follow, req2)];
+    if (report) f.t3.views.get(parent).messages.push({ id: "native-followup", threadId: parent, role: "user",
+      createdAt: iso(done2 + 8_000), text: "Delegated task finished.",
+      delegatedCompletion: { parentRunId: "parent-run", generation: 2, taskIds: [followNode] } });
+    threads = f.threads.map(thread => thread.id !== delegate ? thread
+      : { ...thread, latestRunId: run2, latestRunRequestedAt: iso(req2), latestRunCompletedAt: iso(done2) });
+  }
+  return { ...f, threads };
+}
+for (const parentRole of ["Coordinator", "Writer"]) {
+  const parent = parentRole === "Coordinator" ? coordinator : writer;
+  for (const [name, options, wakes] of [
+    ["original acknowledged, follow-up pending, no report", { original: "acknowledged", follow: "pending" }, true],
+    ["original delivered, follow-up pending, no report", { original: "delivered", follow: "pending" }, true],
+    ["original delivered, follow-up record without a start time (review probes)", { original: "delivered", follow: "pending", startedAt: false }, true],
+    ["follow-up acknowledged in-run", { original: "delivered", follow: "acknowledged" }, false],
+    ["follow-up reported natively", { original: "delivered", follow: "delivered", report: true }, false],
+    ["follow-up reported natively, record still pending", { original: "acknowledged", follow: "pending", report: true }, false],
+    ["original run pending, a later follow-up acknowledged", { original: "pending", follow: "acknowledged", laterFollow: true }, true],
+  ]) {
+    test(`follow-up delegate (${parentRole} parent): ${name} ${wakes ? "wakes" : "does not wake"}`, async t => {
+      const f = followUp(t, { parent, ...options });
+      await f.wake.ingest(snapshot(f.threads));
+      await f.wake.checkReadbacks(); await f.wake.idle();
+      assert.equal(f.t3.sends.length, wakes ? 1 : 0);
+      assert.equal(f.deliveries().at(-1).outcome, wakes ? "delivered" : "native-delivered");
+      if (wakes) assert.ok(f.t3.sends[0].text.includes(`Parent lane t3-thread://v2/${environment}/${parent}`));
+    });
+  }
+}
