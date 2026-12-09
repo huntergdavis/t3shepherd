@@ -181,6 +181,31 @@ test("final-day release is weekly/monthly only: a daily Codex window keeps its r
     assert.equal(row.action, "reserve released");
     assert.equal(report.recommendations.FRONTIER.service, "codex");
   }
+  // Exact seconds, not rounded minutes: one second either side of a named
+  // weekly or monthly duration is a custom window that keeps its reserve.
+  for (const seconds of [604800 - 1, 604800 + 1, ...[28, 29, 30, 31].flatMap(days => [days * 86400 - 1, days * 86400 + 1])]) {
+    const report = await read(codexAt(seconds));
+    const row = by(report).codex;
+    assert.equal(row.primary.window, "custom-" + seconds + "s");
+    assert.equal(row.primary.released, undefined, String(seconds));
+    assert.deepEqual({ action: row.action, eligible: row.eligible, recommended: report.recommendations.FRONTIER.service },
+      { action: "reserve-only", eligible: false, recommended: null }, String(seconds));
+  }
+  // Near 5 hours: classified by duration, so still a short window that blocks at 85%.
+  for (const seconds of [17999, 18000, 18001]) {
+    const row = by(await read(codexAt(seconds, 90, 3600))).codex;
+    assert.equal(row.short?.u, 0.9, String(seconds));
+    assert.equal(row.shortBlocked, true);
+    assert.equal(row.windows.length, 0);
+  }
+  // Rollout readings carry whole minutes only; exact month and week minutes still classify.
+  for (const [windowMinutes, name] of [[43200, "monthly"], [10080, "weekly"], [43199, "custom-43199m"]]) {
+    const rollout = () => ({ state: "reported", observedAt: iso(NOW), source: "fixture", sourceKind: "rollout-fallback",
+      primary: { usedPercent: 90, windowMinutes, resetsAt: iso(NOW + 12 * HOUR) }, secondary: null });
+    const row = by(await read(rollout)).codex;
+    assert.equal(row.primary.window, name);
+    assert.equal(row.action, name === "custom-43199m" ? "reserve-only" : "reserve released");
+  }
   const weekly = by(await read(codexAt(604800))).codex;
   assert.equal(weekly.primary.window, "weekly");
   assert.equal(weekly.action, "reserve released");
@@ -330,8 +355,8 @@ test("live Codex usage reads Pi's login in place, read-only, and never refreshes
   assert.ok(!JSON.stringify(calls[0].options).includes("synthetic-refresh"), "the refresh token is never sent");
   assert.deepEqual(reading, {
     state: "reported", source: "live", observedAt: iso(NOW), limitReached: false,
-    primary: { usedPercent: 41, windowMinutes: 300, resetsAt: iso(NOW + HOUR) },
-    secondary: { usedPercent: 63, windowMinutes: 10080, resetsAt: iso(NOW + 200000 * 1000) },
+    primary: { usedPercent: 41, windowSeconds: 18000, windowMinutes: 300, resetsAt: iso(NOW + HOUR) },
+    secondary: { usedPercent: 63, windowSeconds: 604800, windowMinutes: 10080, resetsAt: iso(NOW + 200000 * 1000) },
   });
   assert.ok(!JSON.stringify(reading).includes("example.invalid"), "account details are dropped");
   assert.equal(await readFile(file, "utf8"), before.text, "auth.json is unchanged");
