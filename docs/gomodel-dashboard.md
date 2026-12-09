@@ -1,36 +1,46 @@
-# Embedded GoModel dashboard (Cost & ROI, #403)
+# Embedded GoModel dashboard (Cost & ROI, #403, #422)
 
-The Desk's Cost & ROI toggle shows GoModel's own Overview and Usage/Costs pages, read-only, inside the Desk, with no panel heading or caption (#421); the section keeps its accessible name. Dollar figures are API list-price equivalents, not subscription charges. It replaces the old totals that the Desk read from the Decisions gateway on :8080.
+The Desk's Cost & ROI toggle shows GoModel's own dashboard, read-only, inside the Desk: every page, with GoModel's own sidebar (#422). The panel has no heading or caption of its own (#421); the section keeps its accessible name. Dollar figures are API list-price equivalents, not subscription charges. It replaces the old totals that the Desk read from the Decisions gateway on :8080.
 
 ## Owner-approved constraint ([constraints-need-owner])
 
-The owner chose option 3 on 2026-12-08: a read-only proxy with the key injected, where the Desk never reads the key. The allowlist below is that owner-approved constraint. `lib/gomodel-dashboard-routes.mjs` defines it, and both the Desk and the sidecar enforce it before anything leaves the process.
+The owner chose option 3 on 2026-12-08: a read-only proxy with the key injected, where the Desk never reads the key. On 2026-12-09 the owner widened it to the full dashboard with its sidebar, still read-only (#422), and the VP ruled the live log stream, stored media and the invoice export allowed as reads. The allowlist below is that owner-approved constraint. `lib/gomodel-dashboard-routes.mjs` defines it, and both the Desk and the sidecar enforce it before anything leaves the process.
 
-- Methods: `GET` and `HEAD` only. Every other method gets 405.
-- Upstream aggregate JSON reads, exact paths only:
-  - `/admin/usage/summary`, `/admin/usage/daily`, `/admin/usage/models`, `/admin/usage/user-paths`, `/admin/usage/labels`, `/admin/usage/endpoints`
-  - `/admin/cache/overview`
-- Accepted query parameters, rebuilt in canonical order:
-  - `days`, `start_date`, `end_date`, `interval`, `cache_mode`
-  - any number of `model`, `provider`, `label`, `user_path` and `endpoint` values, each non-empty without control characters. The only size limit is the 4 KiB query transport bound.
-  - Anything else is refused, including `auth_key_id`, `session_id`, `limit`, `offset` and `search`.
-- Answered locally by the sidecar from fixed projections. They are never forwarded upstream:
-  - `/admin/access`: a `usage:read` grant over `/`.
-  - `/admin/runtime/config`: live logs, invoice export and logging are off. The only gateway-derived flag is `CACHE_ENABLED`: `on` exactly when the gateway's own flag is `on`, because its cache overview answers 503 when off. The sidecar reads that server-side and passes nothing else from the gateway's runtime configuration (no Redis URL or other settings).
-- Shell: `/admin/dashboard`, `/admin/dashboard/overview`, `/admin/dashboard/usage`, `/admin/dashboard/usage/{costs,tokens}`.
+- Methods: `GET` and `HEAD` only. Every other method gets 405, including every write route of the pinned release; write controls that still render fail with that 405.
+- Upstream reads, exact paths only: the GET routes of the pinned release (`internal/admin/routes.go` at v0.2.11) that its dashboard pages call.
+  - Usage: `/admin/usage/{summary,daily,models,user-paths,labels,endpoints,breakdown,sessions,log,benchmark,throughput}`, `/admin/cache/overview`.
+  - Requests: `/admin/request-logs`, `/admin/request-logs/{sessions,stats,detail,conversation}`.
+  - Providers: `/admin/providers/status`, `/admin/provider-credentials`, `/admin/provider-credentials/types`.
+  - Budgets and limits: `/admin/budgets`, `/admin/budgets/settings`, `/admin/rate-limits`.
+  - Settings: `/admin/tagging/settings`, `/admin/runtime/settings`.
+  - Models: `/admin/models`, `/admin/models/{categories,metadata}`, `/admin/virtual-models`, `/admin/model-pricing-overrides`.
+  - MCP: `/admin/mcp-servers`, `/admin/mcp-servers/catalog`, `/admin/mcp-servers/{name}/catalog`, `/admin/mcp-virtual-servers`.
+  - Keys and users: `/admin/auth-keys`, `/admin/users`.
+  - Plugins, guardrails and workflows: `/admin/plugins`, `/admin/guardrails`, `/admin/guardrails/types`, `/admin/workflows`, `/admin/workflows/guardrails`, `/admin/workflows/{id}`.
+  - Path parameters are one segment of letters, digits and `._~-`.
+- VP ruling, 2026-12-09:
+  - `/admin/live/logs`: the live log event stream, relayed unbuffered (see Sidecar).
+  - `/admin/media/{id}`: one stored object, with the release's id shape `med_` and 32 hex digits.
+  - `/admin/usage/invoice`: the export, CSV or JSON.
+- Query parameters: each path accepts only the parameters its handler reads (`handler.go` `parseUsageParams` and `parseUsageFilterParams`, `handler_usage*.go`, `handler_requestlog.go`, `handler_models.go`, `handler_mcpcatalog.go`, `handler_live.go`; the release's `docs/openapi.json` lists the same). Dates, counts, intervals, cache modes, months, cursors and invoice formats are type-checked, filter values are non-empty text, and only the usage filters repeat. The query is rebuilt in canonical order. The only size limit is the 4 KiB query transport bound.
+- Answered by the sidecar from its own projections:
+  - `/admin/access`: every read permission over `/`, no write permission and no role name, so the dashboard hides its write controls and shows no role label. Never read from upstream.
+  - `/admin/runtime/config`: the release's dashboard flags, taken one by one from the gateway. Feature switches cross only as `on` or `off` (`REDIS_URL` too, as the release sends it), and a few settings only in their documented formats. Price recalculation is always `off`, because it is a write. Nothing else crosses.
+- Shell: `/admin/dashboard` and every page of the dashboard's router, with one optional sub-page segment. The page's own query never leaves the Desk.
 - Assets: only the files listed in the pinned embed artifact's manifest.
-- Everything else is refused with no upstream request. That includes provider credentials and status, auth keys, users, budgets, rate limits, MCP, guardrails, plugins, workflows, models, `/admin/usage/{log,sessions,breakdown,benchmark}`, live logs, request logs, audit, media, `/version`, and `/v1/*`. Paths that use percent escapes, dot segments, doubled or trailing slashes, or a normalized alias are also refused.
+- Everything else is refused with no upstream request: every write, the deprecated `/admin/audit/*` aliases, the MCP OAuth callback, `/version` and `/v1/*` (the Playground's requests fail cleanly). Paths that use percent escapes, dot segments, doubled or trailing slashes, or a normalized alias are also refused.
 
 ## Pieces
 
 | Piece | Role |
 |---|---|
-| `lib/gomodel-dashboard-routes.mjs` | The allowlist, the timezone check, the child CSP and the asset types. |
+| `lib/gomodel-dashboard-routes.mjs` | The allowlist, the timezone check, the child CSP, the asset and media types and the invoice file name. |
+| `lib/gomodel-dashboard-projection.mjs` | The usage aggregate projection and the secret redaction. |
 | `lib/gomodel-dashboard-desk.mjs` and `server.mjs` | Desk relay at `/desk/gomodel/*` and readiness at `/desk/api/gomodel-status`. |
 | `lib/gomodel-dashboard-sidecar.mjs`, `scripts/gomodel-dashboard-sidecar.mjs` | Credential-holding sidecar. |
 | `packaging/t3shepherd-gomodel-dashboard.service` | systemd user unit for the sidecar. |
 | `packaging/gomodel-dashboard-embed/embed.patch`, `scripts/build-gomodel-dashboard-embed.sh` | Pinned embed build of GoModel's dashboard. |
-| `public/roi-panel.js`, `public/app.js` | The toggle: status preflight, iframe, caption and down state. |
+| `public/roi-panel.js`, `public/app.js` | The toggle: status preflight, iframe and down state. |
 
 ### Desk
 
@@ -44,7 +54,9 @@ For each `/desk/gomodel/*` request (shell, asset or data), the Desk:
   - the child CSP `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; …; frame-ancestors 'self'`;
   - `X-Frame-Options: SAMEORIGIN`.
 
-The top-level Desk CSP (`frame-src 'self'`, `frame-ancestors 'none'`) is unchanged. The Desk holds no gateway credential, path or environment variable for one. Its only setting is `DESK_GOMODEL_DASHBOARD_SOCKET`, the absolute socket path.
+Stored media keeps its allowed type; the invoice CSV keeps only a plain `.csv` file name in `Content-Disposition`. The live log stream is relayed as it arrives, as `text/event-stream`. While it runs, the Desk checks the owner session and the environment again every 5 seconds and ends the stream on a failure. It also ends it after 10 minutes; the page reconnects from its cursor. Closing the panel or the frame closes the browser connection, which closes the sidecar stream and the gateway connection behind it.
+
+The top-level Desk CSP (`frame-src 'self'`, `frame-ancestors 'none'`) is unchanged. The child CSP adds `media-src 'self' blob:`, because the request log plays stored audio from blob URLs. The Desk holds no gateway credential, path or environment variable for one. Its only setting is `DESK_GOMODEL_DASHBOARD_SOCKET`, the absolute socket path.
 
 Opening the panel first calls `/desk/api/gomodel-status`, which is owner-only and environment-bound. The iframe loads only when the answer is `ready`. The Desk drops the iframe, and its pending requests, when the panel closes, when the page hides, on unpair and on an environment change. A down, uncredentialed or failing sidecar, or any upstream refusal, shows `GoModel dashboard unavailable.` The panel never falls back to older totals.
 
@@ -54,14 +66,24 @@ Opening the panel first calls `/desk/api/gomodel-status`, which is owner-only an
 - Reads the bearer only from `$CREDENTIALS_DIRECTORY/gomodel-dashboard-key`, delivered by systemd `LoadCredential=`. There is no environment, argv or path alternative, and no fallback to the master key or any other key. When the key is missing, it serves the down state.
 - Sends permitted reads only to the fixed `127.0.0.1:8081`. No environment variable or argument of the production entry changes it; only the test fixture entry (`test/fixtures/gomodel-dashboard-sidecar.mjs`) passes a fixture port.
 - Builds request headers anew: `Authorization`, `Accept` and the optional timezone. It follows no redirects and uses no proxy.
-- Accepts only a `200 application/json` answer within the 8 MiB transport bound, then projects it field by field (`lib/gomodel-dashboard-projection.mjs`) to the pinned release's declared usage struct fields:
-  - **required** fields (no `omitempty` in the struct) must be present; a missing one makes the answer malformed, so it can never render as zero;
-  - **nullable** fields (the cost pointers) must be present and may be null, which stays null;
-  - **optional** fields (`omitempty`: cache splits, `provider_name`, `operation`) are relayed only when present;
-  - counts are non-negative safe integers, costs finite numbers, names strings without control characters, and period labels the native formats `YYYY-MM-DD` (daily), `YYYY-Www` (ISO weekly), `YYYY-MM` (monthly) and `YYYY` (yearly), for usage and cache series alike;
-  - there is no row-count or string-length cap beyond the transport bound.
+- Accepts only a `200` answer of the expected type within the 8 MiB transport bound (15 MiB for media):
+  - **Usage aggregates** (summary, daily, models, user paths, labels, endpoints, cache overview) are projected field by field (`lib/gomodel-dashboard-projection.mjs`) to the pinned release's declared usage struct fields:
+    - **required** fields (no `omitempty` in the struct) must be present; a missing one makes the answer malformed, so it can never render as zero;
+    - **nullable** fields (the cost pointers) must be present and may be null, which stays null;
+    - **optional** fields (`omitempty`: cache splits, `provider_name`, `operation`) are relayed only when present;
+    - counts are non-negative safe integers, costs finite numbers, names strings without control characters, and period labels the native formats `YYYY-MM-DD` (daily), `YYYY-Www` (ISO weekly), `YYYY-MM` (monthly) and `YYYY` (yearly), for usage and cache series alike;
+    - there is no row-count or string-length cap beyond the transport bound.
 
-  Undeclared fields are dropped. A wrong type, a missing required field, a malformed row, or any projected answer that contains the credential becomes a generic 503, never a partial or zero figure. 401 and 403, redirects, HTML and 5xx answers become the same 503. Upstream headers, `Set-Cookie`, auth challenges, `Location` and error bodies are never relayed or logged.
+    Undeclared fields are dropped. A wrong type, a missing required field or a malformed row becomes a generic 503, never a partial or zero figure. In the embedded page, a failed aggregate read makes the whole page show *GoModel dashboard unavailable. Some figures could not be read, so none are shown.* with a Retry button. Other pages show GoModel's own error for a failed read.
+  - **Every other JSON answer**, each live event and the JSON invoice are redacted (`redactSecrets`). The release already masks most secrets in its admin views, but some masks keep part of the value: provider keys as `sk-pr***********7Qa#2` and auth keys' `redacted_value`. The sidecar replaces the whole value of every secret field, at any depth, with the release's full mask `***********`, so the page still sees that a value is set, and how many there are.
+    - Secret fields: the release's `api_keys`, `service_account_json(_base64)`, `proxy_url`, MCP `headers` values named like credentials and `env`, `oauth` `client_secret` and tokens, `redacted_value`, `secret_hash`, `api_key_hash`, request-log `Authorization`, `Cookie` and API-key headers, and `REDIS_URL`. Also any field named like a credential, or whose name ends in `apikey`, `secret`, `password`, `token` or `privatekey`. Names are compared in lower case without punctuation; counts such as `input_tokens` are not secrets.
+    - Inside any text: a partial mask, credentials in URL userinfo, and `Bearer`, `Basic` or `Token` values are masked.
+    - Request and response bodies in the request log otherwise cross as stored: they are the owner's own traffic, which the Requests page shows.
+  - **Stored media** crosses only as one of the image types the release renders passively (PNG, JPEG, GIF, WebP, BMP, AVIF; no SVG) or the audio types it stores, whole (no ranges).
+  - **The invoice CSV** crosses as `text/csv` with only a plain `.csv` file name.
+
+  An answer that still contains the credential, or of an unexpected type, becomes a generic 503. 401 and 403, redirects, HTML and 5xx answers become the same 503. Upstream headers, `Set-Cookie`, auth challenges, `Location` and error bodies are never relayed or logged.
+- Relays the live log stream unbuffered, event by event. Each event is parsed and re-encoded with its secret fields masked. Only its `id`, `event` name and `data` cross; comments and an event that is not a JSON object are dropped. The gateway connection closes when the Desk disconnects, after 90 seconds without data (the gateway sends heartbeats), when an event exceeds the transport bound, or when an event still contains the credential.
 - At startup, loads the embed artifact into memory. The artifact's `manifest.json` must hash to `GOMODEL_DASHBOARD_ARTIFACT_SHA256`, the directory must match the manifest file for file, and the manifest must name the pinned release's tag, commit and source digest from `lib/gomodel-release.mjs` and the SHA-256 of this release's `embed.patch`. On a mismatch the sidecar serves only the down state.
 - Runs from the same verified, read-only release folder as the Desk (`t3shepard-current`, switched by `scripts/deploy.sh`); `PartOf=t3shepherd.service` restarts it with every Desk deploy, so both always run one release.
 
@@ -78,16 +100,17 @@ Opening the panel first calls `/desk/api/gomodel-status`, which is owner-only an
 
 The patch adds a compile-time embed mode. In that mode the dashboard:
 
-- never reads, stores or sends an API key and never opens the key dialog or banner;
-- shows only Overview and Usage, with a two-button nav in place of the admin sidebar;
-- does not fetch the model inventory, `/version`, live logs or tokens, the usage log, sessions, the breakdown pivot, the benchmark, the key or user directories, invoice export or the session filter;
-- treats any failed, refused or unreadable read as a failure of the whole page: it shows *GoModel dashboard unavailable. Some figures could not be read, so none are shown.* with a Retry button, never zeros or a partial set of figures.
+- never reads, stores or sends an API key, never opens the key dialog and never shows the key banner;
+- shows GoModel's own sidebar and every page (#422);
+- does not check for updates or set the version visit cookie;
+- treats a failed, refused or unreadable read of the usage aggregates as a failure of the whole page, never zeros or a partial set of figures.
 
-Two independent builds of the same patch produced byte-identical bundles. Record the printed manifest pin at deploy.
+Two independent builds of the same patch produced byte-identical bundles. For this patch (#422) both printed `GOMODEL_DASHBOARD_ARTIFACT_SHA256=dbbf0be8d9575ec22bb88d6dc1edf64919facc9ec831e412ea0d41d9d70f8610`. Record the printed manifest pin at deploy.
 
 ## Trust model (state plainly)
 
 - **The Desk never reads the key: a code property, checked by review and tests.** It is not OS isolation. The Desk, the sidecar and every agent run as the same UID. A hostile same-UID process can call the sidecar socket, read the credential while the unit runs, or change configuration outside the Desk code. Socket and directory modes and `LoadCredential=` limit accidental exposure only.
+- **The embedded page now reads everything a read-only admin can see** (#422): provider, key and user lists, MCP and guardrail configuration, and the request log with request and response bodies, live. Secret fields are masked as above, but bodies are the owner's own traffic and cross as stored. The Desk shows it only to an owner session.
 - **The managed key is broad.** The pinned GoModel release cannot restrict `/admin` routes with `api_access`: `pattern.go` rejects admin patterns. The narrowest stock bearer that reads the whole gateway's usage is an independent, revocable managed key with exactly `api_access: ["admin"]`. It has no `standard`, `info`, inference, passthrough or wildcard group, no legacy flags and no user-path binding. Managed keys hold every admin permission within their scope. **If that bearer leaks, it can perform broad admin writes on the gateway** (keys, budgets, providers and so on) when it is used outside the sidecar. Only this sidecar's allowlist, which is code, makes the relay read-only. The `admin` group does keep the key away from `/v1` inference.
 - **Never the master key.** There is no fallback to the master key or any other credential.
 
@@ -102,17 +125,28 @@ The VP provisions only at deploy, in this order: the verified sidecar first, the
 5. From the release folder, build the artifact outside any checkout with `scripts/build-gomodel-dashboard-embed.sh`, using the source archive at the pin's `GOMODEL_SOURCE_ARCHIVE_URL`. Write `GOMODEL_DASHBOARD_ARTIFACT` and the printed `GOMODEL_DASHBOARD_ARTIFACT_SHA256` to `~/.config/t3shepard/gomodel-dashboard/artifact.env`. The sidecar refuses an artifact from another commit, source digest or patch.
 6. Stage the sidecar first: install `packaging/t3shepherd-gomodel-dashboard.service` from that release unchanged, enable and start it, and check its journal says `ready` and its socket answers `/status` with `ready`.
 7. Then the Desk: add `DESK_GOMODEL_DASHBOARD_SOCKET=$XDG_RUNTIME_DIR/t3shepherd-gomodel-dashboard/dashboard.sock` (expanded) to `desk.env` and restart the Desk.
-8. Qualify functionally: as the owner, open Cost & ROI and confirm the embedded Usage/Costs view renders real figures with no key prompt; confirm a reader session and an unrelated origin are refused, and that the key cannot be read from the Desk process environment or browser storage.
+8. Qualify functionally: as the owner, open Cost & ROI and confirm the embedded Usage/Costs view renders real figures with no key prompt; open each sidebar page; confirm the Providers, API Keys and MCP pages show only full masks for secrets; confirm a write control fails; confirm a reader session and an unrelated origin are refused, and that the key cannot be read from the Desk process environment or browser storage.
 9. Only after step 8 passes: label and close #403 explicitly with the evidence.
 10. Remove the now-unused `DESK_GOMODEL_PROJECT` and `DESK_GOMODEL_INGRESS_FILE` from `desk.env`. Leave the Decisions service unchanged.
 11. Revoke the key before any rollback to a GoModel version that ignores `api_access`. Rotate or revoke the key out of band.
 
 ## Verification
 
-- `node --test --test-concurrency=2 test/gomodel-dashboard.test.mjs test/roi-ui.test.mjs`. This runs the real Desk and real sidecar processes with a fake T3, a fake gateway and synthetic keys and artifact. It covers every refused family and malformed target with zero upstream requests, HEAD, header and credential stripping, reflected-credential, redirect and type sanitization, owner-only access, revocation and environment races, a dead sidecar and recovery, a missing key, a pin mismatch, and socket and directory modes.
+- `node --test --test-concurrency=2 test/gomodel-dashboard.test.mjs test/roi-ui.test.mjs`. This runs the real Desk and real sidecar processes with a fake T3, a fake gateway (`test/fixtures/gomodel-dashboard-upstream.mjs`, answers in the pinned release's shapes with planted synthetic secrets) and synthetic keys and artifact. It covers:
+  - every page read through the Desk as one upstream GET, with no planted secret or credential in any answer;
+  - every write route of the release, every refused family and malformed target, with zero upstream requests;
+  - the redaction rules, the runtime and access projections;
+  - the live stream: redacted events arriving unbuffered, the gateway connection closing when the client goes away, a credential-bearing event or a revoked session ending it;
+  - media types and the invoice file name;
+  - HEAD, header and credential stripping, reflected-credential, redirect and type sanitization, owner-only access, revocation and environment races, a dead sidecar and recovery, a missing key, a pin mismatch, and socket and directory modes.
 - `scripts/verify-gomodel-dashboard-browser.mjs` runs real Chromium with the real pinned artifact. It checks:
+  - the panel has no heading or caption and keeps its accessible name;
+  - the sidebar links every page, and each page loads through the Desk with every read answered and no page error;
+  - writes from the frame get 405; media and the invoice download work;
+  - no planted secret or credential in any dashboard answer;
+  - the live stream opens through the Desk, and closing the panel closes every gateway live connection;
   - frame acceptance and that an unrelated origin cannot frame the dashboard;
-  - every dashboard URL and status, with no external requests;
+  - no external requests;
   - no key prompt and no key in network, storage, cookies or logs, with both empty and pre-populated `gomodel_api_key` storage;
   - no CSP violations;
   - the down state and recovery;
