@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { acknowledgementMaxBytes, openAcknowledgementDirectory, readPrivateJson } from "../lib/gomodel-codex-operator.mjs";
 import { stageFileDigest } from "../lib/gomodel-approved-stage.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../lib/gomodel-release.mjs";
 import { piOpencodeModel, piOpencodeOrigin, piOpencodePath } from "../lib/gomodel-egress-relay.mjs";
 import { fileIdentity, stageWindow } from "../lib/gomodel-stage-supervision.mjs";
 import { assertPiDirectModels, validPiDirectAuth } from "./gomodel-pi-direct-auth.mjs";
@@ -26,7 +27,7 @@ const model = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:@+
 const pinned = {
   t3: "8c2326d938f3bb9d13853a2e66a385f78eb556c27e1224d77a994e678efd9095",
   pi: "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
-  gateway: "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c",
+  gateway: GOMODEL_BINARY_SHA256,
 };
 
 function requireInput(condition) {

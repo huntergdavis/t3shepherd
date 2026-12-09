@@ -530,5 +530,6 @@ export async function runPiReplay(t, stage) {
 
 if (process.env.NODE_TEST_CONTEXT) test(
   "stock T3, Pi and GoModel join cold-start readiness, SSE accounting and direct recovery",
-  { timeout: 210_000 }, runPiReplay,
+  // One parameter: node:test treats a two-parameter function as callback style.
+  { timeout: 210_000 }, t => runPiReplay(t),
 );

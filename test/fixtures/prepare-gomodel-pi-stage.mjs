@@ -8,6 +8,7 @@ import { startFixtureT3 } from "./t3-pi-fixture-server.mjs";
 import { models } from "./gomodel-pi-cold-start-extension.mjs";
 import { piFixtureBaseline } from "./gomodel-pi-cold-start.mjs";
 import { mappedModel } from "./gomodel-pi-replay-gateway.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../../lib/gomodel-release.mjs";
 
 assert.deepEqual(Object.keys(networkInterfaces()), ["lo"]);
 const { TMPDIR, PI_FIXTURE_T3: t3, PI_FIXTURE_PACKAGE, PI_FIXTURE_GATEWAY: gateway } = process.env;
@@ -35,7 +36,7 @@ const pins = Object.fromEntries(await Promise.all(Object.entries(artifacts).map(
   [role, await hashFile(path)])));
 assert.equal(pins.t3, "8c2326d938f3bb9d13853a2e66a385f78eb556c27e1224d77a994e678efd9095");
 assert.equal(pins.pi, "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774");
-assert.equal(pins.gateway, "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c");
+assert.equal(pins.gateway, GOMODEL_BINARY_SHA256);
 const baseline = join(run, "baseline.json");
 const configuration = join(run, "configuration.json");
 const adapter = join(root, "site-binding.mjs");

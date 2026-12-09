@@ -1,4 +1,4 @@
-# Held template for GoModel v0.2.8. Its CLI binds a wildcard address and does
+# Held template for the GoModel release pinned in lib/gomodel-release.mjs. Its CLI binds a wildcard address and does
 # not consume socket-activation descriptors. Both guards below deliberately
 # prevent activation until an approved loopback-only ingress design exists.
 [Unit]

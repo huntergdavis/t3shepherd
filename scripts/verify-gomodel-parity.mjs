@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { createGoModelBoundary, decisionsRoute, nativeUsagePath, usageWindowDays } from "../lib/gomodel-boundary.mjs";
 import { buildAttributionHeaders, TAGGING_HEADER, USER_PATH_HEADER, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
 import { codexBasePath, systemOneRoute } from "../lib/gomodel-egress-relay.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../lib/gomodel-release.mjs";
 import {
   codexFixture, codexFixtureBearer, codexFixtureEvents, codexFixtureProvider, codexFixtureUsage, readCodexFixtureRequest,
 } from "./gomodel-codex-qualification-fixture.mjs";
@@ -20,9 +21,9 @@ import {
   openLoopback, qualifyThenRemoveScratch, readFixtureJson, requestLoopbackJson, startQualification, stopQualification,
 } from "./gomodel-qualification-runtime.mjs";
 
-// Run with --synthetic, an external TMPDIR, and GOMODEL_QUALIFICATION_BINARY set to pinned GoModel v0.2.8.
+// Run with --synthetic, an external TMPDIR, and GOMODEL_QUALIFICATION_BINARY set to the GoModel executable pinned in lib/gomodel-release.mjs.
 const script = fileURLToPath(import.meta.url);
-const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c";
+const binarySha = GOMODEL_BINARY_SHA256;
 const providerPath = "/v1/messages";
 const gatewayPath = "/p/anthropic" + providerPath;
 const model = "fixture-model";
@@ -277,7 +278,7 @@ export async function checkAnthropicUsage(state) {
         assert.deepEqual(JSON.parse(recordedLabels).sort(), labels);
         assert.equal(cache_type, null);
         assert.equal(billable, 0);
-        // v0.2.8 stores base input and output totals here, with positive
+        // The pinned GoModel stores base input and output totals here, with positive
         // provider cache counts in raw_data. Wire presence is checked separately.
         assert.deepEqual(counts, {
           input_tokens: wire.input_tokens,

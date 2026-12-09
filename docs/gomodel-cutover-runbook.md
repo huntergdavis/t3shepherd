@@ -66,7 +66,7 @@ env -i PATH=/usr/bin:/bin TMPDIR="$(realpath ../tmp)" PI_FIXTURE_PACKAGE="$(real
 
 ### Replay stock T3, Pi and GoModel offline
 
-Use Linux x86-64 with Node 22.19 or later, `unshare`, `ip`, `bwrap`, `flock` and `tcpdump`. Put an exact t3shepherd checkout or archive at `/home/hunter/workspace/t3shepherd-scratch/<lane>-<pin>/checkout`. Stage the three stock release archives in the sibling `upstream` directory. Stage Pi's prepared dependency tree at `upstream/node_modules`, including Pi AI 1.4.0. A tree from an earlier isolated replay works. With a populated offline npm cache, prepare it from the verified Pi archive in `upstream` with `npm install --offline --ignore-scripts --no-audit ./pi-coding-agent-1.4.0.tgz`. [T3 nightly release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261203.5664) · [Pi package archive](https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz) · [GoModel v0.2.8 release](https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.8)
+Use Linux x86-64 with Node 22.19 or later, `unshare`, `ip`, `bwrap`, `flock` and `tcpdump`. Put an exact t3shepherd checkout or archive at `/home/hunter/workspace/t3shepherd-scratch/<lane>-<pin>/checkout`. Stage the three stock release archives in the sibling `upstream` directory. Stage Pi's prepared dependency tree at `upstream/node_modules`, including Pi AI 1.4.0. A tree from an earlier isolated replay works. With a populated offline npm cache, prepare it from the verified Pi archive in `upstream` with `npm install --offline --ignore-scripts --no-audit ./pi-coding-agent-1.4.0.tgz`. [T3 nightly release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261203.5664) · [Pi package archive](https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.4.0.tgz) · [Pinned GoModel release](https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.11), recorded in [lib/gomodel-release.mjs](../lib/gomodel-release.mjs)
 
 ```sh
 set -eu
@@ -75,17 +75,19 @@ checkout=$(pwd -P)
 scratch=$(dirname "$checkout")
 upstream="$scratch/upstream"
 pi_package="$upstream/node_modules/@earendil-works/pi-coding-agent"
+gateway_release=$(node lib/gomodel-release.mjs archive amd64)
+gateway_archive_sha=$(node lib/gomodel-release.mjs archiveSha256 amd64)
 mkdir -p "$upstream/t3" "$pi_package"
 (
   cd "$upstream"
-  sha256sum -c <<'SUMS'
+  sha256sum -c <<SUMS
 2e0bd3d5528544d988bacb176ccd6571477e0b94dd2286ddb2dc88b5a8dd96ec  t3-0.1.14-nightly.20261203.5664-linux-x64.tar.gz
 d155c16ef6fa00960fbf58b2911536e80b05f33700e0b14fbd08967ede0c7428  pi-coding-agent-1.4.0.tgz
-038606b704e1d58a9cdd46e73eae03b9eeafb21742282c5c673addf75d1d2a5c  gomodel_0.2.8_linux_amd64.tar.gz
+$gateway_archive_sha  $gateway_release
 SUMS
   tar -xzf t3-0.1.14-nightly.20261203.5664-linux-x64.tar.gz --strip-components=1 -C t3
   tar -xzf pi-coding-agent-1.4.0.tgz --strip-components=1 -C "$pi_package"
-  tar -xzf gomodel_0.2.8_linux_amd64.tar.gz gomodel
+  tar -xzf "$gateway_release" gomodel
 )
 ```
 
@@ -142,7 +144,7 @@ credentials under operator custody.
    `project:<project>`, `role:<role>` and `provider:pi`. Compare native `input_tokens`, `output_tokens` and
    `total_tokens` with wire `prompt_tokens`, `completion_tokens` and `total_tokens`. Record missing or ambiguous
    evidence explicitly.
-   [Pinned native usage schema](https://github.com/ENTERPILOT/GoModel/blob/4909e5239872917d189a6d91762583077c223cdb/internal/usage/store_sql.go#L45-L83)
+   [Pinned native usage schema](https://github.com/ENTERPILOT/GoModel/blob/afea6bd14ba1533746c333981cff54c1af3bb0e7/internal/usage/store_sql.go#L46-L84)
 5. **Bypass and restore.** End or drain the routed canary. With `T3SHEPHERD_BYPASS_GOMODEL=1` evaluated before
    spawn, verify a fresh Pi launch uses the saved direct entry and thread model, including `default` if inherited.
    Read back the direct inventory and active model and confirm the launch-only ingress bearer is absent.
@@ -159,7 +161,7 @@ credentials under operator custody.
 
 ## Claude cache canary evidence
 
-The synthetic parity verifier checks exact Messages routes, protocol headers and JSON content against a loopback provider. The direct and gateway responses preserve buffered cache creation and read counts and an incremental SSE transcript with cache reads. After the pinned GoModel v0.2.8 exits, the verifier matches three native rows to the three gateway responses by provider message ID and checks the endpoint, project and role scope, provider, model and labels. The fixture reports 24 base input, 9 output and 33 total tokens, with positive cache counts in separate metadata. A reported wire zero can be absent in native metadata. These fixture values establish transport and accounting behavior. Live cache use and billing still require live evidence. [Parity verifier](../scripts/verify-gomodel-parity.mjs) · [Claude wrapper tests](../test/gomodel-claude-wrapper.test.mjs)
+The synthetic parity verifier checks exact Messages routes, protocol headers and JSON content against a loopback provider. The direct and gateway responses preserve buffered cache creation and read counts and an incremental SSE transcript with cache reads. After the pinned GoModel exits, the verifier matches three native rows to the three gateway responses by provider message ID and checks the endpoint, project and role scope, provider, model and labels. The fixture reports 24 base input, 9 output and 33 total tokens, with positive cache counts in separate metadata. A reported wire zero can be absent in native metadata. These fixture values establish transport and accounting behavior. Live cache use and billing still require live evidence. [Parity verifier](../scripts/verify-gomodel-parity.mjs) · [Claude wrapper tests](../test/gomodel-claude-wrapper.test.mjs)
 
 ### Replay stock T3, Claude and GoModel offline
 
@@ -167,7 +169,7 @@ Use Linux x86-64 with a merged `/usr`, Node 22.19 or later, `unshare`, `ip`, `bw
 
 - `t3-0.1.14-nightly.20261203.5664-linux-x64.tar.gz` includes Claude Agent SDK 0.3.321. [T3 release](https://github.com/pingdotgg/t3code/releases/tag/v0.1.14-nightly.20261203.5664) · [Lockfile](https://github.com/pingdotgg/t3code/blob/4b8199987cb63f82912b8f3dbe9de6a96cdb057b/pnpm-lock.yaml)
 - `claude` is the glibc Linux x64 standalone binary from Claude Code 2.1.326. Stage the release file directly. The runner checks its SHA-256. [Pinned binary](https://downloads.claude.ai/claude-code-releases/2.1.326/linux-x64/claude) · [Release verification](https://code.claude.com/docs/en/setup#verify-the-manifest-signature)
-- `gomodel_0.2.8_linux_amd64.tar.gz` is the pinned GoModel archive. [GoModel release](https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.8)
+- The GoModel Linux amd64 archive named by `node lib/gomodel-release.mjs archive amd64` is the pinned GoModel archive. The runner checks it and its executable against [lib/gomodel-release.mjs](../lib/gomodel-release.mjs). [GoModel release](https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.11)
 
 Run the replay from the exact checkout.
 
@@ -248,7 +250,7 @@ Use `test/fixtures/run-gomodel-claude-site-cli.sh` from a clean exact-head check
 
 ## Offline stock Codex shared route
 
-The synthetic fixture runs stock Codex 0.171.0 through `/shared/prov/codex/v1/responses` and the existing isolated relay and GoModel 0.2.8 worker. It uses only loopback, a synthetic OAuth snapshot, and disabled stand-ins for both production MCP definitions. The app-server has no trusted T3 projection in this fixture, so the shared shim must emit `/unattributed/roles/codex`. The downstream relay retains its own fixed-scope usage row. The receipt does not establish live project attribution.
+The synthetic fixture runs stock Codex 0.171.0 through `/shared/prov/codex/v1/responses` and the existing isolated relay and pinned GoModel worker. It uses only loopback, a synthetic OAuth snapshot, and disabled stand-ins for both production MCP definitions. The app-server has no trusted T3 projection in this fixture, so the shared shim must emit `/unattributed/roles/codex`. The downstream relay retains its own fixed-scope usage row. The receipt does not establish live project attribution.
 
 From the checkout, use a sibling `TMPDIR` under external scratch and absolute paths to the pinned T3, Codex and GoModel executables. The fixture checks the T3 and Codex digests; the relay checks the GoModel digest.
 

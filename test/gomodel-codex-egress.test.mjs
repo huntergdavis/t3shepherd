@@ -22,6 +22,7 @@ import { codexFixture, codexFixtureBearer as bearer, codexFixtureEvents } from "
 import { createQualificationPeer } from "../scripts/gomodel-qualification-ipc.mjs";
 import { runCodexCanary } from "../scripts/gomodel-codex-canary.mjs";
 import { prepareCanaryLaunch, sha256 } from "./fixtures/gomodel-codex-canary-launch.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../lib/gomodel-release.mjs";
 import {
   openLoopback, qualifyThenRemoveScratch, readFixtureJson, startQualification, stopQualification,
 } from "../scripts/gomodel-qualification-runtime.mjs";
@@ -752,7 +753,7 @@ test("pinned GoModel ChatGPT Responses through the private adapter and fixed HTT
     assert.equal(isAbsolute(binary), true);
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(binary)) hash.update(chunk);
-    assert.equal(hash.digest("hex"), "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c");
+    assert.equal(hash.digest("hex"), GOMODEL_BINARY_SHA256);
     const dir = await mkdtemp(join(tmpdir(), "codex-egress-"));
     try {
       await qualifyThenRemoveScratch(dir, () => qualify(dir, binary));

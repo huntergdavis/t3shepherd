@@ -1,11 +1,11 @@
-# Example for GoModel v0.2.8 (4909e5239872917d189a6d91762583077c223cdb).
+# Example for the GoModel release pinned in lib/gomodel-release.mjs.
 # JSON mapping syntax is a YAML subset and lets the Node fixture parse it.
 # Owner provisions config.yaml and env under ~/.config/t3shepard/gomodel
 # with mode 0600, and the SQLite parent under ~/.local/share/t3shepard/gomodel
 # with mode 0700. Require a nonempty master key and provisioned provider keys.
 # Omit conflicting env overrides, especially PORT, STORAGE_TYPE,
 # SQLITE_PATH, USER_PATH_HEADER, TAGGING_HEADER_* and MASTER_KEY_DISABLED.
-# Source: https://github.com/ENTERPILOT/GoModel/blob/v0.2.8/config/config.example.yaml
+# Source: https://github.com/ENTERPILOT/GoModel/blob/v0.2.11/config/config.example.yaml
 #
 # Activation is blocked: the release binds ":8080", including non-loopback
 # addresses. PORT and a loopback client URL cannot constrain the listener.
@@ -24,9 +24,9 @@
 # subscription instance. Keep list-equivalent pricing separate from cash.
 # For missing catalog rates, use models[].metadata.pricing (currency,
 # input_per_mtok, output_per_mtok) or the admin model-pricing-overrides API.
-# A top-level pricing_overrides field is not the v0.2.8 schema.
+# A top-level pricing_overrides field is not in the pinned release's schema.
 # Direct OpenCode Go probe costs are observations, not configured prices.
-# https://github.com/ENTERPILOT/GoModel/blob/v0.2.8/internal/admin/routes.go#L105-L107
+# https://github.com/ENTERPILOT/GoModel/blob/v0.2.11/internal/admin/routes.go#L117-L119
 #
 # The Desk reader is held: dashboard_access:true with user_path:/ grants
 # global admin writes. Use a separately authorized read-only boundary.
