@@ -1,0 +1,451 @@
+diff -ruN a/web/dashboard/src/App.svelte b/web/dashboard/src/App.svelte
+--- a/web/dashboard/src/App.svelte
++++ b/web/dashboard/src/App.svelte
+@@ -15,6 +15,9 @@
+   import { modelsStore } from "$lib/stores/models.svelte.js";
+   import { versionStore } from "$lib/stores/version.svelte.js";
+   import { syncDocumentLocale } from "$lib/i18n/locale.js";
++  import { EMBED } from "$lib/embed.js";
++  import { embedHealth } from "$lib/stores/embedHealth.svelte.js";
++  import * as m from "$lib/paraglide/messages.js";
+ 
+   import OverviewPage from "$pages/overview/OverviewPage.svelte";
+   import UsagePage from "$pages/usage/UsagePage.svelte";
+@@ -64,8 +67,11 @@
+     void auth.refreshTick;
+     runtimeConfig.fetch();
+     access.fetch();
+-    modelsStore.fetchModels();
+-    modelsStore.fetchCategories();
++    // Embed: no shared model inventory; Overview and Usage do not need it.
++    if (!EMBED) {
++      modelsStore.fetchModels();
++      modelsStore.fetchCategories();
++    }
+   });
+ 
+   // Permissions belong to the credential, so every change of it loads them
+@@ -92,16 +98,35 @@
+   const PageComponent = $derived(pageComponents[router.page] || OverviewPage);
+ </script>
+ 
+-<Sidebar />
++{#if !EMBED}
++  <Sidebar />
++{/if}
+ <main
+   id="dashboard-content"
+   class="content"
+   class:interactions-open={conversationDrawer.conversationOpen}
+ >
++  {#if EMBED}
++    <nav class="embed-nav" aria-label="GoModel">
++      <button type="button" class="btn" aria-current={router.page === "overview" ? "page" : undefined}
++        onclick={() => router.navigate("overview")}>{m.overview_usage_title()}</button>
++      <button type="button" class="btn" aria-current={router.page === "usage" ? "page" : undefined}
++        onclick={() => router.navigate("usage", "costs")}>{m.usage_title()}</button>
++    </nav>
++  {/if}
+   <DemoModeBanner />
+-  <PageComponent />
++  {#if EMBED && embedHealth.failed}
++    <div class="alert alert-warning embed-unavailable" role="alert">
++      <span>GoModel dashboard unavailable. Some figures could not be read, so none are shown.</span>
++      <button type="button" class="btn" onclick={() => location.reload()}>Retry</button>
++    </div>
++  {:else}
++    <PageComponent />
++  {/if}
+ </main>
+-<ConversationDrawer />
+-<AuthDialog />
++{#if !EMBED}
++  <ConversationDrawer />
++  <AuthDialog />
++{/if}
+ <TypedConfirmationDialog />
+ <FlashMessages />
+diff -ruN a/web/dashboard/src/lib/api/client.js b/web/dashboard/src/lib/api/client.js
+--- a/web/dashboard/src/lib/api/client.js
++++ b/web/dashboard/src/lib/api/client.js
+@@ -5,6 +5,8 @@
+ import { gomodelPath } from "./paths.js";
+ import { auth, normalizeApiKey } from "$lib/stores/auth.svelte.js";
+ import { timezone } from "$lib/stores/timezone.svelte.js";
++import { EMBED } from "$lib/embed.js";
++import { embedHealth } from "$lib/stores/embedHealth.svelte.js";
+ 
+ // STALE marks a response that belongs to a previous API key; callers must
+ // leave their state untouched when they see it.
+@@ -13,7 +15,7 @@
+ export function apiHeaders() {
+   const h = { "Content-Type": "application/json" };
+   const apiKey = normalizeApiKey(auth.apiKey);
+-  if (apiKey) {
++  if (apiKey && !EMBED) {
+     h.Authorization = "Bearer " + apiKey;
+   }
+   h["X-GoModel-Timezone"] = timezone.effectiveTimezone();
+@@ -33,16 +35,25 @@
+ 
+ async function request(path, options, { label = path, parse = true } = {}) {
+   const generation = auth.generation;
+-  const res = await apiFetch(path, options);
++  let res;
++  try {
++    res = await apiFetch(path, options);
++  } catch (error) {
++    // Embed: a failed read (not an abort) makes the page unavailable.
++    if (EMBED && !isAbortError(error)) embedHealth.fail();
++    throw error;
++  }
+   const stale = generation < auth.generation;
+   if (!stale) {
+     auth.observeResponse(res);
+   }
+   if (res.status === 401) {
++    if (EMBED && !stale) embedHealth.fail();
+     auth.handleUnauthorized(generation);
+     return { ok: false, stale, status: 401, data: null, res };
+   }
+   if (!res.ok) {
++    if (EMBED && !stale) embedHealth.fail();
+     let data = null;
+     try {
+       data = await res.json();
+@@ -70,6 +81,8 @@
+     } catch {
+       data = null;
+     }
++    // Embed: an unreadable answer is not an empty one.
++    if (EMBED && !stale && data === null) embedHealth.fail();
+   }
+   return { ok: true, stale, status: res.status, data, res };
+ }
+diff -ruN a/web/dashboard/src/lib/embed.js b/web/dashboard/src/lib/embed.js
+--- a/web/dashboard/src/lib/embed.js
++++ b/web/dashboard/src/lib/embed.js
+@@ -0,0 +1,8 @@
++// t3shepherd Desk embed build (not upstream GoModel). Set at build time with
++// VITE_GOMODEL_EMBED=1: the dashboard runs read-only inside the Desk's Cost &
++// ROI panel behind a credential-holding sidecar. It never reads, stores or
++// sends an API key, never opens the key dialog, shows only Overview and
++// Usage, and skips live logs, the usage log, sessions, the breakdown pivot,
++// the benchmark, invoice export, the update check and the model inventory.
++export const EMBED = import.meta.env.VITE_GOMODEL_EMBED === "1";
++export const EMBED_PAGES = Object.freeze(["overview", "usage"]);
+diff -ruN a/web/dashboard/src/lib/stores/auth.svelte.js b/web/dashboard/src/lib/stores/auth.svelte.js
+--- a/web/dashboard/src/lib/stores/auth.svelte.js
++++ b/web/dashboard/src/lib/stores/auth.svelte.js
+@@ -4,6 +4,7 @@
+ // under an older key so they cannot clobber fresh data ("stale auth").
+ 
+ import { authenticationResponseMetadata } from "./external-auth.js";
++import { EMBED } from "$lib/embed.js";
+ 
+ const API_KEY_STORAGE_KEY = "gomodel_api_key";
+ 
+@@ -33,6 +34,11 @@
+   refreshTick = $state(0);
+ 
+   init() {
++    // Embed: no key exists in the browser; the sidecar holds the credential.
++    if (EMBED) {
++      this.apiKey = "";
++      return;
++    }
+     try {
+       this.apiKey = normalizeApiKey(
+         localStorage.getItem(API_KEY_STORAGE_KEY) || "",
+@@ -47,6 +53,10 @@
+   }
+ 
+   save() {
++    if (EMBED) {
++      this.apiKey = "";
++      return;
++    }
+     this.apiKey = normalizeApiKey(this.apiKey);
+     try {
+       localStorage.setItem(API_KEY_STORAGE_KEY, this.apiKey);
+@@ -56,6 +66,7 @@
+   }
+ 
+   selectExternalAuthentication() {
++    if (EMBED) return;
+     this.apiKey = "";
+     try {
+       localStorage.removeItem(API_KEY_STORAGE_KEY);
+@@ -69,6 +80,7 @@
+   }
+ 
+   openDialog() {
++    if (EMBED) return;
+     this.dialogOpen = true;
+   }
+ 
+@@ -78,6 +90,7 @@
+ 
+   // submit applies a newly entered key and triggers a global refresh.
+   submit() {
++    if (EMBED) return false;
+     const apiKey = normalizeApiKey(this.apiKey);
+     if (!apiKey) {
+       this.apiKey = "";
+@@ -121,6 +134,8 @@
+   // message replaces the generic dialog error text (e.g. a valid key that
+   // lacks dashboard access).
+   handleUnauthorized(requestGeneration, message = "") {
++    // Embed: the Desk shows an availability state; never ask for a key.
++    if (EMBED) return false;
+     if (
+       typeof requestGeneration === "number" &&
+       requestGeneration < this.generation
+diff -ruN a/web/dashboard/src/lib/stores/embedHealth.svelte.js b/web/dashboard/src/lib/stores/embedHealth.svelte.js
+--- a/web/dashboard/src/lib/stores/embedHealth.svelte.js
++++ b/web/dashboard/src/lib/stores/embedHealth.svelte.js
+@@ -0,0 +1,12 @@
++// t3shepherd Desk embed build (not upstream GoModel): one failed read makes
++// the whole embedded page unavailable, so a partial answer is never shown as
++// zero or missing figures.
++class EmbedHealth {
++  failed = $state(false);
++
++  fail() {
++    this.failed = true;
++  }
++}
++
++export const embedHealth = new EmbedHealth();
+diff -ruN a/web/dashboard/src/lib/stores/router.svelte.js b/web/dashboard/src/lib/stores/router.svelte.js
+--- a/web/dashboard/src/lib/stores/router.svelte.js
++++ b/web/dashboard/src/lib/stores/router.svelte.js
+@@ -4,6 +4,7 @@
+ // /admin/dashboard/settings/guardrails -> guardrails.
+ 
+ import { gomodelPath, unprefixedPath } from "$lib/api/paths.js";
++import { EMBED, EMBED_PAGES } from "$lib/embed.js";
+ 
+ export const PAGES = [
+   "overview",
+@@ -45,7 +46,7 @@
+   if (page === "settings" && sub === "guardrails") {
+     return { page: "guardrails", sub: null };
+   }
+-  page = PAGES.includes(page) ? page : "overview";
++  page = PAGES.includes(page) && (!EMBED || EMBED_PAGES.includes(page)) ? page : "overview";
+   return { page, sub };
+ }
+ 
+@@ -69,6 +70,7 @@
+   }
+ 
+   navigate(page, sub = null) {
++    if (EMBED && !EMBED_PAGES.includes(page)) page = "overview";
+     const suffix = sub ? "/" + sub : "";
+     history.pushState(
+       null,
+diff -ruN a/web/dashboard/src/lib/stores/version.svelte.js b/web/dashboard/src/lib/stores/version.svelte.js
+--- a/web/dashboard/src/lib/stores/version.svelte.js
++++ b/web/dashboard/src/lib/stores/version.svelte.js
+@@ -16,6 +16,7 @@
+ 
+ import { gomodelPath } from "$lib/api/paths.js";
+ import { checkPlan, readVisitCookie } from "./versionVisit.js";
++import { EMBED } from "$lib/embed.js";
+ 
+ // Upper bound on the random pause before the daily check, in milliseconds.
+ const MAX_START_DELAY_MS = 20000;
+@@ -68,6 +69,8 @@
+   // init runs at most one fetch per page load. Calling it again (a remount, a
+   // second page) is a no-op.
+   init() {
++    // Embed: no update check and no visit cookie.
++    if (EMBED) return;
+     if (this.#started || typeof window === "undefined") return;
+     this.#started = true;
+     const cookie = readVisitCookie(
+diff -ruN a/web/dashboard/src/pages/overview/OverviewPage.svelte b/web/dashboard/src/pages/overview/OverviewPage.svelte
+--- a/web/dashboard/src/pages/overview/OverviewPage.svelte
++++ b/web/dashboard/src/pages/overview/OverviewPage.svelte
+@@ -24,6 +24,7 @@
+   } from "./overviewState.svelte.js";
+   import { liveTokensState } from "./liveTokensState.svelte.js";
+   import * as m from "$lib/paraglide/messages.js";
++  import { EMBED } from "$lib/embed.js";
+ 
+   const PAGE = "overview";
+ 
+@@ -68,7 +69,7 @@
+     if (!access.loaded) return;
+     untrack(() => {
+       loadPage();
+-      if (usageGlobal) liveTokensState.start();
++      if (usageGlobal && !EMBED) liveTokensState.start();
+     });
+     return () => {
+       liveTokensState.stop();
+@@ -78,7 +79,7 @@
+ </script>
+ 
+ <div class="page-with-sticky-date">
+-  {#if usageGlobal}
++  {#if usageGlobal && !EMBED}
+     <LiveTokens />
+   {/if}
+ 
+@@ -89,7 +90,9 @@
+     <DatePicker onchange={onDateRangeChange} />
+   </div>
+ 
+-  <AuthBanner />
++  {#if !EMBED}
++    <AuthBanner />
++  {/if}
+ 
+   {#if access.loaded && !usage && !requestStats && !providers && !mcp}
+     <p class="empty-state">{m.access_overview_denied()}</p>
+diff -ruN a/web/dashboard/src/pages/usage/FacetFilters.svelte b/web/dashboard/src/pages/usage/FacetFilters.svelte
+--- a/web/dashboard/src/pages/usage/FacetFilters.svelte
++++ b/web/dashboard/src/pages/usage/FacetFilters.svelte
+@@ -12,6 +12,7 @@
+   import { usageFacets } from "./usageFacets.svelte.js";
+   import UserPathTreeSelect from "./UserPathTreeSelect.svelte";
+   import * as m from "$lib/paraglide/messages.js";
++  import { EMBED } from "$lib/embed.js";
+ 
+   const onSessionInput = debounced(() => usagePage.onUsageFilterChanged());
+   // Multi-select lists stay open while picking several; refetch once the
+@@ -111,6 +112,8 @@
+       count={usageFacets.hiddenUserPathCount()}
+     />
+   {/if}
++  <!-- Embed: session identifiers are not part of the aggregate allowlist. -->
++  {#if !EMBED}
+   <FilterInput
+     class="usage-page-filters-session"
+     placeholder={m.usage_filter_session_placeholder()}
+@@ -123,6 +126,7 @@
+       usagePage.onUsageFilterChanged();
+     }}
+   />
++  {/if}
+ </div>
+ 
+ <style>
+diff -ruN a/web/dashboard/src/pages/usage/UsagePage.svelte b/web/dashboard/src/pages/usage/UsagePage.svelte
+--- a/web/dashboard/src/pages/usage/UsagePage.svelte
++++ b/web/dashboard/src/pages/usage/UsagePage.svelte
+@@ -20,6 +20,7 @@
+   import ExportInvoiceButton from "./ExportInvoiceButton.svelte";
+   import { invoiceExportVisible } from "./usage-invoice.js";
+   import * as m from "$lib/paraglide/messages.js";
++  import { EMBED } from "$lib/embed.js";
+ 
+   const PAGE = "usage";
+   let seenHistoryTick = 0;
+@@ -38,9 +39,12 @@
+         restoreUsageUrl({ fromHistory: historyTick !== seenHistoryTick });
+         seenHistoryTick = historyTick;
+         usagePage.fetchUsagePage({ reload: true });
+-        usageFacets.fetchAuthKeyNames();
+-        usageFacets.fetchKnownUserPaths();
+-        liveLogs.ensureLiveLogs();
++        // Embed: no key or user directories and no live log stream.
++        if (!EMBED) {
++          usageFacets.fetchAuthKeyNames();
++          usageFacets.fetchKnownUserPaths();
++          liveLogs.ensureLiveLogs();
++        }
+       });
+     }
+   });
+@@ -70,7 +74,7 @@
+       onchange={(mode) => usagePage.toggleUsageMode(mode)}
+     />
+     <DatePicker onchange={() => usagePage.fetchUsagePage()} />
+-    {#if invoiceExportVisible(runtimeConfig)}
++    {#if !EMBED && invoiceExportVisible(runtimeConfig)}
+       <ExportInvoiceButton />
+     {/if}
+   </div>
+@@ -89,18 +93,20 @@
+     <UsageBreakdownChart kind="type" />
+   </div>
+ 
+-  <!-- Two-dimension breakdown (e.g. cost per month by user path). -->
+-  <UsagePivot />
++  {#if !EMBED}
++    <!-- Two-dimension breakdown (e.g. cost per month by user path). -->
++    <UsagePivot />
++
++    <!-- Cost per active user of a group, per month. -->
++    <UsageBenchmark />
++
++    <!-- Session cardinality and identifiers need the full page width. -->
++    <div class="usage-session-breakdown-wrap">
++      <UsageBreakdownChart kind="session" />
++    </div>
+ 
+-  <!-- Cost per active user of a group, per month. -->
+-  <UsageBenchmark />
+-
+-  <!-- Session cardinality and identifiers need the full page width. -->
+-  <div class="usage-session-breakdown-wrap">
+-    <UsageBreakdownChart kind="session" />
+-  </div>
+-
+-  <UsageLog />
++    <UsageLog />
++  {/if}
+ </div>
+ 
+ <style>
+diff -ruN a/web/dashboard/src/pages/usage/usage.svelte.js b/web/dashboard/src/pages/usage/usage.svelte.js
+--- a/web/dashboard/src/pages/usage/usage.svelte.js
++++ b/web/dashboard/src/pages/usage/usage.svelte.js
+@@ -26,6 +26,7 @@
+ import { usageFilters } from "./usageFilters.svelte.js";
+ import { usagePivot } from "./usagePivot.svelte.js";
+ import { usageBenchmark } from "./usageBenchmark.svelte.js";
++import { EMBED } from "$lib/embed.js";
+ 
+ class UsagePageState {
+   usageMode = $state("tokens");
+@@ -193,7 +194,15 @@
+       this.filters.userPaths = reachable;
+     }
+     syncUsageUrl();
+-    const requests = [
++    // Embed: aggregate reads only; no pivot, benchmark, sessions or raw log.
++    const requests = EMBED ? [
++      this.fetchUsagePageSummary(),
++      usageFacets.fetch(),
++      this.fetchModelUsage(),
++      this.fetchUserPathUsage(),
++      this.fetchLabelUsage(),
++      this.fetchEndpointUsage(),
++    ] : [
+       usagePivot.fetch(usagePivotQuery()),
+       usageBenchmark.fetch({ force: reload }),
+       this.fetchUsagePageSummary(),
+--- a/web/dashboard/vite.config.js
++++ b/web/dashboard/vite.config.js
+@@ -13,7 +13,7 @@
+ // SPA routes like /admin/dashboard/providers-config resolve via the history
+ // fallback instead of being nested under /admin/static/.
+ export default defineConfig(({ command }) => ({
+-  base: command === "build" ? "/admin/static/" : "/",
++  base: command === "build" ? (process.env.GOMODEL_EMBED_ASSET_BASE || "/admin/static/") : "/",
+   plugins: [paraglideVitePlugin(paraglideOptions), svelte()],
+   resolve: {
+     alias: {
+@@ -22,7 +22,7 @@
+     },
+   },
+   build: {
+-    outDir: path.resolve(
++    outDir: process.env.GOMODEL_EMBED_OUT_DIR || path.resolve(
+       __dirname,
+       "../../internal/admin/dashboard/static/dist",
+     ),

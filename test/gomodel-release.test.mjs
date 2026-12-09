@@ -45,6 +45,8 @@ test("the pin names one release with well-formed archive and executable digests"
   assert.equal(GOMODEL_RELEASE.tag, "v" + GOMODEL_RELEASE.version);
   assert.match(GOMODEL_RELEASE.commit, hex(40));
   assert.match(GOMODEL_RELEASE.checksumsSha256, hex(64));
+  assert.match(GOMODEL_RELEASE.sourceArchiveSha256, hex(64));
+  assert.equal(goModelField("sourceArchiveSha256"), GOMODEL_RELEASE.sourceArchiveSha256);
   assert.deepEqual(Object.keys(GOMODEL_RELEASE.linux), ["amd64", "arm64"]);
   for (const [arch, asset] of Object.entries(GOMODEL_RELEASE.linux)) {
     assert.equal(asset.archive, `gomodel_${GOMODEL_RELEASE.version}_linux_${arch}.tar.gz`);
@@ -78,12 +80,12 @@ test("shell callers read single pin fields and an unknown field fails", () => {
 
 test("no other file restates a GoModel version, digest or source revision", () => {
   const pinned = new Set([GOMODEL_RELEASE.tag, GOMODEL_RELEASE.commit, "$tag"]);
-  const digests = [GOMODEL_RELEASE.checksumsSha256, ...Object.values(GOMODEL_RELEASE.linux)
+  const digests = [GOMODEL_RELEASE.checksumsSha256, GOMODEL_RELEASE.sourceArchiveSha256, ...Object.values(GOMODEL_RELEASE.linux)
     .flatMap(asset => [asset.archiveSha256, asset.binarySha256])];
   const findings = [];
   for (const { path, text } of textFiles()) {
-    for (const [, ref] of text.matchAll(/ENTERPILOT\/GoModel\/(?:blob|tree|raw|releases\/tag|releases\/download)\/([^/\s)"'`>#]+)/g)) {
-      if (!pinned.has(ref)) findings.push(`${path}: GoModel reference ${ref}`);
+    for (const [, ref] of text.matchAll(/ENTERPILOT\/GoModel\/(?:blob|tree|raw|archive|releases\/tag|releases\/download)\/([^/\s)"'`>#]+)/g)) {
+      if (!pinned.has(ref.replace(/\.tar\.gz$/, ""))) findings.push(`${path}: GoModel reference ${ref}`);
     }
     for (const [name] of text.matchAll(/gomodel_\d+\.\d+\.\d+_/gi)) findings.push(`${path}: archive name ${name}`);
     for (const [mention] of text.matchAll(/GoModel[ _-]v?\d+\.\d+\.\d+/gi)) findings.push(`${path}: version ${mention}`);

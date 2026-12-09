@@ -1,0 +1,33 @@
+# User unit: the credential-holding sidecar for the Desk's embedded GoModel
+# dashboard (#403). VP provisions only at deploy; see docs/gomodel-dashboard.md.
+# It alone receives the gateway key (an independent, revocable managed key with
+# exactly api_access ["admin"], never the master key) and serves the Desk over
+# a 0600 Unix socket in a 0700 runtime directory. No TCP listener.
+#
+# It runs the same verified release as the Desk: t3shepard-current is the
+# read-only release folder scripts/deploy.sh switches, never the development
+# checkout. PartOf restarts it whenever deploy restarts the Desk, so both run
+# one release. The upstream is the fixed 127.0.0.1:8081; no setting changes it.
+# At start it refuses an artifact whose manifest is not this release's pinned
+# GoModel commit, source digest and embed patch.
+[Unit]
+Description=t3shepherd GoModel dashboard sidecar (read-only, Desk-only)
+After=t3shepherd-gateway.service
+PartOf=t3shepherd.service
+AssertPathIsSymbolicLink=%h/workspace/t3shepard-current
+
+[Service]
+Type=exec
+WorkingDirectory=%h/workspace/t3shepard-current
+ExecStart=/usr/bin/node scripts/gomodel-dashboard-sidecar.mjs
+RuntimeDirectory=t3shepherd-gomodel-dashboard
+RuntimeDirectoryMode=0700
+LoadCredential=gomodel-dashboard-key:%h/.config/t3shepard/gomodel-dashboard/key
+EnvironmentFile=%h/.config/t3shepard/gomodel-dashboard/artifact.env
+UnsetEnvironment=NODE_OPTIONS NODE_PATH NODE_EXTRA_CA_CERTS NODE_TLS_REJECT_UNAUTHORIZED HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+
+[Install]
+WantedBy=t3shepherd.service

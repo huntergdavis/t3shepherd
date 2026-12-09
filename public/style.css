@@ -475,21 +475,17 @@ main > #workspace:not([hidden]) {
   gap: .25rem .75rem;
 }
 .roi-heading h2 { margin: 0; font-size: 1rem; }
-.roi-heading label { margin: 0; }
-.roi-heading select { margin-inline-start: .35rem; padding: .1rem .35rem; }
+.roi-caption { margin: .3rem 0 0; color: #b1c2bb; }
 .roi-status { margin: .3rem 0; color: #b1c2bb; }
 .roi-status[data-degraded="true"] { color: #ffc883; }
-.roi-totals {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
-  gap: .25rem .75rem;
-  border-top: 1px solid #42534d;
-  padding-top: .35rem;
-  margin: 0;
-  font-variant-numeric: tabular-nums;
+.roi-frame iframe {
+  display: block;
+  width: 100%;
+  height: min(70vh, 48rem);
+  border: 1px solid #42534d;
+  border-radius: 4px;
+  background: #fff;
 }
-.roi-totals dt { color: #b1c2bb; }
-.roi-totals dd { margin: 0; font-weight: 650; }
 /* A dragged divider gives the panels the space the user selected. */
 main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"] > #desk-disclosures:has(> .desk-panel:not([hidden])):not(:has(> #desk-play:not([hidden]) > iframe)) {
   display: grid;
@@ -571,7 +567,7 @@ main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"]
     color: var(--materia-accent);
   }
 
-  [data-desk-theme="materia"] #desk-upper :is(.meta, .muted, small, time, .snippet, .roi-status, .roi-totals dt) {
+  [data-desk-theme="materia"] #desk-upper :is(.meta, .muted, small, time, .snippet, .roi-status, .roi-caption) {
     color: var(--materia-muted);
   }
 

@@ -16,7 +16,8 @@ import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
 import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
-import { createGoModelRoi, roiDays } from "./lib/gomodel-roi.mjs";
+import { createDashboardClient } from "./lib/gomodel-dashboard-desk.mjs";
+import { DASHBOARD_CSP, DASHBOARD_PREFIX } from "./lib/gomodel-dashboard-routes.mjs";
 
 import { approvalRequestBodyLimit, validApprovalRequestId } from "./public/native-approval.js";
 import { deliverApprovalActivity } from "./lib/approval-activity.mjs";
@@ -223,7 +224,8 @@ const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
 const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
-const goModelRoi = createGoModelRoi();
+// The GoModel dashboard sidecar's private socket. The Desk holds no gateway credential.
+const goModelDashboard = createDashboardClient(process.env.DESK_GOMODEL_DASHBOARD_SOCKET);
 
 async function deskSession(headers) {
   const auth = await fetch(new URL("/api/auth/session", t3), {
@@ -297,6 +299,30 @@ async function antigravityQuotaRoute(req, res) {
   return json(res, { environmentId, usage });
 }
 
+// Owner-only, environment-bound relay to the GoModel dashboard sidecar (#403).
+// Each shell, asset and data request is authorized before the sidecar is
+// asked, and again before its answer is released.
+async function goModelDashboardRoute(req, res, target) {
+  res.setHeader("Content-Security-Policy", DASHBOARD_CSP);
+  res.setHeader("X-Frame-Options", "SAMEORIGIN");
+  const { environmentId } = await descriptor();
+  const sessionHeaders = { cookie: req.headers.cookie || "" };
+  const verify = async () => {
+    requireDeskOwner(await deskSession(sessionHeaders));
+    if ((await descriptor()).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the GoModel read. Reload the desk.");
+  };
+  await verify();
+  const answer = await goModelDashboard.forward(req.method, target, req.headers["x-gomodel-timezone"]);
+  await verify();
+  if (answer.refused) fail(answer.status, "Not available in the embedded GoModel dashboard.");
+  if (answer.unavailable) fail(503, "GoModel dashboard unavailable.");
+  if (res.destroyed || req.aborted) return;
+  res.statusCode = 200;
+  res.setHeader("Content-Type", answer.type);
+  res.end(answer.body);
+}
+
 async function api(req, res, route) {
   if (route === "antigravity-quota" && req.method === "GET") return antigravityQuotaRoute(req, res);
   // Reserve ordering before authentication or request-body reads can suspend.
@@ -305,7 +331,7 @@ async function api(req, res, route) {
   const sessionHeaders = { cookie: req.headers.cookie || "" };
   const balanceRead = route === "codex-credit-balance" && req.method === "GET";
   const geminiRead = route === "gemini-status" && req.method === "GET";
-  const roiRead = route === "roi" && req.method === "GET";
+  const roiRead = route === "gomodel-status" && req.method === "GET";
   const projectReportsRead = route === "reports/poolrad-decomp" && req.method === "GET";
   const projectDiskRead = route === "status" && req.method === "GET" &&
     new URL(req.url, "http://desk").searchParams.get("panel") === "project-disk";
@@ -346,7 +372,7 @@ async function api(req, res, route) {
   if (balanceRead || geminiRead || roiRead) {
     const checkEnvironment = async () => {
       if ((await descriptor()).environmentId !== readEnvironment)
-        fail(503, "T3 environment changed during the " + (roiRead ? "ROI" : geminiRead ? "Gemini" : "balance") + " read. Retry.");
+        fail(503, "T3 environment changed during the " + (roiRead ? "GoModel" : geminiRead ? "Gemini" : "balance") + " read. Retry.");
     };
     await checkEnvironment();
     const verifyOwner = async () => {
@@ -355,11 +381,11 @@ async function api(req, res, route) {
       await checkEnvironment();
     };
     if (roiRead) {
-      const days = roiDays(req.url);
-      if (days === undefined) fail(400, "Choose days=1, days=7 or days=30 for a UTC calendar window.");
-      const roi = await goModelRoi(days);
+      // Readiness only: whether the sidecar answers an aggregate read. Never why not.
+      const state = await goModelDashboard.status();
       await verifyOwner();
-      return json(res, { environmentId: readEnvironment, ...roi });
+      res.setHeader("cache-control", "no-store");
+      return json(res, { environmentId: readEnvironment, state });
     }
     if (geminiRead) {
       const usage = await geminiStatus();
@@ -810,6 +836,11 @@ const server = http.createServer(async (req, res) => {
       "Content-Security-Policy",
       "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     );
+    if (pathname.startsWith(DASHBOARD_PREFIX + "/")) {
+      // Only the literal prefix: a normalized alias never reaches the relay.
+      if (!req.url.startsWith(DASHBOARD_PREFIX + "/")) fail(404, "Page unavailable.");
+      return await goModelDashboardRoute(req, res, req.url.slice(DASHBOARD_PREFIX.length));
+    }
     if (pathname.startsWith("/desk/play/"))
       return await api(req, res, "play/runtime/" + pathname.slice("/desk/play/".length));
     if (pathname.startsWith("/desk/api/"))
