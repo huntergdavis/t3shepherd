@@ -14,14 +14,14 @@ The owner chose option 3 on 2026-12-08: a read-only proxy with the key injected,
   - Budgets and limits: `/admin/budgets`, `/admin/budgets/settings`, `/admin/rate-limits`.
   - Settings: `/admin/tagging/settings`, `/admin/runtime/settings`.
   - Models: `/admin/models`, `/admin/models/{categories,metadata}`, `/admin/virtual-models`, `/admin/model-pricing-overrides`.
-  - MCP: `/admin/mcp-servers`, `/admin/mcp-servers/catalog`, `/admin/mcp-servers/{name}/catalog`, `/admin/mcp-virtual-servers`.
+  - MCP: `/admin/mcp-servers`, `/admin/mcp-servers/{name}/catalog`, `/admin/mcp-virtual-servers`; the tool catalog is an export (below).
   - Keys and users: `/admin/auth-keys`, `/admin/users`.
   - Plugins, guardrails and workflows: `/admin/plugins`, `/admin/guardrails`, `/admin/guardrails/types`, `/admin/workflows`, `/admin/workflows/guardrails`, `/admin/workflows/{id}`.
   - Path parameters are one segment of letters, digits and `._~-`.
 - VP ruling, 2026-12-09:
   - `/admin/live/logs`: the live log event stream, relayed unbuffered (see Sidecar).
   - `/admin/media/{id}`: one stored object, with the release's id shape `med_` and 32 hex digits.
-  - `/admin/usage/invoice`: the export, CSV or JSON.
+  - `/admin/usage/invoice` and `/admin/mcp-servers/catalog`: the two exports, CSV or JSON. The invoice answers CSV unless `format=json`; the MCP tool catalog answers JSON unless `format=csv` (the MCP Tools window offers the CSV).
 - Query parameters: each path accepts only the parameters its handler reads (`handler.go` `parseUsageParams` and `parseUsageFilterParams`, `handler_usage*.go`, `handler_requestlog.go`, `handler_models.go`, `handler_mcpcatalog.go`, `handler_live.go`; the release's `docs/openapi.json` lists the same). Dates, counts, intervals, cache modes, months, cursors and invoice formats are type-checked, filter values are non-empty text, and only the usage filters repeat. The query is rebuilt in canonical order. The only size limit is the 4 KiB query transport bound.
 - Answered by the sidecar from its own projections:
   - `/admin/access`: every read permission over `/`, no write permission and no role name, so the dashboard hides its write controls and shows no role label. Never read from upstream.
@@ -54,7 +54,7 @@ For each `/desk/gomodel/*` request (shell, asset or data), the Desk:
   - the child CSP `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; …; frame-ancestors 'self'`;
   - `X-Frame-Options: SAMEORIGIN`.
 
-Stored media keeps its allowed type; the invoice CSV keeps only a plain `.csv` file name in `Content-Disposition`. The live log stream is relayed as it arrives, as `text/event-stream`. While it runs, the Desk checks the owner session and the environment again every 5 seconds and ends the stream on a failure. It also ends it after 10 minutes; the page reconnects from its cursor. Closing the panel or the frame closes the browser connection, which closes the sidecar stream and the gateway connection behind it.
+Stored media keeps its allowed type; a CSV export keeps only a plain `.csv` file name in `Content-Disposition`. The live log stream is relayed as it arrives, as `text/event-stream`. While it runs, the Desk checks the owner session and the environment again every 5 seconds and ends the stream on a failure. It also ends it after 10 minutes; the page reconnects from its cursor. Closing the panel or the frame closes the browser connection, which closes the sidecar stream and the gateway connection behind it.
 
 The top-level Desk CSP (`frame-src 'self'`, `frame-ancestors 'none'`) is unchanged. The child CSP adds `media-src 'self' blob:`, because the request log plays stored audio from blob URLs. The Desk holds no gateway credential, path or environment variable for one. Its only setting is `DESK_GOMODEL_DASHBOARD_SOCKET`, the absolute socket path.
 
@@ -75,15 +75,15 @@ Opening the panel first calls `/desk/api/gomodel-status`, which is owner-only an
     - there is no row-count or string-length cap beyond the transport bound.
 
     Undeclared fields are dropped. A wrong type, a missing required field or a malformed row becomes a generic 503, never a partial or zero figure. In the embedded page, a failed aggregate read makes the whole page show *GoModel dashboard unavailable. Some figures could not be read, so none are shown.* with a Retry button. Other pages show GoModel's own error for a failed read.
-  - **Every other JSON answer**, each live event and the JSON invoice are redacted (`redactSecrets`). The release already masks most secrets in its admin views, but some masks keep part of the value: provider keys as `sk-pr***********7Qa#2` and auth keys' `redacted_value`. The sidecar replaces the whole value of every secret field, at any depth, with the release's full mask `***********`, so the page still sees that a value is set, and how many there are.
+  - **Every other JSON answer**, each live event and the JSON exports are redacted (`redactSecrets`). The release already masks most secrets in its admin views, but some masks keep part of the value: provider keys as `sk-pr***********7Qa#2` and auth keys' `redacted_value`. The sidecar replaces the whole value of every secret field, at any depth, with the release's full mask `***********`, so the page still sees that a value is set, and how many there are.
     - Secret fields: the release's `api_keys`, `service_account_json(_base64)`, `proxy_url`, MCP `headers` values named like credentials and `env`, `oauth` `client_secret` and tokens, `redacted_value`, `secret_hash`, `api_key_hash`, request-log `Authorization`, `Cookie` and API-key headers, and `REDIS_URL`. Also any field named like a credential, or whose name ends in `apikey`, `secret`, `password`, `token` or `privatekey`. Names are compared in lower case without punctuation; counts such as `input_tokens` are not secrets.
-    - Inside any text: a partial mask, credentials in URL userinfo, and `Bearer`, `Basic` or `Token` values are masked.
+    - Inside any text: a partial mask and `Bearer`, `Basic` or `Token` values are masked. In every URL (`scheme://…`), the userinfo, every query value (names stay) and the fragment are masked; scheme, host, port and path stay. The release stores MCP server URLs as configured, query included, and shows them.
     - Request and response bodies in the request log otherwise cross as stored: they are the owner's own traffic, which the Requests page shows.
   - **Stored media** crosses only as one of the image types the release renders passively (PNG, JPEG, GIF, WebP, BMP, AVIF; no SVG) or the audio types it stores, whole (no ranges).
-  - **The invoice CSV** crosses as `text/csv` with only a plain `.csv` file name.
+  - **CSV exports** (invoice, MCP tool catalog) cross as `text/csv` with only a plain `.csv` file name. Every cell is redacted like JSON text, and every cell under a secret-named column is masked whole. A body that does not parse as CSV is unavailable.
 
   An answer that still contains the credential, or of an unexpected type, becomes a generic 503. 401 and 403, redirects, HTML and 5xx answers become the same 503. Upstream headers, `Set-Cookie`, auth challenges, `Location` and error bodies are never relayed or logged.
-- Relays the live log stream unbuffered, event by event. Each event is parsed and re-encoded with its secret fields masked. Only its `id`, `event` name and `data` cross; comments and an event that is not a JSON object are dropped. The gateway connection closes when the Desk disconnects, after 90 seconds without data (the gateway sends heartbeats), when an event exceeds the transport bound, or when an event still contains the credential.
+- Relays the live log stream unbuffered, event by event. Each event is parsed and re-encoded with its secret fields masked. Only its `id`, `event` name and `data` cross; comments and an event that is not a JSON object are dropped. The 10-second limit covers only connecting and the response headers; after that, the gateway connection closes when the Desk disconnects, after 90 seconds without data (the gateway sends a heartbeat every 15 seconds), when an event exceeds the transport bound, or when an event still contains the credential.
 - At startup, loads the embed artifact into memory. The artifact's `manifest.json` must hash to `GOMODEL_DASHBOARD_ARTIFACT_SHA256`, the directory must match the manifest file for file, and the manifest must name the pinned release's tag, commit and source digest from `lib/gomodel-release.mjs` and the SHA-256 of this release's `embed.patch`. On a mismatch the sidecar serves only the down state.
 - Runs from the same verified, read-only release folder as the Desk (`t3shepard-current`, switched by `scripts/deploy.sh`); `PartOf=t3shepherd.service` restarts it with every Desk deploy, so both always run one release.
 
@@ -137,7 +137,8 @@ The VP provisions only at deploy, in this order: the verified sidecar first, the
   - every write route of the release, every refused family and malformed target, with zero upstream requests;
   - the redaction rules, the runtime and access projections;
   - the live stream: redacted events arriving unbuffered, the gateway connection closing when the client goes away, a credential-bearing event or a revoked session ending it;
-  - media types and the invoice file name;
+  - media types, the CSV exports' redaction and file names, and URL query masking;
+  - a quiet live stream surviving the gateway's 15-second heartbeat, and an idle one closing;
   - HEAD, header and credential stripping, reflected-credential, redirect and type sanitization, owner-only access, revocation and environment races, a dead sidecar and recovery, a missing key, a pin mismatch, and socket and directory modes.
 - `scripts/verify-gomodel-dashboard-browser.mjs` runs real Chromium with the real pinned artifact. It checks:
   - the panel has no heading or caption and keeps its accessible name;

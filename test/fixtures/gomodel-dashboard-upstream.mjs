@@ -77,6 +77,8 @@ export const PLANTED = Object.freeze({
   requestAuth: "Bearer sk_gom_PLANTEDREQUESTKEY422",
   apiKeyHash: "PLANTED-API-KEY-HASH-422",
   envSecret: "PLANTED-MCP-ENV-SECRET-422",
+  mcpQuery: "PLANTED-MCP-QUERY-CREDENTIAL-422",
+  catalogCell: "sk-PLANTEDCATALOGCELL422abcdef",
 });
 const at = "2026-12-08T12:00:00Z";
 const logEntry = (id, extra = {}) => ({
@@ -148,7 +150,7 @@ const admin = new Map([
     effective: null, sources: {} })],
   ["/admin/virtual-models", () => []],
   ["/admin/model-pricing-overrides", () => []],
-  ["/admin/mcp-servers", () => [{ name: "fixture-mcp", slug: "fixture-mcp", url: "https://mcp.fixture.invalid/sse", transport: "http",
+  ["/admin/mcp-servers", () => [{ name: "fixture-mcp", slug: "fixture-mcp", url: "https://mcp.fixture.invalid/sse?access_token=" + PLANTED.mcpQuery + "&region=eu", transport: "http",
     enabled: true, headers: { Authorization: PLANTED.mcpHeader, "X-Fixture": "${env:FIXTURE_REF}" }, env: { TOKEN: PLANTED.envSecret },
     managed: false, status: "connected", tool_count: 1, excluded_tool_count: 0, prompt_count: 0, resource_count: 0,
     oauth: { status: "signed_in", issuer: "https://issuer.fixture.invalid", client_secret: PLANTED.clientSecret,
@@ -183,6 +185,11 @@ export const MEDIA_ID = "med_" + "0123456789abcdef".repeat(2);
 // A 1x1 PNG.
 export const MEDIA_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 export const INVOICE_CSV = "row_type,customer,model,total_cost\nline,/projects/t3shepherd,claude-fixture-4,4.80\ntotal,,,4.80\n";
+// The release's MCP tool catalog CSV header (handler_mcpcatalog.go), one
+// tool row whose description carries planted credentials, and a server row.
+export const MCP_CATALOG_CSV = "server,server_name,transport,enabled,status,tool,upstream_tool,description,read_only,destructive,exposed,shadowed_by,user_paths,disallowed_user_paths\n" +
+  `fixture-mcp,Fixture,http,true,connected,search,search,"Searches ""docs"", see https://mcp.fixture.invalid/x?key=${"PLANTED-MCP-QUERY-CREDENTIAL-422"} or Bearer ${"sk-PLANTEDCATALOGCELL422abcdef"}",true,false,true,,"/projects/a\n/projects/b",\n` +
+  "empty-mcp,Empty,stdio,false,disconnected,,,,,,,,,\n";
 
 // liveFrames returns SSE frames like handler_live.go writes them: a
 // heartbeat, a request log event carrying planted secrets, a usage event and
@@ -221,6 +228,11 @@ export function serveSyntheticExtras(req, res, { streams, holdOpen = true, frame
     // Stored under a type the dashboard does not render.
     res.writeHead(200, { "Content-Type": "image/svg+xml" });
     res.end("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>");
+    return true;
+  }
+  if (path === "/admin/mcp-servers/catalog" && new URLSearchParams(query).get("format") === "csv") {
+    res.writeHead(200, { "Content-Type": "text/csv; charset=utf-8", "Content-Disposition": 'attachment; filename="gomodel-mcp-tools.csv"' });
+    res.end(MCP_CATALOG_CSV);
     return true;
   }
   if (path === "/admin/usage/invoice") {

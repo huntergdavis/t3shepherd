@@ -12,12 +12,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { classifyDashboardRequest, dashboardTimezone, DASHBOARD_CSP, invoiceDisposition } from "../lib/gomodel-dashboard-routes.mjs";
-import { ACCESS_PROJECTION, DEFAULT_UPSTREAM_PORT, liveFrame, loadDashboardArtifact, projectRuntimeConfig, readDashboardCredential,
+import { classifyDashboardRequest, dashboardTimezone, DASHBOARD_CSP, exportDisposition } from "../lib/gomodel-dashboard-routes.mjs";
+import { ACCESS_PROJECTION, createDashboardSidecar, DEFAULT_UPSTREAM_PORT, liveFrame, loadDashboardArtifact, projectRuntimeConfig, readDashboardCredential,
   startDashboardSidecar } from "../lib/gomodel-dashboard-sidecar.mjs";
 import { GOMODEL_RELEASE } from "../lib/gomodel-release.mjs";
-import { projectAggregate, REDACTED, redactSecrets } from "../lib/gomodel-dashboard-projection.mjs";
-import { INVOICE_CSV, MEDIA_ID, MEDIA_PNG, PERIOD_LABELS, PLANTED, PLANTED_VALUES, serveSyntheticExtras, syntheticAdmin,
+import { projectAggregate, REDACTED, redactCsv, redactSecrets } from "../lib/gomodel-dashboard-projection.mjs";
+import { INVOICE_CSV, MCP_CATALOG_CSV, MEDIA_ID, MEDIA_PNG, PERIOD_LABELS, PLANTED, PLANTED_VALUES, serveSyntheticExtras, syntheticAdmin,
   syntheticUsage } from "./fixtures/gomodel-dashboard-upstream.mjs";
 
 
@@ -46,7 +46,7 @@ const malformedTargets = [
   "/admin/request-logs?bogus=1", "/admin/request-logs?limit=-1", "/admin/request-logs/detail?log_id=a&log_id=b",
   "/admin/models/categories?x=1", "/admin/auth-keys?user_path=/x", "/admin/live/logs?types=Usage!", "/admin/live/logs?cursor=x",
   "/admin/live/logs?search=x", "/admin/usage/invoice?format=pdf", "/admin/workflows/a%2Fb", "/admin/mcp-servers/../x/catalog",
-  "/admin/usage/benchmark?days=7", "/admin/dashboard/requests?search=a%0a",
+  "/admin/usage/benchmark?days=7", "/admin/dashboard/requests?search=a%0a", "/admin/mcp-servers/catalog?format=xml",
 ];
 // Every read the pinned dashboard's pages make, with representative queries.
 const allowedReads = [
@@ -62,7 +62,7 @@ const allowedReads = [
   "/admin/providers/status", "/admin/provider-credentials", "/admin/provider-credentials/types", "/admin/budgets",
   "/admin/budgets/settings", "/admin/rate-limits", "/admin/tagging/settings", "/admin/runtime/settings",
   "/admin/models?category=all", "/admin/models/categories", "/admin/models/metadata?provider=anthropic&model=claude-fixture-4",
-  "/admin/virtual-models", "/admin/model-pricing-overrides", "/admin/mcp-servers", "/admin/mcp-servers/catalog?format=json",
+  "/admin/virtual-models", "/admin/model-pricing-overrides", "/admin/mcp-servers",
   "/admin/mcp-servers/fixture-mcp/catalog", "/admin/mcp-virtual-servers", "/admin/auth-keys", "/admin/users", "/admin/plugins",
   "/admin/guardrails/types", "/admin/guardrails", "/admin/workflows", "/admin/workflows/guardrails", "/admin/workflows/wf-1",
 ];
@@ -105,7 +105,11 @@ test("allowlist accepts the dashboard's reads, shell, assets and local projectio
   assert.deepEqual(classifyDashboardRequest("GET", "/admin/live/logs?types=request_log,audit,usage&cursor=18446744073709551615"),
     { kind: "stream", path: "/admin/live/logs", query: "?cursor=18446744073709551615&types=request_log%2Caudit%2Cusage" });
   assert.equal(classifyDashboardRequest("GET", "/admin/media/" + MEDIA_ID).kind, "media");
-  assert.equal(classifyDashboardRequest("GET", "/admin/usage/invoice?format=csv&days=30&parent=/").kind, "invoice");
+  assert.deepEqual(classifyDashboardRequest("GET", "/admin/usage/invoice?days=30&parent=/"),
+    { kind: "export", path: "/admin/usage/invoice", query: "?days=30&parent=%2F", csv: true });
+  assert.equal(classifyDashboardRequest("GET", "/admin/usage/invoice?format=json").csv, false);
+  assert.equal(classifyDashboardRequest("GET", "/admin/mcp-servers/catalog?format=csv&server=fixture-mcp").csv, true);
+  assert.equal(classifyDashboardRequest("GET", "/admin/mcp-servers/catalog").csv, false);
   for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "get"])
     assert.deepEqual(classifyDashboardRequest(method, "/admin/usage/summary"), { refused: true, status: 405 });
   for (const [method, path] of writeRoutes) assert.deepEqual(classifyDashboardRequest(method, path), { refused: true, status: 405 }, method + " " + path);
@@ -114,9 +118,9 @@ test("allowlist accepts the dashboard's reads, shell, assets and local projectio
   assert.equal(dashboardTimezone("Europe/Berlin"), "Europe/Berlin");
   assert.equal(dashboardTimezone("UTC"), "UTC");
   for (const bad of ["Mars/Olympus", "../etc", "UTC\r\nx: y", "", undefined]) assert.equal(dashboardTimezone(bad), undefined);
-  assert.equal(invoiceDisposition('attachment; filename="gomodel-invoice-2026-12.csv"'), 'attachment; filename="gomodel-invoice-2026-12.csv"');
+  assert.equal(exportDisposition('attachment; filename="gomodel-invoice-2026-12.csv"'), 'attachment; filename="gomodel-invoice-2026-12.csv"');
   for (const bad of ['attachment; filename="../x.csv"', 'inline; filename="a.csv"', 'attachment; filename="a.html"', undefined])
-    assert.equal(invoiceDisposition(bad), undefined, String(bad));
+    assert.equal(exportDisposition(bad), undefined, String(bad));
   assert.match(DASHBOARD_CSP, /media-src 'self' blob:/);
 });
 
@@ -634,6 +638,10 @@ test("#422: every page read crosses the Desk as one GET with its secret fields m
   assert.equal(providers[0].base_url, "https://" + REDACTED + "@api.fixture.invalid/v1");
   assert.equal(providers[0].name, "anthropic");
   const mcp = JSON.parse((await f.get("/desk/gomodel/admin/mcp-servers")).body)[0];
+  assert.equal(mcp.url, "https://mcp.fixture.invalid/sse?access_token=" + REDACTED + "&region=" + REDACTED,
+    "a configured URL keeps its host and path; query values are masked");
+  const catalog = await f.get("/desk/gomodel/admin/mcp-servers/catalog?format=json");
+  assert.equal(catalog.status, 200);
   assert.deepEqual(mcp.headers, { Authorization: REDACTED, "X-Fixture": "${env:FIXTURE_REF}" });
   assert.deepEqual(mcp.env, { TOKEN: REDACTED });
   assert.equal(mcp.oauth.client_secret, REDACTED);
@@ -665,12 +673,15 @@ test("#422: secret redaction masks secret fields at any depth and partial masks,
     name: "x", api_keys: ["sk-pr***********def#1", "${env:KEY}"], nested: [{ client_secret: "s", deeper: { refresh_token: "r" } }],
     headers: { "X-Goog-Api-Key": "k", Cookie: "c", Accept: "json" }, password: { value: "p", n: 3 },
     note: "proxy http://u:pw@host:1 and Bearer abcdefghijkl and hint sk-pr***********def#2 stays ***bold***",
+    url: "wss://user:pw@mcp.example.invalid:8443/path/x?access_token=opaque&empty=&bare#frag", plain: "https://example.invalid/docs",
     input_tokens: 5, max_tokens: 9, tokens: 3, key: "budget-key", token_count: 4, empty_secret: "", count: null,
   };
   assert.deepEqual(redactSecrets(input), {
     name: "x", api_keys: [REDACTED, REDACTED], nested: [{ client_secret: REDACTED, deeper: { refresh_token: REDACTED } }],
     headers: { "X-Goog-Api-Key": REDACTED, Cookie: REDACTED, Accept: "json" }, password: { value: REDACTED, n: 3 },
     note: "proxy http://" + REDACTED + "@host:1 and Bearer " + REDACTED + " and hint " + REDACTED + " stays ***bold***",
+    url: "wss://" + REDACTED + "@mcp.example.invalid:8443/path/x?access_token=" + REDACTED + "&empty=&" + REDACTED + "#" + REDACTED,
+    plain: "https://example.invalid/docs",
     input_tokens: 5, max_tokens: 9, tokens: 3, key: "budget-key", token_count: 4, empty_secret: "", count: null,
   });
   assert.equal(redactSecrets("text"), undefined);
@@ -759,7 +770,7 @@ test("#422: a live event carrying the credential ends the stream; so does revoki
   for (let i = 0; !f.state.streams[1].closed; i++) { assert.ok(i < 100); await delay(20); }
 });
 
-test("#422: stored media crosses only as an allowed type; the invoice export keeps a plain file name", async t => {
+test("#422: stored media crosses only as an allowed type; CSV exports are redacted and keep a plain file name", async t => {
   const f = await fixture(t);
   const media = await fetch(f.origin + "/desk/gomodel/admin/media/" + MEDIA_ID, { headers: { Cookie: "session=owner" } });
   assert.equal(media.status, 200);
@@ -771,6 +782,15 @@ test("#422: stored media crosses only as an allowed type; the invoice export kee
   const svg = await f.get("/desk/gomodel/admin/media/med_" + "f".repeat(32));
   assert.equal(svg.status, 503, "a stored type outside the allowlist is unavailable");
   assert.ok(!svg.body.includes("script"));
+  const tools = await f.get("/desk/gomodel/admin/mcp-servers/catalog?format=csv&server=fixture-mcp");
+  assert.equal(tools.status, 200, tools.body);
+  assert.equal(tools.headers.get("content-type"), "text/csv; charset=utf-8");
+  assert.equal(tools.headers.get("content-disposition"), 'attachment; filename="gomodel-mcp-tools.csv"');
+  assert.equal(tools.body, redactCsv(MCP_CATALOG_CSV));
+  assert.match(tools.body, /^server,server_name,transport,/);
+  assert.match(tools.body, /"Searches ""docs"", see https:\/\/mcp\.fixture\.invalid\/x\?key=\*{11} or Bearer \*{11}"/);
+  assert.match(tools.body, /"\/projects\/a\n\/projects\/b"/, "quoted multi-line cells survive");
+  noSecret(tools.body, "MCP catalog csv");
   const csv = await f.get("/desk/gomodel/admin/usage/invoice?format=csv&days=30");
   assert.equal(csv.status, 200);
   assert.equal(csv.headers.get("content-type"), "text/csv; charset=utf-8");
@@ -785,4 +805,59 @@ test("#422: stored media crosses only as an allowed type; the invoice export kee
     assert.ok([401, 403].includes((await f.get("/desk/gomodel/admin/usage/invoice?format=csv", { cookie })).status));
   }
   noSecret(csv.body + JSON.stringify([...csv.headers]), "invoice csv");
+});
+
+test("#422: CSV redaction masks secret-named columns and URL, bearer and hint text, and refuses malformed CSV", () => {
+  assert.equal(redactCsv("name,api_key,note\nx,sk-live-1,\"a,b\"\r\ny,,https://h/p?sig=abc#f\n"),
+    "name,api_key,note\nx," + REDACTED + ",\"a,b\"\ny,,https://h/p?sig=" + REDACTED + "#" + REDACTED + "\n");
+  assert.equal(redactCsv("a,\"b\nc"), undefined, "an unterminated quote is refused");
+  assert.equal(redactCsv("a,b\"c\n"), undefined, "a quote inside an unquoted cell is refused");
+  assert.equal(redactCsv(""), "");
+});
+
+// Reviewer slot B regression (#428 at 70ff7655): the sidecar alone, over TCP.
+async function bareSidecar(t, handler, options = {}) {
+  const listen = async (handle) => {
+    const server = createServer(handle).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+    return server.address().port;
+  };
+  const upstreamPort = await listen(handler);
+  const port = await listen(createDashboardSidecar({ credential: key, upstreamPort, ...options }));
+  return (path) => fetch("http://127.0.0.1:" + port + path);
+}
+
+test("#422: a quiet live stream outlives the connect timeout and survives the gateway's 15 s heartbeat", { timeout: 25_000 }, async t => {
+  // GoModel writes a heartbeat at once and then every 15 s (live broker default).
+  let upstreamClosed = false;
+  const get = await bareSidecar(t, (req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("id: 1\nevent: heartbeat\ndata: {\"seq\":1}\n\n");
+    const timer = setTimeout(() => res.write("id: 2\nevent: heartbeat\ndata: {\"seq\":2}\n\n"), 15_000);
+    res.on("close", () => { clearTimeout(timer); upstreamClosed = true; });
+  }, { timeoutMs: 2_000 });
+  const response = await get("/admin/live/logs?types=usage");
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  assert.match(decoder.decode((await reader.read()).value), /^id: 1\nevent: heartbeat\n/);
+  const second = await reader.read();
+  assert.equal(second.done, false, "the stream ended before the next native heartbeat");
+  assert.match(decoder.decode(second.value), /^id: 2\nevent: heartbeat\n/);
+  await reader.cancel();
+  for (let i = 0; !upstreamClosed; i++) { assert.ok(i < 100, "client disconnect closes upstream"); await delay(20); }
+});
+
+test("#422: a live stream silent past its idle bound is closed upstream", async t => {
+  let upstreamClosed = false;
+  const get = await bareSidecar(t, (req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("id: 1\nevent: heartbeat\ndata: {\"seq\":1}\n\n");
+    res.on("close", () => { upstreamClosed = true; });
+  }, { liveIdleMs: 300 });
+  const response = await get("/admin/live/logs");
+  const { reader } = await readStream(response, (seen) => seen.includes("id: 1"));
+  assert.equal((await reader.read()).done, true);
+  for (let i = 0; !upstreamClosed; i++) { assert.ok(i < 100); await delay(20); }
 });
