@@ -878,3 +878,42 @@ test("#422: a live stream silent past its idle bound is closed upstream", async 
   assert.equal((await reader.read()).done, true);
   for (let i = 0; !upstreamClosed; i++) { assert.ok(i < 100); await delay(20); }
 });
+
+// Review B / VP ruling (#428 at 12129c66): redaction is one linear pass. An
+// 8 MiB base64 image in a request-log body used to block the sidecar for
+// minutes; now 8 MiB is masked in under a second, URL credentials included.
+test("#422: redaction is linear: 8 MiB in under a second, still masking URL credentials", () => {
+  const image = Buffer.alloc(6 * 1024 * 1024, 7).toString("base64");
+  const quote = "'";
+  const cases = [
+    ["https://svc:pa" + quote + "SYNTHPW@mcp.invalid/sse?tok=a" + quote + "SYNTHQ", "https://" + REDACTED + "@mcp.invalid/sse?tok=" + REDACTED],
+    ["foo_https://u:p@h/x", "foo_https://" + REDACTED + "@h/x"],
+    ["https://user:p@ss@host.invalid/x", "https://" + REDACTED + "@host.invalid/x"],
+  ];
+  const text = cases.map(([raw]) => raw).join(" ") + " data:image/png;base64," + image + " " + cases.map(([raw]) => raw).join(" ");
+  assert.ok(text.length >= 8 * 1024 * 1024);
+  const started = performance.now();
+  const masked = redactSecrets({ body: text }).body;
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, "8 MiB redacted in " + Math.round(elapsed) + " ms");
+  const expected = cases.map(([, safe]) => safe).join(" ");
+  assert.ok(masked.startsWith(expected + " data:image/png;base64,"), masked.slice(0, 200));
+  assert.ok(masked.endsWith(" " + expected));
+  assert.ok(!/SYNTH|u:p@|p@ss/.test(masked));
+  // Hostile shapes at 1 MiB each: a quadratic rule would take minutes here.
+  const size = 1024 * 1024;
+  for (const [name, make] of [
+    ["letters", () => "a".repeat(size)], ["colons", () => "a:".repeat(size / 2)], ["schemes", () => "a://b".repeat(size / 5)],
+    ["glued scheme", () => "https://" + "a".repeat(size)], ["stars", () => "a*".repeat(size / 2)],
+    ["at signs", () => "https://h?" + "a@".repeat(size / 2)], ["slashes", () => "a/".repeat(size / 2)],
+    ["bearer words", () => "Bearer ".repeat(size / 7)],
+  ]) {
+    const value = make();
+    const begin = performance.now();
+    redactSecrets({ value });
+    liveFrame("id: 1\nevent: usage.recorded\ndata: " + JSON.stringify({ value }));
+    redactCsv("value\n" + value + "\n");
+    const took = performance.now() - begin;
+    assert.ok(took < 1000, name + ": " + Math.round(took) + " ms for 1 MiB through all three");
+  }
+});
