@@ -244,7 +244,6 @@ const openPanels = new Set();
 const stripRefresh = new Map();
 const populatedPanels = new Set();
 const legacyUsageRefresh = [];
-let selectedRoiDays = 1;
 let embeddedProjects, selectedStripProject, stopEmbeddedShell, embeddedShellTimer;
 let embeddedProjectsSequence, embeddedShellProbe, embeddedShellNeedsWork = false;
 
@@ -453,7 +452,6 @@ function resetStripPanels(clear = false) {
   closePanelPicker();
   if (clear) {
     openPanels.clear();
-    selectedRoiDays = 1;
   }
   for (const poll of stripRefresh.values()) poll.stop();
   stripRefresh.clear();
@@ -2454,24 +2452,21 @@ function createRoiRefresh(panel, environmentId) {
   const generation = version;
   const visible = () => compactHostVisible() && !panel.hidden && generation === version;
   let authority;
-  const view = mountRoiPanel(panel, selectedRoiDays, days => {
-    if (generation !== version || days === selectedRoiDays) return;
-    selectedRoiDays = days;
-    view.loading();
-    poll.cancel();
-    poll.request();
-  });
+  const view = mountRoiPanel(panel);
+  view.loading();
   const poll = createHostRefresh({
     visible,
     read(signal) {
       authority = ++deskReadOrder;
-      return api("/desk/api/roi?days=" + selectedRoiDays, undefined, signal);
+      return api("/desk/api/gomodel-status", undefined, signal);
     },
     publish(report) {
       if (authority < verifiedDeskRead) return poll.request();
-      if (report?.environmentId === environmentId) return view.publish(report, selectedRoiDays);
+      if (report?.environmentId === environmentId && report.state === "ready") return view.ready();
+      // Never keep an older view when the sidecar or the session is gone.
       view.unavailable();
-      if (typeof report?.environmentId === "string" && report.environmentId) verifyPanelEnvironment();
+      if (typeof report?.environmentId === "string" && report.environmentId && report.environmentId !== environmentId)
+        verifyPanelEnvironment();
     },
     failed(error) {
       if (authority < verifiedDeskRead) return poll.request();
@@ -2480,8 +2475,12 @@ function createRoiRefresh(panel, environmentId) {
     },
   });
   return {
-    stop: poll.stop,
+    stop() {
+      poll.stop();
+      view.clear();
+    },
     visibilityChanged() {
+      // A closed panel drops the dashboard frame and its pending work.
       if (!visible()) view.loading();
       poll.visibilityChanged();
     },
