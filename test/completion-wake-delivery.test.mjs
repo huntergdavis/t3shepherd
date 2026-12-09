@@ -1055,6 +1055,11 @@ for (const parentRole of ["Coordinator", "Writer"]) {
     ["run's own task pending, a newer held follow-up acknowledged", { original: "delivered", follow: "pending", held: "acknowledged" }, true],
     ["run's own task acknowledged, a newer held follow-up pending, child unreadable (start-time rule)",
       { original: "delivered", follow: "acknowledged", held: "pending", childUnreadable: true }, true],
+    // #415 review B: the ambiguous mapping (a record without a start time), without the native task.
+    ["ambiguous mapping, child unreadable, no report",
+      { original: "delivered", follow: "pending", startedAt: false, childUnreadable: true }, true],
+    ["ambiguous mapping, child unreadable, a report for the original task",
+      { original: "delivered", follow: "pending", startedAt: false, childUnreadable: true, originalReport: true }, false],
   ]) {
     test(`follow-up delegate (${parentRole} parent): ${name} ${wakes ? "wakes" : "does not wake"}`, async t => {
       const f = followUp(t, { parent, ...options });
