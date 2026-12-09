@@ -38,9 +38,12 @@ const t3 = http.createServer((req, res) => {
 installBoundWebSocket(t3, () => ({ environment: env, settings: { providerInstances: {} },
   shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot" }], threads: [] } }));
 const upstreamRequests = [];
+let failRead = null; // (path, query) => true fails that read with a 503
 const upstream = http.createServer((req, res) => {
   upstreamRequests.push({ method: req.method, url: req.url, headers: { ...req.headers } });
-  const body = syntheticUsage(req.url.split("?")[0]);
+  const [path, query = ""] = req.url.split("?");
+  if (failRead?.(path, query)) return json(res, { error: "synthetic partial failure" }, 503);
+  const body = syntheticUsage(path);
   if (body === undefined) return json(res, { error: "not in fixture" }, 404);
   json(res, body);
 });
@@ -64,9 +67,10 @@ writeFileSync(join(creds, "gomodel-dashboard-key"), key + "\n", { mode: 0o400 })
 const children = [];
 const logs = { desk: "", sidecar: "" };
 function startSidecar() {
-  const child = spawn(process.execPath, ["scripts/gomodel-dashboard-sidecar.mjs"], { cwd: repo,
+  // The test-only entry takes the fixture gateway port; production's is fixed.
+  const child = spawn(process.execPath, ["test/fixtures/gomodel-dashboard-sidecar.mjs", String(upstreamPort)], { cwd: repo,
     env: { PATH: process.env.PATH, RUNTIME_DIRECTORY: run, CREDENTIALS_DIRECTORY: creds, GOMODEL_DASHBOARD_ARTIFACT: artifact,
-      GOMODEL_DASHBOARD_ARTIFACT_SHA256: pin, GOMODEL_DASHBOARD_UPSTREAM_PORT: String(upstreamPort) } });
+      GOMODEL_DASHBOARD_ARTIFACT_SHA256: pin } });
   child.stdout.on("data", (c) => { logs.sidecar += c; });
   child.stderr.on("data", (c) => { logs.sidecar += c; });
   children.push(child);
@@ -162,6 +166,33 @@ try {
     await context.close();
   }
 
+  // A partial aggregate failure shows the explicit unavailable state in the
+  // frame, never zeros or a subset of figures. The readiness probe still passes.
+  for (const [name, rule] of [
+    ["summary", (path, query) => path === "/admin/usage/summary" && query !== "days=1"],
+    ["user-paths", (path) => path === "/admin/usage/user-paths"],
+    ["daily", (path) => path === "/admin/usage/daily"],
+  ]) {
+    failRead = rule;
+    const context = await browser.newContext({ viewport: { width: 1400, height: 1000 } });
+    await context.addCookies([{ name: "paired", value: "1", url: origin }]);
+    const page = await context.newPage();
+    await page.goto(origin + "/desk/", { waitUntil: "domcontentloaded" });
+    await page.locator("#roi-toggle").click();
+    await page.locator("#desk-roi iframe").waitFor({ timeout: 20000 });
+    const frame = page.frameLocator("#desk-roi iframe");
+    // Usage reads no daily series; the Overview page does.
+    if (name === "daily") await frame.getByRole("button", { name: "Usage Overview" }).click();
+    await frame.getByText("GoModel dashboard unavailable. Some figures could not be read, so none are shown.").waitFor({ timeout: 30000 });
+    await page.waitForTimeout(1500);
+    const text = await frame.locator("body").innerText();
+    check(!/TOTAL REQUESTS|ESTIMATED COST|\$\d/i.test(text) && !/\b42\b/.test(text),
+      "partial failure (" + name + "): unavailable state and no figures in the frame");
+    if (reportPath && name === "summary") await page.screenshot({ path: reportPath.replace(/\.json$/, "") + "-partial.png" });
+    await context.close();
+  }
+  failRead = null;
+
   // An unrelated origin cannot frame it, even with the owner's cookie present.
   const context = await browser.newContext();
   await context.addCookies([{ name: "paired", value: "1", url: origin }]);
@@ -183,8 +214,8 @@ try {
     headerNames: [...new Set(upstreamRequests.flatMap((r) => Object.keys(r.headers)))].sort(),
   };
   check(report.upstream.everyBearerSynthetic && report.upstream.noCookie, "upstream sees only the sidecar's bearer, no cookie");
-  check(report.upstream.paths.every((p) => /^GET \/admin\/(usage\/(summary|daily|models|user-paths|labels|endpoints)|cache\/overview)$/.test(p)),
-    "upstream saw only allowlisted aggregate GETs: " + report.upstream.paths.join(", "));
+  check(report.upstream.paths.every((p) => /^GET \/admin\/(usage\/(summary|daily|models|user-paths|labels|endpoints)|cache\/overview|runtime\/config)$/.test(p)),
+    "upstream saw only allowlisted aggregate GETs and the sidecar's projected runtime-flag read: " + report.upstream.paths.join(", "));
   check(!logs.desk.includes(key) && !logs.sidecar.includes(key), "no credential in Desk or sidecar logs");
 } catch (error) {
   failures.push("exception: " + (error?.stack || error));

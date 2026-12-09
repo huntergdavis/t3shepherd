@@ -1,4 +1,4 @@
-// Synthetic GoModel v0.2.11 admin usage answers for the #403 dashboard
+// Synthetic admin usage answers, in the pinned GoModel release's shapes, for the #403 dashboard
 // fixtures: two models from two providers, several days, provider prompt
 // cache splits, and null, zero and nonzero costs. No real data.
 const days = ["2026-12-04", "2026-12-05", "2026-12-06", "2026-12-07", "2026-12-08"];
@@ -35,8 +35,11 @@ export function syntheticUsage(path) {
   ];
   if (path === "/admin/usage/labels") return [{ label: "role:writer", requests: 30, input_tokens: 150000, output_tokens: 12000,
     total_tokens: 162000, input_cost: 3, output_cost: 1, total_cost: 4, billed_cost: null }];
-  if (path === "/admin/usage/endpoints") return [{ endpoint: "/v1/messages", request_type: "messages", requests: 42,
+  if (path === "/admin/usage/endpoints") return [{ endpoint: "/v1/messages", operation: "messages", requests: 42,
     input_tokens: 185000, output_tokens: 14100, total_tokens: 199100, total_cost: SYNTHETIC_TOTAL_COST }];
+  // Runtime flags, with settings that must never cross the sidecar.
+  if (path === "/admin/runtime/config") return { CACHE_ENABLED: "on", LOGGING_ENABLED: "on",
+    DASHBOARD_LIVE_LOGS_ENABLED: "on", REDIS_URL: "redis://:SYNTHETIC_REDIS_SECRET@127.0.0.1:6379/0" };
   if (path === "/admin/cache/overview") return { summary: { total_hits: 0, exact_hits: 0, semantic_hits: 0,
     total_input_tokens: 0, total_output_tokens: 0, total_tokens: 0, total_saved_cost: null }, daily: [] };
   return undefined;

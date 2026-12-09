@@ -16,7 +16,7 @@ The owner chose option 3 on 2026-12-08: a read-only proxy with the key injected,
   - Anything else is refused, including `auth_key_id`, `session_id`, `limit`, `offset` and `search`.
 - Answered locally by the sidecar from fixed projections. They are never forwarded upstream:
   - `/admin/access`: a `usage:read` grant over `/`.
-  - `/admin/runtime/config`: live logs, invoice export and logging are off.
+  - `/admin/runtime/config`: live logs, invoice export and logging are off. The only gateway-derived flag is `CACHE_ENABLED`: `on` exactly when the gateway's own flag is `on`, because its cache overview answers 503 when off. The sidecar reads that server-side and passes nothing else from the gateway's runtime configuration (no Redis URL or other settings).
 - Shell: `/admin/dashboard`, `/admin/dashboard/overview`, `/admin/dashboard/usage`, `/admin/dashboard/usage/{costs,tokens}`.
 - Assets: only the files listed in the pinned embed artifact's manifest.
 - Everything else is refused with no upstream request. That includes provider credentials and status, auth keys, users, budgets, rate limits, MCP, guardrails, plugins, workflows, models, `/admin/usage/{log,sessions,breakdown,benchmark}`, live logs, request logs, audit, media, `/version`, and `/v1/*`. Paths that use percent escapes, dot segments, doubled or trailing slashes, or a normalized alias are also refused.
@@ -52,16 +52,17 @@ Opening the panel first calls `/desk/api/gomodel-status`, which is owner-only an
 
 - Listens only on `$RUNTIME_DIRECTORY/dashboard.sock`, mode 0600. It refuses to start unless the runtime directory is 0700 and owned by its user. It has no TCP listener.
 - Reads the bearer only from `$CREDENTIALS_DIRECTORY/gomodel-dashboard-key`, delivered by systemd `LoadCredential=`. There is no environment, argv or path alternative, and no fallback to the master key or any other key. When the key is missing, it serves the down state.
-- Sends permitted reads only to the fixed `127.0.0.1:8081`. Tests can change the port with `GOMODEL_DASHBOARD_UPSTREAM_PORT`; the host is always the loopback literal.
+- Sends permitted reads only to the fixed `127.0.0.1:8081`. No environment variable or argument of the production entry changes it; only the test fixture entry (`test/fixtures/gomodel-dashboard-sidecar.mjs`) passes a fixture port.
 - Builds request headers anew: `Authorization`, `Accept` and the optional timezone. It follows no redirects and uses no proxy.
-- Accepts only a bounded `200 application/json` object or array, then re-serializes it. Any other answer becomes a generic 503 for the Desk. That includes 401 and 403, redirects, HTML and 5xx. Upstream headers, `Set-Cookie`, auth challenges, `Location` and error bodies are never relayed or logged.
-- At startup, loads the embed artifact into memory. The artifact's `manifest.json` must hash to `GOMODEL_DASHBOARD_ARTIFACT_SHA256`, and the directory must match the manifest file for file. On a mismatch the sidecar serves only the down state.
+- Accepts only a bounded `200 application/json` answer, then projects it field by field (`lib/gomodel-dashboard-projection.mjs`) to the pinned release's declared usage struct fields: counts as non-negative safe integers, costs as finite numbers or null, dates as `YYYY-MM-DD`, names as bounded strings without control characters. Undeclared fields are dropped. A declared field of the wrong type, a malformed row, or any projected answer that contains the credential becomes a generic 503, never a partial or zero figure. 401 and 403, redirects, HTML and 5xx answers become the same 503. Upstream headers, `Set-Cookie`, auth challenges, `Location` and error bodies are never relayed or logged.
+- At startup, loads the embed artifact into memory. The artifact's `manifest.json` must hash to `GOMODEL_DASHBOARD_ARTIFACT_SHA256`, the directory must match the manifest file for file, and the manifest must name the pinned release's tag, commit and source digest from `lib/gomodel-release.mjs` and the SHA-256 of this release's `embed.patch`. On a mismatch the sidecar serves only the down state.
+- Runs from the same verified, read-only release folder as the Desk (`t3shepard-current`, switched by `scripts/deploy.sh`); `PartOf=t3shepherd.service` restarts it with every Desk deploy, so both always run one release.
 
 ### Embed artifact
 
 `scripts/build-gomodel-dashboard-embed.sh SOURCE_ARCHIVE WORK_DIR OUT_DIR` builds the artifact:
 
-1. Verifies the GoModel v0.2.11 source archive (commit `afea6bd14ba1533746c333981cff54c1af3bb0e7`, SHA-256 `dfcb3fe48522a97a9ee787c88bfa9c13f42c4bb670c78dc480710a9cf7e2bcd1`).
+1. Reads the tag, commit and source digest from the one pin, `lib/gomodel-release.mjs`, and verifies the GoModel source archive of that commit against it.
 2. Applies `embed.patch`.
 3. Installs the exact upstream `package-lock.json` with install scripts disabled.
 4. Builds with `VITE_GOMODEL_EMBED=1` and the asset base `/desk/gomodel/admin/static/`. The live gateway's `BASE_PATH` is unchanged.
@@ -72,27 +73,30 @@ The patch adds a compile-time embed mode. In that mode the dashboard:
 
 - never reads, stores or sends an API key and never opens the key dialog or banner;
 - shows only Overview and Usage, with a two-button nav in place of the admin sidebar;
-- does not fetch the model inventory, `/version`, live logs or tokens, the usage log, sessions, the breakdown pivot, the benchmark, the key or user directories, invoice export or the session filter.
+- does not fetch the model inventory, `/version`, live logs or tokens, the usage log, sessions, the breakdown pivot, the benchmark, the key or user directories, invoice export or the session filter;
+- treats any failed, refused or unreadable read as a failure of the whole page: it shows *GoModel dashboard unavailable. Some figures could not be read, so none are shown.* with a Retry button, never zeros or a partial set of figures.
 
-Two independent builds produced identical bundles (`assets/index-DVYbMKF-.js`, SHA-256 `cedff698a131…`) before the last presentation change. Record the printed pin at deploy.
+Two independent builds of the same patch produced byte-identical bundles. Record the printed manifest pin at deploy.
 
 ## Trust model (state plainly)
 
 - **The Desk never reads the key: a code property, checked by review and tests.** It is not OS isolation. The Desk, the sidecar and every agent run as the same UID. A hostile same-UID process can call the sidecar socket, read the credential while the unit runs, or change configuration outside the Desk code. Socket and directory modes and `LoadCredential=` limit accidental exposure only.
-- **The managed key is broad.** GoModel 0.2.11 cannot restrict `/admin` routes with `api_access`: `pattern.go` rejects admin patterns. The narrowest stock bearer that reads the whole gateway's usage is an independent, revocable managed key with exactly `api_access: ["admin"]`. It has no `standard`, `info`, inference, passthrough or wildcard group, no legacy flags and no user-path binding. Managed keys hold every admin permission within their scope. **If that bearer leaks, it can perform broad admin writes on the gateway** (keys, budgets, providers and so on) when it is used outside the sidecar. Only this sidecar's allowlist, which is code, makes the relay read-only. The `admin` group does keep the key away from `/v1` inference.
+- **The managed key is broad.** The pinned GoModel release cannot restrict `/admin` routes with `api_access`: `pattern.go` rejects admin patterns. The narrowest stock bearer that reads the whole gateway's usage is an independent, revocable managed key with exactly `api_access: ["admin"]`. It has no `standard`, `info`, inference, passthrough or wildcard group, no legacy flags and no user-path binding. Managed keys hold every admin permission within their scope. **If that bearer leaks, it can perform broad admin writes on the gateway** (keys, budgets, providers and so on) when it is used outside the sidecar. Only this sidecar's allowlist, which is code, makes the relay read-only. The `admin` group does keep the key away from `/v1` inference.
 - **Never the master key.** There is no fallback to the master key or any other credential.
 
 ## Deploy (VP only; not done by this change)
 
 The VP provisions only at deploy.
 
-1. Create a new managed key with exactly `api_access: ["admin"]` and no other groups, flags or user path. Verify its effective scope on the running v0.2.11 gateway.
-2. Store it at `~/.config/t3shepard/gomodel-dashboard/key`, mode 0600.
-3. Build the artifact outside any checkout. Write `GOMODEL_DASHBOARD_ARTIFACT` and `GOMODEL_DASHBOARD_ARTIFACT_SHA256` to `~/.config/t3shepard/gomodel-dashboard/artifact.env`.
-4. Install and start `t3shepherd-gomodel-dashboard.service`.
-5. Add `DESK_GOMODEL_DASHBOARD_SOCKET=$XDG_RUNTIME_DIR/t3shepherd-gomodel-dashboard/dashboard.sock` (expanded) to `desk.env`, then restart the Desk.
-6. Remove the now-unused `DESK_GOMODEL_PROJECT` and `DESK_GOMODEL_INGRESS_FILE` from `desk.env`. Leave the Decisions service unchanged.
-7. Revoke the key before any rollback to a GoModel version that ignores `api_access`. Rotate or revoke the key out of band.
+1. Deploy the merge commit to the Desk with `scripts/deploy.sh desk <merge-sha>`, so `t3shepard-current` is the verified, read-only release that contains this change. Never run the sidecar from the development checkout.
+2. Confirm the running gateway reports the pinned commit (`node lib/gomodel-release.mjs commit` in that release; `gomodel --version`) and that its binary hash is the pin's `binarySha256`.
+3. Create a new managed key with exactly `api_access: ["admin"]` and no other groups, flags or user path. Verify its effective scope on that gateway.
+4. Store it at `~/.config/t3shepard/gomodel-dashboard/key`, mode 0600.
+5. From the release folder, build the artifact outside any checkout with `scripts/build-gomodel-dashboard-embed.sh`, using the source archive at the pin's `GOMODEL_SOURCE_ARCHIVE_URL`. Write `GOMODEL_DASHBOARD_ARTIFACT` and the printed `GOMODEL_DASHBOARD_ARTIFACT_SHA256` to `~/.config/t3shepard/gomodel-dashboard/artifact.env`. The sidecar refuses an artifact from another commit, source digest or patch.
+6. Install `packaging/t3shepherd-gomodel-dashboard.service` from that release unchanged, enable and start it, and check its journal says `ready`.
+7. Add `DESK_GOMODEL_DASHBOARD_SOCKET=$XDG_RUNTIME_DIR/t3shepherd-gomodel-dashboard/dashboard.sock` (expanded) to `desk.env`, then restart the Desk.
+8. Remove the now-unused `DESK_GOMODEL_PROJECT` and `DESK_GOMODEL_INGRESS_FILE` from `desk.env`. Leave the Decisions service unchanged.
+9. Revoke the key before any rollback to a GoModel version that ignores `api_access`. Rotate or revoke the key out of band.
 
 ## Verification
 
@@ -102,6 +106,7 @@ The VP provisions only at deploy.
   - every dashboard URL and status, with no external requests;
   - no key prompt and no key in network, storage, cookies or logs, with both empty and pre-populated `gomodel_api_key` storage;
   - no CSP violations;
-  - the down state and recovery.
+  - the down state and recovery;
+  - a partial aggregate failure (summary, user paths or daily) shows the unavailable state with no figures.
 
-Mock route tests do not prove the native credential scope. Qualify the deployed key against the staged v0.2.11 runtime before trusting it.
+Mock route tests do not prove the native credential scope. Qualify the deployed key against the staged pinned runtime before trusting it.

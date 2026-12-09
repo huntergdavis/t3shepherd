@@ -13,12 +13,17 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { classifyDashboardRequest, dashboardTimezone, DASHBOARD_CSP } from "../lib/gomodel-dashboard-routes.mjs";
-import { loadDashboardArtifact, readDashboardCredential } from "../lib/gomodel-dashboard-sidecar.mjs";
+import { DEFAULT_UPSTREAM_PORT, loadDashboardArtifact, readDashboardCredential, startDashboardSidecar } from "../lib/gomodel-dashboard-sidecar.mjs";
+import { GOMODEL_RELEASE } from "../lib/gomodel-release.mjs";
+import { projectAggregate } from "../lib/gomodel-dashboard-projection.mjs";
+import { syntheticUsage } from "./fixtures/gomodel-dashboard-upstream.mjs";
+
 
 const key = "sk_gom_SYNTHETIC_DASHBOARD_BEARER_403_do_not_leak";
 const browserBearer = "sk_gom_SYNTHETIC_BROWSER_SUPPLIED";
 const repo = new URL("../", import.meta.url);
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const embedPatchSha256 = sha256(await readFile(new URL("../packaging/gomodel-dashboard-embed/embed.patch", import.meta.url)));
 
 // Every family the issue names, plus the stock page's raw and live reads.
 const refusedTargets = [
@@ -79,7 +84,8 @@ async function artifact(dir) {
   await mkdir(join(root, "fonts"));
   for (const [name, body] of Object.entries(files)) await writeFile(join(root, name), body);
   const manifest = JSON.stringify({ format: "t3shepherd-gomodel-dashboard-embed/1",
-    files: Object.fromEntries(Object.entries(files).map(([name, body]) => [name, sha256(body)])) });
+    upstream: { tag: GOMODEL_RELEASE.tag, commit: GOMODEL_RELEASE.commit, sourceArchiveSha256: GOMODEL_RELEASE.sourceArchiveSha256 },
+    patchSha256: embedPatchSha256, files: Object.fromEntries(Object.entries(files).map(([name, body]) => [name, sha256(body)])) });
   await writeFile(join(root, "manifest.json"), manifest);
   return { root, pin: sha256(manifest), files };
 }
@@ -111,8 +117,8 @@ function processLogs(child) {
   return log;
 }
 
-async function startSidecar(t, dir, env) {
-  const child = spawn(process.execPath, ["scripts/gomodel-dashboard-sidecar.mjs"], {
+async function startSidecar(t, dir, env, { upstreamPort = 9, entry = "test/fixtures/gomodel-dashboard-sidecar.mjs" } = {}) {
+  const child = spawn(process.execPath, [entry, ...(entry.startsWith("test/") ? [String(upstreamPort)] : [])], {
     cwd: repo, env: { PATH: process.env.PATH, TMPDIR: tmpdir(), ...env }, stdio: ["ignore", "pipe", "pipe"] });
   const log = processLogs(child);
   const exited = once(child, "exit");
@@ -154,12 +160,15 @@ async function fixture(t, { credential = key, pinOverride } = {}) {
     if (state.mode === "redirect") { res.writeHead(302, { Location: "http://example.invalid/?k=" + key }); return res.end(); }
     if (state.mode === "html") { res.writeHead(200, { "Content-Type": "text/html" }); return res.end("<p>" + key + "</p>"); }
     if (state.mode === "error") return json(res, { error: "upstream failure " + key }, 500);
-    return json(res, { path: req.url.split("?")[0], total_cost: 1.25, total_requests: 3 }, 200,
-      { "Set-Cookie": "gomodel_version_check=1", "X-Upstream-Only": "1" });
+    const path = req.url.split("?")[0];
+    const body = state.answer ? state.answer(path, req) : syntheticUsage(path);
+    if (body === undefined) return json(res, { error: "not in fixture" }, 404);
+    return json(res, body, 200, { "Set-Cookie": "gomodel_version_check=1", "X-Upstream-Only": "1" });
   });
   const sidecarEnv = { RUNTIME_DIRECTORY: run, CREDENTIALS_DIRECTORY: creds, GOMODEL_DASHBOARD_ARTIFACT: art.root,
-    GOMODEL_DASHBOARD_ARTIFACT_SHA256: pinOverride ?? art.pin, GOMODEL_DASHBOARD_UPSTREAM_PORT: String(upstream.address().port) };
-  const sidecar = await startSidecar(t, dir, sidecarEnv);
+    GOMODEL_DASHBOARD_ARTIFACT_SHA256: pinOverride ?? art.pin };
+  const upstreamPort = upstream.address().port;
+  const sidecar = await startSidecar(t, dir, sidecarEnv, { upstreamPort });
   const port = await freePort();
   const origin = "http://127.0.0.1:" + port;
   const desk = spawn(process.execPath, ["server.mjs"], {
@@ -186,7 +195,7 @@ async function fixture(t, { credential = key, pinOverride } = {}) {
     const body = Buffer.from(await response.arrayBuffer()).toString("utf8");
     return { status: response.status, headers: response.headers, body };
   };
-  return { dir, art, state, sidecar, sidecarEnv, desk, deskLog, origin, get, run, creds };
+  return { dir, art, state, sidecar, sidecarEnv, upstreamPort, desk, deskLog, origin, get, run, creds };
 }
 
 function noLeak(result) {
@@ -216,13 +225,24 @@ test("owner-only relay: shell, assets, data, local projections; strict headers; 
   assert.equal((await f.get("/desk/gomodel/admin/static/assets/missing.js")).status, 404);
   const access = await f.get("/desk/gomodel/admin/access");
   assert.deepEqual(JSON.parse(access.body).permissions, { "usage:read": "/" });
-  assert.equal(JSON.parse((await f.get("/desk/gomodel/admin/runtime/config")).body).DASHBOARD_LIVE_LOGS_ENABLED, "off");
-  assert.equal(f.state.upstream.length, 0, "shell, assets and projections never call upstream");
+  assert.equal(f.state.upstream.length, 0, "shell, assets and the access projection never call upstream");
+  const runtime = await f.get("/desk/gomodel/admin/runtime/config");
+  assert.equal(runtime.status, 200);
+  const flags = JSON.parse(runtime.body);
+  assert.equal(flags.DASHBOARD_LIVE_LOGS_ENABLED, "off");
+  assert.equal(flags.LOGGING_ENABLED, "off");
+  assert.equal(flags.CACHE_ENABLED, "on", "only the gateway's cache flag is taken from upstream");
+  assert.ok(!runtime.body.includes("REDIS") && !runtime.body.includes("SYNTHETIC_REDIS_SECRET"));
+  assert.deepEqual(f.state.upstream.map(r => r.url), ["/admin/runtime/config"]);
+  f.state.answer = (path) => path === "/admin/runtime/config" ? { CACHE_ENABLED: "off" } : syntheticUsage(path);
+  assert.equal(JSON.parse((await f.get("/desk/gomodel/admin/runtime/config")).body).CACHE_ENABLED, "off");
+  f.state.answer = null;
+  f.state.upstream.length = 0;
 
   const data = await f.get("/desk/gomodel/admin/usage/summary?model=b&days=7&model=a");
   assert.equal(data.status, 200);
   assert.equal(data.headers.get("content-type"), "application/json");
-  assert.equal(JSON.parse(data.body).total_cost, 1.25);
+  assert.deepEqual(JSON.parse(data.body), syntheticUsage("/admin/usage/summary"));
   assert.equal(data.headers.get("x-upstream-only"), null);
   noLeak(data);
   assert.equal(f.state.upstream.length, 1);
@@ -313,7 +333,7 @@ test("status separates owner failure from a dead sidecar and recovers", async t 
   assert.equal(data.status, 503);
   assert.deepEqual(JSON.parse(data.body), { error: "GoModel dashboard unavailable." });
   assert.equal((await f.get("/desk/gomodel/admin/dashboard/usage")).status, 503);
-  const restarted = await startSidecar(t, f.dir, f.sidecarEnv);
+  const restarted = await startSidecar(t, f.dir, f.sidecarEnv, { upstreamPort: f.upstreamPort });
   assert.equal(restarted.failed, undefined);
   assert.equal(JSON.parse((await f.get("/desk/api/gomodel-status")).body).state, "ready");
 });
@@ -402,4 +422,75 @@ test("the sidecar enforces the allowlist itself when called directly on its sock
   assert.equal(sent.headers.cookie, undefined);
   assert.equal(sent.headers["x-gomodel-user-path"], undefined);
   assert.equal(sent.headers["x-gomodel-timezone"], undefined, "an invalid timezone is dropped");
+});
+
+test("aggregate answers are projected to declared fields; credential-bearing or malformed answers are unavailable", async t => {
+  for (const path of ["/admin/usage/summary", "/admin/usage/daily", "/admin/usage/models", "/admin/usage/user-paths",
+    "/admin/usage/labels", "/admin/usage/endpoints", "/admin/cache/overview"])
+    assert.deepEqual(projectAggregate(path, syntheticUsage(path)), syntheticUsage(path), path);
+  assert.equal(projectAggregate("/admin/usage/log", []), undefined);
+  const f = await fixture(t);
+  // Undeclared fields are dropped, even ones carrying the credential.
+  f.state.answer = (path) => ({ ...syntheticUsage(path), api_key: key, raw_data: { authorization: "Bearer " + key },
+    entries: [{ id: "req-1", prompt: "secret" }] });
+  const extra = await f.get("/desk/gomodel/admin/usage/summary?days=7");
+  assert.equal(extra.status, 200);
+  assert.deepEqual(JSON.parse(extra.body), syntheticUsage("/admin/usage/summary"));
+  noLeak(extra);
+  f.state.answer = (path) => path === "/admin/usage/models"
+    ? [...syntheticUsage(path), { model: "x", provider: "p", input_tokens: 1, secret: key }] : syntheticUsage(path);
+  const rows = await f.get("/desk/gomodel/admin/usage/models?days=7");
+  assert.equal(rows.status, 200);
+  assert.ok(!rows.body.includes("secret") && !rows.body.includes(key));
+  // A declared field that carries the credential, a wrong type or a wrong shape: unavailable, never zero.
+  for (const [path, answer] of [
+    ["/admin/usage/models", () => [{ model: key, provider: "p", input_tokens: 1 }]],
+    ["/admin/usage/user-paths", () => [{ user_path: "/x/" + key }]],
+    ["/admin/usage/summary", () => ({ ...syntheticUsage("/admin/usage/summary"), total_cost: "4.80" })],
+    ["/admin/usage/summary", () => ({ ...syntheticUsage("/admin/usage/summary"), total_requests: -1 })],
+    ["/admin/usage/summary", () => [syntheticUsage("/admin/usage/summary")]],
+    ["/admin/usage/daily", () => ({ entries: syntheticUsage("/admin/usage/daily") })],
+    ["/admin/usage/daily", () => [{ ...syntheticUsage("/admin/usage/daily")[0], date: "yesterday" }]],
+    ["/admin/cache/overview", () => ({ summary: { total_hits: "0" }, daily: [] })],
+    ["/admin/usage/labels", () => [{ label: "a\u0000b" }]],
+  ]) {
+    f.state.answer = (requested) => requested === path ? answer() : syntheticUsage(requested);
+    const result = await f.get("/desk/gomodel" + path + "?days=7");
+    assert.equal(result.status, 503, path);
+    assert.deepEqual(JSON.parse(result.body), { error: "GoModel dashboard unavailable." });
+    noLeak(result);
+  }
+  f.state.answer = (path) => path === "/admin/usage/summary" ? { total_cost: "x" } : syntheticUsage(path);
+  assert.equal(JSON.parse((await f.get("/desk/api/gomodel-status")).body).state, "unavailable", "readiness projects too");
+  f.state.answer = null;
+  assert.equal(JSON.parse((await f.get("/desk/api/gomodel-status")).body).state, "ready");
+});
+
+test("production sidecar uses the fixed gateway port and refuses an artifact from another release or patch", async t => {
+  const dir = await scratch(t);
+  const run = join(dir, "run");
+  await mkdir(run, { mode: 0o700 });
+  await chmod(run, 0o700);
+  // No credential: nothing can be sent anywhere, and the effective port is visible.
+  const started = await startDashboardSidecar({ RUNTIME_DIRECTORY: run, GOMODEL_DASHBOARD_UPSTREAM_PORT: "1234" });
+  t.after(() => new Promise(resolve => started.server.close(resolve)));
+  assert.equal(started.upstreamPort, DEFAULT_UPSTREAM_PORT);
+  assert.equal(DEFAULT_UPSTREAM_PORT, 8081);
+  assert.equal(started.ready, false);
+  const entry = await readFile(new URL("../scripts/gomodel-dashboard-sidecar.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(entry, /PORT|argv/, "the production entry takes no port");
+  const art = await artifact(dir);
+  assert.equal(loadDashboardArtifact(art.root, art.pin).files.size, 5);
+  const manifestPath = join(art.root, "manifest.json");
+  const original = JSON.parse(await readFile(manifestPath, "utf8"));
+  for (const change of [
+    { upstream: { ...original.upstream, commit: "0".repeat(40) } },
+    { upstream: { ...original.upstream, tag: "v0.0.1" } },
+    { upstream: { ...original.upstream, sourceArchiveSha256: "0".repeat(64) } },
+    { patchSha256: "0".repeat(64) },
+  ]) {
+    const text = JSON.stringify({ ...original, ...change });
+    await writeFile(manifestPath, text);
+    assert.throws(() => loadDashboardArtifact(art.root, sha256(text)), /not built from/);
+  }
 });
