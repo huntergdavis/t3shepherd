@@ -1031,3 +1031,159 @@ for (const parentRole of ["Coordinator", "Writer"]) {
     });
   }
 }
+
+// #413: shell staging. A registered lane's ended run named only by the shell, through a
+// coalesced update, a failed update or a reconnect baseline, with its end time.
+const shellRun = `run:thread:${reviewer}:ordinal:41`;
+function shellStaging(t) {
+  const f = setup(t);
+  t.after(() => f.db.close());
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const reads = [];
+  f.t3.control.delay = request => {
+    if (request.tag === "orchestration.getThreadProjection") reads.push(request.payload.threadId);
+  };
+  const wake = f.make();
+  clock += 1_000;
+  const lane = f.t3.view(reviewer, { runs: [] });
+  return { ...f, wake, lane, reads, sourceReads: () => reads.filter(thread => thread === reviewer).length,
+    time: () => clock, advance: ms => { clock += ms; } };
+}
+const idleShell = () => snapshot([shellThread(reviewer, "idle", { latestRunId: null }), shellThread(coordinator, "idle")]);
+const endedShell = (status, completed, overrides = {}) => shellThread(reviewer, status,
+  { latestRunId: shellRun, latestRunCompletedAt: iso(completed), ...overrides });
+
+for (const [name, change] of [
+  ["a delegated-task run", run => ({ ...run, delegatedTaskId: "task-413" })],
+  ["a background progress wake", run => ({ ...run, userMessageId: "wake-413" })],
+  ["a run owned by another thread", run => ({ ...run, threadId: writer })],
+]) {
+  test(`a shell-staged run the source projection shows as ${name} settles as missed:ineligible and is not re-read`, async t => {
+    const f = shellStaging(t);
+    await f.wake.ingest(idleShell());
+    const ended = f.time();
+    f.lane.runs = [change(runOf(reviewer, shellRun, "completed", ended - 60_000, ended))];
+    if (name === "a background progress wake") f.lane.messages = [{ id: "wake-413", threadId: reviewer, role: "user",
+      createdAt: iso(ended - 60_000), text: "Background task updated.",
+      notification: { outcome: "updated", source: { kind: "background_task" } } }];
+    await f.wake.ingest(update(endedShell("completed", ended), 2));
+    assert.equal(f.t3.sends.length, 0);
+    assert.deepEqual(f.rows().map(row => row.status), ["denied"]);
+    assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome, row.sends]), [["shell", "missed:ineligible", 0]]);
+    assert.deepEqual(f.deliveries().map(entry => [entry.kind, entry.outcome]), [["shell", "missed:ineligible"]]);
+    const reads = f.sourceReads();
+    assert.equal(reads, 1);
+    // Later drains no longer read the source lane for this row.
+    await f.wake.recheck();
+    await f.wake.ingest(update(shellThread(reviewer, "completed", { latestRunId: shellRun,
+      latestRunCompletedAt: iso(ended), title: "renamed" }), 3));
+    await f.wake.checkReadbacks(); await f.wake.idle();
+    assert.equal(f.sourceReads(), reads);
+    assert.equal(f.t3.sends.length, 0);
+    assert.equal(completionWakeReport(f.db).kinds.shell["missed:ineligible"], 1);
+  });
+}
+
+test("a shell-staged row whose run aged past the sweep window while unreadable settles as missed:ineligible", async t => {
+  const f = shellStaging(t);
+  await f.wake.ingest(idleShell());
+  const ended = f.time();
+  // The projection does not show the run yet: the row stays pending.
+  await f.wake.ingest(update(endedShell("completed", ended), 2));
+  assert.deepEqual(f.rows().map(row => row.status), ["pending"]);
+  f.advance(6 * 60 * 60_000 + 1);
+  f.lane.runs = [runOf(reviewer, shellRun, "completed", ended - 60_000, ended)];
+  await f.wake.recheck();
+  assert.equal(f.t3.sends.length, 0);
+  assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["shell", "missed:ineligible"]]);
+});
+
+for (const status of ["completed", "failed"]) {
+  test(`a shell-staged ${status} run stays pending while the projection lags, then is delivered once`, async t => {
+    const f = shellStaging(t);
+    await f.wake.ingest(idleShell());
+    const ended = f.time();
+    // Absent, still running, then ending in the future (clock skew): none settles the row.
+    await f.wake.ingest(update(endedShell(status, ended), 2));
+    f.lane.runs = [runOf(reviewer, shellRun, "running", ended - 60_000)];
+    await f.wake.recheck();
+    f.lane.runs = [runOf(reviewer, shellRun, status, ended - 60_000, ended + 60_000)];
+    await f.wake.recheck();
+    assert.equal(f.t3.sends.length, 0);
+    assert.deepEqual(f.rows().map(row => row.status), ["pending"]);
+    assert.deepEqual(f.ledger().map(row => row.outcome), [null]);
+    assert.equal(f.sourceReads(), 3);
+    f.lane.runs = [runOf(reviewer, shellRun, status, ended - 60_000, ended)];
+    await f.wake.recheck();
+    assert.equal(f.t3.sends.length, 1);
+    assert.match(f.t3.sends[0].text, new RegExp(`^A registered lane run ${status}\\. Inspect the run`));
+    assert.deepEqual(f.ledger().map(row => [row.kind, row.outcome]), [["shell", "delivered"]]);
+  });
+}
+
+test("a failed update stages the ended run from the shell, observed running or not, and sends once", async t => {
+  for (const observed of [true, false]) {
+    const f = shellStaging(t);
+    await f.wake.ingest(observed
+      ? snapshot([shellThread(reviewer, "running", { latestRunId: shellRun }), shellThread(coordinator, "idle")])
+      : idleShell());
+    f.advance(30_000);
+    const ended = f.time();
+    f.lane.runs = [runOf(reviewer, shellRun, "failed", ended - 60_000, ended)];
+    await f.wake.ingest(update(endedShell("failed", ended), 2));
+    await f.wake.ingest(update(endedShell("failed", ended), 3));
+    assert.equal(f.t3.sends.length, 1, `observed running: ${observed}`);
+    assert.equal(f.t3.sends[0].threadId, coordinator);
+    assert.match(f.t3.sends[0].text, new RegExp(`^A registered lane run failed\\. Inspect the run[^]*Run ID "${shellRun}"$`));
+    assert.doesNotMatch(f.t3.sends[0].text, /Result message ID/);
+    const [row] = f.rows();
+    assert.equal(f.db.prepare("SELECT sweep_status FROM completion_shell_swept WHERE command_id = ?").get(row.command_id).sweep_status, "failed");
+    assert.deepEqual(f.ledger().map(entry => [entry.kind, entry.terminal_at, entry.outcome]), [["shell", ended, "delivered"]]);
+    f.wake.stop();
+  }
+});
+
+test("a failed update without a shell end time, or ending before the first start, is not staged", async t => {
+  const f = shellStaging(t);
+  await f.wake.ingest(snapshot([shellThread(reviewer, "running", { latestRunId: shellRun }), shellThread(coordinator, "idle")]));
+  f.lane.runs = [runOf(reviewer, shellRun, "failed", f.time() - 60_000, f.time())];
+  await f.wake.ingest(update(shellThread(reviewer, "failed", { latestRunId: shellRun }), 2));
+  await f.wake.ingest(update(endedShell("failed", f.time() - 2_000, { title: "earlier end" }), 3));
+  assert.equal(f.t3.sends.length, 0);
+  assert.deepEqual(f.rows(), []);
+});
+
+for (const status of ["completed", "failed"]) {
+  test(`a reconnect baseline stages a ${status} run that ended while the watcher was disconnected, once`, async t => {
+    const f = shellStaging(t);
+    await f.wake.ingest(snapshot([shellThread(reviewer, "running", { latestRunId: shellRun }), shellThread(coordinator, "idle")]));
+    f.wake.reset();
+    f.advance(45_000);
+    const ended = f.time();
+    f.lane.runs = [runOf(reviewer, shellRun, status, ended - 120_000, ended)];
+    f.advance(10_000);
+    const baseline = sequence => snapshot([endedShell(status, ended), shellThread(coordinator, "idle")], sequence);
+    await f.wake.ingest(baseline(7));
+    assert.equal(f.t3.sends.length, 1);
+    assert.match(f.t3.sends[0].text, new RegExp(`^A registered lane run ${status}\\. Inspect the run`));
+    assert.deepEqual(f.ledger().map(entry => [entry.kind, entry.terminal_at, entry.outcome]), [["shell", ended, "delivered"]]);
+    // A second reconnect names the same ended run: the outbox row dedupes it.
+    f.wake.reset();
+    await f.wake.ingest(baseline(9));
+    await f.wake.recheck();
+    assert.equal(f.t3.sends.length, 1);
+    assert.equal(f.rows().length, 1);
+  });
+}
+
+test("a reconnect baseline does not stage a run that ended before the first start or without an end time", async t => {
+  const f = shellStaging(t);
+  const ended = f.time() - 2_000;
+  f.lane.runs = [runOf(reviewer, shellRun, "completed", ended - 60_000, ended)];
+  await f.wake.ingest(snapshot([endedShell("completed", ended), shellThread(coordinator, "idle")]));
+  f.wake.reset();
+  await f.wake.ingest(snapshot([shellThread(reviewer, "failed", { latestRunId: shellRun }), shellThread(coordinator, "idle")], 3));
+  assert.equal(f.t3.sends.length, 0);
+  assert.deepEqual(f.rows(), []);
+});

@@ -256,7 +256,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
-  const detail = `s.sweep_status, e.event, c.rowid AS observation_order,
+  const detail = `s.sweep_status, e.event, c.rowid AS observation_order, l.kind AS ledger_kind,
     d.parent AS delegate_parent, d.task_node AS delegate_task, d.requested_at AS delegate_requested_at,
     CASE WHEN d.command_id IS NULL THEN NULL ELSE l.terminal_at END AS delegate_completed_at`;
   const joins = `LEFT JOIN completion_shell_swept s USING (command_id)
@@ -916,9 +916,16 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       validate(view) {
         if (item.sweep_status) {
           const [run, extra] = byId(view?.runs, item.run);
-          if (!run || extra || run.status !== item.sweep_status || !recentTerminal(view, run, item))
-            throw new Error("Completion sweep run no longer eligible.");
-          return;
+          if (!run || extra || run.status !== item.sweep_status) throw new Error("Completion sweep run not yet readable.");
+          if (recentTerminal(view, run, item)) return;
+          // A shell-staged run is first read here (#413). Once the active source shows this
+          // exact ended run and refuses it for a reason later reads cannot undo (lineage,
+          // owner, delegated task, progress wake, start cutoff or age), settle the row.
+          // An end time still in the future may become eligible, so that keeps deferring.
+          if (item.ledger_kind === "shell" && active(view?.thread) && view.thread.id === item.source &&
+              view.thread.projectId === item.project && !(Date.parse(run.completedAt) > now()))
+            throw new Settled("missed:ineligible");
+          throw new Error("Completion sweep run no longer eligible.");
         }
         const verified = resultPointer(view, item);
         if (!verified) {
