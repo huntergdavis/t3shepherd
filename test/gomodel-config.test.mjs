@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { GOMODEL_URL, TAGGING_HEADER, USER_PATH_HEADER, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { goModelAsset } from "../lib/gomodel-release.mjs";
 
 const bootstrap = new URL("../scripts/gomodel-bootstrap-keys.mjs", import.meta.url);
 const stagedFixture = `import { runStagedBootstrap } from ${JSON.stringify(bootstrap.href)};
@@ -65,10 +66,13 @@ async function gateway(t, onPost) {
     for await (const chunk of req) body += chunk;
     const data = JSON.parse(body);
     posts.push(data);
-    // Match v0.2.8: disabled dashboard and unset user_path are omitted on read;
-    // the id is exposed by auth/verify and the plaintext only by the POST.
-    const { dashboard_access, ...scope } = data;
-    const row = { ...scope, active: true, enabled: true, id: "id-" + posts.length };
+    // Match the pinned release: the legacy flags stay on read beside the
+    // api_access list they map to, and an unset user_path is omitted. The id
+    // is exposed by auth/verify and the plaintext only by the POST.
+    const { dashboard_access, passthrough_access, ...scope } = data;
+    const api_access = ["standard", ...(passthrough_access ? ["passthrough"] : []), ...(dashboard_access ? ["admin"] : [])];
+    const row = { ...scope, api_access, dashboard_access: !!dashboard_access, passthrough_access: !!passthrough_access,
+      active: true, enabled: true, id: "id-" + posts.length };
     const value = "sk_gom_fixture_" + posts.length;
     if (onPost && await onPost({ res, json, rows, row, value, data })) return;
     rows.set(value, row);
@@ -259,7 +263,7 @@ test("offline installer rejects a bad archive and never replaces an existing exe
   const { home } = await scratch(t);
   const archive = join(home, "fixture.tar.gz");
   await writeFile(archive, "invalid");
-  await truncate(archive, process.arch === "x64" ? 19_956_298 : 18_123_024);
+  await truncate(archive, goModelAsset(process.arch === "x64" ? "amd64" : "arm64").archiveSize);
   const run = () => launched("bash", [install, "--archive", archive], { HOME: home });
   const bad = await run();
   assert.equal(bad.status, 1);

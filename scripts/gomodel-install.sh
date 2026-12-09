@@ -1,25 +1,24 @@
 #!/usr/bin/env bash
-# Pin and manifest: https://github.com/ENTERPILOT/GoModel/releases/tag/v0.2.8
+# The pin and its provenance live in lib/gomodel-release.mjs, beside this script.
 set -euo pipefail
 umask 077
 
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-version=0.2.8
 case "$(uname -s):$(uname -m)" in
-  Linux:x86_64)
-    arch=amd64
-    archive_size=19956298
-    archive_hash=038606b704e1d58a9cdd46e73eae03b9eeafb21742282c5c673addf75d1d2a5c
-    binary_hash=2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c
-    ;;
-  Linux:aarch64)
-    arch=arm64
-    archive_size=18123024
-    archive_hash=7a2fb0698d24c714b1c88e1d1565423e95e6e15ec672224d1019f77d5b978c10
-    binary_hash=a348bb4e98d64308a523e3a2adb25c20c5835af672a8c22e49d836f6d7074322
-    ;;
+  Linux:x86_64) arch=amd64 ;;
+  Linux:aarch64) arch=arm64 ;;
   *) fail "GoModel installer supports Linux x86_64 and aarch64." ;;
 esac
+pin_module="$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")/../lib/gomodel-release.mjs"
+pin() { env -i PATH=/usr/bin:/bin node -- "$pin_module" "$@" || fail "Cannot read the GoModel pin."; }
+version=$(pin version)
+tag=$(pin tag)
+archive_size=$(pin archiveSize "$arch")
+archive_hash=$(pin archiveSha256 "$arch")
+binary_hash=$(pin binarySha256 "$arch")
+asset=$(pin archive "$arch")
+[[ $archive_size =~ ^[0-9]+$ && $archive_hash =~ ^[0-9a-f]{64}$ && $binary_hash =~ ^[0-9a-f]{64}$ &&
+  $asset == "gomodel_${version}_linux_${arch}.tar.gz" ]] || fail "Malformed GoModel pin."
 
 archive=""
 if (($#)); then
@@ -64,10 +63,9 @@ if [[ -n $archive ]]; then
     fail "Supplied archive must be a non-symlink regular file of the pinned size."
   cp -- "$archive" "$stage/release" || fail "Cannot stage the supplied archive."
 else
-  asset="gomodel_${version}_linux_${arch}.tar.gz"
   curl -q --proto '=https' --proto-redir '=https' --max-time 120 --max-filesize 25000000 \
     --fail --silent --show-error --location --output "$stage/release" \
-    "https://github.com/ENTERPILOT/GoModel/releases/download/v$version/$asset" ||
+    "https://github.com/ENTERPILOT/GoModel/releases/download/$tag/$asset" ||
     fail "Cannot download the pinned GoModel archive."
 fi
 [[ $(stat -c '%s' -- "$stage/release") == "$archive_size" ]] &&

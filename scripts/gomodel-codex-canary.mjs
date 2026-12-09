@@ -14,6 +14,7 @@ import {
   observeCanaryStream, readCanaryUsage,
 } from "../lib/gomodel-codex-canary.mjs";
 import { buildAttributionHeaders } from "../lib/gomodel-contract.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../lib/gomodel-release.mjs";
 import { confirmedCanaryApply, withCodexCanaryLaunch } from "../lib/gomodel-codex-canary-launch.mjs";
 import { createCodexCanaryRelaySlot } from "../lib/gomodel-codex-relay-slot.mjs";
 import { chatgptCodexOrigin, chatgptCodexTrust, codexResponsesPath } from "../lib/gomodel-egress-relay.mjs";
@@ -21,7 +22,7 @@ import { runNativeSharedStage } from "./gomodel-codex-shared-runtime.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { readFixtureJson, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
 
-const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c";
+const binarySha = GOMODEL_BINARY_SHA256;
 const worker = fileURLToPath(new URL("./gomodel-codex-canary-worker.mjs", import.meta.url));
 const env = { PATH: "/usr/bin:/bin" };
 const destination = "POST " + chatgptCodexOrigin + codexResponsesPath;

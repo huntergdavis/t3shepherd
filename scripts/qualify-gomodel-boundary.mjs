@@ -13,6 +13,7 @@ import { isAbsolute, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
 import { buildAttributionHeaders, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../lib/gomodel-release.mjs";
 import { chatRoute, createFixtureEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { createGoModelBoundary, decisionsRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
@@ -21,7 +22,7 @@ import {
 } from "./gomodel-qualification-runtime.mjs";
 
 const checkout = fileURLToPath(new URL("../", import.meta.url));
-const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c";
+const binarySha = GOMODEL_BINARY_SHA256;
 const script = fileURLToPath(import.meta.url);
 const model = "fixture-model";
 const decisionModel = "gpt-6-luna-decision";

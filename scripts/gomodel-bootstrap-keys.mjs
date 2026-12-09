@@ -1,9 +1,9 @@
 // Staged key issuance for fixtures, under one private home and with exclusive admin
-// provisioning. GoModel v0.2.8 permits duplicate names and returns the token
+// provisioning. The pinned GoModel permits duplicate names and returns the token
 // once. A durable intent prevents replay across uncertain POSTs or crashes.
 // After interruption, reconcile any orphan with the owner before touching a
 // pending marker. Never infer that no key was issued from a missing list row.
-// https://github.com/ENTERPILOT/GoModel/blob/v0.2.8/internal/admin/handler_authkeys.go
+// https://github.com/ENTERPILOT/GoModel/blob/v0.2.11/internal/admin/handler_authkeys.go
 import { constants, readSync, realpathSync } from "node:fs";
 import { link, lstat, mkdir, mkdtemp, open, realpath, rm, rmdir, unlink } from "node:fs/promises";
 import { request } from "node:http";
@@ -286,7 +286,7 @@ function invokedDirectly() {
 }
 
 if (invokedDirectly()) {
-  // v0.2.8 accepts unbound inference keys on /v1/usage. Dashboard denial
+  // The pinned GoModel accepts unbound inference keys on /v1/usage. Dashboard denial
   // leaves that route open to a caller-selected user_path, including root.
   console.error("GoModel key issuance is disabled until gateway access boundaries are qualified.");
   process.exitCode = 1;

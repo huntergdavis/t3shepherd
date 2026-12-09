@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { codexCanary as canary } from "../../lib/gomodel-codex-canary.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../../lib/gomodel-release.mjs";
 
 export const sha256 = value => createHash("sha256").update(value).digest("hex");
 export const writePrivateJson = (path, value) => writeFile(path, JSON.stringify(value), { mode: 0o600 });
@@ -34,7 +35,7 @@ export async function prepareCanaryLaunch(root, { binary, authFile, deadline, de
   const t3 = await fixtureBinary("t3");
   const codex = await fixtureBinary("codex");
   const goModel = binary ? {
-    path: binary, sha256: "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c",
+    path: binary, sha256: GOMODEL_BINARY_SHA256,
   } : await fixtureBinary("gomodel");
   const settingsPath = join(environment, "userdata", "settings.json");
   const settings = { providerInstances: { codex: {

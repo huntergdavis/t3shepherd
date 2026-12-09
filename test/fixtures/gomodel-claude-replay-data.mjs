@@ -82,7 +82,7 @@ function checkUsage(row, { messageId, usage }) {
   const { raw_data: raw, request_id: id, labels, ...stored } = row;
   assert.ok(id);
   const { cache_creation_input_tokens: creation, cache_read_input_tokens: read } = JSON.parse(raw);
-  // v0.2.8 omits zero and absent counters in SQLite. Keep the original wire fields in the receipt.
+  // The pinned GoModel omits zero and absent counters in SQLite. Keep the original wire fields in the receipt.
   assert.equal(creation, usage.cache_creation_input_tokens || undefined);
   assert.equal(read, usage.cache_read_input_tokens || undefined);
   assert.deepEqual(stored, { provider_id: messageId, endpoint: gatewayPath, provider_name: "anthropic", model,

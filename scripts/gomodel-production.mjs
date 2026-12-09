@@ -10,13 +10,14 @@ import { fileURLToPath } from "node:url";
 import { createGoModelBoundary, decisionsRoute, modelTierHostOperation, modelTierRoute, nativeUsagePath } from "../lib/gomodel-boundary.mjs";
 import { createProductionModelTierHostBinding } from "../lib/decision-source.mjs";
 import { GOMODEL_URL, normalizeSlug, VIRTUAL_MODELS } from "../lib/gomodel-contract.mjs";
+import { GOMODEL_BINARY_SHA256 } from "../lib/gomodel-release.mjs";
 import { createSystemOneEgress, systemOneRoute, systemOneUpstreamPath } from "../lib/gomodel-egress-relay.mjs";
 import { bootstrapDecisionKeys } from "./gomodel-bootstrap-keys.mjs";
 import { createQualificationPeer } from "./gomodel-qualification-ipc.mjs";
 import { openLoopback, readFixtureJson, startQualification, stopQualification } from "./gomodel-qualification-runtime.mjs";
 
 const script = fileURLToPath(import.meta.url);
-const binarySha = "2abd2d20417c9b15a66e4dac759a0d86032a55ebf9eef768c9b56ecdec861d5c";
+const binarySha = GOMODEL_BINARY_SHA256;
 const target = "gpt-6-luna-decision";
 const publicPort = Number(new URL(GOMODEL_URL).port);
 const restrictedEnv = { PATH: "/usr/bin:/bin" };
