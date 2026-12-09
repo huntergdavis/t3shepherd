@@ -1,0 +1,616 @@
+// #405: completion wakes must reach the registered Coordinator within three minutes.
+// Offline fixtures model T3's command receipts: one receipt per command ID, written
+// with the message in one transaction, replayed for a repeated command ID.
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { createCompletionWake, declinedReason, followCompletionShell } from "../completion-shell-wake.mjs";
+import { completionWakeReport } from "../lib/completion-wake-report.mjs";
+import { createMergeBroker } from "../lib/merge-broker.mjs";
+import { mergeReadiness } from "../lib/merge-readiness.mjs";
+import { t3SocketRequests } from "../lib/t3-socket.mjs";
+
+const environment = "env-405";
+const project = "project-poolrad";
+const writer = "team-f785c314f6b65ddb8b3501329b37fa32";
+const reviewer = "team-2e221c3de5f92159d8cfed5173caae9c";
+const coordinator = "team-778fae2acedd7a7307ce8252b24b95c5";
+const uuid = n => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+const delegate = `thread:delegated-task:command%3Amcp%3A${uuid(1)}%3Adelegate-task%3A${uuid(2)}`;
+const delegateNode = `node:delegated-task:command%3Amcp%3A${uuid(1)}%3Adelegate-task%3A${uuid(2)}`;
+const threeMinutes = 180_000;
+const roles = () => [
+  { thread: writer, project, role: "Writer" },
+  { thread: reviewer, project, role: "Reviewer 2" },
+  { thread: coordinator, project, role: "Coordinator" },
+];
+const iso = ms => new Date(ms).toISOString();
+
+// A stand-in for T3: projections plus a receipt store keyed by command ID.
+function fakeT3() {
+  const views = new Map();
+  const receipts = new Map();
+  const sends = [];
+  const control = { mode: () => "ok" };
+  let sequence = 1000;
+  const view = (id, overrides = {}) => views.set(id, {
+    thread: { id, projectId: project, lineage: { relationshipToParent: null, parentThreadId: null } },
+    runs: [], messages: [], ...overrides,
+  }).get(id);
+  view(coordinator);
+  function dispatch(request) {
+    const { payload } = request;
+    sends.push(payload);
+    const mode = control.mode(payload, sends.length);
+    // The observed production failure: the socket closes before T3 records anything.
+    if (mode === "drop") throw new Error("T3 connection closed before confirmation.");
+    if (mode === "decline") throw new Error(request.rejection?.() ?? "T3 declined the request.");
+    const prior = receipts.get(payload.commandId);
+    let reply;
+    if (prior) {
+      assert.equal(prior.threadId, payload.threadId);
+      reply = { sequence: prior.sequence };
+    } else {
+      receipts.set(payload.commandId, { threadId: payload.threadId, sequence: ++sequence });
+      views.get(payload.threadId).messages.push({ id: payload.messageId, threadId: payload.threadId,
+        role: "user", text: payload.text, createdAt: iso(Date.now()) });
+      reply = { sequence };
+    }
+    // T3 recorded the command but the confirmation never reached the watcher.
+    if (mode === "lose") throw new Error("T3 did not confirm the request.");
+    return reply;
+  }
+  async function exchange(env, requests, signal) {
+    assert.equal(env, environment);
+    const values = [];
+    for (const request of requests) {
+      await null;
+      signal.throwIfAborted();
+      let reply;
+      if (request.tag === "orchestration.getThreadProjection") reply = structuredClone(views.get(request.payload.threadId));
+      else {
+        assert.equal(request.tag, "orchestration.dispatchCommand");
+        request.onSendAttempt?.();
+        reply = dispatch(request);
+      }
+      request.validate?.(reply);
+      values.push(reply);
+    }
+    return values;
+  }
+  const delivered = id => views.get(coordinator).messages.filter(message => message.id === id);
+  return { views, view, receipts, sends, control, exchange, delivered };
+}
+
+function setup(t, { db = new DatabaseSync(":memory:"), eventSources, bindings = roles(), t3 = fakeT3() } = {}) {
+  const logs = [];
+  const make = (connection = db) => createCompletionWake({
+    db: connection, environment, allowedProjects: new Set([project]), exchange: t3.exchange,
+    readRoles: () => bindings, withRoles: (_env, commit) => commit(bindings), eventSources,
+    log: line => logs.push(line), now: () => Date.now(),
+  });
+  const rows = () => db.prepare("SELECT * FROM completion_candidates ORDER BY rowid").all();
+  const ledger = () => db.prepare("SELECT * FROM completion_shell_ledger ORDER BY observed_at").all();
+  const deliveries = () => logs.filter(line => line.startsWith("Completion wake delivery "))
+    .map(line => JSON.parse(line.slice("Completion wake delivery ".length)));
+  return { db, t3, logs, make, rows, ledger, deliveries, bindings };
+}
+
+const shellThread = (id, status, overrides = {}) => ({ id, projectId: project, status,
+  lineage: { relationshipToParent: null, parentThreadId: null }, ...overrides });
+const snapshot = (threads, snapshotSequence = 1) => [{
+  kind: "snapshot", snapshot: { snapshotSequence, projects: [{ id: project }], threads },
+}];
+const update = (thread, sequence) => [{ kind: "thread.updated", location: "active", sequence, thread }];
+const runOf = (thread, id, status, requested, completed) => ({ id, threadId: thread, status,
+  requestedAt: iso(requested), ...(completed === undefined ? {} : { completedAt: iso(completed) }) });
+const resultMessage = (thread, run, at) => ({ id: "result:" + run, threadId: thread, runId: run, role: "assistant",
+  streaming: false, createdAt: iso(at), text: "Untrusted lane output stays in the lane." });
+
+test("run-716 shape: a Writer run ends while the Coordinator is idle, the first send is lost, and redelivery lands once within three minutes", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+  const f = setup(t);
+  t.after(() => f.db.close());
+  const start = Date.now();
+  const run = `run:thread:${writer}:ordinal:716`;
+  const lane = f.t3.view(writer, { runs: [runOf(writer, run, "running", start - 85 * 60_000)] });
+  // The first dispatch dies before T3 records it, as all 345 production uncertain rows did.
+  f.t3.control.mode = (_payload, n) => n === 1 ? "drop" : "ok";
+  const wake = f.make(), stop = new AbortController();
+  let receive;
+  const task = followCompletionShell({ wake, signal: stop.signal, log: () => {},
+    subscribe(onItems, signal) {
+      receive = onItems;
+      onItems(snapshot([shellThread(writer, "running", { latestRunId: run }), shellThread(coordinator, "idle")]));
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  try {
+    await wake.idle();
+    const completedAt = Date.now();
+    lane.runs = [runOf(writer, run, "completed", start - 85 * 60_000, completedAt)];
+    lane.messages = [resultMessage(writer, run, completedAt)];
+    receive(update(shellThread(writer, "completed", { latestRunId: run, latestRunCompletedAt: iso(completedAt) }), 2));
+    await wake.idle();
+    assert.equal(f.t3.sends.length, 1);
+    assert.equal(f.t3.receipts.size, 0, "the lost send left no receipt");
+    assert.deepEqual(f.rows().map(row => row.status), ["uncertain"]);
+    assert.deepEqual(f.deliveries().map(entry => entry.outcome), ["retry-scheduled"]);
+
+    for (let elapsed = 0; elapsed < threeMinutes && f.rows()[0].status !== "accepted"; elapsed += 15_000) {
+      t.mock.timers.tick(15_000);
+      await wake.idle();
+    }
+    const [row] = f.rows();
+    assert.equal(row.status, "accepted");
+    assert.equal(f.t3.sends.length, 2);
+    assert.deepEqual(f.t3.sends[1], f.t3.sends[0], "the resend repeats the exact command, message ID and text");
+    assert.equal(f.t3.sends[0].commandId, row.command_id);
+    assert.equal(f.t3.delivered(row.command_id).length, 1);
+    assert.equal(f.t3.sends[0].threadId, coordinator);
+    assert.match(f.t3.sends[0].text, new RegExp(`Lane t3-thread://v2/${environment}/${writer}\\nRun ID "${run}"`));
+    const [entry] = f.deliveries().filter(item => item.outcome !== "retry-scheduled");
+    assert.equal(entry.outcome, "redelivered");
+    assert.equal(entry.kind, "live");
+    assert.equal(entry.sends, 2);
+    assert.ok(entry.latencyMs <= threeMinutes, `delivered ${entry.latencyMs} ms after the run ended`);
+    assert.ok(Date.now() - completedAt <= threeMinutes);
+  } finally {
+    stop.abort();
+    await task;
+  }
+});
+
+test("a Reviewer run missed by the shell is swept and delivered within three minutes despite a lost first send", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
+  const f = setup(t);
+  t.after(() => f.db.close());
+  const run = `run:thread:${reviewer}:ordinal:33`;
+  const lane = f.t3.view(reviewer, { runs: [] });
+  f.t3.control.mode = (_payload, n) => n === 1 ? "drop" : "ok";
+  const wake = f.make(), stop = new AbortController();
+  let receive;
+  const task = followCompletionShell({ wake, signal: stop.signal, log: () => {},
+    subscribe(onItems, signal) {
+      receive = onItems;
+      onItems(snapshot([shellThread(reviewer, "idle", { latestRunId: null }), shellThread(coordinator, "idle")]));
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  try {
+    await wake.idle();
+    t.mock.timers.tick(1_000);
+    const completedAt = Date.now();
+    // Coalescing hides the running state: the shell only ever shows the finished run.
+    lane.runs = [runOf(reviewer, run, "completed", completedAt - 60_000, completedAt)];
+    receive(update(shellThread(reviewer, "completed", { latestRunId: run, latestRunCompletedAt: iso(completedAt) }), 2));
+    await wake.idle();
+    assert.equal(f.t3.sends.length, 0, "no observed running state, so the live path stays silent");
+    while (f.rows()[0]?.status !== "accepted" && Date.now() - completedAt < threeMinutes) {
+      t.mock.timers.tick(15_000);
+      await wake.idle();
+    }
+    assert.equal(f.rows()[0].status, "accepted");
+    assert.equal(f.t3.sends.length, 2);
+    assert.match(f.t3.sends[0].text, /A registered lane run completed\. Inspect the run/);
+    assert.equal(f.t3.delivered(f.rows()[0].command_id).length, 1);
+    const entry = f.deliveries().find(item => item.outcome === "redelivered");
+    assert.equal(entry.kind, "sweep");
+    assert.ok(entry.latencyMs <= threeMinutes);
+  } finally {
+    stop.abort();
+    await task;
+  }
+});
+
+async function liveCompletion(f, wake, { mode } = {}) {
+  const run = `run:thread:${writer}:ordinal:900`;
+  const now = Date.now();
+  const lane = f.t3.view(writer, { runs: [runOf(writer, run, "running", now - 1000)] });
+  await wake.ingest(snapshot([shellThread(writer, "running", { latestRunId: run }), shellThread(coordinator, "idle")]));
+  lane.runs = [runOf(writer, run, "completed", now - 1000, now)];
+  lane.messages = [resultMessage(writer, run, now)];
+  if (mode) f.t3.control.mode = mode;
+  await wake.ingest(update(shellThread(writer, "completed", { latestRunId: run, latestRunCompletedAt: iso(now) }), 2));
+  return run;
+}
+const dueAt = f => f.db.prepare("SELECT due_at FROM completion_shell_readbacks").get()?.due_at;
+
+test("a committed send whose confirmation was lost is settled by read-back or receipt replay, never written twice", async t => {
+  for (const visible of [true, false]) {
+    const f = setup(t);
+    const wake = f.make();
+    let clock = Date.now();
+    const restore = t.mock.method(Date, "now", () => clock);
+    await liveCompletion(f, wake, { mode: (_payload, n) => n === 1 ? "lose" : "ok" });
+    assert.equal(f.t3.receipts.size, 1, "T3 recorded the first send");
+    assert.deepEqual(f.rows().map(row => row.status), ["uncertain"]);
+    const [message] = f.t3.views.get(coordinator).messages;
+    // A bounded projection can omit a message that did commit; the resend then replays the receipt.
+    if (!visible) f.t3.views.get(coordinator).messages = [];
+    clock = dueAt(f);
+    await wake.checkReadbacks();
+    assert.equal(f.rows()[0].status, "accepted");
+    assert.equal(f.t3.sends.length, visible ? 1 : 2);
+    assert.equal(f.t3.receipts.size, 1);
+    if (!visible) f.t3.views.get(coordinator).messages = [message];
+    assert.equal(f.t3.delivered(f.rows()[0].command_id).length, 1);
+    assert.equal(f.deliveries().at(-1).outcome, visible ? "read-back" : "redelivered");
+    wake.stop();
+    restore.mock.restore();
+    f.db.close();
+  }
+});
+
+test("redelivery backs off while sends keep failing and stops as missed once the Coordinator binding changes", async t => {
+  const f = setup(t);
+  t.after(() => f.db.close());
+  const wake = f.make();
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  await liveCompletion(f, wake, { mode: () => "drop" });
+  const schedule = () => f.db.prepare("SELECT attempts, due_at FROM completion_shell_readbacks").get();
+  const gaps = [];
+  for (let n = 0; n < 4; n++) {
+    clock = schedule().due_at;
+    await wake.checkReadbacks();
+    gaps.push(schedule().due_at - clock);
+  }
+  assert.deepEqual(gaps, [20_000, 40_000, 80_000, 160_000]);
+  assert.equal(f.t3.sends.length, 5);
+  assert.equal(new Set(f.t3.sends.map(send => send.commandId)).size, 1);
+  assert.equal(f.rows()[0].status, "uncertain");
+  // The registry now names another Coordinator: the old wake is not redirected.
+  f.bindings.splice(2, 1, { thread: "team-ffffffffffffffffffffffffffffffff", project, role: "Coordinator" });
+  clock = schedule().due_at;
+  await wake.checkReadbacks();
+  assert.equal(f.t3.sends.length, 5);
+  assert.equal(f.rows()[0].status, "denied");
+  assert.equal(schedule(), undefined);
+  assert.equal(f.deliveries().at(-1).outcome, "missed:recipient-changed");
+  const report = completionWakeReport(f.db);
+  assert.deepEqual(report.kinds, { live: { "missed:recipient-changed": 1 } });
+  assert.equal(report.open[0].run, f.rows()[0].run);
+  assert.equal(report.open[0].sends, 5);
+});
+
+test("a declined send is recorded as missed and is not retried", async t => {
+  const f = setup(t);
+  t.after(() => f.db.close());
+  const wake = f.make();
+  await liveCompletion(f, wake, { mode: () => "decline" });
+  assert.equal(f.rows()[0].status, "denied");
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM completion_shell_readbacks").get().n, 0);
+  assert.equal(f.deliveries().at(-1).outcome, "missed:declined");
+  await wake.checkReadbacks();
+  assert.equal(f.t3.sends.length, 1);
+});
+
+test("redelivery survives reopening the outbox and a different message under the wake's ID is not overwritten", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-reopen-"));
+  const path = join(directory, "outbox.db");
+  const first = new DatabaseSync(path), second = new DatabaseSync(path);
+  t.after(() => { first.close(); second.close(); rmSync(directory, { recursive: true, force: true }); });
+  const f = setup(t, { db: first });
+  const w1 = f.make();
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  await liveCompletion(f, w1, { mode: () => "drop" });
+  w1.stop();
+  const f2 = setup(t, { db: second, t3: f.t3 });
+  const w2 = f2.make();
+  await w2.ingest(snapshot([shellThread(writer, "completed", { latestRunId: f.rows()[0].run }), shellThread(coordinator, "idle")], 5));
+  f.t3.views.get(coordinator).messages = [{ id: f.rows()[0].command_id, threadId: coordinator, role: "user", text: "competing body" }];
+  clock = dueAt(f2);
+  await w2.checkReadbacks();
+  assert.equal(f.t3.sends.length, 1);
+  assert.equal(f2.rows()[0].status, "denied");
+  assert.equal(f2.deliveries().at(-1).outcome, "missed:message-conflict");
+});
+
+test("rows scheduled before redelivery and uncertain legacy rows are never resent", async t => {
+  const f = setup(t);
+  t.after(() => f.db.close());
+  const wake = f.make();
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  await liveCompletion(f, wake, { mode: () => "drop" });
+  f.db.exec("UPDATE completion_shell_readbacks SET redeliver = 0");
+  for (let n = 0; n < 3; n++) {
+    clock = dueAt(f) ?? clock + 600_000;
+    await wake.checkReadbacks();
+  }
+  assert.equal(f.t3.sends.length, 1);
+  assert.equal(f.rows()[0].status, "uncertain");
+  // A pre-ledger uncertain row is reported as unconfirmed legacy, not as delivered.
+  f.db.exec("DELETE FROM completion_shell_ledger");
+  assert.deepEqual(completionWakeReport(f.db).legacy, { uncertain: 1, pending: 0 });
+});
+
+test("upgrading an outbox keeps the trigger name and leaves exhausted legacy rows alone", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  // The schema an earlier release left behind, with one exhausted uncertain row.
+  db.exec(`CREATE TABLE completion_shell_readbacks (command_id TEXT PRIMARY KEY, attempts INTEGER NOT NULL, due_at INTEGER NOT NULL);
+    INSERT INTO completion_shell_readbacks VALUES ('command:completion-candidate:legacy', 2, 1)`);
+  setup(t, { db }).make().stop();
+  const triggers = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%schedule%'").all();
+  assert.deepEqual(triggers.map(row => row.name), ["completion_shell_schedule_readback"]);
+  assert.deepEqual({ ...db.prepare("SELECT attempts, redeliver FROM completion_shell_readbacks").get() }, { attempts: 2, redeliver: 0 });
+  setup(t, { db }).make().stop();
+  assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%schedule%'").get().n, 1);
+});
+
+function delegateFixture(t, { parent = coordinator, nativeReport = false, finishedAgo = 61_000, id = delegate } = {}) {
+  const f = setup(t);
+  t.after(() => f.db.close());
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  const wake = f.make();
+  // The watcher started well before this delegate ran.
+  clock += 600_000;
+  const run = `run:thread:${encodeURIComponent(id)}:ordinal:1`;
+  const requested = clock - 120_000, completed = clock - finishedAgo;
+  const lineage = { relationshipToParent: "subagent", parentThreadId: parent, rootThreadId: coordinator };
+  const forkedFrom = id === delegate ? { type: "node", nodeId: delegateNode } : null;
+  f.t3.view(id, { thread: { id, projectId: project, lineage, forkedFrom },
+    runs: [runOf(id, run, "completed", requested, completed)] });
+  if (parent !== coordinator) f.t3.view(parent);
+  if (nativeReport) f.t3.views.get(parent).messages.push({ id: "native-report", threadId: parent, role: "user",
+    createdAt: iso(completed + 8_000), text: "Delegated task finished.",
+    delegatedCompletion: { parentRunId: "parent-run", generation: 1, taskIds: [delegateNode] } });
+  const threads = [shellThread(coordinator, "idle"), shellThread(writer, "idle", { latestRunId: null }),
+    shellThread(id, "completed", { lineage, forkedFrom, latestRunId: run, latestRunCompletedAt: iso(completed) })];
+  return { ...f, wake, run, threads, advance: ms => { clock += ms; }, time: () => clock };
+}
+
+test("a delegate run of the Coordinator wakes it after the grace period when T3's own report is missing", async t => {
+  const f = delegateFixture(t, { finishedAgo: 30_000 });
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0, "within the grace period the child is not read");
+  f.advance(31_000);
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 1);
+  const [sent] = f.t3.sends;
+  assert.equal(sent.threadId, coordinator);
+  assert.match(sent.text, /^A delegated task run completed under a registered lane/);
+  assert.ok(sent.text.includes(`Parent lane t3-thread://v2/${environment}/${coordinator}`));
+  assert.ok(sent.text.includes(`Delegated thread ID ${JSON.stringify(delegate)}`));
+  assert.ok(sent.text.includes(`Run ID ${JSON.stringify(f.run)}`));
+  assert.equal(f.rows()[0].status, "accepted");
+  const entry = f.deliveries().at(-1);
+  assert.deepEqual([entry.outcome, entry.kind], ["delivered", "delegate"]);
+  assert.ok(entry.latencyMs <= threeMinutes);
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 1, "the outbox row dedupes later sweeps");
+});
+
+test("a delegate already reported natively to its Coordinator produces no wake", async t => {
+  const f = delegateFixture(t, { nativeReport: true });
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0);
+  assert.equal(f.rows()[0].status, "denied");
+  assert.equal(f.deliveries().at(-1).outcome, "native-delivered");
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0);
+});
+
+test("a delegate of a registered Writer wakes the Coordinator only when the Writer missed T3's report", async t => {
+  for (const nativeReport of [false, true]) {
+    await t.test(nativeReport ? "reported" : "missing", async t => {
+      const f = delegateFixture(t, { parent: writer, nativeReport });
+      await f.wake.ingest(snapshot(f.threads));
+      await f.wake.sweep(); await f.wake.idle();
+      assert.equal(f.t3.sends.length, nativeReport ? 0 : 1);
+      if (!nativeReport) {
+        assert.equal(f.t3.sends[0].threadId, coordinator);
+        assert.ok(f.t3.sends[0].text.includes(`Parent lane t3-thread://v2/${environment}/${writer}`));
+      }
+    });
+  }
+});
+
+test("a native in-run subagent without a delegate task is not a delegate wake", async t => {
+  const native = delegateFixture(t, { id: "subagent-local-1" });
+  await native.wake.ingest(snapshot(native.threads));
+  await native.wake.sweep(); await native.wake.idle();
+  assert.deepEqual(native.rows(), []);
+});
+
+test("a delegate of an unregistered parent is not a delegate wake", async t => {
+  const orphan = delegateFixture(t, { parent: "team-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" });
+  orphan.t3.view("team-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee");
+  await orphan.wake.ingest(snapshot([...orphan.threads, shellThread("team-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "idle")]));
+  await orphan.wake.sweep(); await orphan.wake.idle();
+  assert.deepEqual(orphan.rows(), []);
+});
+
+const repo = "huntergdavis/poolrad-decomp";
+const headA = "a".repeat(40), headB = "b".repeat(40);
+const author = "team-f785c314f6b65ddb8b3501329b37fa32";
+const reviewers = ["team-11111111111111111111111111111111", "team-22222222222222222222222222222222"];
+
+function readiness(t, directory) {
+  const dbPath = join(directory, "merge.db");
+  const broker = createMergeBroker({ dbPath });
+  t.after(() => broker.close());
+  const github = { head: headA, status: "in_progress", conclusion: null };
+  const eventSources = {
+    repos: [{ project, repo }], units: [],
+    readers: {
+      async github(endpoint) {
+        if (endpoint.includes("/pulls?")) return [{ number: 2165, state: "open", head: { sha: github.head } }];
+        return { total_count: 1, check_suites: [{ head_sha: github.head, status: github.status, conclusion: github.conclusion }] };
+      },
+    },
+    readiness: mergeReadiness(dbPath),
+  };
+  const record = (head, index, verdict = "PASS", findings) =>
+    broker.verdict({ repo, pr: 2165, head, verdict, reviewer: reviewers[index], author, findings });
+  return { github, eventSources, record };
+}
+
+async function eventSweep(wake) { await wake.sweep(); await wake.idle(); }
+const readyNotices = f => f.t3.sends.filter(send => /^CI is green and the required verdicts are recorded/.test(send.text));
+
+test("exact-head readiness wakes once when the verdicts are recorded before CI turns green", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-ready-a-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  const f = setup(t, { eventSources: r.eventSources });
+  t.after(() => f.db.close());
+  const wake = f.make();
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  await eventSweep(wake);
+  await r.record(headA, 0);
+  await r.record(headA, 1);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "CI is still running");
+  Object.assign(r.github, { status: "completed", conclusion: "success" });
+  await eventSweep(wake);
+  assert.deepEqual(f.t3.sends.map(send => send.text.split("\n")[0]), [
+    "Completed CI for a watched pull request head.",
+    "CI is green and the required verdicts are recorded at this pull request head. Inspect it, then run broker accept if it is still eligible. This notice is not an acceptance.",
+  ]);
+  const [ready] = readyNotices(f);
+  assert.ok(ready.text.includes(`Pull request https://github.com/${repo}/pull/2165\nHead ${headA}\nRecorded PASS verdict IDs 1, 2`));
+  assert.equal(ready.threadId, coordinator);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 1);
+  assert.equal(f.deliveries().at(-1).kind, "ready");
+});
+
+test("exact-head readiness wakes once when CI turns green before the verdicts, across a reopened outbox", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-ready-b-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  const outbox = join(directory, "outbox.db");
+  const db = new DatabaseSync(outbox);
+  const f = setup(t, { db, eventSources: r.eventSources });
+  t.after(() => db.close());
+  const wake = f.make();
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  Object.assign(r.github, { status: "completed", conclusion: "success" });
+  await eventSweep(wake);
+  assert.equal(f.t3.sends.length, 1, "CI notice only");
+  await r.record(headA, 0);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "one PASS is not enough");
+  await r.record(headB, 1);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "a PASS at another head does not count");
+  await r.record(headA, 1);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 1);
+  wake.stop();
+  const reopened = new DatabaseSync(outbox);
+  t.after(() => reopened.close());
+  const again = setup(t, { db: reopened, eventSources: r.eventSources, t3: f.t3 }).make();
+  await again.ingest(snapshot([shellThread(coordinator, "idle")]));
+  await eventSweep(again);
+  assert.equal(readyNotices(f).length, 1, "the ready notice dedupes across restarts");
+});
+
+test("a blocking HOLD, failed CI or a new head withholds readiness", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-ready-c-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  const f = setup(t, { eventSources: r.eventSources });
+  t.after(() => f.db.close());
+  const wake = f.make();
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  Object.assign(r.github, { status: "completed", conclusion: "failure" });
+  await r.record(headA, 0);
+  await r.record(headA, 1);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "failed CI is not green");
+  Object.assign(r.github, { head: headB, status: "completed", conclusion: "success" });
+  await r.record(headB, 0);
+  await r.record(headB, 1, "HOLD", ["BLOCKER: reproduced regression"]);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "a blocking HOLD at the head");
+  await r.record(headB, 1, "PASS");
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 1, "the reviewer's latest PASS replaces the HOLD");
+  assert.ok(readyNotices(f)[0].text.includes(`Head ${headB}\nRecorded PASS verdict IDs 3, 5`));
+});
+
+test("without a verdict reader, readiness is not configured and no ready notice is sent", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-ready-d-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  delete r.eventSources.readiness;
+  const f = setup(t, { eventSources: r.eventSources });
+  t.after(() => f.db.close());
+  const wake = f.make();
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  Object.assign(r.github, { status: "completed", conclusion: "success" });
+  await r.record(headA, 0);
+  await r.record(headA, 1);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0);
+  assert.equal(f.t3.sends.length, 1);
+});
+
+test("the delivery report counts outcomes and latency per kind", async t => {
+  const f = setup(t);
+  t.after(() => f.db.close());
+  const wake = f.make();
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  await liveCompletion(f, wake, { mode: (_payload, n) => n === 1 ? "drop" : "ok" });
+  clock = dueAt(f);
+  await wake.checkReadbacks();
+  const report = completionWakeReport(f.db);
+  assert.deepEqual(report.kinds, { live: { redelivered: 1 } });
+  assert.equal(report.latency.live.count, 1);
+  assert.ok(report.latency.live.maxMs >= 20_000 && report.latency.live.maxMs < threeMinutes, JSON.stringify(report.latency));
+  assert.deepEqual(report.open, []);
+  assert.equal(f.ledger()[0].sends, 2);
+});
+
+test("a per-request window lets the final send confirm after slow projection reads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "synthetic-ticket" }));
+  const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", original));
+  const pending = [];
+  function SlowSocket() {
+    const socket = {
+      close() {},
+      send(raw) {
+        const frame = JSON.parse(raw);
+        const value = frame.tag === "server.getConfig" ? { environment: { environmentId: environment } }
+          : frame.tag === "orchestration.dispatchCommand" ? { sequence: 7 } : { thread: { id: "x" } };
+        // Every reply arrives 10 s after its request, under a 15 s window.
+        pending.push(() => socket.onmessage?.({ data: JSON.stringify({ _tag: "Exit", requestId: frame.id, exit: { _tag: "Success", value } }) }));
+      },
+    };
+    queueMicrotask(() => socket.onopen?.());
+    return socket;
+  }
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, writable: true, value: SlowSocket });
+  const requests = () => [projection("a"), projection("b"), { tag: "orchestration.dispatchCommand", payload: {} }];
+  const projection = threadId => ({ tag: "orchestration.getThreadProjection", payload: { threadId } });
+  async function run(options) {
+    const result = t3SocketRequests(new URL("http://127.0.0.1:3773"), undefined, environment, requests(),
+      { bearerToken: "synthetic", timeoutMs: 15_000, ...options });
+    result.catch(() => {});
+    for (let n = 0; n < 4; n++) {
+      for (let wait = 0; wait < 20 && !pending.length; wait++) await null;
+      t.mock.timers.tick(10_000);
+      pending.shift()?.();
+      await null;
+    }
+    return result;
+  }
+  await assert.rejects(run({}), /did not confirm/, "one window for the whole exchange expires before the send");
+  pending.length = 0;
+  const values = await run({ requestTimeoutMs: 15_000 });
+  assert.deepEqual(values.at(-1), { sequence: 7 });
+});

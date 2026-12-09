@@ -135,7 +135,9 @@ async function completionTrace(t, f, missingResult = false) {
   f.views.get("worker").messages = [result];
   await wake.recheck();
   await wake.ingest(update(worker("completed"), 3));
-  return { first, status: f.rows()[0].status, reads: f.reads, sent: f.sent, logs: f.logs };
+  // Delivery latency is wall-clock time, so compare traces without it.
+  const logs = f.logs.map(line => line.replace(/"latencyMs":\d+/, '"latencyMs":"elapsed"'));
+  return { first, status: f.rows()[0].status, reads: f.reads, sent: f.sent, logs };
 }
 
 for (const [kind, classification, reason, missingResult] of [
@@ -314,7 +316,7 @@ test("pending result and destination are rechecked after a new snapshot and comp
   assert.equal(f.rows()[0].status, "accepted");
 });
 
-test("delayed receipt checks survive reopening the outbox and require an exact recipient message", async t => {
+test("legacy read-only receipt checks survive reopening the outbox and require an exact recipient message", async t => {
   const directory = mkdtempSync(join(tmpdir(), "completion-readback-fixture-"));
   const path = join(directory, "outbox.db");
   const firstDb = new DatabaseSync(path), reopenedDb = new DatabaseSync(path);
@@ -337,7 +339,9 @@ test("delayed receipt checks survive reopening the outbox and require an exact r
   const schedule = () => reopenedDb.prepare("SELECT attempts, due_at FROM completion_shell_readbacks").get();
   const status = () => reopenedDb.prepare("SELECT status FROM completion_candidates").get().status;
   const dueAt = schedule().due_at;
-  assert.ok(dueAt >= claimedAfter + 30_000 && dueAt <= Date.now() + 30_000);
+  assert.ok(dueAt >= claimedAfter + 20_000 && dueAt <= Date.now() + 20_000);
+  // Model a row scheduled by a release before redelivery: it keeps two read-only checks.
+  reopenedDb.exec("UPDATE completion_shell_readbacks SET redeliver = 0");
   assert.equal(status(), "uncertain");
   let now = dueAt - 1;
   t.mock.method(Date, "now", () => now);
@@ -367,13 +371,14 @@ test("delayed receipt checks survive reopening the outbox and require an exact r
   assert.deepEqual(f.reads, ["coordinator", "worker", "coordinator", "coordinator"]);
 });
 
-test("two absent recipient checks retain the claim without another dispatch or further native reads", async t => {
+test("legacy rows keep two absent recipient checks without another dispatch or further native reads", async t => {
   const f = fixture(t);
   const w = f.wake();
   t.after(() => { w.stop(); f.db.close(); });
   await start(w);
   f.control.onSend = () => { throw new Error("receipt lost"); };
   await w.ingest(update(worker("completed")));
+  f.db.exec("UPDATE completion_shell_readbacks SET redeliver = 0");
   const schedule = () => f.db.prepare("SELECT attempts, due_at FROM completion_shell_readbacks").get();
   let now = schedule().due_at;
   t.mock.method(Date, "now", () => now);
@@ -817,7 +822,7 @@ test("startup sweep recovers an offline completion and a failed run after the pe
   }
 });
 
-test("two-minute sweep wakes a retained completed run obscured by a newer shell run", async t => {
+test("ninety-second sweep wakes a retained completed run obscured by a newer shell run", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const f = fixture(t);
   t.after(() => f.db.close());
@@ -837,7 +842,7 @@ test("two-minute sweep wakes a retained completed run obscured by a newer shell 
     f.views.get("worker").runs = [terminalRun(run), terminalRun("follow-up", "running")];
     receive(update(worker("running", { latestRunId: "follow-up" }), 4));
     await wake.idle();
-    t.mock.timers.tick(119_999);
+    t.mock.timers.tick(89_999);
     assert.deepEqual(f.sent, []);
     t.mock.timers.tick(1);
     await wake.idle();

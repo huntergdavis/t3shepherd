@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
+import { mergeReadiness } from "../lib/merge-readiness.mjs";
 import { localEventReaders, validateEventSources } from "../completion-events.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 
@@ -40,12 +41,13 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
     const stop = new AbortController();
     const shutdown = () => stop.abort();
     const local = new URL("http://127.0.0.1:3773");
-    const send = (env, requests, signal, timeoutMs) => t3SocketRequests(local, undefined, env,
-      requests, { bearerToken, signal, timeoutMs });
+    const send = (env, requests, signal, timeoutMs, requestTimeoutMs) => t3SocketRequests(local, undefined, env,
+      requests, { bearerToken, signal, timeoutMs, requestTimeoutMs });
     try {
-      const wake = createCompletionWake({ db, environment, allowedProjects, eventSources: { ...sources, readers: localEventReaders(), wasDecided },
+      const wake = createCompletionWake({ db, environment, allowedProjects, eventSources: { ...sources, readers: localEventReaders(), wasDecided,
+          readiness: mergeReadiness(join(desk, "merge-broker", "merge.db")) },
         readRoles: registry.readRoles, withRoles: registry.withClaimRoles,
-        exchange: (env, requests, signal) => send(env, requests, signal, 15_000),
+        exchange: (env, requests, signal) => send(env, requests, signal, 15_000, 15_000),
       });
       process.once("SIGTERM", shutdown);
       process.once("SIGINT", shutdown);

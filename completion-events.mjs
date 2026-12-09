@@ -60,6 +60,13 @@ export function eventText(event, environment) {
       (["3", "dumped"].includes(event.code) ? " (core dumped)" : "") + " (" + event.result + ")",
     "User journal: journalctl --user _SYSTEMD_INVOCATION_ID=" + event.invocation,
   ].join("\n");
+  if (event.kind === "ready") return [
+    "CI is green and the required verdicts are recorded at this pull request head. " +
+      "Inspect it, then run broker accept if it is still eligible. This notice is not an acceptance.",
+    project, "Pull request https://github.com/" + event.repo + "/pull/" + event.number,
+    "Head " + event.head,
+    "Recorded PASS verdict IDs " + event.passes.join(", "),
+  ].join("\n");
   return [
     event.kind === "pr-head" ? "A watched pull request changed head." : "Completed CI for a watched pull request head.",
     project, "Pull request https://github.com/" + event.repo + "/pull/" + event.number,
@@ -86,7 +93,29 @@ export function validateEventSources(config, allowedProjects) {
   return { repos: repos.map(({ project, repo }) => ({ project, repo: repo.toLowerCase() })), units };
 }
 
-export async function githubEvents({ project, repo }, { request, previousHead, setHead, offer, needsCi, takeCi, signal }) {
+const greenConclusions = conclusions => conclusions.length === 1 && conclusions[0] === "success";
+const verdictIds = passes => Array.isArray(passes) && passes.length >= 2 && passes.length <= 50 &&
+  passes.every(id => Number.isSafeInteger(id) && id > 0);
+
+// A head is ready for broker accept when its completed CI was all success and the
+// merge broker's recorded verdicts at that exact head are eligible. Either event
+// may arrive first: the check runs on every sweep until one notice exists.
+export function readyEvents({ project, repo }, heads, { ciConclusions, readiness, needsReady, offer, signal }) {
+  let unavailable = 0;
+  for (const { number, head } of heads) {
+    signal.throwIfAborted();
+    const key = noticeKey("ready", repo, number, head);
+    if (!needsReady(project, key)) continue;
+    const conclusions = ciConclusions(project, repo, number, head);
+    if (!conclusions || !greenConclusions(conclusions)) continue;
+    let passes;
+    try { passes = readiness(repo, number, head); } catch { unavailable++; continue; }
+    if (verdictIds(passes)) offer({ kind: "ready", project, repo, number, head, passes: [...passes].sort((a, b) => a - b), key });
+  }
+  return unavailable;
+}
+
+export async function githubEvents({ project, repo }, { request, previousHead, setHead, offer, needsCi, takeCi, signal, ready }) {
   const pulls = await request(`repos/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=${pageSize}`, signal);
   if (!Array.isArray(pulls) || pulls.length > pageSize) throw new Error("Invalid pull response");
   const pending = [];
@@ -100,6 +129,11 @@ export async function githubEvents({ project, repo }, { request, previousHead, s
     const key = noticeKey("ci", repo, number, head);
     if (needsCi(project, key)) pending.push({ number, head, key });
   }
+  const heads = [];
+  for (const pr of pulls) {
+    const number = pr?.number, head = pr?.head?.sha;
+    if (Number.isSafeInteger(number) && number > 0 && pr?.state === "open" && sha.test(head ?? "")) heads.push({ number, head });
+  }
   let unavailable = 0;
   for (const { number, head, key } of takeCi(repo, pending)) {
     signal.throwIfAborted();
@@ -112,6 +146,8 @@ export async function githubEvents({ project, repo }, { request, previousHead, s
         conclusions: [...new Set(suites.map(suite => suite.conclusion))].sort(), key });
     } catch { signal.throwIfAborted(); unavailable++; }
   }
+  // After this sweep's CI offers, so a head whose verdicts were recorded first is ready at once.
+  if (ready) unavailable += readyEvents({ project, repo }, heads, { ...ready, offer, signal });
   return unavailable;
 }
 
