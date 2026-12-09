@@ -18,7 +18,8 @@ their reserve, 100% (or a reported limit) is still `capped`, and 5-hour
 windows still block at 85%. Only weekly and monthly windows are released: a
 daily or other custom long window (for example a Codex window of 1 day) keeps
 its reserve. A Codex window is monthly only when it lasts exactly 28, 29, 30
-or 31 days. Claude's per-model weekly windows are display-only: they carry the same
+or 31 days, and weekly only at exactly 7 days, compared in seconds (live
+usage) or whole minutes (rollouts); one second off is a custom window. Claude's per-model weekly windows are display-only: they carry the same
 `released` flag and headroom, but never bind the service or make it reserve-only.
 
 ## What changed in #420
