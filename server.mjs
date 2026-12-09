@@ -13,7 +13,8 @@ import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
-import { cachedProviderPacing } from "./lib/provider-pacing.mjs";
+import { loadPacingEnv } from "./lib/pacing-env.mjs";
+import { cachedProviderPacing, readProviderPacingRows } from "./lib/provider-pacing.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
 import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
@@ -223,7 +224,6 @@ async function readT3Shell(cookie, environmentId, threadId) {
 const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
-const providerPacing = cachedProviderPacing();
 const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
 // The GoModel dashboard sidecar's private socket. The Desk holds no gateway credential.
@@ -280,7 +280,15 @@ const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStor
 });
 
 const antigravityLifetime = new AbortController();
-const antigravityQuota = cachedAntigravityQuota({ cwd: dir, signal: antigravityLifetime.signal });
+const pacingEnv = loadPacingEnv();
+const localQuotaOrigin = ["127.0.0.1", "[::1]"].includes(t3.hostname);
+const antigravityQuota = cachedAntigravityQuota({ env: pacingEnv, cwd: dir, signal: antigravityLifetime.signal });
+// Host observations (and their in-flight/cache entries) belong only to the
+// local, operator-bound environment, never to a newly paired environment.
+const pacingEnvironment = pacingEnv.DESK_ANTIGRAVITY_ENVIRONMENT_ID;
+const providerPacing = cachedProviderPacing(() => readProviderPacingRows({
+  env: pacingEnv, cwd: dir, signal: antigravityLifetime.signal,
+}));
 
 async function antigravityQuotaRoute(req, res) {
   const { environmentId } = await descriptor();
@@ -293,8 +301,7 @@ async function antigravityQuotaRoute(req, res) {
     await checkEnvironment();
   };
   await verifyOwner();
-  const usage = ["127.0.0.1", "[::1]"].includes(t3.hostname)
-    ? await antigravityQuota(environmentId) : { state: "scope-unverified" };
+  const usage = localQuotaOrigin ? await antigravityQuota(environmentId) : { state: "scope-unverified" };
   await checkEnvironment();
   await verifyOwner();
   res.setHeader("cache-control", "no-store");
@@ -311,15 +318,19 @@ async function providerPacingRoute(req, res) {
       fail(503, "T3 environment changed during the pacing read. Retry.");
   };
   await verifyOwner();
-  let usage;
-  try {
-    usage = await providerPacing();
-  } catch {
-    usage = { unavailable: "Provider pacing could not be read." };
+  let snapshot, unavailable;
+  if (!localQuotaOrigin || !pacingEnvironment || environmentId !== pacingEnvironment) {
+    unavailable = { state: "scope-unverified", unavailable: "Provider pacing is not bound to this desk environment." };
+  } else {
+    try {
+      snapshot = await providerPacing();
+    } catch {
+      unavailable = { unavailable: "Provider pacing could not be read." };
+    }
   }
   await verifyOwner();
   res.setHeader("cache-control", "no-store");
-  return json(res, { environmentId, usage });
+  return json(res, { environmentId, usage: snapshot ? snapshot() : unavailable });
 }
 
 // Owner-only, environment-bound relay to the GoModel dashboard sidecar (#403).

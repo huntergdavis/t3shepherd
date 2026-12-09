@@ -30,6 +30,7 @@ export function pacingCardLines(report) {
       (Number.isFinite(primary.h) ? " · h " + (primary.h >= 0 ? "+" : "") + primary.h.toFixed(2) : ""));
     if (service.short && Number.isFinite(service.short.u)) parts.push("5-hour " + percent(service.short.u));
     parts.push((service.stale ? "STALE, " : "reading ") + age(service.ageMs));
+    if (service.stale && service.staleReason?.endsWith(" reset elapsed")) parts.push(service.staleReason);
     if (service.sourceKind === "rollout-fallback") parts.push("Codex rollout fallback");
     lines.push({ text: parts.join(" · "), muted: service.stale === true, warn: service.capped === true || service.stale === true });
   }

@@ -233,13 +233,14 @@ test("readAntigravityUsage reports Gemini and the separate Claude/GPT pool in on
 
 test("readProviderPacing assembles all five rows; unknown stays distinct from zero", async () => {
   const report = await readProviderPacing({
-    now,
+    env: {}, now,
     readers: {
       claude: () => parseClaudeUsage(claudeEnvelope, NOW),
       codex: () => ({ state: "reported", observedAt: "2026-12-08T22:28:35.096Z", source: "fixture-session.jsonl",
         primary: { usedPercent: 57, windowMinutes: 10080, resetsAt: new Date(NOW + 0.54 * WEEK).toISOString() }, secondary: null }),
       go: () => ({ checkedAt: new Date(NOW).toISOString(), windows: {
         rolling: { usedPercent: 33, remainingPercent: 67, resetsAt: new Date(NOW + 2 * HOUR).toISOString() },
+        weekly: { usedPercent: 10, remainingPercent: 90, resetsAt: new Date(NOW + 0.30 * WEEK).toISOString() },
         monthly: { usedPercent: 27, remainingPercent: 73, resetsAt: "2026-12-18T00:00:00Z" } } }),
       antigravity: () => ({ state: "checked", checkedAt: new Date(NOW).toISOString(),
         gemini: { state: "reported", windows: [
@@ -277,8 +278,8 @@ test("CLI --json and table work end to end with fixture readers on PATH", async 
   await writeFile(join(sessions, "rollout-fixture.jsonl"), codexEvent("2026-12-08T22:28:35.096Z",
     { used_percent: 57, window_minutes: 10080, resets_at: Math.floor(Date.now() / 1000) + 3 * 24 * 3600 }, null) + "\n");
   const agy = await agyFixture(t);
-  const env = { ...process.env, PATH: binDir + ":/usr/bin:/bin", HOME: home, CODEX_HOME: join(home, "codex"),
-    DESK_ANTIGRAVITY_CLI: agy.env.DESK_ANTIGRAVITY_CLI, OPENCODE_GO_API_KEY: "", OPENCODE_GO_API_KEY_FILE: "",
+  const env = { PATH: binDir + ":/usr/bin:/bin", HOME: home, CODEX_HOME: join(home, "codex"),
+    DESK_ANTIGRAVITY_CLI: agy.env.DESK_ANTIGRAVITY_CLI, XDG_CONFIG_HOME: join(home, "absent"),
     XDG_DATA_HOME: join(home, "absent"), PI_CODING_AGENT_DIR: join(home, "absent") };
   const json = await exec(process.execPath, [cli, "--json"], { env, cwd: home });
   const report = JSON.parse(json.stdout);

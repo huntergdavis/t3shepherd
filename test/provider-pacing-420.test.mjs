@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { parseClaudeReset, parseClaudeUsage } from "../lib/claude-usage.mjs";
 import { codexUsageEndpoint, parseCodexUsage, readCodexLiveUsage } from "../lib/codex-live-usage.mjs";
 import { loadPacingEnv, parsePacingEnv } from "../lib/pacing-env.mjs";
-import { cachedProviderPacing, computePacing, readProviderPacing } from "../lib/provider-pacing.mjs";
+import { cachedProviderPacing, computePacing, readCodexPacingUsage, readProviderPacing } from "../lib/provider-pacing.mjs";
 import { alarmConditions, alarmTransitions, gatewayRefusals, runProviderAlarm } from "../lib/provider-alarm.mjs";
 import { pacingCardLines } from "../public/provider-pacing-card.js";
 import { main as alarmMain } from "../scripts/provider-pacing-alarm.mjs";
@@ -88,6 +88,42 @@ test("an OpenCode Go weekly window at 100% blocks Go even when the monthly windo
   assert.equal(okGo.primary.h, least.h);
 });
 
+test("either missing Go long window prevents a recommendation, but a measured cap still counts", async () => {
+  for (const missing of ["weekly", "monthly"]) {
+    const sample = goReading({ weekly: 10, monthly: 10 });
+    delete sample.windows[missing];
+    const read = () => readProviderPacing({ env: {}, now, readers: { ...unavailableReaders, go: () => sample } });
+    const report = await read();
+    const go = by(report)["opencode-go"];
+    assert.equal(go.action, "unknown");
+    assert.equal(go.binding, null);
+    assert.equal(go.eligible, false);
+    assert.equal(go.windows.find(window => window.window === missing).u, null);
+    assert.equal(report.recommendations.MID.service, null);
+    const present = missing === "weekly" ? "monthly" : "weekly";
+    sample.windows[present].usedPercent = 100;
+    assert.equal(by(await read())["opencode-go"].action, "capped");
+  }
+});
+
+test("an elapsed Go weekly reset is stale at the exact boundary and reaches the alarm and card", async () => {
+  const sample = goReading({ weekly: 10, monthly: 10 });
+  sample.windows.weekly.resetsAt = iso(NOW + 1);
+  const read = time => readProviderPacing({ env: {}, now: () => time,
+    readers: { ...unavailableReaders, go: () => sample } });
+  assert.equal((await read(NOW)).recommendations.MID.service, "opencode-go");
+  for (const time of [NOW + 1, NOW + 2]) {
+    const report = await read(time);
+    const go = by(report)["opencode-go"];
+    assert.equal(go.stale, true);
+    assert.equal(go.staleReason, "weekly reset elapsed");
+    assert.equal(go.action, "stale reading");
+    assert.equal(report.recommendations.MID.service, null);
+    assert.deepEqual(alarmConditions(report)["opencode-go"], ["stale"]);
+    assert.match(pacingCardLines(report).find(({ text }) => text.startsWith("OpenCode Go")).text, /STALE.*weekly reset elapsed/);
+  }
+});
+
 test("Claude with a reset time computes h, in every reset format Claude Code prints", async () => {
   const LA = "America/Los_Angeles";
   assert.equal(parseClaudeReset("Dec 10, 12:59am (" + LA + ")", NOW), "2026-12-10T08:59:00.000Z");
@@ -110,7 +146,7 @@ test("Claude with a reset time computes h, in every reset format Claude Code pri
   }
 });
 
-async function agyFixture(home) {
+async function agyFixture(home, { trace = false } = {}) {
   const binary = join(home, "agy");
   const data = { groups: [
     { name: "Gemini Models", buckets: [
@@ -121,6 +157,11 @@ async function agyFixture(home) {
       { id: "3p-5h", window: "5h", remaining_fraction: 0.5, reset_time: iso(NOW + HOUR) }] },
   ] };
   await writeFile(binary, `#!${process.execPath}
+${trace ? `const fs = require("node:fs"), inHome = name => require("node:path").join(process.env.HOME, name);
+fs.appendFileSync(inHome("agy-calls"), process.argv[2] + "\\n");
+if (process.argv[2] === "--print") {
+  while (!fs.existsSync(inHome("agy-release"))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+}` : ""}
 if (process.argv[2] === "--version") { console.log("1.5.26"); process.exit(); }
 console.log(JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: ${JSON.stringify(data)} } }));
 `, { mode: 0o700 });
@@ -234,6 +275,29 @@ test("live Codex windows are paced by kind and a reached limit caps the service"
   assert.equal(parseCodexUsage({}, NOW).state, "unavailable");
 });
 
+test("Codex honors a live cap without window metadata and never reads a rollout in its place", async () => {
+  const fixtureAuth = { "openai-codex": { type: "oauth", access: FAKE_TOKEN, expires: NOW + HOUR } };
+  for (const limit of [{ allowed: false }, { limit_reached: true },
+    { allowed: false, limit_reached: true, primary_window: { used_percent: "unknown" } }]) {
+    const codex = () => readCodexPacingUsage({ env: {}, now,
+      readLive: () => readCodexLiveUsage({ env: {}, now, read: async () => JSON.stringify(fixtureAuth),
+        fetcher: async () => Response.json({ rate_limit: limit }) }),
+      readRollout: () => assert.fail("an affirmative refusal must not fall back"),
+    });
+    const reading = await codex();
+    assert.equal(reading.sourceKind, "live");
+    assert.equal(reading.limitReached, true);
+    const report = await readProviderPacing({ env: {}, now, readers: { ...unavailableReaders, codex } });
+    const row = by(report).codex;
+    assert.equal(row.action, "capped");
+    assert.equal(row.capped, true);
+    assert.equal(row.eligible, false);
+    assert.deepEqual(row.windows, []);
+    assert.equal(report.recommendations.FRONTIER.service, null);
+    assert.deepEqual(alarmConditions(report).codex, ["capped"]);
+  }
+});
+
 const gatewayLine = (provider, status, type) => JSON.stringify({ time: iso(NOW), level: "WARN", msg: "request failed",
   type, status, message: "synthetic org detail", provider, method: "POST", path: "/v1/messages" });
 
@@ -280,9 +344,9 @@ test("alarm raises at 85% in any window, on stale readings and on gateway 429s, 
   assert.equal(sent[1].cli, "/fixture/t3");
   assert.match(sent[1].message, /OpenCode Go · capped/);
   assert.ok(!sent[1].message.includes("synthetic org detail"), "gateway messages are never forwarded");
-  const second = await run();
+  const second = await run({ readJournal: async () => ({ ok: true, text: journal + "\n" + gatewayLine("opencode_go", 429, "rate_limit_error") }) });
   assert.deepEqual(second.changes, []);
-  assert.equal(sent.length, 2, "an unchanged state sends nothing");
+  assert.equal(sent.length, 2, "additional 429s do not repeat an active alert");
   // Clearing is a state change too.
   const cleared = await run({ readJournal: async () => ({ ok: true, text: "" }) });
   assert.deepEqual(cleared.changes, [{ service: "opencode-go", before: ["capped", "high:weekly", "limit-refusal"], after: ["capped", "high:weekly"] }]);
@@ -311,7 +375,7 @@ test("alarm CLI dry run prints the change and saves nothing", async t => {
   assert.equal(await alarmMain(["--bogus"], env), 2);
 });
 
-test("desk card shows each reading's age and marks stale ones; the cache serves the last report while refreshing", async () => {
+test("desk card shows each reading's age and marks stale ones", async () => {
   const report = await readProviderPacing({ env: {}, now, readers: { ...unavailableReaders,
     go: () => goReading(),
     codex: () => ({ state: "reported", observedAt: iso(NOW - 3 * HOUR), source: "fixture", sourceKind: "rollout-fallback",
@@ -323,23 +387,57 @@ test("desk card shows each reading's age and marks stale ones; the cache serves 
   assert.match(lines.at(-2), /^Recommended: MID /);
   assert.deepEqual(pacingCardLines({ failed: true }), [{ text: "Provider pacing unavailable.", muted: true }]);
 
+});
+
+test("desk cache rechecks reset and exact 30-minute age boundaries, including during one in-flight refresh", async () => {
+  const minute = 60_000;
   let clock = NOW, reads = 0, release;
-  const cached = cachedProviderPacing(() => new Promise(resolve => { reads++; release = () => resolve({ checkedAt: iso(clock), n: reads }); }), () => clock, 1000);
+  const rowsAt = (observedAt, reset) => [
+    { service: "codex", label: "Codex", state: "reported", observedAt: iso(observedAt),
+      windows: [{ window: "weekly", kind: "long", usedPercent: 10, resetsAt: iso(NOW + WEEK / 2) }] },
+    { service: "claude", label: "Claude", state: "reported", observedAt: iso(observedAt),
+      windows: [{ window: "weekly", kind: "long", usedPercent: 20, resetsAt: iso(reset) }] },
+  ];
+  const sample = cachedProviderPacing(() => new Promise(resolve => {
+    reads++;
+    release = resolve;
+  }), () => clock, 2 * minute);
+  const cached = async () => (await sample())();
   const tick = () => new Promise(resolve => setImmediate(resolve));
   const first = cached();
   await tick();
-  release();
-  assert.equal((await first).n, 1);
-  assert.equal((await cached()).n, 1);
-  clock += 2000;
-  const refreshing = await cached();
-  assert.equal(refreshing.n, 1);
-  assert.equal(refreshing.refreshing, true);
+  release(rowsAt(NOW - 29 * minute, NOW + 10));
+  assert.equal((await first).recommendations.FRONTIER.service, "claude");
+  clock += 9;
+  const duringAuth = await sample();
+  assert.equal(by(duringAuth()).claude.stale, false);
+  clock += 1;
+  const atReset = duringAuth();
+  assert.equal(by(atReset).claude.staleReason, "weekly reset elapsed");
+  assert.equal(atReset.recommendations.FRONTIER.service, "codex");
+  clock = NOW + minute;
+  const atAgeLimit = await cached();
+  assert.equal(atAgeLimit.refreshing, undefined);
+  assert.equal(by(atAgeLimit).codex.ageMs, 30 * minute);
+  assert.equal(atAgeLimit.recommendations.FRONTIER.service, "codex");
+  clock += 1;
+  assert.equal((await cached()).recommendations.FRONTIER.service, null, "stale even inside the TTL");
+  clock = NOW + 3 * minute;
+  for (const refreshing of await Promise.all([cached(), cached()])) {
+    assert.equal(refreshing.checkedAt, iso(NOW));
+    assert.equal(refreshing.refreshing, true);
+    assert.equal(by(refreshing).codex.ageMs, 32 * minute);
+    assert.equal(by(refreshing).codex.stale, true);
+    assert.equal(refreshing.recommendations.FRONTIER.service, null);
+  }
   await tick();
   assert.equal(reads, 2);
-  release();
+  release(rowsAt(clock, clock + HOUR));
   await tick();
-  assert.equal((await cached()).n, 2);
+  const refreshed = await cached();
+  assert.equal(refreshed.checkedAt, iso(clock));
+  assert.equal(by(refreshed).claude.stale, false);
+  assert.equal(refreshed.recommendations.FRONTIER.service, "claude");
 });
 
 test("desk pacing route is owner-only and environment-bound, and reads no live account in a sandbox", async t => {
@@ -349,7 +447,11 @@ test("desk pacing route is owner-only and environment-bound, and reads no live a
   await mkdir(cwd);
   const claude = join(home, "claude");
   await writeFile(claude, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(JSON.parse(claudeEnvelope())))});\n`, { mode: 0o700 });
-  let environment = "bound", afterAuth;
+  const agy = await agyFixture(home, { trace: true });
+  const callLog = join(home, "agy-calls");
+  const config = join(home, "provider-pacing.env");
+  await writeFile(config, `DESK_ANTIGRAVITY_ENVIRONMENT_ID=bound\nDESK_ANTIGRAVITY_CLI=${agy}\n`);
+  let environment = "foreign", afterAuth;
   const t3 = createServer((req, res) => {
     let value = { environmentId: environment };
     if (req.url === "/api/auth/session") {
@@ -370,6 +472,7 @@ test("desk pacing route is owner-only and environment-bound, and reads no live a
     cwd: new URL("../", import.meta.url), stdio: "ignore",
     env: { PATH: "/usr/bin:/bin", HOME: home, XDG_DATA_HOME: join(home, "data"), XDG_CONFIG_HOME: join(home, "config"),
       PI_CODING_AGENT_DIR: join(home, "pi"), CODEX_HOME: join(home, "codex"), PACING_CLAUDE_CLI: claude,
+      PROVIDER_PACING_ENV_FILE: config,
       PORT: String(port), DESK_DATA: cwd, T3_URL: "http://127.0.0.1:" + t3.address().port },
   });
   const exited = once(desk, "exit");
@@ -381,6 +484,38 @@ test("desk pacing route is owner-only and environment-bound, and reads no live a
   const get = role => fetch(origin + "/desk/api/provider-pacing", { headers: { cookie: "fixture=" + role } });
   assert.equal((await get("anonymous")).status, 401);
   assert.equal((await get("viewer")).status, 403);
+  const assertUnbound = async () => {
+    const foreign = await get("owner");
+    assert.equal(foreign.status, 200);
+    assert.equal(foreign.headers.get("cache-control"), "no-store");
+    const { environmentId, usage } = await foreign.json();
+    assert.equal(environmentId, "foreign");
+    assert.equal(usage.state, "scope-unverified");
+    assert.equal(usage.services, undefined);
+    assert.equal(usage.checkedAt, undefined);
+  };
+  await assertUnbound();
+  await assert.rejects(readFile(callLog, "utf8"), { code: "ENOENT" });
+  environment = "bound";
+  const inFlight = get("owner");
+  for (let n = 0; n < 250; n++) {
+    if ((await readFile(callLog, "utf8").catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      return "";
+    })).includes("--print")) break;
+    await delay(20);
+  }
+  assert.equal(await readFile(callLog, "utf8"), "--version\n--print\n");
+  environment = "foreign";
+  try {
+    await assertUnbound(); // no wait for, or result from, the old environment's read
+  } finally {
+    await writeFile(join(home, "agy-release"), "");
+  }
+  const lostScope = await inFlight;
+  assert.equal(lostScope.status, 503);
+  assert.doesNotMatch(await lostScope.text(), /"services"/);
+  environment = "bound";
   const response = await get("owner");
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
@@ -391,7 +526,15 @@ test("desk pacing route is owner-only and environment-bound, and reads no live a
   assert.equal(typeof rows.claude.ageMs, "number");
   assert.equal(rows.codex.state, "unavailable");
   assert.match(rows.codex.reason, /Pi login file could not be read/);
-  assert.equal(rows["antigravity-gemini"].reason, "Antigravity usage not-configured.");
+  assert.equal(rows["antigravity-gemini"].state, "reported");
+  assert.equal(await readFile(callLog, "utf8"), "--version\n--print\n");
+  environment = "foreign";
+  await assertUnbound();
+  assert.equal(await readFile(callLog, "utf8"), "--version\n--print\n");
+  environment = "bound";
+  const boundAgain = await (await get("owner")).json();
+  assert.equal(boundAgain.usage.checkedAt, usage.checkedAt);
+  assert.equal(by(boundAgain.usage)["antigravity-gemini"].state, "reported");
   let authorizations = 0;
   afterAuth = () => { if (++authorizations === 2) environment = "foreign"; };
   const switched = await get("owner");
