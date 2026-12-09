@@ -242,6 +242,89 @@ test("local key must match the returned identity and cannot adopt an explicit ro
   assert.equal(fixture.posts.length, 4);
 });
 
+// Keys by issuance order: claude-agent holds passthrough, codex does not.
+const passthroughToken = "sk_gom_fixture_1";
+const standardToken = "sk_gom_fixture_2";
+
+test("an existing key is adopted only when its canonical api_access matches the configured scope", async t => {
+  const { home } = await scratch(t);
+  const fixture = await gateway(t);
+  assert.equal((await fixture.run(home)).status, 0);
+  const codex = fixture.rows.get(standardToken);
+  const claude = fixture.rows.get(passthroughToken);
+  assert.deepEqual(codex.api_access, ["standard"]);
+  assert.deepEqual(claude.api_access, ["standard", "passthrough"]);
+  // Canonical match, and the same entries in another order, are adopted.
+  claude.api_access = ["passthrough", "standard"];
+  const accepted = await fixture.run(home);
+  assert.equal(accepted.status, 0);
+  redacted(accepted);
+  // Each row below keeps legacy flags that match the descriptor. The flags are
+  // true only for a whole group, so a pattern under /p leaves passthrough off.
+  const mismatches = [
+    [codex, ["standard", "/p/openai/*"]],
+    [codex, ["standard", "POST /v1/embeddings"]],
+    [codex, ["standard", "GET /v1/files/*/content"]],
+    [codex, ["standard", "passthrough"]],
+    [codex, ["standard", "admin"]],
+    [codex, ["openai"]],
+    [codex, ["standard", "standard"]],
+    [codex, ["Standard"]],
+    [codex, []],
+    [codex, null],
+    [codex, "standard"],
+    [codex, [["standard"]]],
+    [claude, ["standard", "passthrough", "/p/openai/*"]],
+    [claude, ["standard", "passthrough", "admin"]],
+    [claude, ["standard", "/p/anthropic/*"]],
+    [claude, ["standard"]],
+  ];
+  for (const [row, access] of mismatches) {
+    const saved = row.api_access;
+    row.api_access = access;
+    const result = await fixture.run(home);
+    assert.equal(result.status, 1, JSON.stringify(access));
+    assert.match(result.output, /conflicts with the configured scope/);
+    redacted(result);
+    row.api_access = saved;
+  }
+  assert.equal(fixture.posts.length, 4);
+  assert.equal((await fixture.run(home)).status, 0);
+});
+
+test("a row without api_access, from a release before the list, is still checked by its legacy flags", async t => {
+  const { home } = await scratch(t);
+  const fixture = await gateway(t);
+  assert.equal((await fixture.run(home)).status, 0);
+  for (const row of fixture.rows.values()) delete row.api_access;
+  assert.equal((await fixture.run(home)).status, 0);
+  const codex = fixture.rows.get(standardToken);
+  codex.passthrough_access = true;
+  assert.match((await fixture.run(home)).output, /conflicts with the configured scope/);
+  codex.passthrough_access = false;
+  codex.dashboard_access = true;
+  assert.match((await fixture.run(home)).output, /conflicts with the configured scope/);
+  assert.equal(fixture.posts.length, 4);
+});
+
+test("an issued key whose canonical api_access is wider is never stored and its intent stays pending", async t => {
+  const { home, keys } = await scratch(t);
+  const fixture = await gateway(t, ({ row, data }) => {
+    if (data.name === "codex") row.api_access = [...row.api_access, "/p/openai/*"];
+    return false;
+  });
+  const first = await fixture.run(home);
+  assert.equal(first.status, 1);
+  assert.match(first.output, /conflicts with the configured scope/);
+  redacted(first);
+  assert.equal(fixture.rows.get(standardToken).passthrough_access, false);
+  const retry = await fixture.run(home);
+  assert.equal(retry.status, 1);
+  redacted(retry);
+  assert.equal(fixture.posts.length, 2);
+  assert.deepEqual((await readdir(keys)).sort(), [".codex.pending", "claude-agent.key"]);
+});
+
 test("bootstrap refuses invalid origin and suppresses upstream diagnostics", async t => {
   const { home } = await scratch(t);
   const fixture = await gateway(t, ({ json }) => {

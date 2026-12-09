@@ -172,12 +172,35 @@ function sameList(actual, expected) {
   return Array.isArray(actual) && actual.length === expected.length && expected.every(value => actual.includes(value));
 }
 
+// The canonical api_access list the pinned release stores for a descriptor.
+// The POST sends no list, so the server normalizes none to ["standard"] and
+// grants each legacy flag's group in canonical order (createAuthKeyRequest.
+// apiAccess, apiaccess.Normalize, apiaccess.Grant). It is the same list
+// apiaccess.FromFlags derives for a record without one.
+function expectedAccess(desired) {
+  return ["standard", ...(desired.passthrough_access ? ["passthrough"] : []),
+    ...(desired.dashboard_access ? ["admin"] : [])];
+}
+
+// v0.2.11 reads every key through AuthKey.effective, so a row always carries
+// api_access. The legacy flags are derived from it and true only for a whole
+// group: an endpoint pattern such as "/p/openai/*" or "POST /v1/embeddings"
+// widens the key without setting either flag, so the flags alone cannot show
+// the scope. A row without the field comes from a release that predates the
+// list; that release reads the key from its flags, which are checked below.
+function sameAccess(row, desired) {
+  if (row.api_access === undefined) return true;
+  const expected = expectedAccess(desired);
+  return Array.isArray(row.api_access) && row.api_access.every(entry => typeof entry === "string") &&
+    sameList(row.api_access, expected);
+}
+
 function checkRow(row, desired) {
   requireCondition(row && typeof row.id === "string" && row.id.length > 0 &&
     row.name === desired.name && row.enabled === true && row.active === true &&
     (row.user_path || undefined) === desired.user_path &&
     (row.dashboard_access === undefined || row.dashboard_access === false) &&
-    row.passthrough_access === desired.passthrough_access &&
+    row.passthrough_access === desired.passthrough_access && sameAccess(row, desired) &&
     row.expires_at === undefined && row.deactivated_at === undefined &&
     sameList(row.labels === undefined ? [] : row.labels, desired.labels ?? []) &&
     sameList(row.allowed_models, desired.allowed_models), "A GoModel managed key conflicts with the configured scope.");
