@@ -110,9 +110,9 @@ try {
     await page.waitForFunction(() => document.querySelector("#roi-toggle") && !document.querySelector("#roi-toggle").disabled);
     await page.locator("#roi-toggle").click();
     const panel = page.locator("#desk-roi");
-    await panel.getByText("Dollar figures are API list-price equivalents, not subscription charges.", { exact: true }).waitFor({ timeout: 15000 });
-    check(true, storage + ": caption shown");
     await panel.locator("iframe").waitFor({ timeout: 20000 });
+    // #421: no visible heading or caption above the embedded dashboard.
+    check(await panel.locator(":scope > :not(.roi-status):not(.roi-frame)").count() === 0, storage + ": no panel heading or caption");
     const frame = page.frameLocator("#desk-roi iframe");
     await frame.getByRole("heading", { name: "Usage Analytics" }).waitFor({ timeout: 30000 });
     await page.waitForTimeout(3000);

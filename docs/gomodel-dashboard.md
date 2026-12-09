@@ -1,6 +1,6 @@
 # Embedded GoModel dashboard (Cost & ROI, #403)
 
-The Desk's Cost & ROI toggle shows GoModel's own Overview and Usage/Costs pages, read-only, inside the Desk, under one caption: *Dollar figures are API list-price equivalents, not subscription charges.* It replaces the old totals that the Desk read from the Decisions gateway on :8080.
+The Desk's Cost & ROI toggle shows GoModel's own Overview and Usage/Costs pages, read-only, inside the Desk, with no panel heading or caption (#421); the section keeps its accessible name. Dollar figures are API list-price equivalents, not subscription charges. It replaces the old totals that the Desk read from the Decisions gateway on :8080.
 
 ## Owner-approved constraint ([constraints-need-owner])
 

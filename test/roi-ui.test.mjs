@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as settle } from "node:timers/promises";
 import { HOST_REFRESH_MS } from "../public/host-strip.js";
-import { DASHBOARD_ENTRY, PRICE_CAPTION, UNAVAILABLE } from "../public/roi-panel.js";
+import { DASHBOARD_ENTRY, UNAVAILABLE } from "../public/roi-panel.js";
 
 const markup = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
 let mountNumber = 0;
@@ -87,9 +87,8 @@ async function mountDesk(t, read, { paired = true } = {}) {
     get bootstraps() { return bootstraps; },
     switchEnvironment(id) { environmentId = id; },
     toggle() { elements.get("#roi-toggle").onclick(); },
-    get caption() { return panel.children[1]?.textContent; },
-    get status() { const p = panel.children[2]; return p && !p.hidden ? p.textContent : ""; },
-    get frames() { return panel.children[3]?.children.filter(child => child.name === "iframe") ?? []; },
+    get status() { const p = panel.children[0]; return p && !p.hidden ? p.textContent : ""; },
+    get frames() { return panel.children[1]?.children.filter(child => child.name === "iframe") ?? []; },
     async tick(ms = 0) { t.mock.timers.tick(ms); await settle(); },
     visibility(value) { document.visibilityState = value; events.get("visibilitychange")(); },
   };
@@ -110,7 +109,11 @@ test("Cost & ROI embeds the GoModel dashboard only after an owner status read, a
   view.toggle();
   assert.equal(button.getAttribute("aria-expanded"), "true");
   assert.equal(checkbox.checked, true);
-  assert.equal(view.caption, PRICE_CAPTION);
+  // #421: no visible heading or caption; the section's aria-label names it.
+  assert.equal(view.panel.children.length, 2);
+  assert.deepEqual(view.panel.children.map(child => child.name), ["p", "div"]);
+  assert.doesNotMatch(view.panel.textContent, /Cost & ROI|list-price/);
+  assert.equal(view.panel.getAttribute("aria-label"), "Cost &amp; ROI");
   assert.match(view.status, /Checking/);
   assert.equal(view.frames.length, 0, "no frame before the owner status read");
   await view.tick();
@@ -155,7 +158,7 @@ test("a down sidecar or failed read shows the explicit unavailable state, never 
     assert.equal(view.status, UNAVAILABLE);
     assert.equal(view.frames.length, 0);
     assert.doesNotMatch(view.panel.textContent, /private fixture detail/);
-    assert.equal(view.caption, PRICE_CAPTION);
+    assert.equal(view.panel.textContent, UNAVAILABLE, "the down state is the panel's only text");
   }
   answer = () => ready();
   await view.tick(HOST_REFRESH_MS);

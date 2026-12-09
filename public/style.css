@@ -468,14 +468,6 @@ main > #workspace:not([hidden]) {
   padding: .45rem;
   font-size: .8rem;
 }
-.roi-heading {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: .25rem .75rem;
-}
-.roi-heading h2 { margin: 0; font-size: 1rem; }
-.roi-caption { margin: .3rem 0 0; color: #b1c2bb; }
 .roi-status { margin: .3rem 0; color: #b1c2bb; }
 .roi-status[data-degraded="true"] { color: #ffc883; }
 .roi-frame iframe {
@@ -567,7 +559,7 @@ main:has(> #workspace:not([hidden])) > #desk-upper[style*="--desk-upper-height"]
     color: var(--materia-accent);
   }
 
-  [data-desk-theme="materia"] #desk-upper :is(.meta, .muted, small, time, .snippet, .roi-status, .roi-caption) {
+  [data-desk-theme="materia"] #desk-upper :is(.meta, .muted, small, time, .snippet, .roi-status) {
     color: var(--materia-muted);
   }
 

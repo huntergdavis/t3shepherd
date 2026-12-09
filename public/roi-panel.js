@@ -2,7 +2,6 @@
 // read-only through the Desk's owner-authenticated relay to the sidecar that
 // holds the gateway credential. The browser never holds a key.
 export const DASHBOARD_ENTRY = "/desk/gomodel/admin/dashboard/usage/costs";
-export const PRICE_CAPTION = "Dollar figures are API list-price equivalents, not subscription charges.";
 export const UNAVAILABLE = "GoModel dashboard unavailable.";
 
 function tag(name, text = "", className = "") {
@@ -10,13 +9,10 @@ function tag(name, text = "", className = "") {
 }
 
 export function mountRoiPanel(panel) {
-  const heading = tag("div", "", "roi-heading");
-  heading.append(tag("h2", "Cost & ROI"));
-  const caption = tag("p", PRICE_CAPTION, "roi-caption");
   const status = tag("p", "", "roi-status");
   status.setAttribute("role", "status");
   const frameSlot = tag("div", "", "roi-frame");
-  panel.replaceChildren(heading, caption, status, frameSlot);
+  panel.replaceChildren(status, frameSlot);
 
   function setStatus(text, degraded = false) {
     status.dataset.degraded = String(degraded);
