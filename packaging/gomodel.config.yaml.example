@@ -15,6 +15,8 @@
 # Templates: {"source":"shepherd/coord","target":"<provider>/<model>"}
 #            {"source":"shepherd/worker","target":"<provider>/<model>"}
 #            {"source":"shepherd/reviewer","target":"<provider>/<model>"}
+# For shepherd/mid, edit its own virtual_models entry to switch targets.
+# Preserve any owner-configured shepherd/frontier entry and its targets.
 # Optional provider templates: openai {type: openai, api_key: "${OPENAI_API_KEY}"}
 # and ollama {type: ollama, base_url: "http://127.0.0.1:11434/v1"}.
 # Gemini is explicit here for the Gemini-only pilot-pi bootstrap scope.
@@ -74,6 +76,14 @@
       {"model": "opencode-decisions/gpt-6-luna-decision"},
       {"model": "opencode-decisions/jev-1.14"},
       {"model": "opencode-decisions/gemini-decision-1"}
+    ]
+  }, {
+    "source": "shepherd/mid",
+    "strategy": "failover",
+    "session_affinity": false,
+    "targets": [
+      {"model": "opencode-go/qwen4-max"},
+      {"model": "opencode-go/kimi-k3.1-pro"}
     ]
   }]
 }

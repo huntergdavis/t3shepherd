@@ -128,7 +128,10 @@ test("release configuration follows the merged contract and prevents unsafe serv
   assert.equal(config.providers.chatgpt.billable, false);
   assert.deepEqual(config.virtual_models, [{ source: VIRTUAL_MODELS.decision, strategy: "failover",
     session_affinity: false, targets: ["gpt-6-luna-decision", "jev-1.14", "gemini-decision-1"]
-      .map(name => ({ model: "opencode-decisions/" + name })) }]);
+      .map(name => ({ model: "opencode-decisions/" + name })) }, {
+    source: VIRTUAL_MODELS.mid, strategy: "failover", session_affinity: false,
+    targets: [{ model: "opencode-go/qwen4-max" }, { model: "opencode-go/kimi-k3.1-pro" }],
+  }]);
   const service = await readFile(new URL("../packaging/t3shepherd-gomodel.service", import.meta.url), "utf8");
   for (const setting of ["RefuseManualStart=yes", "AssertPathExists=!/", "UMask=0077", "NoNewPrivileges=yes",
     "Restart=on-failure", "RestartSec=5", "EnvironmentFile=%h/.config/t3shepard/gomodel/env"]) {

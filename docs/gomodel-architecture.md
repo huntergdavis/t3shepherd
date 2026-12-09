@@ -47,6 +47,21 @@ For shim-backed inference keys, omit `user_path` when provisioning with a global
 
 Canonical aliases are `shepherd/coord`, `shepherd/worker`, `shepherd/reviewer`, and `shepherd/decision`. Keep upstream targets in gateway configuration. The planned `shepherd/decision` route uses `POST /v1/decisions` and the `jev` provider instance `opencode-decisions` at `https://opencode.ai/zen/go`, using the existing OpenCode Go `go-plus` subscription. The primary target is `gpt-6-luna-decision` with `jev-1.14` and `gemini-decision-1` as failovers. GoModel translates Decisions requests for `jev` to System One. The reported direct OpenCode Go probes returned HTTP 200 and zero incremental cash charge, with roughly $0.000015 list-equivalent cost per call. Those observations neither establish general pricing nor verify routing through a configured gateway. [GoModel Decisions API](https://github.com/ENTERPILOT/GoModel/blob/afea6bd14ba1533746c333981cff54c1af3bb0e7/docs/advanced/decisions-api.mdx#L8-L24) · [Probe context in epic #210](https://github.com/huntergdavis/t3shepherd/issues/210)
 
+### MID task tier alias
+
+Stock GoModel supports declarative virtual models but does not create
+`shepherd/mid` from direct provider model IDs. The disabled configuration
+example stages it through the existing OpenCode Go provider. GoModel's native
+`failover` strategy tries `opencode-go/qwen4-max` before
+`opencode-go/kimi-k3.1-pro`. To switch a target, edit only that `virtual_models`
+entry. Merge by `source` and leave any owner-configured `shepherd/frontier`
+entry and its targets unchanged. No FREE row is supplied; a supported FREE
+backend has not been verified.
+
+An isolated test with the stock release and a synthetic provider confirmed
+alias discovery and ordered failover. It did not inspect the live gateway's
+alias inventory or establish availability of the target models on any account.
+
 The native t3shepherd decision flow uses the Laya pattern. Run deterministic rules first, consult calibrated decisions for unresolved cases, gate recommendations on confidence, then record outcomes and candidate rule improvements. Decisions are advisory. They do not grant approvals, bypass explicit denials, or promote rules automatically.
 
 ## Offline review-triage evaluation

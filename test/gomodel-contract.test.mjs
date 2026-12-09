@@ -65,7 +65,9 @@ test("user paths distinguish attributed, shared, fallback and system cases", () 
 test("aliases and buckets are fixed and emitted labels use canonical values", () => {
   assert.deepEqual(VIRTUAL_MODELS, {
     decision: "shepherd/decision", coord: "shepherd/coord", worker: "shepherd/worker", reviewer: "shepherd/reviewer",
+    mid: "shepherd/mid",
   });
+  assert.deepEqual(buildLabels({ vmodel: "Shepherd/Mid" }), ["vmodel:shepherd/mid"]);
   assert.deepEqual(BILLING_BUCKETS, { cashApi: "cash_api", subscriptionEquiv: "subscription_equiv", directQuota: "direct_quota" });
   assert.deepEqual(buildLabels({
     project: "Poolrad", role: "Worker", provider: "claudeAgent", vmodel: "Shepherd/Worker", feature: "PR-Triage",
