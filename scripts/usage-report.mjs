@@ -217,29 +217,44 @@ async function* logs(path, since) {
       const child = join(path, entry.name);
       if (entry.isDirectory()) yield* logs(child, since);
       else if (entry.isFile() && entry.name.endsWith(".jsonl") &&
-          (since === null || (await lstat(child)).mtimeMs >= since)) yield child;
+          (since === null || await changedSince(child, since))) yield child;
     }
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
 }
 
-const recordMarkers = {
+// A copy can preserve an old mtime (cp -p, rsync -t, touch -d), but setting it
+// updates the inode change time, which no ordinary tool can set to the past.
+// Skip a file only when neither time reaches the window: its content has not
+// changed since then, so it holds no record written inside the window.
+async function changedSince(path, since) {
+  const { mtimeMs, ctimeMs } = await lstat(path);
+  return Math.max(mtimeMs, ctimeMs) >= since;
+}
+
+// JSON may spell any marker letter or underscore (U+005F..U+007A) as a \u
+// escape. Every such escape starts with one of these byte strings, so a record
+// whose fields are escaped is still selected and then decided by a full parse.
+const escapedMarkers = ["\\u005", "\\u006", "\\u007"].map(value => Buffer.from(value));
+const escaped = buffer => escapedMarkers.some(marker => buffer.includes(marker));
+const recordMarkers = Object.fromEntries(Object.entries({
   claude: ["assistant"],
   codex: ["session_meta", "turn_context", "token_count"],
-};
-const markerTail = Math.max(...Object.values(recordMarkers).flat().map(value => value.length + 2)) - 1;
+}).map(([provider, values]) => [provider,
+  [...values.map(value => Buffer.from(JSON.stringify(value))), ...escapedMarkers]]));
+const markerTail = Math.max(...Object.values(recordMarkers).flat().map(marker => marker.length)) - 1;
 
 async function* records(path, provider) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = await file.stat();
     if (!info.isFile() || !info.size) return;
-    const markers = recordMarkers[provider].map(value => Buffer.from(JSON.stringify(value)));
+    const markers = recordMarkers[provider];
     let offset = 0, carryStart = 0, pending = false, tail = Buffer.alloc(0);
     const input = file.createReadStream({ autoClose: false, end: info.size - 1, highWaterMark: 256 * 1024 });
     function parseRecord(buffer) {
-      if (provider === "claude" && !buffer.includes('"usage"')) return null;
+      if (provider === "claude" && !buffer.includes('"usage"') && !escaped(buffer)) return null;
       return parse(buffer.toString("utf8"));
     }
     async function readRecord(start, end) {

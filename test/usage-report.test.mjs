@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -268,4 +268,135 @@ test("finds usage markers split across chunks and an unterminated last record", 
   assert.equal(row.events, 1);
   assert.equal(row.input, 7);
   assert.equal(row.cacheRead, 2);
+});
+
+// Spell a JSON string token with \u escapes; alternate hex case, which JSON permits.
+const escapeToken = (line, word) => line.replaceAll(JSON.stringify(word), '"' + [...word].map((char, index) => {
+  const hex = char.charCodeAt(0).toString(16).padStart(4, "0");
+  return "\\u" + (index % 2 ? hex.toUpperCase() : hex);
+}).join("") + '"');
+const escapedClaude = row => escapeToken(escapeToken(JSON.stringify(row), "assistant"), "usage");
+const escapedCodex = row => ["session_meta", "turn_context", "token_count"].reduce(escapeToken, JSON.stringify(row));
+async function writeLines(path, ...lines) {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, lines.join("\n") + "\n");
+}
+
+test("selects usage records whose JSON marker fields are escaped", async t => {
+  const f = await fixture(t);
+  const claude = escapedClaude(claudeRow({ time: after, id: "escaped", usage: { input_tokens: 5, output_tokens: 2 } }));
+  assert.doesNotMatch(claude, /"assistant"|"usage"/);
+  assert.deepEqual(JSON.parse(claude).message.usage, { input_tokens: 5, output_tokens: 2 });
+  await writeLines(join(f.claude, "projects/escaped/a.jsonl"), claude);
+  const meta = escapedCodex({ type: "session_meta", payload: { id: "codex-session" } });
+  const event = escapedCodex(codexEvent(after, { input_tokens: 9, cached_input_tokens: 2 }, { total_tokens: 9 }));
+  assert.doesNotMatch(meta + event, /"session_meta"|"token_count"/);
+  assert.equal(JSON.parse(event).payload.type, "token_count");
+  await writeLines(join(f.codex, "sessions/escaped.jsonl"), meta, event);
+  // The only marker of this record is an escape split across the 256 KiB read boundary.
+  const split = JSON.stringify(codexEvent(after, { input_tokens: 4, cached_input_tokens: 1 }, { total_tokens: 4 }))
+    .replace('"token_count"', '"\\u0074oken_count"');
+  assert.equal(split.split("\\u").length, 2);
+  const lead = JSON.stringify({ type: "session_meta", payload: { id: "codex-session" } }) + "\n";
+  const pad = 256 * 1024 - lead.length - split.indexOf("\\u") - 2;
+  await writeFile(join(f.codex, "sessions/split.jsonl"), lead + " ".repeat(pad) + split + "\n");
+  const rows = JSON.parse((await f.invoke("--json")).stdout);
+  const byProvider = Object.fromEntries(rows.map(row => [row.provider, row]));
+  assert.equal(byProvider.claude.events, 1);
+  assert.equal(byProvider.claude.input, 5);
+  assert.equal(byProvider.claude.output, 2);
+  assert.equal(byProvider.codex.events, 2);
+  assert.equal(byProvider.codex.input, 10);
+  assert.equal(byProvider.codex.cacheRead, 3);
+  if (await f.canReadQuiet()) assert.equal(byProvider.codex.thread, "t2");
+});
+
+test("reads in-window events from copied logs whose mtime predates the window", async t => {
+  const f = await fixture(t);
+  const recent = new Date(Date.now() - 3_600_000).toISOString();
+  const old = new Date(Date.now() - 30 * 86_400_000);
+  const copied = join(f.claude, "projects/copied/a.jsonl");
+  await f.jsonl(copied, claudeRow({ time: recent, id: "copied", usage: { input_tokens: 6 } }),
+    claudeRow({ time: old.toISOString(), id: "stale", usage: { input_tokens: 100 } }));
+  const codexCopy = join(f.codex, "sessions/copied.jsonl");
+  await f.jsonl(codexCopy, { type: "session_meta", payload: { id: "codex-session" } },
+    codexEvent(recent, { input_tokens: 11, cached_input_tokens: 3 }, { total_tokens: 11 }));
+  // As cp -p, rsync -t or touch -d would leave them.
+  await utimes(copied, old, old);
+  await utimes(codexCopy, old, old);
+  const rows = JSON.parse((await f.invokeRange("--json")).stdout);
+  const total = field => rows.reduce((sum, row) => sum + (row[field] ?? 0), 0);
+  assert.equal(total("events"), 2);
+  assert.equal(total("input"), 6 + 8);
+  assert.equal(total("cacheRead"), 3);
+});
+
+test("default-window event-time totals match a full parse of every log line", async t => {
+  const f = await fixture(t);
+  const day = 86_400_000;
+  const inside = offset => new Date(Date.now() - day + offset * 60_000).toISOString();
+  const outside = offset => new Date(Date.now() - 30 * day + offset * 60_000).toISOString();
+  const old = new Date(Date.now() - 40 * day);
+  const claudeUsage = n => ({ input_tokens: n, output_tokens: n + 1, cache_creation_input_tokens: n + 2,
+    cache_read_input_tokens: n + 3 });
+  const codexUsage = n => ({ input_tokens: 10 * n, cached_input_tokens: n, output_tokens: n + 1,
+    reasoning_output_tokens: 1 });
+  const meta = id => JSON.stringify({ type: "session_meta", payload: { id } });
+  const files = {
+    [join(f.claude, "projects/plain/a.jsonl")]: [
+      JSON.stringify(claudeRow({ time: inside(1), id: "c1", usage: claudeUsage(1) })),
+      JSON.stringify(claudeRow({ time: outside(1), id: "c2", usage: claudeUsage(50) })), "{invalid"],
+    [join(f.claude, "projects/escaped/b.jsonl")]: [
+      escapedClaude(claudeRow({ time: inside(2), id: "c3", usage: claudeUsage(2) })),
+      escapedClaude(claudeRow({ time: outside(2), id: "c4", usage: claudeUsage(60) }))],
+    [join(f.home, ".claude/projects/copied/c.jsonl")]: [
+      JSON.stringify(claudeRow({ time: inside(3), id: "c5", usage: claudeUsage(3) })),
+      escapedClaude(claudeRow({ time: inside(4), id: "c6", usage: claudeUsage(4) }))],
+    [join(f.codex, "sessions/plain.jsonl")]: [meta("codex-session"),
+      JSON.stringify(codexEvent(inside(5), codexUsage(5), { total_tokens: 5 })),
+      JSON.stringify(codexEvent(outside(5), codexUsage(70), { total_tokens: 70 }))],
+    [join(f.codex, "sessions/escaped.jsonl")]: [escapedCodex(JSON.parse(meta("codex-escaped"))),
+      escapedCodex(codexEvent(inside(6), codexUsage(6), { total_tokens: 6 }))],
+    [join(f.home, ".codex/sessions/copied.jsonl")]: [meta("codex-copied"),
+      escapedCodex(codexEvent(inside(7), codexUsage(7), { total_tokens: 7 })),
+      JSON.stringify(codexEvent(inside(8), codexUsage(8), { total_tokens: 8 })),
+      JSON.stringify(codexEvent(outside(8), codexUsage(80), { total_tokens: 80 }))],
+    [join(f.claude, "projects/stale/d.jsonl")]: [
+      JSON.stringify(claudeRow({ time: outside(9), id: "c7", usage: claudeUsage(90) }))],
+  };
+  for (const [path, lines] of Object.entries(files)) {
+    await writeLines(path, ...lines);
+    if (/copied|stale/.test(path)) await utimes(path, old, old);
+  }
+  const since = Date.now() - 7 * day;
+  const rows = JSON.parse((await f.invokeRange("--json")).stdout);
+  // Baseline: parse every line of every log without any prefilter.
+  const fields = ["events", "input", "output", "cacheWrite", "cacheRead", "reasoning"];
+  const zero = () => Object.fromEntries(fields.map(field => [field, 0]));
+  const expected = { claude: zero(), codex: zero() };
+  for (const [path, lines] of Object.entries(files)) {
+    const text = await readFile(path, "utf8");
+    assert.equal(text, lines.join("\n") + "\n");
+    for (const line of text.split("\n")) {
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (Date.parse(row.timestamp) < since) continue;
+      if (row.type === "assistant" && row.message?.usage) {
+        const usage = row.message.usage;
+        Object.entries({ events: 1, input: usage.input_tokens, output: usage.output_tokens,
+          cacheWrite: usage.cache_creation_input_tokens, cacheRead: usage.cache_read_input_tokens })
+          .forEach(([field, value]) => { expected.claude[field] += value; });
+      } else if (row.type === "event_msg" && row.payload?.type === "token_count") {
+        const usage = row.payload.info.last_token_usage;
+        Object.entries({ events: 1, input: usage.input_tokens - usage.cached_input_tokens,
+          output: usage.output_tokens, cacheRead: usage.cached_input_tokens,
+          reasoning: usage.reasoning_output_tokens }).forEach(([field, value]) => { expected.codex[field] += value; });
+      }
+    }
+  }
+  assert.equal(expected.claude.events, 4);
+  assert.equal(expected.codex.events, 4);
+  const actual = { claude: zero(), codex: zero() };
+  for (const row of rows) for (const field of fields) actual[row.provider][field] += row[field] ?? 0;
+  assert.deepEqual(actual, expected);
 });
