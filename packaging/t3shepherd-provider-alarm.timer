@@ -1,0 +1,7 @@
+[Unit]
+Description=Check provider usage for alarm state changes (#420)
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=10min
+[Install]
+WantedBy=timers.target

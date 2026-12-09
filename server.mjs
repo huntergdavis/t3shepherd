@@ -13,6 +13,7 @@ import { readBoundSnapshot } from "./provider-identity.mjs";
 import { migrateEvidencePending } from "./lib/decision-migration.mjs";
 import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
+import { cachedProviderPacing } from "./lib/provider-pacing.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
 import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
@@ -98,7 +99,7 @@ const rememberProject = db.prepare(
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "roi-panel.js", "reports.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "provider-pacing-card.js", "roi-panel.js", "reports.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
@@ -222,6 +223,7 @@ async function readT3Shell(cookie, environmentId, threadId) {
 const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || [])];
 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
+const providerPacing = cachedProviderPacing();
 const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
 // The GoModel dashboard sidecar's private socket. The Desk holds no gateway credential.
@@ -299,6 +301,27 @@ async function antigravityQuotaRoute(req, res) {
   return json(res, { environmentId, usage });
 }
 
+// Owner-only pacing report (#420): each service's binding window, action and
+// reading age, so a stale or capped service is visible on the desk.
+async function providerPacingRoute(req, res) {
+  const { environmentId } = await descriptor();
+  const verifyOwner = async () => {
+    requireDeskOwner(await deskSession({ cookie: req.headers.cookie || "" }));
+    if ((await descriptor()).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the pacing read. Retry.");
+  };
+  await verifyOwner();
+  let usage;
+  try {
+    usage = await providerPacing();
+  } catch {
+    usage = { unavailable: "Provider pacing could not be read." };
+  }
+  await verifyOwner();
+  res.setHeader("cache-control", "no-store");
+  return json(res, { environmentId, usage });
+}
+
 // Owner-only, environment-bound relay to the GoModel dashboard sidecar (#403).
 // Each shell, asset and data request is authorized before the sidecar is
 // asked, and again before its answer is released.
@@ -325,6 +348,7 @@ async function goModelDashboardRoute(req, res, target) {
 
 async function api(req, res, route) {
   if (route === "antigravity-quota" && req.method === "GET") return antigravityQuotaRoute(req, res);
+  if (route === "provider-pacing" && req.method === "GET") return providerPacingRoute(req, res);
   // Reserve ordering before authentication or request-body reads can suspend.
   // Reserving does not publish an environment; only authenticated results do.
   const observation = route === "bootstrap" ? ++observationSerial : null;

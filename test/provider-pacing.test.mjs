@@ -22,7 +22,7 @@ function serviceRow(service, { u, e, shortU = null, window = "weekly", durationM
     "antigravity-gemini": "Antigravity Gemini", "antigravity-claude-gpt": "Antigravity Claude/GPT pool" };
   return {
     service, label: labels[service], tiers: service === "opencode-go" ? ["MID"] : ["FRONTIER"],
-    provenance: "fixture", state,
+    provenance: "fixture", state, observedAt: new Date(NOW - 60_000).toISOString(),
     primary: state === "reported" && u != null ? { window, usedPercent: u * 100,
       resetsAt: new Date(NOW + (1 - e) * durationMs).toISOString(), durationMs } : null,
     short: shortU == null ? null : { usedPercent: shortU * 100, resetsAt: null },
@@ -130,7 +130,7 @@ test("expired short metadata is stale: no false block, no false near-tie room (r
 test("monthly elapsed derives from the calendar month before reset", () => {
   const report = computePacing([{
     service: "opencode-go", label: "OpenCode Go", tiers: ["MID"], provenance: "fixture", state: "reported",
-    primary: { window: "monthly", usedPercent: 27, resetsAt: "2026-12-18T00:00:00Z" }, short: null,
+    observedAt: "2026-12-08T00:00:00Z", primary: { window: "monthly", usedPercent: 27, resetsAt: "2026-12-18T00:00:00Z" }, short: null,
   }], { now: Date.parse("2026-12-08T00:00:00Z") });
   // Nov 18 -> Dec 18 is 30 days; Dec 8 is 20 days in.
   assert.ok(Math.abs(report.services[0].primary.e - 20 / 30) < 0.001);
@@ -253,7 +253,9 @@ test("readProviderPacing assembles all five rows; unknown stays distinct from ze
   const by = Object.fromEntries(report.services.map(service => [service.service, service]));
   assert.equal(by.claude.primary.u, 0.53);
   assert.equal(by.claude.short.u, 0.13);
-  assert.deepEqual(by.claude.extraWindows, [{ name: "weekly (Fable)", u: 0.6, resetsAt: "2026-12-10T08:59:00.000Z" }]);
+  assert.deepEqual(by.claude.extraWindows.map(({ name, u, resetsAt }) => ({ name, u, resetsAt })),
+    [{ name: "weekly (Fable)", u: 0.6, resetsAt: "2026-12-10T08:59:00.000Z" }]);
+  assert.ok(by.claude.extraWindows[0].h != null, "model-scoped windows are paced too, though not binding");
   assert.equal(by.codex.short, null);
   assert.equal(by["opencode-go"].primary.window, "monthly");
   assert.equal(by["antigravity-gemini"].primary.u, 0.77);

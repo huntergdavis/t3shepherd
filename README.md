@@ -37,6 +37,8 @@ The Coordinator supplies the verified disposition. These commands provide advice
 
 By default, advice also reads `lib/provider-pacing.mjs` and adds a sanitized `pacing` recommendation plus the selected T3 `provider` and concrete `model` within the chosen tier. FREE remains roster-first. A pacing read failure or a tier with no eligible service produces null provider/model fields and a reason; it does not dispatch or escalate automatically. Set `MODEL_TIER_PACING=off` only for legacy offline fixtures that must not read provider quota metadata.
 
+Pacing marks a reading older than 30 minutes as stale, paces every long window (the binding one has the least headroom), reads Codex usage live with Pi's login read-only, and alarms the VP once per state change. See [docs/provider-pacing.md](docs/provider-pacing.md) for sources, the shared env file, the alarm and the dispatch rule (#420).
+
 ### OpenCode Go allowance
 
 ```sh

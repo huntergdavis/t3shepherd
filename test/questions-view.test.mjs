@@ -1140,6 +1140,8 @@ async function mountShellList(t, route, recall, { roles = [], unbound = false, h
       return getAntigravityQuota?.() ?? Response.json({ environmentId, usage: { state: "not-configured" } });
     if (path === "/desk/api/opencode-go-usage")
       return getGoUsage ? getGoUsage(options?.signal) : Response.json({ environmentId, usage: {} });
+    if (path === "/desk/api/provider-pacing")
+      return Response.json({ environmentId, usage: { unavailable: "Provider pacing fixture." } });
     if (path === "/desk/api/decision/read" && decisionFixture) return Response.json(getDecisionReservation?.() ?? { answer: null });
     if (path === "/desk/api/decision/claim" && decisionFixture) { if (holdDecisionClaim) await (typeof holdDecisionClaim === "function" ? holdDecisionClaim() : holdDecisionClaim); const input = JSON.parse(options.body), previousVersion = decisionVersion++, priorStarted = decisionStarted || Boolean(getDecisionReservation?.()?.deliveryStarted), priorPending = decisionPending; decisionMarkerSeen ||= input.markerObserved; decisionPending = true; return Response.json(getDecisionClaim?.(input) ?? { lease: "fixture", priorStarted, priorPending, previousVersion, claimVersion: decisionVersion, markerSeen: decisionMarkerSeen }); }
     if (path === "/desk/api/decision/observe" && decisionFixture) { onDecisionObserve?.(); decisionMarkerSeen = true; decisionPending = false; return Response.json({ observed: true }); }
@@ -2217,8 +2219,8 @@ test("Gemini shows only reported T3 Antigravity Gemini quota and never a guessed
     await view.tick(0);
     const grid = view.elements.get("#desk-providers").children[0];
     assert.deepEqual([...grid.querySelectorAll("h3")].map(node => node.textContent),
-      ["Claude", "Codex", "OpenCode Go", "Gemini"]);
-    const card = [...grid.querySelectorAll("article")].at(-1);
+      ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing"]);
+    const card = [...grid.querySelectorAll("article")].find(article => article.querySelectorAll("h3")[0]?.textContent === "Gemini");
     assert.match(view.text(card), /Open Google AI Studio/);
     assert.doesNotMatch(view.text(card), /\$\s?\d|Prepaid credit balance unavailable/);
     assert.match(view.text(card), /T3 Antigravity quota · Fixture Antigravity/);
@@ -2251,7 +2253,7 @@ test("Gemini shows the live key state and the Gemini CLI's recorded usage", asyn
   try {
     await view.tick(0);
     await settle();
-    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")].at(-1);
+    const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")].find(article => article.querySelectorAll("h3")[0]?.textContent === "Gemini");
     const text = view.text(card);
     assert.match(text, /API key: working · standard tier · checked /);
     assert.doesNotMatch(text, /Usage recorded by the Gemini CLI on this host/);
@@ -2471,7 +2473,7 @@ test("Gemini distinguishes same-name Antigravity quota by instance", async t => 
   try {
     await view.tick(0);
     const grid = view.elements.get("#desk-providers").children[0];
-    const card = [...grid.querySelectorAll("article")].at(-1);
+    const card = [...grid.querySelectorAll("article")].find(article => article.querySelectorAll("h3")[0]?.textContent === "Gemini");
     const stamp = "Last checked " + new Date(checkedAt).toLocaleString();
     assert.deepEqual([...card.children].map(node => node.textContent), [
       "Gemini", "API key check not configured on this desk.", "Gemini CLI usage not configured on this desk.",
@@ -7066,7 +7068,7 @@ test("Gemini orders quota, credits, key state and unheaded CLI usage while keepi
     await view.tick(2_999);
     assert.equal(reads, 1);
     await view.tick(1);
-    const card = [...panel.children[0].querySelectorAll("article")].at(-1);
+    const card = [...panel.children[0].querySelectorAll("article")].find(article => article.querySelectorAll("h3")[0]?.textContent === "Gemini");
     const lines = [...card.children].map(node => node.textContent);
     assert.deepEqual(lines.slice(0, 5), [
       "Gemini",

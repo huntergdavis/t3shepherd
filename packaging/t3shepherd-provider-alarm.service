@@ -1,0 +1,11 @@
+[Unit]
+Description=Provider usage alarm (#420): tell the VP once per state change
+After=t3shepard-t3.service t3shepherd-gateway.service
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/t3shepard-current
+# Settings (VP thread, t3 CLI, state path, Antigravity CLI) come from
+# ~/.config/t3shepherd/provider-pacing.env, read by the script itself.
+ExecStart=/usr/bin/node scripts/provider-pacing-alarm.mjs
+UMask=0077
+NoNewPrivileges=yes

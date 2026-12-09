@@ -1,4 +1,5 @@
 import { compactDeskStatus, nextProviderReset } from "./compact-provider-usage.js";
+import { pacingCardLines } from "./provider-pacing-card.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
 import { mountProjectReport, projectReportKey } from "./reports.js";
 import { mountRoiPanel } from "./roi-panel.js";
@@ -415,7 +416,7 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
       stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
     }
   }
-  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status", "antigravity-quota"])
+  if (key === "providers") for (const path of ["opencode-go-usage", "codex-credit-balance", "gemini-status", "antigravity-quota", "provider-pacing"])
     stripRefresh.get(path)?.visibilityChanged();
   const poll = stripRefresh.get(key);
   if (key === "projects" && hasFreshBootstrap) poll?.start();
@@ -2445,7 +2446,8 @@ function startStatusPolling(generation, view, update = () => {}) {
   hostTimer?.unref?.();
 }
 function providerUsageReads(render) {
-  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex], ["gemini-status", render.gemini], ["antigravity-quota", render.antigravity]];
+  return [["opencode-go-usage", render.go], ["codex-credit-balance", render.codex], ["gemini-status", render.gemini], ["antigravity-quota", render.antigravity],
+    ["provider-pacing", render.pacing]];
 }
 
 function createRoiRefresh(panel, environmentId) {
@@ -2534,7 +2536,7 @@ function createProviderUsageRefresh(visible, environmentId, path, publish) {
         return publish({ state: "unavailable" });
       }
       clearTimeout(expiry);
-      publish(balance ? { state: "error" } : path === "gemini-status" ? { failed: true } :
+      publish(balance ? { state: "error" } : path === "gemini-status" || path === "provider-pacing" ? { failed: true } :
         { unavailable: "Could not refresh OpenCode Go usage." });
     },
   });
@@ -2682,16 +2684,22 @@ function providerRenderer(target) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
   let antigravity;
-  for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini"]) {
+  for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing"]) {
     const box = tag("article", "", "card");
     box.append(tag("h3", name), tag("p", "Loading provider usage…", "muted"));
     providerBoxes.set(name, box);
     providerGrid.append(box);
   }
   target.append(providerGrid);
-  let config, goUsage, codexBalance, geminiStatus;
+  let config, goUsage, codexBalance, geminiStatus, pacing;
   function render(name, box) {
     const children = [tag("h3", name)];
+    if (name === "Pacing") {
+      for (const line of pacingCardLines(pacing))
+        children.push(tag("p", line.text, line.meta ? "meta" : line.muted ? "muted" : ""));
+      box.replaceChildren(...children);
+      return;
+    }
     if (name === "Gemini") {
       const instances = (config?.providers || []).filter(provider => provider.driver === "antigravity" && provider.enabled !== false);
       let hasQuota = false;
@@ -2813,6 +2821,10 @@ function providerRenderer(target) {
     go(next) {
       goUsage = next;
       render("OpenCode Go", providerBoxes.get("OpenCode Go"));
+    },
+    pacing(next) {
+      pacing = next;
+      render("Pacing", providerBoxes.get("Pacing"));
     },
   };
 }

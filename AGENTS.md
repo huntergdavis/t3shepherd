@@ -9,3 +9,5 @@ The VP coordinates project coordinators. The project coordinator assigns researc
 Keep production DS installed during the pilot. Preserve active work, use project-specific paths under the workspace for scratch, and keep credentials out of source and logs.
 
 Resolve current role addresses with the read-only team_directory tool, then use your own native T3 thread tools for delivery. Keep the issue and PR links with the assignment. An owner decision belongs in Questions. An approval of a command applies only to the request the owner approved.
+
+Model choice at dispatch (#420, owner P0 2026-12-09): choose each assignment's service from the pacing recommendation (`node scripts/route-task.mjs` or `node scripts/provider-pacing.mjs`), free models first. Never assign a service the report marks capped, stale, reserve-only, short-window full or over pace without a VP- or owner-flagged reserve spike; with no eligible service, ask the VP instead of defaulting to Opus or Codex. The VP's hourly check audits the provider mix against the recommendation. See docs/provider-pacing.md.

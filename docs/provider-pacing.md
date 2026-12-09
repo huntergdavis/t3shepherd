@@ -1,0 +1,92 @@
+# Provider pacing, alarm and dispatch (#420)
+
+`node scripts/provider-pacing.mjs [--json]` reports, for each paid service, how
+much of each usage window is used and whether the service may take new work.
+`node scripts/route-task.mjs` (the #400 recommender) and the desk's Providers →
+Pacing card use the same report. It implements the owner's
+[provider-balancing] rule (reserve r = 15%, target T = 0.85 × e, headroom
+h = T − u) with the fixes from #420.
+
+## What changed in #420
+
+| Problem on 2026-12-08/09 | Fix |
+|---|---|
+| Codex usage came from Codex CLI rollouts, which stopped when agents moved to Pi. A Nov 20 rollout was still treated as fresh while the account was at 100%. | Codex usage is read live from ChatGPT (`GET https://chatgpt.com/backend-api/wham/usage`) with Pi's `openai-codex` login, read in place and read-only (`lib/codex-live-usage.mjs`). The rollout reader stays as a fallback and is labelled `rollout-fallback` with the live failure reason. |
+| No staleness rule. | Every service: a reading older than 30 minutes, or without an observation time, is `stale`. Stale is never recommended, and the CLI, desk card and alarm show its age. |
+| Claude's weekly reset was unread, so e, T and h were null. | The `/usage` reset parser reads every format Claude Code prints: on-the-hour times without minutes (`Dec 10, 1am`), a year when it differs (`Jan 2, 2027, 1:30am`) and time-only (`8:49am`). |
+| Only one window was paced. The OpenCode Go weekly cap stopped work while pacing looked at its monthly window. | Every long window (weekly, monthly) is paced; the binding window is the one with the least h, shown as BINDING. A service at 100% in any window, or reported `limit_reached`, is `capped`. A long window at 85% or more is reserve-only. Five-hour windows keep the owner's rule: blocked at 85%, and room breaks near ties. Claude's per-model weekly windows are shown and paced but do not bind the whole service. |
+| Antigravity showed "not-configured" outside the desk. | One env file, read by the CLI, route-task, the alarm and the desk route, supplies `DESK_ANTIGRAVITY_CLI` and the Claude CLI path (`lib/pacing-env.mjs`). |
+| Nothing alerted. | `scripts/provider-pacing-alarm.mjs` tells the VP thread once per state change (see Alarm). |
+
+## Credential rules
+
+- Pi's `~/.pi/agent/auth.json` is read in place. It is never copied, moved or
+  written ([no-copied-oauth-probes]).
+- Only the `openai-codex` access token, its expiry and account id are used, in
+  memory, for one GET. The refresh token is never sent. An expired login (or one
+  within two minutes of expiry) is skipped: this tool never refreshes a login;
+  Pi renews its own.
+- No token, header, account email or response body is printed, logged or
+  returned. Gateway log messages (which can name an account) are never
+  forwarded; the alarm reads only provider, status and type.
+
+## Env file
+
+`~/.config/t3shepherd/provider-pacing.env` (override with
+`PROVIDER_PACING_ENV_FILE`). Plain `KEY=VALUE` lines; only these keys are read,
+and values already in the process environment win:
+`DESK_ANTIGRAVITY_CLI`, `DESK_ANTIGRAVITY_ENVIRONMENT_ID`, `PACING_CLAUDE_CLI`,
+`PI_CODING_AGENT_DIR`, `CODEX_HOME`, `PROVIDER_PACING_ALARM_THREAD`,
+`PROVIDER_PACING_ALARM_STATE`, `PROVIDER_PACING_T3_CLI`,
+`PROVIDER_PACING_T3_HOME`, `PROVIDER_PACING_GATEWAY_UNIT`. It holds paths and
+IDs only. See `packaging/provider-pacing.env.example`.
+
+## Alarm
+
+`node scripts/provider-pacing-alarm.mjs [--dry-run]`, run every 10 minutes by
+`packaging/t3shepherd-provider-alarm.{service,timer}`. Conditions per service:
+
+- `high:<window>`: at or above 85% in any window (long, 5-hour or per-model);
+- `capped`: 100% in a window, or the provider reports its limit reached;
+- `stale`: reading older than 30 minutes or without an observation time;
+- `unavailable`: no reading;
+- `limit-refusal`: a 429 or `rate_limit_error` for that provider in the
+  gateway journal (`journalctl --user -u t3shepherd-gateway`) in the last hour.
+
+When a service's set of conditions differs from the last delivered set
+(including when it clears), one message goes to the VP thread through T3's own
+`t3 thread send`. The state file is written only after a successful send, so a
+failed delivery is retried on the next run. `--dry-run` prints the message and
+saves nothing.
+
+## Dispatch rule (coordinators and the VP)
+
+Proposed text for each coordinator RUNBOOK and brief, and for the VP's hourly
+check. These files live in the private knowledge store, not this repository,
+so the VP and coordinators apply it after merge:
+
+> **Choose the service from pacing, every assignment.** Before each
+> `delegate_task` or new lane, get advice from `node scripts/route-task.mjs`
+> (`--advise` with the assignment record, or the task's paths), or read
+> `node scripts/provider-pacing.mjs`, and use its recommendation
+> for the tier the task needs: FREE first, then the recommended MID or FRONTIER
+> service. Never pick a service the report marks `capped`, `stale reading`,
+> `reserve-only`, `short-window full` or `over pace`, unless the VP or owner
+> flagged a reserve spike for that task. If the report recommends no service
+> for the tier, say so in the brief and ask the VP; do not default to Opus or
+> Codex.
+>
+> **VP hourly audit.** Compare the last hour's new delegates (provider and
+> model) with the pacing recommendation at the time, correct drift in the next
+> assignments, and act on any open provider alarm.
+
+## Deploy (after merge, by the VP)
+
+1. Write `~/.config/t3shepherd/provider-pacing.env` from the example, with the
+   VP thread, `/home/<owner>/.local/bin/{agy,claude,t3}`, the T3 data directory
+   and a state path under the desk data directory (mode 600, directory 700).
+2. Check `node scripts/provider-pacing.mjs` shows all five rows and
+   `node scripts/provider-pacing-alarm.mjs --dry-run` prints the expected change.
+3. Install and start `t3shepherd-provider-alarm.timer`. The first run tells the
+   VP the current state once.
+4. Restart the desk service so it serves the Pacing card.
