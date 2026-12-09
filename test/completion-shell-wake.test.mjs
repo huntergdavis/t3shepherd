@@ -822,7 +822,7 @@ test("startup sweep recovers an offline completion and a failed run after the pe
   }
 });
 
-test("ninety-second sweep wakes a retained completed run obscured by a newer shell run", async t => {
+test("the 15 s scan wakes a retained completed run obscured by a newer shell run", async t => {
   t.mock.timers.enable({ apis: ["setInterval"] });
   const f = fixture(t);
   t.after(() => f.db.close());
@@ -842,7 +842,8 @@ test("ninety-second sweep wakes a retained completed run obscured by a newer she
     f.views.get("worker").runs = [terminalRun(run), terminalRun("follow-up", "running")];
     receive(update(worker("running", { latestRunId: "follow-up" }), 4));
     await wake.idle();
-    t.mock.timers.tick(89_999);
+    t.mock.timers.tick(14_999);
+    await wake.idle();
     assert.deepEqual(f.sent, []);
     t.mock.timers.tick(1);
     await wake.idle();

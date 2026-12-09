@@ -290,6 +290,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const readBuildStart = db.prepare("SELECT started_at FROM completion_shell_build_start WHERE environment=? AND project=? AND prefix=?");
   const ciCursor = new Map(), unitCursor = new Map();
   const projects = new Map(), threads = new Map(), running = new Set(), queue = new Set(), staged = new Map();
+  const obscured = new Map();
+  let obscuredFlight;
   const counts = Object.create(null);
   const count = (reason, amount = 1) => { counts[reason] = (counts[reason] ?? 0) + amount; };
   const laneDiagnostics = new Map();
@@ -685,6 +687,79 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     }
   }
 
+  // A registered lane whose latest run ended without an observed running state (shell
+  // coalescing, or an end while disconnected) is staged from the shell's run ID, status
+  // and end time, with no read. The send still re-reads the source run (recentTerminal).
+  function stageShellTerminal(thread) {
+    const finished = timeOf(thread.latestRunCompletedAt), current = now();
+    if (!allowedProjects.has(thread.projectId) || !active(projects.get(thread.projectId)) || !linkPart(thread.id) ||
+        !eligibleLane(thread) || !id(thread.latestRunId) || !["completed", "failed"].includes(thread.status) ||
+        thread.latestRunBackgroundWake || finished === null || finished <= firstStart ||
+        finished < current - sweepWindowMs || finished > current) return 0;
+    try {
+      if (existing.get(environment, thread.projectId, thread.id, thread.latestRunId)) return 0;
+      const roles = readRoles(environment);
+      const coordinator = destination(roles, thread.projectId, thread.id);
+      const item = { environment, project: thread.projectId, source: thread.id, coordinator };
+      if (!coordinator || !bound(item, controller.signal)) return 0;
+      return withRoles(environment, current => {
+        if (destination(current, item.project, item.source) !== coordinator) return 0;
+        const key = { ...item, run: thread.latestRunId };
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          if (existing.get(environment, item.project, item.source, key.run)) { db.exec("COMMIT"); return 0; }
+          const candidate = store.observe({ ...key, status: thread.status }, key);
+          if (!candidate) { db.exec("COMMIT"); return 0; }
+          observe.run(candidate.command_id);
+          swept.run(candidate.command_id, thread.status);
+          ledgerAdd.run(candidate.command_id, "shell", now(), finished);
+          db.exec("COMMIT");
+        } catch (error) {
+          try { db.exec("ROLLBACK"); } catch { /* preserve the original error */ }
+          throw error;
+        }
+        count("shell-staged");
+        queue.add(item.source);
+        return 1;
+      });
+    } catch {
+      count("defer.shell-stage");
+      return 0;
+    }
+  }
+
+  // Read each lane with an obscured run once per 15 s scan, all lanes concurrently, so
+  // the wait is one RPC window however many lanes are registered or obscured.
+  function scanObscured() {
+    if (lastSequence === null || !obscured.size) return obscuredFlight;
+    return obscuredFlight ??= (async () => {
+      const signal = controller.signal;
+      let roles;
+      try { roles = readRoles(environment); } catch { count("defer.obscured-roles"); return; }
+      await Promise.allSettled([...obscured].map(async ([source, run]) => {
+        const thread = threads.get(source);
+        if (!eligibleLane(thread) || !allowedProjects.has(thread.projectId) ||
+            existing.get(environment, thread.projectId, source, run)) return obscured.delete(source);
+        const item = { environment, project: thread.projectId, source, coordinator: destination(roles, thread.projectId, source) };
+        if (!item.coordinator) return obscured.delete(source);
+        if (!bound(item, signal)) return;
+        try {
+          const [view] = await exchange(environment, [projection(source)], signal);
+          const saved = saveSwept(item, view, signal);
+          const [target, extra] = byId(view?.runs, run);
+          // Stop once the obscured run ended (staged or not eligible) or is no longer retained.
+          if (saved || extra || !target || !["running", "waiting", "queued", "starting", "preparing"].includes(target.status))
+            obscured.delete(source);
+          if (saved) {
+            count("obscured-staged");
+            queue.add(source);
+          }
+        } catch { count("defer.obscured-read"); }
+      }));
+      void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+    })().finally(() => { obscuredFlight = null; });
+  }
+
   // Delegate children of registered lanes are staged from the shell alone: its latest
   // run ID, status, request and end times identify the run, so staging needs no read.
   // The 15 s scan and every sweep call this; the outbox row dedupes each run.
@@ -1023,8 +1098,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       reset();
       if (staged.size) log("Completion wake stopped with uncommitted observations.");
       staged.clear();
+      obscured.clear();
     },
-    async idle() { await Promise.all([sweepFlight, eventFlight]); await flight; },
+    async idle() { await Promise.all([sweepFlight, eventFlight, obscuredFlight]); await flight; },
     sweep() {
       if (lastSequence === null) return Promise.resolve();
       const runSweep = sweepFlight ??= sweepRuns(controller.signal).finally(() => { sweepFlight = null; });
@@ -1043,6 +1119,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       if (lastSequence !== null) {
         queue.add(readbacks);
         stageDelegates();
+        void scanObscured()?.catch(() => count("defer.obscured-read"));
       }
       return drainQueued();
     },
@@ -1064,6 +1141,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
             threads.set(thread.id, thread);
             if (thread.status === "running") running.add(thread.id);
           }
+          // A run that ended while the watcher was disconnected is staged from the baseline.
+          for (const thread of threads.values()) stageShellTerminal(thread);
           queue.add(null);
         } else if (lastSequence !== null && sequence(item.sequence) && item.sequence >= lastSequence) {
           lastSequence = item.sequence;
@@ -1085,6 +1164,11 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           }
           const sameRun = previous?.latestRunId === thread.latestRunId && previous?.projectId === thread.projectId;
           const observedRunning = sameRun && running.has(thread.id);
+          // A follow-up run replaced a run seen running before its end appeared. The shell
+          // will never show that end, so the 15 s scan reads this lane until it does.
+          if (previous && !sameRun && running.has(thread.id) && id(previous.latestRunId) &&
+              previous.projectId === thread.projectId && allowedProjects.has(thread.projectId) && linkPart(thread.id))
+            obscured.set(thread.id, previous.latestRunId);
           threads.set(thread.id, thread);
           // T3 can mark a run waiting while it releases background work just
           // before completion. Keep only this run's observed running state.
@@ -1094,8 +1178,12 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           if (thread.status === "completed" && !(sameRun && previous.status === "completed")) {
             count("completed-updates");
             if (observedRunning) stageCompletion(thread);
-            else count("drop.no-running-observation");
-          }
+            else {
+              // Coalescing hid the running state; the shell still names the ended run.
+              count("drop.no-running-observation");
+              stageShellTerminal(thread);
+            }
+          } else if (thread.status === "failed" && !(sameRun && previous.status === "failed")) stageShellTerminal(thread);
           if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
         }
       }

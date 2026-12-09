@@ -170,7 +170,7 @@ test("run-716 shape: a Writer run ends while the Coordinator is idle, the first 
   }
 });
 
-test("a Reviewer run missed by the shell is swept and delivered within three minutes despite a lost first send", async t => {
+test("a Reviewer run whose running state the shell coalesced away is staged from the shell and delivered despite a lost first send", async t => {
   t.mock.timers.enable({ apis: ["setInterval", "Date"], now: Date.now() });
   const f = setup(t);
   t.after(() => f.db.close());
@@ -194,7 +194,7 @@ test("a Reviewer run missed by the shell is swept and delivered within three min
     lane.runs = [runOf(reviewer, run, "completed", completedAt - 60_000, completedAt)];
     receive(update(shellThread(reviewer, "completed", { latestRunId: run, latestRunCompletedAt: iso(completedAt) }), 2));
     await wake.idle();
-    assert.equal(f.t3.sends.length, 0, "no observed running state, so the live path stays silent");
+    assert.equal(f.t3.sends.length, 1, "staged from the shell at once, with no lane sweep");
     while (f.rows()[0]?.status !== "accepted" && Date.now() - completedAt < threeMinutes) {
       t.mock.timers.tick(15_000);
       await wake.idle();
@@ -204,7 +204,7 @@ test("a Reviewer run missed by the shell is swept and delivered within three min
     assert.match(f.t3.sends[0].text, /A registered lane run completed\. Inspect the run/);
     assert.equal(f.t3.delivered(f.rows()[0].command_id).length, 1);
     const entry = f.deliveries().find(item => item.outcome === "redelivered");
-    assert.equal(entry.kind, "sweep");
+    assert.equal(entry.kind, "shell");
     assert.ok(entry.latencyMs <= threeMinutes);
   } finally {
     stop.abort();
@@ -890,4 +890,96 @@ test("live Writer completion worst case with 14.9 s RPCs and a lost send commits
     await flush();
     await task;
   }
+});
+
+// Shell-missed lane completions with ten registered lanes whose projection reads each take
+// 14.9 s (#405 coordinator follow-up). Neither path waits for the serial 90 s safety sweep.
+const tenLanes = Array.from({ length: 10 }, (_, n) => `team-${String(n).padStart(32, "a")}`);
+function slowLanes(t) {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.now() });
+  const bindings = [...tenLanes.map((thread, n) => ({ thread, project, role: n % 2 ? "Reviewer 1" : "Worker" })),
+    { thread: coordinator, project, role: "Coordinator" }];
+  const f = setup(t, { bindings });
+  t.after(() => f.db.close());
+  for (const lane of tenLanes) f.t3.view(lane);
+  f.t3.control.delay = () => new Promise(resolve => setTimeout(resolve, 14_900));
+  f.t3.control.mode = (_payload, n) => n === 1 ? "drop" : "ok";
+  const reads = [];
+  const exchange = f.t3.exchange;
+  f.t3.exchange = (env, requests, signal) => {
+    for (const request of requests) if (request.tag === "orchestration.getThreadProjection") reads.push(request.payload.threadId);
+    return exchange(env, requests, signal);
+  };
+  const flush = async () => { for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve)); };
+  return { ...f, reads, flush };
+}
+async function runWatcher(t, f, threads, body) {
+  const wake = createCompletionWake({ db: f.db, environment, allowedProjects: new Set([project]),
+    exchange: (...args) => f.t3.exchange(...args), readRoles: () => f.bindings, withRoles: (_env, commit) => commit(f.bindings),
+    log: () => {}, now: () => Date.now() });
+  const stop = new AbortController();
+  let receive;
+  const task = followCompletionShell({ wake, signal: stop.signal, log: () => {},
+    subscribe(onItems, signal) {
+      receive = onItems;
+      onItems(snapshot(threads));
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  try {
+    await f.flush();
+    await body(items => receive(items));
+  } finally {
+    stop.abort();
+    for (let n = 0; n < 12; n++) { t.mock.timers.tick(15_000); await f.flush(); }
+    await task;
+  }
+}
+const advanceUntil = async (t, f, done, limit) => {
+  const start = Date.now();
+  while (!done() && Date.now() - start <= limit) { t.mock.timers.tick(100); await f.flush(); }
+};
+
+test("a coalesced completion among ten slow lanes commits within 95 s while the safety sweep is still reading", async t => {
+  const f = slowLanes(t);
+  const lane = tenLanes[7], run = `run:thread:${lane}:ordinal:5`;
+  await runWatcher(t, f, [...tenLanes.map(id => shellThread(id, "idle", { latestRunId: null })), shellThread(coordinator, "idle")], async receive => {
+    t.mock.timers.tick(1_000);
+    await f.flush();
+    assert.ok(f.reads.length >= 1, "the baseline safety sweep is reading lanes serially");
+    const completed = Date.now();
+    f.t3.views.get(lane).runs = [runOf(lane, run, "completed", completed - 60_000, completed)];
+    receive(update(shellThread(lane, "completed", { latestRunId: run, latestRunCompletedAt: iso(completed) }), 2));
+    await f.flush();
+    await advanceUntil(t, f, () => f.t3.commits.length, threeMinutes);
+    const elapsed = f.t3.commits[0].at - completed;
+    t.diagnostic(`committed ${elapsed} ms after the run ended; ${f.reads.length} projection reads so far`);
+    assert.equal(f.t3.sends.length, 2, "one lost send and one redelivery");
+    assert.ok(elapsed <= 95_000, `committed at ${elapsed} ms`);
+  });
+});
+
+test("an obscured run among ten slow, obscured lanes commits within 125 s: the scan reads all lanes at once", async t => {
+  const f = slowLanes(t);
+  const runs = tenLanes.map(lane => `run:thread:${lane}:ordinal:9`);
+  for (const [n, lane] of tenLanes.entries()) f.t3.views.get(lane).runs = [runOf(lane, runs[n], "running", Date.now() - 1_000)];
+  await runWatcher(t, f, [...tenLanes.map((id, n) => shellThread(id, "running", { latestRunId: runs[n] })), shellThread(coordinator, "idle")], async receive => {
+    // Each lane's queued follow-up replaces its running run in the shell.
+    for (const [n, lane] of tenLanes.entries())
+      receive(update(shellThread(lane, "running", { latestRunId: runs[n] + "-follow-up" }), 2 + n));
+    await f.flush();
+    // One obscured run ends 100 ms after a scan tick; the shell never shows it.
+    const ticks = f.reads.length;
+    await advanceUntil(t, f, () => f.reads.length > ticks + 9, 30_000);
+    t.mock.timers.tick(100);
+    const completed = Date.now();
+    f.t3.views.get(tenLanes[3]).runs = [runOf(tenLanes[3], runs[3], "completed", completed - 60_000, completed),
+      runOf(tenLanes[3], runs[3] + "-follow-up", "running", completed - 30_000)];
+    await advanceUntil(t, f, () => f.t3.commits.length, threeMinutes);
+    const elapsed = f.t3.commits[0].at - completed;
+    t.diagnostic(`committed ${elapsed} ms after the obscured run ended`);
+    assert.equal(f.t3.sends.length, 2);
+    assert.match(f.t3.sends[0].text, new RegExp(`Lane t3-thread://v2/${environment}/${tenLanes[3]}\\nRun ID "${runs[3]}"`));
+    assert.ok(elapsed <= 125_000, `committed at ${elapsed} ms`);
+  });
 });
