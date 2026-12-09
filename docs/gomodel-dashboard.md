@@ -105,7 +105,7 @@ The patch adds a compile-time embed mode. In that mode the dashboard:
 - does not check for updates or set the version visit cookie;
 - treats a failed, refused or unreadable read of the usage aggregates as a failure of the whole page, never zeros or a partial set of figures.
 
-Two independent builds of the same patch produced byte-identical bundles. For this patch (#422) both printed `GOMODEL_DASHBOARD_ARTIFACT_SHA256=dbbf0be8d9575ec22bb88d6dc1edf64919facc9ec831e412ea0d41d9d70f8610`. Record the printed manifest pin at deploy.
+Two independent builds of the same patch produced byte-identical bundles, also for this patch (#422); its manifest pin is recorded in the pull request. The pin is the SHA-256 of the artifact's `manifest.json`, which names the release from `lib/gomodel-release.mjs` and the patch digest. Record the printed manifest pin at deploy.
 
 ## Trust model (state plainly)
 
