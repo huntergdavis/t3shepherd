@@ -3,7 +3,8 @@ import { createWakeTriage } from "./lib/decisions/wake-triage.mjs";
 import { t3SocketFailureKind } from "./lib/t3-socket.mjs";
 import { candidateStore } from "./completion-candidates.mjs";
 import { isWorkerRole } from "./public/team-roles.js";
-import { approvalNotices, eventText, finishedBuilds, githubEvents, journalBuilds, retainedBuildPage } from "./completion-events.mjs";
+import { approvalNotices, eventText, exactHeadChecks, finishedBuilds, githubEvents, journalBuilds, retainedBuildPage } from "./completion-events.mjs";
+import { checksGreen } from "./lib/merge-broker.mjs";
 import { confirmationSequence } from "./public/confirmation.js";
 
 const linkPart = value => typeof value === "string" && /^[\w-]{1,128}$/.test(value);
@@ -15,16 +16,48 @@ const sequence = value => Number.isSafeInteger(value) && value >= 0;
 const observationRetryMs = [100, 500, 2000];
 const observationLifetimeMs = 10_000;
 const observationLimit = 256;
-const initialReadbackMs = 30_000;
+// Legacy rows claimed before redelivery keep their two read-only checks.
 const repeatReadbackMs = 90_000;
+// A claim whose send was not confirmed is redelivered with the same command and
+// message ID. T3 stores one receipt per command ID with the message in a single
+// transaction, so a resend either replays the earlier receipt or writes the one message.
+const redeliveryInitialMs = 20_000;
+const redeliveryBaseMs = 20_000;
+const redeliveryMaxMs = 10 * 60_000;
+const redeliveryCheckMs = 15_000;
 const readbackBatchLimit = 4;
 const laneDiagnosticLimit = 64;
 const readbacks = Symbol("receipt read-back");
-const sweepIntervalMs = 120_000;
+const sweepIntervalMs = 90_000;
 const sweepWindowMs = 6 * 60 * 60_000;
+// Native T3 reports a delegated task to its parent itself, about 8 s after the child
+// run ends in production traces. The 15 s scan stages a delegate this long after its
+// run ends and wakes the Coordinator only when that report is absent.
+const delegateGraceMs = 30_000;
+export const declinedReason = "completion-wake:declined";
+
+class Settled extends Error {
+  constructor(outcome) {
+    super("Completion wake settled: " + outcome);
+    this.outcome = outcome;
+  }
+}
+const acceptedOutcomes = new Set(["delivered", "redelivered", "read-back"]);
 
 const eligibleLane = thread => active(thread) && !thread.delegatedFrom &&
   thread.lineage?.relationshipToParent !== "subagent" && !thread.lineage?.sideChat;
+const delegatedPrefix = "thread:delegated-task:";
+// Only delegate_task children carry a native task node that reports back to the parent.
+function delegateTask(thread) {
+  const node = thread?.forkedFrom?.type === "node" ? thread.forkedFrom.nodeId : null;
+  if (typeof node === "string" && node.startsWith("node:delegated-task:") && id(node)) return node;
+  if (typeof thread?.id === "string" && thread.id.startsWith(delegatedPrefix) && id(thread.id))
+    return "node:delegated-task:" + thread.id.slice(delegatedPrefix.length);
+  return null;
+}
+const delegateLane = (thread, parent) => active(thread) && !thread.delegatedFrom && !thread.lineage?.sideChat &&
+  thread.lineage?.relationshipToParent === "subagent" && thread.lineage.parentThreadId === parent &&
+  linkPart(parent) && id(thread.id) && Boolean(delegateTask(thread));
 
 function backgroundProgress(view, run, shell) {
   if (shell?.latestRunId === run.id && shell.latestRunBackgroundWake) return true;
@@ -42,6 +75,18 @@ function destination(roles, project, source, refuse = () => null) {
   if (workers[0].project !== project) return refuse("source-project-mismatch");
   if (!isWorkerRole(workers[0].role)) return refuse("source-role-ineligible");
   return coordinatorFor(roles, project, refuse, source);
+}
+
+// A delegate_task child of a registered lane routes to that project's Coordinator.
+function delegateDestination(roles, project, parent, child, refuse = () => null) {
+  if (roles.some(role => role.thread === child)) return refuse("delegate-registered");
+  const parents = roles.filter(role => role.thread === parent);
+  if (!parents.length) return refuse("parent-unregistered");
+  if (parents.length !== 1) return refuse("parent-ambiguous");
+  if (parents[0].project !== project) return refuse("parent-project-mismatch");
+  if (!isWorkerRole(parents[0].role) && parents[0].role.toLowerCase() !== "coordinator")
+    return refuse("parent-role-ineligible");
+  return coordinatorFor(roles, project, refuse, child);
 }
 
 function coordinatorFor(roles, project, refuse = () => null, source) {
@@ -70,7 +115,51 @@ function resultPointer(projection, { project, source, run }) {
 }
 
 const projection = threadId => ({ tag: "orchestration.getThreadProjection", payload: { threadId } });
-const messageText = (item, result) => item.event ? eventText(JSON.parse(item.event), item.environment) : [
+// T3 settled the delegate's result with its parent. A follow-up run on a finished child
+// gets its own task record (same childThreadId, a new ID) while forkedFrom still names
+// the original task, so the run's task is resolved from the parent's records: the latest
+// app-owned record for this child that started by the run's end, else the original. When
+// another record for this child has no start time, the mapping is ambiguous and no task
+// record suppresses the wake. A native report for any of this child's tasks created after
+// the run was requested still does.
+const settledDelivery = new Set(["acknowledged", "delivered", "disposed"]);
+function delegateRecords(view, item) {
+  return (view?.subagents ?? []).filter(task => task?.origin === "app_owned" && task.childThreadId === item.source &&
+    (task.threadId == null || task.threadId === item.delegate_parent) && id(task.id));
+}
+function resolvedDelegateTask(records, item) {
+  const end = Number.isFinite(item.delegate_completed_at) ? item.delegate_completed_at : Infinity;
+  const timed = [];
+  for (const task of records) {
+    const started = Date.parse(task.startedAt);
+    if (!Number.isFinite(started)) {
+      if (task.id !== item.delegate_task) return null;
+      continue;
+    }
+    if (started <= end) timed.push([started, task.id]);
+  }
+  timed.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? -1 : Number(a[1] > b[1])));
+  return timed[0]?.[1] ?? item.delegate_task;
+}
+const nativeDelegateReport = (view, item) => {
+  const records = delegateRecords(view, item);
+  const tasks = new Set([item.delegate_task, ...records.map(task => task.id)]);
+  if ((view?.messages ?? []).some(message => message.threadId === item.delegate_parent &&
+      Array.isArray(message.delegatedCompletion?.taskIds) && message.delegatedCompletion.taskIds.some(task => tasks.has(task)) &&
+      Date.parse(message.createdAt) >= item.delegate_requested_at)) return true;
+  const resolved = resolvedDelegateTask(records, item);
+  return resolved !== null && records.some(task => task.id === resolved && settledDelivery.has(task.completionDelivery?.state));
+};
+const wakeKind = item => item.event ? JSON.parse(item.event).kind
+  : item.delegate_parent ? "delegate" : item.sweep_status ? "sweep" : "live";
+const messageText = (item, result) => item.event ? eventText(JSON.parse(item.event), item.environment) : item.delegate_parent ? [
+  "A delegated task run " + item.sweep_status + " under a registered lane, and no native delegate report reached its parent. " +
+    "Inspect the run before deciding whether the assignment is complete.",
+  "Project ID " + JSON.stringify(item.project),
+  "Parent lane " + `t3-thread://v2/${item.environment}/${item.delegate_parent}`,
+  "Delegated thread ID " + JSON.stringify(item.source),
+  "Run ID " + JSON.stringify(item.run),
+].join("\n") : [
   item.sweep_status
     ? "A registered lane run " + item.sweep_status + ". Inspect the run before deciding whether the assignment is complete."
     : "A registered lane run completed. Inspect its result before deciding whether the assignment is complete.",
@@ -123,19 +212,42 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   );
   CREATE INDEX IF NOT EXISTS completion_shell_readbacks_due
     ON completion_shell_readbacks(due_at) WHERE attempts < 2;
-  CREATE TRIGGER IF NOT EXISTS completion_shell_schedule_readback
-    AFTER UPDATE OF status ON completion_candidates
-    WHEN OLD.status = 'pending' AND NEW.status = 'uncertain'
-      AND EXISTS (SELECT 1 FROM completion_shell_observations WHERE command_id = NEW.command_id)
-    BEGIN
-      INSERT INTO completion_shell_readbacks(command_id, attempts, due_at)
-        VALUES (NEW.command_id, 0, CAST(unixepoch('subsec') * 1000 AS INTEGER) + ${initialReadbackMs});
-    END;
+  CREATE TABLE IF NOT EXISTS completion_shell_delegates (
+    command_id TEXT PRIMARY KEY,
+    parent TEXT NOT NULL,
+    task_node TEXT NOT NULL,
+    requested_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS completion_shell_ledger (
+    command_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    observed_at INTEGER NOT NULL,
+    terminal_at INTEGER,
+    sends INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT,
+    outcome_at INTEGER
+  );
   CREATE TRIGGER IF NOT EXISTS completion_shell_clear_readback
     AFTER UPDATE OF status ON completion_candidates
     WHEN OLD.status = 'uncertain' AND NEW.status IN ('accepted', 'denied')
     BEGIN
       DELETE FROM completion_shell_readbacks WHERE command_id = NEW.command_id;
+    END`);
+  // Rows scheduled before redelivery keep redeliver = 0 and their read-only checks.
+  if (!db.prepare("PRAGMA table_info(completion_shell_readbacks)").all().some(column => column.name === "redeliver"))
+    db.exec("ALTER TABLE completion_shell_readbacks ADD COLUMN redeliver INTEGER NOT NULL DEFAULT 0");
+  // Keep the trigger name so an older release reopening this outbox reuses this body
+  // instead of adding a second, conflicting schedule insert.
+  db.exec(`CREATE INDEX IF NOT EXISTS completion_shell_redeliveries_due
+    ON completion_shell_readbacks(due_at) WHERE redeliver = 1;
+  DROP TRIGGER IF EXISTS completion_shell_schedule_readback;
+  CREATE TRIGGER completion_shell_schedule_readback
+    AFTER UPDATE OF status ON completion_candidates
+    WHEN OLD.status = 'pending' AND NEW.status = 'uncertain'
+      AND EXISTS (SELECT 1 FROM completion_shell_observations WHERE command_id = NEW.command_id)
+    BEGIN
+      INSERT INTO completion_shell_readbacks(command_id, attempts, due_at, redeliver)
+        VALUES (NEW.command_id, 0, CAST(unixepoch('subsec') * 1000 AS INTEGER) + ${redeliveryInitialMs}, 1);
     END`);
   db.prepare("INSERT OR IGNORE INTO completion_shell_sweep_start VALUES (?, ?)").run(environment, now());
   const firstStart = db.prepare("SELECT started_at FROM completion_shell_sweep_start WHERE environment=?").get(environment).started_at;
@@ -144,23 +256,55 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
-  const list = db.prepare(`SELECT c.*, s.sweep_status, e.event, c.rowid AS observation_order
-    FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
-    LEFT JOIN completion_shell_swept s USING (command_id)
+  const detail = `s.sweep_status, e.event, c.rowid AS observation_order,
+    d.parent AS delegate_parent, d.task_node AS delegate_task, d.requested_at AS delegate_requested_at,
+    CASE WHEN d.command_id IS NULL THEN NULL ELSE l.terminal_at END AS delegate_completed_at`;
+  const joins = `LEFT JOIN completion_shell_swept s USING (command_id)
     LEFT JOIN completion_shell_events e USING (command_id)
+    LEFT JOIN completion_shell_delegates d USING (command_id)
+    LEFT JOIN completion_shell_ledger l USING (command_id)`;
+  const list = db.prepare(`SELECT c.*, ${detail}
+    FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
+    ${joins}
     WHERE c.environment = ? AND c.validated = 1 AND c.status = 'pending'
       AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
-  const due = db.prepare(`SELECT c.*, s.sweep_status, e.event, c.rowid AS observation_order
+  const due = db.prepare(`SELECT c.*, ${detail}, r.attempts AS readback_attempts, r.redeliver
     FROM completion_shell_readbacks r JOIN completion_candidates c USING (command_id)
-    LEFT JOIN completion_shell_swept s USING (command_id)
-    LEFT JOIN completion_shell_events e USING (command_id)
+    ${joins}
     WHERE c.environment = ? AND c.validated = 1 AND c.status = 'uncertain'
-      AND r.attempts < 2 AND r.due_at <= ?
+      AND (r.redeliver = 1 OR r.attempts < 2) AND r.due_at <= ?
     ORDER BY r.due_at, c.rowid LIMIT ${readbackBatchLimit}`);
   const reserveReadback = db.prepare(`UPDATE completion_shell_readbacks
     SET attempts = attempts + 1, due_at = ?
-    WHERE command_id = ? AND attempts < 2 AND due_at <= ?`);
-
+    WHERE command_id = ? AND redeliver = 0 AND attempts < 2 AND due_at <= ?`);
+  const reserveRedelivery = db.prepare(`UPDATE completion_shell_readbacks
+    SET attempts = attempts + 1, due_at = ?
+    WHERE command_id = ? AND redeliver = 1 AND due_at <= ?`);
+  const deny = db.prepare(`UPDATE completion_candidates SET status = 'denied'
+    WHERE command_id = ? AND status IN ('pending', 'uncertain') AND validated = 1`);
+  const candidateStatus = db.prepare("SELECT status FROM completion_candidates WHERE command_id = ?");
+  const saveDelegate = db.prepare("INSERT INTO completion_shell_delegates VALUES (?, ?, ?, ?)");
+  const readyRow = db.prepare(`SELECT c.status, l.outcome FROM completion_candidates c
+    LEFT JOIN completion_shell_ledger l USING (command_id)
+    WHERE c.environment = ? AND c.project = ? AND c.source = 'event:ready' AND c.run = ?`);
+  const reviveCandidate = db.prepare(`UPDATE completion_candidates SET status = 'pending'
+    WHERE command_id = ? AND status = 'denied' AND validated = 1`);
+  const refreshEvent = db.prepare("UPDATE completion_shell_events SET event = ? WHERE command_id = ?");
+  const reopenLedger = db.prepare(`UPDATE completion_shell_ledger SET outcome = NULL, outcome_at = NULL, observed_at = ?
+    WHERE command_id = ? AND outcome = 'missed:superseded'`);
+  // The first redelivery is timed from the claim on the watcher's own clock.
+  const scheduleFirst = db.prepare(`UPDATE completion_shell_readbacks SET due_at = ?
+    WHERE command_id = ? AND redeliver = 1 AND attempts = 0`);
+  const ledgerAdd = db.prepare(`INSERT OR IGNORE INTO completion_shell_ledger(command_id, kind, observed_at, terminal_at)
+    VALUES (?, ?, ?, ?)`);
+  const ledgerSend = db.prepare("UPDATE completion_shell_ledger SET sends = sends + 1 WHERE command_id = ?");
+  const ledgerSettle = db.prepare(`UPDATE completion_shell_ledger SET outcome = ?, outcome_at = ?
+    WHERE command_id = ? AND outcome IS NULL`);
+  const ledgerRow = db.prepare("SELECT * FROM completion_shell_ledger WHERE command_id = ?");
+  const timeOf = value => {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
 
   const saveEvent = db.prepare("INSERT INTO completion_shell_events VALUES (?, ?)");
   const prHead = db.prepare("SELECT head FROM completion_shell_pr_heads WHERE environment=? AND repository=? AND number=?");
@@ -170,6 +314,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const readBuildStart = db.prepare("SELECT started_at FROM completion_shell_build_start WHERE environment=? AND project=? AND prefix=?");
   const ciCursor = new Map(), unitCursor = new Map();
   const projects = new Map(), threads = new Map(), running = new Set(), queue = new Set(), staged = new Map();
+  const obscured = new Map();
+  let obscuredFlight;
   const counts = Object.create(null);
   const count = (reason, amount = 1) => { counts[reason] = (counts[reason] ?? 0) + amount; };
   const laneDiagnostics = new Map();
@@ -181,6 +327,34 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     else count("drop.lane-diagnostic-overflow");
     return null;
   }
+  // One line per settled wake, so a later diagnosis can count delivered and missed
+  // wakes. It carries fixed labels, numbers and a prefix of the opaque command hash.
+  function record(item, outcome) {
+    const at = now();
+    try { ledgerSettle.run(outcome, at, item.command_id); } catch { count("defer.ledger"); }
+    let row;
+    try { row = ledgerRow.get(item.command_id); } catch { row = undefined; }
+    const since = row ? row.terminal_at ?? row.observed_at : null;
+    count("outcome." + outcome);
+    log("Completion wake delivery " + JSON.stringify({
+      outcome, kind: row?.kind ?? wakeKind(item), sends: row?.sends ?? null,
+      latencyMs: since === null ? null : Math.max(0, at - since),
+      wake: item.command_id.slice("command:completion-candidate:".length, "command:completion-candidate:".length + 12),
+    }));
+  }
+  function settle(item, outcome) {
+    const changed = acceptedOutcomes.has(outcome) ? store.resolve(item, "accepted")
+      : deny.run(item.command_id).changes === 1;
+    if (changed) record(item, outcome);
+    return changed;
+  }
+  function route(roles, item, refuse) {
+    if (item.event) return eventDestination(roles, JSON.parse(item.event));
+    if (item.delegate_parent) return delegateDestination(roles, item.project, item.delegate_parent, item.source, refuse);
+    return destination(roles, item.project, item.source, refuse);
+  }
+  const laneOk = item => item.delegate_parent
+    ? delegateLane(threads.get(item.source), item.delegate_parent) : eligibleLane(threads.get(item.source));
   let lastSequence = null, controller = new AbortController(), flight, retryTimer, sweepFlight, eventFlight, approvalCursor = 0, githubCursor = 0;
   let pendingTriage = wakeTriageFixture;
 
@@ -195,7 +369,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   }
   function bound(item, signal) {
     return !signal.aborted && lastSequence !== null && allowedProjects.has(item.project) &&
-      active(projects.get(item.project)) && [item.source, item.coordinator].every(thread => {
+      active(projects.get(item.project)) && [item.source, item.coordinator, item.delegate_parent ?? item.coordinator].every(thread => {
         const entry = threads.get(thread);
         return active(entry) && entry.projectId === item.project;
       });
@@ -203,6 +377,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
 
   function configured(event) {
     if (event.kind === "approval") return Boolean(eventSources?.wasDecided);
+    if (event.kind === "ready" && !eventSources?.readiness) return false;
     if (event.kind === "build") return eventSources?.units.some(unit =>
       unit.project === event.project && event.unit.startsWith(unit.prefix));
     return eventSources?.repos.some(repo => repo.project === event.project && repo.repo === event.repo);
@@ -230,13 +405,20 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       const item = { environment, project: event.project, source: "event:" + event.kind,
         run: event.key, status: "completed", coordinator };
       const previous = store.get(item);
-      if (previous) return previous.coordinator === coordinator ? "duplicate" : "unbound";
+      if (previous) {
+        if (previous.coordinator !== coordinator) return "unbound";
+        if (event.kind !== "ready" || previous.status !== "denied" || !revive(previous, event)) return "duplicate";
+        queue.add(coordinator);
+        void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+        return "persisted";
+      }
       db.exec("BEGIN IMMEDIATE");
       try {
         const candidate = store.observe(item, item);
         if (!candidate) throw new Error("Event candidate unavailable");
         observe.run(candidate.command_id);
         saveEvent.run(candidate.command_id, JSON.stringify(event));
+        ledgerAdd.run(candidate.command_id, event.kind, now(), null);
         db.exec("COMMIT");
       } catch (error) {
         try { db.exec("ROLLBACK"); } catch { /* preserve original failure */ }
@@ -246,6 +428,37 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       void drainQueued().catch(() => log("Completion wake could not read its outbox."));
       return "persisted";
     });
+  }
+
+  // A ready notice can requalify after it was superseded. A row never sent carries the
+  // current verdict IDs. A row that was sent, and may have committed, keeps its exact
+  // command and text, so T3's receipt replay prevents a second message.
+  function readyOpen(project, key) {
+    const row = readyRow.get(environment, project, key);
+    return !row || (row.status === "denied" && row.outcome === "missed:superseded");
+  }
+  function revive(previous, event) {
+    const ledger = ledgerRow.get(previous.command_id);
+    if (ledger?.outcome !== "missed:superseded") return false;
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!reviveCandidate.run(previous.command_id).changes) throw new Error("Ready notice changed.");
+      if (ledger.sends === 0) refreshEvent.run(JSON.stringify(event), previous.command_id);
+      reopenLedger.run(now(), previous.command_id);
+      db.exec("COMMIT");
+    } catch (error) {
+      try { db.exec("ROLLBACK"); } catch { /* preserve original failure */ }
+      throw error;
+    }
+    count("ready-revived");
+    log("Completion wake delivery " + JSON.stringify({ outcome: "revived", kind: "ready", sends: ledger.sends,
+      wake: previous.command_id.slice("command:completion-candidate:".length, "command:completion-candidate:".length + 12) }));
+    return true;
+  }
+  async function readyStill(event, signal) {
+    const passes = eventSources.readiness(event.repo, event.number, event.head);
+    if (!Array.isArray(passes) || passes.length < 2) return false;
+    return checksGreen(await exactHeadChecks(event.repo, event.head, eventSources.readers.github, signal));
   }
 
   const currentApprovals = (view, event, onlyRequest) => approvalNotices(view, environment, event.project,
@@ -321,6 +534,11 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
             previousHead: (repo, number) => prHead.get(environment, repo, number)?.head,
             setHead: (repo, number, head) => setPrHead.run(environment, repo, number, head),
             needsCi: (project, key) => !existing.get(environment, project, "event:ci", key),
+            ready: eventSources.readiness && {
+              readiness: eventSources.readiness,
+              needsReady: readyOpen,
+              checks: (repo, head, signal) => exactHeadChecks(repo, head, eventSources.readers.github, signal),
+            },
             takeCi(repo, pending) {
               if (pending.length <= 4) return pending;
               pending.sort((a, b) => a.number - b.number);
@@ -374,7 +592,11 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     db.exec("BEGIN IMMEDIATE");
     try {
       const candidate = store.observe(item, { ...item, coordinator: recipient });
-      if (candidate) observe.run(candidate.command_id);
+      if (candidate) {
+        observe.run(candidate.command_id);
+        ledgerAdd.run(candidate.command_id, "live", now(),
+          source.latestRunId === item.run ? timeOf(source.latestRunCompletedAt) : null);
+      }
       db.exec("COMMIT");
       if (candidate) {
         count("persisted");
@@ -433,16 +655,18 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       !existing.get(environment, item.project, item.source, run.id));
     if (!candidates.length) return 0;
     return withRoles(environment, roles => {
-      if (destination(roles, item.project, item.source) !== item.coordinator) return 0;
+      if (route(roles, item) !== item.coordinator) return 0;
       let saved = 0;
       db.exec("BEGIN IMMEDIATE");
       try {
         for (const run of candidates) {
           if (existing.get(environment, item.project, item.source, run.id)) continue;
-          const candidate = store.observe({ ...item, run: run.id, status: run.status }, { ...item, run: run.id });
+          const key = { environment, project: item.project, source: item.source, coordinator: item.coordinator, run: run.id };
+          const candidate = store.observe({ ...key, status: run.status }, key);
           if (!candidate) continue;
           observe.run(candidate.command_id);
           swept.run(candidate.command_id, run.status);
+          ledgerAdd.run(candidate.command_id, "sweep", now(), timeOf(run.completedAt));
           saved++;
         }
         db.exec("COMMIT");
@@ -455,7 +679,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   }
 
   async function sweepRuns(signal) {
-    const total = { lanes: 0, candidates: 0, unavailable: 0 };
+    const total = { lanes: 0, delegates: 0, candidates: 0, unavailable: 0 };
     try {
       const roles = readRoles(environment);
       const lanes = new Set(roles.filter(binding => isWorkerRole(binding.role)).map(binding => binding.thread));
@@ -479,11 +703,134 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           if (!signal.aborted) total.unavailable++;
         }
       }
+      total.delegates = stageDelegates();
     } catch {
       if (!signal.aborted) total.unavailable++;
     } finally {
       log("Completion wake sweep " + JSON.stringify({ ...total, interrupted: signal.aborted }));
     }
+  }
+
+  // A registered lane whose latest run ended without an observed running state (shell
+  // coalescing, or an end while disconnected) is staged from the shell's run ID, status
+  // and end time, with no read. The send still re-reads the source run (recentTerminal).
+  function stageShellTerminal(thread) {
+    const finished = timeOf(thread.latestRunCompletedAt), current = now();
+    if (!allowedProjects.has(thread.projectId) || !active(projects.get(thread.projectId)) || !linkPart(thread.id) ||
+        !eligibleLane(thread) || !id(thread.latestRunId) || !["completed", "failed"].includes(thread.status) ||
+        thread.latestRunBackgroundWake || finished === null || finished <= firstStart ||
+        finished < current - sweepWindowMs || finished > current) return 0;
+    try {
+      if (existing.get(environment, thread.projectId, thread.id, thread.latestRunId)) return 0;
+      const roles = readRoles(environment);
+      const coordinator = destination(roles, thread.projectId, thread.id);
+      const item = { environment, project: thread.projectId, source: thread.id, coordinator };
+      if (!coordinator || !bound(item, controller.signal)) return 0;
+      return withRoles(environment, current => {
+        if (destination(current, item.project, item.source) !== coordinator) return 0;
+        const key = { ...item, run: thread.latestRunId };
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          if (existing.get(environment, item.project, item.source, key.run)) { db.exec("COMMIT"); return 0; }
+          const candidate = store.observe({ ...key, status: thread.status }, key);
+          if (!candidate) { db.exec("COMMIT"); return 0; }
+          observe.run(candidate.command_id);
+          swept.run(candidate.command_id, thread.status);
+          ledgerAdd.run(candidate.command_id, "shell", now(), finished);
+          db.exec("COMMIT");
+        } catch (error) {
+          try { db.exec("ROLLBACK"); } catch { /* preserve the original error */ }
+          throw error;
+        }
+        count("shell-staged");
+        queue.add(item.source);
+        return 1;
+      });
+    } catch {
+      count("defer.shell-stage");
+      return 0;
+    }
+  }
+
+  // Read each lane with an obscured run once per 15 s scan, all lanes concurrently, so
+  // the wait is one RPC window however many lanes are registered or obscured.
+  function scanObscured() {
+    if (lastSequence === null || !obscured.size) return obscuredFlight;
+    return obscuredFlight ??= (async () => {
+      const signal = controller.signal;
+      let roles;
+      try { roles = readRoles(environment); } catch { count("defer.obscured-roles"); return; }
+      await Promise.allSettled([...obscured].map(async ([source, run]) => {
+        const thread = threads.get(source);
+        if (!eligibleLane(thread) || !allowedProjects.has(thread.projectId) ||
+            existing.get(environment, thread.projectId, source, run)) return obscured.delete(source);
+        const item = { environment, project: thread.projectId, source, coordinator: destination(roles, thread.projectId, source) };
+        if (!item.coordinator) return obscured.delete(source);
+        if (!bound(item, signal)) return;
+        try {
+          const [view] = await exchange(environment, [projection(source)], signal);
+          const saved = saveSwept(item, view, signal);
+          const [target, extra] = byId(view?.runs, run);
+          // Stop once the obscured run ended (staged or not eligible) or is no longer retained.
+          if (saved || extra || !target || !["running", "waiting", "queued", "starting", "preparing"].includes(target.status))
+            obscured.delete(source);
+          if (saved) {
+            count("obscured-staged");
+            queue.add(source);
+          }
+        } catch { count("defer.obscured-read"); }
+      }));
+      void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+    })().finally(() => { obscuredFlight = null; });
+  }
+
+  // Delegate children of registered lanes are staged from the shell alone: its latest
+  // run ID, status, request and end times identify the run, so staging needs no read.
+  // The 15 s scan and every sweep call this; the outbox row dedupes each run.
+  function stageDelegates() {
+    if (lastSequence === null) return 0;
+    const current = now();
+    const due = [...threads.values()].filter(thread => {
+      const parent = thread.lineage?.parentThreadId, finished = timeOf(thread.latestRunCompletedAt);
+      return allowedProjects.has(thread.projectId) && delegateLane(thread, parent) && id(thread.latestRunId) &&
+        ["completed", "failed"].includes(thread.status) && finished !== null && finished > firstStart &&
+        finished >= current - sweepWindowMs && finished <= current - delegateGraceMs &&
+        !existing.get(environment, thread.projectId, thread.id, thread.latestRunId);
+    });
+    if (!due.length) return 0;
+    let roles;
+    try { roles = readRoles(environment); } catch { count("defer.delegate-roles"); return 0; }
+    let staged = 0;
+    for (const thread of due) {
+      const project = thread.projectId, parent = thread.lineage.parentThreadId;
+      const item = { environment, project, source: thread.id, delegate_parent: parent, run: thread.latestRunId,
+        coordinator: delegateDestination(roles, project, parent, thread.id) };
+      if (!item.coordinator || !bound(item, controller.signal)) continue;
+      try {
+        staged += withRoles(environment, current => {
+          if (delegateDestination(current, project, parent, thread.id) !== item.coordinator) return 0;
+          const key = { environment, project, source: thread.id, coordinator: item.coordinator, run: thread.latestRunId };
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            if (existing.get(environment, project, thread.id, thread.latestRunId)) { db.exec("COMMIT"); return 0; }
+            const candidate = store.observe({ ...key, status: thread.status }, key);
+            if (!candidate) { db.exec("COMMIT"); return 0; }
+            observe.run(candidate.command_id);
+            swept.run(candidate.command_id, thread.status);
+            saveDelegate.run(candidate.command_id, parent, delegateTask(thread), timeOf(thread.latestRunRequestedAt) ?? 0);
+            ledgerAdd.run(candidate.command_id, "delegate", now(), timeOf(thread.latestRunCompletedAt));
+            db.exec("COMMIT");
+          } catch (error) {
+            try { db.exec("ROLLBACK"); } catch { /* preserve the original error */ }
+            throw error;
+          }
+          queue.add(thread.id);
+          return 1;
+        });
+      } catch { count("defer.delegate-stage"); }
+    }
+    if (staged) void drainQueued().catch(() => log("Completion wake could not read its outbox."));
+    return staged;
   }
 
   function inspectCompletion(item, signal) {
@@ -503,19 +850,67 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     });
   }
 
-  async function examine(item, signal) {
-    if (!bound(item, signal) || destination(readRoles(environment), item.project, item.source) !== item.coordinator)
-      return count("defer.delivery-scope");
-    inspectCompletion(item, signal);
-    let result = getResult.get(item.command_id)?.result_message;
-    const recipient = {
+  // Validates the recipient. With the expected text (redelivery) it settles a row whose
+  // exact message already landed and refuses a different message under the same ID.
+  function recipientRequest(item, text) {
+    return {
       ...projection(item.coordinator),
       validate(view) {
         if (!active(view?.thread) || view.thread.id !== item.coordinator || view.thread.projectId !== item.project)
           throw new Error("Completion recipient changed.");
+        if (item.delegate_parent && item.delegate_parent === item.coordinator && nativeDelegateReport(view, item))
+          throw new Settled("native-delivered");
+        if (text === undefined) return;
+        const matches = byId(view.messages, item.command_id);
+        if (!matches.length) return;
+        const [message] = matches;
+        if (matches.length === 1 && message.threadId === item.coordinator && message.role === "user" && message.text === text)
+          throw new Settled("read-back");
+        throw new Settled("missed:message-conflict");
       },
     };
+  }
 
+  // A delegate whose parent already received T3's own delegate report needs no wake.
+  function parentRequests(item) {
+    if (!item.delegate_parent || item.delegate_parent === item.coordinator) return [];
+    return [{
+      ...projection(item.delegate_parent),
+      validate(view) {
+        if (!active(view?.thread) || view.thread.id !== item.delegate_parent || view.thread.projectId !== item.project)
+          throw new Error("Delegate parent changed.");
+        if (nativeDelegateReport(view, item)) throw new Settled("native-delivered");
+      },
+    }];
+  }
+
+  const dispatchPayload = (item, text) => ({
+    type: "message.dispatch", commandId: item.command_id, messageId: item.command_id,
+    threadId: item.coordinator, text, attachments: [], createdBy: "user", creationSource: "web",
+    dispatchMode: { type: "queue_after_active" },
+  });
+  const countSend = item => {
+    try {
+      ledgerSend.run(item.command_id);
+      scheduleFirst.run(Date.now() + redeliveryInitialMs, item.command_id);
+    } catch { count("defer.ledger"); }
+  };
+  // An event that stopped being true before its send is superseded, not delivered.
+  function superseded(event) {
+    if (event?.kind === "approval") return Boolean(eventSources.wasDecided(environment, event.project, event.source, event.request));
+    if (event?.kind === "ready") return !eventSources.readiness(event.repo, event.number, event.head);
+    return false;
+  }
+  function confirmed(item, receipt, outcome) {
+    if (confirmationSequence(receipt) === null) return count("defer.dispatch-receipt");
+    if (settle(item, outcome)) count("dispatch-recorded");
+  }
+
+  async function examine(item, signal) {
+    if (!bound(item, signal) || route(readRoles(environment), item) !== item.coordinator)
+      return count("defer.delivery-scope");
+    inspectCompletion(item, signal);
+    let result = getResult.get(item.command_id)?.result_message;
     const source = {
       ...projection(item.source),
       validate(view) {
@@ -535,66 +930,109 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         if (result !== verified) throw new Error("Completion result changed.");
       },
     };
-    const [, , receipt] = await exchange(environment, [recipient, source, {
+    // A delegate's run was identified from the shell and its scope is rechecked at the send.
+    const receipt = (await exchange(environment, [recipientRequest(item), ...parentRequests(item),
+      ...(item.delegate_parent ? [] : [source]), {
       tag: "orchestration.dispatchCommand",
       // The source validator establishes and persists the result before this send.
-      get payload() {
-        return {
-          type: "message.dispatch", commandId: item.command_id, messageId: item.command_id,
-          threadId: item.coordinator, text: messageText(item, result),
-          attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "queue_after_active" },
-        };
-      },
+      get payload() { return dispatchPayload(item, messageText(item, result)); },
+      rejection: () => declinedReason,
       onSendAttempt() {
         if ((!result && !item.sweep_status) || !bound(item, signal) ||
-            (item.sweep_status && !eligibleLane(threads.get(item.source))) || !withRoles(environment, roles =>
-          destination(roles, item.project, item.source) === item.coordinator && store.claim(item, item))) {
+            (item.sweep_status && !laneOk(item)) || !withRoles(environment, roles =>
+          route(roles, item) === item.coordinator && store.claim(item, item))) {
           count("defer.final-scope-or-claim");
           throw new Error("Completion is no longer eligible for a send.");
         }
+        countSend(item);
       },
-    }], signal);
-    if (confirmationSequence(receipt) !== null && store.resolve(item, "accepted")) count("dispatch-recorded");
-    else count("defer.dispatch-receipt");
+    }], signal)).at(-1);
+    confirmed(item, receipt, "delivered");
+  }
+
+  function approvalRequest(event, settleWhenGone) {
+    return {
+      ...projection(event.source),
+      validate(view) {
+        if (!eventSources?.wasDecided || !currentApprovals(view, event, event.request).some(candidate => candidate.key === event.key)) {
+          // Fail closed when the exact card is missing, no longer pending, or outside the projection window.
+          if (settleWhenGone) throw new Settled("missed:superseded");
+          throw new Error("Approval is no longer observable as undecided.");
+        }
+      },
+    };
   }
 
   async function examineEvent(item, signal) {
     const event = JSON.parse(item.event);
     if (!eventBound(event, item.coordinator, signal) ||
         eventDestination(readRoles(environment), event) !== item.coordinator) return count("defer.event-scope");
-    const requests = [{
-      ...projection(item.coordinator),
-      validate(view) {
-        if (!active(view?.thread) || view.thread.id !== item.coordinator || view.thread.projectId !== item.project)
-          throw new Error("Event recipient changed.");
-      },
-    }];
-    if (event.kind === "approval") requests.push({
-      ...projection(event.source),
-      validate(view) {
-        if (!eventSources?.wasDecided || !currentApprovals(view, event, event.request).some(candidate => candidate.key === event.key)) {
-          // Fail closed when the exact card is missing, no longer pending, or outside the projection window.
-          throw new Error("Approval is no longer observable as undecided.");
-        }
-      },
-    });
+    // Re-read verdicts and exact-head checks right before delivery. A row never sent is
+    // superseded here and can requalify later (readyOpen).
+    if (event.kind === "ready" && !(await readyStill(event, signal))) throw new Settled("missed:superseded");
+    const requests = [recipientRequest(item)];
+    if (event.kind === "approval") requests.push(approvalRequest(event, false));
     requests.push({
       tag: "orchestration.dispatchCommand",
-      payload: {
-        type: "message.dispatch", commandId: item.command_id, messageId: item.command_id,
-        threadId: item.coordinator, text: messageText(item),
-        attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "queue_after_active" },
-      },
+      payload: dispatchPayload(item, messageText(item)),
+      rejection: () => declinedReason,
       onSendAttempt() {
+        if (event.kind === "ready" && superseded(event)) throw new Settled("missed:superseded");
         if (!eventBound(event, item.coordinator, signal) ||
             !withRoles(environment, roles => eventDestination(roles, event) === item.coordinator &&
               (event.kind !== "approval" || !eventSources.wasDecided(environment, event.project, event.source, event.request)) &&
               store.claim(item, item))) throw new Error("Event scope or claim changed.");
+        countSend(item);
       },
     });
     const receipt = (await exchange(environment, requests, signal)).at(-1);
-    if (confirmationSequence(receipt) !== null && store.resolve(item, "accepted")) count("dispatch-recorded");
-    else count("defer.dispatch-receipt");
+    confirmed(item, receipt, "delivered");
+  }
+
+  // A durable row that names why a wake can no longer reach its original recipient.
+  function scopeLoss(item) {
+    const event = item.event && JSON.parse(item.event);
+    if (!allowedProjects.has(item.project) || !active(projects.get(item.project))) return "project-out-of-scope";
+    if (event && !configured(event)) return "source-unconfigured";
+    const inScope = thread => active(threads.get(thread)) && threads.get(thread).projectId === item.project;
+    if (![item.coordinator, event ? event.source : item.source, item.delegate_parent].filter(Boolean).every(inScope))
+      return "scope-changed";
+    if (route(readRoles(environment), item) !== item.coordinator) return "recipient-changed";
+    return null;
+  }
+
+  // Resend an unconfirmed claim with its original command ID, message ID and text,
+  // on a backoff schedule, until it is confirmed, found, or its scope is gone.
+  async function redeliver(item, signal) {
+    const current = Date.now();
+    const delay = Math.min(redeliveryBaseMs * 2 ** Math.min(item.readback_attempts, 16), redeliveryMaxMs);
+    if (!reserveRedelivery.run(current + delay, item.command_id, current).changes) return;
+    if (signal.aborted || lastSequence === null) return count("defer.redelivery-baseline");
+    const lost = scopeLoss(item);
+    if (lost) return settle(item, "missed:" + lost);
+    const event = item.event && JSON.parse(item.event);
+    const result = getResult.get(item.command_id)?.result_message;
+    if (!event && !item.sweep_status && !result) return settle(item, "missed:result-unavailable");
+    if (event?.kind === "ready" && !(await readyStill(event, signal))) return settle(item, "missed:superseded");
+    const text = messageText(item, result);
+    const requests = [recipientRequest(item, text), ...parentRequests(item)];
+    if (event?.kind === "approval") requests.push(approvalRequest(event, true));
+    requests.push({
+      tag: "orchestration.dispatchCommand",
+      payload: dispatchPayload(item, text),
+      rejection: () => declinedReason,
+      onSendAttempt() {
+        if (signal.aborted || lastSequence === null || scopeLoss(item))
+          throw new Error("Completion redelivery scope changed.");
+        if (event && superseded(event)) throw new Settled("missed:superseded");
+        if (!withRoles(environment, roles => route(roles, item) === item.coordinator))
+          throw new Error("Completion redelivery recipient changed.");
+        countSend(item);
+        count("redelivery-sent");
+      },
+    });
+    const receipt = (await exchange(environment, requests, signal)).at(-1);
+    confirmed(item, receipt, "redelivered");
   }
 
   async function readBack(item, signal) {
@@ -612,8 +1050,19 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     const [message, extra] = byId(view?.messages, item.command_id);
     if (scoped() && active(view?.thread) && view.thread.id === item.coordinator && view.thread.projectId === item.project &&
         message && !extra && message.threadId === item.coordinator && message.role === "user" &&
-        message.text === messageText(item, result) && store.resolve(item, "accepted")) count("read-back");
-    else count("defer.read-back");
+        message.text === messageText(item, result) && store.resolve(item, "accepted")) {
+      count("read-back");
+      record(item, "read-back");
+    } else count("defer.read-back");
+  }
+
+  function unconfirmed(item) {
+    let row;
+    try { row = candidateStatus.get(item.command_id); } catch { return; }
+    if (row?.status !== "uncertain") return;
+    count("retry-scheduled");
+    log("Completion wake delivery " + JSON.stringify({ outcome: "retry-scheduled", kind: wakeKind(item),
+      wake: item.command_id.slice("command:completion-candidate:".length, "command:completion-candidate:".length + 12) }));
   }
 
   async function drain() {
@@ -637,14 +1086,17 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       for (const item of ordered) {
         if (signal.aborted) break;
         try {
-          if (item.status === "uncertain") await readBack(item, signal);
+          if (item.status === "uncertain") await (item.redeliver ? redeliver(item, signal) : readBack(item, signal));
           else if (item.event) await examineEvent(item, signal);
           else await examine(item, signal);
         }
-        catch {
-          if (!signal.aborted) {
+        catch (error) {
+          if (error instanceof Settled) settle(item, error.outcome);
+          else if (error?.message === declinedReason) settle(item, "missed:declined");
+          else if (!signal.aborted) {
             count("defer.exchange");
             log("Completion wake result unavailable or dispatch unconfirmed.");
+            unconfirmed(item);
           }
         }
       }
@@ -670,8 +1122,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       reset();
       if (staged.size) log("Completion wake stopped with uncommitted observations.");
       staged.clear();
+      obscured.clear();
     },
-    async idle() { await Promise.all([sweepFlight, eventFlight]); await flight; },
+    async idle() { await Promise.all([sweepFlight, eventFlight, obscuredFlight]); await flight; },
     sweep() {
       if (lastSequence === null) return Promise.resolve();
       const runSweep = sweepFlight ??= sweepRuns(controller.signal).finally(() => { sweepFlight = null; });
@@ -687,7 +1140,11 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       log("Completion wake counters " + JSON.stringify(counts));
     },
     checkReadbacks() {
-      if (lastSequence !== null) queue.add(readbacks);
+      if (lastSequence !== null) {
+        queue.add(readbacks);
+        stageDelegates();
+        void scanObscured()?.catch(() => count("defer.obscured-read"));
+      }
       return drainQueued();
     },
     recheck() {
@@ -708,6 +1165,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
             threads.set(thread.id, thread);
             if (thread.status === "running") running.add(thread.id);
           }
+          // A run that ended while the watcher was disconnected is staged from the baseline.
+          for (const thread of threads.values()) stageShellTerminal(thread);
           queue.add(null);
         } else if (lastSequence !== null && sequence(item.sequence) && item.sequence >= lastSequence) {
           lastSequence = item.sequence;
@@ -729,6 +1188,11 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           }
           const sameRun = previous?.latestRunId === thread.latestRunId && previous?.projectId === thread.projectId;
           const observedRunning = sameRun && running.has(thread.id);
+          // A follow-up run replaced a run seen running before its end appeared. The shell
+          // will never show that end, so the 15 s scan reads this lane until it does.
+          if (previous && !sameRun && running.has(thread.id) && id(previous.latestRunId) &&
+              previous.projectId === thread.projectId && allowedProjects.has(thread.projectId) && linkPart(thread.id))
+            obscured.set(thread.id, previous.latestRunId);
           threads.set(thread.id, thread);
           // T3 can mark a run waiting while it releases background work just
           // before completion. Keep only this run's observed running state.
@@ -738,8 +1202,12 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           if (thread.status === "completed" && !(sameRun && previous.status === "completed")) {
             count("completed-updates");
             if (observedRunning) stageCompletion(thread);
-            else count("drop.no-running-observation");
-          }
+            else {
+              // Coalescing hid the running state; the shell still names the ended run.
+              count("drop.no-running-observation");
+              stageShellTerminal(thread);
+            }
+          } else if (thread.status === "failed" && !(sameRun && previous.status === "failed")) stageShellTerminal(thread);
           if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
         }
       }
@@ -760,7 +1228,7 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
     const checkOutbox = promise => {
       void promise.catch(() => log("Completion wake could not read its outbox."));
     };
-    const receiptCheck = setInterval(() => checkOutbox(wake.checkReadbacks()), initialReadbackMs);
+    const receiptCheck = setInterval(() => checkOutbox(wake.checkReadbacks()), redeliveryCheckMs);
     try {
       await subscribe(items => {
         if (abort.aborted) return;
