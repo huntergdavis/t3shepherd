@@ -16,7 +16,7 @@ import { classifyDashboardRequest, dashboardTimezone, DASHBOARD_CSP } from "../l
 import { DEFAULT_UPSTREAM_PORT, loadDashboardArtifact, readDashboardCredential, startDashboardSidecar } from "../lib/gomodel-dashboard-sidecar.mjs";
 import { GOMODEL_RELEASE } from "../lib/gomodel-release.mjs";
 import { projectAggregate } from "../lib/gomodel-dashboard-projection.mjs";
-import { syntheticUsage } from "./fixtures/gomodel-dashboard-upstream.mjs";
+import { PERIOD_LABELS, syntheticUsage } from "./fixtures/gomodel-dashboard-upstream.mjs";
 
 
 const key = "sk_gom_SYNTHETIC_DASHBOARD_BEARER_403_do_not_leak";
@@ -41,8 +41,7 @@ const malformedTargets = [
   "/admin/usage/summary?days=7&auth_key_id=k1", "/admin/usage/summary?session_id=s", "/admin/usage/summary?days=0",
   "/admin/usage/summary?days=7&days=8", "/admin/usage/summary?start_date=2026-12-01", "/admin/usage/summary?days=%zz",
   "/admin/usage/summary?interval=hourly", "/admin/usage/summary?limit=500", "/admin/usage/summary?search=x",
-  "/admin/access?x=1", "/admin/usage/summary?model=" + "m".repeat(300),
-  "/admin/usage/summary?" + Array.from({ length: 33 }, (_, i) => "model=m" + i).join("&"),
+  "/admin/access?x=1", "/admin/usage/summary?model=" + "m".repeat(5000),
   "/admin/static/../manifest.json", "/admin/static/assets/app.js?v=1", "/admin/usage/summary#x",
 ];
 
@@ -53,6 +52,9 @@ test("allowlist accepts only the aggregate reads, shell, assets and local projec
     "/admin/usage/endpoints", "/admin/cache/overview"])
     assert.equal(classifyDashboardRequest("HEAD", path + "?start_date=2026-12-01&end_date=2026-12-08&interval=daily").kind, "upstream");
   assert.equal(classifyDashboardRequest("GET", "/admin/dashboard/usage/costs").kind, "shell");
+  // Filters have no per-value length or count cap; only the query byte bound applies.
+  assert.equal(classifyDashboardRequest("GET", "/admin/usage/models?model=" + "m".repeat(1000)).kind, "upstream");
+  assert.equal(classifyDashboardRequest("GET", "/admin/usage/models?" + Array.from({ length: 100 }, (_, i) => "label=l" + i).join("&")).kind, "upstream");
   assert.equal(classifyDashboardRequest("GET", "/admin/dashboard/usage?days=7").kind, "shell");
   assert.equal(classifyDashboardRequest("GET", "/admin/static/assets/index-DVYbMKF-.js").kind, "asset");
   assert.equal(classifyDashboardRequest("GET", "/admin/access").kind, "local");
@@ -161,7 +163,7 @@ async function fixture(t, { credential = key, pinOverride } = {}) {
     if (state.mode === "html") { res.writeHead(200, { "Content-Type": "text/html" }); return res.end("<p>" + key + "</p>"); }
     if (state.mode === "error") return json(res, { error: "upstream failure " + key }, 500);
     const path = req.url.split("?")[0];
-    const body = state.answer ? state.answer(path, req) : syntheticUsage(path);
+    const body = state.answer ? state.answer(path, req) : syntheticUsage(path, req.url.split("?")[1]);
     if (body === undefined) return json(res, { error: "not in fixture" }, 404);
     return json(res, body, 200, { "Set-Cookie": "gomodel_version_check=1", "X-Upstream-Only": "1" });
   });
@@ -438,21 +440,26 @@ test("aggregate answers are projected to declared fields; credential-bearing or 
   assert.deepEqual(JSON.parse(extra.body), syntheticUsage("/admin/usage/summary"));
   noLeak(extra);
   f.state.answer = (path) => path === "/admin/usage/models"
-    ? [...syntheticUsage(path), { model: "x", provider: "p", input_tokens: 1, secret: key }] : syntheticUsage(path);
+    ? [...syntheticUsage(path), { ...syntheticUsage(path)[0], model: "x", secret: key }] : syntheticUsage(path);
   const rows = await f.get("/desk/gomodel/admin/usage/models?days=7");
   assert.equal(rows.status, 200);
   assert.ok(!rows.body.includes("secret") && !rows.body.includes(key));
   // A declared field that carries the credential, a wrong type or a wrong shape: unavailable, never zero.
   for (const [path, answer] of [
-    ["/admin/usage/models", () => [{ model: key, provider: "p", input_tokens: 1 }]],
-    ["/admin/usage/user-paths", () => [{ user_path: "/x/" + key }]],
+    ["/admin/usage/models", () => [{ ...syntheticUsage("/admin/usage/models")[0], model: key }]],
+    ["/admin/usage/user-paths", () => [{ ...syntheticUsage("/admin/usage/user-paths")[0], user_path: "/x/" + key }]],
+    ["/admin/usage/models", () => [{ ...syntheticUsage("/admin/usage/models")[0], provider_name: key }]],
     ["/admin/usage/summary", () => ({ ...syntheticUsage("/admin/usage/summary"), total_cost: "4.80" })],
     ["/admin/usage/summary", () => ({ ...syntheticUsage("/admin/usage/summary"), total_requests: -1 })],
     ["/admin/usage/summary", () => [syntheticUsage("/admin/usage/summary")]],
     ["/admin/usage/daily", () => ({ entries: syntheticUsage("/admin/usage/daily") })],
     ["/admin/usage/daily", () => [{ ...syntheticUsage("/admin/usage/daily")[0], date: "yesterday" }]],
     ["/admin/cache/overview", () => ({ summary: { total_hits: "0" }, daily: [] })],
-    ["/admin/usage/labels", () => [{ label: "a\u0000b" }]],
+    ["/admin/usage/labels", () => [{ ...syntheticUsage("/admin/usage/labels")[0], label: "a\u0000b" }]],
+    // A missing required field must not render as zero.
+    ["/admin/usage/summary", () => { const { total_cost, ...rest } = syntheticUsage("/admin/usage/summary"); return rest; }],
+    ["/admin/usage/daily", () => syntheticUsage("/admin/usage/daily").map(({ requests, ...row }) => row)],
+    ["/admin/cache/overview", () => ({ daily: [] })],
   ]) {
     f.state.answer = (requested) => requested === path ? answer() : syntheticUsage(requested);
     const result = await f.get("/desk/gomodel" + path + "?days=7");
@@ -492,5 +499,49 @@ test("production sidecar uses the fixed gateway port and refuses an artifact fro
     const text = JSON.stringify({ ...original, ...change });
     await writeFile(manifestPath, text);
     assert.throws(() => loadDashboardArtifact(art.root, sha256(text)), /not built from/);
+  }
+});
+
+test("projection: required, nullable and optional fields, native period labels, no row or text caps", () => {
+  const summary = syntheticUsage("/admin/usage/summary");
+  for (const name of Object.keys(summary)) {
+    const { [name]: _, ...missing } = summary;
+    assert.equal(projectAggregate("/admin/usage/summary", missing), undefined, "required " + name);
+  }
+  assert.deepEqual(projectAggregate("/admin/usage/summary", { ...summary, total_cost: null }), { ...summary, total_cost: null },
+    "nullable costs stay null, never zero");
+  assert.equal(projectAggregate("/admin/usage/summary", { ...summary, total_requests: null }), undefined, "counts are not nullable");
+  const [model] = syntheticUsage("/admin/usage/models");
+  const { provider_name, ...noProviderName } = model;
+  assert.deepEqual(projectAggregate("/admin/usage/models", [noProviderName]), [noProviderName], "optional field may be absent");
+  const { billed_cost, ...noBilled } = model;
+  assert.equal(projectAggregate("/admin/usage/models", [noBilled]), undefined, "nullable fields must still be present");
+  assert.deepEqual(projectAggregate("/admin/usage/models", [{ ...model, cached_input_tokens: 5 }]), [{ ...model, cached_input_tokens: 5 }]);
+  const [day] = syntheticUsage("/admin/usage/daily");
+  for (const date of ["2026-12-08", "2026-W49", "2026-W01", "2026-W53", "2026-12", "2026"])
+    assert.ok(projectAggregate("/admin/usage/daily", [{ ...day, date }]), date);
+  for (const date of ["2026-13", "2026-W54", "2026-W00", "2026-12-32", "26", "2026-12-08T00:00", "W49", ""])
+    assert.equal(projectAggregate("/admin/usage/daily", [{ ...day, date }]), undefined, date);
+  const cacheDay = { date: "2026-W49", hits: 1, exact_hits: 1, semantic_hits: 0, input_tokens: 2, output_tokens: 3, total_tokens: 5, saved_cost: null };
+  const cache = syntheticUsage("/admin/cache/overview");
+  assert.deepEqual(projectAggregate("/admin/cache/overview", { ...cache, daily: [cacheDay, { ...cacheDay, date: "2026-12" }, { ...cacheDay, date: "2026" }] }).daily.length, 3);
+  assert.equal(projectAggregate("/admin/cache/overview", { ...cache, daily: [{ ...cacheDay, date: "2026-1" }] }), undefined);
+  // No row-count or string-length cap: only the transport byte bound applies.
+  const many = Array.from({ length: 25_000 }, (_, i) => ({ ...day, date: "2026-12-0" + (1 + i % 9) }));
+  assert.equal(projectAggregate("/admin/usage/daily", many).length, 25_000);
+  const longName = "m".repeat(5_000);
+  assert.equal(projectAggregate("/admin/usage/models", [{ ...model, model: longName }])[0].model, longName);
+});
+
+test("daily, weekly, monthly and yearly series cross the relay with their native period labels, usage and cache alike", async t => {
+  const f = await fixture(t);
+  for (const [interval, labels] of Object.entries(PERIOD_LABELS)) {
+    for (const path of ["/admin/usage/daily", "/admin/cache/overview"]) {
+      const result = await f.get("/desk/gomodel" + path + "?days=365&interval=" + interval);
+      assert.equal(result.status, 200, path + " " + interval);
+      const body = JSON.parse(result.body);
+      assert.deepEqual((path === "/admin/cache/overview" ? body.daily : body).map(row => row.date), labels, path + " " + interval);
+      assert.deepEqual(body, syntheticUsage(path, "interval=" + interval));
+    }
   }
 });

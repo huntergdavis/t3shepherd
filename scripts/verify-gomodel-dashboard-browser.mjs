@@ -43,7 +43,7 @@ const upstream = http.createServer((req, res) => {
   upstreamRequests.push({ method: req.method, url: req.url, headers: { ...req.headers } });
   const [path, query = ""] = req.url.split("?");
   if (failRead?.(path, query)) return json(res, { error: "synthetic partial failure" }, 503);
-  const body = syntheticUsage(path);
+  const body = syntheticUsage(path, query);
   if (body === undefined) return json(res, { error: "not in fixture" }, 404);
   json(res, body);
 });
@@ -125,6 +125,21 @@ try {
     check(!(await frame.locator(".sidebar, nav.sidebar, aside").count()) && (await frame.locator("nav.embed-nav button").count()) === 2,
       storage + ": admin sidebar absent; embed nav offers Overview and Usage only");
     check(!/Session ID/.test(frameText), storage + ": no session-identifier filter");
+    // Native weekly, monthly and yearly period labels reach the frame intact, usage and cache.
+    const periods = await page.frames().find((f) => f.url().includes("/desk/gomodel/"))?.evaluate(async () => {
+      const out = {};
+      for (const interval of ["daily", "weekly", "monthly", "yearly"])
+        for (const path of ["/desk/gomodel/admin/usage/daily", "/desk/gomodel/admin/cache/overview"]) {
+          const response = await fetch(path + "?days=365&interval=" + interval);
+          const body = response.ok ? await response.json() : null;
+          out[interval + " " + path.split("/").slice(-2).join("/")] = response.status === 200
+            ? (Array.isArray(body) ? body : body.daily).map((row) => row.date).join(",") : "HTTP " + response.status;
+        }
+      return out;
+    });
+    check(periods && Object.values(periods).every((labels) => /^\d{4}/.test(labels)) &&
+      periods["weekly usage/daily"].includes("-W") && periods["monthly cache/overview"] === "2026-11,2026-12" &&
+      periods["yearly usage/daily"] === "2025,2026", storage + ": native period labels: " + JSON.stringify(periods));
     // Navigate inside the embed to Overview and back.
     await frame.getByRole("button", { name: "Usage Overview" }).click();
     await frame.getByRole("heading", { name: "Usage Overview" }).waitFor({ timeout: 15000 });
