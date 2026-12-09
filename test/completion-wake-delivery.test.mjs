@@ -33,7 +33,7 @@ const iso = ms => new Date(ms).toISOString();
 function fakeT3() {
   const views = new Map();
   const receipts = new Map();
-  const sends = [];
+  const sends = [], commits = [];
   const control = { mode: () => "ok" };
   let sequence = 1000;
   const view = (id, overrides = {}) => views.set(id, {
@@ -70,11 +70,17 @@ function fakeT3() {
       await null;
       signal.throwIfAborted();
       let reply;
-      if (request.tag === "orchestration.getThreadProjection") reply = structuredClone(views.get(request.payload.threadId));
-      else {
+      if (request.tag === "orchestration.getThreadProjection") {
+        await control.delay?.(request);
+        signal.throwIfAborted();
+        reply = structuredClone(views.get(request.payload.threadId));
+      } else {
         assert.equal(request.tag, "orchestration.dispatchCommand");
         request.onSendAttempt?.();
+        await control.delay?.(request);
+        signal.throwIfAborted();
         reply = dispatch(request);
+        commits.push({ at: Date.now(), commandId: request.payload.commandId });
       }
       request.validate?.(reply);
       values.push(reply);
@@ -82,7 +88,7 @@ function fakeT3() {
     return values;
   }
   const delivered = id => views.get(coordinator).messages.filter(message => message.id === id);
-  return { views, view, receipts, sends, control, exchange, delivered };
+  return { views, view, receipts, sends, commits, control, exchange, delivered };
 }
 
 function setup(t, { db = new DatabaseSync(":memory:"), eventSources, bindings = roles(), t3 = fakeT3() } = {}) {
@@ -344,7 +350,7 @@ test("upgrading an outbox keeps the trigger name and leaves exhausted legacy row
   assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%schedule%'").get().n, 1);
 });
 
-function delegateFixture(t, { parent = coordinator, nativeReport = false, finishedAgo = 61_000, id = delegate } = {}) {
+function delegateFixture(t, { parent = coordinator, nativeReport = false, finishedAgo = 31_000, id = delegate } = {}) {
   const f = setup(t);
   t.after(() => f.db.close());
   let clock = Date.now();
@@ -363,17 +369,18 @@ function delegateFixture(t, { parent = coordinator, nativeReport = false, finish
     createdAt: iso(completed + 8_000), text: "Delegated task finished.",
     delegatedCompletion: { parentRunId: "parent-run", generation: 1, taskIds: [delegateNode] } });
   const threads = [shellThread(coordinator, "idle"), shellThread(writer, "idle", { latestRunId: null }),
-    shellThread(id, "completed", { lineage, forkedFrom, latestRunId: run, latestRunCompletedAt: iso(completed) })];
+    shellThread(id, "completed", { lineage, forkedFrom, latestRunId: run, latestRunRequestedAt: iso(requested), latestRunCompletedAt: iso(completed) })];
   return { ...f, wake, run, threads, advance: ms => { clock += ms; }, time: () => clock };
 }
 
 test("a delegate run of the Coordinator wakes it after the grace period when T3's own report is missing", async t => {
-  const f = delegateFixture(t, { finishedAgo: 30_000 });
+  const f = delegateFixture(t, { finishedAgo: 20_000 });
   await f.wake.ingest(snapshot(f.threads));
-  await f.wake.sweep(); await f.wake.idle();
-  assert.equal(f.t3.sends.length, 0, "within the grace period the child is not read");
-  f.advance(31_000);
-  await f.wake.sweep(); await f.wake.idle();
+  await f.wake.checkReadbacks(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0, "within the grace period the child is not staged");
+  assert.deepEqual(f.rows(), []);
+  f.advance(10_001);
+  await f.wake.checkReadbacks(); await f.wake.idle();
   assert.equal(f.t3.sends.length, 1);
   const [sent] = f.t3.sends;
   assert.equal(sent.threadId, coordinator);
@@ -439,13 +446,21 @@ function readiness(t, directory) {
   const dbPath = join(directory, "merge.db");
   const broker = createMergeBroker({ dbPath });
   t.after(() => broker.close());
-  const github = { head: headA, status: "in_progress", conclusion: null };
+  // Exact-head check runs and commit statuses, as the broker reads them.
+  const github = { head: headA, status: "in_progress", conclusion: null, statuses: [], reads: 0 };
   const eventSources = {
     repos: [{ project, repo }], units: [],
     readers: {
       async github(endpoint) {
         if (endpoint.includes("/pulls?")) return [{ number: 2165, state: "open", head: { sha: github.head } }];
-        return { total_count: 1, check_suites: [{ head_sha: github.head, status: github.status, conclusion: github.conclusion }] };
+        if (endpoint.includes("/check-suites?"))
+          return { total_count: 1, check_suites: [{ head_sha: github.head, status: github.status, conclusion: github.conclusion }] };
+        assert.ok(endpoint.includes(`/commits/${github.head}/`), endpoint);
+        github.reads++;
+        if (endpoint.includes("/check-runs?filter=latest&"))
+          return { total_count: 1, check_runs: [{ name: "test", status: github.status, conclusion: github.conclusion }] };
+        assert.match(endpoint, /\/status\?/);
+        return { state: "success", total_count: github.statuses.length, statuses: github.statuses };
       },
     },
     readiness: mergeReadiness(dbPath),
@@ -613,4 +628,266 @@ test("a per-request window lets the final send confirm after slow projection rea
   pending.length = 0;
   const values = await run({ requestTimeoutMs: 15_000 });
   assert.deepEqual(values.at(-1), { sequence: 7 });
+});
+
+// Bounded timing proof for delegate wakes (#405 review B). Every RPC takes 14.9 s, just
+// inside its 15 s window, the delegate's grace ends 1 ms after a scan tick, and the
+// first send is lost. The successful send must still commit within three minutes.
+for (const parentRole of ["Coordinator", "Writer"]) {
+  test(`delegate wake worst case with a ${parentRole} parent commits within three minutes`, async t => {
+    t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.now() });
+    const boot = Date.now();
+    const f = setup(t);
+    t.after(() => f.db.close());
+    const parent = parentRole === "Coordinator" ? coordinator : writer;
+    if (parent === writer) f.t3.view(writer);
+    const run = `run:thread:${encodeURIComponent(delegate)}:ordinal:1`;
+    const lineage = { relationshipToParent: "subagent", parentThreadId: parent, rootThreadId: coordinator };
+    const forkedFrom = { type: "node", nodeId: delegateNode };
+    let completed;
+    const child = status => shellThread(delegate, status, { lineage, forkedFrom, latestRunId: run,
+      latestRunRequestedAt: iso(boot), ...(status === "completed" ? { latestRunCompletedAt: iso(completed) } : {}) });
+    f.t3.view(delegate, { thread: { id: delegate, projectId: project, lineage, forkedFrom } });
+    f.t3.control.delay = () => new Promise(resolve => setTimeout(resolve, 14_900));
+    f.t3.control.mode = (_payload, n) => n === 1 ? "drop" : "ok";
+    const wake = f.make(), stop = new AbortController();
+    // Record the 15 s scan ticks so the run can end in their worst phase.
+    const ticks = [], scan = wake.checkReadbacks;
+    wake.checkReadbacks = () => { ticks.push(Date.now()); return scan(); };
+    let receive;
+    const task = followCompletionShell({ wake, signal: stop.signal, log: () => {},
+      subscribe(onItems, signal) {
+        receive = onItems;
+        onItems(snapshot([child("running"), shellThread(coordinator, "idle"), shellThread(writer, "idle", { latestRunId: null })]));
+        return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      },
+    });
+    const flush = async () => { for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve)); };
+    try {
+      await flush();
+      while (!ticks.length) { t.mock.timers.tick(100); await flush(); }
+      // The run ends one 100 ms step after a tick, so its 30 s grace ends just after a
+      // later tick and staging waits a further 15 s. All delays are 100 ms multiples.
+      t.mock.timers.tick(100);
+      await flush();
+      completed = Date.now();
+      receive(update(child("completed"), 2));
+      await flush();
+      while (!f.t3.commits.length && Date.now() - completed <= threeMinutes) {
+        t.mock.timers.tick(100);
+        await flush();
+      }
+      assert.equal(f.t3.sends.length, 2, "one lost send and one redelivery");
+      assert.deepEqual(f.t3.sends[1], f.t3.sends[0]);
+      assert.equal(f.t3.commits.length, 1);
+      const elapsed = f.t3.commits[0].at - completed;
+      t.diagnostic(`committed ${elapsed} ms after the run ended`);
+      assert.ok(elapsed <= threeMinutes, `committed ${elapsed} ms after the delegate run ended`);
+      // Staged 44,900 ms after the run ended. Coordinator parent: one 14.9 s read, a lost
+      // send, redelivery due 20 s after the claim and taken at the next 15 s tick, one read
+      // and the resend: 119,700 ms. A Writer parent adds one 14.9 s read per attempt: 149,600 ms.
+      assert.equal(elapsed, parent === coordinator ? 119_700 : 149_600);
+    } finally {
+      stop.abort();
+      t.mock.timers.tick(30_000);
+      await flush();
+      await task;
+    }
+  });
+}
+
+test("same-head CI reruns are read live: failure then success wakes, success then failure does not", async t => {
+  for (const [first, latest, wakes] of [["failure", "success", 1], ["success", "failure", 0]]) {
+    const directory = mkdtempSync(join(tmpdir(), "completion-405-rerun-"));
+    const r = readiness(t, directory);
+    const f = setup(t, { eventSources: r.eventSources });
+    const wake = f.make();
+    await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+    Object.assign(r.github, { status: "completed", conclusion: first });
+    await eventSweep(wake);
+    Object.assign(r.github, { conclusion: latest });
+    await r.record(headA, 0);
+    await r.record(headA, 1);
+    for (let n = 0; n < 3; n++) await eventSweep(wake);
+    assert.equal(readyNotices(f).length, wakes, `${first} -> ${latest}`);
+    wake.stop();
+    f.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("readiness follows the broker's check semantics: pending or failing statuses and absent check runs withhold it", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-status-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  const f = setup(t, { eventSources: r.eventSources });
+  t.after(() => f.db.close());
+  const wake = f.make();
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  Object.assign(r.github, { status: "completed", conclusion: "success", statuses: [{ context: "deploy", state: "pending" }] });
+  await r.record(headA, 0);
+  await r.record(headA, 1);
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "pending commit status");
+  r.github.statuses = [{ context: "deploy", state: "error" }];
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "failing commit status");
+  Object.assign(r.github, { status: "completed", conclusion: "skipped", statuses: [] });
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0, "skipped is not success");
+  r.github.conclusion = "success";
+  r.github.statuses = [{ context: "deploy", state: "success" }];
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 1);
+});
+
+test("a ready notice superseded before any send requalifies with current verdict IDs", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-revive-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  const real = r.eventSources.readiness;
+  let withdrawn = false, calls = 0;
+  // Verdicts qualify at offer time, then read as not eligible right before the send.
+  r.eventSources.readiness = (...args) => (withdrawn && ++calls === 2 ? null : real(...args));
+  const f = setup(t, { eventSources: r.eventSources });
+  t.after(() => f.db.close());
+  const wake = f.make();
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  Object.assign(r.github, { status: "completed", conclusion: "success" });
+  await r.record(headA, 0);
+  await r.record(headA, 1);
+  withdrawn = true;
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 0);
+  assert.equal(f.ledger().find(row => row.kind === "ready").outcome, "missed:superseded");
+  assert.equal(f.ledger().find(row => row.kind === "ready").sends, 0);
+  withdrawn = false;
+  await r.record(headA, 0);
+  await eventSweep(wake);
+  const notices = readyNotices(f);
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes("Recorded PASS verdict IDs 2, 3"), "a never-sent row carries the current IDs");
+  assert.ok(f.deliveries().some(entry => entry.outcome === "revived" && entry.sends === 0));
+});
+
+test("a ready notice superseded after a possibly committed send requalifies with its exact command and text", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-revive-sent-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  const f = setup(t, { eventSources: r.eventSources });
+  t.after(() => f.db.close());
+  const wake = f.make();
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  Object.assign(r.github, { status: "completed", conclusion: "success" });
+  await r.record(headA, 0);
+  await r.record(headA, 1);
+  // The send commits in T3 but its confirmation is lost; the message is not yet visible.
+  f.t3.control.mode = payload => /^CI is green/.test(payload.text) ? "lose" : "ok";
+  await eventSweep(wake);
+  const [first] = readyNotices(f);
+  const committed = f.t3.views.get(coordinator).messages.filter(m => m.id === first.messageId);
+  f.t3.views.get(coordinator).messages = f.t3.views.get(coordinator).messages.filter(m => m.id !== first.messageId);
+  // A blocking HOLD now supersedes the uncertain row at its redelivery.
+  await r.record(headA, 1, "HOLD", ["BLOCKER: regression"]);
+  clock = dueAt(f);
+  await wake.checkReadbacks();
+  assert.equal(f.ledger().find(row => row.kind === "ready").outcome, "missed:superseded");
+  f.t3.control.mode = () => "ok";
+  await r.record(headA, 1, "PASS");
+  await eventSweep(wake);
+  const notices = readyNotices(f);
+  assert.equal(notices.length, 2);
+  assert.deepEqual(notices[1], notices[0], "same command, message ID and text as the possibly committed send");
+  assert.equal(f.t3.receipts.size, 2, "the CI notice and one ready receipt; the resend replayed");
+  f.t3.views.get(coordinator).messages.push(...committed);
+  assert.equal(f.t3.delivered(first.messageId).length, 1);
+  assert.equal(f.rows().find(row => row.source === "event:ready").status, "accepted");
+});
+
+test("broker evidence with more than fifty PASS verdict IDs still wakes the Coordinator", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "completion-405-many-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const r = readiness(t, directory);
+  r.eventSources.readiness = () => Array.from({ length: 51 }, (_, index) => index + 1);
+  const f = setup(t, { eventSources: r.eventSources });
+  t.after(() => f.db.close());
+  const wake = f.make();
+  await wake.ingest(snapshot([shellThread(coordinator, "idle")]));
+  Object.assign(r.github, { status: "completed", conclusion: "success" });
+  await eventSweep(wake);
+  assert.equal(readyNotices(f).length, 1);
+  assert.ok(readyNotices(f)[0].text.endsWith("Recorded PASS verdict IDs " + Array.from({ length: 51 }, (_, i) => i + 1).join(", ")));
+});
+
+// Review A (#411, verdict 936): when the parent already read the result in-run, T3 marks
+// the task acknowledged and sends no report message. That must suppress the fallback too.
+for (const state of ["acknowledged", "delivered", "disposed", "pending", "claimed"]) {
+  test(`a delegate whose parent task record is ${state} ${["pending", "claimed"].includes(state) ? "still wakes" : "produces no wake"}`, async t => {
+    const f = delegateFixture(t);
+    f.t3.views.get(coordinator).subagents = [{ id: delegateNode, threadId: coordinator, childThreadId: delegate,
+      origin: "app_owned", status: "completed", completionDelivery: { state, observedByRunId: "run:parent:1" } }];
+    await f.wake.ingest(snapshot(f.threads));
+    await f.wake.checkReadbacks(); await f.wake.idle();
+    const suppressed = !["pending", "claimed"].includes(state);
+    assert.equal(f.t3.sends.length, suppressed ? 0 : 1);
+    assert.equal(f.deliveries().at(-1).outcome, suppressed ? "native-delivered" : "delivered");
+  });
+}
+
+test("a task record for another delegate or another parent does not suppress the wake", async t => {
+  const f = delegateFixture(t, { parent: writer });
+  f.t3.views.get(writer).subagents = [
+    { id: delegateNode + "-other", threadId: writer, completionDelivery: { state: "acknowledged" } },
+    { id: delegateNode, threadId: coordinator, completionDelivery: { state: "acknowledged" } },
+    { id: delegateNode, threadId: writer, childThreadId: "thread:delegated-task:other", completionDelivery: { state: "delivered" } },
+  ];
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.checkReadbacks(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 1);
+});
+
+test("live Writer completion worst case with 14.9 s RPCs and a lost send commits within 95 s", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout", "Date"], now: Date.now() });
+  const f = setup(t);
+  t.after(() => f.db.close());
+  const run = `run:thread:${writer}:ordinal:716`;
+  const lane = f.t3.view(writer, { runs: [runOf(writer, run, "running", Date.now())] });
+  f.t3.control.delay = () => new Promise(resolve => setTimeout(resolve, 14_900));
+  f.t3.control.mode = (_payload, n) => n === 1 ? "drop" : "ok";
+  const wake = f.make(), stop = new AbortController();
+  const ticks = [], scan = wake.checkReadbacks;
+  wake.checkReadbacks = () => { ticks.push(Date.now()); return scan(); };
+  let receive;
+  const task = followCompletionShell({ wake, signal: stop.signal, log: () => {},
+    subscribe(onItems, signal) {
+      receive = onItems;
+      onItems(snapshot([shellThread(writer, "running", { latestRunId: run }), shellThread(coordinator, "idle")]));
+      return new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  });
+  const flush = async () => { for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve)); };
+  try {
+    await flush();
+    while (!ticks.length) { t.mock.timers.tick(100); await flush(); }
+    t.mock.timers.tick(100);
+    await flush();
+    const completed = Date.now();
+    lane.runs = [runOf(writer, run, "completed", completed - 60_000, completed)];
+    lane.messages = [resultMessage(writer, run, completed)];
+    receive(update(shellThread(writer, "completed", { latestRunId: run, latestRunCompletedAt: iso(completed) }), 2));
+    await flush();
+    while (!f.t3.commits.length && Date.now() - completed <= threeMinutes) { t.mock.timers.tick(100); await flush(); }
+    assert.equal(f.t3.sends.length, 2);
+    const elapsed = f.t3.commits[0].at - completed;
+    t.diagnostic(`committed ${elapsed} ms after the run ended`);
+    assert.ok(elapsed <= 95_000, `committed at ${elapsed} ms`);
+  } finally {
+    stop.abort();
+    // Let any held 14.9 s fixture RPC finish so the aborted watcher can drain.
+    t.mock.timers.tick(30_000);
+    await flush();
+    await task;
+  }
 });

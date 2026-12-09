@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { approvalKinds, validApprovalRequestId } from "./public/native-approval.js";
+import { checksGreen, classifyChecks } from "./lib/merge-broker.mjs";
 
 const exec = promisify(execFile);
 export const stuckApprovalMs = 180_000;
@@ -93,24 +94,39 @@ export function validateEventSources(config, allowedProjects) {
   return { repos: repos.map(({ project, repo }) => ({ project, repo: repo.toLowerCase() })), units };
 }
 
-const greenConclusions = conclusions => conclusions.length === 1 && conclusions[0] === "success";
-const verdictIds = passes => Array.isArray(passes) && passes.length >= 2 && passes.length <= 50 &&
+const verdictIds = passes => Array.isArray(passes) && passes.length >= 2 &&
   passes.every(id => Number.isSafeInteger(id) && id > 0);
+const pageLimit = 100;
 
-// A head is ready for broker accept when its completed CI was all success and the
-// merge broker's recorded verdicts at that exact head are eligible. Either event
-// may arrive first: the check runs on every sweep until one notice exists.
-export function readyEvents({ project, repo }, heads, { ciConclusions, readiness, needsReady, offer, signal }) {
+// Latest check runs and commit statuses at one exact head, classified exactly as the
+// merge broker's `accept` gate does. Each read is complete or throws.
+export async function exactHeadChecks(repo, head, request, signal) {
+  if (!sha.test(head)) throw new Error("Invalid head");
+  const runs = await request(`repos/${repo}/commits/${head}/check-runs?filter=latest&per_page=${pageLimit}`, signal);
+  const status = await request(`repos/${repo}/commits/${head}/status?per_page=${pageLimit}`, signal);
+  if (!Array.isArray(runs?.check_runs) || runs.total_count !== runs.check_runs.length ||
+      !Array.isArray(status?.statuses) || status.total_count !== status.statuses.length)
+    throw new Error("Incomplete check read");
+  return classifyChecks(runs.check_runs, status.statuses, status);
+}
+
+// A head is ready for broker accept when the merge broker's recorded verdicts at that
+// exact head are eligible and its current check runs and statuses pass the broker's own
+// gate. Either may change first: the check runs on every sweep until a notice is sent,
+// and CI is read live each time, so a same-head rerun counts.
+export async function readyEvents({ project, repo }, heads, { checks, readiness, needsReady, offer, signal }) {
   let unavailable = 0;
   for (const { number, head } of heads) {
     signal.throwIfAborted();
     const key = noticeKey("ready", repo, number, head);
     if (!needsReady(project, key)) continue;
-    const conclusions = ciConclusions(project, repo, number, head);
-    if (!conclusions || !greenConclusions(conclusions)) continue;
     let passes;
     try { passes = readiness(repo, number, head); } catch { unavailable++; continue; }
-    if (verdictIds(passes)) offer({ kind: "ready", project, repo, number, head, passes: [...passes].sort((a, b) => a - b), key });
+    if (!verdictIds(passes)) continue;
+    try {
+      if (!checksGreen(await checks(repo, head, signal))) continue;
+    } catch { signal.throwIfAborted(); unavailable++; continue; }
+    offer({ kind: "ready", project, repo, number, head, passes: [...passes].sort((a, b) => a - b), key });
   }
   return unavailable;
 }
@@ -147,7 +163,7 @@ export async function githubEvents({ project, repo }, { request, previousHead, s
     } catch { signal.throwIfAborted(); unavailable++; }
   }
   // After this sweep's CI offers, so a head whose verdicts were recorded first is ready at once.
-  if (ready) unavailable += readyEvents({ project, repo }, heads, { ...ready, offer, signal });
+  if (ready) unavailable += await readyEvents({ project, repo }, heads, { ...ready, offer, signal });
   return unavailable;
 }
 
@@ -214,17 +230,26 @@ const options = signal => ({ encoding: "utf8", timeout: 5000, killSignal: "SIGKI
 const githubFields = {
   pulls: "map({number, state, head: {sha: .head.sha}})",
   "check-suites": "{total_count, check_suites: [.check_suites[] | {head_sha, status, conclusion}]}",
+  "check-runs": "{total_count, check_runs: [.check_runs[] | {name, status, conclusion}]}",
+  status: "{state, total_count, statuses: [.statuses[] | {context, state}]}",
 };
+// Paginated exact-head reads print one projected page per line; merge them.
+const paginated = { "check-runs": "check_runs", status: "statuses" };
 
 export function localEventReaders({ runGitHub = exec } = {}) {
   return {
     async github(endpoint, signal) {
-      const resource = /\/(pulls|check-suites)\?/.exec(endpoint)?.[1];
+      const resource = /\/(pulls|check-suites|check-runs|status)\?/.exec(endpoint)?.[1];
       if (!resource) throw new Error("Unsupported GitHub event read");
+      const list = paginated[resource];
       const { stdout } = await runGitHub("/usr/bin/gh", [
-        "api", "--hostname", "github.com", "--method", "GET", "--jq", githubFields[resource], endpoint,
+        "api", "--hostname", "github.com", "--method", "GET", ...(list ? ["--paginate"] : []),
+        "--jq", githubFields[resource], endpoint,
       ], options(signal));
-      return JSON.parse(stdout);
+      if (!list) return JSON.parse(stdout);
+      const pages = stdout.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+      if (!pages.length || !pages.every(page => Array.isArray(page?.[list]))) throw new Error("Invalid GitHub page set");
+      return { ...pages[0], [list]: pages.flatMap(page => page[list]) };
     },
     async unitNames(prefix, signal) {
       const { stdout } = await exec("/usr/bin/systemctl", ["--user", "--no-pager", "--all", "--plain",
