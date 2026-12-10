@@ -2394,12 +2394,12 @@ function historyCard(label, samples, key) {
   line.setAttribute("stroke", "currentColor");
   line.setAttribute("stroke-width", "2");
   chart.append(line);
-  card.append(chart, tag("p", points.at(-1)[key].toFixed(1) + "% · sampled " + new Date(points.at(-1).time).toLocaleTimeString() + " · last 30 min (history since desk start)", "meta"));
+  card.append(chart, tag("p", points.at(-1)[key].toFixed(1) + "% · sampled " + formatDeskTime(points.at(-1).time) + " · last 30 min (history since desk start)", "meta"));
   return card;
 }
 function workspaceUsageLabel(usage) {
   if (!usage) return "Project size unavailable.";
-  if (Number.isFinite(usage.bytes)) return bytes(usage.bytes) + " allocated · sampled " + new Date(usage.checkedAt).toLocaleTimeString();
+  if (Number.isFinite(usage.bytes)) return bytes(usage.bytes) + " allocated · sampled " + formatDeskTime(usage.checkedAt);
   return usage.pending ? "Calculating workspace disk use…" : "Project size unavailable.";
 }
 function startStatusPolling(generation, view, update = () => {}) {
@@ -2555,9 +2555,9 @@ function legacyProjectPanels(usageNodes) {
   const hostGrid = tag("div", "", "host-grid"), monitorSlot = tag("div");
   function updateHost(host) {
     const diskCard = tag("article", "", "metric-card");
-    diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " available of " + bytes(host.disk.total) + " on / · sampled " + new Date(host.disk.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
+    diskCard.append(tag("h3", "Disk"), tag("p", host.disk ? bytes(host.disk.free) + " available of " + bytes(host.disk.total) + " on / · sampled " + formatDeskTime(host.disk.sampledAt) : "Unavailable", "meta"));
     const tempCard = tag("article", "", "metric-card");
-    tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + new Date(host.temperature.sampledAt).toLocaleTimeString() : "Unavailable", "meta"));
+    tempCard.append(tag("h3", "Temperature"), tag("p", host.temperature ? host.temperature.celsius.toFixed(1) + " °C · " + host.temperature.sensor + " · sampled " + formatDeskTime(host.temperature.sampledAt) : "Unavailable", "meta"));
     hostGrid.replaceChildren(historyCard("CPU", host.history, "cpu"), historyCard("Memory", host.history, "memory"), diskCard, tempCard);
     monitorSlot.replaceChildren(hostMonitorBlock(host.monitor, monotonicNow(), Date.now()));
   }
@@ -2649,7 +2649,7 @@ function geminiStatusLines(status) {
   if (!status) return [tag("p", "Loading Gemini status…", "muted")];
   if (status.failed) return [tag("p", "Could not refresh Gemini status.", "muted")];
   const lines = [], key = status.key || {}, cli = status.cli || {};
-  const checked = Number.isFinite(Date.parse(key.checkedAt)) ? " · checked " + new Date(key.checkedAt).toLocaleTimeString() : "";
+  const checked = Number.isFinite(Date.parse(key.checkedAt)) ? " · checked " + formatDeskTime(key.checkedAt) : "";
   const keyText = {
     working: "API key: working" + (key.serviceTier ? " · " + key.serviceTier + " tier" : ""),
     "out-of-credit": "API key: out of prepaid credit (Google returned 402). Add credit in AI Studio.",
@@ -2910,7 +2910,7 @@ function projects(selected, target = content) {
       diskPath.textContent = root || "Workspace path unavailable.";
       diskFree.textContent = p.workspaceDisk
         ? bytes(p.workspaceDisk.free) + " available of " + bytes(p.workspaceDisk.total) + " on workspace filesystem · sampled " +
-          new Date(p.workspaceDisk.sampledAt).toLocaleTimeString()
+          formatDeskTime(p.workspaceDisk.sampledAt)
         : "Filesystem space unavailable.";
       const sample = sizes[root];
       const latest = sample && (!p.workspaceUsage || sample.checkedAt >= p.workspaceUsage.checkedAt) ? sample : p.workspaceUsage;
@@ -3513,7 +3513,7 @@ async function questionsAuditView(generation) {
     + (audit.errors.length ? " · " + plural(audit.errors.length, "thread") + " could not be read" : "")
     + (selection.notRead ? " · " + plural(selection.notRead, "older thread") + " not read (limit)" : "") + (selection.missing ? " · " + selection.missing + " not found in T3" : "");
   const shown = audit.rows.slice(0, 200);
-  const when = (iso) => (iso && !Number.isNaN(Date.parse(iso)) ? new Date(iso).toLocaleString() : "time unknown");
+  const when = (iso) => (iso && !Number.isNaN(Date.parse(iso)) ? formatDeskTime(iso) : "time unknown");
   list.replaceChildren(
     ...audit.errors.map((message) => tag("p", message, "muted")),
     ...shown.map((entry) => {
