@@ -80,6 +80,15 @@ the desk, set `DESK_ANTIGRAVITY_ENVIRONMENT_ID` to the local T3 environment, as
 for the Antigravity quota route. The desk will not read or return this host's
 pacing data for an unbound, remote or re-paired environment.
 
+The local one-shot Antigravity CLI reader keeps its version and path checks: it
+requires an absolute DESK_ANTIGRAVITY_CLI (absolute binary, HOME and cwd) and a
+qualified --version before it reads /usage, and it never reads
+DESK_ANTIGRAVITY_ENVIRONMENT_ID. The environment-ID scope check applies to the
+desk browser path: the cached desk reader bound to DESK_ANTIGRAVITY_ENVIRONMENT_ID
+returns scope-unverified when the reader's environment ID does not match, so the
+desk does not serve host pacing data for an unbound, remote or re-paired
+environment. Refs #401
+
 ## Alarm
 
 `node scripts/provider-pacing-alarm.mjs [--dry-run]`, run every 10 minutes by
