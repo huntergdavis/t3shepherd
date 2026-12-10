@@ -88,7 +88,7 @@ test("an OpenCode Go weekly window at 100% blocks Go even when the monthly windo
   assert.equal(okGo.primary.h, least.h);
 });
 
-test("final-day release: a long window within 24 h of reset is usable to 100%; 5-hour still blocks at 85%", () => {
+test("final-day release is paced with r = 0 (T = e, h = e - u); 5-hour still blocks at 85%", () => {
   const row = ({ service = "claude", weekly = 90, toReset, short = 10, monthly } = {}) => ({
     service, label: service, tiers: ["FRONTIER"], provenance: "fixture", state: "reported", observedAt: iso(NOW),
     windows: [
@@ -98,18 +98,27 @@ test("final-day release: a long window within 24 h of reset is usable to 100%; 5
     ],
   });
   const pace = input => computePacing([row(input)], { now: NOW });
-  // 90% weekly, under 24 h to reset: released, eligible, h = 1 - u.
-  const released = pace({ toReset: 23 * HOUR });
+  // #427: 85% weekly with 23 h to reset: released, paced with r = 0, so
+  // T = e = 1 - 23/168 = 0.8631 and h = e - u = 0.0131; eligible.
+  const released = pace({ weekly: 85, toReset: 23 * HOUR });
   const [claude] = released.services;
   assert.equal(claude.windows[0].released, true);
-  assert.equal(claude.primary.T, 1);
-  assert.equal(claude.primary.h, 0.1);
+  assert.equal(claude.primary.e, 0.8631);
+  assert.equal(claude.primary.T, 0.8631);
+  assert.equal(claude.primary.h, 0.0131);
   assert.equal(claude.reserveOnly, false);
   assert.equal(claude.eligible, true);
   assert.equal(claude.action, "reserve released");
   assert.equal(released.recommendations.FRONTIER.service, "claude");
+  // Not flat eligibility: 90% with 23 h left is over the r = 0 pace (h -0.0369),
+  // and becomes eligible only as the reset nears (2 h left: T 0.9881, h +0.0881).
+  const early = pace({ toReset: 23 * HOUR }).services[0];
+  assert.deepEqual({ h: early.primary.h, action: early.action, eligible: early.eligible, reserveOnly: early.reserveOnly },
+    { h: -0.0369, action: "over pace", eligible: false, reserveOnly: false });
+  assert.equal(pace({ toReset: 2 * HOUR }).services[0].primary.h, 0.0881);
+  assert.equal(pace({ toReset: 2 * HOUR }).services[0].action, "reserve released");
   // Exactly 24 h: released (inclusive). 24 h + 1 ms, and 25 h: reserve-only.
-  assert.equal(pace({ toReset: 24 * HOUR }).services[0].eligible, true);
+  assert.equal(pace({ weekly: 80, toReset: 24 * HOUR }).services[0].eligible, true);
   assert.equal(pace({ toReset: 24 * HOUR }).services[0].windows[0].released, true);
   for (const toReset of [24 * HOUR + 1, 25 * HOUR]) {
     const [held] = pace({ toReset }).services;
@@ -135,7 +144,67 @@ test("final-day release: a long window within 24 h of reset is usable to 100%; 5
   const [goOk] = computePacing([row({ service: "opencode-go", toReset: 2 * HOUR,
     monthly: { usedPercent: 30, resetsAt: iso(NOW + 9 * 24 * HOUR) } })], { now: NOW }).services;
   assert.equal(goOk.eligible, true);
-  assert.equal(goOk.binding, "weekly", "the released weekly window (h 0.10) still binds when it has the least headroom");
+  // Go's final-day target is 0.95 × e (owner [go-floor-5pct]): 0.95 × 0.9881 = 0.9387, h 0.0387.
+  assert.equal(goOk.primary.T, 0.9387);
+  assert.equal(goOk.binding, "weekly", "the released weekly window (h 0.0387) still binds when it has the least headroom");
+});
+
+test("owner [go-floor-5pct]: OpenCode Go is never eligible at 95% in any window; final day lifts it only to 95%", () => {
+  const goRow = ({ weekly, toReset, short = 10, monthly = 10 }) => ({
+    service: "opencode-go", label: "OpenCode Go", tiers: ["MID"], provenance: "fixture", state: "reported", observedAt: iso(NOW),
+    windows: [
+      { window: "weekly", kind: "long", usedPercent: weekly, resetsAt: iso(NOW + toReset) },
+      { window: "monthly", kind: "long", usedPercent: monthly, resetsAt: iso(NOW + 9 * 24 * HOUR) },
+      { window: "5h", kind: "short", usedPercent: short, resetsAt: iso(NOW + HOUR) },
+    ],
+  });
+  const go = input => {
+    const report = computePacing([goRow(input)], { now: NOW });
+    return { ...report.services[0], mid: report.recommendations.MID.service };
+  };
+  // Final day, 1 h to reset: e = 0.994, Go T = 0.95 × e = 0.9443.
+  const at94 = go({ weekly: 94, toReset: HOUR });
+  assert.equal(at94.primary.T, 0.9443);
+  assert.deepEqual({ action: at94.action, eligible: at94.eligible, reserveOnly: at94.reserveOnly, mid: at94.mid },
+    { action: "reserve released", eligible: true, reserveOnly: false, mid: "opencode-go" });
+  for (const weekly of [95, 99]) {
+    const held = go({ weekly, toReset: HOUR });
+    assert.deepEqual({ action: held.action, eligible: held.eligible, reserveOnly: held.reserveOnly, mid: held.mid },
+      { action: "reserve-only", eligible: false, reserveOnly: true, mid: null }, String(weekly));
+  }
+  // Outside the final day the 85% reserve still applies to Go.
+  const outside = go({ weekly: 90, toReset: 3 * 24 * HOUR });
+  assert.deepEqual({ action: outside.action, eligible: outside.eligible }, { action: "reserve-only", eligible: false });
+  // The monthly window and the 5-hour window carry the 95% floor as well.
+  assert.equal(go({ weekly: 10, toReset: 3 * 24 * HOUR, monthly: 95 }).action, "reserve-only");
+  assert.equal(go({ weekly: 10, toReset: 3 * 24 * HOUR, short: 95 }).reserveOnly, true);
+  // Other services are unchanged: Claude at 95% weekly with 1 h left is paced with T = e and eligible.
+  const [claude] = computePacing([{ ...goRow({ weekly: 95, toReset: HOUR }), service: "claude", label: "Claude", tiers: ["FRONTIER"] }],
+    { now: NOW }).services;
+  assert.deepEqual({ T: claude.primary.T, action: claude.action, eligible: claude.eligible },
+    { T: 0.994, action: "reserve released", eligible: true });
+});
+
+test("#427 start-of-window allowance: pace against max(e, 1/7) weekly and max(e, 1/30) monthly", () => {
+  const one = (window, usedPercent, toReset, service = "claude") => computePacing([{ service, label: service, tiers: ["FRONTIER"],
+    provenance: "fixture", state: "reported", observedAt: iso(NOW),
+    windows: [{ window, kind: "long", usedPercent, resetsAt: iso(NOW + toReset) }] }], { now: NOW }).services[0];
+  // 1% used at e = 0, just after a weekly reset: on pace, eligible, not reserve-only; e still reads 0.
+  const fresh = one("weekly", 1, WEEK);
+  assert.deepEqual({ e: fresh.primary.e, T: fresh.primary.T, h: fresh.primary.h, action: fresh.action,
+    eligible: fresh.eligible, reserveOnly: fresh.reserveOnly },
+  { e: 0, T: 0.1214, h: 0.1114, action: "under pace", eligible: true, reserveOnly: false });
+  // Boundary: on pace while u <= 0.85 / 7; over it just above.
+  assert.equal(one("weekly", 12, WEEK).action, "under pace");
+  assert.equal(one("weekly", 13, WEEK).action, "over pace");
+  // Monthly (Dec 9 to Jan 9, 31 days): allowance 0.85 / 30 = 0.0283.
+  const monthly = one("monthly", 1, Date.parse("2027-01-09T16:00:00Z") - NOW);
+  assert.deepEqual({ e: monthly.primary.e, T: monthly.primary.T, action: monthly.action }, { e: 0, T: 0.0283, action: "under pace" });
+  assert.equal(one("monthly", 3, Date.parse("2027-01-09T16:00:00Z") - NOW).action, "over pace");
+  // Past the allowance the ordinary pace applies unchanged: e = 0.5 gives T = 0.425.
+  assert.equal(one("weekly", 10, WEEK / 2).primary.T, 0.425);
+  // OpenCode Go keeps the same allowance (and its 95% floor never binds this early).
+  assert.equal(one("weekly", 1, WEEK, "opencode-go").action, "under pace");
 });
 
 test("display-only Claude per-model weekly windows carry the same released flag and never bind", async () => {
@@ -145,10 +214,10 @@ test("display-only Claude per-model weekly windows carry the same released flag 
       "Current week (Fable): 95% used · resets " + reset + " (America/Los_Angeles)\n" });
   const read = reset => readProviderPacing({ env: {}, now, readers: { ...unavailableReaders,
     claude: () => parseClaudeUsage(envelope(reset), NOW) } });
-  // Model window resets in 17 h: released (T 1, h 0.05); the service binds on its all-models weekly window.
+  // Model window resets in 17 h: released, paced with r = 0 (T = e 0.8988, h -0.0512); the service binds on its all-models weekly window.
   const inside = by(await read("Dec 10, 1am")).claude;
   assert.deepEqual(inside.extraWindows.map(({ name, T, h, released }) => ({ name, T, h, released })),
-    [{ name: "weekly (Fable)", T: 1, h: 0.05, released: true }]);
+    [{ name: "weekly (Fable)", T: 0.8988, h: -0.0512, released: true }]);
   assert.equal(inside.binding, "weekly");
   assert.equal(inside.primary.released, undefined);
   assert.equal(inside.action, "under pace");

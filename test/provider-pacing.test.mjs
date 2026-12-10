@@ -291,6 +291,12 @@ test("CLI --json and table work end to end with fixture readers on PATH", async 
   assert.match(table.stdout, /Provider pacing/);
   assert.match(table.stdout, /Unknown is not zero/);
   assert.match(table.stdout, /FREE: free-roster/);
+  // #427, owner [explicit-time-zones]: a RESETS column in ISO 8601 UTC with Z,
+  // and every printed reset time carries that zone.
+  assert.match(table.stdout, /\bRESETS\b/);
+  const claudeLine = table.stdout.split("\n").find(line => line.startsWith("Claude"));
+  assert.match(claudeLine, / \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ /);
+  for (const match of table.stdout.matchAll(/resets (\S+)/g)) assert.match(match[1], /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ|unknown)$/);
   const help = await exec(process.execPath, [cli, "--help"], { env });
   assert.match(help.stdout, /Usage/);
   await assert.rejects(exec(process.execPath, [cli, "--bogus"], { env }), error => error.code === 2);
