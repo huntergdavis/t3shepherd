@@ -17,6 +17,15 @@ test("Go usage reads the upstream shape as percentage points and UTC reset insta
   });
 });
 
+test("Go usage uses the caller-provided now for checkedAt (#402 wiring)", async () => {
+  const result = await readOpenCodeGoUsage({
+    env: { OPENCODE_GO_API_KEY: "fixture-key" },
+    fetcher: () => Response.json(usageExample),
+    now: () => Date.parse("2026-12-08T22:45:00.000Z"),
+  });
+  assert.equal(result.checkedAt, "2026-12-08T22:45:00.000Z");
+});
+
 test("Go usage reads the fixed endpoint and returns only allowance data", async () => {
   const result = await readOpenCodeGoUsage({
     env: { OPENCODE_GO_API_KEY: "fixture-key" },

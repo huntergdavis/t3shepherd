@@ -345,6 +345,28 @@ test("provider pacing maps each service to T3 without changing the tier roster c
   });
 });
 
+test("provider pacing rejects inherited service keys in service lookup (#402)", () => {
+  for (const key of ["__proto__", "constructor", "hasOwnProperty", "toString"]) {
+    assert.deepEqual(providerForTier("deep", roster("frontier"), pacingReport(key)), {
+      provider: null, model: null,
+      pacing: { service: null, reason: "Provider pacing service is not supported by the T3 roster." },
+    }, key);
+  }
+});
+
+test("provider pacing gives missing roster model mappings a reason (#402)", () => {
+  for (const missing of [undefined, {}, { defaultModel: "" }, { defaultModel: "   " }]) {
+    assert.deepEqual(providerForTier("standard", missing, pacingReport("claude")), {
+      provider: null, model: null,
+      pacing: { service: null, reason: 'Provider pacing service "opencode-go" has no model mapping in the maintained roster.' },
+    }, `MID ${JSON.stringify(missing)}`);
+    assert.deepEqual(providerForTier("fast", missing, pacingReport("claude")), {
+      provider: null, model: null,
+      pacing: { service: null, reason: 'Provider pacing service "free-roster" has no model mapping in the maintained roster.' },
+    }, `FREE ${JSON.stringify(missing)}`);
+  }
+});
+
 test("path and CLI advisors consume injected pacing and degrade to an explicit null provider", async () => {
   const recommend = createModelTierRouter(undefined, {
     tierTablePath: positionalTablePath, readPacing: async () => pacingReport("claude"),

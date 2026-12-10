@@ -518,6 +518,27 @@ test("Codex honors a live cap without window metadata and never reads a rollout 
   }
 });
 
+test("readProviderPacing wires the clock into the default Go reader (#402)", async () => {
+  const goPayload = { usage: { rolling: { percent: 10, resetsAt: "2026-12-09T18:00:00Z" }, weekly: { percent: 40, resetsAt: "2026-12-11T16:00:00Z" }, monthly: { percent: 30, resetsAt: "2026-12-18T16:51:57Z" } } };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = () => Response.json(goPayload);
+  try {
+    const report = await readProviderPacing({
+      env: { OPENCODE_GO_API_KEY: "fixture-key" },
+      now,
+      readers: {
+        claude: unavailableReaders.claude,
+        codex: unavailableReaders.codex,
+        antigravity: unavailableReaders.antigravity,
+        // go intentionally omitted: exercises the default wiring.
+      },
+    });
+    assert.equal(by(report)["opencode-go"].observedAt, iso(NOW));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 const gatewayLine = (provider, status, type) => JSON.stringify({ time: iso(NOW), level: "WARN", msg: "request failed",
   type, status, message: "synthetic org detail", provider, method: "POST", path: "/v1/messages" });
 
