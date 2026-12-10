@@ -234,3 +234,26 @@ test("a refusal without observedAt still caps, until a clear exists", async () =
     assert.deepEqual(await readQuotaRefusals(path, now + 2000), {}, "a clear ends a refusal without observedAt");
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("an unparseable observedAt reads as unknown: still capped, clearable, never superseded", async () => {
+  const dir = await scratch();
+  try {
+    const path = join(dir, "refusals.json");
+    const now = Date.parse("2026-12-10T00:00:00Z");
+    await writeFile(path, JSON.stringify({ version: 1, refusals: [
+      { service: "codex", observedAt: "2026-13-45T99:99Z", resetsAt: "2026-12-12T00:00:00Z" },
+      { service: "claude", observedAt: "yesterday", resetsAt: "2026-12-12T00:00:00Z" },
+    ], clears: [{ service: "claude", clearedAt: "2026-13-45T99:99Z", reason: "bad time is ignored" }] }));
+    const active = await readQuotaRefusals(path, now);
+    assert.deepEqual(Object.keys(active).sort(), ["claude", "codex"], "both still cap; a clear with a bad time does not apply");
+    assert.equal(active.codex.observedAt, null);
+    // Supersede: a fresh eligible reading in a new window does not lift an unknown-time refusal.
+    const row = poolRow(now, { service: "codex", quotaRefusal: active.codex,
+      windows: [{ window: "weekly", usedPercent: 5, resetsAt: iso(now + 6 * 24 * HOUR), kind: "long" }] });
+    assert.equal(computePacing([row], { now }).services[0].action, "capped (quota refusal)");
+    // A valid clear ends it.
+    await clearQuotaRefusal(path, { service: "codex", reason: "VP ruling" }, now);
+    assert.deepEqual(Object.keys(await readQuotaRefusals(path, now + 1000)), ["claude"]);
+    await assert.rejects(recordQuotaRefusal(path, { service: "codex", observedAt: "2026-13-45T99:99Z", resetsAt: RESET }, now), /observedAt/);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

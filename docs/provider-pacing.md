@@ -168,7 +168,9 @@ in exactly two ways:
    cannot be superseded this way; only a clear or its reset ends it.
 
 Without either, a record with no `observedAt` still caps its service until
-its reset.
+its reset. A hand-edited `observedAt` that is not a valid ISO UTC time is read
+the same way (unknown); a clear row with an invalid `clearedAt` is ignored.
+The CLI never writes either.
 
 The desk re-reads the file on
 every pacing request, so a record or clear applies at once rather than after
