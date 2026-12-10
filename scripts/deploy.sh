@@ -2,7 +2,7 @@
 # One-command deploy for the t3shepherd services. The caller is procedurally the VP:
 # same-UID trust, no enforced identity.
 #
-#   scripts/deploy.sh <desk|watcher|wake> <merge-sha> [--dry-run] [--issue N]
+#   scripts/deploy.sh <desk|watcher|wake> <merge-sha> [--dry-run] [--issue N] [--skip-status]
 #   scripts/deploy.sh audit
 #
 # A host-wide lock is held from before the gates until the end, so deploys never overlap.
@@ -80,11 +80,12 @@ audit() {
 if [[ ${1:-} == audit ]]; then audit; exit $?; fi
 
 SERVICE=${1:-}; SHA=${2:-}; shift 2 || true
-DRY=0; ISSUE=''
+DRY=0; ISSUE=''; SKIP_STATUS=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY=1 ;;
     --issue) ISSUE=${2:-}; [[ $ISSUE =~ ^[1-9][0-9]{0,6}$ ]] || refuse "--issue needs an issue number"; shift ;;
+    --skip-status) SKIP_STATUS=1 ;;
     *) refuse "unknown argument $1" ;;
   esac
   shift
@@ -224,13 +225,17 @@ mkdir -p "$RELEASES/.receipts"
 printf 'deployed %s to %s at %s by %s; post-merge CI %s; previous release (rollback target): %s\n' \
   "${SHA:0:7}" "$UNIT" "$(date -Is)" "$CALLER" "${CI#green:}" "$PREV" \
   > "$RELEASES/.receipts/${SHA:0:7}-$SERVICE-$(date +%Y%m%dT%H%M%S).txt"
-if [[ -n $ISSUE ]]; then
+if [[ -n $ISSUE && $SKIP_STATUS != 1 ]]; then
   gh issue comment "$ISSUE" -R "$GH_REPO" -b "Deployed with scripts/deploy.sh: $LINE" >/dev/null ||
     say "warning: the deploy succeeded but commenting on issue #$ISSUE failed"
 fi
 # Status labels (#130): best effort; a hook failure never undoes a verified deploy.
 # The hook only knows the canonical t3shepherd project, so it runs only for that repository.
-if [[ -f $DIR/scripts/status-label.mjs ]]; then
+# --skip-status defers deployment reporting and issue closure (e.g. until functional
+# qualification of a feature that needs post-deploy setup). Run the hook manually after.
+if [[ $SKIP_STATUS == 1 ]]; then
+  say "note: status labels skipped (--skip-status); after qualification run: node scripts/status-label.mjs deployed --project t3shepherd --sha $SHA${ISSUE:+ --issue $ISSUE}"
+elif [[ -f $DIR/scripts/status-label.mjs ]]; then
   if [[ $GH_REPO != huntergdavis/t3shepherd ]]; then
     say "note: status labels skipped because T3_DEPLOY_GH_REPO=$GH_REPO is not huntergdavis/t3shepherd"
   else

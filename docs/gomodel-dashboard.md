@@ -118,9 +118,9 @@ Two independent builds of the same patch produced byte-identical bundles, also f
 
 ## Deploy (VP only; not done by this change)
 
-The VP provisions only at deploy, in this order: the verified sidecar first, then the Desk, then a functional qualification, and only then the issue closure. Merging this change does not close #403 (the PR refers to it without a closing keyword), and the Desk deploy for it must not pass `--issue 403`, so no automatic label or closure reports completion before the qualification.
+The VP provisions only at deploy, in this order: the verified sidecar first, then the Desk, then a functional qualification, and only then the issue closure. Merging this change does not close #403 (the PR refers to it without a closing keyword), and the Desk deploy for it must not pass `--issue 403` and must pass `--skip-status`, so the generic deploy status path does not report deployment or close linked issues before the qualification.
 
-1. Deploy the merge commit with `scripts/deploy.sh desk <merge-sha>` (without `--issue`), so `t3shepard-current` is the verified, read-only release that contains this change. The Desk keeps working without the dashboard until step 7: the panel shows the unavailable state. Never run the sidecar from the development checkout.
+1. Deploy the merge commit with `scripts/deploy.sh desk <merge-sha> --skip-status` (no `--issue`), so `t3shepard-current` is the verified, read-only release that contains this change and the deploy does not run the status-label hook. The Desk keeps working without the dashboard until step 7: the panel shows the unavailable state. Never run the sidecar from the development checkout.
 2. Confirm the running gateway reports the pinned commit (`node lib/gomodel-release.mjs commit` in that release; `gomodel --version`) and that its binary hash is the pin's `binarySha256`.
 3. Create a new managed key with exactly `api_access: ["admin"]` and no other groups, flags or user path. Verify its effective scope on that gateway.
 4. Store it at `~/.config/t3shepard/gomodel-dashboard/key`, mode 0600.
@@ -128,7 +128,7 @@ The VP provisions only at deploy, in this order: the verified sidecar first, the
 6. Stage the sidecar first: install `packaging/t3shepherd-gomodel-dashboard.service` from that release unchanged, enable and start it, and check its journal says `ready` and its socket answers `/status` with `ready`.
 7. Then the Desk: add `DESK_GOMODEL_DASHBOARD_SOCKET=$XDG_RUNTIME_DIR/t3shepherd-gomodel-dashboard/dashboard.sock` (expanded) to `desk.env` and restart the Desk.
 8. Qualify functionally: as the owner, open Cost & ROI and confirm the embedded Usage/Costs view renders real figures with no key prompt; open each sidebar page; confirm the Providers, API Keys and MCP pages show only full masks for secrets; confirm a write control fails; confirm a reader session and an unrelated origin are refused, and that the key cannot be read from the Desk process environment or browser storage.
-9. Only after step 8 passes: label and close #403 explicitly with the evidence.
+9. Only after step 8 passes: record deployment and close #403 explicitly with the evidence (`node scripts/status-label.mjs deployed --project t3shepherd --sha <merge-sha> --issue 403`).
 10. Remove the now-unused `DESK_GOMODEL_PROJECT` and `DESK_GOMODEL_INGRESS_FILE` from `desk.env`. Leave the Decisions service unchanged.
 11. Revoke the key before any rollback to a GoModel version that ignores `api_access`. Rotate or revoke the key out of band.
 
