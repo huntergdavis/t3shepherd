@@ -279,6 +279,46 @@ console.log(JSON.stringify(${JSON.stringify(capture)}));
   });
 });
 
+test("Antigravity keeps an exhausted null-reset 5h bucket as reported unknown (#441)", async t => {
+  // A 5h bucket exhausted (remaining_fraction 0) but with reset_time null must
+  // still be reported (unknown reset), not dropped as a "no window" bucket.
+  const home = await mkdtemp(join(tmpdir(), "antigravity-test-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = join(home, "desk");
+  await mkdir(cwd);
+  const binary = join(home, "agy");
+  const capture = {
+    status: "SUCCESS", num_turns: 0,
+    command: { name: "usage", data: { groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.2, reset_time: "2026-12-14T17:35:52Z" },
+        { id: "gemini-5h", window: "5h", remaining_fraction: 0, reset_time: null },
+      ]},
+      { name: "Claude and GPT models", buckets: [
+        { id: "3p-weekly", window: "weekly", remaining_fraction: 0.5, reset_time: "2026-12-16T16:36:00Z" },
+        { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_time: null },
+      ]},
+    ]}},
+  };
+  await writeFile(binary, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === '--version') { console.log('1.5.28'); process.exit(); }
+console.log(JSON.stringify(${JSON.stringify(capture)}));
+`, { mode: 0o700 });
+  const result = await readAntigravityUsage({
+    cwd, env: { HOME: home, DESK_ANTIGRAVITY_CLI: binary }, now: () => 1000,
+  });
+  assert.equal(result.state, "checked");
+  assert.deepEqual(result.gemini, { state: "reported", windows: [
+    { window: "weekly", remainingFraction: 0.2, resetsAt: "2026-12-14T17:35:52.000Z" },
+    { window: "5h", remainingFraction: 0, resetsAt: null },
+  ]});
+  assert.deepEqual(result.claudeGpt, { state: "reported", windows: [
+    { window: "weekly", remainingFraction: 0.5, resetsAt: "2026-12-16T16:36:00.000Z" },
+    { window: "5h", remainingFraction: 0, resetsAt: null },
+  ]});
+});
+
 test("Antigravity quota route checks owner and environment before and after a read", async t => {
   const f = await fixture(t);
   let environment = "bound", afterAuth;
