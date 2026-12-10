@@ -49,6 +49,9 @@ test("#430 item 10: protocol-relative userinfo and an unencoded '/' in a passwor
     assert.equal(mask(text), masked, text);
     assert.ok(!/SYNTH/.test(mask(text)), text);
   }
+  // An empty userinfo has nothing to mask, in a URL with a query too.
+  assert.equal(mask("https://@h.invalid/x?k=SYNTHQ"), "https://@h.invalid/x?k=" + REDACTED);
+  assert.equal(mask("//@h.invalid/x"), "//@h.invalid/x");
   // Paths, comments and ports stay as they are.
   for (const text of ["a//b@c", "path/to//dir@2x.png", "// ping bob@example.invalid", "https://h.invalid:8443/@scope/pkg",
     "https://[::1]/@scope", "file:///etc/x@y", "https://registry.invalid/@scope/pkg"])
@@ -83,8 +86,22 @@ test("#430 item 7 (VP ruling): secret-shaped path segments are masked; ordinary 
   }
   for (const text of ["https://gw.invalid/admin/dashboard/usage/costs", "https://gw.invalid/admin/request-logs/detail",
     "https://gw.invalid/admin/mcp-servers/catalog", "https://docs.invalid/getting-started-with-the-gateway-guide",
-    "https://gw.invalid/v1/chat/completions", "https://h.invalid/sk/x", "https://h.invalid/dogs/s"])
+    "https://gw.invalid/v1/chat/completions", "https://h.invalid/sk/x", "https://h.invalid/dogs/s",
+    // VP ruling on #440: IDs stay readable: UUIDs in any case and the release's own generated IDs.
+    "https://gw.invalid/admin/requests/3F2504E0-4F89-41D3-9A0C-0305E82C3301/x",
+    "https://gw.invalid/admin/media/med_0123456789abcdef0123456789abcdef", "https://gw.invalid/v1/batches/batch_" +
+    "123e4567-e89b-12d3-a456-426614174000", "https://gw.invalid/v1/responses/fc_call_123e4567-e89b-12d3-a456-426614174000",
+    "https://gw.invalid/budgets/bgt_0123456789abcdef01234567"])
     assert.equal(mask(text), text, text);
+  // A secret-shaped token beside those IDs is still masked, as is an ID-like one off the release's shapes.
+  for (const [text, masked] of [
+    ["https://gw.invalid/media/med_0123456789abcdef0123456789abcdef/SYNTHaBcD0123456789xyzQRS",
+      "https://gw.invalid/media/med_0123456789abcdef0123456789abcdef/" + REDACTED],
+    ["https://gw.invalid/r/123e4567-e89b-12d3-a456-426614174000/SYNTHaBcD0123456789xyzQRS/x",
+      "https://gw.invalid/r/123e4567-e89b-12d3-a456-426614174000/" + REDACTED + "/x"],
+    ["https://gw.invalid/media/med_SYNTHaBcD0123456789xyzQRS", "https://gw.invalid/media/" + REDACTED],
+    ["https://gw.invalid/k/0123456789abcdef0123456789abcdef", "https://gw.invalid/k/" + REDACTED],
+  ]) assert.equal(mask(text), masked, text);
 });
 
 test("#430 (VP ruling): a protocol-relative URL's query values are masked too", () => {
