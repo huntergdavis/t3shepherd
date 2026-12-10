@@ -16,6 +16,7 @@ const quote = arg => "'" + arg.replaceAll("'", "'\\''") + "'";
 
 export async function bindPrivateCodex({
   lane, directSettings, directProfile, directSelection, mcpArgs, relay, confirmApply, observeRun, verifyAppServer, signal,
+  admissionTimeoutMs = 3500,
 }) {
   const { base, cwd, project, role, threadId, environmentId } = { ...lane };
   const roleSlug = normalizeSlug(role);
@@ -60,7 +61,8 @@ export async function bindPrivateCodex({
   const maxRequests = relay.maxRequests;
   const origin = resolveGoModelUrls({ GOMODEL_URL: relay.origin }).gomodelUrl;
   if (!Number.isSafeInteger(maxRequests) || maxRequests < 1 || maxRequests > 16 || !window.epoch || !Number.isFinite(window.from) || !Number.isFinite(window.to) ||
-      window.from >= window.to || window.to - window.from > 3600_000) throw refuse();
+      window.from >= window.to || window.to - window.from > 3600_000 ||
+      !Number.isSafeInteger(admissionTimeoutMs) || admissionTimeoutMs <= 0) throw refuse();
 
   async function relayReady(active) {
     active?.throwIfAborted();
@@ -83,7 +85,7 @@ export async function bindPrivateCodex({
   let inFlight = false;
   let admitted = 0, lastRun;
   async function authorize(requestSignal, socket, check = () => {}) {
-    const active = AbortSignal.any([lifetime, requestSignal, ...(nativeLogin ? [] : [AbortSignal.timeout(3500)])]);
+    const active = AbortSignal.any([lifetime, requestSignal, ...(nativeLogin ? [] : [AbortSignal.timeout(admissionTimeoutMs)])]);
     async function admittedRun() {
       const run = await observeRun(active, check);
       if (!run) return;
