@@ -1311,3 +1311,140 @@ test("a reconnect baseline does not stage a run that ended before the first star
   assert.equal(f.t3.sends.length, 0);
   assert.deepEqual(f.rows(), []);
 });
+
+// #419: false fallback wakes for delegates whose native report already reached the parent.
+// T3's getThreadProjection is a bounded window: an old delegate's task record and report
+// message fall outside it, so the parent's projection shows neither.
+const childOf = n => ({
+  id: `thread:delegated-task:command%3Amcp%3A${uuid(n)}%3Adelegate-task%3A${uuid(n + 1)}`,
+  node: `node:delegated-task:command%3Amcp%3A${uuid(n)}%3Adelegate-task%3A${uuid(n + 1)}`,
+});
+function burstFixture(t, children, { record } = {}) {
+  const f = setup(t);
+  t.after(() => f.db.close());
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  // An earlier watcher started sweeping long before; firstStart persists in the outbox.
+  f.make().stop();
+  clock += 3 * 3_600_000;
+  const lineage = { relationshipToParent: "subagent", parentThreadId: coordinator, rootThreadId: coordinator };
+  const threads = [shellThread(coordinator, "idle")];
+  const subagents = [];
+  children.forEach(({ id, node }, index) => {
+    const run = `run:thread:${encodeURIComponent(id)}:ordinal:1`;
+    // Each run ended while no watcher was running, hours before this restart, inside the sweep window.
+    const requested = clock - 2 * 3_600_000 - index * 60_000, completed = requested + 600_000;
+    const forkedFrom = { type: "node", nodeId: node };
+    f.t3.view(id, { thread: { id, projectId: project, lineage, forkedFrom }, runs: [runOf(id, run, "completed", requested, completed)] });
+    threads.push(shellThread(id, "completed", { lineage, forkedFrom, latestRunId: run,
+      latestRunRequestedAt: iso(requested), latestRunCompletedAt: iso(completed) }));
+    if (record) subagents.push({ id: node, threadId: coordinator, childThreadId: id, origin: "app_owned", status: "completed",
+      startedAt: iso(requested), completionDelivery: { state: record(index), observedByRunId: null } });
+  });
+  if (subagents.length) f.t3.views.get(coordinator).subagents = subagents;
+  clock += 1_000;
+  const wake = f.make();
+  t.after(() => wake.stop());
+  return { ...f, wake, threads };
+}
+
+test("#416/#417 startup burst: delegates already reported before a watcher restart are not re-woken", async t => {
+  // #416 review B (06cce222), #416 review A (f7057132), #417 Opus B (b7f364ae): native reports
+  // delivered hours earlier, outside the parent's projection window.
+  const f = burstFixture(t, [childOf(20), childOf(22), childOf(24)]);
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  await f.wake.checkReadbacks(); await f.wake.idle();
+  assert.equal(f.rows().length, 3, "the backlog is staged and deduped as before");
+  assert.equal(f.t3.sends.length, 0);
+  assert.deepEqual(f.deliveries().map(entry => entry.outcome), ["native-prestart", "native-prestart", "native-prestart"]);
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0, "settled rows are not re-examined");
+});
+
+test("#419 startup backlog: a visibly owed delivery still wakes once, a settled one does not", async t => {
+  const f = burstFixture(t, [childOf(30), childOf(32)], { record: index => index === 0 ? "pending" : "delivered" });
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 1, "the lost report wakes the Coordinator");
+  assert.ok(f.t3.sends[0].text.includes(`Delegated thread ID ${JSON.stringify(childOf(30).id)}`));
+  assert.deepEqual(f.deliveries().map(entry => entry.outcome).sort(), ["delivered", "native-delivered"]);
+});
+
+test("#419 a delegate run ending after the watcher started still wakes when no report is visible", async t => {
+  const f = delegateFixture(t);
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 1);
+  assert.equal(f.deliveries().at(-1).outcome, "delivered");
+});
+
+// #436 DELTA Opus A (task 34d478cd), watcher running: the run ended while the Coordinator was
+// mid-run, so T3 held its report (completionWake settled_only) behind that run, and the
+// fallback went out before T3's own report.
+function busyParent(t, parent) {
+  const f = delegateFixture(t, { parent });
+  const view = f.t3.views.get(parent);
+  const record = { id: delegateNode, threadId: parent, childThreadId: delegate, origin: "app_owned", status: "completed",
+    completionWake: "settled_only", startedAt: iso(f.time() - 120_000), completionDelivery: { state: "pending", observedByRunId: null } };
+  view.subagents = [record];
+  const parentRun = { id: `run:thread:${parent}:ordinal:7`, threadId: parent, status: "running", requestedAt: iso(f.time() - 300_000) };
+  view.runs = [parentRun];
+  const parentIdle = async () => {
+    await f.wake.ingest(update(shellThread(parent, "idle", { latestRunId: null }), 2));
+    await f.wake.idle();
+  };
+  return { ...f, record, parentRun, view, parentIdle };
+}
+for (const parentRole of ["Coordinator", "Writer"]) {
+  const parent = parentRole === "Coordinator" ? coordinator : writer;
+  test(`#436 34d478cd (${parentRole} parent): no fallback while the parent runs with T3's report pending, none after T3 reports`, async t => {
+    const f = busyParent(t, parent);
+    await f.wake.ingest(snapshot(f.threads));
+    await f.wake.sweep(); await f.wake.idle();
+    await f.wake.checkReadbacks(); await f.wake.idle();
+    assert.equal(f.t3.sends.length, 0, "the wake waits for the parent's run");
+    assert.equal(f.rows()[0].status, "pending");
+    // The parent's run ends and T3 delivers its own report on the task record.
+    f.advance(60_000);
+    f.parentRun.status = "completed"; f.parentRun.completedAt = iso(f.time() - 5_000);
+    f.record.completionDelivery = { state: "delivered", observedByRunId: null };
+    f.view.messages.push({ id: "native-34d478cd", threadId: parent, role: "user", createdAt: iso(f.time() - 4_000),
+      text: "Delegated task finished.", delegatedCompletion: { parentRunId: f.parentRun.id, generation: 1, taskIds: [delegateNode] } });
+    await f.parentIdle();
+    assert.equal(f.t3.sends.length, 0);
+    assert.equal(f.deliveries().at(-1).outcome, "native-delivered");
+  });
+
+  test(`#419 lost report (${parentRole} parent): once the parent is idle with the delivery still owed, one wake`, async t => {
+    const f = busyParent(t, parent);
+    await f.wake.ingest(snapshot(f.threads));
+    await f.wake.sweep(); await f.wake.idle();
+    assert.equal(f.t3.sends.length, 0);
+    f.advance(60_000);
+    f.parentRun.status = "completed"; f.parentRun.completedAt = iso(f.time() - 5_000);
+    // The parent's shell update re-examines the waiting row.
+    await f.parentIdle();
+    assert.equal(f.t3.sends.length, 1);
+    assert.equal(f.t3.sends[0].threadId, coordinator);
+    assert.equal(f.deliveries().at(-1).outcome, "delivered");
+    await f.wake.sweep(); await f.wake.idle();
+    // A Writer parent's own ended run may wake the Coordinator separately; the delegate wake is not repeated.
+    assert.equal(f.t3.sends.filter(send => /^A delegated task run/.test(send.text)).length, 1);
+  });
+}
+
+// A forked or continuation task: the parent's only record for this child has another ID than
+// forkedFrom names and no start time. The child's latest app-owned record decides.
+const continuationNode = `node:delegated-task:provider-continuation%3Amessage%3A${uuid(40)}`;
+for (const [state, wakes] of [["acknowledged", false], ["delivered", false], ["pending", true]]) {
+  test(`#419 a forked delegate whose only parent record (another ID, no start time) is ${state} ${wakes ? "wakes" : "does not wake"}`, async t => {
+    const f = delegateFixture(t);
+    f.t3.views.get(coordinator).subagents = [{ id: continuationNode, threadId: coordinator, childThreadId: delegate,
+      origin: "app_owned", status: "completed", startedAt: null, completionDelivery: { state, observedByRunId: null } }];
+    await f.wake.ingest(snapshot(f.threads));
+    await f.wake.sweep(); await f.wake.idle();
+    assert.equal(f.t3.sends.length, wakes ? 1 : 0);
+    assert.equal(f.deliveries().at(-1).outcome, wakes ? "delivered" : "native-delivered");
+  });
+}
