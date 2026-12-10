@@ -645,12 +645,16 @@ and verifies transport revocation before the owned run is interrupted.
 
 Stock T3 closes RPC sockets when their sessions expire. If a scoped
 socket disconnects, the operator verifies the owned T3 process and uses
-stock session issue and ticket exchange for the same isolated environment
-and scopes. The operator can repeat a projection read or resubmit the same
-native command ID against T3's command receipt. The Responses ordinal
-stays spent and the native run keeps its original message and accounting.
-The existing five-minute expiry for an unused T3 credential remains
-owner-pending.
+stock session issue and a fresh, short-lived, scoped CLI bearer RPC ticket
+exchange for the same isolated environment and scopes. The ticket is
+verified, not consumed, on the WebSocket upgrade; the DPoP proof `jti` is
+the single-use replay guard (stock T3
+`apps/server/src/auth/EnvironmentAuth.ts:1579-1635` and
+`SessionStore.verifyWebSocketToken`). The operator can repeat a projection
+read or resubmit the same native command ID against T3's command receipt.
+The Responses ordinal stays spent and the native run keeps its original
+message and accounting. The existing five-minute expiry for an unused T3
+credential remains owner-pending.
 [Pinned T3 socket invalidation](https://github.com/pingdotgg/t3code/blob/4b8199987cb63f82912b8f3dbe9de6a96cdb057b/apps/server/src/ws.ts#L4147-L4163)
 · [Pinned command receipt](https://github.com/pingdotgg/t3code/blob/4b8199987cb63f82912b8f3dbe9de6a96cdb057b/apps/server/src/orchestration-v2/Orchestrator.ts#L17375-L17399)
 
