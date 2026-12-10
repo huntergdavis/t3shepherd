@@ -3,19 +3,45 @@ import { realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { loadPacingEnv } from "../lib/pacing-env.mjs";
 import { pacingServiceNames } from "../lib/provider-pacing.mjs";
-import { parseQuotaRefusal, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
+import { clearQuotaRefusal, parseQuotaRefusal, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
 
 // Record an agent quota refusal (#431):
 //   node scripts/provider-pacing-refusal.mjs --service SERVICE
 //     (--message TEXT [--observed-at ISO-Z] | --resets-at ISO-Z)
+//   node scripts/provider-pacing-refusal.mjs clear SERVICE --reason TEXT
 // The service is capped in pacing until the reset, and the alarm reports it.
-// Only the "Resets in ..." fragment of the message is stored.
+// Only the "Resets in ..." fragment of the message is stored. `clear` is run
+// by the VP or owner only (procedural rule; not authenticated) and appends an
+// audited clear row that ends the service's current refusals.
 // Exit 0: recorded; 1: write failed; 2: usage.
 
-const usage = "Usage: node scripts/provider-pacing-refusal.mjs --service SERVICE (--message TEXT [--observed-at ISO-Z] | --resets-at ISO-Z)";
+const usage = "Usage: node scripts/provider-pacing-refusal.mjs --service SERVICE (--message TEXT [--observed-at ISO-Z] | --resets-at ISO-Z)\n" +
+  "       node scripts/provider-pacing-refusal.mjs clear SERVICE --reason TEXT   (VP or owner only)";
 const isoZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/;
+const validTime = value => isoZ.test(value) && Number.isFinite(Date.parse(value));
+
+async function clear(args, env, nowMs) {
+  const [service, flag, reason, ...rest] = args;
+  if (flag !== "--reason" || !reason?.trim() || rest.length) {
+    console.error(usage);
+    return 2;
+  }
+  if (!pacingServiceNames().includes(service)) {
+    console.error("provider-pacing-refusal: SERVICE must be one of " + pacingServiceNames().join(", ") + ".");
+    return 2;
+  }
+  try {
+    const row = await clearQuotaRefusal(env.PROVIDER_PACING_REFUSALS, { service, reason }, nowMs);
+    console.log(service + " quota refusals cleared at " + row.clearedAt + ": " + row.reason);
+    return 0;
+  } catch (error) {
+    console.error("provider-pacing-refusal: " + error.message);
+    return 1;
+  }
+}
 
 export async function main(args, env = loadPacingEnv(process.env), { now = Date.now } = {}) {
+  if (args[0] === "clear") return clear(args.slice(1), env, now());
   const options = {};
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index], value = args[index + 1];
@@ -30,8 +56,8 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
     console.error("provider-pacing-refusal: --service must be one of " + pacingServiceNames().join(", ") + ".");
     return 2;
   }
-  if (options["observed-at"] && !isoZ.test(options["observed-at"]) || options["resets-at"] && !isoZ.test(options["resets-at"])) {
-    console.error("provider-pacing-refusal: times must be ISO UTC with Z, e.g. 2026-12-16T15:00:00Z.");
+  if (options["observed-at"] && !validTime(options["observed-at"]) || options["resets-at"] && !validTime(options["resets-at"])) {
+    console.error("provider-pacing-refusal: times must be valid ISO UTC with Z, e.g. 2026-12-16T15:00:00Z.\n" + usage);
     return 2;
   }
   const observedAt = options["observed-at"] ?? new Date(nowMs).toISOString();
@@ -44,6 +70,10 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
       return 2;
     }
     record = { service: options.service, observedAt, ...parsed };
+  }
+  if (Date.parse(record.resetsAt) <= nowMs) {
+    console.error("provider-pacing-refusal: the reset " + record.resetsAt + " is not in the future; check --observed-at or --resets-at.");
+    return 2;
   }
   try {
     const kept = await recordQuotaRefusal(env.PROVIDER_PACING_REFUSALS, record, nowMs);

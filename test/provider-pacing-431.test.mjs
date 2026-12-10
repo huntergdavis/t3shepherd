@@ -3,9 +3,9 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { computePacing, readProviderPacing } from "../lib/provider-pacing.mjs";
+import { cachedProviderPacing, computePacing, readProviderPacing } from "../lib/provider-pacing.mjs";
 import { alarmConditions, alarmMessage, alarmTransitions } from "../lib/provider-alarm.mjs";
-import { parseQuotaRefusal, readQuotaRefusals, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
+import { clearQuotaRefusal, parseQuotaRefusal, readQuotaRefusals, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
 import { main as refusalMain } from "../scripts/provider-pacing-refusal.mjs";
 
 // #431. Synthetic fixtures only: no provider is called and no credential read.
@@ -28,6 +28,10 @@ const scratch = () => mkdtemp(join(tmpdir(), "pacing-431-"));
 test("parses a quota refusal into an absolute UTC reset", () => {
   assert.deepEqual(parseQuotaRefusal(MESSAGE, OBSERVED), { resetText: "Resets in 162h53m", resetsAt: RESET });
   assert.equal(parseQuotaRefusal("Quota exceeded. Resets in 1d 2h 30m", OBSERVED).resetsAt, iso(OBSERVED + 26.5 * HOUR));
+  assert.equal(parseQuotaRefusal("Quota hit. Resets in 2 days, 3 hours", OBSERVED).resetsAt, iso(OBSERVED + 51 * HOUR));
+  assert.equal(parseQuotaRefusal("Quota hit. Resets in 3 months", OBSERVED), null, "month is not minutes");
+  assert.equal(parseQuotaRefusal("Quota hit. Resets in 2 weeks", OBSERVED), null);
+  assert.equal(parseQuotaRefusal("Quota hit. Resets in 5mo", OBSERVED), null);
   assert.equal(parseQuotaRefusal("Resets in 3h", OBSERVED), null, "no quota/limit wording");
   assert.equal(parseQuotaRefusal("quota reached", OBSERVED), null, "no reset");
   assert.equal(parseQuotaRefusal(MESSAGE, NaN), null);
@@ -81,8 +85,12 @@ test("records are written privately, keep the later reset, and expire on read", 
     const stored = JSON.parse(await readFile(path, "utf8"));
     assert.equal(stored.version, 1);
     assert.deepEqual(stored.refusals.map(item => [item.service, item.resetsAt]),
-      [["antigravity-claude-gpt", RESET], ["claude", iso(OBSERVED + 2 * HOUR)]]);
+      [["antigravity-claude-gpt", RESET], ["antigravity-claude-gpt", iso(OBSERVED + HOUR)], ["claude", iso(OBSERVED + 2 * HOUR)]]);
+    assert.equal((await readQuotaRefusals(path, now))["antigravity-claude-gpt"].resetsAt, RESET, "the later reset wins");
     assert.deepEqual(Object.keys(await readQuotaRefusals(path, OBSERVED + 3 * HOUR)), ["antigravity-claude-gpt"]);
+    await recordQuotaRefusal(path, { service: "codex", resetsAt: iso(OBSERVED + 4 * HOUR) }, OBSERVED + 3 * HOUR);
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).refusals.map(item => item.service),
+      ["antigravity-claude-gpt", "codex"], "expired records are dropped on write");
     await assert.rejects(recordQuotaRefusal(path, { service: "claude", resetsAt: iso(OBSERVED - HOUR) }, now), /future/);
     await assert.rejects(recordQuotaRefusal(path, { service: "claude", resetsAt: "2026-12-16 15:00" }, now), /ISO UTC/);
     await assert.rejects(recordQuotaRefusal("relative.json", { service: "claude", resetsAt: RESET }, now), /absolute/);
@@ -108,6 +116,14 @@ test("the CLI records a refusal that readProviderPacing then applies", async () 
     assert.equal(await refusalMain(["--service", "claude", "--message", "quota reached"], env, { now }), 2);
     assert.equal(await refusalMain(["--service", "claude", "--resets-at", "2026-12-16T07:00:00-08:00"], env, { now }), 2);
     assert.equal(await refusalMain(["--service"], env, { now }), 2);
+    assert.equal(await refusalMain(["--service", "claude", "--message", "quota reached. Resets in 1h", "--observed-at", "2026-12-01T00:00:00Z"], env, { now }), 2,
+      "an --observed-at that yields a past reset is a usage error");
+    assert.match(errors.at(-1), /not in the future/);
+    for (const bad of ["2026-13-45T99:99Z", "2026-12-16T25:00:00Z"]) {
+      assert.equal(await refusalMain(["--service", "claude", "--resets-at", bad], env, { now }), 2, bad);
+      assert.match(errors.at(-1), /Usage:/);
+    }
+    assert.equal(await refusalMain(["--service", "claude", "--message", MESSAGE, "--observed-at", "2026-13-45T99:99Z"], env, { now }), 2);
     const stored = await readFile(env.PROVIDER_PACING_REFUSALS, "utf8");
     assert.doesNotMatch(stored, /Third-party/, "the full provider message is not stored");
     const report = await readProviderPacing({ env, now, readers: {
@@ -124,4 +140,83 @@ test("the CLI records a refusal that readProviderPacing then applies", async () 
     console.log = log; console.error = error;
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("a VP/owner clear appends an audited row and ends earlier refusals only", async () => {
+  const dir = await scratch();
+  try {
+    const path = join(dir, "refusals.json");
+    await recordQuotaRefusal(path, { service: "antigravity-claude-gpt", observedAt: iso(OBSERVED), resetsAt: RESET }, OBSERVED);
+    await recordQuotaRefusal(path, { service: "claude", observedAt: iso(OBSERVED), resetsAt: RESET }, OBSERVED);
+    const clear = await clearQuotaRefusal(path, { service: "antigravity-claude-gpt", reason: "  VP ruling:\n pool verified usable " }, OBSERVED + HOUR);
+    assert.deepEqual(clear, { service: "antigravity-claude-gpt", clearedAt: iso(OBSERVED + HOUR), reason: "VP ruling: pool verified usable" });
+    assert.deepEqual(Object.keys(await readQuotaRefusals(path, OBSERVED + HOUR)), ["claude"]);
+    const stored = JSON.parse(await readFile(path, "utf8"));
+    assert.equal(stored.refusals.length, 2, "cleared refusals stay recorded until their reset");
+    assert.deepEqual(stored.clears, [clear]);
+    // A refusal observed after the clear applies again; the clear row stays.
+    await recordQuotaRefusal(path, { service: "antigravity-claude-gpt", observedAt: iso(OBSERVED + 2 * HOUR), resetsAt: RESET }, OBSERVED + 2 * HOUR);
+    assert.equal((await readQuotaRefusals(path, OBSERVED + 2 * HOUR))["antigravity-claude-gpt"].observedAt, iso(OBSERVED + 2 * HOUR));
+    assert.equal(JSON.parse(await readFile(path, "utf8")).clears.length, 1);
+    await assert.rejects(clearQuotaRefusal(path, { service: "claude", reason: "  " }, OBSERVED), /reason/);
+    // CLI path.
+    const logs = [], errors = [];
+    const { log, error } = console;
+    console.log = line => logs.push(line); console.error = line => errors.push(line);
+    try {
+      const env = { PROVIDER_PACING_REFUSALS: path };
+      const now = () => OBSERVED + 3 * HOUR;
+      assert.equal(await refusalMain(["clear", "claude", "--reason", "owner: subscription renewed"], env, { now }), 0);
+      assert.match(logs.at(-1), /claude quota refusals cleared at 2026-12-10T00:47:00\.000Z/);
+      assert.equal(await refusalMain(["clear", "claude"], env, { now }), 2);
+      assert.equal(await refusalMain(["clear", "nope", "--reason", "x"], env, { now }), 2);
+      assert.deepEqual(Object.keys(await readQuotaRefusals(path, now())), ["antigravity-claude-gpt"]);
+    } finally { console.log = log; console.error = error; }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a later reading with headroom in a window begun after the refusal supersedes it", () => {
+  const refusal = { observedAt: iso(OBSERVED), resetsAt: RESET, source: "agent refusal" };
+  // The #431 case: a later reading of the same weekly window (begun before the refusal) stays capped.
+  const now = OBSERVED + HOUR;
+  const same = computePacing([poolRow(now, { quotaRefusal: refusal })], { now }).services[0];
+  assert.equal(same.action, "capped (quota refusal)");
+  // A fresh weekly window that began after the refusal, with headroom, supersedes it.
+  const fresh = OBSERVED + 2 * 24 * HOUR;
+  const row = poolRow(fresh, { quotaRefusal: refusal,
+    windows: [{ window: "weekly", usedPercent: 5, resetsAt: iso(fresh + 6 * 24 * HOUR), kind: "long" }] });
+  const report = computePacing([row], { now: fresh });
+  const service = report.services[0];
+  assert.equal(service.capped, false);
+  assert.equal(service.eligible, true);
+  assert.equal(service.quotaRefusal, undefined);
+  assert.equal(service.quotaRefusalSuperseded.by, row.observedAt);
+  assert.equal(report.recommendations.FRONTIER.service, "antigravity-claude-gpt");
+  assert.deepEqual(alarmConditions(report)["antigravity-claude-gpt"], []);
+  // The same new window without headroom (over pace) does not supersede.
+  const full = poolRow(fresh, { quotaRefusal: refusal,
+    windows: [{ window: "weekly", usedPercent: 90, resetsAt: iso(fresh + 6 * 24 * HOUR), kind: "long" }] });
+  assert.equal(computePacing([full], { now: fresh }).services[0].action, "capped (quota refusal)");
+  // A stale reading never supersedes.
+  const stale = { ...row, observedAt: iso(fresh - 2 * HOUR) };
+  assert.equal(computePacing([stale], { now: fresh }).services[0].action, "capped (quota refusal)");
+});
+
+test("the desk cache re-reads refusals on every call, not after its TTL", async () => {
+  let clock = OBSERVED + HOUR, reads = 0;
+  let refusals = {};
+  const cache = cachedProviderPacing(async () => { reads++; return [poolRow(OBSERVED + HOUR)]; }, () => clock, 120_000,
+    { readRefusals: async () => refusals });
+  assert.equal((await cache())().services[0].eligible, true);
+  refusals = { "antigravity-claude-gpt": { observedAt: iso(OBSERVED), resetsAt: RESET, source: "agent refusal" } };
+  clock += 1000;
+  assert.equal((await cache())().services[0].action, "capped (quota refusal)", "recorded refusal applies within the TTL");
+  refusals = {};
+  clock += 1000;
+  assert.equal((await cache())().services[0].eligible, true, "a clear applies within the TTL");
+  assert.equal(reads, 1, "usage readers were not re-run");
+  // A failing refusal read keeps the sampled rows as read.
+  const failing = cachedProviderPacing(async () => [poolRow(OBSERVED + HOUR)], () => clock, 120_000,
+    { readRefusals: async () => { throw new Error("unreadable"); } });
+  assert.equal((await failing())().services[0].eligible, true);
 });

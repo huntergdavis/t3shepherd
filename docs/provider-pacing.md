@@ -114,12 +114,19 @@ coordinator or VP) records it:
       [--observed-at 2026-12-09T21:47:00Z]
     node scripts/provider-pacing-refusal.mjs --service SERVICE --resets-at 2026-12-16T16:40:00Z
 
+Clearing a refusal early (VP or owner only, #436; a procedural rule — the
+command does not authenticate its caller):
+
+    node scripts/provider-pacing-refusal.mjs clear SERVICE --reason "<text>"
+
 `--service` is a pacing service name (`claude`, `codex`, `opencode-go`,
 `antigravity-gemini`, `antigravity-claude-gpt`). The relative reset ("Resets
 in 1d 2h 30m", any of `d h m s`) is added to the observation time (default:
 now) to give an absolute ISO UTC time; `--resets-at` takes one directly and
-must end in `Z`. A message without a quota/limit phrase and a reset is
-rejected rather than guessed.
+must end in `Z`. Units are whole words or single letters; "3 months" or "2
+weeks" is rejected rather than misread. A message without a quota/limit phrase
+and a reset, an invalid time, or a reset already in the past is a usage error
+(exit 2).
 
 **Record source and format.** `PROVIDER_PACING_REFUSALS` in the env file names
 an absolute JSON file (written mode 600, directory 700), for example under the
@@ -127,20 +134,31 @@ desk data directory:
 
     {"version":1,"refusals":[{"service":"antigravity-claude-gpt",
       "observedAt":"2026-12-09T21:47:00.000Z","resetsAt":"2026-12-16T16:40:00.000Z",
-      "resetText":"Resets in 162h53m","source":"agent refusal"}]}
+      "resetText":"Resets in 162h53m","source":"agent refusal"}],
+     "clears":[{"service":"antigravity-claude-gpt","clearedAt":"2026-12-10T10:00:00.000Z",
+      "reason":"VP: pool verified usable"}]}
 
-Only the reset fragment is kept, never the full provider message. One record
-per service; a later reset replaces an earlier one, never the reverse. Each
-write drops expired records.
+Only the reset fragment is kept, never the full provider message. Refusal
+records stay until their reset (each write drops expired ones); per service the
+latest uncleared reset applies. Clear rows are appended and never removed, as
+the audit trail: a clear ends every refusal of that service observed at or
+before it, and a refusal recorded after it applies again.
 
 **Effect.** While `resetsAt` is in the future, the service reads
 `capped (quota refusal)`, is not eligible and is never recommended, whatever
-its usage reading (or with no reading). The alarm adds `capped` and
+its usage reading (or with no reading). The pacing table shows "agent quota
+refusal until <ISO Z>". A later fresh reading supersedes the refusal only when
+it shows headroom (the service is eligible on that reading alone) in a long
+window that began after the refusal was observed; a later reading of the same
+window, like the 50% agy reading above, does not. The table and JSON then show
+`quotaRefusalSuperseded` with the superseding reading's time. The alarm adds `capped` and
 `quota-refusal` and its message names the reset time. At the reset the record
 stops applying on the next read, so the row returns to its usage reading and
 the alarm reports the change. Without `PROVIDER_PACING_REFUSALS`, or with a
-missing or malformed file, no refusal applies. Recording is a manual step: no
-agent output is captured automatically.
+missing or malformed file, no refusal applies. The desk re-reads the file on
+every pacing request, so a record or clear applies at once rather than after
+its 120 s usage cache. Recording is a manual step: no agent output is captured
+automatically (automatic capture is a follow-up).
 
 ## Dispatch rule (coordinators and the VP)
 
@@ -175,7 +193,10 @@ exception.
    is for #420 only, not a default fallback or a grant for other issues. The
    pacing report still shows the subscription as capped and does not recommend
    it. Do not alter credentials or credit settings to obtain an exception.
-4. **VP hourly audit.** Compare the last hour's assignments with the recorded
+4. **Record quota refusals.** A coordinator that sees an agent or provider
+   quota refusal records it at once with `scripts/provider-pacing-refusal.mjs`
+   (see "Agent quota refusals"); only the VP or owner clears one early.
+5. **VP hourly audit.** Compare the last hour's assignments with the recorded
    recommendations and issue-linked overrides, correct drift in the next
    assignments, and act on open provider alarms.
 
