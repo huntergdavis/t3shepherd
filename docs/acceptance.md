@@ -89,6 +89,65 @@ were merged on the shared account under the interim process.
 ## Known limits
 
 - This repository is private and branch protection is unavailable on the current
+
+### Clarifying T3 RPC Ticket Replay Semantics (addresses #396)
+
+The stock T3 RPC ticket system distinguishes between CLI bearer issuance and
+proof-bound first-use replay consumption. When enrolling native Codex, each
+connection requests a fresh scoped ticket that is kept within the isolated
+loopback lane. The description and synthetic fixtures should align with this
+stock contract: a ticket is single-use, scoped to the connection, and must not
+be replayed across sessions. Enrollment implementations must ensure that a ticket
+issued for one session cannot be consumed by another, and that the fixture
+reflects this single-use guarantee without overstatement.
+
+### Provider-pacing quota provenance and reader documentation (addresses #401)
+
+The provider-pacing system tracks quota across multiple windows (weekly, monthly,
+5-hour) for each service. Key documentation improvements include:
+
+1. **Codex window selection**: Select Codex weekly and short windows by reported
+   duration rather than position (current observed account shape is weekly-first);
+   account for age of a Codex observation before its reset (reported local use is
+   a lower bound).
+
+2. **Staleness rule**: A reading older than 30 minutes, or with no observedAt, is
+   `stale`. Stale is never recommended, and it shows its age in the CLI and desk.
+
+3. **Claude weekly reset time**: The weekly reset time comes from the usage source
+   (or the next-reset field), so `e`, `T` and `h` compute.
+
+4. **Every window paced, not only one**: The binding constraint is the window
+   with the least headroom (OpenCode Go weekly as well as monthly; Codex primary
+   and secondary; Claude 5-hour and weekly).
+
+5. **Antigravity configuration**: DESK_ANTIGRAVITY_CLI and
+   DESK_ANTIGRAVITY_ENVIRONMENT_ID must be set wherever pacing runs, so both
+   Antigravity pools report. This may include an env file the CLI loads.
+
+6. **Alarm**: A service at or above 85% in any window, a stale reading, or a
+   429/limit refusal in gateway logs notifies the VP thread once per state change.
+   Use existing wake or delivery paths; build no new harness.
+
+### Documenting GoModel embed origin authority and bound dashboard read duration (addresses #409)
+
+The pinned GoModel embed bundle shares the owner Desk's origin authority. This
+origin authority should be documented and evaluated independently of CSP
+considerations. Additionally, the desk should adopt a total read deadline rather
+ than relying on idle timeouts alone for the Desk exchange and loopback sidecar; a
+ delayed availability signal may not demonstrate an authorization issue. This
+ documentation should be kept separate from the four blockers associated with
+ the embedded dashboard integration.
+
+### Deferring dashboard deployment status until sidecar qualification (addresses #410)
+
+The generic Desk deploy status path can mark a contained PR as deployed and close
+its linked issue even without `--issue`, before the GoModel sidecar is installed
+and functional. Removing `Closes` from the PR body prevents merge-time closure,
+not necessarily deploy-time closure. Documentation should verify that the status
+path and functional embedded-view/sidecar qualification precede deployment
+reporting and issue closure. The VP will not report completion until the
+sidecar is configured and verified.
   plan, so an app approval is policy-binding and recorded but not enforced by
   GitHub. Acceptance rests on the record, not on a gate.
 - The reviewer app has no `workflows` permission, so a change touching
@@ -120,3 +179,22 @@ were merged on the shared account under the interim process.
 - There is no second human account and there will not be one. Independence comes
   from two independent agent reviewers; the app supplies a distinct identity that
   records their outcome and merges.
+
+### Parked documentation follow-ups from owner reset 2026-12-08 (addresses #383, #389)
+
+As part of the 2026-12-08 owner reset, the following documentation tasks were
+parked with no new assignments: #383, #389 (alongside #392 lane hardening,
+ordinary-role binding, fences, and follow-ups #395, #398). These relate to:
+
+1. **Ordinary-role binding documentation**: Clarify the ordinary-role binding
+   mechanism and its interaction with project coordination and decision routing.
+
+2. **Fences documentation**: Document the fence mechanisms for lane isolation and
+   their role in preventing cross-lane interference.
+
+3. **General documentation improvements**: Improve clarity and consistency across
+   the docs directory, including cross-referencing, example updates, and
+   outdated reference removal.
+
+These parked tasks should be addressed separately as part of ongoing documentation
+burn-down efforts, distinct from the active driver work currently in scope.
