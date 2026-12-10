@@ -457,12 +457,15 @@ async function api(req, res, route) {
   }
   if (route === "decisions/summary" && req.method === "GET") {
     const { environmentId } = await descriptor(true);
-    const rows = queryDecisions(path.join(dir, "decisions-ledger.sqlite"), { limit: 100 });
+    const ledger = path.join(dir, "decisions-ledger.sqlite");
+    const rows = queryDecisions(ledger, { limit: 100 });
+    const truncated = rows.length === 100
+      && queryDecisions(ledger, { limit: 1, beforeId: rows.at(-1).id }).length > 0;
     if ((await descriptor(true)).environmentId !== environmentId)
       fail(503, "T3 environment changed during the decision summary read. Retry.");
     const summary = summarizeDecisionLedger(rows);
     res.setHeader("cache-control", "no-store");
-    return json(res, { environmentId, summary });
+    return json(res, { environmentId, summary, window: { latestRows: 100, truncated } });
   }
   if (["status", "bootstrap"].includes(route) && req.method === "GET") {
     const desk = {

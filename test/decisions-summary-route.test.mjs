@@ -63,6 +63,7 @@ test("decision summary requires owner auth and returns only aggregate counts", a
     assert.equal(absent.headers.get("cache-control"), "no-store");
     const absentBody = await absent.json();
     assert.equal(absentBody.environmentId, "A");
+    assert.deepEqual(absentBody.window, { latestRows: 100, truncated: false });
     assert.equal(typeof absentBody.summary, "object");
     assert.equal(absentBody.summary.schema_version, 1);
     assert.equal(absentBody.summary.calibration.sample_count, 0);
@@ -89,6 +90,7 @@ test("decision summary requires owner auth and returns only aggregate counts", a
     assert.equal(present.status, 200);
     const body = await present.json();
     assert.equal(body.environmentId, "A");
+    assert.deepEqual(body.window, { latestRows: 100, truncated: false });
     const summary = body.summary;
     assert.equal(summary.schema_version, 1);
     assert.equal(summary.calibration.sample_count, 4);
@@ -100,19 +102,37 @@ test("decision summary requires owner auth and returns only aggregate counts", a
       + summary.rule_candidates.below_support_threshold
       + summary.rule_candidates.insufficient_data, summary.rule_candidates.total);
 
+    // A full window is labeled truncated when more rows exist beyond it.
+    for (let i = 5; i <= 105; i++) {
+      const rowId = recordDecision(ledgerPath, {
+        workflow: "triage", project: "demo", stateText: "secret-state-" + i,
+        subjectRef: "secret-subject-" + i,
+        decision: { source: "rule", action: "route-a", confidence: 1, reason: "secret-reason" },
+      });
+      assert.equal(rowId, i);
+      assert.equal(recordOutcome(ledgerPath, rowId, { action: "route-a", ok: true, notes: "secret-note" }), true);
+    }
+    const full = await owner("A");
+    assert.equal(full.status, 200);
+    const fullBody = await full.json();
+    assert.deepEqual(fullBody.window, { latestRows: 100, truncated: true });
+    assert.equal(fullBody.summary.calibration.sample_count, 100);
+
     // The response must contain only aggregate fields: no raw rows, previews, ids, or secrets.
-    const text = JSON.stringify(body);
-    for (const forbidden of [
-      "secret-state", "secret-subject", "secret-reason", "secret-note",
-      "\"state_text\"", "\"questions_json\"", "\"answers_json\"", "\"subject_ref\"",
-      "\"outcome_notes\"", "\"state_sha256\"", "\"rule_id\"", "\"input_tokens\"", "\"output_tokens\"",
-      "\"cost_usd\"", "\"model\"", "\"created_at\"", "\"outcome_at\"", "\"chosen_action\"", "\"outcome_action\"",
-      "\"id\"", "\"project\"", "\"workflow\"", "triage", "demo", "route-a", "route-b",
-    ]) {
-      assert.doesNotMatch(text, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+    for (const candidate of [body, fullBody]) {
+      const text = JSON.stringify(candidate);
+      for (const forbidden of [
+        "secret-state", "secret-subject", "secret-reason", "secret-note",
+        "\"state_text\"", "\"questions_json\"", "\"answers_json\"", "\"subject_ref\"",
+        "\"outcome_notes\"", "\"state_sha256\"", "\"rule_id\"", "\"input_tokens\"", "\"output_tokens\"",
+        "\"cost_usd\"", "\"model\"", "\"created_at\"", "\"outcome_at\"", "\"chosen_action\"", "\"outcome_action\"",
+        "\"id\"", "\"project\"", "\"workflow\"", "triage", "demo", "route-a", "route-b",
+      ]) {
+        assert.doesNotMatch(text, new RegExp(forbidden.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+      }
     }
     // Only the expected top-level keys.
-    assert.deepEqual(Object.keys(body).sort(), ["environmentId", "summary"].sort());
+    assert.deepEqual(Object.keys(body).sort(), ["environmentId", "summary", "window"].sort());
     assert.deepEqual(Object.keys(summary).sort(), ["calibration", "rule_candidates", "schema_version"].sort());
   } finally {
     const exited = once(desk, "exit");
