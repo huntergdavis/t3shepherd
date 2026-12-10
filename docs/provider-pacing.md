@@ -73,7 +73,8 @@ and values already in the process environment win:
 `DESK_ANTIGRAVITY_CLI`, `DESK_ANTIGRAVITY_ENVIRONMENT_ID`, `PACING_CLAUDE_CLI`,
 `PI_CODING_AGENT_DIR`, `CODEX_HOME`, `PROVIDER_PACING_ALARM_THREAD`,
 `PROVIDER_PACING_ALARM_STATE`, `PROVIDER_PACING_T3_CLI`,
-`PROVIDER_PACING_T3_HOME`, `PROVIDER_PACING_GATEWAY_UNIT`. It holds paths and
+`PROVIDER_PACING_T3_HOME`, `PROVIDER_PACING_GATEWAY_UNIT`,
+`PROVIDER_PACING_REFUSALS`. It holds paths and
 IDs only. See `packaging/provider-pacing.env.example`. To display host quota in
 the desk, set `DESK_ANTIGRAVITY_ENVIRONMENT_ID` to the local T3 environment, as
 for the Antigravity quota route. The desk will not read or return this host's
@@ -90,13 +91,56 @@ pacing data for an unbound, remote or re-paired environment.
   a long-window reset;
 - `unavailable`: no reading;
 - `limit-refusal`: a 429 or `rate_limit_error` for that provider in the
-  gateway journal (`journalctl --user -u t3shepherd-gateway`) in the last hour.
+  gateway journal (`journalctl --user -u t3shepherd-gateway`) in the last hour;
+- `quota-refusal` (with `capped`): an agent quota refusal is recorded and its
+  reset has not passed (see below).
 
 When a service's set of conditions differs from the last delivered set
 (including when it clears), one message goes to the VP thread through T3's own
 `t3 thread send`. The state file is written only after a successful send, so a
 failed delivery is retried on the next run. `--dry-run` prints the message and
 saves nothing.
+
+## Agent quota refusals (#431)
+
+A provider's refusal of a run is authoritative over its usage page. On
+2026-12-09T21:47Z (13:47 PST) agy /usage read the Antigravity Claude/GPT
+weekly pool as 50% remaining, but a run was refused with "Third-party quota
+reached ... Resets in 162h53m". Whoever sees such a refusal (worker,
+coordinator or VP) records it:
+
+    node scripts/provider-pacing-refusal.mjs --service antigravity-claude-gpt \
+      --message "Third-party quota reached ... Resets in 162h53m" \
+      [--observed-at 2026-12-09T21:47:00Z]
+    node scripts/provider-pacing-refusal.mjs --service SERVICE --resets-at 2026-12-16T16:40:00Z
+
+`--service` is a pacing service name (`claude`, `codex`, `opencode-go`,
+`antigravity-gemini`, `antigravity-claude-gpt`). The relative reset ("Resets
+in 1d 2h 30m", any of `d h m s`) is added to the observation time (default:
+now) to give an absolute ISO UTC time; `--resets-at` takes one directly and
+must end in `Z`. A message without a quota/limit phrase and a reset is
+rejected rather than guessed.
+
+**Record source and format.** `PROVIDER_PACING_REFUSALS` in the env file names
+an absolute JSON file (written mode 600, directory 700), for example under the
+desk data directory:
+
+    {"version":1,"refusals":[{"service":"antigravity-claude-gpt",
+      "observedAt":"2026-12-09T21:47:00.000Z","resetsAt":"2026-12-16T16:40:00.000Z",
+      "resetText":"Resets in 162h53m","source":"agent refusal"}]}
+
+Only the reset fragment is kept, never the full provider message. One record
+per service; a later reset replaces an earlier one, never the reverse. Each
+write drops expired records.
+
+**Effect.** While `resetsAt` is in the future, the service reads
+`capped (quota refusal)`, is not eligible and is never recommended, whatever
+its usage reading (or with no reading). The alarm adds `capped` and
+`quota-refusal` and its message names the reset time. At the reset the record
+stops applying on the next read, so the row returns to its usage reading and
+the alarm reports the change. Without `PROVIDER_PACING_REFUSALS`, or with a
+missing or malformed file, no refusal applies. Recording is a manual step: no
+agent output is captured automatically.
 
 ## Dispatch rule (coordinators and the VP)
 
