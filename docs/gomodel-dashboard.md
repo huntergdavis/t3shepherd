@@ -114,6 +114,7 @@ Two independent builds of the same patch produced byte-identical bundles, also f
 - **The embedded page now reads everything a read-only admin can see** (#422): provider, key and user lists, MCP and guardrail configuration, and the request log with request and response bodies, live. Secret fields are masked as above, but bodies are the owner's own traffic and cross as stored. The Desk shows it only to an owner session.
 - **The managed key is broad.** The pinned GoModel release cannot restrict `/admin` routes with `api_access`: `pattern.go` rejects admin patterns. The narrowest stock bearer that reads the whole gateway's usage is an independent, revocable managed key with exactly `api_access: ["admin"]`. It has no `standard`, `info`, inference, passthrough or wildcard group, no legacy flags and no user-path binding. Managed keys hold every admin permission within their scope. **If that bearer leaks, it can perform broad admin writes on the gateway** (keys, budgets, providers and so on) when it is used outside the sidecar. Only this sidecar's allowlist, which is code, makes the relay read-only. The `admin` group does keep the key away from `/v1` inference.
 - **Never the master key.** There is no fallback to the master key or any other credential.
+- **Embed origin authority.** The pinned embed bundle runs on the Desk origin and therefore shares owner Desk authority (no separate origin or sandbox today). Refs #409
 
 ## Deploy (VP only; not done by this change)
 
