@@ -231,6 +231,93 @@ test("readAntigravityUsage reports Gemini and the separate Claude/GPT pool in on
   assert.equal((await readAntigravityUsage({ env: {}, cwd: f.home, now })).state, "not-configured");
 });
 
+test("readAntigravityUsage skips disabled buckets but keeps the rest of the pool and the other pool (#441)", async t => {
+  // Claude/GPT 5-hour bucket is disabled; the weekly bucket and Gemini must still be reported.
+  const f = await agyFixture(t, {
+    groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.23, reset_time: "2026-12-14T17:35:52Z" },
+        { id: "gemini-5h", window: "5h", remaining_fraction: 1, reset_time: "2026-12-09T03:33:53Z" },
+      ] },
+      { name: "Claude and GPT models", buckets: [
+        { id: "3p-weekly", window: "weekly", remaining_fraction: 0.9, reset_time: "1970-01-01T00:00:00Z" },
+        { id: "3p-5h", window: "5h", remaining_fraction: 0.5, reset_time: "2026-12-09T03:33:53Z", disabled: true },
+      ] },
+    ],
+  });
+  const reading = await readAntigravityUsage({ env: f.env, cwd: f.home, now });
+  assert.equal(reading.state, "checked");
+  // Gemini's valid figure is unaffected by the Claude pool's disabled window.
+  assert.equal(reading.gemini.state, "reported");
+  assert.deepEqual(reading.gemini.windows.map(window => window.window), ["weekly", "5h"]);
+  // Claude/GPT keeps its weekly window; the disabled 5h window is skipped.
+  assert.equal(reading.claudeGpt.state, "reported");
+  assert.deepEqual(reading.claudeGpt.windows.map(window => window.window), ["weekly"]);
+  assert.equal(reading.claudeGpt.windows[0].remainingFraction, 0.9);
+  // A remaining_fraction reported as a string (e.g. "disabled") is likewise skipped, not fatal.
+  const badFraction = await agyFixture(t, {
+    groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.23, reset_time: "2026-12-14T17:35:52Z" },
+      ] },
+      { name: "Claude and GPT models", buckets: [
+        { id: "3p-weekly", window: "weekly", remaining_fraction: 0.9, reset_time: "1970-01-01T00:00:00Z" },
+        { id: "3p-5h", window: "5h", remaining_fraction: "disabled", reset_time: "2026-12-09T03:33:53Z" },
+      ] },
+    ],
+  });
+  const badReading = await readAntigravityUsage({ env: badFraction.env, cwd: badFraction.home, now });
+  assert.equal(badReading.state, "checked");
+  assert.equal(badReading.gemini.state, "reported");
+  assert.equal(badReading.claudeGpt.state, "reported");
+  assert.deepEqual(badReading.claudeGpt.windows.map(window => window.window), ["weekly"]);
+});
+
+test("readAntigravityUsage keeps a fully-disabled pool reported as unknown instead of unavailable (#441)", async t => {
+  // Every Claude/GPT bucket is disabled: the pool was checked but has no usable windows.
+  const f = await agyFixture(t, {
+    groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.23, reset_time: "2026-12-14T17:35:52Z" },
+        { id: "gemini-5h", window: "5h", remaining_fraction: 1, reset_time: "2026-12-09T03:33:53Z" },
+      ] },
+      { name: "Claude and GPT models", buckets: [
+        { id: "3p-weekly", window: "weekly", remaining_fraction: 0.9, reset_time: "1970-01-01T00:00:00Z", disabled: true },
+        { id: "3p-5h", window: "5h", remaining_fraction: 0.5, reset_time: "2026-12-09T03:33:53Z", disabled: true },
+      ] },
+    ],
+  });
+  const reading = await readAntigravityUsage({ env: f.env, cwd: f.home, now });
+  assert.equal(reading.state, "checked");
+  // Gemini remains reported with its valid windows.
+  assert.equal(reading.gemini.state, "reported");
+  assert.deepEqual(reading.gemini.windows.map(window => window.window), ["weekly", "5h"]);
+  // Claude/GPT is reported with no usable windows (unknown), not unavailable.
+  assert.equal(reading.claudeGpt.state, "reported");
+  assert.deepEqual(reading.claudeGpt.windows, []);
+
+  // Through the pacing report, the fully-disabled pool is unknown, not unavailable,
+  // and Gemini's valid figure still feeds the recommendation.
+  const report = await readProviderPacing({
+    env: {}, now,
+    readers: {
+      claude: () => ({ state: "unavailable" }),
+      codex: () => ({ state: "unavailable" }),
+      go: () => ({ state: "unavailable" }),
+      antigravity: () => reading,
+    },
+  });
+  const by = Object.fromEntries(report.services.map(service => [service.service, service]));
+  // Gemini's valid figure is still measured by pacing (state reported; action depends on usage).
+  assert.equal(by["antigravity-gemini"].state, "reported");
+  assert.ok(by["antigravity-gemini"].primary != null);
+  assert.equal(by["antigravity-claude-gpt"].state, "reported");
+  assert.equal(by["antigravity-claude-gpt"].action, "unknown");
+  assert.equal(by["antigravity-claude-gpt"].eligible, false);
+  // Gemini is measured and eligible if its headroom allows; Claude/GPT unknown is never recommended.
+  assert.notEqual(report.recommendations.FRONTIER.service, "antigravity-claude-gpt");
+});
+
 test("readProviderPacing assembles all five rows; unknown stays distinct from zero", async () => {
   const report = await readProviderPacing({
     env: {}, now,
