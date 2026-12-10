@@ -187,7 +187,7 @@ export const MEDIA_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFc
 export const INVOICE_CSV = "row_type,customer,model,total_cost\nline,/projects/t3shepherd,claude-fixture-4,4.80\ntotal,,,4.80\n";
 // The release's MCP tool catalog CSV header (handler_mcpcatalog.go), one
 // tool row whose description carries planted credentials, and a server row.
-export const MCP_CATALOG_CSV = "server,server_name,transport,enabled,status,tool,upstream_tool,description,read_only,destructive,exposed,shadowed_by,user_paths,disallowed_user_paths\n" +
+export const MCP_CATALOG_CSV = "server,server_name,transport,enabled,status,name,upstream_name,description,read_only,destructive,exposed,shadowed_by,user_paths,disallowed_user_paths\n" +
   `fixture-mcp,Fixture,http,true,connected,search,search,"Searches ""docs"", see https://mcp.fixture.invalid/x?key=${"PLANTED-MCP-QUERY-CREDENTIAL-422"} or Bearer ${"sk-PLANTEDCATALOGCELL422abcdef"}",true,false,true,,"/projects/a\n/projects/b",\n` +
   "empty-mcp,Empty,stdio,false,disconnected,,,,,,,,,\n";
 
