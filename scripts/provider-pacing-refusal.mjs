@@ -1,21 +1,26 @@
 #!/usr/bin/env node
-import { realpath } from "node:fs/promises";
+import { readFile as readTextFile, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { loadPacingEnv } from "../lib/pacing-env.mjs";
 import { pacingServiceNames } from "../lib/provider-pacing.mjs";
-import { clearQuotaRefusal, parseQuotaRefusal, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
+import { captureQuotaRefusal, clearQuotaRefusal, parseQuotaRefusal, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
 
 // Record an agent quota refusal (#431):
 //   node scripts/provider-pacing-refusal.mjs --service SERVICE
 //     (--message TEXT [--observed-at ISO-Z] | --resets-at ISO-Z)
+//   node scripts/provider-pacing-refusal.mjs capture --service SERVICE
+//     (--message TEXT | --message-file PATH | --stdin) [--observed-at ISO-Z]
 //   node scripts/provider-pacing-refusal.mjs clear SERVICE --reason TEXT
 // The service is capped in pacing until the reset, and the alarm reports it.
-// Only the "Resets in ..." fragment of the message is stored. `clear` is run
-// by the VP or owner only (procedural rule; not authenticated) and appends an
-// audited clear row that ends the service's current refusals.
+// Only the "Resets in ..." fragment of the message is stored. `capture` reads
+// raw agent output and records only when a quota refusal is found (exit 0 with
+// "no quota refusal captured" otherwise), so it is safe to run automatically.
+// `clear` is run by the VP or owner only (procedural rule; not authenticated)
+// and appends an audited clear row that ends the service's current refusals.
 // Exit 0: recorded; 1: write failed; 2: usage.
 
 const usage = "Usage: node scripts/provider-pacing-refusal.mjs --service SERVICE (--message TEXT [--observed-at ISO-Z] | --resets-at ISO-Z)\n" +
+  "       node scripts/provider-pacing-refusal.mjs capture --service SERVICE (--message TEXT | --message-file PATH | --stdin) [--observed-at ISO-Z]\n" +
   "       node scripts/provider-pacing-refusal.mjs clear SERVICE --reason TEXT   (VP or owner only)";
 const isoZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/;
 const validTime = value => isoZ.test(value) && Number.isFinite(Date.parse(value));
@@ -40,8 +45,60 @@ async function clear(args, env, nowMs) {
   }
 }
 
+async function capture(args, env, nowMs) {
+  const options = {};
+  for (let index = 0; index < args.length; index++) {
+    const key = args[index];
+    if (key === "--stdin") { options.stdin = "true"; continue; }
+    const value = args[index + 1];
+    if (!["--service", "--message", "--message-file", "--observed-at"].includes(key) || value == null) {
+      console.error(usage);
+      return 2;
+    }
+    options[key.slice(2)] = value;
+    index++;
+  }
+  if (!pacingServiceNames().includes(options.service)) {
+    console.error("provider-pacing-refusal: --service must be one of " + pacingServiceNames().join(", ") + ".");
+    return 2;
+  }
+  if (options["observed-at"] && !validTime(options["observed-at"])) {
+    console.error("provider-pacing-refusal: times must be valid ISO UTC with Z, e.g. 2026-12-16T15:00:00Z.\n" + usage);
+    return 2;
+  }
+  let message;
+  try {
+    if (options["message-file"] === "-" || options.stdin === "true" || options.message === "-") {
+      const chunks = [];
+      for await (const chunk of process.stdin) chunks.push(chunk);
+      message = Buffer.concat(chunks).toString("utf8");
+    } else if (options["message-file"]) {
+      message = await readTextFile(options["message-file"], "utf8");
+    } else message = options.message ?? null;
+  } catch (error) {
+    console.error("provider-pacing-refusal: " + error.message);
+    return 1;
+  }
+  if (message == null) { console.error(usage); return 2; }
+  try {
+    const kept = await captureQuotaRefusal(env.PROVIDER_PACING_REFUSALS, {
+      service: options.service, message, observedAt: options["observed-at"] ?? new Date(nowMs).toISOString(),
+    }, nowMs);
+    if (!kept) {
+      console.log("no quota refusal captured for " + options.service);
+      return 0;
+    }
+    console.log(options.service + " capped by agent quota refusal until " + kept.resetsAt + ".");
+    return 0;
+  } catch (error) {
+    console.error("provider-pacing-refusal: " + error.message);
+    return 1;
+  }
+}
+
 export async function main(args, env = loadPacingEnv(process.env), { now = Date.now } = {}) {
   if (args[0] === "clear") return clear(args.slice(1), env, now());
+  if (args[0] === "capture") return capture(args.slice(1), env, now());
   const options = {};
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index], value = args[index + 1];

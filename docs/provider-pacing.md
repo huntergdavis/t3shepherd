@@ -123,6 +123,15 @@ coordinator or VP) records it:
       [--observed-at 2026-12-09T21:47:00Z]
     node scripts/provider-pacing-refusal.mjs --service SERVICE --resets-at 2026-12-16T16:40:00Z
 
+To capture from raw agent output automatically (safe for a hook or pipeline:
+exits 0 with "no quota refusal captured" when none is found, and stores only
+the reset fragment, never the full message):
+
+    node scripts/provider-pacing-refusal.mjs capture --service antigravity-claude-gpt \
+      --message "$OUTPUT" [--observed-at 2026-12-09T21:47:00Z]
+    node scripts/provider-pacing-refusal.mjs capture --service SERVICE --message-file /path/to/output.txt
+    some-command 2>&1 | node scripts/provider-pacing-refusal.mjs capture --service SERVICE --stdin
+
 Clearing a refusal early (VP or owner only, #436; a procedural rule — the
 command does not authenticate its caller):
 
@@ -183,8 +192,10 @@ The CLI never writes either.
 
 The desk re-reads the file on
 every pacing request, so a record or clear applies at once rather than after
-its 120 s usage cache. Recording is a manual step: no agent output is captured
-automatically (automatic capture is a follow-up).
+its 120 s usage cache. The `capture` subcommand can be run automatically on raw
+agent output (it is a no-op when no quota refusal is found and stores only the
+reset fragment). Wiring capture into every agent runtime output path remains a
+follow-up.
 
 ## Dispatch rule (coordinators and the VP)
 
