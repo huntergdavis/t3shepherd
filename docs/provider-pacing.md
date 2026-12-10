@@ -89,6 +89,24 @@ returns scope-unverified when the reader's environment ID does not match, so the
 desk does not serve host pacing data for an unbound, remote or re-paired
 environment. Refs #401
 
+## Codex quota provenance (#401)
+
+Codex windows are selected by their reported duration, not by field position:
+`lib/codex-live-usage.mjs:44-45` reads `primary_window`/`secondary_window`, and
+`lib/provider-pacing.mjs:284-294` (`codexWindowName`/`codexWindow`) classifies each
+by its `limit_window_seconds`/`windowMinutes` (5h, weekly, monthly, custom), so a
+weekly-first account shape is handled regardless of which field carries which
+window. `lib/codex-rate-limits.mjs:24-26` applies the same duration-based
+`rateWindow` to rollout readings.
+
+A Codex observation's age is accounted for before its reset: `readingAge`
+(`lib/provider-pacing.mjs:158-166`) marks a reading stale when it is older than
+`staleAfterMs` (30 minutes), has no observation time, or its long window has
+reset. Because a Codex reading reports use as of its observation time, reported
+local use is a lower bound on current use for an aged reading; the staleness
+rule (and the desk's recomputation of age/reset validity on cached observations)
+keeps an aged reading from being treated as fresh. Refs #401
+
 ## Alarm
 
 `node scripts/provider-pacing-alarm.mjs [--dry-run]`, run every 10 minutes by
