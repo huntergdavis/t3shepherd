@@ -41,14 +41,12 @@ export const declinedReason = "completion-wake:declined";
 // Exit shape: { _tag: "Exit", requestId, exit: { _tag: "Success"|"Failure", cause: [{ _tag: "Fail", error: { _tag } }] } }
 // (see test/questions-view.test.mjs projectionExit/installProjectionSocket).
 export function isRecordedRejection(exit) {
-  if (!exit) return true;
-  if (exit._tag !== "Failure") return false;
+  if (!exit || exit._tag !== "Failure") return false;
   const causes = Array.isArray(exit.cause) ? exit.cause : [];
   const first = causes[0];
   const error = first && first._tag === "Fail" ? first.error : first;
   const tag = typeof error?._tag === "string" ? error._tag : "";
-  if (/reject/i.test(tag)) return true;
-  try { return /reject/i.test(JSON.stringify(exit)); } catch { return false; }
+  return /PreviouslyRejected/i.test(tag);
 }
 export const transientDispatchError = "completion-wake:transient-dispatch";
 

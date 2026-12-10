@@ -47,7 +47,9 @@ function fakeT3() {
     const mode = control.mode(payload, sends.length);
     // The observed production failure: the socket closes before T3 records anything.
     if (mode === "drop") throw new Error("T3 connection closed before confirmation.");
-    if (mode === "decline") throw new Error(request.rejection?.() ?? "T3 declined the request.");
+    if (mode === "decline") throw new Error(request.rejection?.({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "OrchestratorCommandPreviouslyRejectedError" } }] }) ?? "T3 declined the request.");
+    if (mode === "server-exit") throw new Error(request.rejection?.({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "SomeTransientServerError" } }] }) ?? "T3 server exited.");
+    if (mode === "server-die") throw new Error(request.rejection?.({ _tag: "Failure", cause: [{ _tag: "Die", defect: "boom" }] }) ?? "T3 died.");
     const prior = receipts.get(payload.commandId);
     let reply;
     if (prior) {
@@ -293,6 +295,19 @@ test("a declined send is recorded as missed and is not retried", async t => {
   assert.equal(f.deliveries().at(-1).outcome, "missed:declined");
   await wake.checkReadbacks();
   assert.equal(f.t3.sends.length, 1);
+});
+
+test("a transient non-reject Failure exit leaves the row uncertain and retried (#412)", async t => {
+  for (const mode of ["server-exit", "server-die"]) {
+    const f = setup(t);
+    t.after(() => f.db.close());
+    const wake = f.make();
+    await liveCompletion(f, wake, { mode: () => mode });
+    assert.equal(f.rows()[0].status, "uncertain", mode);
+    assert.equal(f.deliveries().filter(d => d.outcome === "missed:declined").length, 0, mode);
+    await wake.checkReadbacks();
+    assert.ok(f.t3.sends.length >= 1, mode);
+  }
 });
 
 test("redelivery survives reopening the outbox and a different message under the wake's ID is not overwritten", async t => {
