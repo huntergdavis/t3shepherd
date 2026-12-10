@@ -145,6 +145,10 @@ test("private Codex admits two sequential Responses continuations on one verifie
     mcpArgs,
     relay, confirmApply: () => { statusReads++; return applied; },
     observeRun: () => ({ id: runId, threadId: lane.threadId, status: "running", modelSelection: selection }),
+    // Rejection cases are deterministic (stale/wrong/missing state) and must not
+    // consume the full 3.5s default per attempt; keep the budget tight so the 35s
+    // test timeout is not eaten by expected 503 polling on slow CI hosts (#377).
+    admissionTimeoutMs: 200,
     verifyAppServer({ run, home, mcpArgs: approvedMcp }) {
       verifies++;
       assert.equal(run.id, "owned-run");
@@ -178,6 +182,7 @@ test("private Codex admits two sequential Responses continuations on one verifie
   firstComplete.resolve();
   assert.equal(await first.text(), "data: completed\n\n");
 
+  const rejectionStarted = Date.now();
   applied = { ...goodApply, appliedAt: new Date(now - 10000) };
   assert.equal((await send("stale apply")).status, 503);
   applied = goodApply;
@@ -189,6 +194,13 @@ test("private Codex admits two sequential Responses continuations on one verifie
   child = { ...effective, argv: effective.argv.slice(0, -2) };
   assert.equal((await send("missing MCP option")).status, 503);
   assert.equal(calls.length, 1);
+  const rejectionMs = Date.now() - rejectionStarted;
+  // #377: each deterministic rejection used to burn the full 3.5s default
+  // (4 x 3.5s = 14s), leaving too little headroom in the 35s test budget on
+  // slow CI hosts. The admission timeout is configurable for these known-bad
+  // cases; the 503 + no-upstream-call assertions above are unchanged.
+  assert.ok(rejectionMs < 5000,
+    `expected 4 deterministic admission rejections to stay well within test budget, took ${rejectionMs}ms`);
 
   child = effective;
   const before = { verifies, statusReads };
