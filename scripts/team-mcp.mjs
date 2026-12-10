@@ -3,6 +3,7 @@ import { createInterface } from "node:readline";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { createModelTierRouter } from "../lib/decisions/model-tier-router.mjs";
 import { isApprovalsRole } from "../public/team-roles.js";
 
 // Agents resolve addresses here, then send through their own T3 session.
@@ -30,6 +31,24 @@ const tool = {
     additionalProperties: false,
   },
 };
+const recommendModelTierTool = {
+  name: "recommend_model_tier",
+  description:
+    "Read-only advisory model-tier recommendation for planned repository paths. Offline default only (no live provider calls, no dispatch). Returns JSON advice and any policy warning; callers decide whether to act.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      paths: {
+        type: "array",
+        items: { type: "string" },
+        description: "Planned repository-relative paths to evaluate.",
+      },
+    },
+    required: ["paths"],
+    additionalProperties: false,
+  },
+};
+const tools = [tool, recommendModelTierTool];
 const lines = createInterface({ input: process.stdin });
 async function currentEnvironment() {
   const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
@@ -57,9 +76,18 @@ for await (const line of lines) {
         result = {};
         break;
       case "tools/list":
-        result = { tools: [tool] };
+        result = { tools };
         break;
       case "tools/call": {
+        if (req.params?.name === recommendModelTierTool.name) {
+          const { paths = null } = req.params?.arguments || {};
+          const recommend = createModelTierRouter(undefined, {
+            tierTablePath: process.env.MODEL_TIER_TABLE_PATH || undefined,
+          });
+          const advice = await recommend(paths);
+          result = { content: [{ type: "text", text: JSON.stringify(advice) }] };
+          break;
+        }
         if (req.params?.name !== tool.name) throw new Error("Unknown tool");
         const { project = null, role = null } = req.params.arguments || {};
         const environmentId = await currentEnvironment();
