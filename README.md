@@ -35,6 +35,28 @@ The assignment contains `assignmentId`, `scope` (the registered environment and 
 
 The Coordinator supplies the verified disposition. These commands provide advice and record outcomes without dispatching work. Invoking `route-task.mjs` with repository-relative paths still uses the path-based advisor.
 
+### Landed model-tier names
+
+The implemented tier names in `lib/decisions/model-tier-router.mjs` are `standard_impl`
+and `deep_design_debug` only (`adviceByTier`, lines 10-13). Their action/effort mapping is:
+
+| Tier (`adviceByTier` key) | Action | Effort |
+|---|---|---|
+| `standard_impl` | `standard` | `medium` |
+| `deep_design_debug` | `deep` | `high` |
+
+The deterministic rules in the same file map repository paths to these tiers
+(lines 43-50): `sensitive-path` => `deep_design_debug`, `single-doc` => `standard_impl`.
+The synthetic decision client's tier field is ignored; only its `probability` is used
+to choose between `deep_design_debug` (>= 0.8) and `standard_impl` (lines 59-61).
+
+The spec named a third tier, `mechanical_cheap`, but it was not implemented.
+`mechanical_cheap` is not a landed tier: there is no entry for it in `adviceByTier`
+(`lib/decisions/model-tier-router.mjs`, lines 10-13), and the documentation/single-file
+path rule (`single-doc`, line 49) maps documentation paths to `standard_impl`, not to
+a cheaper tier. The router therefore has no mechanical-only branch; the cheapest
+landed recommendation is `standard_impl` (`action: standard`, `effort: medium`).
+
 By default, advice also reads `lib/provider-pacing.mjs` and adds a sanitized `pacing` recommendation plus the selected T3 `provider` and concrete `model` within the chosen tier. FREE remains roster-first. A pacing read failure or a tier with no eligible service produces null provider/model fields and a reason; it does not dispatch or escalate automatically. Set `MODEL_TIER_PACING=off` only for legacy offline fixtures that must not read provider quota metadata.
 
 Pacing marks a reading older than 30 minutes as stale, paces every long window (the binding one has the least headroom), reads Codex usage live with Pi's login read-only, and alarms the VP once per state change. See [docs/provider-pacing.md](docs/provider-pacing.md) for sources, the shared env file, the alarm and the dispatch rule (#420).
