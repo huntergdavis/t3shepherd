@@ -155,7 +155,22 @@ window, like the 50% agy reading above, does not. The table and JSON then show
 `quota-refusal` and its message names the reset time. At the reset the record
 stops applying on the next read, so the row returns to its usage reading and
 the alarm reports the change. Without `PROVIDER_PACING_REFUSALS`, or with a
-missing or malformed file, no refusal applies. The desk re-reads the file on
+missing or malformed file, no refusal applies.
+
+**Ending a refusal early (VP ruling, #436).** Besides its reset, a refusal ends
+in exactly two ways:
+
+1. *Audited clear:* the VP or owner runs `clear SERVICE --reason "<text>"`,
+   which appends a clear row; it ends that service's refusals observed at or
+   before `clearedAt`, including a hand-written record with no `observedAt`.
+2. *Superseding live reading:* a fresh reading with headroom in a long window
+   that began after the refusal, as above. A record with no `observedAt`
+   cannot be superseded this way; only a clear or its reset ends it.
+
+Without either, a record with no `observedAt` still caps its service until
+its reset.
+
+The desk re-reads the file on
 every pacing request, so a record or clear applies at once rather than after
 its 120 s usage cache. Recording is a manual step: no agent output is captured
 automatically (automatic capture is a follow-up).

@@ -220,3 +220,17 @@ test("the desk cache re-reads refusals on every call, not after its TTL", async 
     { readRefusals: async () => { throw new Error("unreadable"); } });
   assert.equal((await failing())().services[0].eligible, true);
 });
+
+test("a refusal without observedAt still caps, until a clear exists", async () => {
+  const dir = await scratch();
+  try {
+    const path = join(dir, "refusals.json");
+    const now = Date.parse("2026-12-10T00:00:00Z");
+    await writeFile(path, JSON.stringify({ version: 1, refusals: [{ service: "codex", resetsAt: "2026-12-12T00:00:00Z" }] }));
+    assert.deepEqual(Object.keys(await readQuotaRefusals(path, now)), ["codex"], "no clear: still capped");
+    await clearQuotaRefusal(path, { service: "claude", reason: "other service" }, now);
+    assert.deepEqual(Object.keys(await readQuotaRefusals(path, now)), ["codex"], "a clear of another service does not apply");
+    await clearQuotaRefusal(path, { service: "codex", reason: "VP ruling" }, now + 1000);
+    assert.deepEqual(await readQuotaRefusals(path, now + 2000), {}, "a clear ends a refusal without observedAt");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
