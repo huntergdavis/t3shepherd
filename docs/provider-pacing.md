@@ -92,17 +92,17 @@ environment. Refs #401
 ## Codex quota provenance (#401)
 
 Codex windows are selected by their reported duration, not by field position:
-`lib/codex-live-usage.mjs:43-44` reads `primary_window`/`secondary_window`, and
-`lib/provider-pacing.mjs:284-293` (`codexWindowName`/`codexWindow`) classifies each
+`lib/codex-live-usage.mjs:44-45` reads `primary_window`/`secondary_window`, and
+`lib/provider-pacing.mjs:284-295` (`codexWindowName`/`codexWindow`) classifies each
 by its `limit_window_seconds`/`windowMinutes` (5h, weekly, monthly, custom), so a
 weekly-first account shape is handled regardless of which field carries which
-window. `lib/codex-rate-limits.mjs:28-29` applies the same duration-based
+window. `lib/codex-rate-limits.mjs:10-15` defines `rateWindow`, used at :29 and :34, applying the same duration-based
 `rateWindow` to rollout readings.
 
 A Codex observation's age is accounted for before its reset: `readingAge`
 (`lib/provider-pacing.mjs:133-140`) marks a reading stale when it is older than
-`staleAfterMs` (30 minutes), has no observation time, or its long window has
-reset. Because a Codex reading reports use as of its observation time, reported
+`staleAfterMs` (`lib/provider-pacing.mjs:33`), has no observation time, or its long window has
+reset (`lib/provider-pacing.mjs:83`, `lib/provider-pacing.mjs:189-191`). Because a Codex reading reports use as of its observation time, reported
 local use is a lower bound on current use for an aged reading; the staleness
 rule (and the desk's recomputation of age/reset validity on cached observations)
 keeps an aged reading from being treated as fresh. Refs #401
