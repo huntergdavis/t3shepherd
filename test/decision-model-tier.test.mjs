@@ -345,6 +345,22 @@ test("provider pacing maps each service to T3 without changing the tier roster c
   });
 });
 
+test("provider pacing passes frontier roster options to the selected result (#472)", () => {
+  const frontierRoster = {
+    "antigravity-gemini": { providerInstanceId: "antigravity", model: "gemini-4-carbon", options: "thought_level high" },
+  };
+  const result = providerForTier("deep", roster("frontier"), pacingReport("antigravity-gemini"), frontierRoster);
+  assert.equal(result.options, "thought_level high");
+});
+
+test("provider pacing omits frontier roster options when the roster marks none (#472)", () => {
+  const frontierRoster = {
+    codex: { providerInstanceId: "pilot-pi", model: "openai/gpt-6.2-sol", options: "-" },
+  };
+  const result = providerForTier("deep", roster("frontier"), pacingReport("codex"), frontierRoster);
+  assert.equal(Object.hasOwn(result, "options"), false);
+});
+
 test("provider pacing rejects inherited service keys in service lookup (#402)", () => {
   for (const key of ["__proto__", "constructor", "hasOwnProperty", "toString"]) {
     assert.deepEqual(providerForTier("deep", roster("frontier"), pacingReport(key)), {
