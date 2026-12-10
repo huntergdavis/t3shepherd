@@ -32,6 +32,8 @@ import { createHostMonitor } from "./lib/host-monitor.mjs";
 import { createTmpConsumers } from "./lib/tmp-consumers.mjs";
 import { prepareRoleHistory } from "./lib/role-history.mjs";
 import { PROJECTS } from "./lib/project-registry.mjs";
+import { queryDecisions } from "./lib/decision-ledger.mjs";
+import { summarizeDecisionLedger } from "./lib/decision-learn.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -452,6 +454,15 @@ async function api(req, res, route) {
       fail(503, "T3 environment changed during the usage read. Retry.");
     res.setHeader("cache-control", "no-store");
     return json(res, { environmentId, usage });
+  }
+  if (route === "decisions/summary" && req.method === "GET") {
+    const { environmentId } = await descriptor(true);
+    const rows = queryDecisions(path.join(dir, "decisions-ledger.sqlite"), { limit: 100 });
+    if ((await descriptor(true)).environmentId !== environmentId)
+      fail(503, "T3 environment changed during the decision summary read. Retry.");
+    const summary = summarizeDecisionLedger(rows);
+    res.setHeader("cache-control", "no-store");
+    return json(res, { environmentId, summary });
   }
   if (["status", "bootstrap"].includes(route) && req.method === "GET") {
     const desk = {
