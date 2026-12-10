@@ -132,6 +132,13 @@ function delegateRecords(view, item) {
 }
 function resolvedDelegateTask(records, item) {
   const end = Number.isFinite(item.delegate_completed_at) ? item.delegate_completed_at : Infinity;
+  // #419: T3 may record a task without a start time (startedAt is nullable). A child with
+  // exactly one app-owned record has no ambiguity: that record is its task, whatever its ID
+  // (a forked or continuation task need not match forkedFrom), unless it started after the run.
+  if (records.length === 1) {
+    const started = Date.parse(records[0].startedAt);
+    if (!Number.isFinite(started) || started <= end) return records[0].id;
+  }
   const timed = [];
   for (const task of records) {
     const started = Date.parse(task.startedAt);
@@ -144,8 +151,20 @@ function resolvedDelegateTask(records, item) {
   timed.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? -1 : Number(a[1] > b[1])));
   return timed[0]?.[1] ?? item.delegate_task;
 }
-const nativeDelegateReport = (view, item) => {
+// "delivered": T3 settled the result natively. "pending": the resolved task record shows a
+// delivery T3 still owes (pending or claimed). "unknown": no visible evidence either way, for
+// example when the record is outside the parent's bounded projection window (#419).
+const unsettledDelivery = new Set(["pending", "claimed"]);
+function delegateDelivery(view, item) {
   const records = delegateRecords(view, item);
+  if (nativeDelegateReport(view, item, records)) return "delivered";
+  const resolved = id(item.delegate_run_task) ? item.delegate_run_task : resolvedDelegateTask(records, item);
+  const owed = task => records.some(record => record.id === task && unsettledDelivery.has(record.completionDelivery?.state));
+  return (resolved === null ? records.some(record => owed(record.id)) : owed(resolved)) ? "pending" : "unknown";
+}
+const activeRunStatus = new Set(["preparing", "starting", "running", "waiting"]);
+const parentActive = (view, parent) => (view?.runs ?? []).some(run => run?.threadId === parent && activeRunStatus.has(run.status));
+const nativeDelegateReport = (view, item, records = delegateRecords(view, item)) => {
   const reported = task => (view?.messages ?? []).some(message => message.threadId === item.delegate_parent &&
     Array.isArray(message.delegatedCompletion?.taskIds) && message.delegatedCompletion.taskIds.includes(task) &&
     Date.parse(message.createdAt) >= item.delegate_requested_at);
@@ -254,6 +273,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         VALUES (NEW.command_id, 0, CAST(unixepoch('subsec') * 1000 AS INTEGER) + ${redeliveryInitialMs}, 1);
     END`);
   db.prepare("INSERT OR IGNORE INTO completion_shell_sweep_start VALUES (?, ?)").run(environment, now());
+  // This watcher's own start, unlike firstStart, which persists across restarts (#419).
+  const processStart = now();
   const firstStart = db.prepare("SELECT started_at FROM completion_shell_sweep_start WHERE environment=?").get(environment).started_at;
   const existing = db.prepare("SELECT 1 FROM completion_candidates WHERE environment=? AND project=? AND source=? AND run=?");
   const swept = db.prepare("INSERT INTO completion_shell_swept VALUES (?, ?)");
@@ -271,7 +292,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     FROM completion_candidates c JOIN completion_shell_observations o USING (command_id)
     ${joins}
     WHERE c.environment = ? AND c.validated = 1 AND c.status = 'pending'
-      AND (? IS NULL OR c.source = ? OR c.coordinator = ?)`);
+      AND (? IS NULL OR c.source = ? OR c.coordinator = ? OR d.parent = ?)`);
   const due = db.prepare(`SELECT c.*, ${detail}, r.attempts AS readback_attempts, r.redeliver
     FROM completion_shell_readbacks r JOIN completion_candidates c USING (command_id)
     ${joins}
@@ -896,8 +917,8 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       validate(view) {
         if (!active(view?.thread) || view.thread.id !== item.coordinator || view.thread.projectId !== item.project)
           throw new Error("Completion recipient changed.");
-        if (item.delegate_parent && item.delegate_parent === item.coordinator && nativeDelegateReport(view, item))
-          throw new Settled("native-delivered");
+        if (item.delegate_parent && item.delegate_parent === item.coordinator)
+          delegateSettlement(view, item, text === undefined);
         if (text === undefined) return;
         const matches = byId(view.messages, item.command_id);
         if (!matches.length) return;
@@ -910,14 +931,31 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   }
 
   // A delegate whose parent already received T3's own delegate report needs no wake.
-  function parentRequests(item) {
+  // Before a first send (#419): (1) a run that ended before this watcher started is
+  // startup backlog. Its report usually reached the parent long ago and fell outside the
+  // parent's bounded projection, so it wakes only when the parent visibly still owes the
+  // delivery. (2) While the parent is running and its record for the run's task still owes
+  // the delivery, T3 sends its own report after that run; the wake waits, and goes out only
+  // if the parent is idle with the delivery still owed (a lost report).
+  function delegateSettlement(view, item, first) {
+    const delivery = delegateDelivery(view, item);
+    if (delivery === "delivered") throw new Settled("native-delivered");
+    if (!first) return;
+    if (delivery !== "pending" && Number.isFinite(item.delegate_completed_at) && item.delegate_completed_at < processStart)
+      throw new Settled("native-prestart");
+    if (delivery === "pending" && parentActive(view, item.delegate_parent)) {
+      count("defer.delegate-parent-active");
+      throw new Error("Delegate parent is running with T3's own report pending.");
+    }
+  }
+  function parentRequests(item, first = false) {
     if (!item.delegate_parent || item.delegate_parent === item.coordinator) return [];
     return [{
       ...projection(item.delegate_parent),
       validate(view) {
         if (!active(view?.thread) || view.thread.id !== item.delegate_parent || view.thread.projectId !== item.project)
           throw new Error("Delegate parent changed.");
-        if (nativeDelegateReport(view, item)) throw new Settled("native-delivered");
+        delegateSettlement(view, item, first);
       },
     }];
   }
@@ -981,7 +1019,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       },
     };
     // A delegate's run was identified from the shell and its scope is rechecked at the send.
-    const receipt = (await exchange(environment, [recipientRequest(item), ...parentRequests(item),
+    const receipt = (await exchange(environment, [recipientRequest(item), ...parentRequests(item, true),
       ...(item.delegate_parent ? [] : [source]), {
       tag: "orchestration.dispatchCommand",
       // The source validator establishes and persists the result before this send.
@@ -1121,8 +1159,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       const keys = [...queue], signal = controller.signal;
       let rows;
       try {
-        rows = keys.includes(null) ? list.all(environment, null, null, null)
-          : keys.filter(key => key !== readbacks).flatMap(key => list.all(environment, key, key, key));
+        // A delegate row waiting on its parent's run (#419) is re-examined on the parent's updates.
+        rows = keys.includes(null) ? list.all(environment, null, null, null, null)
+          : keys.filter(key => key !== readbacks).flatMap(key => list.all(environment, key, key, key, key));
         if (keys.includes(readbacks)) rows.push(...due.all(environment, Date.now()));
       } catch {
         // Keep the keys for the next shell event or safety scan.
