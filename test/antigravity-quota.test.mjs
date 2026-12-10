@@ -7,9 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { cachedAntigravityQuota } from "../lib/antigravity-quota.mjs";
+import { cachedAntigravityQuota, readAntigravityUsage } from "../lib/antigravity-quota.mjs";
 
-async function fixture(t, resetTimes = ["2026-11-30T00:00:00Z", null]) {
+async function fixture(t, resetTimes = ["2026-11-30T00:00:00Z", "2026-11-30T05:00:00Z"]) {
   const home = await mkdtemp(join(tmpdir(), "antigravity-test-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cwd = join(home, "desk");
@@ -115,7 +115,7 @@ for (const version of ["1.5.17", "1.5.018", "1.5.99999999999999999999", "1.6.0",
 }
 
 test("Antigravity starts both commands in parallel and serves cached data during single-flight refresh", async t => {
-  const f = await fixture(t);
+  const f = await fixture(t, ["2026-11-30T00:00:00Z", "2026-11-30T05:00:00Z"]);
   const controller = new AbortController();
   t.after(() => controller.abort());
   let clock = 0, usageStamped = false;
@@ -139,7 +139,7 @@ test("Antigravity starts both commands in parallel and serves cached data during
   assert.deepEqual(result, { state: "checked",
     quota: { state: "reported", checkedAt: new Date(100).toISOString(), windows: [
       { window: "weekly", remainingFraction: 0, resetsAt: "2026-11-30T00:00:00.000Z" },
-      { window: "5h", remainingFraction: 0.75, resetsAt: null },
+      { window: "5h", remainingFraction: 0.75, resetsAt: "2026-11-30T05:00:00.000Z" },
     ] },
     aiCredits: { state: "reported", balance: 0, checkedAt: new Date(200).toISOString() },
   });
@@ -208,6 +208,115 @@ test("Antigravity preserves valid leap-day resets with fractional seconds and UT
   assert.deepEqual(usage.quota.windows.map(window => window.resetsAt), [
     "2028-02-28T21:45:00.123Z", "2028-03-01T04:59:59.250Z",
   ]);
+});
+
+test("Antigravity treats a null reset_time as no 5-hour window (VP #441 capture)", async t => {
+  // Exact redacted agy 1.5.28 /usage envelope captured by the VP on #441
+  // (2026-12-10T17:49:36Z). stdout 2,160 bytes, rc 0. Only the "usage" token
+  // counter fields were redacted; the command.data shape and values below are
+  // as reported. The 3p-5h bucket has remaining_fraction 1 with reset_time null
+  // (agy text view renders this as "disabled"); that must not reject the whole
+  // read or discard the other windows/pool.
+  const capture = {
+    conversation_id: "redacted",
+    status: "SUCCESS",
+    response: "redacted",
+    duration_seconds: 1,
+    num_turns: 0,
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            buckets: [
+              { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.0195, reset_time: "2026-12-14T17:35:52Z" },
+              { id: "gemini-5h", window: "5h", remaining_fraction: 1, reset_time: "2026-12-10T22:49:27Z" },
+            ],
+          },
+          {
+            name: "Claude and GPT models",
+            buckets: [
+              { id: "3p-weekly", window: "weekly", remaining_fraction: 0, reset_time: "2026-12-16T16:36:00Z" },
+              { id: "3p-5h", window: "5h", remaining_fraction: 1, reset_time: null },
+            ],
+          },
+        ],
+      },
+    },
+  };
+  const home = await mkdtemp(join(tmpdir(), "antigravity-test-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = join(home, "desk");
+  await mkdir(cwd);
+  const binary = join(home, "agy");
+  await writeFile(binary, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === '--version') { console.log('1.5.28'); process.exit(); }
+console.log(JSON.stringify(${JSON.stringify(capture)}));
+`, { mode: 0o700 });
+  const result = await readAntigravityUsage({
+    cwd,
+    env: { HOME: home, DESK_ANTIGRAVITY_CLI: binary },
+    now: () => Date.parse("2026-12-10T13:04:00Z"),
+  });
+  assert.equal(result.state, "checked");
+  assert.deepEqual(result.gemini, {
+    state: "reported",
+    windows: [
+      { window: "weekly", remainingFraction: 0.0195, resetsAt: "2026-12-14T17:35:52.000Z" },
+      { window: "5h", remainingFraction: 1, resetsAt: "2026-12-10T22:49:27.000Z" },
+    ],
+  });
+  // The 3p-5h bucket's null reset_time makes it "no 5-hour window" (unknown),
+  // not a whole-read/group failure. The weekly window and the Gemini pool remain.
+  assert.deepEqual(result.claudeGpt, {
+    state: "reported",
+    windows: [
+      { window: "weekly", remainingFraction: 0, resetsAt: "2026-12-16T16:36:00.000Z" },
+    ],
+  });
+});
+
+test("Antigravity keeps an exhausted null-reset 5h bucket as reported unknown (#441)", async t => {
+  // A 5h bucket exhausted (remaining_fraction 0) but with reset_time null must
+  // still be reported (unknown reset), not dropped as a "no window" bucket.
+  const home = await mkdtemp(join(tmpdir(), "antigravity-test-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const cwd = join(home, "desk");
+  await mkdir(cwd);
+  const binary = join(home, "agy");
+  const capture = {
+    status: "SUCCESS", num_turns: 0,
+    command: { name: "usage", data: { groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.2, reset_time: "2026-12-14T17:35:52Z" },
+        { id: "gemini-5h", window: "5h", remaining_fraction: 0, reset_time: null },
+      ]},
+      { name: "Claude and GPT models", buckets: [
+        { id: "3p-weekly", window: "weekly", remaining_fraction: 0.5, reset_time: "2026-12-16T16:36:00Z" },
+        { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_time: null },
+      ]},
+    ]}},
+  };
+  await writeFile(binary, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args.length === 1 && args[0] === '--version') { console.log('1.5.28'); process.exit(); }
+console.log(JSON.stringify(${JSON.stringify(capture)}));
+`, { mode: 0o700 });
+  const result = await readAntigravityUsage({
+    cwd, env: { HOME: home, DESK_ANTIGRAVITY_CLI: binary }, now: () => 1000,
+  });
+  assert.equal(result.state, "checked");
+  assert.deepEqual(result.gemini, { state: "reported", windows: [
+    { window: "weekly", remainingFraction: 0.2, resetsAt: "2026-12-14T17:35:52.000Z" },
+    { window: "5h", remainingFraction: 0, resetsAt: null },
+  ]});
+  assert.deepEqual(result.claudeGpt, { state: "reported", windows: [
+    { window: "weekly", remainingFraction: 0.5, resetsAt: "2026-12-16T16:36:00.000Z" },
+    { window: "5h", remainingFraction: 0, resetsAt: null },
+  ]});
 });
 
 test("Antigravity quota route checks owner and environment before and after a read", async t => {
