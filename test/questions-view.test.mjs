@@ -2423,9 +2423,9 @@ test("a successful empty Codex snapshot keeps its freshness beside a failed empt
     const card = [...view.elements.get("#desk-providers").children[0].querySelectorAll("article")][1];
     assert.deepEqual([...card.querySelectorAll("strong")].map(node => node.textContent), ["Codex", "Codex with Sheep Recall", "Codex third"]);
     const text = view.text(card);
-    assert.match(text, /Checked 2026-11-26T16:00:00Z · first failure/);
-    assert.match(text, /Checked 2026-11-26T16:30:00Z(?! ·)/);
-    assert.match(text, /Checked 2026-11-26T16:10:00Z · second failure/);
+    assert.match(text, /Checked 2026-11-26T16:00:00Z \(08:00 PST\) · first failure/);
+    assert.match(text, /Checked 2026-11-26T16:30:00Z \(08:30 PST\)(?! ·)/);
+    assert.match(text, /Checked 2026-11-26T16:10:00Z \(08:10 PST\) · second failure/);
     assert.doesNotMatch(text, /15:00:00Z/);
   } finally {
     toggle.onclick();
@@ -2474,7 +2474,7 @@ test("Gemini distinguishes same-name Antigravity quota by instance", async t => 
     await view.tick(0);
     const grid = view.elements.get("#desk-providers").children[0];
     const card = [...grid.querySelectorAll("article")].find(article => article.querySelectorAll("h3")[0]?.textContent === "Gemini");
-    const stamp = "Last checked " + new Date(checkedAt).toLocaleString();
+    const stamp = "Last checked 2026-11-26T00:00:00Z (16:00 PST)";
     assert.deepEqual([...card.children].map(node => node.textContent), [
       "Gemini", "API key check not configured on this desk.", "Gemini CLI usage not configured on this desk.",
       "Open Google AI Studio",
@@ -7072,7 +7072,7 @@ test("Gemini orders quota, credits, key state and unheaded CLI usage while keepi
     const lines = [...card.children].map(node => node.textContent);
     assert.deepEqual(lines.slice(0, 5), [
       "Gemini",
-      "Gemini weekly: 25% used · 75% left · resets " + new Date(reset).toLocaleString(),
+      "Gemini weekly: 25% used · 75% left · resets 2026-11-30T00:00:00Z (16:00 PST)",
       "Gemini five-hour: 0% used · 100% left · reset time unavailable",
       "Antigravity AI credits: 0",
       "API key: working · standard tier",
@@ -7081,7 +7081,7 @@ test("Gemini orders quota, credits, key state and unheaded CLI usage while keepi
     assert.match(lines[6], /^Gemini CLI · Last 7 days: 18 tokens · 1 requests/);
     assert.match(lines[7], /^gemini-test: 18 tokens · 1 requests/);
     assert.deepEqual(lines.slice(8), ["Open Google AI Studio",
-      "Antigravity checked " + new Date(checkedAt).toLocaleString()]);
+      "Antigravity checked 2026-11-26T00:00:00Z (16:00 PST)"]);
     for (const removed of [
       "Usage recorded by the Gemini CLI on this host",
       "Prepaid balance: Google shows it only in AI Studio (Dashboard, Billing); it offers no API for it.",
