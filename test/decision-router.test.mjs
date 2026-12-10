@@ -441,7 +441,7 @@ test("typed routing reuses rule short circuit and aborts the source at the deadl
   assert.equal(signal.aborted, true);
 });
 
-test("typed request body over 64 KiB reaches the client instead of invalid-input", async () => {
+test("a maximal valid typed request (43,623 bytes) reaches the client", async () => {
   let calls = 0;
   let seen;
   const control = "\u0001";
@@ -462,7 +462,7 @@ test("typed request body over 64 KiB reaches the client instead of invalid-input
   });
   // 4096 control chars (6 bytes each in JSON) + maxed question = 43,623-byte body.
   const result = await route(control.repeat(4096));
-  assert.equal(calls, 1, "client must be called for a valid large typed request");
+  assert.equal(calls, 1, "client must be called for a maximal valid typed request");
   assert.ok(Buffer.byteLength(JSON.stringify(seen)) > 40_000, "request body must be large");
   assert.equal(result.source, "gomodel");
   assert.equal(result.action, choices[0].value);
