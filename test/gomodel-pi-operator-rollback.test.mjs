@@ -132,7 +132,10 @@ test("force rollback during graceful shutdown signals only the owned gateway and
   }), "owned gateway SIGTERM");
   assert.equal(await readAcknowledgement(join(f.root, "run/restored.json")), null);
   await save(join(f.root, "run/force-rollback.json"), JSON.stringify({ planSha256: "0".repeat(64), pid: foreign.pid }));
-  assert.equal(await readAcknowledgement(join(f.root, "run/restored.json")), null);
+  await assert.rejects(until(async () => {
+    const restored = await readAcknowledgement(join(f.root, "run/restored.json"));
+    if (restored) return restored;
+  }, "wrong-plan force rollback to be ignored", 500), /Timed out waiting for wrong-plan force rollback to be ignored/);
   await exec(process.execPath, [operator, "rollback", f.root, "--force"]);
   await Promise.all([graceful, applied]);
   assert.equal(foreign.exitCode, null);
