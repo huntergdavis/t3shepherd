@@ -1501,3 +1501,33 @@ test("#439 parent-active deferral is bounded by the sweep window (6 h) so a long
   const counters = JSON.parse(f.logs.findLast(line => line.startsWith("Completion wake counters ")).slice("Completion wake counters ".length));
   assert.equal(counters["defer.delegate-parent-active-expired"], 1);
 });
+
+test("#454 parent-active deferral is bounded by the sweep window when delegate_completed_at is missing (uses row creation time)", async t => {
+  const f = busyParent(t, coordinator);
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  await f.wake.checkReadbacks(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0, "the wake waits while the parent runs with a pending record");
+  const [row] = f.rows();
+  assert.equal(row.status, "pending");
+  // Simulate a timestamp-less row: terminal_at missing, so delegate_completed_at is non-finite.
+  // The bound must still use a stored reference time (ledger observed_at, the row creation time).
+  f.db.prepare("UPDATE completion_shell_ledger SET terminal_at = NULL WHERE command_id = ?").run(row.command_id);
+
+  // Before the 6 h sweep window expires the deferral holds.
+  const observedAt = f.db.prepare("SELECT observed_at FROM completion_shell_ledger WHERE command_id = ?").get(row.command_id).observed_at;
+  const age = f.time() - observedAt;
+  f.advance(6 * 60 * 60_000 - age - 1);
+  await f.wake.recheck(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0, "deferral still holds inside the sweep window");
+
+  // Past the 6 h sweep window the fallback wakes once even without delegate_completed_at.
+  f.advance(2);
+  await f.wake.recheck(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 1, "deferral expires after the sweep window");
+  assert.equal(f.t3.sends[0].threadId, coordinator);
+  assert.equal(f.deliveries().at(-1).outcome, "delivered");
+  f.wake.report();
+  const counters = JSON.parse(f.logs.findLast(line => line.startsWith("Completion wake counters ")).slice("Completion wake counters ".length));
+  assert.equal(counters["defer.delegate-parent-active-expired"], 1);
+});

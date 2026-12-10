@@ -281,7 +281,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   const observe = db.prepare("INSERT OR IGNORE INTO completion_shell_observations(command_id) VALUES (?)");
   const setResult = db.prepare("UPDATE completion_shell_observations SET result_message=? WHERE command_id=? AND result_message IS NULL");
   const getResult = db.prepare("SELECT result_message FROM completion_shell_observations WHERE command_id=?");
-  const detail = `s.sweep_status, e.event, c.rowid AS observation_order, l.kind AS ledger_kind,
+  const detail = `s.sweep_status, e.event, c.rowid AS observation_order, l.kind AS ledger_kind, l.observed_at AS ledger_observed_at,
     d.parent AS delegate_parent, d.task_node AS delegate_task, d.requested_at AS delegate_requested_at,
     CASE WHEN d.command_id IS NULL THEN NULL ELSE l.terminal_at END AS delegate_completed_at`;
   const joins = `LEFT JOIN completion_shell_swept s USING (command_id)
@@ -948,7 +948,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       throw new Settled("native-prestart");
     }
     if (delivery === "pending" && parentActive(view, item.delegate_parent)) {
-      const completed = item.delegate_completed_at;
+      const completed = Number.isFinite(item.delegate_completed_at) ? item.delegate_completed_at : item.ledger_observed_at;
       if (!Number.isFinite(completed) || now() - completed <= sweepWindowMs) {
         count("defer.delegate-parent-active");
         const error = new Error("Delegate parent is running with T3's own report pending.");
