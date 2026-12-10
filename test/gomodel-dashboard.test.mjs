@@ -907,6 +907,10 @@ test("#422: redaction is linear: 8 MiB in under a second, still masking URL cred
     ["glued scheme", () => "https://" + "a".repeat(size)], ["stars", () => "a*".repeat(size / 2)],
     ["at signs", () => "https://h?" + "a@".repeat(size / 2)], ["slashes", () => "a/".repeat(size / 2)],
     ["bearer words", () => "Bearer ".repeat(size / 7)],
+    // Review A and B (#428 at fb0a05c3): "://" without a scheme before it.
+    ["bare ://", () => "://".repeat(size / 3)], ["digit scheme", () => "1://".repeat(size / 4)],
+    ["underscore scheme", () => "_://".repeat(size / 4)], ["bare ://@", () => "://@".repeat(size / 4)],
+    ["at digit scheme", () => "a@1://".repeat(size / 6)],
   ]) {
     const value = make();
     const begin = performance.now();
