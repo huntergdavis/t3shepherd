@@ -10,9 +10,10 @@ threshold is u ≥ 1 − r (85%), applied to each service-wide long window.
 
 **Final-day release** (owner `[provider-balancing]` addendum, 2026-12-09):
 within the final 24 hours before a weekly or monthly window resets,
-its reserve is released and the service may use that window up to 100%. For
-that window T = 1 and h = 1 − u, and its 85% reserve-only threshold does not
-apply; the action reads `reserve released` when it binds. The boundary is
+its reserve is released and that window is paced with r = 0 (#427): T = e and
+h = e − u, so the last day spreads out rather than becoming flatly eligible up
+to 100%. Its 85% reserve-only threshold does not apply; the action reads
+`reserve released` when it binds. The boundary is
 inclusive: exactly 24 hours to reset is released. Other long windows keep
 their reserve, 100% (or a reported limit) is still `capped`, and 5-hour
 windows still block at 85%. Only weekly and monthly windows are released: a
@@ -21,6 +22,23 @@ its reserve. A Codex window is monthly only when it lasts exactly 28, 29, 30
 or 31 days, and weekly only at exactly 7 days, compared in seconds (live
 usage) or whole minutes (rollouts); one second off is a custom window. Claude's per-model weekly windows are display-only: they carry the same
 `released` flag and headroom, but never bind the service or make it reserve-only.
+
+**Start-of-window allowance** (#427, VP): pacing uses max(e, 1/7) for a weekly
+window and max(e, 1/30) for a monthly window, so a service is on pace while
+u ≤ (1 − r) × max(e, 1/7) (weekly) or (1 − r) × max(e, 1/30) (monthly). For
+example 1% used just after a weekly reset (e = 0) is under pace. The reported
+`e` is still the measured elapsed fraction.
+
+**OpenCode Go 5% floor** (owner `[go-floor-5pct]`, 2026-12-10, via the VP):
+"For opencode-go, make sure there's always 5% left even on the last day of the
+week, as that model also handles my media server separately." OpenCode Go is
+never eligible at u ≥ 95% in any window (weekly, monthly or 5-hour): it is
+`reserve-only` there. The final-day release lifts Go only to 95%, and its
+final-day target is T = 0.95 × e. Other services are unchanged.
+
+**Reset times** (owner `[explicit-time-zones]`): the table's RESETS column shows
+the binding window's reset as ISO 8601 UTC with `Z`, and every other printed
+reset time uses the same form.
 
 ## What changed in #420
 
