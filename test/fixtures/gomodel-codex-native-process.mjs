@@ -124,7 +124,10 @@ if (mode === "auth") {
     assert.equal(url.searchParams.get("orchestrationProtocol"), "2");
     const ticket = url.searchParams.get("wsTicket");
     const session = tickets.get(ticket);
-    assert.ok(tickets.delete(ticket));
+    // Stock verifies websocket tickets without consuming them; the DPoP proof
+    // jti (not the ticket) is the single-use replay guard (issue #396,
+    // EnvironmentAuth.ts:1579-1635, SessionStore.verifyWebSocketToken).
+    assert.ok(session);
     sessions.set(socket, session);
     note("rpc");
   });
