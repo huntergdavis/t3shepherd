@@ -2,6 +2,20 @@
 // window, headroom and reading age. A stale reading says so and shows its age;
 // a failed or missing report never shows old numbers as current.
 
+// Explicit-zone desk time (#433): ISO UTC Z, then PST in parentheses per owner
+// [explicit-time-zones], so the owner never reads a bare local-clock time.
+export function formatDeskTime(iso) {
+  if (iso == null || iso === "") return String(iso ?? "");
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const utc = d.toISOString().replace(/\.\d{3}Z$/, "Z");
+  const pst = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles", hour: "2-digit", minute: "2-digit",
+    hourCycle: "h23", timeZoneName: "short",
+  }).format(d);
+  return `${utc} (${pst})`;
+}
+
 function percent(value) {
   return Number.isFinite(value) ? Math.round(value * 100) + "%" : "unknown";
 }
@@ -39,6 +53,6 @@ export function pacingCardLines(report) {
     (rec.FRONTIER?.service ?? "none eligible") + " · free models first" });
   const checked = Date.parse(report.checkedAt);
   if (Number.isFinite(checked))
-    lines.push({ text: "Checked " + new Date(checked).toLocaleString() + (report.refreshing ? " · refreshing" : ""), meta: true });
+    lines.push({ text: "Checked " + formatDeskTime(report.checkedAt) + (report.refreshing ? " · refreshing" : ""), meta: true });
   return lines;
 }

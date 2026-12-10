@@ -1,5 +1,5 @@
 import { compactDeskStatus, nextProviderReset } from "./compact-provider-usage.js";
-import { pacingCardLines } from "./provider-pacing-card.js";
+import { formatDeskTime, pacingCardLines } from "./provider-pacing-card.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
 import { mountProjectReport, projectReportKey } from "./reports.js";
 import { mountRoiPanel } from "./roi-panel.js";
@@ -2591,7 +2591,7 @@ function legacyProjectPanels(usageNodes) {
 function codexBalanceText(result) {
   if (!result) return "Checking…";
   const observed = Date.parse(result.observedAt);
-  const checked = Number.isFinite(observed) ? " · observed " + new Date(observed).toLocaleString() : "";
+  const checked = Number.isFinite(observed) ? " · observed " + formatDeskTime(observed) : "";
   if (result.state === "stale" || (["balance", "unlimited"].includes(result.state) &&
       !(Date.parse(result.validUntil) > Date.now()))) return "Stale · refresh needed" + checked;
   if (result.state === "balance") return result.balance + " credits" + checked;
@@ -2669,7 +2669,7 @@ function geminiStatusLines(status) {
       lines.push(tag("p", geminiUsageLine("Gemini CLI · Last 7 days", cli.week)));
       for (const model of cli.models || [])
         lines.push(tag("p", model.model + ": " + tokenCount(model.total) + " tokens · " + tokenCount(model.requests) + " requests (7 days)", "meta"));
-      if (cli.lastActivityAt) lines.push(tag("p", "Last request " + new Date(cli.lastActivityAt).toLocaleString(), "meta"));
+      if (cli.lastActivityAt) lines.push(tag("p", "Last request " + formatDeskTime(cli.lastActivityAt), "meta"));
     }
   } else if (cli.state === "not-configured") {
     lines.push(tag("p", "Gemini CLI usage not configured on this desk.", "muted"));
@@ -2714,7 +2714,7 @@ function providerRenderer(target) {
             const left = Number((100 * window.remainingFraction).toFixed(2));
             const used = Number((100 - left).toFixed(2));
             children.push(tag("p", label + ": " + used + "% used · " + left + "% left" +
-              (window.resetsAt ? " · resets " + new Date(window.resetsAt).toLocaleString() : " · reset time unavailable")));
+              (window.resetsAt ? " · resets " + formatDeskTime(window.resetsAt) : " · reset time unavailable")));
           }
         } else if (!cliChecking) {
           children.push(tag("p", "Antigravity CLI Gemini quota unavailable.", "muted"));
@@ -2730,7 +2730,7 @@ function providerRenderer(target) {
       const checks = [cliQuota ? antigravity.quota.checkedAt : undefined,
         cliCredits ? antigravity.aiCredits.checkedAt : undefined].map(value => Date.parse(value)).filter(Number.isFinite);
       if (checks.length)
-        children.push(tag("p", "Antigravity checked " + new Date(Math.min(...checks)).toLocaleString(), "meta"));
+        children.push(tag("p", "Antigravity checked " + formatDeskTime(Math.min(...checks)), "meta"));
       for (const provider of instances) {
         const usage = provider.usageLimits;
         const checked = Date.parse(usage?.checkedAt);
@@ -2743,9 +2743,9 @@ function providerRenderer(target) {
         children.push(tag("p", "T3 Antigravity quota · " + label, "meta"));
         for (const window of windows) {
           children.push(tag("p", window.label + ": " + window.usedPercent + "% used" +
-            (window.resetsAt ? " · resets " + window.resetsAt : "")));
+            (window.resetsAt ? " · resets " + formatDeskTime(window.resetsAt) : "")));
         }
-        children.push(tag("p", "Last checked " + new Date(checked).toLocaleString(), "meta"));
+        children.push(tag("p", "Last checked " + formatDeskTime(checked), "meta"));
       }
       const keySignIn = provider => provider.auth?.status === "authenticated" && provider.auth.type === "gemini-api-key" &&
         provider.usageLimits?.unavailable?.reason === "unsupported";
@@ -2760,10 +2760,10 @@ function providerRenderer(target) {
         const window = goUsage.windows[kind];
         children.push(tag("p", window ? label + ": " + window.usedPercent + "% used · " +
           Number(window.remainingPercent.toFixed(2)) + "% left" + (window.resetsAt
-            ? " · resets " + new Date(window.resetsAt).toLocaleString()
+            ? " · resets " + formatDeskTime(window.resetsAt)
             : " · reset time unavailable") : label + " usage unavailable.", window ? "" : "muted"));
       }
-      children.push(tag("p", "Checked " + new Date(goUsage.checkedAt).toLocaleString(), "meta"));
+      children.push(tag("p", "Checked " + formatDeskTime(goUsage.checkedAt), "meta"));
     }
     if (name === "Codex") {
       const balance = codexBalanceText(codexBalance);
@@ -2780,14 +2780,14 @@ function providerRenderer(target) {
       if (name !== "Codex" || accounts.length > 1 || (provider.displayName || provider.instanceId) !== name)
         children.push(tag("strong", provider.displayName || provider.instanceId));
       if (!usage) { children.push(tag("p", "Reset credits and usage windows unavailable.", "muted")); continue; }
-      children.push(tag("p", "Checked " + usage.checkedAt + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
+      children.push(tag("p", "Checked " + formatDeskTime(usage.checkedAt) + (usage.unavailable ? " · " + (usage.unavailable.message || usage.unavailable.reason) : ""), "meta"));
       children.push(tag("p", usage.resetCredits ? usage.resetCredits.availableCount + " reset credits" : "Reset credits not reported.", "meta"));
       if (usage.zeroSpendCap) children.push(tag("p", "Monthly spend cap: $0"));
       const genericOpenCode = name === "OpenCode Go" && !/opencode.*go|go.*opencode/i.test([provider.instanceId, provider.driver, provider.displayName].filter(Boolean).join(" "));
       const windows = (usage.windows || []).filter((window) => !genericOpenCode || /(?:^|[^a-z])go(?:$|[^a-z])/i.test([window.id, window.label, ...(window.modelIds || []), ...(window.providerIds || [])].join(" ")));
       for (const window of windows) {
         const scope = [window.modelIds?.length ? "models: " + window.modelIds.join(", ") : "", window.providerIds?.length ? "providers: " + window.providerIds.join(", ") : ""].filter(Boolean).join(" · ");
-        children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + window.resetsAt : "") + (scope ? " · " + scope : " · scope not specified")));
+        children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + formatDeskTime(window.resetsAt) : "") + (scope ? " · " + scope : " · scope not specified")));
       }
       if (!windows.some((window) => window.windowDurationMins === 60))
         children.push(tag("p", "Hourly usage not reported.", "meta"));
