@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { createCompletionWake, declinedReason, followCompletionShell } from "../completion-shell-wake.mjs";
+import { createCompletionWake, declinedReason, followCompletionShell, isRecordedRejection } from "../completion-shell-wake.mjs";
 import { completionWakeReport } from "../lib/completion-wake-report.mjs";
 import { createMergeBroker } from "../lib/merge-broker.mjs";
 import { mergeReadiness } from "../lib/merge-readiness.mjs";
@@ -1545,4 +1545,11 @@ test("#454 parent-active deferral is bounded by the sweep window when delegate_c
   f.wake.report();
   const counters = JSON.parse(f.logs.findLast(line => line.startsWith("Completion wake counters ")).slice("Completion wake counters ".length));
   assert.equal(counters["defer.delegate-parent-active-expired"], 1);
+});
+
+
+test("isRecordedRejection is false for missing exits (#412)", async t => {
+  assert.equal(isRecordedRejection(undefined), false);
+  assert.equal(isRecordedRejection(), false);
+  assert.equal(isRecordedRejection(null), false);
 });

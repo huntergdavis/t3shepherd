@@ -36,8 +36,8 @@ const sweepWindowMs = 6 * 60 * 60_000;
 const delegateGraceMs = 30_000;
 export const declinedReason = "completion-wake:declined";
 // T3 wraps a dispatchCommand in an Effect Exit. A recorded terminal rejection is a Failure
-// whose cause names a rejected command (PreviouslyRejected/...Rejected). Any other Failure
-// (defect, server exit) is transient/unrecorded and must not be treated as a decline.
+// whose cause's error _tag matches /PreviouslyRejected/i (wire tag OrchestratorCommandPreviouslyRejectedError).
+// Any other Failure (defect, server exit) is transient/unrecorded and must not be treated as a decline.
 // Exit shape: { _tag: "Exit", requestId, exit: { _tag: "Success"|"Failure", cause: [{ _tag: "Fail", error: { _tag } }] } }
 // (see test/questions-view.test.mjs projectionExit/installProjectionSocket).
 export function isRecordedRejection(exit) {
