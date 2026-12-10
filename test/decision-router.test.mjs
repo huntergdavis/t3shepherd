@@ -441,6 +441,33 @@ test("typed routing reuses rule short circuit and aborts the source at the deadl
   assert.equal(signal.aborted, true);
 });
 
+test("a maximal valid typed request (43,623 bytes) reaches the client", async () => {
+  let calls = 0;
+  let seen;
+  const control = "\u0001";
+  const choices = Array.from({ length: 8 }, (_, i) => ({
+    value: "v" + String(i).padStart(31, "0"),
+    description: control.repeat(256),
+  }));
+  const route = createTypedDecisionRouter({
+    specId: "big_v1", minConfidence: 0.75, fallbackAction: "defer", maxInputChars: 4096,
+    question: { name: "routing", type: "choice", instructions: control.repeat(1024), choices },
+  }, (request) => {
+    calls++;
+    seen = request.body;
+    return sourceReply({
+      type: "choice", choice: choices[0].value, confidence: 0.9,
+      probabilities: Object.fromEntries(choices.map((c, i) => [c.value, i === 0 ? 1 : 0])),
+    });
+  });
+  // 4096 control chars (6 bytes each in JSON) + maxed question = 43,623-byte body.
+  const result = await route(control.repeat(4096));
+  assert.equal(calls, 1, "client must be called for a maximal valid typed request");
+  assert.ok(Buffer.byteLength(JSON.stringify(seen)) > 40_000, "request body must be large");
+  assert.equal(result.source, "gomodel");
+  assert.equal(result.action, choices[0].value);
+});
+
 test("typed ledger records projected outcomes separately from predicate consumers", async t => {
   const dir = mkdtempSync(join(tmpdir(), "typed-decision-ledger-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
