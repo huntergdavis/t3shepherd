@@ -1362,6 +1362,21 @@ test("#416/#417 startup burst: delegates already reported before a watcher resta
   assert.equal(f.t3.sends.length, 0, "settled rows are not re-examined");
 });
 
+test("#439 native-prestart suppression reports volume (lost report before restart, record outside projection)", async t => {
+  // A run that ended before the watcher restart, with no parent record in the bounded projection:
+  // delivery is unknown, so the row settles native-prestart without a wake. The suppression must be
+  // counted so silent volume is visible (#439).
+  const f = burstFixture(t, [childOf(50), childOf(52), childOf(54)]);
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0);
+  f.wake.report();
+  const counters = JSON.parse(f.logs.findLast(line => line.startsWith("Completion wake counters ")).slice("Completion wake counters ".length));
+  assert.equal(counters["suppressed.native-prestart"], 3);
+  assert.equal(counters["suppressed.native-prestart.unknown-delivery"], 3);
+  assert.equal(counters["outcome.native-prestart"], 3);
+});
+
 test("#419 startup backlog: a visibly owed delivery still wakes once, a settled one does not", async t => {
   const f = burstFixture(t, [childOf(30), childOf(32)], { record: index => index === 0 ? "pending" : "delivered" });
   await f.wake.ingest(snapshot(f.threads));
@@ -1448,3 +1463,41 @@ for (const [state, wakes] of [["acknowledged", false], ["delivered", false], ["p
     assert.equal(f.deliveries().at(-1).outcome, wakes ? "delivered" : "native-delivered");
   });
 }
+
+test("#439 parent-active deferral uses its own reason, not defer.exchange", async t => {
+  const f = busyParent(t, coordinator);
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  f.wake.report();
+  const counters = JSON.parse(f.logs.findLast(line => line.startsWith("Completion wake counters ")).slice("Completion wake counters ".length));
+  assert.equal(counters["defer.delegate-parent-active"], 1);
+  assert.equal(counters["defer.exchange"], undefined);
+  assert.ok(f.logs.some(line => line.includes("Completion wake deferred: delegate parent is running with T3's own report pending.")));
+  assert.ok(!f.logs.includes("Completion wake result unavailable or dispatch unconfirmed."));
+});
+
+test("#439 parent-active deferral is bounded by the sweep window (6 h) so a long-busy parent does not block forever", async t => {
+  const f = busyParent(t, coordinator);
+  await f.wake.ingest(snapshot(f.threads));
+  await f.wake.sweep(); await f.wake.idle();
+  await f.wake.checkReadbacks(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0, "the wake waits while the parent runs with a pending record");
+  assert.equal(f.rows()[0].status, "pending");
+
+  // The parent stays active with a stuck pending record. The 6 h sweep window is the existing
+  // run-age bound; before it expires the deferral holds (T3 may still report after the run).
+  const age = 31_000; // delegateFixture default finishedAgo
+  f.advance(6 * 60 * 60_000 - age - 1);
+  await f.wake.recheck(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 0, "deferral still holds inside the sweep window");
+
+  // Past the 6 h sweep window the fallback wakes once even though the parent is still active.
+  f.advance(2);
+  await f.wake.recheck(); await f.wake.idle();
+  assert.equal(f.t3.sends.length, 1, "deferral expires after the sweep window");
+  assert.equal(f.t3.sends[0].threadId, coordinator);
+  assert.equal(f.deliveries().at(-1).outcome, "delivered");
+  f.wake.report();
+  const counters = JSON.parse(f.logs.findLast(line => line.startsWith("Completion wake counters ")).slice("Completion wake counters ".length));
+  assert.equal(counters["defer.delegate-parent-active-expired"], 1);
+});

@@ -931,21 +931,31 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   }
 
   // A delegate whose parent already received T3's own delegate report needs no wake.
-  // Before a first send (#419): (1) a run that ended before this watcher started is
+  // Before a first send (#419/#439): (1) a run that ended before this watcher started is
   // startup backlog. Its report usually reached the parent long ago and fell outside the
   // parent's bounded projection, so it wakes only when the parent visibly still owes the
   // delivery. (2) While the parent is running and its record for the run's task still owes
   // the delivery, T3 sends its own report after that run; the wake waits, and goes out only
-  // if the parent is idle with the delivery still owed (a lost report).
+  // if the parent is idle with the delivery still owed (a lost report). The deferral is
+  // bounded by the sweep window so a long-busy parent with a stuck record cannot block it.
   function delegateSettlement(view, item, first) {
     const delivery = delegateDelivery(view, item);
     if (delivery === "delivered") throw new Settled("native-delivered");
     if (!first) return;
-    if (delivery !== "pending" && Number.isFinite(item.delegate_completed_at) && item.delegate_completed_at < processStart)
+    if (delivery !== "pending" && Number.isFinite(item.delegate_completed_at) && item.delegate_completed_at < processStart) {
+      count("suppressed.native-prestart");
+      if (delivery === "unknown") count("suppressed.native-prestart.unknown-delivery");
       throw new Settled("native-prestart");
+    }
     if (delivery === "pending" && parentActive(view, item.delegate_parent)) {
-      count("defer.delegate-parent-active");
-      throw new Error("Delegate parent is running with T3's own report pending.");
+      const completed = item.delegate_completed_at;
+      if (!Number.isFinite(completed) || now() - completed <= sweepWindowMs) {
+        count("defer.delegate-parent-active");
+        const error = new Error("Delegate parent is running with T3's own report pending.");
+        error.deferReason = "parent-active";
+        throw error;
+      }
+      count("defer.delegate-parent-active-expired");
     }
   }
   function parentRequests(item, first = false) {
@@ -1184,8 +1194,12 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           if (error instanceof Settled) settle(item, error.outcome);
           else if (error?.message === declinedReason) settle(item, "missed:declined");
           else if (!signal.aborted) {
-            count("defer.exchange");
-            log("Completion wake result unavailable or dispatch unconfirmed.");
+            if (error?.deferReason === "parent-active") {
+              log("Completion wake deferred: delegate parent is running with T3's own report pending.");
+            } else {
+              count("defer.exchange");
+              log("Completion wake result unavailable or dispatch unconfirmed.");
+            }
             unconfirmed(item);
           }
         }
