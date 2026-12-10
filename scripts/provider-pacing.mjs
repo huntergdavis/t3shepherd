@@ -38,6 +38,8 @@ if (args.includes("--help") || args.some(arg => arg !== "--json")) {
       const notes = [
         ...(service.state !== "reported" && service.reason ? [service.reason] : []),
         ...(service.stale ? ["STALE: " + service.staleReason] : []),
+        ...(service.quotaRefusal ? ["agent quota refusal until " + service.quotaRefusal.resetsAt] : []),
+        ...(service.quotaRefusalSuperseded ? ["quota refusal superseded by reading " + service.quotaRefusalSuperseded.by] : []),
         ...(service.sourceKind === "rollout-fallback" ? ["Codex rollout fallback (" + service.fallbackReason + ")"] : []),
         ...(others.length ? ["also " + others.join(", ")] : []),
       ];

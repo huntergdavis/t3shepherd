@@ -15,6 +15,7 @@ import { cachedCodexCreditBalance } from "./lib/codex-credit-balance.mjs";
 import { cachedOpenCodeGoUsage } from "./lib/opencode-go-usage.mjs";
 import { loadPacingEnv } from "./lib/pacing-env.mjs";
 import { cachedProviderPacing, readProviderPacingRows } from "./lib/provider-pacing.mjs";
+import { readQuotaRefusals } from "./lib/quota-refusals.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
 import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
@@ -288,7 +289,7 @@ const antigravityQuota = cachedAntigravityQuota({ env: pacingEnv, cwd: dir, sign
 const pacingEnvironment = pacingEnv.DESK_ANTIGRAVITY_ENVIRONMENT_ID;
 const providerPacing = cachedProviderPacing(() => readProviderPacingRows({
   env: pacingEnv, cwd: dir, signal: antigravityLifetime.signal,
-}));
+}), Date.now, 120_000, { readRefusals: nowMs => readQuotaRefusals(pacingEnv.PROVIDER_PACING_REFUSALS, nowMs) });
 
 async function antigravityQuotaRoute(req, res) {
   const { environmentId } = await descriptor();
