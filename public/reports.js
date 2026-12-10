@@ -52,7 +52,10 @@ export function renderProjectReport(target, report) {
       }
       card.append(groups);
       const remaining = report.total - panel.count;
-      if (remaining) card.append(element("h4", "", "Remaining strict credits · " + remaining), chips(remaining, 0));
+      if (remaining) {
+        const label = panel.remainderLabel;
+        card.append(...(label ? [element("h4", "", label + " · " + remaining)] : []), chips(remaining, 0));
+      }
     }
     panels.append(card);
   }

@@ -41,7 +41,7 @@ export function poolradReport(progress, ledger, revision) {
     total,
     panels: [
       { title: "Bounded C callables", count: bounded, groups: [], description: "Aggregate count from the merged progress manifest." },
-      { title: "Strict full-C", count: ids.size, groups: strictGroups, description: "Credited functions grouped by original unit." },
+      { title: "Strict full-C", count: ids.size, groups: strictGroups, description: "Credited functions grouped by original unit.", remainderLabel: "Remaining strict credits" },
     ],
   };
 }
