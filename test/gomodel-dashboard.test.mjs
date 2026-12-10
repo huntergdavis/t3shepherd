@@ -690,7 +690,8 @@ test("#422: secret redaction masks secret fields at any depth and partial masks,
   for (const [text, masked] of [
     ["https://svc:pa" + quote + "SYNTHPW@mcp.invalid/sse?tok=a" + quote + "SYNTHQ", "https://" + REDACTED + "@mcp.invalid/sse?tok=" + REDACTED],
     ["foo_https://user:pw@h/x?k=v", "foo_https://" + REDACTED + "@h/x?k=" + REDACTED],
-    ["https://u:pa#ss@host/p", "https://" + REDACTED + "@host/p"],
+    // #430: a "#" before the last "@" starts a fragment to Go, so the mask runs to the URL's end.
+    ["https://u:pa#ss@host/p", "https://" + REDACTED],
     // Review B (#428 at ff98df67): "@" in the password; Go takes the last "@" before the path.
     ["https://user:p@ss@host.invalid/x", "https://" + REDACTED + "@host.invalid/x"],
     ["wss://a@b:c@d@host.invalid:8443?x=1", "wss://" + REDACTED + "@host.invalid:8443?x=" + REDACTED],
