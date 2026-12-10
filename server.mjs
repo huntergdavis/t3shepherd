@@ -348,13 +348,53 @@ async function goModelDashboardRoute(req, res, target) {
   };
   await verify();
   const answer = await goModelDashboard.forward(req.method, target, req.headers["x-gomodel-timezone"]);
-  await verify();
+  try {
+    await verify();
+  } catch (error) {
+    answer.stream?.close();
+    throw error;
+  }
   if (answer.refused) fail(answer.status, "Not available in the embedded GoModel dashboard.");
   if (answer.unavailable) fail(503, "GoModel dashboard unavailable.");
-  if (res.destroyed || req.aborted) return;
+  if (res.destroyed || req.aborted) return answer.stream?.close();
+  if (answer.stream) return relayGoModelStream(req, res, answer.stream, verify);
   res.statusCode = 200;
   res.setHeader("Content-Type", answer.type);
+  for (const [name, value] of Object.entries(answer.headers ?? {})) res.setHeader(name, value);
   res.end(answer.body);
+}
+
+// The live log stream (#422) stays owner-only while it runs: the owner
+// session and the environment are checked again every few seconds, and the
+// stream ends after a bounded lifetime (the page reconnects from its cursor).
+// Closing the frame or the panel closes the browser connection, which closes
+// the sidecar stream and, through it, the gateway's.
+const goModelStreamCheckMs = 5_000;
+const goModelStreamLifetimeMs = 10 * 60_000;
+function relayGoModelStream(req, res, stream, verify) {
+  let ended = false;
+  const end = () => {
+    if (ended) return;
+    ended = true;
+    clearInterval(check);
+    clearTimeout(lifetime);
+    stream.close();
+    if (!res.writableEnded) res.end();
+  };
+  const check = setInterval(() => verify().catch(end), goModelStreamCheckMs);
+  const lifetime = setTimeout(end, goModelStreamLifetimeMs);
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-store, no-transform");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.flushHeaders();
+  res.on("close", end);
+  req.on("aborted", end);
+  stream.response.on("data", (chunk) => { if (!ended) res.write(chunk); });
+  stream.response.on("end", end);
+  stream.response.on("error", end);
+  stream.response.on("aborted", end);
 }
 
 async function api(req, res, route) {

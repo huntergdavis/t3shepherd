@@ -1,5 +1,5 @@
-// #403: the Cost & ROI panel embeds GoModel's dashboard through an exact
-// read-only allowlist. Real Desk and real sidecar processes over a private
+// #403/#422: the Cost & ROI panel embeds GoModel's full dashboard through an
+// exact read-only allowlist. Real Desk and real sidecar processes over a private
 // Unix socket, a fake T3 and a fake GoModel gateway on loopback, synthetic
 // credentials and a synthetic pinned artifact. No live gateway, key or DB.
 import assert from "node:assert/strict";
@@ -12,11 +12,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { classifyDashboardRequest, dashboardTimezone, DASHBOARD_CSP } from "../lib/gomodel-dashboard-routes.mjs";
-import { DEFAULT_UPSTREAM_PORT, loadDashboardArtifact, readDashboardCredential, startDashboardSidecar } from "../lib/gomodel-dashboard-sidecar.mjs";
+import { classifyDashboardRequest, dashboardTimezone, DASHBOARD_CSP, exportDisposition } from "../lib/gomodel-dashboard-routes.mjs";
+import { ACCESS_PROJECTION, createDashboardSidecar, DEFAULT_UPSTREAM_PORT, liveFrame, loadDashboardArtifact, projectRuntimeConfig, readDashboardCredential,
+  startDashboardSidecar } from "../lib/gomodel-dashboard-sidecar.mjs";
 import { GOMODEL_RELEASE } from "../lib/gomodel-release.mjs";
-import { projectAggregate } from "../lib/gomodel-dashboard-projection.mjs";
-import { PERIOD_LABELS, syntheticUsage } from "./fixtures/gomodel-dashboard-upstream.mjs";
+import { projectAggregate, REDACTED, redactCsv, redactSecrets } from "../lib/gomodel-dashboard-projection.mjs";
+import { INVOICE_CSV, MCP_CATALOG_CSV, MEDIA_ID, MEDIA_PNG, PERIOD_LABELS, PLANTED, PLANTED_VALUES, serveSyntheticExtras, syntheticAdmin,
+  syntheticUsage } from "./fixtures/gomodel-dashboard-upstream.mjs";
 
 
 const key = "sk_gom_SYNTHETIC_DASHBOARD_BEARER_403_do_not_leak";
@@ -25,46 +27,101 @@ const repo = new URL("../", import.meta.url);
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
 const embedPatchSha256 = sha256(await readFile(new URL("../packaging/gomodel-dashboard-embed/embed.patch", import.meta.url)));
 
-// Every family the issue names, plus the stock page's raw and live reads.
+// Still refused after #422: writes' paths, deprecated aliases, the OAuth
+// callback, /version, /v1, unknown pages and malformed ids.
 const refusedTargets = [
-  "/admin/providers/status", "/admin/providers/config", "/admin/provider-credentials", "/admin/auth-keys",
-  "/admin/auth-keys/new", "/admin/users", "/admin/budgets", "/admin/rate-limits", "/admin/mcp-servers",
-  "/admin/guardrails", "/admin/plugins", "/admin/live/logs?types=usage", "/admin/request-logs",
-  "/admin/request-logs/stats?days=7", "/admin/usage/log?days=7", "/admin/usage/sessions?days=7",
-  "/admin/usage/breakdown?days=7", "/admin/usage/benchmark?days=7", "/admin/audit", "/admin/media/abc",
-  "/admin/models", "/admin/models/categories", "/admin/workflows", "/admin/runtime/refresh", "/version",
-  "/v1/chat/completions", "/v1/models", "/admin/dashboard/auth-keys", "/admin/dashboard/providers-config",
-  "/admin/static/index.html",
+  "/admin/providers/config", "/admin/auth-keys/new", "/admin/auth-keys/import", "/admin/runtime/refresh",
+  "/admin/usage/recalculate-pricing", "/admin/budgets/reset", "/admin/budgets/reset-one", "/admin/rate-limits/reset",
+  "/admin/audit", "/admin/audit/log", "/admin/audit/detail?log_id=x", "/admin/media/abc", "/admin/media/med_ABC",
+  "/admin/media/med_" + "0".repeat(32) + "/raw", "/admin/live/logs/x", "/admin/mcp-oauth/callback", "/admin/mcp-servers/x",
+  "/admin/workflows/a/deactivate", "/version", "/v1/chat/completions", "/v1/models", "/admin/dashboard/unknown-page",
+  "/admin/static/index.html", "/health", "/admin/runtime/settings/key",
 ];
 const malformedTargets = [
   "/admin/usage/summary/", "/admin/usage//summary", "/admin/usage/../auth-keys", "/admin/%75sage/summary",
-  "/admin/usage/summary?days=7&auth_key_id=k1", "/admin/usage/summary?session_id=s", "/admin/usage/summary?days=0",
-  "/admin/usage/summary?days=7&days=8", "/admin/usage/summary?start_date=2026-12-01", "/admin/usage/summary?days=%zz",
-  "/admin/usage/summary?interval=hourly", "/admin/usage/summary?limit=500", "/admin/usage/summary?search=x",
-  "/admin/access?x=1", "/admin/usage/summary?model=" + "m".repeat(5000),
+  "/admin/usage/summary?days=0", "/admin/usage/summary?days=7&days=8", "/admin/usage/summary?start_date=2026-12-01",
+  "/admin/usage/summary?days=%zz", "/admin/usage/summary?interval=hourly", "/admin/usage/summary?limit=500",
+  "/admin/usage/summary?search=x", "/admin/access?x=1", "/admin/usage/summary?model=" + "m".repeat(5000),
   "/admin/static/../manifest.json", "/admin/static/assets/app.js?v=1", "/admin/usage/summary#x",
+  "/admin/request-logs?bogus=1", "/admin/request-logs?limit=-1", "/admin/request-logs/detail?log_id=a&log_id=b",
+  "/admin/models/categories?x=1", "/admin/auth-keys?user_path=/x", "/admin/live/logs?types=Usage!", "/admin/live/logs?cursor=x",
+  "/admin/live/logs?search=x", "/admin/usage/invoice?format=pdf", "/admin/workflows/a%2Fb", "/admin/mcp-servers/../x/catalog",
+  "/admin/usage/benchmark?days=7", "/admin/dashboard/requests?search=a%0a", "/admin/mcp-servers/catalog?format=xml",
+];
+// Every read the pinned dashboard's pages make, with representative queries.
+const allowedReads = [
+  "/admin/usage/summary?days=30&auth_key_id=k1&session_id=s&operation=messages", "/admin/usage/daily?days=30&interval=weekly",
+  "/admin/usage/models?days=30", "/admin/usage/user-paths?days=30", "/admin/usage/labels?days=30", "/admin/usage/endpoints?days=30",
+  "/admin/cache/overview?days=30&interval=daily",
+  "/admin/usage/breakdown?days=30&rows=user_path&columns=period&metric=cost&interval=monthly&limit=10&user_path_depth=2",
+  "/admin/usage/sessions?days=30&limit=50&offset=0", "/admin/usage/log?days=30&search=x&limit=50&offset=0",
+  "/admin/usage/benchmark?parent=/&months=3&cost_basis=provider&top_users=5", "/admin/usage/throughput?granularity=minute",
+  "/admin/request-logs?days=30&limit=25&offset=0&status_code=200&stream=false&search=x",
+  "/admin/request-logs/sessions?days=30&limit=25&offset=0", "/admin/request-logs/stats?days=30&user_path=/projects",
+  "/admin/request-logs/detail?log_id=log-1", "/admin/request-logs/conversation?log_id=log-1&limit=50",
+  "/admin/providers/status", "/admin/provider-credentials", "/admin/provider-credentials/types", "/admin/budgets",
+  "/admin/budgets/settings", "/admin/rate-limits", "/admin/tagging/settings", "/admin/runtime/settings",
+  "/admin/models?category=all", "/admin/models/categories", "/admin/models/metadata?provider=anthropic&model=claude-fixture-4",
+  "/admin/virtual-models", "/admin/model-pricing-overrides", "/admin/mcp-servers",
+  "/admin/mcp-servers/fixture-mcp/catalog", "/admin/mcp-virtual-servers", "/admin/auth-keys", "/admin/users", "/admin/plugins",
+  "/admin/guardrails/types", "/admin/guardrails", "/admin/workflows", "/admin/workflows/guardrails", "/admin/workflows/wf-1",
+];
+// Every write route of the pinned release (internal/admin/routes.go).
+const writeRoutes = [
+  ["PUT", "/admin/runtime/settings/x"], ["POST", "/admin/usage/recalculate-pricing"], ["POST", "/admin/runtime/refresh"],
+  ["PUT", "/admin/provider-credentials"], ["DELETE", "/admin/provider-credentials/anthropic"], ["PUT", "/admin/budgets"],
+  ["DELETE", "/admin/budgets"], ["PUT", "/admin/budgets/settings"], ["POST", "/admin/budgets/reset-one"], ["POST", "/admin/budgets/reset"],
+  ["PUT", "/admin/rate-limits"], ["DELETE", "/admin/rate-limits"], ["POST", "/admin/rate-limits/reset-one"], ["POST", "/admin/rate-limits/reset"],
+  ["PUT", "/admin/tagging/settings"], ["PUT", "/admin/virtual-models"], ["DELETE", "/admin/virtual-models"], ["PUT", "/admin/mcp-servers"],
+  ["DELETE", "/admin/mcp-servers/fixture-mcp"], ["POST", "/admin/mcp-servers/fixture-mcp/reconnect"],
+  ["POST", "/admin/mcp-servers/fixture-mcp/oauth/start"], ["DELETE", "/admin/mcp-servers/fixture-mcp/oauth"],
+  ["PUT", "/admin/mcp-virtual-servers"], ["DELETE", "/admin/mcp-virtual-servers/v"], ["PUT", "/admin/model-pricing-overrides"],
+  ["DELETE", "/admin/model-pricing-overrides"], ["POST", "/admin/auth-keys"], ["POST", "/admin/auth-keys/import"],
+  ["PUT", "/admin/auth-keys/key-1/name"], ["PUT", "/admin/auth-keys/key-1/labels"], ["PUT", "/admin/auth-keys/key-1/allowed-models"],
+  ["PUT", "/admin/auth-keys/key-1/api-access"], ["PUT", "/admin/auth-keys/key-1/dashboard-access"],
+  ["PUT", "/admin/auth-keys/key-1/passthrough-access"], ["POST", "/admin/auth-keys/key-1/deactivate"], ["PUT", "/admin/users"],
+  ["DELETE", "/admin/users"], ["PUT", "/admin/guardrails"], ["DELETE", "/admin/guardrails"], ["POST", "/admin/workflows"],
+  ["POST", "/admin/workflows/wf-1/deactivate"], ["PATCH", "/admin/usage/summary"], ["POST", "/admin/live/logs"],
+  ["DELETE", "/admin/media/" + MEDIA_ID], ["POST", "/admin/usage/invoice"], ["POST", "/v1/chat/completions"],
 ];
 
-test("allowlist accepts only the aggregate reads, shell, assets and local projections", () => {
+test("allowlist accepts the dashboard's reads, shell, assets and local projections, and nothing else", () => {
   assert.deepEqual(classifyDashboardRequest("GET", "/admin/usage/summary?model=b&days=7&model=a&cache_mode=all"),
     { kind: "upstream", path: "/admin/usage/summary", query: "?cache_mode=all&days=7&model=b&model=a" });
+  for (const target of allowedReads) assert.equal(classifyDashboardRequest("GET", target).kind, "upstream", target);
   for (const path of ["/admin/usage/daily", "/admin/usage/models", "/admin/usage/user-paths", "/admin/usage/labels",
     "/admin/usage/endpoints", "/admin/cache/overview"])
     assert.equal(classifyDashboardRequest("HEAD", path + "?start_date=2026-12-01&end_date=2026-12-08&interval=daily").kind, "upstream");
-  assert.equal(classifyDashboardRequest("GET", "/admin/dashboard/usage/costs").kind, "shell");
+  for (const page of ["", "/overview", "/usage/costs", "/providers-config", "/requests", "/settings/guardrails", "/audit-logs", "/mcp-servers"])
+    assert.equal(classifyDashboardRequest("GET", "/admin/dashboard" + page).kind, "shell", page);
+  assert.equal(classifyDashboardRequest("GET", "/admin/dashboard/requests?search=a&session_id=b").kind, "shell");
   // Filters have no per-value length or count cap; only the query byte bound applies.
   assert.equal(classifyDashboardRequest("GET", "/admin/usage/models?model=" + "m".repeat(1000)).kind, "upstream");
   assert.equal(classifyDashboardRequest("GET", "/admin/usage/models?" + Array.from({ length: 100 }, (_, i) => "label=l" + i).join("&")).kind, "upstream");
-  assert.equal(classifyDashboardRequest("GET", "/admin/dashboard/usage?days=7").kind, "shell");
   assert.equal(classifyDashboardRequest("GET", "/admin/static/assets/index-DVYbMKF-.js").kind, "asset");
   assert.equal(classifyDashboardRequest("GET", "/admin/access").kind, "local");
+  assert.equal(classifyDashboardRequest("GET", "/admin/runtime/config").kind, "local");
+  // VP ruling 2026-12-09: the live stream, stored media and the invoice export are reads.
+  assert.deepEqual(classifyDashboardRequest("GET", "/admin/live/logs?types=request_log,audit,usage&cursor=18446744073709551615"),
+    { kind: "stream", path: "/admin/live/logs", query: "?cursor=18446744073709551615&types=request_log%2Caudit%2Cusage" });
+  assert.equal(classifyDashboardRequest("GET", "/admin/media/" + MEDIA_ID).kind, "media");
+  assert.deepEqual(classifyDashboardRequest("GET", "/admin/usage/invoice?days=30&parent=/"),
+    { kind: "export", path: "/admin/usage/invoice", query: "?days=30&parent=%2F", csv: true });
+  assert.equal(classifyDashboardRequest("GET", "/admin/usage/invoice?format=json").csv, false);
+  assert.equal(classifyDashboardRequest("GET", "/admin/mcp-servers/catalog?format=csv&server=fixture-mcp").csv, true);
+  assert.equal(classifyDashboardRequest("GET", "/admin/mcp-servers/catalog").csv, false);
   for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE", "get"])
     assert.deepEqual(classifyDashboardRequest(method, "/admin/usage/summary"), { refused: true, status: 405 });
+  for (const [method, path] of writeRoutes) assert.deepEqual(classifyDashboardRequest(method, path), { refused: true, status: 405 }, method + " " + path);
   for (const target of [...refusedTargets, ...malformedTargets])
     assert.equal(classifyDashboardRequest("GET", target).refused, true, target);
   assert.equal(dashboardTimezone("Europe/Berlin"), "Europe/Berlin");
   assert.equal(dashboardTimezone("UTC"), "UTC");
   for (const bad of ["Mars/Olympus", "../etc", "UTC\r\nx: y", "", undefined]) assert.equal(dashboardTimezone(bad), undefined);
+  assert.equal(exportDisposition('attachment; filename="gomodel-invoice-2026-12.csv"'), 'attachment; filename="gomodel-invoice-2026-12.csv"');
+  for (const bad of ['attachment; filename="../x.csv"', 'inline; filename="a.csv"', 'attachment; filename="a.html"', undefined])
+    assert.equal(exportDisposition(bad), undefined, String(bad));
+  assert.match(DASHBOARD_CSP, /media-src 'self' blob:/);
 });
 
 async function scratch(t) {
@@ -144,7 +201,7 @@ async function fixture(t, { credential = key, pinOverride } = {}) {
   const creds = join(dir, "creds");
   await mkdir(creds, { mode: 0o700 });
   if (credential) await writeFile(join(creds, "gomodel-dashboard-key"), credential + "\n", { mode: 0o400 });
-  const state = { environmentId: "env-alpha", revoked: false, mode: "ok", onRead: null, upstream: [], t3: [] };
+  const state = { environmentId: "env-alpha", revoked: false, mode: "ok", onRead: null, upstream: [], t3: [], streams: [] };
   const t3 = await listen(t, (req, res) => {
     state.t3.push(req.url);
     if (req.url === "/.well-known/t3/environment") return json(res, { environmentId: state.environmentId });
@@ -162,8 +219,10 @@ async function fixture(t, { credential = key, pinOverride } = {}) {
     if (state.mode === "redirect") { res.writeHead(302, { Location: "http://example.invalid/?k=" + key }); return res.end(); }
     if (state.mode === "html") { res.writeHead(200, { "Content-Type": "text/html" }); return res.end("<p>" + key + "</p>"); }
     if (state.mode === "error") return json(res, { error: "upstream failure " + key }, 500);
+    if (!state.answer && serveSyntheticExtras(req, res, { streams: state.streams, holdOpen: state.holdOpen ?? true,
+      ...(state.frames && { frames: state.frames }) })) return;
     const path = req.url.split("?")[0];
-    const body = state.answer ? state.answer(path, req) : syntheticUsage(path, req.url.split("?")[1]);
+    const body = state.answer ? state.answer(path, req) : syntheticAdmin(path, req.url.split("?")[1]);
     if (body === undefined) return json(res, { error: "not in fixture" }, 404);
     return json(res, body, 200, { "Set-Cookie": "gomodel_version_check=1", "X-Upstream-Only": "1" });
   });
@@ -225,19 +284,24 @@ test("owner-only relay: shell, assets, data, local projections; strict headers; 
   assert.equal(asset.headers.get("content-type"), "text/javascript; charset=utf-8");
   assert.equal(asset.body, f.art.files["assets/app-x1.js"]);
   assert.equal((await f.get("/desk/gomodel/admin/static/assets/missing.js")).status, 404);
-  const access = await f.get("/desk/gomodel/admin/access");
-  assert.deepEqual(JSON.parse(access.body).permissions, { "usage:read": "/" });
+  const access = JSON.parse((await f.get("/desk/gomodel/admin/access")).body);
+  assert.deepEqual(access, ACCESS_PROJECTION);
+  assert.equal(access.role, "", "no role label in the sidebar");
+  assert.ok(Object.keys(access.permissions).length === 13 && Object.entries(access.permissions)
+    .every(([name, root]) => name.endsWith(":read") && root === "/"), "read permissions only, so write controls hide");
   assert.equal(f.state.upstream.length, 0, "shell, assets and the access projection never call upstream");
   const runtime = await f.get("/desk/gomodel/admin/runtime/config");
   assert.equal(runtime.status, 200);
-  const flags = JSON.parse(runtime.body);
-  assert.equal(flags.DASHBOARD_LIVE_LOGS_ENABLED, "off");
-  assert.equal(flags.LOGGING_ENABLED, "off");
-  assert.equal(flags.CACHE_ENABLED, "on", "only the gateway's cache flag is taken from upstream");
-  assert.ok(!runtime.body.includes("REDIS") && !runtime.body.includes("SYNTHETIC_REDIS_SECRET"));
+  assert.deepEqual(JSON.parse(runtime.body), { CACHE_ENABLED: "on", LOGGING_ENABLED: "on", USAGE_ENABLED: "on",
+    BUDGETS_ENABLED: "on", RATE_LIMITS_ENABLED: "on", GUARDRAILS_ENABLED: "on", PLUGINS_ENABLED: "on", MCP_ENABLED: "on",
+    DASHBOARD_LIVE_LOGS_ENABLED: "on", INVOICE_EXPORT_ENABLED: "on", LOGGING_RETENTION_DAYS: "30",
+    USER_PATH_HEADER: "X-GoModel-User-Path", VIRTUAL_MODEL_STRATEGIES: "round_robin,weighted",
+    USAGE_PRICING_RECALCULATION_ENABLED: "off" });
+  assert.ok(!runtime.body.includes("REDIS") && !runtime.body.includes("SYNTHETIC_REDIS_SECRET") && !runtime.body.includes("UNDECLARED"));
   assert.deepEqual(f.state.upstream.map(r => r.url), ["/admin/runtime/config"]);
-  f.state.answer = (path) => path === "/admin/runtime/config" ? { CACHE_ENABLED: "off" } : syntheticUsage(path);
-  assert.equal(JSON.parse((await f.get("/desk/gomodel/admin/runtime/config")).body).CACHE_ENABLED, "off");
+  f.state.answer = (path) => path === "/admin/runtime/config" ? { CACHE_ENABLED: "off", REDIS_URL: "on" } : syntheticUsage(path);
+  assert.deepEqual(JSON.parse((await f.get("/desk/gomodel/admin/runtime/config")).body),
+    { CACHE_ENABLED: "off", REDIS_URL: "on", USAGE_PRICING_RECALCULATION_ENABLED: "off" });
   f.state.answer = null;
   f.state.upstream.length = 0;
 
@@ -278,7 +342,7 @@ test("owner-only relay: shell, assets, data, local projections; strict headers; 
   assert.ok(!(await readFile(join(f.dir, "desk", "roles.db"))).includes(key), "no credential in Desk storage");
 });
 
-test("every refused family, method and malformed target makes zero upstream requests", async t => {
+test("every write, refused family and malformed target makes zero upstream requests", async t => {
   const f = await fixture(t);
   // Raw targets: fetch would normalize dot segments and drop fragments first.
   const raw = (path, method = "GET") => new Promise((resolve, reject) => {
@@ -295,9 +359,10 @@ test("every refused family, method and malformed target makes zero upstream requ
     assert.ok([400, 404].includes(result.status), target + " -> " + result.status);
     noLeak(result);
   }
-  for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
-    const result = await f.get("/desk/gomodel/admin/usage/summary", { method });
-    assert.equal(result.status, 405, method);
+  for (const [method, path] of writeRoutes) {
+    const result = await f.get("/desk/gomodel" + path, { method });
+    assert.equal(result.status, 405, method + " " + path);
+    noLeak(result);
   }
   for (const alias of ["/desk/./gomodel/admin/usage/summary", "/desk/x/../gomodel/admin/usage/summary",
     "/desk/gomodel/admin/./usage/summary"])
@@ -412,8 +477,8 @@ test("the sidecar enforces the allowlist itself when called directly on its sock
   });
   for (const target of [...refusedTargets, ...malformedTargets.filter(target => !target.includes("#"))])
     assert.ok([400, 404].includes((await direct(target)).status), target);
-  for (const method of ["POST", "PUT", "PATCH", "DELETE"])
-    assert.equal((await direct("/admin/usage/summary", method)).status, 405, method);
+  for (const [method, path] of writeRoutes)
+    assert.equal((await direct(path, method)).status, 405, method + " " + path);
   assert.equal(f.state.upstream.length, 0, "no refused request reaches upstream from the socket either");
   const ok = await direct("/admin/usage/summary?days=7", "GET", { cookie: "session=owner", authorization: "Bearer " + browserBearer,
     "x-gomodel-user-path": "/projects/other", "x-gomodel-timezone": "Not/AZone" });
@@ -543,5 +608,316 @@ test("daily, weekly, monthly and yearly series cross the relay with their native
       assert.deepEqual((path === "/admin/cache/overview" ? body.daily : body).map(row => row.date), labels, path + " " + interval);
       assert.deepEqual(body, syntheticUsage(path, "interval=" + interval));
     }
+  }
+});
+
+function noSecret(text, label) {
+  assert.ok(!text.includes(key), label + ": the gateway credential must not cross");
+  for (const value of PLANTED_VALUES) assert.ok(!text.includes(value), label + ": planted " + value + " must not cross");
+}
+
+test("#422: every page read crosses the Desk as one GET with its secret fields masked", async t => {
+  const f = await fixture(t);
+  for (const target of allowedReads) {
+    const before = f.state.upstream.length;
+    const result = await f.get("/desk/gomodel" + target);
+    assert.equal(result.status, 200, target + " " + result.body);
+    assert.equal(result.headers.get("content-type"), "application/json");
+    noLeak(result);
+    noSecret(result.body, target);
+    const sent = f.state.upstream.slice(before);
+    assert.equal(sent.length, 1, target);
+    assert.equal(sent[0].method, "GET");
+    assert.equal(sent[0].url.split("?")[0], target.split("?")[0]);
+    assert.equal(sent[0].headers.authorization, "Bearer " + key);
+  }
+  // The masks keep the shape the page needs: how many keys, which headers.
+  const providers = JSON.parse((await f.get("/desk/gomodel/admin/provider-credentials")).body);
+  assert.deepEqual(providers[0].api_keys, [REDACTED]);
+  assert.equal(providers[0].service_account_json, REDACTED);
+  assert.equal(providers[0].base_url, "https://" + REDACTED + "@api.fixture.invalid/v1");
+  assert.equal(providers[0].name, "anthropic");
+  const mcp = JSON.parse((await f.get("/desk/gomodel/admin/mcp-servers")).body)[0];
+  assert.equal(mcp.url, "https://mcp.fixture.invalid/sse?access_token=" + REDACTED + "&region=" + REDACTED,
+    "a configured URL keeps its host and path; query values are masked");
+  const catalog = await f.get("/desk/gomodel/admin/mcp-servers/catalog?format=json");
+  assert.equal(catalog.status, 200);
+  assert.deepEqual(mcp.headers, { Authorization: REDACTED, "X-Fixture": "${env:FIXTURE_REF}" });
+  assert.deepEqual(mcp.env, { TOKEN: REDACTED });
+  assert.equal(mcp.oauth.client_secret, REDACTED);
+  assert.equal(mcp.oauth.access_token, REDACTED);
+  assert.equal(mcp.oauth.status, "signed_in");
+  const keys = JSON.parse((await f.get("/desk/gomodel/admin/auth-keys")).body);
+  assert.equal(keys[0].redacted_value, REDACTED);
+  assert.equal(keys[0].id, "key-1");
+  const detail = JSON.parse((await f.get("/desk/gomodel/admin/request-logs/detail?log_id=log-1")).body);
+  assert.equal(detail.data.request_headers.Authorization, REDACTED);
+  assert.equal(detail.data.request_headers["X-Api-Key"], REDACTED);
+  assert.equal(detail.data.request_headers["Content-Type"], "application/json");
+  assert.equal(detail.data.api_key_hash, REDACTED);
+  assert.deepEqual(detail.data.request_body, syntheticAdmin("/admin/request-logs/detail").data.request_body);
+  assert.equal(detail.usage.input_tokens, 1200, "token counts are not credentials");
+  // A non-aggregate answer still carrying the credential, or not JSON, is unavailable.
+  for (const answer of [() => [{ note: "see " + key }], () => "text"]) {
+    f.state.answer = (path) => path === "/admin/users" ? answer() : syntheticAdmin(path);
+    const result = await f.get("/desk/gomodel/admin/users");
+    assert.equal(result.status, 503);
+    noLeak(result);
+  }
+  f.state.answer = null;
+  assert.ok(!f.deskLog.text.includes(key) && !f.sidecar.log.text.includes(key));
+});
+
+test("#422: secret redaction masks secret fields at any depth and partial masks, and keeps everything else", () => {
+  const input = {
+    name: "x", api_keys: ["sk-pr***********def#1", "${env:KEY}"], nested: [{ client_secret: "s", deeper: { refresh_token: "r" } }],
+    headers: { "X-Goog-Api-Key": "k", Cookie: "c", Accept: "json" }, password: { value: "p", n: 3 },
+    note: "proxy http://u:pw@host:1 and Bearer abcdefghijkl and hint sk-pr***********def#2 stays ***bold***",
+    url: "wss://user:pw@mcp.example.invalid:8443/path/x?access_token=opaque&empty=&bare#frag", plain: "https://example.invalid/docs",
+    input_tokens: 5, max_tokens: 9, tokens: 3, key: "budget-key", token_count: 4, empty_secret: "", count: null,
+  };
+  assert.deepEqual(redactSecrets(input), {
+    name: "x", api_keys: [REDACTED, REDACTED], nested: [{ client_secret: REDACTED, deeper: { refresh_token: REDACTED } }],
+    headers: { "X-Goog-Api-Key": REDACTED, Cookie: REDACTED, Accept: "json" }, password: { value: REDACTED, n: 3 },
+    note: "proxy http://" + REDACTED + "@host:1 and Bearer " + REDACTED + " and hint " + REDACTED + " stays ***bold***",
+    url: "wss://" + REDACTED + "@mcp.example.invalid:8443/path/x?access_token=" + REDACTED + "&empty=&" + REDACTED + "#" + REDACTED,
+    plain: "https://example.invalid/docs",
+    input_tokens: 5, max_tokens: 9, tokens: 3, key: "budget-key", token_count: 4, empty_secret: "", count: null,
+  });
+  // Review A regressions (#428 at ff98df67): quotes inside userinfo or a query value, word-glued schemes,
+  // a fragment-like character in the password, and markup around a URL.
+  const quote = "'";
+  for (const [text, masked] of [
+    ["https://svc:pa" + quote + "SYNTHPW@mcp.invalid/sse?tok=a" + quote + "SYNTHQ", "https://" + REDACTED + "@mcp.invalid/sse?tok=" + REDACTED],
+    ["foo_https://user:pw@h/x?k=v", "foo_https://" + REDACTED + "@h/x?k=" + REDACTED],
+    ["https://u:pa#ss@host/p", "https://" + REDACTED + "@host/p"],
+    // Review B (#428 at ff98df67): "@" in the password; Go takes the last "@" before the path.
+    ["https://user:p@ss@host.invalid/x", "https://" + REDACTED + "@host.invalid/x"],
+    ["wss://a@b:c@d@host.invalid:8443?x=1", "wss://" + REDACTED + "@host.invalid:8443?x=" + REDACTED],
+    ["https://registry.invalid/@scope/pkg", "https://registry.invalid/@scope/pkg"],
+    ['x <a href="https://h/p?sig=abc">link</a> y', 'x <a href="https://h/p?sig=' + REDACTED + " y"],
+    ["see `https://h/?token=abc` end", "see `https://h/?token=" + REDACTED + " end"],
+  ]) {
+    assert.equal(redactSecrets({ text }).text, masked, text);
+    assert.ok(!/SYNTH|pw@|sig=abc|token=abc|pa#ss|p@ss|b:c/.test(redactSecrets({ text }).text), text);
+  }
+  assert.equal(redactSecrets("text"), undefined);
+  assert.equal(redactSecrets(null), undefined);
+  let deep = {};
+  for (let i = 0; i < 100; i++) deep = { child: deep };
+  assert.equal(redactSecrets(deep), undefined, "nesting past the bound is refused, not truncated");
+  assert.deepEqual(projectRuntimeConfig({ DEMO_MODE: "maybe", REDIS_URL: "redis://x", LICENSE_BADGE: "Pro", MCP_TOOL_DISCOVERY: "search",
+    USER_PATH_HEADER: "Bad Header", OTHER: "on" }), { LICENSE_BADGE: "Pro", MCP_TOOL_DISCOVERY: "search",
+    USAGE_PRICING_RECALCULATION_ENABLED: "off" });
+  assert.equal(projectRuntimeConfig([]), undefined);
+});
+
+async function readStream(response, until, timeoutMs = 5000) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  const deadline = Date.now() + timeoutMs;
+  while (!until(text) && Date.now() < deadline) {
+    const chunk = await Promise.race([reader.read(), delay(deadline - Date.now()).then(() => ({ done: true }))]);
+    if (chunk.done) break;
+    text += decoder.decode(chunk.value, { stream: true });
+  }
+  return { text, reader };
+}
+
+test("#422: the live log stream relays redacted events unbuffered and closes upstream when the frame closes", async t => {
+  const f = await fixture(t);
+  const controller = new AbortController();
+  const response = await fetch(f.origin + "/desk/gomodel/admin/live/logs?types=request_log,usage&cursor=0", {
+    headers: { Cookie: "session=owner", Authorization: "Bearer " + browserBearer }, signal: controller.signal });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("content-type"), "text/event-stream");
+  assert.equal(response.headers.get("set-cookie"), null);
+  // The upstream keeps the stream open, so these frames arrived unbuffered.
+  const { text } = await readStream(response, (seen) => seen.includes("usage.recorded"));
+  const frames = text.split("\n\n").filter(Boolean);
+  assert.equal(frames.length, 3, "heartbeat, request log and usage events; the unparsable frame is dropped: " + text);
+  assert.match(frames[1], /^id: 2\nevent: request_log\.completed\ndata: \{/);
+  const event = JSON.parse(frames[1].split("\ndata: ")[1]);
+  assert.equal(event.data.data.request_headers.Authorization, REDACTED);
+  assert.equal(event.data.api_key_hash, REDACTED);
+  assert.equal(event.data.usage.input_tokens, 1200);
+  assert.ok(!text.includes("comment line") && !text.includes("not json"));
+  noSecret(text, "live stream");
+  assert.equal(f.state.streams.length, 1);
+  const sent = f.state.upstream.at(-1);
+  assert.equal(sent.url, "/admin/live/logs?cursor=0&types=request_log%2Cusage");
+  assert.equal(sent.headers.authorization, "Bearer " + key);
+  assert.equal(sent.headers.accept, "text/event-stream");
+  // Closing the frame aborts the browser request: the Desk, the sidecar and the gateway connection all close.
+  controller.abort();
+  for (let i = 0; !f.state.streams[0].closed; i++) {
+    assert.ok(i < 100, "the gateway stream must close when the frame closes");
+    await delay(20);
+  }
+  // Owner-only and read-only like every other read.
+  for (const cookie of ["session=reader", ""]) {
+    const denied = await f.get("/desk/gomodel/admin/live/logs?types=usage", { cookie });
+    assert.ok([401, 403].includes(denied.status));
+  }
+  assert.equal((await f.get("/desk/gomodel/admin/live/logs", { method: "HEAD" })).status, 405);
+  assert.equal(f.state.streams.length, 1, "refused stream requests never reach the gateway");
+});
+
+test("#422: a live event carrying the credential ends the stream; so does revoking the owner session", async t => {
+  const f = await fixture(t);
+  assert.equal(liveFrame("data: [1,2]"), undefined, "an event must be a JSON object");
+  assert.equal(liveFrame(": heartbeat comment"), undefined);
+  assert.equal(liveFrame("id: 3\nevent: Bad Name\nretry: 1\ndata: {}"), "id: 3\ndata: {}\n\n");
+  // Unnamed text cannot be recognized as a secret; the relay checks for the credential itself.
+  f.state.frames = [`id: 1\nevent: usage.recorded\ndata: ${JSON.stringify({ seq: 1, data: { first: true } })}\n\n`,
+    `id: 2\nevent: usage.recorded\ndata: ${JSON.stringify({ seq: 2, data: { note: "see " + key } })}\n\n`];
+  const leaking = await fetch(f.origin + "/desk/gomodel/admin/live/logs?types=usage", { headers: { Cookie: "session=owner" } });
+  const { text, reader } = await readStream(leaking, () => false, 3000);
+  assert.ok(text.includes('"first":true') && !text.includes(key), text);
+  assert.equal((await reader.read()).done, true, "the stream ended");
+  for (let i = 0; !f.state.streams[0].closed; i++) { assert.ok(i < 100); await delay(20); }
+  // The Desk checks the owner session while the stream runs.
+  f.state.frames = undefined;
+  const live = await fetch(f.origin + "/desk/gomodel/admin/live/logs?types=usage", { headers: { Cookie: "session=owner" } });
+  const opened = await readStream(live, (seen) => seen.includes("usage.recorded"));
+  f.state.revoked = true;
+  const after = await readStream({ body: { getReader: () => opened.reader } }, () => false, 9000);
+  assert.equal((await opened.reader.read()).done, true, "revocation ends the stream: " + after.text);
+  for (let i = 0; !f.state.streams[1].closed; i++) { assert.ok(i < 100); await delay(20); }
+});
+
+test("#422: stored media crosses only as an allowed type; CSV exports are redacted and keep a plain file name", async t => {
+  const f = await fixture(t);
+  const media = await fetch(f.origin + "/desk/gomodel/admin/media/" + MEDIA_ID, { headers: { Cookie: "session=owner" } });
+  assert.equal(media.status, 200);
+  assert.equal(media.headers.get("content-type"), "image/png");
+  assert.equal(media.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(media.headers.get("set-cookie"), null);
+  assert.deepEqual(Buffer.from(await media.arrayBuffer()), MEDIA_PNG);
+  assert.equal(f.state.upstream.at(-1).headers.range, undefined);
+  const svg = await f.get("/desk/gomodel/admin/media/med_" + "f".repeat(32));
+  assert.equal(svg.status, 503, "a stored type outside the allowlist is unavailable");
+  assert.ok(!svg.body.includes("script"));
+  const tools = await f.get("/desk/gomodel/admin/mcp-servers/catalog?format=csv&server=fixture-mcp");
+  assert.equal(tools.status, 200, tools.body);
+  assert.equal(tools.headers.get("content-type"), "text/csv; charset=utf-8");
+  assert.equal(tools.headers.get("content-disposition"), 'attachment; filename="gomodel-mcp-tools.csv"');
+  assert.equal(tools.body, redactCsv(MCP_CATALOG_CSV));
+  assert.match(tools.body, /^server,server_name,transport,/);
+  assert.match(tools.body, /"Searches ""docs"", see https:\/\/mcp\.fixture\.invalid\/x\?key=\*{11} or Bearer \*{11}"/);
+  assert.match(tools.body, /"\/projects\/a\n\/projects\/b"/, "quoted multi-line cells survive");
+  noSecret(tools.body, "MCP catalog csv");
+  const csv = await f.get("/desk/gomodel/admin/usage/invoice?format=csv&days=30");
+  assert.equal(csv.status, 200);
+  assert.equal(csv.headers.get("content-type"), "text/csv; charset=utf-8");
+  assert.equal(csv.headers.get("content-disposition"), 'attachment; filename="gomodel-invoice-2026-12.csv"');
+  assert.equal(csv.body, INVOICE_CSV);
+  const json = await f.get("/desk/gomodel/admin/usage/invoice?format=json&days=30");
+  assert.equal(json.status, 200);
+  assert.equal(JSON.parse(json.body).customers[0].api_key, REDACTED);
+  noSecret(json.body, "invoice json");
+  for (const cookie of ["session=reader", ""]) {
+    assert.ok([401, 403].includes((await f.get("/desk/gomodel/admin/media/" + MEDIA_ID, { cookie })).status));
+    assert.ok([401, 403].includes((await f.get("/desk/gomodel/admin/usage/invoice?format=csv", { cookie })).status));
+  }
+  noSecret(csv.body + JSON.stringify([...csv.headers]), "invoice csv");
+});
+
+test("#422: CSV redaction masks secret-named columns and URL, bearer and hint text, and refuses malformed CSV", () => {
+  assert.equal(redactCsv("name,api_key,note\nx,sk-live-1,\"a,b\"\r\ny,,https://h/p?sig=abc#f\n"),
+    "name,api_key,note\nx," + REDACTED + ",\"a,b\"\ny,,https://h/p?sig=" + REDACTED + "#" + REDACTED + "\n");
+  assert.equal(redactCsv("a,\"b\nc"), undefined, "an unterminated quote is refused");
+  assert.equal(redactCsv("a,b\"c\n"), undefined, "a quote inside an unquoted cell is refused");
+  assert.equal(redactCsv(""), "");
+});
+
+// Reviewer slot B regression (#428 at 70ff7655): the sidecar alone, over TCP.
+async function bareSidecar(t, handler, options = {}) {
+  const listen = async (handle) => {
+    const server = createServer(handle).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+    return server.address().port;
+  };
+  const upstreamPort = await listen(handler);
+  const port = await listen(createDashboardSidecar({ credential: key, upstreamPort, ...options }));
+  return (path) => fetch("http://127.0.0.1:" + port + path);
+}
+
+test("#422: a quiet live stream outlives the connect timeout and survives the gateway's 15 s heartbeat", { timeout: 25_000 }, async t => {
+  // GoModel writes a heartbeat at once and then every 15 s (live broker default).
+  let upstreamClosed = false;
+  const get = await bareSidecar(t, (req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("id: 1\nevent: heartbeat\ndata: {\"seq\":1}\n\n");
+    const timer = setTimeout(() => res.write("id: 2\nevent: heartbeat\ndata: {\"seq\":2}\n\n"), 15_000);
+    res.on("close", () => { clearTimeout(timer); upstreamClosed = true; });
+  }, { timeoutMs: 2_000 });
+  const response = await get("/admin/live/logs?types=usage");
+  assert.equal(response.status, 200);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  assert.match(decoder.decode((await reader.read()).value), /^id: 1\nevent: heartbeat\n/);
+  const second = await reader.read();
+  assert.equal(second.done, false, "the stream ended before the next native heartbeat");
+  assert.match(decoder.decode(second.value), /^id: 2\nevent: heartbeat\n/);
+  await reader.cancel();
+  for (let i = 0; !upstreamClosed; i++) { assert.ok(i < 100, "client disconnect closes upstream"); await delay(20); }
+});
+
+test("#422: a live stream silent past its idle bound is closed upstream", async t => {
+  let upstreamClosed = false;
+  const get = await bareSidecar(t, (req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("id: 1\nevent: heartbeat\ndata: {\"seq\":1}\n\n");
+    res.on("close", () => { upstreamClosed = true; });
+  }, { liveIdleMs: 300 });
+  const response = await get("/admin/live/logs");
+  const { reader } = await readStream(response, (seen) => seen.includes("id: 1"));
+  assert.equal((await reader.read()).done, true);
+  for (let i = 0; !upstreamClosed; i++) { assert.ok(i < 100); await delay(20); }
+});
+
+// Review B / VP ruling (#428 at 12129c66): redaction is one linear pass. An
+// 8 MiB base64 image in a request-log body used to block the sidecar for
+// minutes; now 8 MiB is masked in under a second, URL credentials included.
+test("#422: redaction is linear: 8 MiB in under a second, still masking URL credentials", () => {
+  const image = Buffer.alloc(6 * 1024 * 1024, 7).toString("base64");
+  const quote = "'";
+  const cases = [
+    ["https://svc:pa" + quote + "SYNTHPW@mcp.invalid/sse?tok=a" + quote + "SYNTHQ", "https://" + REDACTED + "@mcp.invalid/sse?tok=" + REDACTED],
+    ["foo_https://u:p@h/x", "foo_https://" + REDACTED + "@h/x"],
+    ["https://user:p@ss@host.invalid/x", "https://" + REDACTED + "@host.invalid/x"],
+  ];
+  const text = cases.map(([raw]) => raw).join(" ") + " data:image/png;base64," + image + " " + cases.map(([raw]) => raw).join(" ");
+  assert.ok(text.length >= 8 * 1024 * 1024);
+  const started = performance.now();
+  const masked = redactSecrets({ body: text }).body;
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, "8 MiB redacted in " + Math.round(elapsed) + " ms");
+  const expected = cases.map(([, safe]) => safe).join(" ");
+  assert.ok(masked.startsWith(expected + " data:image/png;base64,"), masked.slice(0, 200));
+  assert.ok(masked.endsWith(" " + expected));
+  assert.ok(!/SYNTH|u:p@|p@ss/.test(masked));
+  // Hostile shapes at 1 MiB each: a quadratic rule would take minutes here.
+  const size = 1024 * 1024;
+  for (const [name, make] of [
+    ["letters", () => "a".repeat(size)], ["colons", () => "a:".repeat(size / 2)], ["schemes", () => "a://b".repeat(size / 5)],
+    ["glued scheme", () => "https://" + "a".repeat(size)], ["stars", () => "a*".repeat(size / 2)],
+    ["at signs", () => "https://h?" + "a@".repeat(size / 2)], ["slashes", () => "a/".repeat(size / 2)],
+    ["bearer words", () => "Bearer ".repeat(size / 7)],
+    // Review A and B (#428 at fb0a05c3): "://" without a scheme before it.
+    ["bare ://", () => "://".repeat(size / 3)], ["digit scheme", () => "1://".repeat(size / 4)],
+    ["underscore scheme", () => "_://".repeat(size / 4)], ["bare ://@", () => "://@".repeat(size / 4)],
+    ["at digit scheme", () => "a@1://".repeat(size / 6)],
+  ]) {
+    const value = make();
+    const begin = performance.now();
+    redactSecrets({ value });
+    liveFrame("id: 1\nevent: usage.recorded\ndata: " + JSON.stringify({ value }));
+    redactCsv("value\n" + value + "\n");
+    const took = performance.now() - begin;
+    assert.ok(took < 1000, name + ": " + Math.round(took) + " ms for 1 MiB through all three");
   }
 });
