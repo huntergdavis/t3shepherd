@@ -258,6 +258,28 @@ test("the status-label hook is skipped when the GitHub repository is overridden"
   assert.equal(existsSync(path.join(path.dirname(s.releases), "status-hook.log")), false);
 });
 
+test("a deploy with --skip-status defers deployment reporting and issue closure until qualification (#410)", (t) => {
+  const s = sandbox(t, { statusHook: 0 });
+  const r = s.run("desk", s.B, "--skip-status");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /status labels skipped \(--skip-status\)/);
+  assert.match(r.stdout, /after qualification run: node scripts\/status-label\.mjs deployed --project t3shepherd --sha [0-9a-f]{40}/);
+  assert.equal(existsSync(path.join(path.dirname(s.releases), "status-hook.log")), false);
+  assert.equal(readlinkSync(s.current), s.releaseB);
+});
+
+test("a deploy with --skip-status and --issue still defers the status hook and issue comment (#410)", (t) => {
+  const s = sandbox(t, { statusHook: 0 });
+  const r = s.run("desk", s.B, "--issue", "42", "--skip-status");
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /status labels skipped \(--skip-status\)/);
+  assert.match(r.stdout, /--issue 42/);
+  assert.equal(existsSync(path.join(path.dirname(s.releases), "status-hook.log")), false);
+  const ghLog = path.join(s.state, "gh.log");
+  const gh = existsSync(ghLog) ? readFileSync(ghLog, "utf8") : "";
+  assert.doesNotMatch(gh, /issue comment 42/);
+});
+
 test("the retry guidance for a failed hook keeps the issue number", (t) => {
   const s = sandbox(t, { statusHook: 1 });
   const r = s.run("desk", s.B, "--issue", "42");

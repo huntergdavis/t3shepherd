@@ -70,7 +70,7 @@ is authenticated as; each caller sets its own role's `GH_TOKEN`.
 |---|---|---|
 | `assign` | coordinator, when assigning | sets `in-progress` or `in-review`, removing the other; refused for a `deployed` item (a stale assignment never takes it back) |
 | `merged` | merge broker (#120), after a verified merge | refuses unless the PR is merged with a merge commit. Issues linked by GitHub's closing keywords only (`close/closes/closed`, `fix/fixes/fixed`, `resolve/resolves/resolved`; not "fixing" or "closing") plus any `--issue` become `ready-to-deploy` and lose `in-*`. An issue GitHub closed at **this** merge (its `closed` event names the merge commit) is reopened until deployed; an issue closed any other way is left untouched and reported. The PR is labelled last. `deployed` items are terminal and skipped, so a replayed receipt changes nothing |
-| `deployed` | deploy tool (#123), after a verified deploy | with `--sha`, every merged `ready-to-deploy` PR whose merge commit is contained in that commit (GitHub compare `identical|ahead`) and the **`ready-to-deploy`** issues it links get `deployed` and lose `ready-to-deploy`/`in-*`; issues are closed. `--issue N` deploys that issue directly. Each PR is labelled last, after its issues, so a failure part-way leaves the PR `ready-to-deploy` and the same call finishes the work. Refuses when 100 or more `ready-to-deploy` items exist (possibly partial list) |
+| `deployed` | deploy tool (#123), after a verified deploy | with `--sha`, every merged `ready-to-deploy` PR whose merge commit is contained in that commit (GitHub compare `identical|ahead`) and the **`ready-to-deploy`** issues it links get `deployed` and lose `ready-to-deploy`/`in-*`; issues are closed. `--issue N` deploys that issue directly. Each PR is labelled last, after its issues, so a failure part-way leaves the PR `ready-to-deploy` and the same call finishes the work. Refuses when 100 or more `ready-to-deploy` items exist (possibly partial list). `deploy.sh --skip-status` deploys the code without running this hook, for a feature that needs post-deploy functional qualification before deployment is reported or its issues are closed; run the hook manually only after qualification |
 
 The closing-issue set of a merged PR is fixed on the first run for each (repo, PR, merge SHA) and recorded in
 `$DESK_DATA/status-labels/ledger.jsonl` (append-only, 0600, first row wins). Retries and replays of `merged` and
@@ -96,6 +96,7 @@ own success; a hook failure must not undo a merge or a deploy.
   runs the hook with a minimal environment must still pass `PATH`, `HOME` (for `gh` auth) or `GH_TOKEN`, and `DESK_DATA`.) The permanent wiring is one call after the broker's merge verification step.
 - deploy tool, after the health checks pass:
   `node scripts/status-label.mjs deployed --project t3shepherd --sha <full-sha> [--issue <N>]`
+  (`deploy.sh` runs this automatically; pass `--skip-status` when a feature needs post-deploy functional qualification, then run it manually only after qualification so deployment reporting and issue closure do not precede it)
 
 `scripts/status.sh` already reads their stores and output when present (broker verdict database, `deploy.sh audit`)
 and says exactly what is missing when they are not.
