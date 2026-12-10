@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { parseClaudeReset, parseClaudeUsage } from "../lib/claude-usage.mjs";
 import { codexUsageEndpoint, parseCodexUsage, readCodexLiveUsage } from "../lib/codex-live-usage.mjs";
 import { loadPacingEnv, parsePacingEnv } from "../lib/pacing-env.mjs";
-import { cachedProviderPacing, computePacing, readCodexPacingUsage, readProviderPacing } from "../lib/provider-pacing.mjs";
+import { cachedProviderPacing, computePacing, ownerFloors, pacingPolicy, readCodexPacingUsage, readProviderPacing } from "../lib/provider-pacing.mjs";
 import { alarmConditions, alarmTransitions, gatewayRefusals, runProviderAlarm } from "../lib/provider-alarm.mjs";
 import { pacingCardLines } from "../public/provider-pacing-card.js";
 import { main as alarmMain } from "../scripts/provider-pacing-alarm.mjs";
@@ -167,22 +167,47 @@ test("owner [go-floor-5pct]: OpenCode Go is never eligible at 95% in any window;
   assert.equal(at94.primary.T, 0.9443);
   assert.deepEqual({ action: at94.action, eligible: at94.eligible, reserveOnly: at94.reserveOnly, mid: at94.mid },
     { action: "reserve released", eligible: true, reserveOnly: false, mid: "opencode-go" });
-  for (const weekly of [95, 99]) {
-    const held = go({ weekly, toReset: HOUR });
-    assert.deepEqual({ action: held.action, eligible: held.eligible, reserveOnly: held.reserveOnly, mid: held.mid },
-      { action: "reserve-only", eligible: false, reserveOnly: true, mid: null }, String(weekly));
-  }
+  // #434: at 95% or more Go is capped (owner floor), never reserve-only.
+  const floor = { action: "capped (owner floor)", capped: true, ownerFloor: true, eligible: false, reserveOnly: false, mid: null };
+  const pick = ({ action, capped, ownerFloor, eligible, reserveOnly, mid }) => ({ action, capped, ownerFloor, eligible, reserveOnly, mid });
+  for (const weekly of [95, 99]) assert.deepEqual(pick(go({ weekly, toReset: HOUR })), floor, String(weekly));
   // Outside the final day the 85% reserve still applies to Go.
   const outside = go({ weekly: 90, toReset: 3 * 24 * HOUR });
   assert.deepEqual({ action: outside.action, eligible: outside.eligible }, { action: "reserve-only", eligible: false });
-  // The monthly window and the 5-hour window carry the 95% floor as well.
-  assert.equal(go({ weekly: 10, toReset: 3 * 24 * HOUR, monthly: 95 }).action, "reserve-only");
-  assert.equal(go({ weekly: 10, toReset: 3 * 24 * HOUR, short: 95 }).reserveOnly, true);
+  assert.equal(go({ weekly: 94, toReset: 3 * 24 * HOUR }).action, "reserve-only");
+  // Every window carries the 95% floor: weekly outside the final day, monthly, and 5-hour.
+  assert.deepEqual(pick(go({ weekly: 95, toReset: 3 * 24 * HOUR })), floor);
+  assert.deepEqual(pick(go({ weekly: 10, toReset: 3 * 24 * HOUR, monthly: 95 })), floor);
+  assert.deepEqual(pick(go({ weekly: 10, toReset: 3 * 24 * HOUR, short: 95 })), floor);
   // Other services are unchanged: Claude at 95% weekly with 1 h left is paced with T = e and eligible.
   const [claude] = computePacing([{ ...goRow({ weekly: 95, toReset: HOUR }), service: "claude", label: "Claude", tiers: ["FRONTIER"] }],
     { now: NOW }).services;
   assert.deepEqual({ T: claude.primary.T, action: claude.action, eligible: claude.eligible },
     { T: 0.994, action: "reserve released", eligible: true });
+});
+
+test("#434: spike and override flags, or a caller's policy, never unlock OpenCode Go at its owner floor", () => {
+  assert.equal(Object.isFrozen(ownerFloors), true);
+  assert.equal(ownerFloors["opencode-go"], 0.95);
+  const flags = { spike: true, vpFlaggedSpike: true, override: true, ownerOverride: true, limitReached: false };
+  const goRow = (usedPercent, extra = {}) => ({ service: "opencode-go", label: "OpenCode Go", tiers: ["MID"], provenance: "fixture",
+    state: "reported", observedAt: iso(NOW), ...extra,
+    windows: [
+      { window: "weekly", kind: "long", usedPercent, resetsAt: iso(NOW + HOUR) },
+      { window: "monthly", kind: "long", usedPercent: 10, resetsAt: iso(NOW + 9 * 24 * HOUR) },
+      { window: "5h", kind: "short", usedPercent: 10, resetsAt: iso(NOW + HOUR) },
+    ] });
+  const permissive = { ...pacingPolicy, serviceCeiling: { "opencode-go": 1 }, reserveOnlyAt: 1, shortWindowBlock: 1 };
+  for (const policy of [pacingPolicy, permissive]) {
+    for (const extra of [{}, flags]) {
+      const report = computePacing([goRow(96, extra)], { now: NOW, policy });
+      const [go] = report.services;
+      assert.deepEqual({ action: go.action, capped: go.capped, reserveOnly: go.reserveOnly, eligible: go.eligible, mid: report.recommendations.MID.service },
+        { action: "capped (owner floor)", capped: true, reserveOnly: false, eligible: false, mid: null });
+    }
+  }
+  // The flags change nothing below the floor either: 94% on the final day stays eligible as before.
+  assert.equal(computePacing([goRow(94, flags)], { now: NOW }).services[0].action, "reserve released");
 });
 
 test("#427 start-of-window allowance: pace against max(e, 1/7) weekly and max(e, 1/30) monthly", () => {

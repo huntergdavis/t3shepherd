@@ -63,7 +63,7 @@ if (args.includes("--help") || args.some(arg => arg !== "--json")) {
         (pick.reason ? " · " + pick.reason : ""));
     }
     console.log("Unknown is not zero; stale, capped and reserve-only services are never recommended. Reserve-only services need a " +
-      "VP/owner-flagged spike, except that in the final 24 h before a weekly or monthly window's reset it is paced with r = 0 (T = e; OpenCode Go T = 0.95 × e and never eligible at 95%, owner [go-floor-5pct]); 5-hour windows still block at 85%. RESETS are UTC (Z). Role moves use hysteresis " + report.policy.hysteresis + " at idle moments (coordinator decision).");
+      "VP/owner-flagged spike, except that in the final 24 h before a weekly or monthly window's reset it is paced with r = 0 (T = e; OpenCode Go T = 0.95 × e, and at 95% in any window it is capped (owner floor), which no spike or override lifts, owner [go-floor-5pct]); 5-hour windows still block at 85%. RESETS are UTC (Z). Role moves use hysteresis " + report.policy.hysteresis + " at idle moments (coordinator decision).");
   }
   if (!report.services.some(service => service.state === "reported")) process.exitCode = 1;
 }

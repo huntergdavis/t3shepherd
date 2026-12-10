@@ -32,8 +32,10 @@ example 1% used just after a weekly reset (e = 0) is under pace. The reported
 **OpenCode Go 5% floor** (owner `[go-floor-5pct]`, 2026-12-10, via the VP):
 "For opencode-go, make sure there's always 5% left even on the last day of the
 week, as that model also handles my media server separately." OpenCode Go is
-never eligible at u ≥ 95% in any window (weekly, monthly or 5-hour): it is
-`reserve-only` there. The final-day release lifts Go only to 95%, and its
+never eligible at u ≥ 95% in any window (weekly, monthly or 5-hour). There
+it is `capped (owner floor)` (#434): never `reserve-only` and never eligible,
+and VP-flagged spikes, override flags or a caller's policy cannot unlock it.
+Only an explicit owner instruction for a specific case can override it. The final-day release lifts Go only to 95%, and its
 final-day target is T = 0.95 × e. Other services are unchanged.
 
 **Reset times** (owner `[explicit-time-zones]`): the table's RESETS column shows
