@@ -60,7 +60,7 @@ export function classifyRows(db, cutoffMs) {
     FROM completion_candidates c
     JOIN completion_shell_readbacks r ON r.command_id = c.command_id
     LEFT JOIN completion_shell_ledger l ON l.command_id = c.command_id
-    WHERE c.status = 'uncertain'
+    WHERE c.validated = 1 AND c.status = 'uncertain'
   `).all();
 
   let eligible = 0;
@@ -101,7 +101,7 @@ export function expireLegacyUncertain(db, { cutoffMs, apply = false, backupPath 
     const ledgerInsert = db.prepare(`INSERT OR IGNORE INTO completion_shell_ledger(command_id, kind, observed_at, terminal_at)
       VALUES (?, 'shell', ?, NULL)`);
     const candidateDeny = db.prepare(`UPDATE completion_candidates SET status = 'denied'
-      WHERE command_id = ? AND status = 'uncertain'`);
+      WHERE command_id = ? AND status = 'uncertain' AND validated = 1`);
     const readbackDelete = db.prepare(`DELETE FROM completion_shell_readbacks WHERE command_id = ?`);
     const ledgerSettle = db.prepare(`UPDATE completion_shell_ledger SET outcome = ?, outcome_at = ?
       WHERE command_id = ? AND outcome IS NULL`);
@@ -145,7 +145,7 @@ function main() {
     copyFileSync(dbPath, backupPath);
   }
 
-  const db = new DatabaseSync(dbPath);
+  const db = new DatabaseSync(dbPath, { readOnly: !args.apply });
   try {
     const result = expireLegacyUncertain(db, { cutoffMs, apply: args.apply, backupPath });
     console.log(JSON.stringify(result, null, 2));
