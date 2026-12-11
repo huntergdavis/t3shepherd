@@ -122,7 +122,8 @@ test("failed run with quota refusal text is captured and clamped (Refs #437)", a
     { thread: "coordinator", project, role: "Coordinator" },
   ];
   let now = sweepStart;
-  let captured = false;
+  let resolveCapture;
+  const captureDone = new Promise(resolve => { resolveCapture = resolve; });
   const wake = createCompletionWake({
     db, environment, allowedProjects: new Set([project]),
     readRoles: () => roles,
@@ -138,7 +139,7 @@ test("failed run with quota refusal text is captured and clamped (Refs #437)", a
         service, message, observedAt: runRecord?.completedAt,
         source: "auto", runId: runRecord?.id, clampResetAt: "2026-11-24T06:00:00.000Z",
       }, now);
-      captured = true;
+      resolveCapture();
     },
     async exchange(_env, requests) {
       const values = [];
@@ -162,8 +163,7 @@ test("failed run with quota refusal text is captured and clamped (Refs #437)", a
   now += 120_000;
   await wake.sweep();
   await wake.idle();
-  for (let i = 0; i < 200 && !captured; i++) await new Promise(setImmediate);
-  assert.equal(captured, true);
+  await captureDone;
 
   const stored = JSON.parse(await readFile(refusalsPath, "utf8"));
   assert.equal(stored.refusals.length, 1);
@@ -306,4 +306,66 @@ test("a hanging refusal capture does not delay or change settlement (Refs #437)"
     db.prepare("SELECT status FROM completion_candidates").all().map(r => r.status),
     ["accepted"],
   );
+});
+
+test("interrupted run is neither staged nor captured (same as main, Refs #437)", async t => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const interruptedRun = "run:worker:int1";
+  const result = {
+    id: "assistant-int", threadId: "worker", runId: interruptedRun, role: "assistant",
+    streaming: false, createdAt: time, text: "Third-party quota reached. Resets in 2h.",
+  };
+  const views = new Map([
+    ["worker", {
+      thread: { id: "worker", projectId: project, latestRunId: interruptedRun, status: "interrupted", latestRunCompletedAt: time },
+      runs: [{ id: interruptedRun, threadId: "worker", status: "interrupted", completedAt: time,
+        modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" } }],
+      messages: [result],
+    }],
+    ["coordinator", { thread: coordinator, messages: [] }],
+  ]);
+  const roles = [
+    { thread: "worker", project, role: "Reviewer 2" },
+    { thread: "coordinator", project, role: "Coordinator" },
+  ];
+  let now = sweepStart;
+  const sent = [];
+  const captured = [];
+  const wake = createCompletionWake({
+    db, environment, allowedProjects: new Set([project]),
+    readRoles: () => roles,
+    withRoles: (_env, commit) => commit(roles),
+    log: () => {},
+    now: () => now,
+    captureRefusal: async ({ message }) => { captured.push(message); },
+    async exchange(_env, requests) {
+      const values = [];
+      for (const request of requests) {
+        let reply;
+        if (request.tag === "orchestration.getThreadProjection") {
+          reply = views.get(request.payload.threadId);
+        } else {
+          request.onSendAttempt();
+          sent.push(request.payload);
+          reply = { sequence: 19 };
+        }
+        request.validate?.(reply);
+        values.push(reply);
+      }
+      return values;
+    },
+  });
+
+  await wake.ingest(snapshot([worker("running"), coordinator]));
+  now += 120_000;
+  await wake.ingest([{ kind: "thread.updated", location: "active", sequence: 2,
+    thread: { id: "worker", projectId: project, latestRunId: interruptedRun, status: "interrupted", latestRunCompletedAt: time } }]);
+  await wake.sweep();
+  await wake.idle();
+  for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+
+  assert.deepEqual(sent, []);
+  assert.deepEqual(captured, []);
+  assert.deepEqual(db.prepare("SELECT * FROM completion_candidates").all(), []);
 });

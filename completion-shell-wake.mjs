@@ -226,7 +226,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   );
   CREATE TABLE IF NOT EXISTS completion_shell_swept (
     command_id TEXT PRIMARY KEY,
-    sweep_status TEXT NOT NULL CHECK(sweep_status IN ('completed', 'failed', 'interrupted'))
+    sweep_status TEXT NOT NULL CHECK(sweep_status IN ('completed', 'failed'))
   );
   CREATE TABLE IF NOT EXISTS completion_shell_readbacks (
     command_id TEXT PRIMARY KEY,
@@ -670,7 +670,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   function recentTerminal(view, run, item) {
     const finished = Date.parse(run.completedAt), current = now();
     return eligibleLane(view?.thread) && view.thread.id === item.source && view.thread.projectId === item.project &&
-      id(run.id) && run.threadId === item.source && ["completed", "failed", "interrupted"].includes(run.status) &&
+      id(run.id) && run.threadId === item.source && ["completed", "failed"].includes(run.status) &&
       run.delegatedTaskId == null && finished > firstStart && finished >= current - sweepWindowMs &&
       finished <= current && !backgroundProgress(view, run, threads.get(item.source));
   }
@@ -746,7 +746,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   function stageShellTerminal(thread) {
     const finished = timeOf(thread.latestRunCompletedAt), current = now();
     if (!allowedProjects.has(thread.projectId) || !active(projects.get(thread.projectId)) || !linkPart(thread.id) ||
-        !eligibleLane(thread) || !id(thread.latestRunId) || !["completed", "failed", "interrupted"].includes(thread.status) ||
+        !eligibleLane(thread) || !id(thread.latestRunId) || !["completed", "failed"].includes(thread.status) ||
         thread.latestRunBackgroundWake || finished === null || finished <= firstStart ||
         finished < current - sweepWindowMs || finished > current) return 0;
     try {
@@ -850,7 +850,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     const ended = [...threads.values()].filter(thread => {
       const parent = thread.lineage?.parentThreadId, finished = timeOf(thread.latestRunCompletedAt);
       return allowedProjects.has(thread.projectId) && delegateLane(thread, parent) && id(thread.latestRunId) &&
-        ["completed", "failed", "interrupted"].includes(thread.status) && finished !== null && finished > firstStart &&
+        ["completed", "failed"].includes(thread.status) && finished !== null && finished > firstStart &&
         finished >= current - sweepWindowMs && finished <= current &&
         !existing.get(environment, thread.projectId, thread.id, thread.latestRunId);
     });
@@ -1006,9 +1006,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
           const [run, extra] = byId(view?.runs, item.run);
           if (!run || extra || run.status !== item.sweep_status) throw new Error("Completion sweep run not yet readable.");
           if (recentTerminal(view, run, item)) {
-            // Only failed/interrupted runs (never normally completed) are capture candidates (#437).
+            // Only failed runs (never normally completed) are capture candidates (#437).
             // Error item's text is preferred when visible, else the last message of the failed run.
-            if (captureRefusal && ["failed", "interrupted"].includes(run.status)) {
+            if (captureRefusal && run.status === "failed") {
               const messages = (view.messages ?? []).filter(message =>
                 message.threadId === item.source && message.runId === item.run &&
                 typeof message.text === "string" && message.text.trim() &&
@@ -1332,7 +1332,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
               count("drop.no-running-observation");
               stageShellTerminal(thread);
             }
-          } else if ((thread.status === "failed" || thread.status === "interrupted") && !(sameRun && previous.status === thread.status)) stageShellTerminal(thread);
+          } else if (thread.status === "failed" && !(sameRun && previous.status === "failed")) stageShellTerminal(thread);
           if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
         }
       }
