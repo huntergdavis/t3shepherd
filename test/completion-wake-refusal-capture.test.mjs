@@ -122,6 +122,7 @@ test("failed run with quota refusal text is captured and clamped (Refs #437)", a
     { thread: "coordinator", project, role: "Coordinator" },
   ];
   let now = sweepStart;
+  let captured = false;
   const wake = createCompletionWake({
     db, environment, allowedProjects: new Set([project]),
     readRoles: () => roles,
@@ -137,6 +138,7 @@ test("failed run with quota refusal text is captured and clamped (Refs #437)", a
         service, message, observedAt: runRecord?.completedAt,
         source: "auto", runId: runRecord?.id, clampResetAt: "2026-11-24T06:00:00.000Z",
       }, now);
+      captured = true;
     },
     async exchange(_env, requests) {
       const values = [];
@@ -160,7 +162,8 @@ test("failed run with quota refusal text is captured and clamped (Refs #437)", a
   now += 120_000;
   await wake.sweep();
   await wake.idle();
-  for (let i = 0; i < 40; i++) await new Promise(setImmediate);
+  for (let i = 0; i < 200 && !captured; i++) await new Promise(setImmediate);
+  assert.equal(captured, true);
 
   const stored = JSON.parse(await readFile(refusalsPath, "utf8"));
   assert.equal(stored.refusals.length, 1);
