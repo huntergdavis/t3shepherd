@@ -84,8 +84,12 @@ async function capture(args, env, nowMs) {
     const kept = await captureQuotaRefusal(env.PROVIDER_PACING_REFUSALS, {
       service: options.service, message, observedAt: options["observed-at"] ?? new Date(nowMs).toISOString(),
     }, nowMs);
-    if (!kept) {
+    if (kept === null) {
       console.log("no quota refusal captured for " + options.service);
+      return 0;
+    }
+    if (kept === undefined) {
+      console.log(options.service + " quota refusal recorded but already reads as ended by a clear.");
       return 0;
     }
     console.log(options.service + " capped by agent quota refusal until " + kept.resetsAt + ".");
@@ -117,7 +121,8 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
   if (observedAtMissingOrUnparseable) {
     try {
       const data = await readQuotaRefusalEvents(env.PROVIDER_PACING_REFUSALS, nowMs);
-      if (Array.isArray(data?.clears) && data.clears.some(clear => clear?.service === options.service && validTime(clear.clearedAt))) {
+      const effectiveObservedMs = validTime(options["observed-at"]) ? Date.parse(options["observed-at"]) : nowMs;
+      if (Array.isArray(data?.clears) && data.clears.some(clear => clear?.service === options.service && validTime(clear.clearedAt) && Date.parse(clear.clearedAt) >= effectiveObservedMs)) {
         console.error("provider-pacing-refusal: warning: " + options.service + " refusal has no observedAt (or an unparseable one) and an existing clear will make it read as ended; pass --observed-at.");
       }
     } catch {}
@@ -143,7 +148,11 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
   }
   try {
     const kept = await recordQuotaRefusal(env.PROVIDER_PACING_REFUSALS, record, nowMs);
-    console.log(options.service + " capped by agent quota refusal until " + kept.resetsAt + ".");
+    if (kept) {
+      console.log(options.service + " capped by agent quota refusal until " + kept.resetsAt + ".");
+    } else {
+      console.log(options.service + " quota refusal recorded but already reads as ended by a clear.");
+    }
     return 0;
   } catch (error) {
     console.error("provider-pacing-refusal: " + error.message);
