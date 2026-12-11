@@ -207,7 +207,7 @@ const messageText = (item, result) => item.event ? eventText(JSON.parse(item.eve
 ].join("\n");
 
 export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles,
-  eventSources, wakeTriageFixture, wakeTriage, wakeTriageAudit, log = console.error, now = Date.now }) {
+  eventSources, wakeTriageFixture, wakeTriage, wakeTriageAudit, captureRefusal, log = console.error, now = Date.now }) {
   if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
     throw new Error("Completion wake requires an exact environment and project scope.");
   const store = candidateStore(db);
@@ -1038,13 +1038,28 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     inspectCompletion(item, signal);
     if (item.delegate_parent) item = await withRunTask(item);
     let result = getResult.get(item.command_id)?.result_message;
+    let pendingCapture = null;
     const source = {
       ...projection(item.source),
       validate(view) {
         if (item.sweep_status) {
           const [run, extra] = byId(view?.runs, item.run);
           if (!run || extra || run.status !== item.sweep_status) throw new Error("Completion sweep run not yet readable.");
-          if (recentTerminal(view, run, item)) return;
+          if (recentTerminal(view, run, item)) {
+            // Only failed runs (never normally completed) are capture candidates (#437).
+            // Error item's text is preferred when visible, else the last message of the failed run.
+            if (captureRefusal && run.status === "failed") {
+              const messages = (view.messages ?? []).filter(message =>
+                message.threadId === item.source && message.runId === item.run &&
+                typeof message.text === "string" && message.text.trim() &&
+                Number.isFinite(Date.parse(message.createdAt)));
+              const errors = messages.filter(message => message.role === "error");
+              const pool = (errors.length ? errors : messages).sort((a, b) =>
+                Date.parse(b.createdAt) - Date.parse(a.createdAt) || (a.id < b.id ? -1 : Number(a.id > b.id)));
+              if (pool[0]?.text) pendingCapture = { message: pool[0].text, item, thread: view.thread, run };
+            }
+            return;
+          }
           // A shell-staged run is first read here (#413). Once the active source shows this
           // exact ended run and refuses it for a reason later reads cannot undo (lineage,
           // owner, delegated task, progress wake, start cutoff or age), settle the row.
@@ -1086,6 +1101,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       },
     }], signal)).at(-1);
     confirmed(item, receipt, "delivered");
+    if (pendingCapture) setImmediate(async () => {
+      try { await captureRefusal(pendingCapture); } catch { log("Completion refusal capture failed."); }
+    });
   }
 
   function approvalRequest(event, settleWhenGone) {
