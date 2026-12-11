@@ -3,14 +3,13 @@ import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
 
-const SCRATCH_ROOT = "/home/hunter/workspace/t3shepherd-scratch/lane-481";
-
 test("sync-codex shell read uses 120s while other calls use 15s", async () => {
-  const scratch = await mkdtemp(path.join(SCRATCH_ROOT, "case-"));
+  const scratch = await mkdtemp(path.join(os.tmpdir(), "sync-codex-481-"));
   const codexRoot = path.join(scratch, "codex");
   const claudeRoot = path.join(scratch, "claude");
   const piDir = path.join(scratch, "pi");
