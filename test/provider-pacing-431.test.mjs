@@ -82,15 +82,15 @@ test("records are written privately, keep the later reset, and expire on read", 
     await recordQuotaRefusal(path, { service: "antigravity-claude-gpt", resetsAt: iso(OBSERVED + HOUR) }, now);
     await recordQuotaRefusal(path, { service: "claude", resetsAt: iso(OBSERVED + 2 * HOUR) }, now);
     assert.equal((await stat(path)).mode & 0o777, 0o600);
-    const stored = JSON.parse(await readFile(path, "utf8"));
-    assert.equal(stored.version, 1);
-    assert.deepEqual(stored.refusals.map(item => [item.service, item.resetsAt]),
+    const storedLines = (await readFile(path, "utf8")).trim().split(/\n/).filter(Boolean).map(JSON.parse);
+    assert.equal(storedLines.length, 3);
+    assert.deepEqual(storedLines.map(item => [item.service, item.resetsAt]),
       [["antigravity-claude-gpt", RESET], ["antigravity-claude-gpt", iso(OBSERVED + HOUR)], ["claude", iso(OBSERVED + 2 * HOUR)]]);
     assert.equal((await readQuotaRefusals(path, now))["antigravity-claude-gpt"].resetsAt, RESET, "the later reset wins");
     assert.deepEqual(Object.keys(await readQuotaRefusals(path, OBSERVED + 3 * HOUR)), ["antigravity-claude-gpt"]);
     await recordQuotaRefusal(path, { service: "codex", resetsAt: iso(OBSERVED + 4 * HOUR) }, OBSERVED + 3 * HOUR);
-    assert.deepEqual(JSON.parse(await readFile(path, "utf8")).refusals.map(item => item.service),
-      ["antigravity-claude-gpt", "codex"], "expired records are dropped on write");
+    assert.deepEqual((await readFile(path, "utf8")).trim().split(/\n/).filter(Boolean).map(JSON.parse).map(item => item.service),
+      ["antigravity-claude-gpt", "antigravity-claude-gpt", "claude", "codex"], "records are appended, not dropped on write");
     await assert.rejects(recordQuotaRefusal(path, { service: "claude", resetsAt: iso(OBSERVED - HOUR) }, now), /future/);
     await assert.rejects(recordQuotaRefusal(path, { service: "claude", resetsAt: "2026-12-16 15:00" }, now), /ISO UTC/);
     await assert.rejects(recordQuotaRefusal("relative.json", { service: "claude", resetsAt: RESET }, now), /absolute/);
@@ -151,13 +151,13 @@ test("a VP/owner clear appends an audited row and ends earlier refusals only", a
     const clear = await clearQuotaRefusal(path, { service: "antigravity-claude-gpt", reason: "  VP ruling:\n pool verified usable " }, OBSERVED + HOUR);
     assert.deepEqual(clear, { service: "antigravity-claude-gpt", clearedAt: iso(OBSERVED + HOUR), reason: "VP ruling: pool verified usable" });
     assert.deepEqual(Object.keys(await readQuotaRefusals(path, OBSERVED + HOUR)), ["claude"]);
-    const stored = JSON.parse(await readFile(path, "utf8"));
-    assert.equal(stored.refusals.length, 2, "cleared refusals stay recorded until their reset");
-    assert.deepEqual(stored.clears, [clear]);
+    const storedLines = (await readFile(path, "utf8")).trim().split(/\n/).filter(Boolean).map(JSON.parse);
+    assert.equal(storedLines.filter(e => e.kind === "refusal").length, 2, "cleared refusals stay recorded until their reset");
+    assert.deepEqual(storedLines.filter(e => e.kind === "clear").map(e => e.service), ["antigravity-claude-gpt"]);
     // A refusal observed after the clear applies again; the clear row stays.
     await recordQuotaRefusal(path, { service: "antigravity-claude-gpt", observedAt: iso(OBSERVED + 2 * HOUR), resetsAt: RESET }, OBSERVED + 2 * HOUR);
     assert.equal((await readQuotaRefusals(path, OBSERVED + 2 * HOUR))["antigravity-claude-gpt"].observedAt, iso(OBSERVED + 2 * HOUR));
-    assert.equal(JSON.parse(await readFile(path, "utf8")).clears.length, 1);
+    assert.equal((await readFile(path, "utf8")).trim().split(/\n/).filter(Boolean).filter(l => JSON.parse(l).kind === "clear").length, 1);
     await assert.rejects(clearQuotaRefusal(path, { service: "claude", reason: "  " }, OBSERVED), /reason/);
     // CLI path.
     const logs = [], errors = [];
@@ -226,7 +226,7 @@ test("a refusal without observedAt still caps, until a clear exists", async () =
   try {
     const path = join(dir, "refusals.json");
     const now = Date.parse("2026-12-10T00:00:00Z");
-    await writeFile(path, JSON.stringify({ version: 1, refusals: [{ service: "codex", resetsAt: "2026-12-12T00:00:00Z" }] }));
+    await writeFile(path, JSON.stringify({ version: 1, refusals: [{ service: "codex", resetsAt: "2026-12-12T00:00:00Z" }] }) + "\n");
     assert.deepEqual(Object.keys(await readQuotaRefusals(path, now)), ["codex"], "no clear: still capped");
     await clearQuotaRefusal(path, { service: "claude", reason: "other service" }, now);
     assert.deepEqual(Object.keys(await readQuotaRefusals(path, now)), ["codex"], "a clear of another service does not apply");
@@ -243,7 +243,7 @@ test("an unparseable observedAt reads as unknown: still capped, clearable, never
     await writeFile(path, JSON.stringify({ version: 1, refusals: [
       { service: "codex", observedAt: "2026-13-45T99:99Z", resetsAt: "2026-12-12T00:00:00Z" },
       { service: "claude", observedAt: "yesterday", resetsAt: "2026-12-12T00:00:00Z" },
-    ], clears: [{ service: "claude", clearedAt: "2026-13-45T99:99Z", reason: "bad time is ignored" }] }));
+    ], clears: [{ service: "claude", clearedAt: "2026-13-45T99:99Z", reason: "bad time is ignored" }] }) + "\n");
     const active = await readQuotaRefusals(path, now);
     assert.deepEqual(Object.keys(active).sort(), ["claude", "codex"], "both still cap; a clear with a bad time does not apply");
     assert.equal(active.codex.observedAt, null);
