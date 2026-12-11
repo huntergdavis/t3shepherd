@@ -264,6 +264,48 @@ test("legacy expiry derives ledger kind like the wake (completion-shell-wake.mjs
   }
 });
 
+test("apply classifies inside BEGIN IMMEDIATE so a row that becomes terminal before the snapshot is skipped", async () => {
+  const { expireLegacyUncertain } = await import("../scripts/completion-wake-expire-legacy.mjs");
+  const { directory, dbPath } = makeFixture();
+  try {
+    const db = new DatabaseSync(dbPath);
+    // Mutate the eligible row via a second connection at the moment the apply
+    // transaction begins. If classification already happened (origin/main bug),
+    // the stale pre-read will still expire this now-terminal row.
+    const realExec = db.exec.bind(db);
+    let injected = false;
+    db.exec = (sql) => {
+      if (!injected && /\bBEGIN\s+IMMEDIATE\b/i.test(sql)) {
+        injected = true;
+        const other = new DatabaseSync(dbPath);
+        other.prepare(
+          "INSERT INTO completion_shell_ledger (command_id,kind,observed_at,terminal_at,sends,outcome,outcome_at) VALUES (?,?,?,?,?,?,?)",
+        ).run("cmd-eligible", "shell", CUTOFF_MS - 500, null, 0, "missed:superseded", CUTOFF_MS - 100);
+        other.close();
+      }
+      return realExec(sql);
+    };
+
+    const result = expireLegacyUncertain(db, { cutoffMs: CUTOFF_MS, apply: true });
+    db.close();
+
+    assert.equal(result.eligible, 0, "row became terminal before apply snapshot; must not be eligible");
+    assert.equal(result.skippedAlreadyTerminal, 2);
+    assert.equal(result.expired, 0, "must not expire a row that was terminal at apply time");
+
+    const verify = new DatabaseSync(dbPath);
+    const candidate = verify.prepare("SELECT status FROM completion_candidates WHERE command_id='cmd-eligible'").get();
+    const readback = verify.prepare("SELECT 1 AS x FROM completion_shell_readbacks WHERE command_id='cmd-eligible'").get();
+    const ledger = verify.prepare("SELECT outcome FROM completion_shell_ledger WHERE command_id='cmd-eligible'").get();
+    assert.equal(candidate.status, "uncertain", "candidate must remain uncertain");
+    assert.ok(readback, "readback must remain");
+    assert.equal(ledger.outcome, "missed:superseded", "pre-existing terminal outcome must be preserved");
+    verify.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("no send path is invoked (script has no dispatch)", async () => {
   // Structural: script source does not reference dispatch/send.
   const { readFileSync } = await import("node:fs");
