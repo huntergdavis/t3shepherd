@@ -126,10 +126,11 @@ if (mode === "auth") {
     const session = tickets.get(ticket);
     // Stock verifies websocket tickets without consuming them; the DPoP proof
     // jti (not the ticket) is the single-use replay guard (issue #396;
-    // pingdotgg/t3code@b387e3a179d7495321019363c5ba11e847834cd0
-    // EnvironmentAuth.ts authenticateWebSocketUpgrade ~1477-1535, with
-    // verifyWebSocketToken call ~1487, jti comment ~1496,
-    // verifyRequestDpopProof ~1505; SessionStore.ts verifyWebSocketToken ~910).
+    // pingdotgg/t3code@4b8199987cb63f82912b8f3dbe9de6a96cdb057b, installed
+    // v0.1.14-nightly.20261203.5664; EnvironmentAuth.ts media-ticket reuse
+    // note 1553-1555, authenticateWebSocketUpgrade 1584-1636, jti comment
+    // 1602-1604, verifyRequestDpopProof call ~1612; SessionStore.ts
+    // verifyWebSocketToken 1086-1156; dpop.ts check/consume ~88-139).
     assert.ok(session);
     sessions.set(socket, session);
     note("rpc");
