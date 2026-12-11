@@ -287,6 +287,18 @@ test("typed fixtures cannot bypass evidence rules or dispute handling", async ()
   assert.equal(calls, 0);
 });
 
+
+test("CLI --help prints advisory-only usage text", () => {
+  const script = fileURLToPath(new URL("../scripts/triage-finding.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [script, "--help"], { encoding: "utf8", timeout: 5_000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /ADVISORY-ONLY/);
+  assert.match(result.stdout, /never labels, blocks, approves, or merges/i);
+  assert.match(result.stdout, /Input \(stdin/);
+  assert.match(result.stdout, /Output \(stdout/);
+});
+
 test("typed disposition rejects incomplete, normalized and low-confidence fixture replies", async () => {
   const answer = {
     type: "choice", choice: "blocker", confidence: 0.9,
