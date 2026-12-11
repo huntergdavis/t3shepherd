@@ -313,18 +313,16 @@ test("an existing key is adopted only when its canonical api_access matches the 
   assert.equal((await fixture.run(home)).status, 0);
 });
 
-test("a row without api_access, from a release before the list, is still checked by its legacy flags", async t => {
+test("a row without api_access is refused because the pinned gateway always serializes the field", async t => {
   const { home } = await scratch(t);
   const fixture = await gateway(t);
   assert.equal((await fixture.run(home)).status, 0);
-  for (const row of fixture.rows.values()) delete row.api_access;
-  assert.equal((await fixture.run(home)).status, 0);
   const codex = fixture.rows.get(standardToken);
-  codex.passthrough_access = true;
-  assert.match((await fixture.run(home)).output, /conflicts with the configured scope/);
-  codex.passthrough_access = false;
-  codex.dashboard_access = true;
-  assert.match((await fixture.run(home)).output, /conflicts with the configured scope/);
+  delete codex.api_access;
+  const result = await fixture.run(home);
+  assert.equal(result.status, 1);
+  assert.ok(result.output.includes(scopeRefusal("codex", codex.id, null, ["standard"])), result.output);
+  redacted(result, codex.id);
   assert.equal(fixture.posts.length, 4);
 });
 
