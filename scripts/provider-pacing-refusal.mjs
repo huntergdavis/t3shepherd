@@ -3,7 +3,7 @@ import { readFile as readTextFile, realpath } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { loadPacingEnv } from "../lib/pacing-env.mjs";
 import { pacingServiceNames } from "../lib/provider-pacing.mjs";
-import { captureQuotaRefusal, clearQuotaRefusal, parseQuotaRefusal, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
+import { captureQuotaRefusal, clearQuotaRefusal, parseQuotaRefusal, readQuotaRefusalEvents, recordQuotaRefusal } from "../lib/quota-refusals.mjs";
 
 // Record an agent quota refusal (#431):
 //   node scripts/provider-pacing-refusal.mjs --service SERVICE
@@ -112,6 +112,15 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
   if (!pacingServiceNames().includes(options.service)) {
     console.error("provider-pacing-refusal: --service must be one of " + pacingServiceNames().join(", ") + ".");
     return 2;
+  }
+  const observedAtMissingOrUnparseable = options["observed-at"] == null || !validTime(options["observed-at"]);
+  if (observedAtMissingOrUnparseable) {
+    try {
+      const data = await readQuotaRefusalEvents(env.PROVIDER_PACING_REFUSALS, nowMs);
+      if (Array.isArray(data?.clears) && data.clears.some(clear => clear?.service === options.service && validTime(clear.clearedAt))) {
+        console.error("provider-pacing-refusal: warning: " + options.service + " refusal has no observedAt (or an unparseable one) and an existing clear will make it read as ended; pass --observed-at.");
+      }
+    } catch {}
   }
   if (options["observed-at"] && !validTime(options["observed-at"]) || options["resets-at"] && !validTime(options["resets-at"])) {
     console.error("provider-pacing-refusal: times must be valid ISO UTC with Z, e.g. 2026-12-16T15:00:00Z.\n" + usage);
