@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -116,6 +116,60 @@ test("--apply expires only eligible row and is idempotent", () => {
     const out2 = JSON.parse(r2.stdout);
     assert.equal(out2.eligible, 0);
     assert.equal(out2.expired, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("unvalidated uncertain legacy row is NOT expired", () => {
+  const { directory, dbPath } = makeFixture();
+  try {
+    // Add an unvalidated uncertain legacy row (validated = 0) that would otherwise be eligible.
+    // The wake's due/deny queries filter on validated = 1 (completion-shell-wake.mjs:313,323,330),
+    // so this row must be ignored by legacy expiry too.
+    const db = new DatabaseSync(dbPath);
+    db.prepare("INSERT INTO completion_candidates (environment,project,source,run,coordinator,command_id,status,validated) VALUES (?,?,?,?,?,?,?,0)")
+      .run("env", "proj", "src", "run-unvalidated", "coord", "cmd-unvalidated", "uncertain");
+    db.prepare("INSERT INTO completion_shell_readbacks (command_id,attempts,due_at,redeliver) VALUES (?,?,?,0)")
+      .run("cmd-unvalidated", 2, CUTOFF_MS - 1000);
+    db.close();
+
+    const r = runScript([dbPath, "--apply"]);
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    // Only the original validated row is eligible/expired; the unvalidated row must be ignored.
+    assert.equal(out.eligible, 1);
+    assert.equal(out.expired, 1);
+
+    const db2 = new DatabaseSync(dbPath);
+    const row = db2.prepare("SELECT status, validated FROM completion_candidates WHERE command_id='cmd-unvalidated'").get();
+    const readback = db2.prepare("SELECT 1 AS x FROM completion_shell_readbacks WHERE command_id='cmd-unvalidated'").get();
+    const ledger = db2.prepare("SELECT outcome FROM completion_shell_ledger WHERE command_id='cmd-unvalidated'").get();
+    assert.equal(row.status, "uncertain");
+    assert.equal(row.validated, 0);
+    assert.ok(readback, "unvalidated row readback must remain");
+    assert.equal(ledger, undefined);
+    db2.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("dry-run opens the DB read-only and leaves the file byte-identical", () => {
+  const { directory, dbPath } = makeFixture();
+  try {
+    const before = readFileSync(dbPath);
+    const r = runScript([dbPath]);
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.apply, false);
+    assert.equal(out.eligible, 1);
+    const after = readFileSync(dbPath);
+    assert.deepEqual(after, before);
+
+    // Item 4: dry-run must open the DB read-only.
+    const src = readFileSync(SCRIPT, "utf8");
+    assert.match(src, /new DatabaseSync\(dbPath,\s*\{\s*readOnly\s*:\s*!args\.apply/);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
