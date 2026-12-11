@@ -177,6 +177,93 @@ test("dry-run opens the DB read-only and leaves the file byte-identical", () => 
   }
 });
 
+test("legacy expiry derives ledger kind like the wake (completion-shell-wake.mjs:190-191)", () => {
+  const directory = mkdtempSync(join(tmpdir(), "legacy-expire-kind-"));
+  const dbPath = join(directory, "outbox.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE completion_candidates (
+      environment TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL,
+      run TEXT NOT NULL, coordinator TEXT NOT NULL, command_id TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL CHECK (status IN ('pending','uncertain','accepted','denied')),
+      validated INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(environment, project, source, run)
+    );
+    CREATE TABLE completion_shell_readbacks (
+      command_id TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL,
+      due_at INTEGER NOT NULL,
+      redeliver INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE completion_shell_ledger (
+      command_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      observed_at INTEGER NOT NULL,
+      terminal_at INTEGER,
+      sends INTEGER NOT NULL DEFAULT 0,
+      outcome TEXT,
+      outcome_at INTEGER
+    );
+    CREATE TABLE completion_shell_events (
+      command_id TEXT PRIMARY KEY,
+      event TEXT NOT NULL
+    );
+    CREATE TABLE completion_shell_delegates (
+      command_id TEXT PRIMARY KEY,
+      parent TEXT NOT NULL,
+      task_node TEXT NOT NULL,
+      requested_at INTEGER NOT NULL
+    );
+    CREATE TABLE completion_shell_swept (
+      command_id TEXT PRIMARY KEY,
+      sweep_status TEXT NOT NULL CHECK(sweep_status IN ('completed', 'failed'))
+    );
+  `);
+
+  const insertCandidate = db.prepare("INSERT INTO completion_candidates (environment,project,source,run,coordinator,command_id,status,validated) VALUES (?,?,?,?,?,?,?,1)");
+  const insertReadback = db.prepare("INSERT INTO completion_shell_readbacks (command_id,attempts,due_at,redeliver) VALUES (?,?,?,0)");
+  insertCandidate.run("env", "proj", "src-live", "run-live", "coord", "cmd-live", "uncertain");
+  insertReadback.run("cmd-live", 2, CUTOFF_MS - 1000);
+  insertCandidate.run("env", "proj", "src-event", "run-event", "coord", "cmd-event", "uncertain");
+  insertReadback.run("cmd-event", 2, CUTOFF_MS - 1000);
+  db.prepare("INSERT INTO completion_shell_events (command_id,event) VALUES (?,?)")
+    .run("cmd-event", JSON.stringify({ kind: "approval", project: "proj" }));
+  insertCandidate.run("env", "proj", "src-delegate", "run-delegate", "coord", "cmd-delegate", "uncertain");
+  insertReadback.run("cmd-delegate", 2, CUTOFF_MS - 1000);
+  db.prepare("INSERT INTO completion_shell_delegates (command_id,parent,task_node,requested_at) VALUES (?,?,?,?)")
+    .run("cmd-delegate", "parent-thread", "task-node", CUTOFF_MS - 2000);
+  insertCandidate.run("env", "proj", "src-sweep", "run-sweep", "coord", "cmd-sweep", "uncertain");
+  insertReadback.run("cmd-sweep", 2, CUTOFF_MS - 1000);
+  db.prepare("INSERT INTO completion_shell_swept (command_id,sweep_status) VALUES (?,?)")
+    .run("cmd-sweep", "completed");
+  db.close();
+
+  try {
+    const r = runScript([dbPath, "--apply"]);
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.expired, 4);
+
+    const verify = new DatabaseSync(dbPath);
+    const kindOf = (id) => verify.prepare("SELECT kind, outcome FROM completion_shell_ledger WHERE command_id=?").get(id);
+    const live = kindOf("cmd-live");
+    const event = kindOf("cmd-event");
+    const delegate = kindOf("cmd-delegate");
+    const sweep = kindOf("cmd-sweep");
+    assert.equal(live.kind, "live");
+    assert.equal(live.outcome, "missed:legacy-expired");
+    assert.equal(event.kind, "approval");
+    assert.equal(event.outcome, "missed:legacy-expired");
+    assert.equal(delegate.kind, "delegate");
+    assert.equal(delegate.outcome, "missed:legacy-expired");
+    assert.equal(sweep.kind, "sweep");
+    assert.equal(sweep.outcome, "missed:legacy-expired");
+    verify.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("no send path is invoked (script has no dispatch)", async () => {
   // Structural: script source does not reference dispatch/send.
   const { readFileSync } = await import("node:fs");
