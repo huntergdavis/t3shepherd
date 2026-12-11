@@ -207,7 +207,7 @@ const messageText = (item, result) => item.event ? eventText(JSON.parse(item.eve
 ].join("\n");
 
 export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles,
-  eventSources, wakeTriageFixture, log = console.error, now = Date.now }) {
+  eventSources, wakeTriageFixture, wakeTriage, wakeTriageAudit, log = console.error, now = Date.now }) {
   if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
     throw new Error("Completion wake requires an exact environment and project scope.");
   const store = candidateStore(db);
@@ -400,6 +400,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     ? delegateLane(threads.get(item.source), item.delegate_parent) : eligibleLane(threads.get(item.source));
   let lastSequence = null, controller = new AbortController(), flight, retryTimer, sweepFlight, eventFlight, approvalCursor = 0, githubCursor = 0;
   let pendingTriage = wakeTriageFixture;
+  const realWakeTriage = typeof wakeTriage === "function"
+    ? wakeTriage
+    : createWakeTriage(wakeTriage ?? process.env);
 
   function reset() {
     controller.abort();
@@ -908,18 +911,41 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
 
   function inspectCompletion(item, signal) {
     const fixture = pendingTriage;
-    if (!fixture || fixture.project !== item.project || fixture.source !== item.source || fixture.run !== item.run)
+    if (fixture && fixture.project === item.project && fixture.source === item.source && fixture.run === item.run) {
+      pendingTriage = null;
+      const status = item.sweep_status ?? "completed";
+      // A caller-supplied synthetic sample is inspected once, outside wake delivery.
+      setImmediate(async () => {
+        if (signal.aborted) return;
+        try {
+          const triage = createWakeTriage(fixture);
+          const advice = await triage({ ...fixture.sample, status });
+          if (advice && !signal.aborted) {
+            if (typeof fixture.inspect === "function") await fixture.inspect(advice);
+            else if (typeof wakeTriageAudit === "function") wakeTriageAudit(advice);
+            else log("Completion wake triage " + JSON.stringify(advice));
+          }
+        } catch { /* Fixture failures have no bearing on dispatch or retries. */ }
+      });
       return;
-    pendingTriage = null;
+    }
+    // Read-only, opt-in advisory annotation for real wake candidates. It never affects
+    // send/retry/settle decisions; advice is recorded in the wake audit (log) only.
     const status = item.sweep_status ?? "completed";
-    // A caller-supplied synthetic sample is inspected once, outside wake delivery.
     setImmediate(async () => {
       if (signal.aborted) return;
       try {
-        const triage = createWakeTriage(fixture);
-        const advice = await triage({ ...fixture.sample, status });
-        if (advice && !signal.aborted) await fixture.inspect(advice);
-      } catch { /* Fixture failures have no bearing on dispatch or retries. */ }
+        const advice = await realWakeTriage({
+          status,
+          excerpt: { kind: item.sweep_status === "failed" ? "retryable_read_failure" : "unconfirmed_delivery", verified: false },
+          load: undefined,
+          retriesRemaining: 0,
+        });
+        if (advice && !signal.aborted) {
+          if (typeof wakeTriageAudit === "function") wakeTriageAudit(advice);
+          else log("Completion wake triage " + JSON.stringify(advice));
+        }
+      } catch { /* Advisory failures have no bearing on dispatch or retries. */ }
     });
   }
 
