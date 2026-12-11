@@ -165,12 +165,12 @@ test("failed run with quota refusal text is captured and clamped (Refs #437)", a
   await wake.idle();
   await captureDone;
 
-  const stored = JSON.parse(await readFile(refusalsPath, "utf8"));
-  assert.equal(stored.refusals.length, 1);
-  assert.equal(stored.refusals[0].source, "auto");
-  assert.equal(stored.refusals[0].runId, failedRun);
+  const stored = JSON.parse((await readFile(refusalsPath, "utf8")).trim().split(/\n/)[0]);
+  assert.equal(stored.service, "antigravity-claude-gpt");
+  assert.equal(stored.source, "auto");
+  assert.equal(stored.runId, failedRun);
   // 999999d clamped to measured window reset (not unbounded).
-  assert.equal(stored.refusals[0].resetsAt, "2026-11-24T06:00:00.000Z");
+  assert.equal(stored.resetsAt, "2026-11-24T06:00:00.000Z");
 });
 
 test("999999d reset is clamped to measured window reset (Refs #437)", async t => {
@@ -186,10 +186,10 @@ test("999999d reset is clamped to measured window reset (Refs #437)", async t =>
     clampResetAt: "2026-11-23T17:00:00.000Z",
   }, now);
   assert.ok(kept);
-  const stored = JSON.parse(await readFile(path, "utf8"));
-  assert.equal(stored.refusals[0].resetsAt, "2026-11-23T17:00:00.000Z");
-  assert.equal(stored.refusals[0].source, "auto");
-  assert.equal(stored.refusals[0].runId, "run:1");
+  const stored = JSON.parse((await readFile(path, "utf8")).trim().split(/\n/)[0]);
+  assert.equal(stored.resetsAt, "2026-11-23T17:00:00.000Z");
+  assert.equal(stored.source, "auto");
+  assert.equal(stored.runId, "run:1");
 });
 
 test("failed run with no measured window is NOT auto-recorded (Refs #437)", async t => {
