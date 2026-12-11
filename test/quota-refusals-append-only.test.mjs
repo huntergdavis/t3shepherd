@@ -20,7 +20,7 @@ test("concurrent appends from two writers keep both rows", async () => {
       recordQuotaRefusal(path, { service: "a", resetsAt: iso(OBSERVED + 2 * 3600000) }, now),
       recordQuotaRefusal(path, { service: "b", resetsAt: iso(OBSERVED + 3 * 3600000) }, now),
     ]);
-    const lines = (await readFile(path, "utf8")).trim().split(/\n/);
+    const lines = (await readFile(path, "utf8")).trim().split(/\n/).filter(Boolean);
     assert.equal(lines.length, 2);
     const services = lines.map(l => JSON.parse(l).service).sort();
     assert.deepEqual(services, ["a", "b"]);
