@@ -89,11 +89,13 @@ test("dry-run reports counts and changes nothing", () => {
 test("--apply expires only eligible row and is idempotent", () => {
   const { directory, dbPath } = makeFixture();
   try {
+    const beforeApply = readFileSync(dbPath);
     const r1 = runScript([dbPath, "--apply"]);
     assert.equal(r1.status, 0, r1.stderr);
     const out1 = JSON.parse(r1.stdout);
     assert.equal(out1.expired, 1);
-    assert.ok(existsSync(dbPath + ".backup-" + out1.backupPath.split(".backup-")[1]) || true);
+    assert.ok(existsSync(out1.backupPath), "backup file must exist beside the DB");
+    assert.deepEqual(readFileSync(out1.backupPath), beforeApply);
 
     const db = new DatabaseSync(dbPath);
     const eligible = db.prepare("SELECT status FROM completion_candidates WHERE command_id='cmd-eligible'").get();
