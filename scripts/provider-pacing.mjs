@@ -50,7 +50,7 @@ if (args.includes("--help") || args.some(arg => arg !== "--json")) {
         percent(primary?.e).padStart(5),
         percent(primary?.T).padStart(5),
         headroom(primary?.h).padStart(6),
-        percent(service.short?.u).padStart(6),
+        (service.short?.stale ? "stale" : percent(service.short?.u)).padStart(6),
         (service.state === "reported" ? age(service.ageMs) : "-").padStart(6),
         (primary ? resets(primary.resetsAt) : "-").padEnd(20),
         service.action + (notes.length ? " · " + notes.join(" · ") : ""),

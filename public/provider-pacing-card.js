@@ -43,6 +43,7 @@ export function pacingCardLines(report) {
     if (primary) parts.push((service.binding ?? primary.window ?? "window") + " " + percent(primary.u) +
       (Number.isFinite(primary.h) ? " · h " + (primary.h >= 0 ? "+" : "") + primary.h.toFixed(2) : ""));
     if (service.short && Number.isFinite(service.short.u)) parts.push("5-hour " + percent(service.short.u));
+    else if (service.short?.stale) parts.push("5-hour stale");
     parts.push((service.stale ? "STALE, " : "reading ") + age(service.ageMs));
     if (service.stale && service.staleReason?.endsWith(" reset elapsed")) parts.push(service.staleReason);
     if (service.sourceKind === "rollout-fallback") parts.push("Codex rollout fallback");
