@@ -255,9 +255,19 @@ test("refuses to select a workflow or ledger through the offline CLI", t => {
     const result = runKevCli(directory, validLine, [option, "fixture-private", "--out", "kev.jsonl"]);
     assert.equal(result.status, 2);
     assert.equal(result.stderr,
-      "Run node scripts/decision-learn.mjs export-kev --out <new-kev.jsonl> < redacted-v1.jsonl\n");
+      "Run node scripts/decision-learn.mjs export-kev --out <new-kev.jsonl> < redacted-v1.jsonl\n" +
+      "export-kev reads one-scope redacted v1 JSONL on stdin; workflow/scope selection happens upstream (v1 records carry no workflow field).\n");
   }
   assert.deepEqual(readdirSync(directory), []);
+});
+
+test("usage text mentions the one-scope stdin contract", t => {
+  const directory = kevCliDirectory(t);
+  const result = runKevCli(directory, validLine, ["--out"]);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /one-scope redacted v1 JSONL on stdin/);
+  assert.match(result.stderr, /workflow\/scope selection happens upstream/);
+  assert.match(result.stderr, /v1 records carry no workflow field/);
 });
 
 test("refuses noncanonical or oversized stdin without publishing a partial export", t => {
