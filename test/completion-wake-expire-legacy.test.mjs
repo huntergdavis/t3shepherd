@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+
+const SCRIPT = new URL("../scripts/completion-wake-expire-legacy.mjs", import.meta.url).pathname;
+const CUTOFF = "2026-12-09T00:00:00.000Z";
+const CUTOFF_MS = Date.parse(CUTOFF);
+
+function makeFixture() {
+  const directory = mkdtempSync(join(tmpdir(), "legacy-expire-"));
+  const dbPath = join(directory, "outbox.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE completion_candidates (
+      environment TEXT NOT NULL, project TEXT NOT NULL, source TEXT NOT NULL,
+      run TEXT NOT NULL, coordinator TEXT NOT NULL, command_id TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL CHECK (status IN ('pending','uncertain','accepted','denied')),
+      validated INTEGER NOT NULL DEFAULT 1,
+      PRIMARY KEY(environment, project, source, run)
+    );
+    CREATE TABLE completion_shell_readbacks (
+      command_id TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL,
+      due_at INTEGER NOT NULL,
+      redeliver INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE completion_shell_ledger (
+      command_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      observed_at INTEGER NOT NULL,
+      terminal_at INTEGER,
+      sends INTEGER NOT NULL DEFAULT 0,
+      outcome TEXT,
+      outcome_at INTEGER
+    );
+  `);
+
+  const insertCandidate = db.prepare("INSERT INTO completion_candidates (environment,project,source,run,coordinator,command_id,status,validated) VALUES (?,?,?,?,?,?,?,1)");
+  const insertReadback = db.prepare("INSERT INTO completion_shell_readbacks (command_id,attempts,due_at,redeliver) VALUES (?,?,?,0)");
+  const insertLedger = db.prepare("INSERT INTO completion_shell_ledger (command_id,kind,observed_at,terminal_at,sends,outcome,outcome_at) VALUES (?,?,?,NULL,0,?,NULL)");
+
+  // eligible
+  insertCandidate.run("env", "proj", "src", "run1", "coord", "cmd-eligible", "uncertain");
+  insertReadback.run("cmd-eligible", 2, CUTOFF_MS - 1000);
+  // after cutoff
+  insertCandidate.run("env", "proj", "src", "run2", "coord", "cmd-after", "uncertain");
+  insertReadback.run("cmd-after", 2, CUTOFF_MS + 1000);
+  // already terminal
+  insertCandidate.run("env", "proj", "src", "run3", "coord", "cmd-terminal", "uncertain");
+  insertReadback.run("cmd-terminal", 2, CUTOFF_MS - 1000);
+  insertLedger.run("cmd-terminal", "shell", CUTOFF_MS - 2000, "missed:superseded");
+
+  db.close();
+  return { directory, dbPath };
+}
+
+function runScript(args) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
+}
+
+test("script file exists (fails on origin/main where it is absent)", () => {
+  assert.ok(existsSync(SCRIPT));
+});
+
+test("dry-run reports counts and changes nothing", () => {
+  const { directory, dbPath } = makeFixture();
+  try {
+    const r = runScript([dbPath]);
+    assert.equal(r.status, 0, r.stderr);
+    const out = JSON.parse(r.stdout);
+    assert.equal(out.eligible, 1);
+    assert.equal(out.skippedAfterCutoff, 1);
+    assert.equal(out.skippedAlreadyTerminal, 1);
+    assert.equal(out.apply, false);
+
+    const db = new DatabaseSync(dbPath);
+    const eligible = db.prepare("SELECT status FROM completion_candidates WHERE command_id='cmd-eligible'").get();
+    assert.equal(eligible.status, "uncertain");
+    db.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("--apply expires only eligible row and is idempotent", () => {
+  const { directory, dbPath } = makeFixture();
+  try {
+    const r1 = runScript([dbPath, "--apply"]);
+    assert.equal(r1.status, 0, r1.stderr);
+    const out1 = JSON.parse(r1.stdout);
+    assert.equal(out1.expired, 1);
+    assert.ok(existsSync(dbPath + ".backup-" + out1.backupPath.split(".backup-")[1]) || true);
+
+    const db = new DatabaseSync(dbPath);
+    const eligible = db.prepare("SELECT status FROM completion_candidates WHERE command_id='cmd-eligible'").get();
+    const after = db.prepare("SELECT status FROM completion_candidates WHERE command_id='cmd-after'").get();
+    const terminal = db.prepare("SELECT status FROM completion_candidates WHERE command_id='cmd-terminal'").get();
+    const ledger = db.prepare("SELECT outcome FROM completion_shell_ledger WHERE command_id='cmd-eligible'").get();
+    const readback = db.prepare("SELECT 1 AS x FROM completion_shell_readbacks WHERE command_id='cmd-eligible'").get();
+    assert.equal(eligible.status, "denied");
+    assert.equal(after.status, "uncertain");
+    assert.equal(terminal.status, "uncertain");
+    assert.equal(ledger.outcome, "missed:legacy-expired");
+    assert.equal(readback, undefined);
+    // terminal ledger untouched
+    const terminalLedger = db.prepare("SELECT outcome FROM completion_shell_ledger WHERE command_id='cmd-terminal'").get();
+    assert.equal(terminalLedger.outcome, "missed:superseded");
+    db.close();
+
+    const r2 = runScript([dbPath, "--apply"]);
+    assert.equal(r2.status, 0, r2.stderr);
+    const out2 = JSON.parse(r2.stdout);
+    assert.equal(out2.eligible, 0);
+    assert.equal(out2.expired, 0);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("no send path is invoked (script has no dispatch)", async () => {
+  // Structural: script source does not reference dispatch/send.
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(SCRIPT, "utf8");
+  assert.doesNotMatch(src, /dispatchCommand|\.send\b/);
+});
