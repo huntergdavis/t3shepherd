@@ -16,10 +16,18 @@ const codexRoot =
 const cacheDir =
   process.env.DESK_DATA || path.join(homedir(), ".local/share/t3shepard/desk");
 const marker = path.join(cacheDir, "codex-sources.json");
-async function request(url, options) {
+export async function request(url, options, timeoutMs) {
+  const opts = { ...(options || {}) };
+  const ms =
+    timeoutMs != null
+      ? timeoutMs
+      : opts.timeoutMs != null
+        ? opts.timeoutMs
+        : 15000;
+  delete opts.timeoutMs;
   const r = await fetch(url, {
-    ...options,
-    signal: AbortSignal.timeout(15000),
+    ...opts,
+    signal: AbortSignal.timeout(ms),
   });
   if (!r.ok)
     throw new Error(
@@ -30,7 +38,16 @@ async function request(url, options) {
     );
   return r.json();
 }
-function t3(route) {
+export function t3(route, timeoutMsOrOptions = 15000) {
+  let timeoutMs = 15000;
+  if (typeof timeoutMsOrOptions === "number") {
+    timeoutMs = timeoutMsOrOptions;
+  } else if (timeoutMsOrOptions && typeof timeoutMsOrOptions === "object") {
+    timeoutMs =
+      timeoutMsOrOptions.timeoutMs != null
+        ? timeoutMsOrOptions.timeoutMs
+        : 15000;
+  }
   return request(
     new URL(route, process.env.T3_URL || "http://127.0.0.1:3773"),
     {
@@ -39,6 +56,7 @@ function t3(route) {
         "x-t3-orchestration-protocol": "2",
       },
     },
+    timeoutMs,
   );
 }
 function recall(op, data) {
@@ -133,7 +151,7 @@ try {
 } catch (e) {
   if (e.code !== "ENOENT") throw e;
 }
-const shell = await t3("/api/orchestration/shell");
+const shell = await t3("/api/orchestration/shell", 120000);
 const projects = new Map(shell.projects.map((p) => [p.id, p]));
 let accepted = 0;
 for (const thread of [...shell.threads, ...shell.archivedThreads]) {
