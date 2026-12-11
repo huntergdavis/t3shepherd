@@ -585,3 +585,20 @@ test("typed writer accepts only fixed fallback reasons and rejects reasons on ot
     "low-confidence", "refusal", "invalid-response", "client-unavailable", "timeout", "rule-error", "invalid-input", null, null,
   ]);
 });
+
+test("non-typed predicate path applies no timeout and no truncation by default", async () => {
+  const longInput = "x".repeat(10000);
+  let seenInput;
+  let clientCalled = false;
+  const route = createDecisionRouter(spec, async (request, signal) => {
+    clientCalled = true;
+    seenInput = request.body.input;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return reply(0.9);
+  });
+  const result = await route(longInput);
+  assert.equal(clientCalled, true);
+  assert.equal(seenInput, longInput);
+  assert.equal(result.source, "gomodel");
+  assert.equal(result.action, "prioritize");
+});
