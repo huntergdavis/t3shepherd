@@ -123,7 +123,8 @@ test("native process fixture keeps RPC ticket reusable (stock verifies without c
   await waitForPort(port, child);
 
   // Stock EnvironmentAuth verifies websocket tickets but does not consume them
-  // (apps/server/src/auth/SessionStore.ts verifyWebSocketToken; issue #396).
+  // (pingdotgg/t3code@b387e3a179d7495321019363c5ba11e847834cd0
+  // SessionStore.ts verifyWebSocketToken ~910; issue #396).
   const ticketRes = await httpPost(port, "/api/auth/websocket-ticket/rpc", {
     authorization: "Bearer fixture-native-session-1000-startup-00000000-0000-0000-0000-000000000000",
     "x-t3-orchestration-protocol": "2",
@@ -136,8 +137,11 @@ test("native process fixture keeps RPC ticket reusable (stock verifies without c
   assert.equal(first.status, 101, "first use of a valid ticket should upgrade: " + stderr);
 
   // Stock contract: ticket verification does not consume the ticket; the DPoP
-  // proof jti is the single-use replay guard (EnvironmentAuth.ts:1625-1627 at
-  // pingdotgg/t3code@4b8199987cb63f82912b8f3dbe9de6a96cdb057b). The fixture has
+  // proof jti is the single-use replay guard
+  // (pingdotgg/t3code@b387e3a179d7495321019363c5ba11e847834cd0
+  // EnvironmentAuth.ts authenticateWebSocketUpgrade ~1477-1535, with
+  // verifyWebSocketToken call ~1487, jti comment ~1496,
+  // verifyRequestDpopProof ~1505). The fixture has
   // no DPoP proof model, so it must not overstate ticket single-use.
   const second = await wsUpgrade(port, ticket);
   assert.equal(second.status, 101,

@@ -125,8 +125,11 @@ if (mode === "auth") {
     const ticket = url.searchParams.get("wsTicket");
     const session = tickets.get(ticket);
     // Stock verifies websocket tickets without consuming them; the DPoP proof
-    // jti (not the ticket) is the single-use replay guard (issue #396,
-    // EnvironmentAuth.ts:1579-1635, SessionStore.verifyWebSocketToken).
+    // jti (not the ticket) is the single-use replay guard (issue #396;
+    // pingdotgg/t3code@b387e3a179d7495321019363c5ba11e847834cd0
+    // EnvironmentAuth.ts authenticateWebSocketUpgrade ~1477-1535, with
+    // verifyWebSocketToken call ~1487, jti comment ~1496,
+    // verifyRequestDpopProof ~1505; SessionStore.ts verifyWebSocketToken ~910).
     assert.ok(session);
     sessions.set(socket, session);
     note("rpc");
