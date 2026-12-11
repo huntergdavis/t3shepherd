@@ -6,6 +6,8 @@ import { createCompletionWake, followCompletionShell } from "../completion-shell
 import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { mergeReadiness } from "../lib/merge-readiness.mjs";
 import { localEventReaders, validateEventSources } from "../completion-events.mjs";
+import { loadPacingEnv } from "../lib/pacing-env.mjs";
+import { captureQuotaRefusal, pacingServiceForModelSelection } from "../lib/quota-refusals.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 
 // A separately scoped operator session is supplied by private FD, never by argv.
@@ -44,10 +46,16 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
     const send = (env, requests, signal, timeoutMs, requestTimeoutMs) => t3SocketRequests(local, undefined, env,
       requests, { bearerToken, signal, timeoutMs, requestTimeoutMs });
     try {
+      const refusalsPath = loadPacingEnv(process.env).PROVIDER_PACING_REFUSALS;
       const wake = createCompletionWake({ db, environment, allowedProjects, eventSources: { ...sources, readers: localEventReaders(), wasDecided,
           readiness: mergeReadiness(join(desk, "merge-broker", "merge.db")) },
         readRoles: registry.readRoles, withRoles: registry.withClaimRoles,
         exchange: (env, requests, signal) => send(env, requests, signal, 15_000, 15_000),
+        captureRefusal: refusalsPath ? async ({ message, run }) => {
+          const service = pacingServiceForModelSelection(run?.modelSelection);
+          if (!service) return;
+          await captureQuotaRefusal(refusalsPath, { service, message, observedAt: run?.completedAt }, Date.now());
+        } : undefined,
       });
       process.once("SIGTERM", shutdown);
       process.once("SIGINT", shutdown);

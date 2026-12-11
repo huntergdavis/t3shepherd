@@ -193,7 +193,7 @@ const messageText = (item, result) => item.event ? eventText(JSON.parse(item.eve
 ].join("\n");
 
 export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles,
-  eventSources, wakeTriageFixture, log = console.error, now = Date.now }) {
+  eventSources, wakeTriageFixture, captureRefusal, log = console.error, now = Date.now }) {
   if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
     throw new Error("Completion wake requires an exact environment and project scope.");
   const store = candidateStore(db);
@@ -998,6 +998,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     inspectCompletion(item, signal);
     if (item.delegate_parent) item = await withRunTask(item);
     let result = getResult.get(item.command_id)?.result_message;
+    let pendingCapture = null;
     const source = {
       ...projection(item.source),
       validate(view) {
@@ -1026,6 +1027,11 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         setResult.run(verified, item.command_id);
         result = getResult.get(item.command_id)?.result_message;
         if (result !== verified) throw new Error("Completion result changed.");
+        if (captureRefusal) {
+          const message = (view.messages ?? []).find(m => m.id === verified);
+          const runRecord = (view.runs ?? []).find(r => r.id === item.run && r.threadId === item.source);
+          if (message?.text) pendingCapture = { message: message.text, item, thread: view.thread, run: runRecord };
+        }
       },
     };
     // A delegate's run was identified from the shell and its scope is rechecked at the send.
@@ -1045,6 +1051,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         countSend(item);
       },
     }], signal)).at(-1);
+    if (pendingCapture) try { await captureRefusal(pendingCapture); } catch { log("Completion refusal capture failed."); }
     confirmed(item, receipt, "delivered");
   }
 
