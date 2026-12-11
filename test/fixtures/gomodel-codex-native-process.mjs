@@ -124,7 +124,14 @@ if (mode === "auth") {
     assert.equal(url.searchParams.get("orchestrationProtocol"), "2");
     const ticket = url.searchParams.get("wsTicket");
     const session = tickets.get(ticket);
-    assert.ok(tickets.delete(ticket));
+    // Stock verifies websocket tickets without consuming them; the DPoP proof
+    // jti (not the ticket) is the single-use replay guard (issue #396;
+    // pingdotgg/t3code@4b8199987cb63f82912b8f3dbe9de6a96cdb057b, installed
+    // v0.1.14-nightly.20261203.5664; EnvironmentAuth.ts media-ticket reuse
+    // note 1553-1555, authenticateWebSocketUpgrade 1584-1636, jti comment
+    // 1602-1604, verifyRequestDpopProof call ~1612; SessionStore.ts
+    // verifyWebSocketToken 1086-1156; dpop.ts check/consume ~88-139).
+    assert.ok(session);
     sessions.set(socket, session);
     note("rpc");
   });
