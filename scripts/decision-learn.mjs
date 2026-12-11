@@ -47,11 +47,15 @@ async function exportKev(destination) {
   }
 }
 
-// The redacted projection already represents one scope and carries no scope identifiers.
+// export-kev reads one-scope redacted v1 JSONL on stdin; workflow/scope selection happens upstream
+// (v1 records carry no workflow field, lib/decision-learn.mjs ~256-268).
 const [command, outFlag, destination, ...extra] = process.argv.slice(2);
 if (command !== "export-kev" || outFlag !== "--out" || !destination ||
     destination.startsWith("-") || extra.length > 0 || process.stdin.isTTY) {
-  console.error("Run node scripts/decision-learn.mjs export-kev --out <new-kev.jsonl> < redacted-v1.jsonl");
+  console.error(
+    "Run node scripts/decision-learn.mjs export-kev --out <new-kev.jsonl> < redacted-v1.jsonl\n" +
+    "export-kev reads one-scope redacted v1 JSONL on stdin; workflow/scope selection happens upstream (v1 records carry no workflow field).",
+  );
   process.exitCode = 2;
 } else {
   process.exitCode = await exportKev(destination);
