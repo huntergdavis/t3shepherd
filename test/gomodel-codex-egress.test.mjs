@@ -89,11 +89,12 @@ test("Codex fixture relay pins its TLS destination, sends the bearer-bound accou
     const credential = bearer(relayAccount);
     const body = { model, input: [], stream: true, store: false };
     let calls = 0;
-    let valid = false;
+    let lastBody;
+    let lastHeadersOk = false;
     const server = await listen(tls, async (req, res) => {
       calls++;
-      valid = upstreamHeadersMatch(req, credential) && req.headers["session-id"] === "fixture-session" &&
-        isDeepStrictEqual(await readFixtureJson(req), body);
+      lastBody = await readFixtureJson(req, 256 * 1024);
+      lastHeadersOk = upstreamHeadersMatch(req, credential) && req.headers["session-id"] === "fixture-session";
       res.writeHead(200, { "Content-Type": "text/event-stream" }).end("data: [DONE]\n\n");
     });
     try {
@@ -108,7 +109,6 @@ test("Codex fixture relay pins its TLS destination, sends the bearer-bound accou
         ["POST", wirePath, { ...input, sessionId: "invalid\r\nHeader: value" }],
         ["POST", wirePath, { ...input, body: { ...body, stream: false } }],
         ["POST", wirePath, { ...input, body: { ...body, store: true } }],
-        ["POST", wirePath, { ...input, body: { ...body, input: "x".repeat(65536) } }],
       ]) {
         await assert.rejects(relay(method, path, request), /unavailable/);
       }
@@ -118,7 +118,20 @@ test("Codex fixture relay pins its TLS destination, sends the bearer-bound accou
       const result = await relay("POST", wirePath, input);
       let data = "";
       for await (const part of result.body) data += part;
-      assert.equal(data === "data: [DONE]\n\n" && valid && calls === 1, true, "exact trusted HTTPS request");
+      assert.equal(data, "data: [DONE]\n\n");
+      assert.equal(lastHeadersOk, true);
+      assert.deepEqual(lastBody, body);
+      assert.equal(calls, 1, "exact trusted HTTPS request");
+
+      const largeBody = { ...body, input: "x".repeat(70 * 1024) };
+      assert.ok(Buffer.byteLength(JSON.stringify(largeBody)) > 64 * 1024, "test payload is >64 KiB");
+      const large = await relay("POST", wirePath, { body: largeBody, sessionId: "fixture-session" });
+      let largeData = "";
+      for await (const part of large.body) largeData += part;
+      assert.equal(largeData, "data: [DONE]\n\n");
+      assert.equal(lastHeadersOk, true);
+      assert.deepEqual(lastBody, largeBody);
+      assert.equal(calls, 2, ">64 KiB Codex non-native upload passes through stub upstream");
     } finally {
       await close(server);
     }
@@ -158,6 +171,7 @@ test("Codex relay emits only canonical SSE and rejects ambiguous input before pu
       ["malformed JSON", 'data: {"ready":}\n\n'],
       ["unpaired surrogate", 'data: {"label":"\\ud800"}\n\n'],
       ["malformed UTF-8", Buffer.concat([Buffer.from('data: {"label":"'), Buffer.from([0xff]), Buffer.from('"}\n\n')])],
+      ["oversized frame", 'data: {"type":"response.output_text.delta","delta":"' + "x".repeat(70 * 1024) + '"}\n\n'],
     ]);
     const headerlessRefusals = new Map([
       ["non-SSE body", { body: '{"label":"fixture-private-body"}' }],
