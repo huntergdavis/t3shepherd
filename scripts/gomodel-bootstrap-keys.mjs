@@ -202,11 +202,10 @@ function shown(value) {
 // flags are derived from the list and true only for a whole group: an
 // endpoint pattern such as "/p/openai/*" or "POST /v1/embeddings" widens the
 // key without setting either flag, so the flags alone cannot show the scope.
-// A row without the field comes from a release that predates the list; that
-// release reads the key from its flags, which checkRow has already checked.
+// The pinned v0.2.11 always serializes api_access, so an absent field is
+// treated as a scope conflict rather than accepted on legacy flags alone.
 // This is a credential-correctness check, approved by the VP for #417.
 function checkAccess(row, desired) {
-  if (row.api_access === undefined) return;
   const expected = managedApiAccess[desired.name];
   requireCondition(Array.isArray(row.api_access) && row.api_access.every(entry => typeof entry === "string") &&
     sameList(row.api_access, expected),
