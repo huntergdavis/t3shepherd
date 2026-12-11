@@ -1051,8 +1051,10 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         countSend(item);
       },
     }], signal)).at(-1);
-    if (pendingCapture) try { await captureRefusal(pendingCapture); } catch { log("Completion refusal capture failed."); }
     confirmed(item, receipt, "delivered");
+    if (pendingCapture) setImmediate(async () => {
+      try { await captureRefusal(pendingCapture); } catch { log("Completion refusal capture failed."); }
+    });
   }
 
   function approvalRequest(event, settleWhenGone) {

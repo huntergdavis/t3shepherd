@@ -77,15 +77,16 @@ test("completion wake exposes final agent result text to captureQuotaRefusal (Re
     resultText: "Third-party quota reached for this model. Resets in 162h53m.",
     run: { modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" } },
     captureRefusal: async ({ message, item, run: runRecord }) => {
-      captured.push({ message, source: item.source, runId: item.run, model: runRecord?.modelSelection?.model });
       await captureQuotaRefusal(refusalsPath, {
         service: "antigravity-claude-gpt", message, observedAt: runRecord?.completedAt,
       }, Date.parse(time) + 1000);
+      captured.push({ message, source: item.source, runId: item.run, model: runRecord?.modelSelection?.model });
     },
   });
 
   await f.wake.ingest(snapshot([worker("running"), coordinator]));
   await f.wake.ingest(update(worker("completed")));
+  for (let i = 0; i < 20 && captured.length === 0; i++) await new Promise(setImmediate);
 
   // The normal completion wake still delivers the result identity (no full text leak).
   assert.equal(f.sent.length, 1);
@@ -116,13 +117,14 @@ test("completion wake passes non-refusal result text to the hook without recordi
     resultText: "All checks passed and the PR is ready for review.",
     run: { modelSelection: { instanceId: "pilot-pi", model: "openai/gpt-6.2-sol" } },
     captureRefusal: async ({ message }) => {
-      calls.push(message);
       await captureQuotaRefusal(refusalsPath, { service: "codex", message }, Date.parse(time) + 1000);
+      calls.push(message);
     },
   });
 
   await f.wake.ingest(snapshot([worker("running"), coordinator]));
   await f.wake.ingest(update(worker("completed")));
+  for (let i = 0; i < 20 && calls.length === 0; i++) await new Promise(setImmediate);
 
   assert.equal(f.sent.length, 1);
   assert.equal(calls.length, 1); // hook saw the text
@@ -142,4 +144,23 @@ test("pacingServiceForModelSelection maps known selections conservatively (Refs 
   assert.equal(f(null), null);
   assert.equal(f({}), null);
   assert.equal(f({ instanceId: "unknown", model: "mystery" }), null);
+});
+
+test("a hanging refusal capture does not delay or change settlement (Refs #437)", async t => {
+  const f = fixture(t, {
+    resultText: "Third-party quota reached for this model. Resets in 162h53m.",
+    run: { modelSelection: { instanceId: "antigravity", model: "claude-opus-5-5" } },
+    captureRefusal: () => new Promise(() => {}), // never resolves
+  });
+
+  await f.wake.ingest(snapshot([worker("running"), coordinator]));
+  await f.wake.ingest(update(worker("completed")));
+
+  // Settlement completed identically despite the hanging capture.
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /Result message ID "assistant-result"/);
+  assert.deepEqual(
+    f.db.prepare("SELECT status FROM completion_candidates").all().map(r => r.status),
+    ["accepted"],
+  );
 });
