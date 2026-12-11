@@ -35,6 +35,20 @@ const sweepWindowMs = 6 * 60 * 60_000;
 // run ends and wakes the Coordinator only when that report is absent.
 const delegateGraceMs = 30_000;
 export const declinedReason = "completion-wake:declined";
+// T3 wraps a dispatchCommand in an Effect Exit. A recorded terminal rejection is a Failure
+// whose cause's error _tag matches /PreviouslyRejected/i (wire tag OrchestratorCommandPreviouslyRejectedError).
+// Any other Failure (defect, server exit) is transient/unrecorded and must not be treated as a decline.
+// Exit shape: { _tag: "Exit", requestId, exit: { _tag: "Success"|"Failure", cause: [{ _tag: "Fail", error: { _tag } }] } }
+// (see test/questions-view.test.mjs projectionExit/installProjectionSocket).
+export function isRecordedRejection(exit) {
+  if (!exit || exit._tag !== "Failure") return false;
+  const causes = Array.isArray(exit.cause) ? exit.cause : [];
+  const first = causes[0];
+  const error = first && first._tag === "Fail" ? first.error : first;
+  const tag = typeof error?._tag === "string" ? error._tag : "";
+  return /PreviouslyRejected/i.test(tag);
+}
+export const transientDispatchError = "completion-wake:transient-dispatch";
 
 class Settled extends Error {
   constructor(outcome) {
@@ -193,7 +207,7 @@ const messageText = (item, result) => item.event ? eventText(JSON.parse(item.eve
 ].join("\n");
 
 export function createCompletionWake({ db, environment, allowedProjects, exchange, readRoles, withRoles,
-  eventSources, wakeTriageFixture, captureRefusal, log = console.error, now = Date.now }) {
+  eventSources, wakeTriageFixture, wakeTriage, wakeTriageAudit, captureRefusal, log = console.error, now = Date.now }) {
   if (!linkPart(environment) || !allowedProjects.size || [...allowedProjects].some(project => !id(project)))
     throw new Error("Completion wake requires an exact environment and project scope.");
   const store = candidateStore(db);
@@ -386,6 +400,9 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     ? delegateLane(threads.get(item.source), item.delegate_parent) : eligibleLane(threads.get(item.source));
   let lastSequence = null, controller = new AbortController(), flight, retryTimer, sweepFlight, eventFlight, approvalCursor = 0, githubCursor = 0;
   let pendingTriage = wakeTriageFixture;
+  const realWakeTriage = typeof wakeTriage === "function"
+    ? wakeTriage
+    : createWakeTriage(wakeTriage ?? process.env);
 
   function reset() {
     controller.abort();
@@ -894,18 +911,41 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
 
   function inspectCompletion(item, signal) {
     const fixture = pendingTriage;
-    if (!fixture || fixture.project !== item.project || fixture.source !== item.source || fixture.run !== item.run)
+    if (fixture && fixture.project === item.project && fixture.source === item.source && fixture.run === item.run) {
+      pendingTriage = null;
+      const status = item.sweep_status ?? "completed";
+      // A caller-supplied synthetic sample is inspected once, outside wake delivery.
+      setImmediate(async () => {
+        if (signal.aborted) return;
+        try {
+          const triage = createWakeTriage(fixture);
+          const advice = await triage({ ...fixture.sample, status });
+          if (advice && !signal.aborted) {
+            if (typeof fixture.inspect === "function") await fixture.inspect(advice);
+            else if (typeof wakeTriageAudit === "function") wakeTriageAudit(advice);
+            else log("Completion wake triage " + JSON.stringify(advice));
+          }
+        } catch { /* Fixture failures have no bearing on dispatch or retries. */ }
+      });
       return;
-    pendingTriage = null;
+    }
+    // Read-only, opt-in advisory annotation for real wake candidates. It never affects
+    // send/retry/settle decisions; advice is recorded in the wake audit (log) only.
     const status = item.sweep_status ?? "completed";
-    // A caller-supplied synthetic sample is inspected once, outside wake delivery.
     setImmediate(async () => {
       if (signal.aborted) return;
       try {
-        const triage = createWakeTriage(fixture);
-        const advice = await triage({ ...fixture.sample, status });
-        if (advice && !signal.aborted) await fixture.inspect(advice);
-      } catch { /* Fixture failures have no bearing on dispatch or retries. */ }
+        const advice = await realWakeTriage({
+          status,
+          excerpt: { kind: item.sweep_status === "failed" ? "retryable_read_failure" : "unconfirmed_delivery", verified: false },
+          load: undefined,
+          retriesRemaining: 0,
+        });
+        if (advice && !signal.aborted) {
+          if (typeof wakeTriageAudit === "function") wakeTriageAudit(advice);
+          else log("Completion wake triage " + JSON.stringify(advice));
+        }
+      } catch { /* Advisory failures have no bearing on dispatch or retries. */ }
     });
   }
 
@@ -1049,7 +1089,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
       tag: "orchestration.dispatchCommand",
       // The source validator establishes and persists the result before this send.
       get payload() { return dispatchPayload(item, messageText(item, result)); },
-      rejection: () => declinedReason,
+      rejection: exit => isRecordedRejection(exit) ? declinedReason : transientDispatchError,
       onSendAttempt() {
         if ((!result && !item.sweep_status) || !bound(item, signal) ||
             (item.sweep_status && !laneOk(item)) || !withRoles(environment, roles =>
@@ -1091,7 +1131,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     requests.push({
       tag: "orchestration.dispatchCommand",
       payload: dispatchPayload(item, messageText(item)),
-      rejection: () => declinedReason,
+      rejection: exit => isRecordedRejection(exit) ? declinedReason : transientDispatchError,
       onSendAttempt() {
         if (event.kind === "ready" && superseded(event)) throw new Settled("missed:superseded");
         if (!eventBound(event, item.coordinator, signal) ||
@@ -1137,7 +1177,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     requests.push({
       tag: "orchestration.dispatchCommand",
       payload: dispatchPayload(item, text),
-      rejection: () => declinedReason,
+      rejection: exit => isRecordedRejection(exit) ? declinedReason : transientDispatchError,
       onSendAttempt() {
         if (signal.aborted || lastSequence === null || scopeLoss(item))
           throw new Error("Completion redelivery scope changed.");
