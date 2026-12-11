@@ -114,8 +114,8 @@ export function classifyRows(db, cutoffMs) {
 }
 
 export function expireLegacyUncertain(db, { cutoffMs, apply = false, backupPath } = {}) {
-  const counts = classifyRows(db, cutoffMs);
   if (!apply) {
+    const counts = classifyRows(db, cutoffMs);
     return {
       apply: false,
       eligible: counts.eligible,
@@ -128,6 +128,7 @@ export function expireLegacyUncertain(db, { cutoffMs, apply = false, backupPath 
   const now = Date.now();
   db.exec("BEGIN IMMEDIATE");
   try {
+    const counts = classifyRows(db, cutoffMs);
     const ledgerExists = db.prepare("SELECT 1 FROM completion_shell_ledger WHERE command_id = ?");
     const ledgerInsert = db.prepare(`INSERT OR IGNORE INTO completion_shell_ledger(command_id, kind, observed_at, terminal_at)
       VALUES (?, ?, ?, NULL)`);
