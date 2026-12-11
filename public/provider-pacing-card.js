@@ -46,6 +46,7 @@ export function pacingCardLines(report) {
     parts.push((service.stale ? "STALE, " : "reading ") + age(service.ageMs));
     if (service.stale && service.staleReason?.endsWith(" reset elapsed")) parts.push(service.staleReason);
     if (service.sourceKind === "rollout-fallback") parts.push("Codex rollout fallback");
+    if (service.quotaRefusal?.source) parts.push(service.quotaRefusal.source === "auto" ? "auto refusal" : "manual refusal");
     lines.push({ text: parts.join(" · "), muted: service.stale === true, warn: service.capped === true || service.stale === true });
   }
   const rec = report.recommendations ?? {};

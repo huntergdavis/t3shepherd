@@ -8,6 +8,7 @@ import { mergeReadiness } from "../lib/merge-readiness.mjs";
 import { localEventReaders, validateEventSources } from "../completion-events.mjs";
 import { loadPacingEnv } from "../lib/pacing-env.mjs";
 import { captureQuotaRefusal, pacingServiceForModelSelection } from "../lib/quota-refusals.mjs";
+import { latestMeasuredWindowReset, readProviderPacing } from "../lib/provider-pacing.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 
 // A separately scoped operator session is supplied by private FD, never by argv.
@@ -54,7 +55,12 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
         captureRefusal: refusalsPath ? async ({ message, run }) => {
           const service = pacingServiceForModelSelection(run?.modelSelection);
           if (!service) return;
-          await captureQuotaRefusal(refusalsPath, { service, message, observedAt: run?.completedAt }, Date.now());
+          const pacing = await readProviderPacing({ env: loadPacingEnv(process.env) });
+          const clampResetAt = latestMeasuredWindowReset(pacing, service);
+          if (!clampResetAt) return; // no measured window => do not auto-record
+          await captureQuotaRefusal(refusalsPath, {
+            service, message, observedAt: run?.completedAt, source: "auto", runId: run?.id, clampResetAt,
+          }, Date.now());
         } : undefined,
       });
       process.once("SIGTERM", shutdown);

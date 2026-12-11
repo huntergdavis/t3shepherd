@@ -226,7 +226,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   );
   CREATE TABLE IF NOT EXISTS completion_shell_swept (
     command_id TEXT PRIMARY KEY,
-    sweep_status TEXT NOT NULL CHECK(sweep_status IN ('completed', 'failed'))
+    sweep_status TEXT NOT NULL CHECK(sweep_status IN ('completed', 'failed', 'interrupted'))
   );
   CREATE TABLE IF NOT EXISTS completion_shell_readbacks (
     command_id TEXT PRIMARY KEY,
@@ -670,7 +670,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   function recentTerminal(view, run, item) {
     const finished = Date.parse(run.completedAt), current = now();
     return eligibleLane(view?.thread) && view.thread.id === item.source && view.thread.projectId === item.project &&
-      id(run.id) && run.threadId === item.source && ["completed", "failed"].includes(run.status) &&
+      id(run.id) && run.threadId === item.source && ["completed", "failed", "interrupted"].includes(run.status) &&
       run.delegatedTaskId == null && finished > firstStart && finished >= current - sweepWindowMs &&
       finished <= current && !backgroundProgress(view, run, threads.get(item.source));
   }
@@ -746,7 +746,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
   function stageShellTerminal(thread) {
     const finished = timeOf(thread.latestRunCompletedAt), current = now();
     if (!allowedProjects.has(thread.projectId) || !active(projects.get(thread.projectId)) || !linkPart(thread.id) ||
-        !eligibleLane(thread) || !id(thread.latestRunId) || !["completed", "failed"].includes(thread.status) ||
+        !eligibleLane(thread) || !id(thread.latestRunId) || !["completed", "failed", "interrupted"].includes(thread.status) ||
         thread.latestRunBackgroundWake || finished === null || finished <= firstStart ||
         finished < current - sweepWindowMs || finished > current) return 0;
     try {
@@ -850,7 +850,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
     const ended = [...threads.values()].filter(thread => {
       const parent = thread.lineage?.parentThreadId, finished = timeOf(thread.latestRunCompletedAt);
       return allowedProjects.has(thread.projectId) && delegateLane(thread, parent) && id(thread.latestRunId) &&
-        ["completed", "failed"].includes(thread.status) && finished !== null && finished > firstStart &&
+        ["completed", "failed", "interrupted"].includes(thread.status) && finished !== null && finished > firstStart &&
         finished >= current - sweepWindowMs && finished <= current &&
         !existing.get(environment, thread.projectId, thread.id, thread.latestRunId);
     });
@@ -1005,7 +1005,21 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         if (item.sweep_status) {
           const [run, extra] = byId(view?.runs, item.run);
           if (!run || extra || run.status !== item.sweep_status) throw new Error("Completion sweep run not yet readable.");
-          if (recentTerminal(view, run, item)) return;
+          if (recentTerminal(view, run, item)) {
+            // Only failed/interrupted runs (never normally completed) are capture candidates (#437).
+            // Error item's text is preferred when visible, else the last message of the failed run.
+            if (captureRefusal && ["failed", "interrupted"].includes(run.status)) {
+              const messages = (view.messages ?? []).filter(message =>
+                message.threadId === item.source && message.runId === item.run &&
+                typeof message.text === "string" && message.text.trim() &&
+                Number.isFinite(Date.parse(message.createdAt)));
+              const errors = messages.filter(message => message.role === "error");
+              const pool = (errors.length ? errors : messages).sort((a, b) =>
+                Date.parse(b.createdAt) - Date.parse(a.createdAt) || (a.id < b.id ? -1 : Number(a.id > b.id)));
+              if (pool[0]?.text) pendingCapture = { message: pool[0].text, item, thread: view.thread, run };
+            }
+            return;
+          }
           // A shell-staged run is first read here (#413). Once the active source shows this
           // exact ended run and refuses it for a reason later reads cannot undo (lineage,
           // owner, delegated task, progress wake, start cutoff or age), settle the row.
@@ -1027,11 +1041,6 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
         setResult.run(verified, item.command_id);
         result = getResult.get(item.command_id)?.result_message;
         if (result !== verified) throw new Error("Completion result changed.");
-        if (captureRefusal) {
-          const message = (view.messages ?? []).find(m => m.id === verified);
-          const runRecord = (view.runs ?? []).find(r => r.id === item.run && r.threadId === item.source);
-          if (message?.text) pendingCapture = { message: message.text, item, thread: view.thread, run: runRecord };
-        }
       },
     };
     // A delegate's run was identified from the shell and its scope is rechecked at the send.
@@ -1323,7 +1332,7 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
               count("drop.no-running-observation");
               stageShellTerminal(thread);
             }
-          } else if (thread.status === "failed" && !(sameRun && previous.status === "failed")) stageShellTerminal(thread);
+          } else if ((thread.status === "failed" || thread.status === "interrupted") && !(sameRun && previous.status === thread.status)) stageShellTerminal(thread);
           if (allowedProjects.has(thread.projectId)) queue.add(thread.id);
         }
       }
