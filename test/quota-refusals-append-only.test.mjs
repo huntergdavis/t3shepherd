@@ -70,3 +70,22 @@ test("clear-after-refusal ordering holds", async () => {
     assert.ok((await readQuotaRefusals(path, OBSERVED + 2 * 3600000)).svc);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("legacy file without trailing newline folds with appended rows", async () => {
+  const dir = await scratch();
+  try {
+    const path = join(dir, "r.json");
+    const now = OBSERVED + 1000;
+    await writeFile(path, JSON.stringify({ version: 1, refusals: [{ service: "legacy", observedAt: iso(OBSERVED), resetsAt: RESET }], clears: [] }));
+    await recordQuotaRefusal(path, { service: "newsvc", resetsAt: iso(OBSERVED + 2 * 3600000) }, now);
+    await clearQuotaRefusal(path, { service: "legacy", reason: "vp ruling" }, now + 1000);
+    const data = await readQuotaRefusalEvents(path, now + 1000);
+    assert.equal(data.skipped, 0);
+    const legacyRefusal = data.refusals.find(r => r.service === "legacy");
+    assert.ok(legacyRefusal);
+    const clear = data.clears.find(c => c.service === "legacy");
+    assert.ok(clear);
+    const newRefusal = data.refusals.find(r => r.service === "newsvc");
+    assert.ok(newRefusal);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
