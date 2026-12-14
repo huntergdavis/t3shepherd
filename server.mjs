@@ -103,7 +103,7 @@ const rememberProject = db.prepare(
    WHERE title IS NOT excluded.title OR repository IS NOT excluded.repository OR canonical IS NOT excluded.canonical`,
 );
 const assets = new Map(
-  ["index.html", "app.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "provider-pacing-card.js", "roi-panel.js", "reports.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
+  ["index.html", "app.js", "provider-panel.js", "workspace.js", "desk-resize.js", "host-strip.js", "compact-provider-usage.js", "provider-pacing-card.js", "roi-panel.js", "reports.js", "host-monitor.js", "t3.js", "project.js", "confirmation.js", "native-approval.js", "team-roles.js", "style.css"].map((name) => [
     name,
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
