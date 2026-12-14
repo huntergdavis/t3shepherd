@@ -196,6 +196,43 @@ healthy() { # healthy TARGET
     desk)
       within "$HEALTH_TIMEOUT" http_ok "$LOCAL_URL" || { echo "health: $LOCAL_URL not 200"; return 1; }
       within "$HEALTH_TIMEOUT" http_ok "$LAN_URL" || { echo "health: $LAN_URL not 200"; return 1; }
+      # Issue #508: every module in the desk static ES import graph must be served.
+      if [[ -f "$1/public/app.js" ]]; then
+        local modules
+        modules=$(node - "$1" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+const root = process.argv[1];
+const publicDir = path.join(root, "public");
+const seen = new Set();
+const stack = ["app.js"];
+while (stack.length) {
+  const rel = stack.pop();
+  if (seen.has(rel)) continue;
+  seen.add(rel);
+  const full = path.join(publicDir, rel);
+  if (!fs.existsSync(full)) { process.stderr.write("health: missing public file: " + rel + "\n"); process.exit(2); }
+  const source = fs.readFileSync(full, "utf8");
+  const specs = new Set();
+  const patterns = [
+    /(?:^|\n)\s*(?:import|export)\s+(?:type\s+)?(?:[^'"'"'"\n]*?\s+from\s+)?['"]([^'"\n]+)['"]/g,
+    /(?:^|\n)\s*import\s+['"]([^'"\n]+)['"]/g,
+  ];
+  for (const pattern of patterns) { let m; while ((m = pattern.exec(source))) specs.add(m[1]); }
+  for (const spec of specs) {
+    if (!spec.startsWith(".")) continue;
+    const resolved = path.normalize(path.join(path.dirname(rel), spec));
+    if (!resolved || resolved.startsWith("..")) continue;
+    if (!seen.has(resolved)) stack.push(resolved);
+  }
+}
+process.stdout.write([...seen].join("\n"));
+NODE
+) || { echo "health: could not enumerate desk import graph"; return 1; }
+        for rel in $modules; do
+          within "$HEALTH_TIMEOUT" http_ok "${LOCAL_URL}${rel}" || { echo "health: ${LOCAL_URL}${rel} not 200"; return 1; }
+        done
+      fi
       if [[ $TEAM_CHECK == 1 ]]; then team_ok || { echo "health: team_directory VP lookup failed"; return 1; }; fi ;;
     watcher) within "$HEALTH_TIMEOUT" logged 'Approval broker ready' || { echo "health: watcher never ready"; return 1; } ;;
     wake) within "$HEALTH_TIMEOUT" logged 'Completion wake sweep .*"interrupted":false' || { echo "health: no complete wake sweep"; return 1; } ;;

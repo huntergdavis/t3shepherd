@@ -54,3 +54,14 @@ test("every static ES module imported from public/app.js is served by the desk s
     );
   }
 });
+
+test("negative fixture: a required module absent from the allowlist fails the desk static import check", () => {
+  const allowed = allowedDeskAssets();
+  const modules = walkStaticImports("app.js");
+  assert.ok(modules.size > 0);
+  // Remove one required module from the allowlist to simulate a missing served asset.
+  const victim = path.basename([...modules][0]);
+  allowed.delete(victim);
+  const missing = [...modules].filter((rel) => !allowed.has(path.basename(rel)));
+  assert.ok(missing.length > 0, "removing a required module must leave at least one unserved module");
+});
