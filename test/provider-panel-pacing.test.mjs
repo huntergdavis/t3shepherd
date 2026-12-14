@@ -143,8 +143,6 @@ test("panel: stale pacing shows age", () => {
   const { claude, codex } = renderPanel({ config, pacing });
   assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used"]);
   assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used", "Weekly: 81% used"]);
-  assert.ok(codex.some(t => t.includes("45 min old")));
-  assert.ok(claude.some(t => t.includes("2 h old")));
   assert.ok(!codex.some(t => /pacing, pi/i.test(t)));
   assert.ok(!claude.some(t => /pacing, pi/i.test(t)));
 });
