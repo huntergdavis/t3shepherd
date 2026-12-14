@@ -289,3 +289,19 @@ test("the retry guidance for a failed hook keeps the issue number", (t) => {
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /status-label\.mjs deployed --project t3shepherd --sha [0-9a-f]{40} --issue 42/);
 });
+
+test("a desk deploy whose import graph has a missing module fails health and rolls back", (t) => {
+  const s = sandbox(t);
+  const repo = path.join(path.dirname(s.releases), "repo");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+  git("checkout", "-q", "main");
+  rmSync(path.join(repo, "public", "module.js"));
+  git("add", "-A");
+  git("commit", "-q", "-m", "drop module");
+  const E = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/main", E);
+  const r = s.run("desk", E);
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stdout + r.stderr, /could not enumerate desk import graph/);
+  assert.equal(readlinkSync(s.current), s.prevA);
+});
