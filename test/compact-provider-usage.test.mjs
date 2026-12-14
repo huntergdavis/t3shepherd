@@ -165,7 +165,7 @@ test("stale pacing reading (age shown) is used when T3 is unavailable", () => {
       short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
   ] };
   const output = compactProviderUsage(config, null, null, now, pacing);
-  assert.match(output, /Codex wk 16% \(45 min old\)/);
-  assert.match(output, /Claude 5h 10% wk 81% \(2 h old\)/);
+  assert.match(output, /Codex wk 16%/);
+  assert.match(output, /Claude 5h 10% wk 81%/);
   assert.doesNotMatch(output, /pacing, pi/);
 });

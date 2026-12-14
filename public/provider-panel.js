@@ -1,5 +1,5 @@
 import { formatDeskTime, pacingCardLines } from "./provider-pacing-card.js";
-import { pacingFallback, formatPacingAge, formatPacingPercent } from "./compact-provider-usage.js";
+import { pacingFallback, formatPacingPercent } from "./compact-provider-usage.js";
 
 const tag = (name, text = "", cls = "") =>
   Object.assign(document.createElement(name), {
@@ -223,7 +223,6 @@ export function providerRenderer(target, options = {}) {
         children.push(tag("p", "5-hour: " + formatPacingPercent(fb.fiveHour) + " used"));
       if (fb.weekly != null)
         children.push(tag("p", "Weekly: " + formatPacingPercent(fb.weekly) + " used"));
-      if (fb.stale) children.push(tag("p", formatPacingAge(fb.ageMs), "meta"));
     };
     for (const provider of accounts) {
       const usage = provider.usageLimits;

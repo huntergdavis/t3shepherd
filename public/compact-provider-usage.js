@@ -32,14 +32,6 @@ function providerWindow(config, driver, kind, now) {
   return { value: percent(values), unavailable: false };
 }
 
-function pacingAge(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return "age unknown";
-  if (ms < 60_000) return "under 1 min old";
-  if (ms < 3_600_000) return Math.round(ms / 60_000) + " min old";
-  if (ms < 172_800_000) return Math.round(ms / 3_600_000) + " h old";
-  return Math.round(ms / 86_400_000) + " d old";
-}
-
 function pacingService(pacing, name) {
   const services = Array.isArray(pacing?.services) ? pacing.services : Array.isArray(pacing) ? pacing : [];
   return services.find(service => service?.service === name) || null;
@@ -84,10 +76,6 @@ export function pacingFallback(pacing, driver, now = Date.now()) {
   };
 }
 
-export function formatPacingAge(ms) {
-  return pacingAge(ms);
-}
-
 export function formatPacingPercent(value) {
   return Number(value.toFixed(2)) + "%";
 }
@@ -101,8 +89,7 @@ function providerSegment(config, driver, now, pacing) {
     if (!weekly.unavailable) return `${label} wk ${weekly.value}`;
     const fallback = pacingFallback(pacing, driver, now);
     if (!fallback || fallback.weekly == null) return `${label} wk —`;
-    const age = fallback.stale ? ` (${pacingAge(fallback.ageMs)})` : "";
-    return `${label} wk ${percent([fallback.weekly])}${age}`;
+    return `${label} wk ${percent([fallback.weekly])}`;
   }
   if (!fiveHour.unavailable || !weekly.unavailable) {
     // If one side is unavailable but the other is not, keep T3's value (including "—" for missing window).
@@ -110,9 +97,7 @@ function providerSegment(config, driver, now, pacing) {
   }
   const fallback = pacingFallback(pacing, driver, now);
   if (!fallback) return `${label} 5h — wk —`;
-  const value = `${label} 5h ${fallback.fiveHour == null ? "—" : percent([fallback.fiveHour])} wk ${fallback.weekly == null ? "—" : percent([fallback.weekly])}`;
-  const age = fallback.stale ? ` (${pacingAge(fallback.ageMs)})` : "";
-  return `${value}${age}`;
+  return `${label} 5h ${fallback.fiveHour == null ? "—" : percent([fallback.fiveHour])} wk ${fallback.weekly == null ? "—" : percent([fallback.weekly])}`;
 }
 
 export function compactProviderUsage(config, go, antigravity, now = Date.now(), pacing = null) {
