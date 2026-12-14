@@ -20,14 +20,6 @@ function percent(value) {
   return Number.isFinite(value) ? Math.round(value * 100) + "%" : "unknown";
 }
 
-function age(ms) {
-  if (!Number.isFinite(ms)) return "no observation time";
-  if (ms < 60_000) return "under a minute old";
-  if (ms < 3_600_000) return Math.round(ms / 60_000) + " min old";
-  if (ms < 172_800_000) return Math.round(ms / 3_600_000) + " h old";
-  return Math.round(ms / 86_400_000) + " days old";
-}
-
 export function pacingCardLines(report) {
   if (!report) return [{ text: "Checking provider pacing…", muted: true }];
   if (report.failed || report.unavailable || !Array.isArray(report.services))
@@ -44,7 +36,7 @@ export function pacingCardLines(report) {
       (Number.isFinite(primary.h) ? " · h " + (primary.h >= 0 ? "+" : "") + primary.h.toFixed(2) : ""));
     if (service.short && Number.isFinite(service.short.u)) parts.push("5-hour " + percent(service.short.u));
     else if (service.short?.stale) parts.push("5-hour stale");
-    parts.push((service.stale ? "STALE, " : "reading ") + age(service.ageMs));
+    if (service.stale) parts.push("STALE");
     if (service.stale && service.staleReason?.endsWith(" reset elapsed")) parts.push(service.staleReason);
     if (service.sourceKind === "rollout-fallback") parts.push("Codex rollout fallback");
     if (service.quotaRefusal?.source) parts.push(service.quotaRefusal.source === "auto" ? "auto refusal" : "manual refusal");
