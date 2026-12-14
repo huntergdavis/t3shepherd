@@ -50,7 +50,7 @@ if (themePicker) {
 }
 
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
-let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderExpiry, compactProviderRenderer;
+let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderPacing, compactProviderExpiry, compactProviderRenderer;
 let compactPoolradPercent;
 const compactProviderNode = document.querySelector("#compact-provider-usage");
 compactProviderNode?.addEventListener("keydown", event => {
@@ -62,7 +62,7 @@ function renderCompactProviders() {
   clearTimeout(compactProviderExpiry);
   if (!compactProviderNode) return;
   const now = Date.now();
-  compactProviderNode.textContent = compactDeskStatus(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolradPercent, now);
+  compactProviderNode.textContent = compactDeskStatus(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolradPercent, now, compactProviderPacing);
   const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
   if (reset !== null && compactHostVisible()) {
     compactProviderExpiry = setTimeout(renderCompactProviders, Math.min(reset - now, 2_147_483_647));
@@ -153,7 +153,7 @@ function setCompactHost(next) {
     compactHostRefresh?.stop();
     for (const poll of compactProviderPolls) poll.stop();
     compactProviderPolls = [];
-    compactProviderConfig = compactProviderGo = compactProviderGemini = compactPoolradPercent = undefined;
+    compactProviderConfig = compactProviderGo = compactProviderGemini = compactProviderPacing = compactPoolradPercent = undefined;
     renderCompactProviders();
     compactHostRefresh = null;
     compactHostEnvironment = environmentId;
@@ -223,6 +223,11 @@ function setCompactHost(next) {
         createProviderUsageRefresh(compactHostVisible, environmentId, "antigravity-quota", next => {
           compactProviderGemini = next;
           compactProviderRenderer?.antigravity(next);
+          renderCompactProviders();
+        }),
+        createProviderUsageRefresh(compactHostVisible, environmentId, "provider-pacing", next => {
+          compactProviderPacing = next;
+          compactProviderRenderer?.pacing(next);
           renderCompactProviders();
         }),
       ];
@@ -383,8 +388,9 @@ function setPanel(key, open, hasFreshBootstrap = false, playOpener) {
       read.config(compactProviderConfig);
       read.go(compactProviderGo);
       read.antigravity(compactProviderGemini);
+      read.pacing(compactProviderPacing);
       for (const [path, publish] of providerUsageReads(read)) {
-        if (path === "opencode-go-usage" || path === "antigravity-quota") continue;
+        if (path === "opencode-go-usage" || path === "antigravity-quota" || path === "provider-pacing") continue;
         stripRefresh.set(path, createProviderUsageRefresh(visible, environmentId, path, publish));
       }
     } else {
