@@ -14,10 +14,10 @@ function isCurrent(window, now) {
 function providerWindow(config, driver, kind, now) {
   const providers = (config?.providers || []).filter(provider =>
     provider.enabled !== false && provider.driver === (driver === "claude" ? "claudeAgent" : driver));
-  if (!providers.length) return "—";
+  if (!providers.length) return { value: "—", unavailable: true };
   const values = [];
   for (const provider of providers) {
-    if (!provider.usageLimits || provider.usageLimits.unavailable) return "—";
+    if (!provider.usageLimits || provider.usageLimits.unavailable) return { value: "—", unavailable: true };
     const windows = (provider.usageLimits.windows || []).filter(window => {
       if (window.modelIds?.length || window.providerIds?.length) return false;
       if (driver === "claude" && window.id !== (kind === "5h" ? "five_hour" : "seven_day")) return false;
@@ -26,13 +26,70 @@ function providerWindow(config, driver, kind, now) {
       return (kind === "5h" ? window.windowDurationMins === 300 || (driver === "claude" && window.id === "five_hour")
         : window.kind === kind) && isCurrent(window, now);
     });
-    if (!windows.length) return "—";
+    if (!windows.length) return { value: "—", unavailable: false };
     values.push(...windows.map(window => window.usedPercent));
   }
-  return percent(values);
+  return { value: percent(values), unavailable: false };
 }
 
-export function compactProviderUsage(config, go, antigravity, now = Date.now()) {
+function pacingAge(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "age unknown";
+  if (ms < 60_000) return "under 1 min old";
+  if (ms < 3_600_000) return Math.round(ms / 60_000) + " min old";
+  if (ms < 172_800_000) return Math.round(ms / 3_600_000) + " h old";
+  return Math.round(ms / 86_400_000) + " d old";
+}
+
+function pacingService(pacing, name) {
+  const services = Array.isArray(pacing?.services) ? pacing.services : Array.isArray(pacing) ? pacing : [];
+  return services.find(service => service?.service === name) || null;
+}
+
+function pacingPercent(service, kind, now) {
+  if (!service || service.state !== "reported") return null;
+  if (kind === "5h") {
+    const short = service.short;
+    if (!short || !Number.isFinite(short.u) || short.u < 0) return null;
+    if (short.stale === true) return null;
+    if (short.resetsAt != null) {
+      const reset = Date.parse(short.resetsAt);
+      if (!Number.isFinite(reset) || reset <= now) return null;
+    }
+    return short.u * 100;
+  }
+  const windows = Array.isArray(service.windows) ? service.windows : [];
+  // Binding/primary long window for this kind; prefer the named weekly window.
+  const window = windows.find(candidate => candidate?.window === "weekly" && Number.isFinite(candidate.u) && candidate.u >= 0)
+    ?? windows.find(candidate => Number.isFinite(candidate?.u) && candidate.u >= 0);
+  if (!window) return null;
+  if (window.stale === true) return null;
+  if (window.resetsAt != null) {
+    const reset = Date.parse(window.resetsAt);
+    if (!Number.isFinite(reset) || reset <= now) return null;
+  }
+  return window.u * 100;
+}
+
+function providerSegment(config, driver, now, pacing) {
+  const label = driver === "codex" ? "Codex" : "Claude";
+  const fiveHour = providerWindow(config, driver, "5h", now);
+  const weekly = providerWindow(config, driver, "weekly", now);
+  // T3 reading present (either window has a real value) wins over pacing.
+  if (!fiveHour.unavailable || !weekly.unavailable) {
+    // If one side is unavailable but the other is not, keep T3's value (including "—" for missing window).
+    return `${label} 5h ${fiveHour.value} wk ${weekly.value}`;
+  }
+  const service = pacingService(pacing, driver === "codex" ? "codex" : "claude");
+  if (!service || service.state !== "reported") return `${label} 5h — wk —`;
+  const p5 = pacingPercent(service, "5h", now);
+  const pw = pacingPercent(service, "weekly", now);
+  if (p5 == null && pw == null) return `${label} 5h — wk —`;
+  const value = `${label} 5h ${p5 == null ? "—" : percent([p5])} wk ${pw == null ? "—" : percent([pw])}`;
+  const age = service.stale === true ? `, ${pacingAge(service.ageMs)}` : "";
+  return `${value} (pacing, pi${age})`; 
+}
+
+export function compactProviderUsage(config, go, antigravity, now = Date.now(), pacing = null) {
   const goValue = kind => percent(go?.windows?.[kind] && isCurrent(go.windows[kind], now) ? [go.windows[kind].usedPercent] : []);
   const geminiValue = kind => {
     const quota = antigravity?.quota;
@@ -40,17 +97,17 @@ export function compactProviderUsage(config, go, antigravity, now = Date.now()) 
     return percent(windows.map(window => Number.isFinite(window.remainingFraction) ? 100 * (1 - window.remainingFraction) : NaN));
   };
   return [
-    `Codex 5h ${providerWindow(config, "codex", "5h", now)} wk ${providerWindow(config, "codex", "weekly", now)}`,
-    `Claude 5h ${providerWindow(config, "claude", "5h", now)} wk ${providerWindow(config, "claude", "weekly", now)}`,
+    providerSegment(config, "codex", now, pacing),
+    providerSegment(config, "claude", now, pacing),
     `Go 5h ${goValue("rolling")} wk ${goValue("weekly")} mo ${goValue("monthly")}`,
     `Gemini 5h ${geminiValue("5h")} wk ${geminiValue("weekly")}`,
   ].join(" | ");
 }
 
-export function compactDeskStatus(config, go, antigravity, poolradPercent, now = Date.now()) {
+export function compactDeskStatus(config, go, antigravity, poolradPercent, now = Date.now(), pacing = null) {
   const poolrad = Number.isFinite(poolradPercent) && poolradPercent >= 0 && poolradPercent <= 100
     ? poolradPercent.toFixed(1) + "%" : "—";
-  return compactProviderUsage(config, go, antigravity, now) + " | Poolrad " + poolrad;
+  return compactProviderUsage(config, go, antigravity, now, pacing) + " | Poolrad " + poolrad;
 }
 
 export function nextProviderReset(config, go, antigravity, now = Date.now()) {

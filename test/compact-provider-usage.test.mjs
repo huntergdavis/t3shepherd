@@ -87,3 +87,83 @@ test("the Desk appends Poolrad to the provider statuses and falls back without c
     assert.equal(compactDeskStatus(null, null, null, unavailable), providers + " | Poolrad —");
   }
 });
+
+test("T3 reading present (T3 wins) over pacing fallback", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const config = { providers: [
+    { driver: "codex", usageLimits: { windows: [
+      { windowDurationMins: 300, usedPercent: 20, resetsAt: "2099-01-01T00:05:00Z" },
+      { kind: "weekly", usedPercent: 35, resetsAt: "2099-01-01T00:05:00Z" },
+    ] } },
+    { driver: "claudeAgent", usageLimits: { windows: [
+      { id: "five_hour", windowDurationMins: 300, usedPercent: 10, resetsAt: "2099-01-01T00:05:00Z" },
+      { id: "seven_day", kind: "weekly", usedPercent: 25, resetsAt: "2099-01-01T00:05:00Z" },
+    ] } },
+  ] };
+  const pacing = { services: [
+    { service: "codex", state: "reported", stale: false, ageMs: 60_000,
+      windows: [{ window: "weekly", u: 0.99, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.99, resetsAt: "2099-01-01T00:05:00Z" } },
+    { service: "claude", state: "reported", stale: false, ageMs: 60_000,
+      windows: [{ window: "weekly", u: 0.99, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.99, resetsAt: "2099-01-01T00:05:00Z" } },
+  ] };
+  const output = compactProviderUsage(config, null, null, now, pacing);
+  assert.match(output, /^Codex 5h 20% wk 35% \| Claude 5h 10% wk 25% \|/);
+  assert.doesNotMatch(output, /\(pacing/);
+});
+
+test("T3 unavailable (pacing shows) for disabled Claude and Codex providers", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const config = { providers: [
+    { driver: "codex", enabled: false, usageLimits: { windows: [
+      { windowDurationMins: 300, usedPercent: 20 }, { kind: "weekly", usedPercent: 35 },
+    ] } },
+    { driver: "claudeAgent", usageLimits: { unavailable: { reason: "probeFailed" }, windows: [] } },
+  ] };
+  const pacing = { services: [
+    { service: "codex", state: "reported", stale: false, ageMs: 120_000,
+      windows: [{ window: "weekly", u: 0.16, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.04, resetsAt: "2099-01-01T00:05:00Z" } },
+    { service: "claude", state: "reported", stale: false, ageMs: 120_000,
+      windows: [{ window: "weekly", u: 0.81, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
+  ] };
+  const output = compactProviderUsage(config, null, null, now, pacing);
+  assert.equal(output, "Codex 5h 4% wk 16% (pacing, pi) | Claude 5h 10% wk 81% (pacing, pi) | Go 5h — wk — mo — | Gemini 5h — wk —");
+});
+
+test("both T3 and pacing unavailable shows dashes", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const config = { providers: [
+    { driver: "codex", enabled: false },
+    { driver: "claudeAgent", usageLimits: { unavailable: { reason: "probeFailed" }, windows: [] } },
+  ] };
+  const pacing = { services: [
+    { service: "codex", state: "unavailable", reason: "missing" },
+    { service: "claude", state: "unavailable", reason: "missing" },
+  ] };
+  const output = compactProviderUsage(config, null, null, now, pacing);
+  assert.equal(output, "Codex 5h — wk — | Claude 5h — wk — | Go 5h — wk — mo — | Gemini 5h — wk —");
+});
+
+test("stale pacing reading (age shown) is used when T3 is unavailable", () => {
+  const now = Date.parse("2026-01-01T00:00:00Z");
+  const config = { providers: [
+    { driver: "codex", enabled: false },
+    { driver: "claudeAgent", enabled: false },
+  ] };
+  const pacing = { services: [
+    { service: "codex", state: "reported", stale: true, ageMs: 45 * 60_000,
+      staleReason: "older than 30 minutes",
+      windows: [{ window: "weekly", u: 0.16, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.04, resetsAt: "2099-01-01T00:05:00Z" } },
+    { service: "claude", state: "reported", stale: true, ageMs: 90 * 60_000,
+      staleReason: "older than 30 minutes",
+      windows: [{ window: "weekly", u: 0.81, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
+  ] };
+  const output = compactProviderUsage(config, null, null, now, pacing);
+  assert.match(output, /Codex 5h 4% wk 16% \(pacing, pi, 45 min old\)/);
+  assert.match(output, /Claude 5h 10% wk 81% \(pacing, pi, 2 h old\)/);
+});
