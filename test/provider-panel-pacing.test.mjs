@@ -1,0 +1,175 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { providerRenderer } from "../public/provider-panel.js";
+
+function makeNode(tag) {
+  return {
+    tag,
+    className: "",
+    textContent: "",
+    children: [],
+    attrs: new Map(),
+    href: undefined,
+    target: undefined,
+    rel: undefined,
+    replaceChildren(...nodes) { this.children = nodes; },
+    append(...nodes) { this.children.push(...nodes); },
+    setAttribute(name, value) { this.attrs.set(name, value); },
+  };
+}
+
+function installDocument() {
+  const previous = globalThis.document;
+  globalThis.document = { createElement(tag) { return makeNode(tag); } };
+  return () => {
+    if (previous === undefined) delete globalThis.document;
+    else globalThis.document = previous;
+  };
+}
+
+function texts(node) {
+  const out = [];
+  const walk = (n) => {
+    if (!n) return;
+    if (typeof n.textContent === "string" && (!n.children || n.children.length === 0)) out.push(n.textContent);
+    for (const c of n.children || []) walk(c);
+  };
+  walk(node);
+  return out;
+}
+
+function boxTexts(target, name) {
+  const grid = target.children[0];
+  const box = grid.children.find((c) => c.children[0]?.textContent === name);
+  return texts(box);
+}
+
+const NOW = Date.parse("2026-01-01T00:00:00Z");
+const PACING = { services: [
+  { service: "codex", state: "reported", stale: false, ageMs: 120_000,
+    windows: [{ window: "weekly", u: 0.16, resetsAt: "2099-01-01T00:05:00Z" }],
+    short: { u: 0.04, resetsAt: "2099-01-01T00:05:00Z" } },
+  { service: "claude", state: "reported", stale: false, ageMs: 120_000,
+    windows: [{ window: "weekly", u: 0.81, resetsAt: "2099-01-01T00:05:00Z" }],
+    short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
+] };
+
+function renderPanel({ config, pacing = null, now = NOW }) {
+  const restore = installDocument();
+  try {
+    const target = makeNode("div");
+    const r = providerRenderer(target, { now });
+    if (config !== undefined) r.config(config);
+    if (pacing !== undefined) r.pacing(pacing);
+    return { claude: boxTexts(target, "Claude"), codex: boxTexts(target, "Codex") };
+  } finally {
+    restore();
+  }
+}
+
+test("panel: T3 reading wins over pacing", () => {
+  const config = { providers: [
+    { driver: "codex", usageLimits: { windows: [
+      { windowDurationMins: 300, usedPercent: 20, label: "5-hour", resetsAt: "2099-01-01T00:05:00Z" },
+      { kind: "weekly", usedPercent: 35, label: "Weekly", resetsAt: "2099-01-01T00:05:00Z" },
+    ] } },
+    { driver: "claudeAgent", usageLimits: { windows: [
+      { id: "five_hour", windowDurationMins: 300, usedPercent: 10, label: "5-hour", resetsAt: "2099-01-01T00:05:00Z" },
+      { id: "seven_day", kind: "weekly", usedPercent: 25, label: "Weekly", resetsAt: "2099-01-01T00:05:00Z" },
+    ] } },
+  ] };
+  const { claude, codex } = renderPanel({ config, pacing: PACING });
+  // Claude keeps both T3 windows.
+  assert.ok(claude.some(t => t.includes("5-hour") && t.includes("10%")));
+  assert.ok(claude.some(t => t.includes("Weekly") && t.includes("25%")));
+  // Codex shows T3 weekly only (5h removed).
+  assert.ok(codex.some(t => t.includes("Weekly") && t.includes("35%")));
+  assert.ok(!codex.some(t => /5[- ]?hour/i.test(t)));
+  // No pacing label/age injected.
+  assert.ok(!claude.some(t => /pacing/i.test(t)));
+  assert.ok(!codex.some(t => /pacing/i.test(t)));
+});
+
+test("panel: T3 unavailable shows pacing (Claude both windows, Codex weekly only)", () => {
+  const config = { providers: [
+    { driver: "codex", enabled: false, usageLimits: { windows: [
+      { windowDurationMins: 300, usedPercent: 20, label: "5-hour" }, { kind: "weekly", usedPercent: 35, label: "Weekly" },
+    ] } },
+    { driver: "claudeAgent", usageLimits: { unavailable: { reason: "probeFailed" }, windows: [] } },
+  ] };
+  const { claude, codex } = renderPanel({ config, pacing: PACING });
+  // Claude gets pacing 5h and weekly.
+  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used", "Weekly: 81% used"]);
+  // Codex gets pacing weekly only (no 5h).
+  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used"]);
+  // No added label/caption.
+  assert.ok(!claude.some(t => /pacing/i.test(t)));
+  assert.ok(!codex.some(t => /pacing/i.test(t)));
+});
+
+test("panel: both T3 and pacing unavailable keeps existing behaviour", () => {
+  const config = { providers: [
+    { driver: "codex", enabled: false },
+    { driver: "claudeAgent", usageLimits: { unavailable: { reason: "probeFailed" }, windows: [] } },
+  ] };
+  const pacing = { services: [
+    { service: "codex", state: "unavailable", reason: "missing" },
+    { service: "claude", state: "unavailable", reason: "missing" },
+  ] };
+  const { claude, codex } = renderPanel({ config, pacing });
+  // Existing unavailable behaviour preserved.
+  assert.ok(claude.some(t => t.includes("probeFailed")));
+  assert.ok(codex.some(t => t.includes("Reset credits and usage windows unavailable")));
+  assert.ok(!claude.some(t => t.includes("% used")));
+  assert.ok(!codex.some(t => t.includes("% used")));
+  assert.ok(!claude.some(t => /pacing/i.test(t)));
+});
+
+test("panel: stale pacing shows age", () => {
+  const config = { providers: [
+    { driver: "codex", enabled: false },
+    { driver: "claudeAgent", enabled: false },
+  ] };
+  const pacing = { services: [
+    { service: "codex", state: "reported", stale: true, ageMs: 45 * 60_000,
+      staleReason: "older than 30 minutes",
+      windows: [{ window: "weekly", u: 0.16, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.04, resetsAt: "2099-01-01T00:05:00Z" } },
+    { service: "claude", state: "reported", stale: true, ageMs: 90 * 60_000,
+      staleReason: "older than 30 minutes",
+      windows: [{ window: "weekly", u: 0.81, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
+  ] };
+  const { claude, codex } = renderPanel({ config, pacing });
+  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used"]);
+  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used", "Weekly: 81% used"]);
+  assert.ok(codex.some(t => t.includes("45 min old")));
+  assert.ok(claude.some(t => t.includes("2 h old")));
+  assert.ok(!codex.some(t => /pacing, pi/i.test(t)));
+  assert.ok(!claude.some(t => /pacing, pi/i.test(t)));
+});
+
+test("panel: Codex weekly-only when T3 present (5h removed, no placeholder)", () => {
+  const config = { providers: [
+    { driver: "codex", usageLimits: { windows: [
+      { windowDurationMins: 300, usedPercent: 20, label: "5-hour", resetsAt: "2099-01-01T00:05:00Z" },
+      { kind: "weekly", usedPercent: 35, label: "Weekly", resetsAt: "2099-01-01T00:05:00Z" },
+    ] } },
+  ] };
+  const { codex } = renderPanel({ config, pacing: null });
+  assert.ok(codex.some(t => t.includes("Weekly") && t.includes("35%")));
+  assert.ok(!codex.some(t => /5[- ]?hour|5h/i.test(t)));
+  assert.ok(!codex.some(t => /—/.test(t))); // no dash placeholder for 5h
+});
+
+test("panel: Claude keeps both windows", () => {
+  const config = { providers: [
+    { driver: "claudeAgent", usageLimits: { windows: [
+      { id: "five_hour", windowDurationMins: 300, usedPercent: 10, label: "5-hour", resetsAt: "2099-01-01T00:05:00Z" },
+      { id: "seven_day", kind: "weekly", usedPercent: 25, label: "Weekly", resetsAt: "2099-01-01T00:05:00Z" },
+    ] } },
+  ] };
+  const { claude } = renderPanel({ config, pacing: null });
+  assert.ok(claude.some(t => t.includes("5-hour") && t.includes("10%")));
+  assert.ok(claude.some(t => t.includes("Weekly") && t.includes("25%")));
+});

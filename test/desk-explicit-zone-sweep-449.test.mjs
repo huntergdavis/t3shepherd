@@ -6,6 +6,8 @@ import { test } from "node:test";
 // time renderings named in the issue must route through formatDeskTime (ISO UTC
 // Z, PST in parentheses) rather than bare toLocaleString/toLocaleTimeString.
 const app = readFileSync(new URL("../public/app.js", import.meta.url), "utf8");
+const providerPanel = readFileSync(new URL("../public/provider-panel.js", import.meta.url), "utf8");
+const source = app + "\n" + providerPanel;
 
 test("#449 desk time sites use formatDeskTime, not bare locale time strings", () => {
   const forbidden = [
@@ -18,7 +20,7 @@ test("#449 desk time sites use formatDeskTime, not bare locale time strings", ()
     /new Date\(iso\)\.toLocaleString\(\)/, // question audit Asked/Answered
   ];
   for (const pattern of forbidden) {
-    assert.doesNotMatch(app, pattern, `bare locale time remains: ${pattern}`);
+    assert.doesNotMatch(source, pattern, `bare locale time remains: ${pattern}`);
   }
 
   // Each named site routes through formatDeskTime.
@@ -31,6 +33,6 @@ test("#449 desk time sites use formatDeskTime, not bare locale time strings", ()
     "formatDeskTime(p.workspaceDisk.sampledAt)",
     "formatDeskTime(iso)",
   ]) {
-    assert.match(app, new RegExp(expr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `missing ${expr}`);
+    assert.match(source, new RegExp(expr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), `missing ${expr}`);
   }
 });

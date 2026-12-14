@@ -15,7 +15,7 @@ test("summarizes reported provider windows without inventing missing values", ()
     { window: "5h", remainingFraction: 0.95 }, { window: "weekly", remainingFraction: 0.88 },
   ] } };
   assert.equal(compactProviderUsage(config, go, gemini),
-    "Codex 5h 20% wk 35% | Claude 5h — wk 25% | Go 5h 15% wk 30% mo 40% | Gemini 5h 5% wk 12%");
+    "Codex wk 35% | Claude 5h — wk 25% | Go 5h 15% wk 30% mo 40% | Gemini 5h 5% wk 12%");
 });
 
 test("conflicting accounts, invalid values and unavailable quota are not presented as a single figure", () => {
@@ -25,7 +25,7 @@ test("conflicting accounts, invalid values and unavailable quota are not present
   ] };
   const output = compactProviderUsage(config, { windows: { weekly: { usedPercent: 101 } } },
     { quota: { state: "unavailable", windows: [{ window: "weekly", remainingFraction: 0.5 }] } });
-  assert.equal(output, "Codex 5h — wk — | Claude 5h — wk — | Go 5h — wk — mo — | Gemini 5h — wk —");
+  assert.equal(output, "Codex wk — | Claude 5h — wk — | Go 5h — wk — mo — | Gemini 5h — wk —");
 });
 
 test("only authoritative drivers contribute and expired windows disappear at their reset", () => {
@@ -40,9 +40,9 @@ test("only authoritative drivers contribute and expired windows disappear at the
     rolling: { usedPercent: 33, resetsAt: "2020-01-01T00:00:00Z" },
     weekly: { usedPercent: 44, resetsAt: reset },
   } };
-  assert.match(compactProviderUsage(config, go, null, now), /^Codex 5h — wk 33% \| Claude 5h — wk — \| Go 5h — wk 44%/);
+  assert.match(compactProviderUsage(config, go, null, now), /^Codex wk 33% \| Claude 5h — wk — \| Go 5h — wk 44%/);
   assert.equal(nextProviderReset(config, go, null, now), Date.parse(reset));
-  assert.match(compactProviderUsage(config, go, null, Date.parse(reset)), /^Codex 5h — wk — \| Claude 5h — wk — \| Go 5h — wk —/);
+  assert.match(compactProviderUsage(config, go, null, Date.parse(reset)), /^Codex wk — \| Claude 5h — wk — \| Go 5h — wk —/);
   assert.equal(nextProviderReset(config, go, null, Date.parse(reset)), null);
 });
 
@@ -57,7 +57,7 @@ test("model-specific and incomplete account windows do not masquerade as account
   ] };
   const antigravity = { refreshing: true, quota: { state: "reported", windows: [{ window: "weekly", remainingFraction: 0.4 }] } };
   assert.equal(compactProviderUsage(config, null, antigravity),
-    "Codex 5h — wk — | Claude 5h — wk 18% | Go 5h — wk — mo — | Gemini 5h — wk —");
+    "Codex wk — | Claude 5h — wk 18% | Go 5h — wk — mo — | Gemini 5h — wk —");
   config.providers[0].usageLimits.windows.shift();
   config.providers[0].usageLimits.windows[0].modelIds = ["sonnet"];
   assert.match(compactProviderUsage(config, null, null), /Claude 5h — wk —/);
@@ -109,7 +109,7 @@ test("T3 reading present (T3 wins) over pacing fallback", () => {
       short: { u: 0.99, resetsAt: "2099-01-01T00:05:00Z" } },
   ] };
   const output = compactProviderUsage(config, null, null, now, pacing);
-  assert.match(output, /^Codex 5h 20% wk 35% \| Claude 5h 10% wk 25% \|/);
+  assert.match(output, /^Codex wk 35% \| Claude 5h 10% wk 25% \|/);
   assert.doesNotMatch(output, /\(pacing/);
 });
 
@@ -130,7 +130,8 @@ test("T3 unavailable (pacing shows) for disabled Claude and Codex providers", ()
       short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
   ] };
   const output = compactProviderUsage(config, null, null, now, pacing);
-  assert.equal(output, "Codex 5h 4% wk 16% (pacing, pi) | Claude 5h 10% wk 81% (pacing, pi) | Go 5h — wk — mo — | Gemini 5h — wk —");
+  assert.equal(output, "Codex wk 16% | Claude 5h 10% wk 81% | Go 5h — wk — mo — | Gemini 5h — wk —");
+  assert.doesNotMatch(output, /pacing, pi/);
 });
 
 test("both T3 and pacing unavailable shows dashes", () => {
@@ -144,7 +145,7 @@ test("both T3 and pacing unavailable shows dashes", () => {
     { service: "claude", state: "unavailable", reason: "missing" },
   ] };
   const output = compactProviderUsage(config, null, null, now, pacing);
-  assert.equal(output, "Codex 5h — wk — | Claude 5h — wk — | Go 5h — wk — mo — | Gemini 5h — wk —");
+  assert.equal(output, "Codex wk — | Claude 5h — wk — | Go 5h — wk — mo — | Gemini 5h — wk —");
 });
 
 test("stale pacing reading (age shown) is used when T3 is unavailable", () => {
@@ -164,6 +165,7 @@ test("stale pacing reading (age shown) is used when T3 is unavailable", () => {
       short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
   ] };
   const output = compactProviderUsage(config, null, null, now, pacing);
-  assert.match(output, /Codex 5h 4% wk 16% \(pacing, pi, 45 min old\)/);
-  assert.match(output, /Claude 5h 10% wk 81% \(pacing, pi, 2 h old\)/);
+  assert.match(output, /Codex wk 16% \(45 min old\)/);
+  assert.match(output, /Claude 5h 10% wk 81% \(2 h old\)/);
+  assert.doesNotMatch(output, /pacing, pi/);
 });

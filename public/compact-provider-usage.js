@@ -70,23 +70,49 @@ function pacingPercent(service, kind, now) {
   return window.u * 100;
 }
 
+export function pacingFallback(pacing, driver, now = Date.now()) {
+  const service = pacingService(pacing, driver === "codex" ? "codex" : "claude");
+  if (!service || service.state !== "reported") return null;
+  const fiveHour = pacingPercent(service, "5h", now);
+  const weekly = pacingPercent(service, "weekly", now);
+  if (fiveHour == null && weekly == null) return null;
+  return {
+    fiveHour,
+    weekly,
+    ageMs: service.ageMs,
+    stale: service.stale === true,
+  };
+}
+
+export function formatPacingAge(ms) {
+  return pacingAge(ms);
+}
+
+export function formatPacingPercent(value) {
+  return Number(value.toFixed(2)) + "%";
+}
+
 function providerSegment(config, driver, now, pacing) {
   const label = driver === "codex" ? "Codex" : "Claude";
   const fiveHour = providerWindow(config, driver, "5h", now);
   const weekly = providerWindow(config, driver, "weekly", now);
   // T3 reading present (either window has a real value) wins over pacing.
+  if (driver === "codex") {
+    if (!weekly.unavailable) return `${label} wk ${weekly.value}`;
+    const fallback = pacingFallback(pacing, driver, now);
+    if (!fallback || fallback.weekly == null) return `${label} wk —`;
+    const age = fallback.stale ? ` (${pacingAge(fallback.ageMs)})` : "";
+    return `${label} wk ${percent([fallback.weekly])}${age}`;
+  }
   if (!fiveHour.unavailable || !weekly.unavailable) {
     // If one side is unavailable but the other is not, keep T3's value (including "—" for missing window).
     return `${label} 5h ${fiveHour.value} wk ${weekly.value}`;
   }
-  const service = pacingService(pacing, driver === "codex" ? "codex" : "claude");
-  if (!service || service.state !== "reported") return `${label} 5h — wk —`;
-  const p5 = pacingPercent(service, "5h", now);
-  const pw = pacingPercent(service, "weekly", now);
-  if (p5 == null && pw == null) return `${label} 5h — wk —`;
-  const value = `${label} 5h ${p5 == null ? "—" : percent([p5])} wk ${pw == null ? "—" : percent([pw])}`;
-  const age = service.stale === true ? `, ${pacingAge(service.ageMs)}` : "";
-  return `${value} (pacing, pi${age})`; 
+  const fallback = pacingFallback(pacing, driver, now);
+  if (!fallback) return `${label} 5h — wk —`;
+  const value = `${label} 5h ${fallback.fiveHour == null ? "—" : percent([fallback.fiveHour])} wk ${fallback.weekly == null ? "—" : percent([fallback.weekly])}`;
+  const age = fallback.stale ? ` (${pacingAge(fallback.ageMs)})` : "";
+  return `${value}${age}`;
 }
 
 export function compactProviderUsage(config, go, antigravity, now = Date.now(), pacing = null) {
