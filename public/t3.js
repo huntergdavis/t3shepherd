@@ -181,6 +181,13 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
       socket.onmessage = ({ data }) => {
         try {
           const decoded = JSON.parse(data);
+          // Any frame from the server proves the connection is alive, so reset
+          // the handshake timer (including Pong keepalives) instead of waiting
+          // only for the first Chunk.
+          if (handshakeTimer) {
+            clearTimeout(handshakeTimer);
+            handshakeTimer = setTimeout(reconnect, DESK_FETCH_ABORT_MS);
+          }
           for (const frame of Array.isArray(decoded) ? decoded : [decoded]) {
             if (frame._tag === "Ping") {
               socket.send(JSON.stringify({ _tag: "Pong" }));
@@ -189,6 +196,7 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
             if (frame._tag === "Defect" || frame._tag === "Exit") return reconnect();
             if (frame._tag !== "Chunk" || String(frame.requestId) !== "1") continue;
             clearTimeout(handshakeTimer);
+            handshakeTimer = null;
             backoff = 1000;
             socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
             for (const item of frame.values) {
