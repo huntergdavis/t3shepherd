@@ -246,7 +246,7 @@ export function providerRenderer(target, options = {}) {
         const scope = [window.modelIds?.length ? "models: " + window.modelIds.join(", ") : "", window.providerIds?.length ? "providers: " + window.providerIds.join(", ") : ""].filter(Boolean).join(" · ");
         children.push(tag("p", window.label + ": " + window.usedPercent + "% used" + (window.resetsAt ? " · resets " + formatDeskTime(window.resetsAt) : "") + (scope ? " · " + scope : " · scope not specified")));
       }
-      if (name !== "Codex" && !windows.some((window) => window.windowDurationMins === 60))
+      if (!windows.some((window) => window.windowDurationMins === 60))
         children.push(tag("p", "Hourly usage not reported.", "meta"));
       for (const [kind, label] of [["weekly", "Weekly"], ["monthly", "Monthly"]])
         if (!windows.some((window) => window.kind === kind)) children.push(tag("p", label + " usage not reported.", "meta"));

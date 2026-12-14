@@ -2595,6 +2595,27 @@ function legacyProjectPanels(usageNodes) {
   }
 }
 
+
+function isUnsettled(thread) {
+  if (thread.settledOverride === "active") return true;
+  return thread.settledOverride !== "settled" && thread.settled !== true && !thread.settledAt;
+}
+
+const busyAgentStatuses = new Set(["preparing", "queued", "starting", "running", "waiting"]);
+// The latest run may be queued or finished while another run is still active.
+const projectAgentStatus = thread => thread.activityRunStatus ?? thread.status;
+const isTopLevelProjectThread = ({ lineage, delegatedFrom }) => delegatedFrom == null &&
+  lineage?.parentThreadId == null && lineage?.relationshipToParent == null && lineage?.sideChat !== true;
+function isOneOffReview(title) {
+  // T3 has no review purpose field on a top-level shell. Match explicit review titles for unbound threads.
+  return /^(?:(?:one[- ]off|independent|delta|whole[- ]change|exact[- ]head)\s+)+review(?:er)?\b/i.test(title) ||
+    /^review\s+(?:of\s+)?(?:(?:pr|pull request)\s*#?|#)\s*\d+\b/i.test(title) ||
+    /^(?:(?:pr|pull request)\s*#?|#)\s*\d+\b.*\breview(?:er)?(?:\s+(?:[a-z]|\d+))?(?:\s+\([^)]+\))?$/i.test(title);
+}
+const projectRoleLabel = binding => registeredApprover(binding)
+  ? (binding.role.toLowerCase() === "vp" ? "VP · Approvals · all projects" : "Approvals · all projects")
+  : binding.role;
+
 function projects(selected, target = content) {
   const embedded = target !== content;
   const generation = version, environmentId = state.env.environmentId;
