@@ -202,7 +202,7 @@ healthy() { # healthy TARGET
         modules=$(node - "$1" <<'NODE'
 const fs = require("fs");
 const path = require("path");
-const root = process.argv[1];
+const root = process.argv[2];
 const publicDir = path.join(root, "public");
 const seen = new Set();
 const stack = ["app.js"];
