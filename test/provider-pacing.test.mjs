@@ -337,7 +337,7 @@ test("readProviderPacing assembles all five rows; unknown stays distinct from ze
     },
   });
   assert.equal(report.version, 1);
-  assert.equal(report.services.length, 5);
+  assert.equal(report.services.length, 6);
   const by = Object.fromEntries(report.services.map(service => [service.service, service]));
   assert.equal(by.claude.primary.u, 0.53);
   assert.equal(by.claude.short.u, 0.13);
@@ -371,7 +371,7 @@ test("CLI --json and table work end to end with fixture readers on PATH", async 
   const json = await exec(process.execPath, [cli, "--json"], { env, cwd: home });
   const report = JSON.parse(json.stdout);
   assert.equal(report.version, 1);
-  assert.equal(report.services.length, 5);
+  assert.equal(report.services.length, 6);
   assert.equal(report.services.find(service => service.service === "claude").primary.u, 0.53);
   assert.equal(report.services.find(service => service.service === "opencode-go").state, "unavailable");
   const table = await exec(process.execPath, [cli], { env, cwd: home });

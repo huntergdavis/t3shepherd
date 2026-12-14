@@ -24,6 +24,18 @@ const usage = "Usage: node scripts/provider-pacing-refusal.mjs --service SERVICE
   "       node scripts/provider-pacing-refusal.mjs clear SERVICE --reason TEXT   (VP or owner only)";
 const isoZ = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/;
 const validTime = value => isoZ.test(value) && Number.isFinite(Date.parse(value));
+// Accept an ISO UTC time or an epoch (ms or s) for a reset.
+const normalizeReset = value => {
+  const trimmed = String(value ?? "").trim();
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const raw = Number(trimmed);
+    const ms = raw < 1e12 ? raw * 1000 : raw;
+    if (!Number.isFinite(ms)) return null;
+    return new Date(ms).toISOString();
+  }
+  if (isoZ.test(trimmed) && Number.isFinite(Date.parse(trimmed))) return new Date(Date.parse(trimmed)).toISOString();
+  return null;
+};
 
 async function clear(args, env, nowMs) {
   const [service, flag, reason, ...rest] = args;
@@ -51,7 +63,7 @@ async function capture(args, env, nowMs) {
     const key = args[index];
     if (key === "--stdin") { options.stdin = "true"; continue; }
     const value = args[index + 1];
-    if (!["--service", "--message", "--message-file", "--observed-at"].includes(key) || value == null) {
+    if (!["--service", "--message", "--message-file", "--observed-at", "--remaining", "--limit"].includes(key) || value == null) {
       console.error(usage);
       return 2;
     }
@@ -62,8 +74,24 @@ async function capture(args, env, nowMs) {
     console.error("provider-pacing-refusal: --service must be one of " + pacingServiceNames().join(", ") + ".");
     return 2;
   }
+  if (options.remaining != null && !Number.isFinite(Number(options.remaining))) {
+    console.error("provider-pacing-refusal: --remaining must be a number.\n" + usage);
+    return 2;
+  }
+  if (options.limit != null && !Number.isFinite(Number(options.limit))) {
+    console.error("provider-pacing-refusal: --limit must be a number.\n" + usage);
+    return 2;
+  }
   if (options["observed-at"] && !validTime(options["observed-at"])) {
     console.error("provider-pacing-refusal: times must be valid ISO UTC with Z, e.g. 2026-12-16T15:00:00Z.\n" + usage);
+    return 2;
+  }
+  if (options.remaining != null && !Number.isFinite(Number(options.remaining))) {
+    console.error("provider-pacing-refusal: --remaining must be a number.\n" + usage);
+    return 2;
+  }
+  if (options.limit != null && !Number.isFinite(Number(options.limit))) {
+    console.error("provider-pacing-refusal: --limit must be a number.\n" + usage);
     return 2;
   }
   let message;
@@ -83,6 +111,8 @@ async function capture(args, env, nowMs) {
   try {
     const kept = await captureQuotaRefusal(env.PROVIDER_PACING_REFUSALS, {
       service: options.service, message, observedAt: options["observed-at"] ?? new Date(nowMs).toISOString(),
+      ...(options.remaining != null ? { remaining: Number(options.remaining) } : {}),
+      ...(options.limit != null ? { limit: Number(options.limit) } : {}),
     }, nowMs);
     if (kept === null) {
       console.log("no quota refusal captured for " + options.service);
@@ -106,7 +136,7 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
   const options = {};
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index], value = args[index + 1];
-    if (!["--service", "--message", "--observed-at", "--resets-at"].includes(key) || value == null) {
+    if (!["--service", "--message", "--observed-at", "--resets-at", "--remaining", "--limit"].includes(key) || value == null) {
       console.error(usage);
       return 2;
     }
@@ -115,6 +145,14 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
   const nowMs = now();
   if (!pacingServiceNames().includes(options.service)) {
     console.error("provider-pacing-refusal: --service must be one of " + pacingServiceNames().join(", ") + ".");
+    return 2;
+  }
+  if (options.remaining != null && !Number.isFinite(Number(options.remaining))) {
+    console.error("provider-pacing-refusal: --remaining must be a number.\n" + usage);
+    return 2;
+  }
+  if (options.limit != null && !Number.isFinite(Number(options.limit))) {
+    console.error("provider-pacing-refusal: --limit must be a number.\n" + usage);
     return 2;
   }
   const observedAtMissingOrUnparseable = options["observed-at"] == null || !validTime(options["observed-at"]);
@@ -127,13 +165,18 @@ export async function main(args, env = loadPacingEnv(process.env), { now = Date.
       }
     } catch {}
   }
-  if (options["observed-at"] && !validTime(options["observed-at"]) || options["resets-at"] && !validTime(options["resets-at"])) {
+  if (options["observed-at"] && !validTime(options["observed-at"]) || options["resets-at"] && !normalizeReset(options["resets-at"])) {
     console.error("provider-pacing-refusal: times must be valid ISO UTC with Z, e.g. 2026-12-16T15:00:00Z.\n" + usage);
     return 2;
   }
   const observedAt = options["observed-at"] ?? new Date(nowMs).toISOString();
   let record;
-  if (options["resets-at"]) record = { service: options.service, observedAt, resetsAt: new Date(Date.parse(options["resets-at"])).toISOString() };
+  if (options["resets-at"]) {
+    const resetsAt = normalizeReset(options["resets-at"]);
+    record = { service: options.service, observedAt, resetsAt };
+    if (options.remaining != null) record.remaining = Number(options.remaining);
+    if (options.limit != null) record.limit = Number(options.limit);
+  }
   else {
     const parsed = parseQuotaRefusal(options.message, Date.parse(observedAt));
     if (!parsed) {
