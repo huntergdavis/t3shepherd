@@ -147,12 +147,15 @@ export async function rpc(tag, payload, beforeSend = () => {}, onSendAttempt = (
 }
 // Read-only shell stream. Reconnect with a full snapshot so changes made
 // during a disconnect do not depend on replay retention.
-export function subscribeShell(onChange, onAuthFailure = () => {}) {
+export function subscribeShell(onChange, onAuthFailure = () => {}, options = {}) {
+  const initialAfterSequence = typeof options === "number" ? options : options?.afterSequence;
+  const onSnapshotRequired = (typeof options === "object" && typeof options?.onSnapshotRequired === "function") ? options.onSnapshotRequired : undefined;
   let stopped = false;
   let socket, retryTimer, handshakeTimer;
   let backoff = 1000;
   let firstSnapshot = true;
   let firstSocket = true;
+  let afterSequence = initialAfterSequence;
 
   function close() {
     clearTimeout(handshakeTimer);
@@ -179,8 +182,9 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
       socket = new WebSocket(url);
       handshakeTimer = setTimeout(reconnect, DESK_FETCH_ABORT_MS);
       socket.onerror = socket.onclose = reconnect;
-      socket.onopen = () => { firstSnapshot = true; socket.send(JSON.stringify({
-        _tag: "Request", id: "1", tag: "orchestration.subscribeShell", payload: {}, headers: [],
+      socket.onopen = () => { firstSnapshot = true; const payload = (thisIsFirstSocket && Number.isSafeInteger(afterSequence)) ? { afterSequence } : {};
+        socket.send(JSON.stringify({
+        _tag: "Request", id: "1", tag: "orchestration.subscribeShell", payload, headers: [],
       })); };
       socket.onmessage = ({ data }) => {
         try {
@@ -204,6 +208,19 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
             backoff = 1000;
             socket.send(JSON.stringify({ _tag: "Ack", requestId: frame.requestId }));
             for (const item of frame.values) {
+              if (item.kind === "synchronized") {
+                firstSnapshot = false;
+                continue;
+              }
+              if (item.kind === "snapshot-required") {
+                firstSnapshot = false;
+                afterSequence = undefined;
+                try { onSnapshotRequired?.(); } catch {}
+                // Fall back to a full snapshot on a fresh socket immediately.
+                close();
+                if (!stopped) connect();
+                return;
+              }
               if (item.kind === "snapshot") {
                 // Enrichment snapshots are partial. Their sequence can still
                 // invalidate the local list, which is reread in full.
