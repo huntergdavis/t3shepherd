@@ -39,35 +39,43 @@ test("bootstrap timing snapshot exposes aggregate timing fields only", () => {
   assert.equal(logs.length, 0);
 });
 
-test("bootstrap timing log line is aggregate-only with counts/percentiles and no identifiers or URLs", () => {
+test("bootstrap timing emits at samples 3,4,5 then every 20 thereafter; no identifiers", () => {
   const logs = [];
-  const timing = createBootstrapTiming({ log: (line) => logs.push(line), logEvery: 2, windowSize: 10 });
-  const identifier = "thread-abc123";
+  const timing = createBootstrapTiming({ log: (line) => logs.push(line), windowSize: 128 });
+  const secret = "thread-abc123";
   const url = "https://example.test/desk/api/bootstrap?session=secret";
-  timing.record({ ...sample(), identifier, url, requestId: "req-1", path: "/desk/api/bootstrap" });
-  assert.equal(logs.length, 0);
-  timing.record(sample({ descriptorBeforeMs: 20.4, readBoundSnapshotTotalMs: 60.5, firstShellChunkMs: 40.2, localProcessingMs: 10.1, serializedBytes: 4096, responseFinishMs: 90.3 }));
+  const marker = { requestId: "req-9", path: "/desk/api/bootstrap", token: "Bearer xyz" };
 
-  assert.equal(logs.length, 1);
-  const line = logs[0];
-  assert.match(line, /^\[bootstrap-timing\] count=2 contentEncoding=none /);
-  for (const name of [
-    "descriptorBeforeMs",
-    "readBoundSnapshotTotalMs",
-    "firstShellChunkMs",
-    "localProcessingMs",
-    "serializedBytes",
-    "responseFinishMs",
-  ]) {
-    assert.match(line, new RegExp(`${name}\\{n=2 p50=[^ ]+ p95=[^ ]+ max=[^ ]+\\}`));
+  for (let i = 1; i <= 45; i++) {
+    timing.record({ ...sample({ descriptorBeforeMs: i, serializedBytes: 1000 + i }), ...marker, identifier: secret, url });
+    const emitted = [3, 4, 5, 25, 45].filter((n) => n <= i).length;
+    assert.equal(logs.length, emitted, `unexpected emit count after sample ${i}`);
   }
-  for (const forbidden of [identifier, url, "secret", "req-1", "/desk/api/bootstrap", "thread", "https://"]) {
-    assert.equal(line.includes(forbidden), false, `log line leaked ${forbidden}`);
+
+  assert.deepEqual(
+    logs.map((line) => Number(line.match(/count=(\d+)/)[1])),
+    [3, 4, 5, 25, 45],
+  );
+  for (const line of logs) {
+    assert.match(line, /^\[bootstrap-timing\] count=\d+ contentEncoding=none /);
+    for (const name of [
+      "descriptorBeforeMs",
+      "readBoundSnapshotTotalMs",
+      "firstShellChunkMs",
+      "localProcessingMs",
+      "serializedBytes",
+      "responseFinishMs",
+    ]) {
+      assert.match(line, new RegExp(`${name}\\{n=\\d+ p50=[^ ]+ p95=[^ ]+ max=[^ ]+\\}`));
+    }
+    for (const forbidden of [secret, url, "secret", "req-9", "/desk/api/bootstrap", "thread", "https://", "Bearer", "xyz", "token"]) {
+      assert.equal(line.includes(forbidden), false, `log line leaked ${forbidden}`);
+    }
   }
 
   const after = timing.snapshot();
-  assert.equal(after.count, 2);
+  assert.equal(after.count, 45);
   assert.equal(after.contentEncoding, "none");
-  assert.equal(after.fields.descriptorBeforeMs.samples, 2);
-  assert.equal(after.fields.serializedBytes.max, 4096);
+  assert.equal(after.fields.descriptorBeforeMs.samples, 45);
+  assert.equal(after.fields.serializedBytes.max, 1045);
 });
