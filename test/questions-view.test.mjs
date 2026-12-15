@@ -4103,6 +4103,71 @@ test("embedded Projects revalidates a same-environment equal-sequence reconnect 
   assert.equal(document.activeElement, field);
 });
 
+test("#512: equal complete initial snapshot on the first socket adds no bootstrap read", async (t) => {
+  let bootstraps = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap() { bootstraps++; } });
+  await view.tick(500); await view.tick(0); await settle();
+  const before = bootstraps;
+  assert.ok(before >= 1, "the page load itself reads bootstrap");
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500); await view.tick(0); await settle();
+  await view.tick(4000); await settle();
+  assert.equal(bootstraps, before, "the first complete equal-sequence snapshot must skip the redundant re-read");
+});
+
+test("#512: a changed sequence still re-reads bootstrap once", async (t) => {
+  let bootstraps = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap() { bootstraps++; } });
+  await view.tick(500); await view.tick(0); await settle();
+  const before = bootstraps;
+  view.advance(2);
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 2 } });
+  await view.tick(500); await view.tick(0); await settle();
+  await view.tick(4000); await settle();
+  assert.equal(bootstraps, before + 1);
+});
+
+test("#512: an equal-sequence reconnect still revalidates with one bootstrap read", async (t) => {
+  let bootstraps = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap() { bootstraps++; } });
+  await view.tick(500); await view.tick(0); await settle();
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500); await view.tick(0); await settle();
+  await view.tick(4000); await settle();
+  const before = bootstraps;
+  await reconnectProjectsShell(view, 1);
+  await view.tick(4000); await settle();
+  assert.equal(bootstraps, before + 1);
+});
+
+test("#512: an equal-sequence reconnect after an environment switch still re-reads bootstrap", async (t) => {
+  let bootstraps = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap() { bootstraps++; } });
+  await view.tick(500); await view.tick(0); await settle();
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500); await view.tick(0); await settle();
+  await view.tick(4000); await settle();
+  const before = bootstraps;
+  view.switchEnvironment("new-env");
+  await reconnectProjectsShell(view, 1);
+  await view.tick(4000); await settle();
+  assert.equal(bootstraps, before + 1);
+});
+
+test("#512: a second equal-sequence snapshot on the same socket still re-reads bootstrap", async (t) => {
+  let bootstraps = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { holdBootstrap() { bootstraps++; } });
+  await view.tick(500); await view.tick(0); await settle();
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500); await view.tick(0); await settle();
+  await view.tick(4000); await settle();
+  const before = bootstraps;
+  view.emit({ kind: "snapshot", snapshot: { snapshotSequence: 1 } });
+  await view.tick(500); await view.tick(0); await settle();
+  await view.tick(4000); await settle();
+  assert.equal(bootstraps, before + 1);
+});
+
 for (const suspend of ["closing Projects", "hiding the document"]) {
   test(`${suspend} aborts equal-sequence reconnect verification without publishing its late unpair`, async t => {
     const held = Promise.withResolvers();
