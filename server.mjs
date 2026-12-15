@@ -352,7 +352,8 @@ async function goModelDashboardRoute(req, res, target) {
       fail(503, "T3 environment changed during the GoModel read. Reload the desk.");
   };
   await verify();
-  const answer = await goModelDashboard.forward(req.method, target, req.headers["x-gomodel-timezone"]);
+  const principal = createHash("sha256").update(environmentId).update("\0").update(sessionHeaders.cookie).digest("hex");
+  const answer = await goModelDashboard.forward(req.method, target, req.headers["x-gomodel-timezone"], principal);
   try {
     await verify();
   } catch (error) {

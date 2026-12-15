@@ -13,7 +13,9 @@ import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { classifyDashboardRequest, dashboardTimezone, DASHBOARD_CSP, exportDisposition } from "../lib/gomodel-dashboard-routes.mjs";
-import { ACCESS_PROJECTION, createDashboardSidecar, DEFAULT_UPSTREAM_PORT, liveFrame, loadDashboardArtifact, projectRuntimeConfig, readDashboardCredential,
+import { DASHBOARD_DESK_IDLE_MS, DASHBOARD_HEAVY_USAGE_DESK_IDLE_MS } from "../lib/gomodel-dashboard-desk.mjs";
+import { ACCESS_PROJECTION, createDashboardSidecar, DASHBOARD_HEAVY_USAGE_UPSTREAM_IDLE_MS, DASHBOARD_UPSTREAM_IDLE_MS,
+  DEFAULT_UPSTREAM_PORT, liveFrame, loadDashboardArtifact, projectRuntimeConfig, readDashboardCredential,
   startDashboardSidecar } from "../lib/gomodel-dashboard-sidecar.mjs";
 import { GOMODEL_RELEASE } from "../lib/gomodel-release.mjs";
 import { projectAggregate, REDACTED, redactCsv, redactSecrets } from "../lib/gomodel-dashboard-projection.mjs";
@@ -207,7 +209,7 @@ async function fixture(t, { credential = key, pinOverride } = {}) {
     if (req.url === "/.well-known/t3/environment") return json(res, { environmentId: state.environmentId });
     if (req.url !== "/api/auth/session") return json(res, {}, 404);
     const cookie = req.headers.cookie;
-    const owner = cookie === "session=owner" && !state.revoked;
+    const owner = ["session=owner", "session=other-owner"].includes(cookie) && !state.revoked;
     return json(res, { authenticated: owner || cookie === "session=reader", permissions: owner ? ["access:write"] : ["access:read"] });
   });
   const upstream = await listen(t, async (req, res) => {
@@ -340,6 +342,110 @@ test("owner-only relay: shell, assets, data, local projections; strict headers; 
   }
   assert.ok(!f.deskLog.text.includes(key) && !f.sidecar.log.text.includes(key), "no credential in process logs");
   assert.ok(!(await readFile(join(f.dir, "desk", "roles.db"))).includes(key), "no credential in Desk storage");
+});
+
+test("#517: concurrent identical heavy usage reads share one principal-scoped upstream query", async t => {
+  const f = await fixture(t);
+  let releaseRead;
+  const held = new Promise(resolve => { releaseRead = resolve; });
+  let markStarted;
+  const started = new Promise(resolve => { markStarted = resolve; });
+  f.state.onRead = async (req) => {
+    if (!req.url.startsWith("/admin/usage/models?")) return;
+    markStarted();
+    await held;
+  };
+  const authReads = () => f.state.t3.filter(path => path === "/api/auth/session").length;
+  const beforeAuth = authReads();
+  const path = "/desk/gomodel/admin/usage/models?days=30&model=b&model=a";
+  const first = f.get(path);
+  await started;
+  const second = f.get(path);
+  for (let i = 0; authReads() < beforeAuth + 2; i++) { assert.ok(i < 100); await delay(10); }
+  await delay(20);
+  const upstreamReads = f.state.upstream.filter(read => read.url.startsWith("/admin/usage/models?")).length;
+  releaseRead();
+  const answers = await Promise.all([first, second]);
+  assert.equal(upstreamReads, 1);
+  assert.deepEqual(answers.map(answer => answer.status), [200, 200]);
+  assert.equal(f.state.upstream.filter(read => read.url.startsWith("/admin/usage/models?")).length, 1);
+});
+
+test("#517: timezone and authenticated principal remain separate single-flight keys", async t => {
+  const f = await fixture(t);
+  const authReads = () => f.state.t3.filter(path => path === "/api/auth/session").length;
+  const path = "/desk/gomodel/admin/usage/summary?days=30";
+  async function expectSeparate(options, label) {
+    f.state.upstream.length = 0;
+    let releaseReads;
+    const held = new Promise(resolve => { releaseReads = resolve; });
+    f.state.onRead = async (req) => {
+      if (req.url.startsWith("/admin/usage/summary?")) await held;
+    };
+    const beforeAuth = authReads();
+    const reads = options.map(option => f.get(path, option));
+    for (let i = 0; authReads() < beforeAuth + 2; i++) { assert.ok(i < 100, label); await delay(10); }
+    for (let i = 0; f.state.upstream.length < 1; i++) { assert.ok(i < 100, label); await delay(10); }
+    await delay(100);
+    const upstreamReads = f.state.upstream.filter(read => read.url.startsWith("/admin/usage/summary?")).length;
+    releaseReads();
+    const answers = await Promise.all(reads);
+    assert.deepEqual(answers.map(answer => answer.status), [200, 200], label);
+    assert.equal(upstreamReads, 2, label);
+  }
+  await expectSeparate([
+    { headers: { "X-GoModel-Timezone": "Europe/Berlin" } },
+    { headers: { "X-GoModel-Timezone": "UTC" } },
+  ], "timezone");
+  await expectSeparate([
+    { cookie: "session=owner" },
+    { cookie: "session=other-owner" },
+  ], "principal");
+});
+
+test("#517: a failed shared read is removed after settling and the retry reaches upstream", async t => {
+  const f = await fixture(t);
+  f.state.mode = "error";
+  let releaseRead;
+  const held = new Promise(resolve => { releaseRead = resolve; });
+  f.state.onRead = async (req) => {
+    if (req.url.startsWith("/admin/usage/endpoints?")) await held;
+  };
+  const authReads = () => f.state.t3.filter(path => path === "/api/auth/session").length;
+  const beforeAuth = authReads();
+  const path = "/desk/gomodel/admin/usage/endpoints?days=30";
+  const reads = [f.get(path), f.get(path)];
+  for (let i = 0; authReads() < beforeAuth + 2; i++) { assert.ok(i < 100); await delay(10); }
+  for (let i = 0; f.state.upstream.length < 1; i++) { assert.ok(i < 100); await delay(10); }
+  await delay(100);
+  const sharedCount = f.state.upstream.filter(read => read.url.startsWith("/admin/usage/endpoints?")).length;
+  releaseRead();
+  const failed = await Promise.all(reads);
+  assert.equal(sharedCount, 1);
+  assert.deepEqual(failed.map(answer => answer.status), [503, 503]);
+  for (const answer of failed) assert.deepEqual(JSON.parse(answer.body), { error: "GoModel dashboard unavailable." });
+
+  f.state.mode = "ok";
+  f.state.onRead = null;
+  const retried = await f.get(path);
+  assert.equal(retried.status, 200);
+  assert.equal(f.state.upstream.filter(read => read.url.startsWith("/admin/usage/endpoints?")).length, 2,
+    "the settled failure is not retained");
+});
+
+test("#517: heavy usage idle deadlines are ordered without changing other route defaults", () => {
+  assert.equal(DASHBOARD_UPSTREAM_IDLE_MS, 10_000);
+  assert.equal(DASHBOARD_DESK_IDLE_MS, 15_000);
+  assert.equal(DASHBOARD_HEAVY_USAGE_UPSTREAM_IDLE_MS, 45_000);
+  assert.equal(DASHBOARD_HEAVY_USAGE_DESK_IDLE_MS, 55_000);
+  assert.ok(DASHBOARD_HEAVY_USAGE_DESK_IDLE_MS > DASHBOARD_HEAVY_USAGE_UPSTREAM_IDLE_MS);
+});
+
+test("#517: a heavy usage upstream idle timeout still returns the generic 503", async t => {
+  const get = await bareSidecar(t, () => {}, { heavyUsageTimeoutMs: 100 });
+  const response = await get("/admin/usage/summary?days=30");
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: "GoModel dashboard unavailable." });
 });
 
 test("every write, refused family and malformed target makes zero upstream requests", async t => {
