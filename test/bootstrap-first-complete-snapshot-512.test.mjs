@@ -10,7 +10,7 @@ const appSource = fs.readFileSync(path.join(repoRoot, "public", "app.js"), "utf8
 test("#512: first complete snapshot with equal sequence skips only that refresh", () => {
   assert.match(
     appSource,
-    /if \(firstSnapshot && snapshot === true && sequence === state\?\.sequence\) return;/,
+    /if \(firstConnection && firstSnapshot && snapshot === true && sequence === state\?\.sequence/,
     "must skip only the first complete snapshot with an identical sequence",
   );
 });
