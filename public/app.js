@@ -3492,6 +3492,17 @@ function startShellUpdates(generation) {
     shellDirty = true;
     shellBoundaryCheckNeeded = true;
     scheduleShellRefresh();
+  }, {
+    afterSequence: state?.sequence,
+    onSnapshotRequired: () => {
+      if (!shellViewVisible()) return;
+      bootstrapSnapshotSkipPending = false;
+      shellDirty = true;
+      shellBoundaryCheckNeeded = true;
+      ++nextBoundaryRead;
+      invalidateNativeQuestions();
+      scheduleShellRefresh();
+    },
   });
   scheduleShellRefresh();
 }
