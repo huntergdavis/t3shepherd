@@ -59,7 +59,8 @@ function project(instances, threads) {
 
 // The shell and config must be served by the same T3 WebSocket. Independent
 // HTTP requests, even bracketed by descriptors, cannot exclude an A-B-A swap.
-export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEnvironmentId) {
+export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEnvironmentId, timing) {
+  const startedAt = performance.now();
   const ticketResponse = await fetch(new URL("/api/auth/websocket-ticket/rpc", t3), {
     method: "POST", headers: { cookie: cookie || "", "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
     body: "{}", signal: AbortSignal.timeout(timeoutMs),
@@ -81,6 +82,7 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEn
       clearTimeout(timer);
       socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
       try { socket.close(); } catch {}
+      if (timing) timing.totalMs = performance.now() - startedAt;
       if (error) reject(error); else resolve(value);
     }
     socket.onopen = () => {
@@ -108,7 +110,10 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEn
           if (frame?._tag === "Exit" && frame.requestId === "shell") throw new Error("T3 shell is unavailable.");
           if (frame?._tag === "Chunk" && frame.requestId === "shell") {
             socket.send(JSON.stringify({ _tag: "Ack", requestId: "shell" }));
-            for (const item of frame.values || []) if (item.kind === "snapshot" && !item.resolvedRepositoryIdentityRoots) shell = item.snapshot;
+            for (const item of frame.values || []) if (item.kind === "snapshot" && !item.resolvedRepositoryIdentityRoots) {
+              if (timing && timing.firstShellChunkMs === undefined) timing.firstShellChunkMs = performance.now() - startedAt;
+              shell = item.snapshot;
+            }
           }
         }
         if (config && shell) {

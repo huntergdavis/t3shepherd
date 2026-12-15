@@ -34,6 +34,7 @@ import { prepareRoleHistory } from "./lib/role-history.mjs";
 import { PROJECTS } from "./lib/project-registry.mjs";
 import { queryDecisions } from "./lib/decision-ledger.mjs";
 import { summarizeDecisionLedger } from "./lib/decision-learn.mjs";
+import { createBootstrapTiming } from "./lib/bootstrap-timing.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -111,6 +112,7 @@ const assets = new Map(
 // Pressure, load and free-space readings (issue #11): timer-sampled, never per request.
 const hostMonitor = createHostMonitor();
 hostMonitor.start();
+const bootstrapTiming = createBootstrapTiming();
 const tmpConsumers = createTmpConsumers();
 // Sample locally; history begins when this desk process starts, never backfills.
 const hostHistory = [];
@@ -468,6 +470,7 @@ async function api(req, res, route) {
     return json(res, { environmentId, summary, window: { latestRows: 100, truncated } });
   }
   if (["status", "bootstrap"].includes(route) && req.method === "GET") {
+    const bootstrapTimingSample = route === "bootstrap" ? { startedAt: performance.now() } : null;
     const desk = {
       roles: [],
       ...(playSetupError ? { browserPlayError: playSetupError } : {}),
@@ -502,8 +505,15 @@ async function api(req, res, route) {
       // environment before any shell is read from it.
       let bound;
       try {
+        const descriptorBeforeStartedAt = performance.now();
         const before = await descriptor();
-        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, before.environmentId);
+        if (bootstrapTimingSample) bootstrapTimingSample.descriptorBeforeMs = performance.now() - descriptorBeforeStartedAt;
+        const snapshotTiming = bootstrapTimingSample ? {} : undefined;
+        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, before.environmentId, snapshotTiming);
+        if (bootstrapTimingSample && snapshotTiming) {
+          if (snapshotTiming.totalMs !== undefined) bootstrapTimingSample.readBoundSnapshotTotalMs = snapshotTiming.totalMs;
+          if (snapshotTiming.firstShellChunkMs !== undefined) bootstrapTimingSample.firstShellChunkMs = snapshotTiming.firstShellChunkMs;
+        }
         const after = await descriptor();
         if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
           throw Object.assign(new Error("T3 environment changed during the project read."), { environmentChanged: true });
@@ -513,6 +523,7 @@ async function api(req, res, route) {
       ({ environment, shell, entries } = bound);
       if (observeEnvironment(observation, environment.environmentId) === null)
         fail(503, "T3 environment changed during bootstrap.");
+      if (bootstrapTimingSample) bootstrapTimingSample.localProcessingStartedAt = performance.now();
     }
     if (playRuntime && environment.environmentId === playEnvironment) desk.browserPlay = true;
     desk.roles = activeBindings.all(environment.environmentId).map(({ approvalAuthority, ...binding }) =>
@@ -546,7 +557,7 @@ async function api(req, res, route) {
     desk.environmentId = environment.environmentId;
     desk.workspaceUsage = Object.fromEntries([...workspaceUsage].filter(([root]) => activeRoots.has(root)));
     if (route === "status") return json(res, desk);
-    return json(res, {
+    const bootstrapBody = {
       paired: true,
       desk: {
         ...desk,
@@ -556,7 +567,19 @@ async function api(req, res, route) {
       },
       env: environment,
       shell,
-    });
+    };
+    if (bootstrapTimingSample) bootstrapTimingSample.localProcessingMs = performance.now() - bootstrapTimingSample.localProcessingStartedAt;
+    const bootstrapPayload = JSON.stringify(bootstrapBody);
+    if (bootstrapTimingSample) bootstrapTimingSample.serializedBytes = Buffer.byteLength(bootstrapPayload);
+    if (bootstrapTimingSample) {
+      res.once("finish", () => {
+        bootstrapTimingSample.responseFinishMs = performance.now() - bootstrapTimingSample.startedAt;
+        bootstrapTiming.record(bootstrapTimingSample);
+      });
+    }
+    res.setHeader("Content-Type", "application/json");
+    res.end(bootstrapPayload);
+    return;
   }
   if (
     req.method !== "POST" ||
