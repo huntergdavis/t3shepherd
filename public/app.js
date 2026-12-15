@@ -3464,8 +3464,12 @@ function syncDeskVisibility() {
 function startShellUpdates(generation) {
   if (!shellViewVisible()) return;
   shellGeneration = generation;
-  stopShell ??= subscribeShell((sequence, snapshot) => {
+  stopShell ??= subscribeShell((sequence, snapshot, firstSnapshot = true) => {
     if (!shellViewVisible()) return;
+    // The first snapshot of a fresh connection already matches the bootstrap
+    // read: when its sequence is identical and it is complete (not a partial
+    // enrichment snapshot), skip the redundant bootstrap re-read.
+    if (firstSnapshot && !snapshot && sequence === state?.sequence) return;
     // A full snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;

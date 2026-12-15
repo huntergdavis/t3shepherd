@@ -151,6 +151,7 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
   let stopped = false;
   let socket, retryTimer, handshakeTimer;
   let backoff = 1000;
+  let firstSnapshot = true;
 
   function close() {
     clearTimeout(handshakeTimer);
@@ -175,9 +176,9 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
       socket = new WebSocket(url);
       handshakeTimer = setTimeout(reconnect, DESK_FETCH_ABORT_MS);
       socket.onerror = socket.onclose = reconnect;
-      socket.onopen = () => socket.send(JSON.stringify({
+      socket.onopen = () => { firstSnapshot = true; socket.send(JSON.stringify({
         _tag: "Request", id: "1", tag: "orchestration.subscribeShell", payload: {}, headers: [],
-      }));
+      })); };
       socket.onmessage = ({ data }) => {
         try {
           const decoded = JSON.parse(data);
@@ -203,9 +204,13 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
               if (item.kind === "snapshot") {
                 // Enrichment snapshots are partial. Their sequence can still
                 // invalidate the local list, which is reread in full.
-                onChange(item.snapshot.snapshotSequence, !item.resolvedRepositoryIdentityRoots);
+                // The first snapshot of a connection is flagged so callers can
+                // avoid a redundant bootstrap re-read when it matches.
+                onChange(item.snapshot.snapshotSequence, !item.resolvedRepositoryIdentityRoots, firstSnapshot);
+                firstSnapshot = false;
               } else if (Number.isSafeInteger(item.sequence)) {
-                onChange(item.sequence, false);
+                onChange(item.sequence, false, firstSnapshot);
+                firstSnapshot = false;
               }
             }
           }
