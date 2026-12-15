@@ -3467,10 +3467,11 @@ function startShellUpdates(generation) {
   stopShell ??= subscribeShell((sequence, snapshot, firstSnapshot = true) => {
     if (!shellViewVisible()) return;
     // The first snapshot of a fresh connection already matches the bootstrap
-    // read: when its sequence is identical and it is complete (not a partial
-    // enrichment snapshot), skip the redundant bootstrap re-read.
-    if (firstSnapshot && !snapshot && sequence === state?.sequence) return;
-    // A full snapshot can come from a new environment with the same sequence.
+    // read: when it is a COMPLETE snapshot (snapshot === true, not an
+    // enrichment/partial one) and its sequence is identical to the state
+    // already loaded from bootstrap, skip only that redundant refresh.
+    if (firstSnapshot && snapshot === true && sequence === state?.sequence) return;
+    // A partial/enrichment snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
     shellBoundaryCheckNeeded = true;
