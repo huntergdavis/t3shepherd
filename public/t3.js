@@ -152,6 +152,7 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
   let socket, retryTimer, handshakeTimer;
   let backoff = 1000;
   let firstSnapshot = true;
+  let firstConnectionEver = true;
 
   function close() {
     clearTimeout(handshakeTimer);
@@ -170,6 +171,8 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
   }
 
   async function connect() {
+    const thisIsFirstConnection = firstConnectionEver;
+    firstConnectionEver = false;
     try {
       const url = await rpcSocketUrl();
       if (stopped) return;
@@ -206,10 +209,10 @@ export function subscribeShell(onChange, onAuthFailure = () => {}) {
                 // invalidate the local list, which is reread in full.
                 // The first snapshot of a connection is flagged so callers can
                 // avoid a redundant bootstrap re-read when it matches.
-                onChange(item.snapshot.snapshotSequence, !item.resolvedRepositoryIdentityRoots, firstSnapshot);
+                onChange(item.snapshot.snapshotSequence, !item.resolvedRepositoryIdentityRoots, firstSnapshot, thisIsFirstConnection);
                 firstSnapshot = false;
               } else if (Number.isSafeInteger(item.sequence)) {
-                onChange(item.sequence, false, firstSnapshot);
+                onChange(item.sequence, false, firstSnapshot, thisIsFirstConnection);
                 firstSnapshot = false;
               }
             }
