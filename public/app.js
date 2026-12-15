@@ -3387,6 +3387,8 @@ function pairing() {
 }
 let stopShell, shellTimer, shellPause, shellRefreshButton, shellRead;
 let shellGeneration = 0, shellDirty = false, shellBoundaryCheckNeeded = false;
+let bootstrapSnapshotSkipPending = true;
+let bootstrapSnapshotsSeen = 0;
 let pendingDirectGeneration = 0;
 let directBootstrap, deferredBootstrap = false;
 
@@ -3464,13 +3466,19 @@ function syncDeskVisibility() {
 function startShellUpdates(generation) {
   if (!shellViewVisible()) return;
   shellGeneration = generation;
-  stopShell ??= subscribeShell((sequence, snapshot, firstSnapshot = true, firstConnection = false) => {
+  stopShell ??= subscribeShell((sequence, snapshot, firstSnapshot = true, firstSocket = false) => {
     if (!shellViewVisible()) return;
     // The first snapshot of a fresh connection already matches the bootstrap
     // read: when it is a COMPLETE snapshot (snapshot === true, not an
     // enrichment/partial one) and its sequence is identical to the state
     // already loaded from bootstrap, skip only that redundant refresh.
-    if (firstConnection && firstSnapshot && snapshot === true && sequence === state?.sequence && !shellEditorBusy()) return;
+    const isFirstEver = bootstrapSnapshotsSeen === 0;
+    bootstrapSnapshotsSeen++;
+    if (isFirstEver && firstSocket && bootstrapSnapshotSkipPending && firstSnapshot && snapshot === true && sequence === state?.sequence && !shellEditorBusy()) {
+      bootstrapSnapshotSkipPending = false;
+      return;
+    }
+    bootstrapSnapshotSkipPending = false;
     // A partial/enrichment snapshot can come from a new environment with the same sequence.
     if (!snapshot && sequence <= state?.sequence) return;
     shellDirty = true;
