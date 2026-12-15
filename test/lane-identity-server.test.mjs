@@ -3,8 +3,9 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import { once } from "node:events";
-import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 
@@ -97,6 +98,121 @@ test("bootstrap projects only referenced provider identities and fails closed on
     const unpaired = await fetch(origin + "/desk/api/bootstrap", { method: "POST", headers: { origin, "content-type": "application/json" }, body: "{\"refresh\":true}" });
     assert.deepEqual(await unpaired.json(), { paired: false }, "an unpaired refresh reads nothing and reveals nothing");
     assert.ok(shellReads > 0);
+  } finally {
+    child.kill("SIGTERM");
+    await once(child, "exit");
+    await new Promise((resolve) => upstream.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("bootstrap keeps body and guards when poolrad is concurrent with a delayed snapshot", async () => {
+  const backend = { id: "env-A" };
+  let socketEnv = "env-A";
+  let configGate = null;
+  let onConfig = null;
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/auth/session") {
+      const paired = req.headers.cookie === "paired";
+      return res.end(JSON.stringify({ authenticated: paired, permissions: paired ? ["access:write"] : [] }));
+    }
+    if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: backend.id }));
+    if (req.url === "/api/auth/websocket-ticket/rpc") return res.end(JSON.stringify({ ticket: "fixture" }));
+    res.end("{}");
+  });
+  installBoundWebSocket(upstream, () => ({
+    environment: { environmentId: socketEnv },
+    settings: { providerInstances: { shared: { driver: "pi", displayName: "Agent A" } } },
+    shell: { snapshotSequence: 1, projects: [{ id: "p", title: "Pilot" }],
+      threads: [{ id: "t1", projectId: "p", providerInstanceId: "shared" }] },
+    gate: configGate,
+    onConfig: () => onConfig?.(),
+  }));
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  const reserve = http.createServer();
+  reserve.listen(0, "127.0.0.1");
+  await once(reserve, "listening");
+  const port = reserve.address().port;
+  await new Promise((resolve) => reserve.close(resolve));
+  const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(os.tmpdir(), "poolrad-bootstrap-"));
+  const repo = path.join(dir, "poolrad");
+  await mkdir(path.join(repo, "docs", "re"), { recursive: true });
+  await writeFile(path.join(repo, "docs/re/progress.json"), JSON.stringify({ merged_c_callables: 381, locked_denominator: 813 }));
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+  git("init", "-q");
+  git("add", "docs/re/progress.json");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Progress fixture");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const gateDir = path.join(dir, "poolrad-gate");
+  const binDir = path.join(dir, "bin");
+  await mkdir(gateDir, { recursive: true });
+  await mkdir(binDir, { recursive: true });
+  await writeFile(path.join(gateDir, "gate"), "");
+  await writeFile(path.join(binDir, "git"), `#!/bin/sh
+if [ -f ${JSON.stringify(gateDir + "/gate")} ] && [ "$1" = "-C" ] && [ "$3" = "show" ] && [ "$4" = "refs/remotes/origin/main:docs/re/progress.json" ]; then
+  trap '' TERM
+  echo started > ${JSON.stringify(gateDir + "/started")}
+  while [ ! -f ${JSON.stringify(gateDir + "/release")} ]; do sleep 0.02; done
+  rm -f ${JSON.stringify(gateDir + "/gate")} ${JSON.stringify(gateDir + "/started")} ${JSON.stringify(gateDir + "/release")}
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
+  const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir,
+    DESK_POOLRAD_REPO: repo, PATH: binDir + ":" + process.env.PATH,
+    T3_URL: "http://127.0.0.1:" + upstream.address().port }, stdio: "ignore" });
+  try {
+    for (let n = 0, ready = false; n < 100 && !ready; n++) {
+      try { ready = (await fetch(origin + "/desk/")).ok; } catch { await new Promise((resolve) => setTimeout(resolve, 40)); }
+    }
+    const get = (cookie = "paired") => fetch(origin + "/desk/api/bootstrap", { headers: cookie ? { cookie } : {} });
+    const waitFor = async (predicate, ms = 3000) => {
+      const deadline = Date.now() + ms;
+      while (Date.now() < deadline) { if (predicate()) return true; await new Promise((r) => setTimeout(r, 20)); }
+      return predicate();
+    };
+
+    // Signed-out still paired:false.
+    assert.deepEqual(await (await get(null)).json(), { paired: false });
+
+    // Poolrad is held; the snapshot read must still complete before Poolrad is released.
+    const gate = Promise.withResolvers();
+    configGate = gate.promise;
+    const seen = Promise.withResolvers();
+    onConfig = () => seen.resolve();
+    const pending = get();
+    pending.catch(() => {});
+    assert.equal(await waitFor(() => existsSync(path.join(gateDir, "started"))), true, "poolrad git should have started");
+    assert.equal(await Promise.race([seen.promise.then(() => true), new Promise((r) => setTimeout(() => r(false), 1500))]), true,
+      "snapshot read should start while poolrad is still pending");
+    gate.resolve();
+    configGate = null;
+    onConfig = null;
+    const settledEarly = await Promise.race([pending.then(() => true, () => true), new Promise((r) => setTimeout(() => r(false), 300))]);
+    assert.equal(settledEarly, false, "bootstrap response must wait for held poolrad after snapshot completes");
+    await writeFile(path.join(gateDir, "release"), "");
+    const delayed = await (await pending).json();
+    assert.equal(delayed.paired, true);
+    assert.equal(delayed.env.environmentId, "env-A");
+    assert.equal(delayed.desk.poolradPercent, 381 * 100 / 813);
+    assert.deepEqual(delayed.desk.identities.shared, { id: "shared", driver: "pi", displayName: "Agent A" });
+    assert.equal(delayed.shell.projects[0].title, "Pilot");
+
+    // Poolrad failure still yields the same null field.
+    git("update-ref", "-d", "refs/remotes/origin/main");
+    const failed = await (await get()).json();
+    assert.equal(failed.paired, true);
+    assert.equal(failed.env.environmentId, "env-A");
+    assert.equal(failed.desk.poolradPercent, null);
+
+    // Environment change still 503 (socket environment disagrees with descriptor).
+    socketEnv = "env-B";
+    const mismatch = await get();
+    assert.equal(mismatch.status, 503);
+    assert.match((await mismatch.json()).error, /environment changed|cannot be verified/i);
   } finally {
     child.kill("SIGTERM");
     await once(child, "exit");
