@@ -964,4 +964,5 @@ server.on("close", () => {
 server.listen(port, "127.0.0.1", () => {
   void playStatus.refresh();
   tmpConsumers.start();
+  bootstrapTiming.scheduleCheckpoint();
 });
