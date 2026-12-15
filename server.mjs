@@ -487,14 +487,17 @@ async function api(req, res, route) {
       },
     };
     const hostOnly = route === "status" && new URL(req.url, "http://desk").searchParams.get("panel") === "host";
-    if (hostOnly || route === "bootstrap")
-      desk.poolradPercent = await readPoolradPercent(process.env.DESK_POOLRAD_REPO);
+    const poolradPercent = (hostOnly || route === "bootstrap")
+      ? readPoolradPercent(process.env.DESK_POOLRAD_REPO)
+      : null;
     let environment, shell, entries;
     if (route === "status") {
       // Status carries no lane identity, so it keeps the plain environment-scoped read.
       environment = await descriptor();
-      if (hostOnly)
+      if (hostOnly) {
+        desk.poolradPercent = await poolradPercent;
         return json(res, { environmentId: environment.environmentId, host: desk.host, poolradPercent: desk.poolradPercent });
+      }
       Object.assign(desk, await playStatus.read());
       ({ shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId));
       if ((await descriptor()).environmentId !== environment.environmentId)
@@ -523,6 +526,7 @@ async function api(req, res, route) {
       ({ environment, shell, entries } = bound);
       if (observeEnvironment(observation, environment.environmentId) === null)
         fail(503, "T3 environment changed during bootstrap.");
+      desk.poolradPercent = await poolradPercent;
       if (bootstrapTimingSample) bootstrapTimingSample.localProcessingStartedAt = performance.now();
     }
     if (playRuntime && environment.environmentId === playEnvironment) desk.browserPlay = true;
