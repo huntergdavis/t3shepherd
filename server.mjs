@@ -898,39 +898,52 @@ function normalizeEtag(value) {
   if (tag.slice(0, 2).toLowerCase() === "w/") tag = tag.slice(2).trim();
   return tag;
 }
+function isEtagChar(code) {
+  return code === 0x21 || (code >= 0x23 && code <= 0x7e) || (code >= 0x80 && code <= 0xff);
+}
 function parseEtagList(header) {
-  const result = [];
-  let i = 0;
   const s = String(header);
   const n = s.length;
+  // A lone wildcard is only valid by itself.
+  if (s.trim() === "*") return ["*"];
+  const result = [];
+  let i = 0;
+  function skipOws() {
+    while (i < n && (s[i] === " " || s[i] === "\t")) i++;
+  }
+  skipOws();
+  if (i >= n) throw new Error("empty");
   while (true) {
-    while (i < n && (s[i] === "," || /\s/.test(s[i]))) i++;
-    if (i >= n) break;
+    // Optional weak indicator, case-sensitive, with no gap before the quote.
     let weak = "";
-    if (s.slice(i, i + 2).toLowerCase() === "w/") {
+    if (s.slice(i, i + 2) === "W/") {
       weak = "W/";
       i += 2;
-      while (i < n && /\s/.test(s[i])) i++;
     }
-    if (i >= n) throw new Error("trailing");
-    if (s[i] === "*") {
-      result.push("*");
-      i++;
-      continue;
-    }
-    if (s[i] !== "\"") throw new Error("expected-quote");
+    if (i >= n || s[i] !== "\"") throw new Error("expected-quote");
     let j = i + 1;
     let opaque = "";
     while (j < n && s[j] !== "\"") {
+      if (!isEtagChar(s.charCodeAt(j))) throw new Error("bad-etagc");
       opaque += s[j];
       j++;
     }
     if (j >= n) throw new Error("unterminated-quote");
-    result.push(weak + '"'+ opaque + '"');
+    result.push(weak + '"' + opaque + '"');
     i = j + 1;
+    skipOws();
+    if (i >= n) break;
+    // Tags must be comma-delimited; no adjacent tags.
+    if (s[i] !== ",") throw new Error("expected-comma");
+    i++;
+    skipOws();
+    if (i >= n) throw new Error("trailing-comma");
+    // Wildcard cannot be mixed with a list.
+    if (s[i] === "*") throw new Error("mixed-wildcard");
   }
   return result;
 }
+
 function etagMatches(ifNoneMatch, etag) {
   try {
     const target = normalizeEtag(etag);
