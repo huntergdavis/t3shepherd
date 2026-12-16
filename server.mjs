@@ -109,6 +109,12 @@ const assets = new Map(
     readFileSync(new URL("./public/" + name, import.meta.url)),
   ]),
 );
+const assetEtags = new Map(
+  [...assets.entries()].map(([name, bytes]) => [
+    name,
+    '"' + createHash("sha256").update(bytes).digest("hex") + '"',
+  ]),
+);
 // Pressure, load and free-space readings (issue #11): timer-sampled, never per request.
 const hostMonitor = createHostMonitor();
 hostMonitor.start();
@@ -887,6 +893,71 @@ function valid(req) {
     !req.url.includes("\\")
   );
 }
+function normalizeEtag(value) {
+  let tag = String(value).trim();
+  if (tag.slice(0, 2).toLowerCase() === "w/") tag = tag.slice(2).trim();
+  return tag;
+}
+function isEtagChar(code) {
+  return code === 0x21 || (code >= 0x23 && code <= 0x7e) || (code >= 0x80 && code <= 0xff);
+}
+function parseEtagList(header) {
+  const s = String(header);
+  const n = s.length;
+  // A lone wildcard is only valid by itself.
+  if (s.trim() === "*") return ["*"];
+  const result = [];
+  let i = 0;
+  function skipOws() {
+    while (i < n && (s[i] === " " || s[i] === "\t")) i++;
+  }
+  skipOws();
+  if (i >= n) throw new Error("empty");
+  while (true) {
+    // Optional weak indicator, case-sensitive, with no gap before the quote.
+    let weak = "";
+    if (s.slice(i, i + 2) === "W/") {
+      weak = "W/";
+      i += 2;
+    }
+    if (i >= n || s[i] !== "\"") throw new Error("expected-quote");
+    let j = i + 1;
+    let opaque = "";
+    while (j < n && s[j] !== "\"") {
+      if (!isEtagChar(s.charCodeAt(j))) throw new Error("bad-etagc");
+      opaque += s[j];
+      j++;
+    }
+    if (j >= n) throw new Error("unterminated-quote");
+    result.push(weak + '"' + opaque + '"');
+    i = j + 1;
+    skipOws();
+    if (i >= n) break;
+    // Tags must be comma-delimited; no adjacent tags.
+    if (s[i] !== ",") throw new Error("expected-comma");
+    i++;
+    skipOws();
+    if (i >= n) throw new Error("trailing-comma");
+    // Wildcard cannot be mixed with a list.
+    if (s[i] === "*") throw new Error("mixed-wildcard");
+  }
+  return result;
+}
+
+function etagMatches(ifNoneMatch, etag) {
+  try {
+    const target = normalizeEtag(etag);
+    const tags = parseEtagList(ifNoneMatch);
+    for (const tag of tags) {
+      if (tag === "*") return true;
+      if (normalizeEtag(tag) === target) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     if (!valid(req)) fail(400, "Unknown desk address.");
@@ -933,6 +1004,18 @@ const server = http.createServer(async (req, res) => {
     const name = pathname.slice(6) || "index.html";
     if (req.method !== "GET" || !assets.has(name))
       fail(404, "Page unavailable.");
+    const warmAsset = /\.(?:js|css)$/.test(name);
+    if (warmAsset) {
+      res.setHeader("Cache-Control", "private, no-cache");
+      const etag = assetEtags.get(name);
+      if (etag) res.setHeader("ETag", etag);
+      const ifNoneMatch = req.headers["if-none-match"];
+      if (etag && ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
+        res.statusCode = 304;
+        res.end();
+        return;
+      }
+    }
     res.setHeader(
       "Content-Type",
       name.endsWith(".js")
