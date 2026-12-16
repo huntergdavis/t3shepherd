@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { providerRenderer } from "../public/provider-panel.js";
+import { formatDeskTime } from "../public/provider-pacing-card.js";
 
 function makeNode(tag) {
   return {
@@ -99,9 +100,9 @@ test("panel: T3 unavailable shows pacing (Claude both windows, Codex weekly only
   ] };
   const { claude, codex } = renderPanel({ config, pacing: PACING });
   // Claude gets pacing 5h and weekly.
-  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used", "Weekly: 81% used"]);
+  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used · resets 2099-01-01T00:05:00Z (16:05 PST)", "Weekly: 81% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
   // Codex gets pacing weekly only (no 5h).
-  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used"]);
+  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
   // No added label/caption.
   assert.ok(!claude.some(t => /pacing/i.test(t)));
   assert.ok(!codex.some(t => /pacing/i.test(t)));
@@ -141,8 +142,8 @@ test("panel: stale pacing shows age", () => {
       short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
   ] };
   const { claude, codex } = renderPanel({ config, pacing });
-  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used"]);
-  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used", "Weekly: 81% used"]);
+  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
+  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used · resets 2099-01-01T00:05:00Z (16:05 PST)", "Weekly: 81% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
   assert.ok(!codex.some(t => /pacing, pi/i.test(t)));
   assert.ok(!claude.some(t => /pacing, pi/i.test(t)));
 });
@@ -170,4 +171,63 @@ test("panel: Claude keeps both windows", () => {
   const { claude } = renderPanel({ config, pacing: null });
   assert.ok(claude.some(t => t.includes("5-hour") && t.includes("10%")));
   assert.ok(claude.some(t => t.includes("Weekly") && t.includes("25%")));
+});
+
+test("panel: pacing fallback reports service observedAt as last checked", () => {
+  const config = { providers: [
+    { driver: "codex", enabled: false },
+    { driver: "claudeAgent", enabled: false },
+  ] };
+  const observedAt = "2025-12-31T23:59:00Z";
+  const pacing = { services: [
+    { service: "codex", state: "reported", stale: false, observedAt,
+      windows: [{ window: "weekly", u: 0.16, resetsAt: "2099-01-01T00:05:00Z" }] },
+    { service: "claude", state: "reported", stale: false, observedAt,
+      windows: [{ window: "weekly", u: 0.81, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
+  ] };
+  const { claude, codex } = renderPanel({ config, pacing });
+  assert.ok(claude.some(t => t.includes("Checked " + formatDeskTime(observedAt))));
+  assert.ok(codex.some(t => t.includes("Checked " + formatDeskTime(observedAt))));
+});
+
+test("panel: pacing fallback shows distinct 5h and weekly resets", () => {
+  const config = { providers: [
+    { driver: "claudeAgent", enabled: false },
+  ] };
+  const pacing = { services: [
+    { service: "claude", state: "reported", stale: false, observedAt: "2025-12-31T23:59:00Z",
+      windows: [{ window: "weekly", u: 0.81, resetsAt: "2099-02-02T00:00:00Z" }],
+      short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
+  ] };
+  const { claude } = renderPanel({ config, pacing });
+  assert.ok(claude.some(t => t.includes("5-hour") && t.includes("2099-01-01")));
+  assert.ok(claude.some(t => t.includes("Weekly") && t.includes("2099-02-02")));
+});
+
+test("panel: stale pacing still reports last checked", () => {
+  const config = { providers: [
+    { driver: "claudeAgent", enabled: false },
+  ] };
+  const observedAt = "2025-12-31T23:00:00Z";
+  const pacing = { services: [
+    { service: "claude", state: "reported", stale: true, observedAt,
+      windows: [{ window: "weekly", u: 0.81, resetsAt: "2099-01-01T00:05:00Z" }],
+      short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
+  ] };
+  const { claude } = renderPanel({ config, pacing });
+  assert.ok(claude.some(t => t.includes("Checked " + formatDeskTime(observedAt))));
+});
+
+test("panel: Codex balance zero survives rerenders", () => {
+  const restore = installDocument();
+  try {
+    const target = makeNode("div");
+    const r = providerRenderer(target, { now: NOW });
+    r.config({ providers: [{ driver: "codex", enabled: false }] });
+    r.codex({ state: "balance", balance: "0", observedAt: "2025-12-31T23:59:00Z", validUntil: "2099-01-01T00:00:00Z" });
+    r.pacing({ services: [{ service: "codex", state: "reported", stale: false, observedAt: "2025-12-31T23:59:00Z", windows: [{ window: "weekly", u: 0.16, resetsAt: "2099-01-01T00:05:00Z" }] }] });
+    const codex = boxTexts(target, "Codex");
+    assert.ok(codex.some(t => t.includes("Codex credit balance: 0 credits")));
+  } finally { restore(); }
 });

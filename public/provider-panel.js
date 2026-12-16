@@ -220,9 +220,18 @@ export function providerRenderer(target, options = {}) {
     };
     const renderPacingFallback = (fb) => {
       if (driverKey !== "codex" && fb.fiveHour != null)
-        children.push(tag("p", "5-hour: " + formatPacingPercent(fb.fiveHour) + " used"));
+        children.push(tag("p", "5-hour: " + formatPacingPercent(fb.fiveHour) + " used" +
+          (fb.fiveHourResetsAt ? " · resets " + formatDeskTime(fb.fiveHourResetsAt) : "")));
       if (fb.weekly != null)
-        children.push(tag("p", "Weekly: " + formatPacingPercent(fb.weekly) + " used"));
+        children.push(tag("p", "Weekly: " + formatPacingPercent(fb.weekly) + " used" +
+          (fb.weeklyResetsAt ? " · resets " + formatDeskTime(fb.weeklyResetsAt) : "")));
+      if (fb.observedAt) {
+        const observed = Date.parse(fb.observedAt);
+        if (Number.isFinite(observed) && observed <= now()) {
+          children.push(tag("p", "Checked " + formatDeskTime(observed) + (fb.stale ? " (stale)" : ""), fb.stale ? "muted" : "meta"));
+        }
+      }
+      children.push(tag("p", "Reset credits not reported.", "meta"));
     };
     for (const provider of accounts) {
       const usage = provider.usageLimits;

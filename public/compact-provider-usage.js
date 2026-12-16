@@ -37,6 +37,20 @@ function pacingService(pacing, name) {
   return services.find(service => service?.service === name) || null;
 }
 
+function selectedWeeklyWindow(service, now) {
+  if (!service || service.state !== "reported") return null;
+  const windows = Array.isArray(service.windows) ? service.windows : [];
+  const candidate = windows.find(item => item?.window === "weekly" && Number.isFinite(item.u) && item.u >= 0)
+    ?? windows.find(item => Number.isFinite(item?.u) && item.u >= 0);
+  if (!candidate || candidate.stale === true) return null;
+  if (!Number.isFinite(candidate.u) || candidate.u < 0) return null;
+  if (candidate.resetsAt != null) {
+    const reset = Date.parse(candidate.resetsAt);
+    if (!Number.isFinite(reset) || reset <= now) return null;
+  }
+  return candidate;
+}
+
 function pacingPercent(service, kind, now) {
   if (!service || service.state !== "reported") return null;
   if (kind === "5h") {
@@ -49,16 +63,8 @@ function pacingPercent(service, kind, now) {
     }
     return short.u * 100;
   }
-  const windows = Array.isArray(service.windows) ? service.windows : [];
-  // Binding/primary long window for this kind; prefer the named weekly window.
-  const window = windows.find(candidate => candidate?.window === "weekly" && Number.isFinite(candidate.u) && candidate.u >= 0)
-    ?? windows.find(candidate => Number.isFinite(candidate?.u) && candidate.u >= 0);
+  const window = selectedWeeklyWindow(service, now);
   if (!window) return null;
-  if (window.stale === true) return null;
-  if (window.resetsAt != null) {
-    const reset = Date.parse(window.resetsAt);
-    if (!Number.isFinite(reset) || reset <= now) return null;
-  }
   return window.u * 100;
 }
 
@@ -68,9 +74,13 @@ export function pacingFallback(pacing, driver, now = Date.now()) {
   const fiveHour = pacingPercent(service, "5h", now);
   const weekly = pacingPercent(service, "weekly", now);
   if (fiveHour == null && weekly == null) return null;
+  const weeklyWindow = selectedWeeklyWindow(service, now);
   return {
     fiveHour,
     weekly,
+    fiveHourResetsAt: fiveHour == null ? null : (service.short?.resetsAt ?? null),
+    weeklyResetsAt: weekly == null ? null : (weeklyWindow?.resetsAt ?? null),
+    observedAt: service.observedAt ?? null,
     ageMs: service.ageMs,
     stale: service.stale === true,
   };
