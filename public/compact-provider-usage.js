@@ -68,9 +68,15 @@ export function pacingFallback(pacing, driver, now = Date.now()) {
   const fiveHour = pacingPercent(service, "5h", now);
   const weekly = pacingPercent(service, "weekly", now);
   if (fiveHour == null && weekly == null) return null;
+  const windows = Array.isArray(service.windows) ? service.windows : [];
+  const weeklyWindow = windows.find(candidate => candidate?.window === "weekly" && Number.isFinite(candidate.u) && candidate.u >= 0)
+    ?? windows.find(candidate => Number.isFinite(candidate?.u) && candidate.u >= 0);
   return {
     fiveHour,
     weekly,
+    fiveHourResetsAt: fiveHour == null ? null : (service.short?.resetsAt ?? null),
+    weeklyResetsAt: weekly == null ? null : (weeklyWindow?.resetsAt ?? null),
+    observedAt: service.observedAt ?? null,
     ageMs: service.ageMs,
     stale: service.stale === true,
   };

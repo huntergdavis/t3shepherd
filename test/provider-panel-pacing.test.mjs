@@ -99,9 +99,9 @@ test("panel: T3 unavailable shows pacing (Claude both windows, Codex weekly only
   ] };
   const { claude, codex } = renderPanel({ config, pacing: PACING });
   // Claude gets pacing 5h and weekly.
-  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used", "Weekly: 81% used"]);
+  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used · resets 2099-01-01T00:05:00Z (16:05 PST)", "Weekly: 81% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
   // Codex gets pacing weekly only (no 5h).
-  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used"]);
+  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
   // No added label/caption.
   assert.ok(!claude.some(t => /pacing/i.test(t)));
   assert.ok(!codex.some(t => /pacing/i.test(t)));
@@ -141,8 +141,8 @@ test("panel: stale pacing shows age", () => {
       short: { u: 0.10, resetsAt: "2099-01-01T00:05:00Z" } },
   ] };
   const { claude, codex } = renderPanel({ config, pacing });
-  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used"]);
-  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used", "Weekly: 81% used"]);
+  assert.deepEqual(codex.filter(t => t.includes("% used")), ["Weekly: 16% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
+  assert.deepEqual(claude.filter(t => t.includes("% used")), ["5-hour: 10% used · resets 2099-01-01T00:05:00Z (16:05 PST)", "Weekly: 81% used · resets 2099-01-01T00:05:00Z (16:05 PST)"]);
   assert.ok(!codex.some(t => /pacing, pi/i.test(t)));
   assert.ok(!claude.some(t => /pacing, pi/i.test(t)));
 });
