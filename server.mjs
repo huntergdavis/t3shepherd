@@ -219,6 +219,9 @@ async function payload(req, limit) {
   }
 }
 const SHELL_READ_TIMEOUT_MS = 30000;
+// Only the initial authenticated Desk bootstrap may wait longer for the full shell.
+// Ticket, socket-open, config, refresh, and every unrelated route keep the 30 s bound.
+const INITIAL_DESK_SHELL_READ_TIMEOUT_MS = 120000;
 async function readT3Shell(cookie, environmentId, threadId) {
   const requests = [
     ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
@@ -524,7 +527,7 @@ async function api(req, res, route) {
         if (bootstrapTimingSample) bootstrapTimingSample.descriptorBeforeMs = performance.now() - descriptorBeforeStartedAt;
         const snapshotTiming = bootstrapTimingSample ? {} : undefined;
         bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, before.environmentId,
-          snapshotTiming);
+          snapshotTiming, INITIAL_DESK_SHELL_READ_TIMEOUT_MS);
         if (bootstrapTimingSample && snapshotTiming) {
           if (snapshotTiming.totalMs !== undefined) bootstrapTimingSample.readBoundSnapshotTotalMs = snapshotTiming.totalMs;
           if (snapshotTiming.firstShellChunkMs !== undefined) bootstrapTimingSample.firstShellChunkMs = snapshotTiming.firstShellChunkMs;
