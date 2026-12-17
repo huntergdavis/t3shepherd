@@ -73,12 +73,15 @@ test('initial shell may arrive after 30 seconds while ticket and config retain t
   t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
   const original = globalThis.WebSocket;
   t.after(() => { globalThis.WebSocket = original; });
-  const shellRequested = Promise.withResolvers();
+  const configRequested = Promise.withResolvers(), shellRequested = Promise.withResolvers();
   globalThis.WebSocket = class {
     constructor() { queueMicrotask(() => this.onopen?.()); }
     send(raw) {
       const request = JSON.parse(raw);
-      if (request.tag === 'server.getConfig') queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: {} } } }) }));
+      if (request.tag === 'server.getConfig') {
+        configRequested.resolve();
+        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: {} } } }) }), 20_000);
+      }
       if (request.tag === 'orchestration.subscribeShell') {
         shellRequested.resolve();
         setTimeout(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Chunk', requestId: 'shell', values: [{ kind: 'snapshot', snapshot: { projects: [], threads: [] } }] }) }), 31_000);
@@ -87,10 +90,68 @@ test('initial shell may arrive after 30 seconds while ticket and config retain t
     close() { this.closed = true; }
   };
   const pending = readBoundSnapshot(new URL('http://localhost'), '', 30_000, 'env', undefined, 120_000);
+  await configRequested.promise;
+  t.mock.timers.tick(20_000);
   await shellRequested.promise;
   t.mock.timers.tick(31_000);
   await flush();
   assert.equal((await pending).environment.environmentId, 'env');
+});
+
+test('default reads keep one shared 30 second socket deadline across open, config, and shell', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const configRequested = Promise.withResolvers(), shellRequested = Promise.withResolvers();
+  globalThis.WebSocket = class {
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.tag === 'server.getConfig') {
+        configRequested.resolve();
+        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: {} } } }) }), 20_000);
+      }
+      if (request.tag === 'orchestration.subscribeShell') shellRequested.resolve();
+    }
+    close() { this.closed = true; }
+  };
+  const pending = readBoundSnapshot(new URL('http://localhost'), '', 30_000, 'env');
+  const rejected = rejection(pending);
+  await configRequested.promise;
+  t.mock.timers.tick(20_000);
+  await shellRequested.promise;
+  t.mock.timers.tick(9_999);
+  await flush();
+  t.mock.timers.tick(1);
+  const error = await rejected;
+  assert.equal(error.bootstrapStage, 'shell-timeout');
+});
+
+test('a duplicate config reply fails validation and cannot rearm the extended shell deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const duplicateScheduled = Promise.withResolvers();
+  globalThis.WebSocket = class {
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.tag === 'server.getConfig') queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: {} } } }) }));
+      if (request.tag === 'orchestration.subscribeShell') {
+        duplicateScheduled.resolve();
+        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: {} } } }) }), 60_000);
+      }
+    }
+    close() { this.closed = true; }
+  };
+  const pending = readBoundSnapshot(new URL('http://localhost'), '', 30_000, 'env', undefined, 120_000);
+  const rejected = rejection(pending);
+  await duplicateScheduled.promise;
+  t.mock.timers.tick(60_000);
+  const error = await rejected;
+  assert.equal(error.bootstrapStage, 'validate');
 });
 
 test('initial shell timeout is staged and closes the same socket', async (t) => {
