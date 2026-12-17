@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { readBoundSnapshot } from '../provider-identity.mjs';
 
+async function rejection(promise) {
+  let caught;
+  await assert.rejects(promise, (error) => { caught = error; return true; });
+  return caught;
+}
+
 test('one connection returns only referenced provider identities', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
   const instances = [];
@@ -55,6 +61,77 @@ test('an array providerInstances is rejected and the connection closes', async (
     }
     close() { this.closed = true; }
   };
-  await assert.rejects(readBoundSnapshot(new URL('http://localhost'), ''), /cannot be verified/);
+  const error = await rejection(readBoundSnapshot(new URL('http://localhost'), ''));
+  assert.equal(error.bootstrapStage, 'validate');
   assert.equal(socket.closed, true);
+});
+
+const flush = async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); };
+
+test('initial shell may arrive after 30 seconds while ticket and config retain their shorter bound', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  const shellRequested = Promise.withResolvers();
+  globalThis.WebSocket = class {
+    constructor() { queueMicrotask(() => this.onopen?.()); }
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.tag === 'server.getConfig') queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: {} } } }) }));
+      if (request.tag === 'orchestration.subscribeShell') {
+        shellRequested.resolve();
+        setTimeout(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Chunk', requestId: 'shell', values: [{ kind: 'snapshot', snapshot: { projects: [], threads: [] } }] }) }), 31_000);
+      }
+    }
+    close() { this.closed = true; }
+  };
+  const pending = readBoundSnapshot(new URL('http://localhost'), '', 30_000, 'env', undefined, 120_000);
+  await shellRequested.promise;
+  t.mock.timers.tick(31_000);
+  await flush();
+  assert.equal((await pending).environment.environmentId, 'env');
+});
+
+test('initial shell timeout is staged and closes the same socket', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  let socket;
+  const shellRequested = Promise.withResolvers();
+  globalThis.WebSocket = class {
+    constructor() { socket = this; queueMicrotask(() => this.onopen?.()); }
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.tag === 'server.getConfig') queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'env' }, settings: {} } } }) }));
+      if (request.tag === 'orchestration.subscribeShell') shellRequested.resolve();
+    }
+    close() { this.closed = true; }
+  };
+  const pending = readBoundSnapshot(new URL('http://localhost'), '', 30_000, 'env', undefined, 120_000);
+  const rejected = rejection(pending);
+  await shellRequested.promise;
+  t.mock.timers.tick(120_000);
+  await flush();
+  const error = await rejected;
+  assert.equal(error.bootstrapStage, 'shell-timeout');
+  assert.equal(socket.closed, true);
+});
+
+test('socket environment mismatch remains fail-closed and is staged as validation', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ticket: 'fixture' }));
+  const original = globalThis.WebSocket;
+  t.after(() => { globalThis.WebSocket = original; });
+  globalThis.WebSocket = class {
+    constructor() { queueMicrotask(() => this.onopen()); }
+    send(raw) {
+      const request = JSON.parse(raw);
+      if (request.tag === 'server.getConfig') queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ _tag: 'Exit', requestId: 'config', exit: { _tag: 'Success', value: { environment: { environmentId: 'other' }, settings: {} } } }) }));
+    }
+    close() { this.closed = true; }
+  };
+  const error = await rejection(readBoundSnapshot(new URL('http://localhost'), '', 30_000, 'env', undefined, 120_000));
+  assert.equal(error.bootstrapStage, 'validate');
+  assert.equal(error.environmentChanged, true);
 });

@@ -1,4 +1,5 @@
 // Read the shell, environment and filtered identities from one T3 connection.
+import { bootstrapStageError } from "./lib/bootstrap-failure.mjs";
 
 function normalized(value, max, pattern) {
   if (typeof value !== "string") return null;
@@ -59,23 +60,34 @@ function project(instances, threads) {
 
 // The shell and config must be served by the same T3 WebSocket. Independent
 // HTTP requests, even bracketed by descriptors, cannot exclude an A-B-A swap.
-export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEnvironmentId, timing) {
+export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEnvironmentId, timing, shellTimeoutMs = timeoutMs) {
   const startedAt = performance.now();
-  const ticketResponse = await fetch(new URL("/api/auth/websocket-ticket/rpc", t3), {
-    method: "POST", headers: { cookie: cookie || "", "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
-    body: "{}", signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!ticketResponse.ok) throw new Error("T3 identity is unavailable.");
-  const { ticket } = await ticketResponse.json();
-  if (typeof ticket !== "string" || !ticket) throw new Error("T3 identity is unavailable.");
+  let ticketResponse, ticket;
+  try {
+    ticketResponse = await fetch(new URL("/api/auth/websocket-ticket/rpc", t3), {
+      method: "POST", headers: { cookie: cookie || "", "content-type": "application/json", "x-t3-orchestration-protocol": "2" },
+      body: "{}", signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!ticketResponse.ok) throw new Error("ticket refused");
+    ({ ticket } = await ticketResponse.json());
+    if (typeof ticket !== "string" || !ticket) throw new Error("ticket missing");
+  } catch {
+    throw bootstrapStageError("ticket", "T3 identity is unavailable.");
+  }
   const url = new URL("/ws", t3);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("wsTicket", ticket);
   url.searchParams.set("orchestrationProtocol", "2");
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url);
-    let config, shell, finished = false;
-    const timer = setTimeout(() => finish(new Error("T3 identity timed out.")), timeoutMs);
+    let socket;
+    try { socket = new WebSocket(url); }
+    catch { reject(bootstrapStageError("ws-open", "T3 identity is unavailable.")); return; }
+    let config, shell, finished = false, phase = "ws-open", timer;
+    const arm = (ms, stage) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(bootstrapStageError(stage, stage === "shell-timeout" ? "T3 identity timed out." : "T3 identity is unavailable.")), ms);
+    };
+    arm(timeoutMs, "ws-open");
     function finish(error, value) {
       if (finished) return;
       finished = true;
@@ -86,28 +98,35 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEn
       if (error) reject(error); else resolve(value);
     }
     socket.onopen = () => {
+      phase = "config";
+      arm(timeoutMs, "config");
       try {
         // The shell is requested only after this socket's environment is known and, when the caller
         // already verified one, matches it: nothing is read from a different environment's socket.
         socket.send(JSON.stringify({ _tag: "Request", id: "config", tag: "server.getConfig", payload: {}, headers: [] }));
-      } catch { finish(new Error("T3 identity is unavailable.")); }
+      } catch { finish(bootstrapStageError("config", "T3 identity is unavailable.")); }
     };
-    socket.onerror = socket.onclose = () => finish(new Error("T3 identity is unavailable."));
+    socket.onerror = () => finish(bootstrapStageError("ws-error", "T3 identity is unavailable."));
+    socket.onclose = () => finish(bootstrapStageError("ws-close", "T3 identity is unavailable."));
     socket.onmessage = ({ data }) => {
       try {
         const decoded = JSON.parse(data);
         for (const frame of Array.isArray(decoded) ? decoded : [decoded]) {
           if (frame?._tag === "Ping") { socket.send(JSON.stringify({ _tag: "Pong" })); continue; }
-          if (frame?._tag === "Defect") throw new Error("T3 identity is unavailable.");
+          if (frame?._tag === "Defect")
+            throw bootstrapStageError(phase === "config" ? "config" : "validate", "T3 identity cannot be verified.");
           if (frame?._tag === "Exit" && frame.requestId === "config") {
-            if (frame.exit?._tag !== "Success") throw new Error("T3 identity is unavailable.");
+            if (frame.exit?._tag !== "Success") throw bootstrapStageError("config", "T3 identity is unavailable.");
             config = frame.exit.value;
             const socketEnvironment = typeof config?.environment?.environmentId === "string" ? config.environment.environmentId.trim() : "";
             if (expectedEnvironmentId !== undefined && socketEnvironment !== expectedEnvironmentId)
-              throw Object.assign(new Error("T3 environment changed during the project read."), { environmentChanged: true });
+              throw bootstrapStageError("validate", "T3 environment changed during the project read.", { environmentChanged: true });
+            phase = "shell-timeout";
+            arm(shellTimeoutMs, "shell-timeout");
             socket.send(JSON.stringify({ _tag: "Request", id: "shell", tag: "orchestration.subscribeShell", payload: {}, headers: [] }));
           }
-          if (frame?._tag === "Exit" && frame.requestId === "shell") throw new Error("T3 shell is unavailable.");
+          if (frame?._tag === "Exit" && frame.requestId === "shell")
+            throw bootstrapStageError("validate", "T3 shell is unavailable.");
           if (frame?._tag === "Chunk" && frame.requestId === "shell") {
             socket.send(JSON.stringify({ _tag: "Ack", requestId: "shell" }));
             for (const item of frame.values || []) if (item.kind === "snapshot" && !item.resolvedRepositoryIdentityRoots) {
@@ -121,18 +140,23 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEn
           const settings = config.settings;
           const environmentId = typeof environment?.environmentId === "string" ? environment.environmentId.trim() : "";
           if (!environmentId || !settings || typeof settings !== "object" || Array.isArray(settings) || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
-            throw new Error("T3 identity cannot be verified.");
+            throw bootstrapStageError("validate", "T3 identity cannot be verified.");
           const instances = Object.hasOwn(settings, "providerInstances") ? settings.providerInstances : {};
-          if (!instances || typeof instances !== "object" || Array.isArray(instances)) throw new Error("T3 identity cannot be verified.");
+          if (!instances || typeof instances !== "object" || Array.isArray(instances))
+            throw bootstrapStageError("validate", "T3 identity cannot be verified.");
           const threads = shell.threads.map((thread) => {
             const id = providerSlug(thread?.providerInstanceId);
-            if (!id) throw new Error("T3 provider identity cannot be verified.");
+            if (!id) throw bootstrapStageError("validate", "T3 provider identity cannot be verified.");
             return { ...thread, providerInstanceId: id };
           });
-          const entries = project(instances, threads);
+          let entries;
+          try { entries = project(instances, threads); }
+          catch { throw bootstrapStageError("validate", "T3 provider identity cannot be verified."); }
           finish(null, { environment: { ...environment, environmentId }, shell: { ...shell, threads }, entries });
         }
-      } catch (error) { finish(error?.environmentChanged ? error : new Error("T3 identity cannot be verified.")); }
+      } catch (error) {
+        finish(error?.bootstrapStage ? error : bootstrapStageError("validate", "T3 identity cannot be verified."));
+      }
     };
   });
 }
