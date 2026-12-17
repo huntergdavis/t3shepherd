@@ -1,14 +1,17 @@
 import { approvalKinds, approvalSnapshot, canChooseApproval, matchApproval } from "./native-approval.js";
 
-// Must exceed the server's 30 s shell-snapshot budget (server.mjs SHELL_READ_TIMEOUT_MS):
-// the ~1.9 MB snapshot took 9-13 s under load on 2026-11-23.
+// Ordinary Desk reads retain the existing 45 s browser bound.
 export const DESK_FETCH_ABORT_MS = 45000;
+// Initial GET /desk/api/bootstrap alone covers the server's bounded worst case:
+// session + two descriptors + ticket/config + 120 s shell wait + response overhead.
+export const DESK_BOOTSTRAP_FETCH_ABORT_MS = 210000;
 // Give nativeQuestions time after the fetch abort to report per-thread errors
 // and retain unverified rows before the desk uses its source backstop.
 export const NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS + 5000;
 
 export async function api(path, body, signal) {
-  const timeout = AbortSignal.timeout(DESK_FETCH_ABORT_MS);
+  const timeout = AbortSignal.timeout(path === "/desk/api/bootstrap" && body === undefined
+    ? DESK_BOOTSTRAP_FETCH_ABORT_MS : DESK_FETCH_ABORT_MS);
   const res = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
     headers: {

@@ -35,6 +35,7 @@ import { PROJECTS } from "./lib/project-registry.mjs";
 import { queryDecisions } from "./lib/decision-ledger.mjs";
 import { summarizeDecisionLedger } from "./lib/decision-learn.mjs";
 import { createBootstrapTiming } from "./lib/bootstrap-timing.mjs";
+import { bootstrapFailureDiagnostic, bootstrapStageError } from "./lib/bootstrap-failure.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -218,6 +219,9 @@ async function payload(req, limit) {
   }
 }
 const SHELL_READ_TIMEOUT_MS = 30000;
+// Only the initial authenticated Desk bootstrap may wait longer for the full shell.
+// Ticket, socket-open, config, refresh, and every unrelated route keep the 30 s bound.
+const INITIAL_DESK_SHELL_READ_TIMEOUT_MS = 120000;
 async function readT3Shell(cookie, environmentId, threadId) {
   const requests = [
     ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
@@ -514,20 +518,29 @@ async function api(req, res, route) {
       // The descriptor is read first and last, and the identity socket must report the same
       // environment before any shell is read from it.
       let bound;
+      const bootstrapIdentityStartedAt = performance.now();
       try {
         const descriptorBeforeStartedAt = performance.now();
-        const before = await descriptor();
+        let before;
+        try { before = await descriptor(); }
+        catch { throw bootstrapStageError("descriptor-before", "T3 environment is unavailable."); }
         if (bootstrapTimingSample) bootstrapTimingSample.descriptorBeforeMs = performance.now() - descriptorBeforeStartedAt;
         const snapshotTiming = bootstrapTimingSample ? {} : undefined;
-        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, before.environmentId, snapshotTiming);
+        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, before.environmentId,
+          snapshotTiming, INITIAL_DESK_SHELL_READ_TIMEOUT_MS);
         if (bootstrapTimingSample && snapshotTiming) {
           if (snapshotTiming.totalMs !== undefined) bootstrapTimingSample.readBoundSnapshotTotalMs = snapshotTiming.totalMs;
           if (snapshotTiming.firstShellChunkMs !== undefined) bootstrapTimingSample.firstShellChunkMs = snapshotTiming.firstShellChunkMs;
         }
-        const after = await descriptor();
-        if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
-          throw Object.assign(new Error("T3 environment changed during the project read."), { environmentChanged: true });
+        let after;
+        try { after = await descriptor(); }
+        catch { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); }
+        if (before.environmentId !== bound.environment.environmentId)
+          throw bootstrapStageError("validate", "T3 environment changed during the project read.", { environmentChanged: true });
+        if (after.environmentId !== bound.environment.environmentId)
+          throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
       } catch (error) {
+        console.error(bootstrapFailureDiagnostic(error, performance.now() - bootstrapIdentityStartedAt));
         fail(503, error?.environmentChanged ? "T3 environment changed during the project read. Retry." : "T3 environment and project identity cannot be verified.");
       }
       ({ environment, shell, entries } = bound);
@@ -655,8 +668,12 @@ async function api(req, res, route) {
     // Same gate as every other desk write (owner session, same origin, JSON).
     // No entries in the response: the next bootstrap sends the shell's instances.
     let bound;
+    const bootstrapIdentityStartedAt = performance.now();
     try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS); }
-    catch { fail(503, "T3 environment and project identity cannot be verified."); }
+    catch (error) {
+      console.error(bootstrapFailureDiagnostic(error, performance.now() - bootstrapIdentityStartedAt));
+      fail(503, "T3 environment and project identity cannot be verified.");
+    }
     if (observeEnvironment(observation, bound.environment.environmentId) === null)
       fail(503, "T3 environment changed during refresh.");
     return json(res, {

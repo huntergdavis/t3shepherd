@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { setImmediate as settle } from "node:timers/promises";
-import { DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
+import { DESK_BOOTSTRAP_FETCH_ABORT_MS, DESK_FETCH_ABORT_MS, NATIVE_QUESTIONS_DEADLINE_MS, rpc } from "../public/t3.js";
 import t3Answer from "./fixtures/t3-runtime-answer.json" with { type: "json" };
 import { mountProjectReport } from "../public/reports.js";
 import { workspaceThreadPath } from "../public/workspace.js";
@@ -2110,7 +2110,7 @@ test("a hung native Questions load shows a timeout and Retry restores the approv
     return retrySucceeds ? Response.json({ projection }) : hungProjection;
   });
   assert.match(view.text(), /Native T3 requests Loading/);
-  assert.deepEqual(abortBounds, new Set([DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bound");
+  assert.deepEqual(abortBounds, new Set([DESK_BOOTSTRAP_FETCH_ABORT_MS, DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bounds");
   t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
   assert.ok(signals.length > 0 && signals.every((signal) => signal.aborted));
@@ -2133,7 +2133,7 @@ test("a hung native Questions load shows a timeout and Retry restores the approv
 test("a fetch abort shows the thread error and keeps the unverified pending approval", async (t) => {
   const { abortBounds, abortProjection } = mockFetchAbort(t);
   const view = await mountNativeTimeout(t, abortProjection);
-  assert.deepEqual(abortBounds, new Set([DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bound");
+  assert.deepEqual(abortBounds, new Set([DESK_BOOTSTRAP_FETCH_ABORT_MS, DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bounds");
   t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
 
@@ -2153,7 +2153,7 @@ test("a hung native Retry keeps the known approval and shows a partial timeout",
   const view = await mountNativeTimeout(t, (signal) =>
     hang ? hungProjection : abortProjection(signal),
   );
-  assert.deepEqual(abortBounds, new Set([DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bound");
+  assert.deepEqual(abortBounds, new Set([DESK_BOOTSTRAP_FETCH_ABORT_MS, DESK_FETCH_ABORT_MS]), "Desk fetch abort call-site bounds");
   t.mock.timers.tick(DESK_FETCH_ABORT_MS);
   await settle();
   assert.match(view.text(), /Native approval/);
