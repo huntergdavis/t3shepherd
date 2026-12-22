@@ -51,7 +51,7 @@ test("cooled recommendation skips to alternative", () => {
 
 test("unqualified override rejected", () => {
   const svc = orService();
-  const r = providerForTier("fast", { defaultModel: "openrouter/foo/bar" }, report(svc, "free-roster"), {}, { cooldowns: {}, history: [], now: NOW });
+  const r = providerForTier("fast", { defaultModel: "openrouter/foo/bar" }, report(svc, "openrouter-free"), {}, { cooldowns: {}, history: [], now: NOW });
   // qualified selection wins
   assert.equal(r.model, "openrouter/nvidia/nemotron-3.5-super-vl:free");
 });
@@ -76,4 +76,37 @@ test("unknown samples", () => {
   const svc = orService({ remaining: 1, used: 9, limit: 10 });
   const r = providerForTier("fast", { defaultModel: "other/free-model" }, report(svc, "openrouter-free", { warn: false, historyUnknown: true, forecast: { estimatedRequestsPerRun: null, samples: 0, successRate: null, unknown: true, exceedsRemaining: false } }), {}, { cooldowns: {}, history: [], now: NOW });
   assert.equal(r.pacing.historyUnknown, true);
+});
+
+import { adaptOpenRouterFreeCounts } from "../lib/provider-pacing.mjs";
+
+const REG_NOW = Date.parse("2026-12-22T12:00:00Z");
+const REG_MODEL = "openrouter/nvidia/nemotron-3.5-super-vl:free";
+
+test("regression cooled report not bypassed without cooldowns", () => {
+  const row = adaptOpenRouterFreeCounts({ used: 999, limit: 1000, remaining: 1, observedAt: new Date(REG_NOW).toISOString() }, REG_NOW);
+  const opts = { cooldowns: { [REG_MODEL]: REG_NOW + 60000 } };
+  const report = computePacing([row], { now: REG_NOW, ...opts });
+  const r = providerForTier("fast", { defaultModel: "opencode-go/beam-contributor" }, report, {}, { now: REG_NOW });
+  assert.equal(r.model, "opencode-go/beam-contributor");
+});
+
+test("regression preserve warning with injected history", () => {
+  const row = adaptOpenRouterFreeCounts({ used: 999, limit: 1000, remaining: 1, observedAt: new Date(REG_NOW).toISOString() }, REG_NOW);
+  const opts = { history: [{ model: REG_MODEL, requests: 5, success: true }] };
+  const report = computePacing([row], { now: REG_NOW, ...opts });
+  const r = providerForTier("fast", { defaultModel: "opencode-go/beam-contributor" }, report, {}, { now: REG_NOW });
+  assert.equal(r.model, REG_MODEL);
+  assert.equal(r.pacing.warn, true);
+  assert.equal(r.pacing.forecast.estimatedRequestsPerRun, 5);
+});
+
+test("regression cooled route chooses fallback and free-roster pacing", () => {
+  const row = adaptOpenRouterFreeCounts({ used: 999, limit: 1000, remaining: 1, observedAt: new Date(REG_NOW).toISOString() }, REG_NOW);
+  const opts = {};
+  const report = computePacing([row], { now: REG_NOW, ...opts });
+  const next = { cooldowns: { [REG_MODEL]: REG_NOW + 60000 } };
+  const r = providerForTier("fast", { defaultModel: "opencode-go/beam-contributor" }, report, {}, { now: REG_NOW, ...next });
+  assert.equal(r.model, "opencode-go/beam-contributor");
+  assert.equal(r.pacing.service, "free-roster");
 });
