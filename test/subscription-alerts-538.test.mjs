@@ -64,6 +64,39 @@ function fixture(t, name) {
 
 const policy = { outageAfterMs: 300_000, expiryWarningMs: 432_000_000, retryAfterMs: 60_000 };
 
+async function slowDeliveryLifecycle(t, name, outageMs, queuedMs) {
+  const f = fixture(t, name), time = clock(700_000_000), messages = [];
+  const started = Promise.withResolvers(), release = Promise.withResolvers();
+  let sends = 0;
+  const monitor = await createSubscriptionAlerts({
+    env: f.env, service: "approval-activity",
+    bearerToken: token(Math.floor(time.now() / 1000) + 4 * 86400),
+    now: time.now, schedule: time.schedule, cancel: time.cancel, policy, log() {},
+    send: async input => {
+      messages.push(input.message);
+      if (++sends === 1) {
+        started.resolve();
+        await release.promise;
+      }
+      return true;
+    },
+  });
+  await monitor.startup();
+  await monitor.verifiedSnapshot();
+  const delivery = time.advance(0, monitor);
+  await started.promise;
+  const disconnected = monitor.disconnected();
+  time.shiftWall(outageMs);
+  const recovered = monitor.verifiedSnapshot();
+  time.shiftWall(queuedMs);
+  release.resolve();
+  await delivery;
+  await Promise.all([disconnected, recovered]);
+  await time.advance(0, monitor);
+  monitor.stop();
+  return messages;
+}
+
 test("#538 outage alert crosses five minutes once, retains failed delivery, and resets after a snapshot", async t => {
   const f = fixture(t, "outage"), time = clock(1_000_000), messages = [];
   const outcomes = [false, true, true];
@@ -91,6 +124,19 @@ test("#538 outage alert crosses five minutes once, retains failed delivery, and 
   await time.advance(300_001, monitor);
   assert.equal(messages.length, 3, "one continuing outage does not repeat");
   monitor.stop();
+});
+
+test("#538 a slow CLI send cannot hide an outage that recovered after five minutes", async t => {
+  const messages = await slowDeliveryLifecycle(t, "slow-missed", 330_001, 120_000);
+  assert.equal(messages.length, 2);
+  assert.match(messages[0], /credential alert/);
+  assert.match(messages[1], /subscription alert/);
+});
+
+test("#538 a slow CLI send cannot create an outage when recovery arrived before five minutes", async t => {
+  const messages = await slowDeliveryLifecycle(t, "slow-false", 270_000, 180_000);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /credential alert/);
 });
 
 test("#538 outage age and pending dedup survive a process restart in private bounded state", async t => {
