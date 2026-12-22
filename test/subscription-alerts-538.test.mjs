@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { startApprovalShellWatcher } from "../lib/approval-shell-watcher.mjs";
 import { sendThreadMessage } from "../lib/provider-alarm.mjs";
 import { createSubscriptionAlerts, maximumTimerDelayMs } from "../lib/subscription-alerts.mjs";
@@ -10,9 +11,38 @@ import { followCompletionShell } from "../completion-shell-wake.mjs";
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function token(exp, marker = "fixture-secret") {
-  const encode = value => Buffer.from(JSON.stringify(value)).toString("base64url");
-  return encode({ alg: "none" }) + "." + encode({ exp, marker }) + ".fixture-signature";
+function token(exp, kind = "session", signature = "fixture-signature") {
+  return Buffer.from(JSON.stringify({ kind, exp })).toString("base64url") + "." + signature;
+}
+
+function issueDisposableSession(cli, root, base, env) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn("/usr/bin/unshare", ["--user", "--map-root-user", "--net", "--pid", "--fork", "--kill-child",
+      cli, "auth", "session", "issue", "--base-dir", base, "--scope", "orchestration:read", "--ttl", "1m", "--token-only"],
+    { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] });
+    let output = "", failed = false;
+    const refuse = () => {
+      if (failed) return;
+      failed = true;
+      child.kill("SIGKILL");
+      rejectPromise(new Error("Disposable T3 session issue failed."));
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", chunk => {
+      output += chunk;
+      if (output.length > 64 * 1024) refuse();
+    });
+    child.stderr.on("data", () => {});
+    child.once("error", refuse);
+    child.once("close", code => {
+      if (failed) return;
+      if (code !== 0) return refuse();
+      const bearer = output.trim();
+      output = "";
+      if (!bearer || bearer.length > 64 * 1024) return refuse();
+      resolvePromise(bearer);
+    });
+  });
 }
 
 function clock(start) {
@@ -65,12 +95,12 @@ function fixture(t, name) {
 const policy = { outageAfterMs: 300_000, expiryWarningMs: 432_000_000, retryAfterMs: 60_000 };
 
 async function slowDeliveryLifecycle(t, name, outageMs, queuedMs) {
-  const f = fixture(t, name), time = clock(700_000_000), messages = [];
+  const f = fixture(t, name), time = clock(1_800_000_000_000), messages = [];
   const started = Promise.withResolvers(), release = Promise.withResolvers();
   let sends = 0;
   const monitor = await createSubscriptionAlerts({
     env: f.env, service: "approval-activity",
-    bearerToken: token(Math.floor(time.now() / 1000) + 4 * 86400),
+    bearerToken: token(time.now() + 4 * 86400_000),
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy, log() {},
     send: async input => {
       messages.push(input.message);
@@ -98,10 +128,10 @@ async function slowDeliveryLifecycle(t, name, outageMs, queuedMs) {
 }
 
 test("#538 outage alert crosses five minutes once, retains failed delivery, and resets after a snapshot", async t => {
-  const f = fixture(t, "outage"), time = clock(1_000_000), messages = [];
+  const f = fixture(t, "outage"), time = clock(1_800_000_000_000), messages = [];
   const outcomes = [false, true, true];
   const monitor = await createSubscriptionAlerts({
-    env: f.env, service: "approval-activity", bearerToken: token(Math.floor(time.now() / 1000) + 10 * 86400),
+    env: f.env, service: "approval-activity", bearerToken: token(time.now() + 10 * 86400_000),
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
     send: async input => { messages.push(input.message); return outcomes.shift(); }, log() {},
   });
@@ -140,9 +170,9 @@ test("#538 a slow CLI send cannot create an outage when recovery arrived before 
 });
 
 test("#538 outage age and pending dedup survive a process restart in private bounded state", async t => {
-  const f = fixture(t, "restart"), time = clock(2_000_000), messages = [];
+  const f = fixture(t, "restart"), time = clock(1_800_000_000_000), messages = [];
   const options = {
-    env: f.env, service: "completion-wake", bearerToken: token(Math.floor(time.now() / 1000) + 10 * 86400),
+    env: f.env, service: "completion-wake", bearerToken: token(time.now() + 10 * 86400_000),
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
     send: async input => { messages.push(input.message); return true; }, log() {},
   };
@@ -163,42 +193,71 @@ test("#538 outage age and pending dedup survive a process restart in private bou
   assert.ok(saved.pendingOutages >= 0 && saved.pendingOutages <= 1_000_000);
 });
 
-test("#538 bearer expiry warns from exp only, once per renewal including startup", async t => {
-  const f = fixture(t, "expiry"), time = clock(3_000_000), messages = [];
-  const exp = Math.floor(time.now() / 1000) + 4 * 86400;
+test("#538 bearer expiry warns from the session expiry only, once per renewal including startup", async t => {
+  const f = fixture(t, "expiry"), time = clock(1_800_000_000_000), messages = [];
+  const exp = time.now() + 4 * 86400_000;
   const make = bearerToken => createSubscriptionAlerts({
     env: f.env, service: "approval-activity", bearerToken,
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
     send: async input => { messages.push(input.message); return true; }, log() {},
   });
 
-  let monitor = await make(token(exp, "first-private-claim"));
+  let monitor = await make(token(exp));
   await monitor.startup();
   await time.advance(0, monitor);
   assert.equal(messages.length, 1);
   monitor.stop();
 
-  monitor = await make(token(exp, "changed-non-exp-claim"));
+  monitor = await make(token(exp));
   await monitor.startup();
   await time.advance(0, monitor);
-  assert.equal(messages.length, 1, "non-exp claims do not create a renewal warning");
+  assert.equal(messages.length, 1, "the same expiry does not create a renewal warning");
   monitor.stop();
 
-  monitor = await make(token(exp + 60, "second-private-claim"));
+  monitor = await make(token(exp + 60_000));
   await monitor.startup();
   await time.advance(0, monitor);
   assert.equal(messages.length, 2, "a new exp is a new renewal");
   monitor.stop();
 
   const serialized = readFileSync(f.path, "utf8");
-  assert.doesNotMatch(serialized, /first-private-claim|changed-non-exp-claim|second-private-claim|fixture-signature/);
-  assert.doesNotMatch(messages.join("\n"), /first-private-claim|changed-non-exp-claim|second-private-claim|fixture-signature/);
+  assert.doesNotMatch(serialized, /fixture-signature/);
+  assert.doesNotMatch(messages.join("\n"), /fixture-signature/);
+});
+
+test("#538 malformed or non-session bearers log one sanitized unknown-expiry line while outage alerts continue", async t => {
+  const time = clock(1_800_000_000_000);
+  const malformed = [
+    "", ".signature", "payload.", "one-segment", "one.two.three", "***.signature",
+    Buffer.from("not-json").toString("base64url") + ".signature",
+    "a".repeat(16 * 1024 + 1) + ".signature",
+    token(time.now() + 4 * 86400_000, "access"),
+    token(Math.floor((time.now() + 4 * 86400_000) / 1000)),
+    token(time.now() + 0.5), token(Number.MAX_SAFE_INTEGER + 1),
+    token(Date.UTC(2019, 11, 31, 23, 59, 59, 999)),
+    token(Date.UTC(2101, 0, 1)),
+  ];
+  for (const [index, bearerToken] of malformed.entries()) {
+    const f = fixture(t, "unknown-" + index), logs = [], messages = [];
+    const monitor = await createSubscriptionAlerts({
+      env: f.env, service: "approval-activity", bearerToken,
+      now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
+      send: async input => { messages.push(input.message); return true; },
+      log: line => logs.push(line),
+    });
+    await monitor.startup();
+    await time.advance(300_001, monitor);
+    assert.equal(logs.filter(line => line.includes("expiry unknown, no expiry warning")).length, 1);
+    assert.equal(messages.length, 1, "unknown expiry must not stop the outage alert");
+    assert.match(messages[0], /subscription alert/);
+    monitor.stop();
+  }
 });
 
 test("#538 a real 30-day bearer uses Node-safe timer chunks and warns once at the strict threshold", async t => {
-  const f = fixture(t, "long-expiry"), time = clock(5_000_000), messages = [];
-  const exp = Math.floor(time.now() / 1000) + 30 * 86400;
-  const warningAt = exp * 1000 - policy.expiryWarningMs;
+  const f = fixture(t, "long-expiry"), time = clock(1_800_000_000_000), messages = [];
+  const exp = time.now() + 30 * 86400_000;
+  const warningAt = exp - policy.expiryWarningMs;
   const monitor = await createSubscriptionAlerts({
     env: f.env, service: "completion-wake", bearerToken: token(exp),
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
@@ -223,7 +282,7 @@ test("#538 a real 30-day bearer uses Node-safe timer chunks and warns once at th
 });
 
 test("#538 optional config and state failures are sanitized and never block core startup or alert delivery", async t => {
-  const f = fixture(t, "state-failure"), time = clock(6_000_000), logs = [], messages = [];
+  const f = fixture(t, "state-failure"), time = clock(1_800_000_000_000), logs = [], messages = [];
   const invalid = await createSubscriptionAlerts({
     env: { T3_SUBSCRIPTION_ALERT_STATE: f.path }, service: "approval-activity", bearerToken: token(1),
     log: line => logs.push(line),
@@ -239,7 +298,7 @@ test("#538 optional config and state failures are sanitized and never block core
 
   const monitor = await createSubscriptionAlerts({
     env: f.env, service: "approval-activity",
-    bearerToken: token(Math.floor(time.now() / 1000) + 4 * 86400, "private-claim"),
+    bearerToken: token(time.now() + 4 * 86400_000),
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
     saveState: async () => { throw new Error("private-write-error"); },
     send: async input => { messages.push(input.message); return true; },
@@ -255,7 +314,7 @@ test("#538 optional config and state failures are sanitized and never block core
     "Subscription alerts disabled: state unavailable.",
     "Subscription alert state write unavailable.",
   ]));
-  assert.doesNotMatch(logs.join("\n") + messages.join("\n"), /private-state-error|private-write-error|private-claim/);
+  assert.doesNotMatch(logs.join("\n") + messages.join("\n"), /private-state-error|private-write-error|fixture-signature/);
   monitor.stop();
 });
 
@@ -277,11 +336,11 @@ test("#538 independent CLI delivery keeps the message on stdin and carries cance
 });
 
 test("#538 stopping aborts an in-flight independent delivery and schedules no retry", async t => {
-  const f = fixture(t, "cancel"), time = clock(4_000_000);
+  const f = fixture(t, "cancel"), time = clock(1_800_000_000_000);
   let calls = 0, aborted = false;
   const started = Promise.withResolvers();
   const monitor = await createSubscriptionAlerts({
-    env: f.env, service: "completion-wake", bearerToken: token(Math.floor(time.now() / 1000) + 4 * 86400),
+    env: f.env, service: "completion-wake", bearerToken: token(time.now() + 4 * 86400_000),
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy, log() {},
     send: ({ signal }) => new Promise(resolve => {
       calls += 1;
@@ -299,6 +358,46 @@ test("#538 stopping aborts an in-flight independent delivery and schedules no re
   assert.equal(aborted, true);
   assert.equal(calls, 1);
 });
+
+const nativeCli = process.env.T3_SUBSCRIPTION_ALERT_TEST_CLI;
+const nativeRoot = process.env.T3_SUBSCRIPTION_ALERT_TEST_ROOT;
+const nativeRequested = nativeCli !== undefined || nativeRoot !== undefined;
+
+test("#538 pinned T3 issues a short-lived session that triggers the expiry alert through a stub sender",
+  { skip: nativeRequested ? false : "Set T3_SUBSCRIPTION_ALERT_TEST_CLI and T3_SUBSCRIPTION_ALERT_TEST_ROOT." }, async t => {
+    assert.ok(nativeCli && isAbsolute(nativeCli), "The opt-in T3 CLI must be an absolute path.");
+    assert.ok(nativeRoot && isAbsolute(nativeRoot), "The opt-in scratch root must be an absolute path.");
+    const scratchRoot = resolve(nativeRoot), directory = mkdtempSync(join(scratchRoot, "subscription-alert-cli-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const paths = Object.fromEntries(["home", "tmp", "config", "data", "state", "cache", "runtime", "base"]
+      .map(name => [name, join(directory, name)]));
+    for (const path of Object.values(paths)) mkdirSync(path, { mode: 0o700 });
+    const isolatedEnv = {
+      HOME: paths.home, TMPDIR: paths.tmp, XDG_CONFIG_HOME: paths.config, XDG_DATA_HOME: paths.data,
+      XDG_STATE_HOME: paths.state, XDG_CACHE_HOME: paths.cache, XDG_RUNTIME_DIR: paths.runtime,
+      PATH: "/usr/bin:/bin",
+    };
+    const bearerToken = await issueDisposableSession(nativeCli, directory, paths.base, isolatedEnv);
+    const time = clock(Date.now()), logs = [], messages = [];
+    const monitor = await createSubscriptionAlerts({
+      env: {
+        T3_SUBSCRIPTION_ALERT_STATE: join(directory, "alert-state.json"),
+        T3_SUBSCRIPTION_ALERT_THREAD: "fixture-recipient",
+        T3_SUBSCRIPTION_ALERT_CLI: nativeCli,
+        T3_SUBSCRIPTION_ALERT_HOME: paths.base,
+      },
+      service: "approval-activity", bearerToken,
+      now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
+      send: async input => { messages.push(input.message); return true; },
+      log: line => logs.push(line),
+    });
+    await monitor.startup();
+    await time.advance(0, monitor);
+    assert.equal(messages.length, 1, "the issued short-lived session must schedule an expiry alert");
+    assert.match(messages[0], /credential alert/);
+    assert.equal(logs.some(line => line.includes("expiry unknown")), false);
+    monitor.stop();
+  });
 
 test("#538 approval and completion subscriptions expose startup, verified snapshot, and disconnect callbacks", async t => {
   const approvalEvents = [];
