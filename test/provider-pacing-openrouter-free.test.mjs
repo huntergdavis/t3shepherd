@@ -223,8 +223,8 @@ test("default production path reads synthetic private auth with fake fetch and e
 
   // The CLI JSON and Desk route serialize this report, route-task projects only
   // the recommendation summary, and alarms derive conditions from these fields.
-  const routed = providerForTier("fast", { defaultModel: "openrouter/nvidia/nemotron-3.5-super-vl:free" }, report);
-  assert.equal(routed.pacing.service, "free-roster", "wiring does not change dispatch or the roster");
+  const routed = providerForTier("fast", { defaultModel: "openrouter/nvidia/nemotron-3.5-super-vl:free" }, report, {}, { now: NOW });
+  assert.equal(routed.pacing.service, "openrouter-free", "qualified OpenRouter is preferred");
   assert.deepEqual(alarmConditions(report)["openrouter-free"], []);
   const projections = [JSON.stringify(report), JSON.stringify({ environmentId: "fixture", usage: report }), JSON.stringify(routed)].join("\n");
   for (const raw of [SYNTHETIC_KEY, RAW_MARKER, "private@example.invalid", "\"costs\"", "\"raw\""])
