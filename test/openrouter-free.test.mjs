@@ -201,6 +201,56 @@ test("OpenRouter reader single-flights a source, expires shortly, and never cros
   assert.equal((await readOpenRouterFree(request)).used, 3);
 });
 
+test("OpenRouter drops a body that crosses UTC midnight and caches only a fresh-day read", async () => {
+  const source = authSource();
+  let now = Date.parse("2026-12-22T23:59:59.999Z"), calls = 0, releaseBody, bodyStartedResolve;
+  const bodyGate = new Promise(resolve => { releaseBody = resolve; });
+  const bodyStarted = new Promise(resolve => { bodyStartedResolve = resolve; });
+  const exhausted = new TextEncoder().encode(JSON.stringify(quota(1000, 1000, 0)));
+  const request = {
+    ...source,
+    now: () => now,
+    fetcher() {
+      calls++;
+      if (calls > 1) return Response.json(quota(0, 1000, 1000));
+      let delivered = false;
+      return {
+        ok: true,
+        status: 200,
+        redirected: false,
+        body: {
+          getReader() {
+            return {
+              async read() {
+                if (delivered) return { done: true };
+                bodyStartedResolve();
+                await bodyGate;
+                delivered = true;
+                return { done: false, value: exhausted };
+              },
+              cancel() { return Promise.resolve(); },
+            };
+          },
+        },
+      };
+    },
+  };
+
+  const priorDay = readOpenRouterFree(request);
+  await bodyStarted;
+  now = Date.parse("2026-12-23T00:00:00.000Z");
+  releaseBody();
+  assert.equal(await priorDay, null);
+
+  const fresh = await readOpenRouterFree(request);
+  assert.deepEqual(fresh, {
+    used: 0, limit: 1000, remaining: 1000, observedAt: "2026-12-23T00:00:00.000Z",
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(await readOpenRouterFree(request), fresh);
+  assert.equal(calls, 2, "only the fresh-day reading is cached");
+});
+
 test("OpenRouter cache is isolated per source", async () => {
   const a = authSource(), b = authSource();
   let aCalls = 0, bCalls = 0;
