@@ -22,6 +22,7 @@ import { promisify } from "node:util";
 import {
   createOpenRouterFreeCoordinator,
   isOpenRouterFreeModel,
+  OPENROUTER_MAX_REQUEST_WAIT_MS,
   OPENROUTER_RETENTION_MS,
   OPENROUTER_SLOT_MS,
   openRouterCoordinatorStatePath,
@@ -42,16 +43,11 @@ async function fixture(t, name = "openrouter-free-coordinator-") {
   return { root, statePath: join(root, "private", "state.sqlite") };
 }
 
-function context(provider, model, sessionId = "fixture-session") {
-  let aborts = 0;
+function context(provider, model, sessionId = "fixture-session", signal = AbortSignal.timeout(10_000)) {
   return {
-    ctx: {
-      model: { provider, id: model },
-      sessionManager: { getSessionId: () => sessionId },
-      signal: AbortSignal.timeout(10_000),
-      abort() { aborts++; },
-    },
-    aborts: () => aborts,
+    model: { provider, id: model },
+    sessionManager: { getSessionId: () => sessionId },
+    signal,
   };
 }
 
@@ -133,23 +129,33 @@ function openAiSse(model) {
   ].join("");
 }
 
-test("the suffix guard is OpenRouter-only, best effort, and never rewrites payloads", async t => {
+test("both hooks leave paid OpenRouter and unrelated providers completely untouched", async t => {
   const { statePath } = await fixture(t);
   assert.equal(OPENROUTER_SLOT_MS, 4_000);
+  assert.equal(OPENROUTER_MAX_REQUEST_WAIT_MS, 90_000);
   assert.equal(isOpenRouterFreeModel("nvidia/nemotron:free"), true);
   assert.equal(isOpenRouterFreeModel("nvidia/nemotron"), false);
   const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5 });
   const payload = { prompt: "private", nested: { secret: "fixture-secret" } };
 
-  const unrelated = context("anthropic", "fixture-paid");
-  assert.equal(await coordinator.beforeProviderRequest({ payload }, unrelated.ctx), undefined);
-  coordinator.afterProviderResponse({ status: 200, headers: { "x-private": "fixture-secret" } }, unrelated.ctx);
-  assert.equal(unrelated.aborts(), 0);
-  await assert.rejects(readFile(statePath), { code: "ENOENT" });
-
-  const paid = context("openrouter", "nvidia/nemotron");
-  assert.equal(await coordinator.beforeProviderRequest({ payload }, paid.ctx), undefined);
-  assert.equal(paid.aborts(), 1);
+  let abortAccesses = 0;
+  for (const ctx of [
+    context("anthropic", "fixture-paid"),
+    context("openrouter", "nvidia/nemotron"),
+  ]) {
+    Object.defineProperty(ctx, "abort", {
+      get() {
+        abortAccesses++;
+        return () => {};
+      },
+    });
+    assert.equal(await coordinator.beforeProviderRequest({ payload }, ctx), undefined);
+    assert.equal(coordinator.afterProviderResponse({
+      status: 200,
+      headers: { "x-private": "fixture-secret", "x-ratelimit-remaining": "0" },
+    }, ctx), undefined);
+  }
+  assert.equal(abortAccesses, 0);
   await assert.rejects(readFile(statePath), { code: "ENOENT" });
 });
 
@@ -157,7 +163,7 @@ test("concurrent Pi processes reserve shared slots without holding SQLite while 
   const { statePath } = await fixture(t);
   const slotMs = 90;
   const seed = createOpenRouterFreeCoordinator({ statePath, slotMs, busyTimeoutMs: 500 });
-  await seed.beforeProviderRequest({}, context("openrouter", "fixture/concurrent:free", "seed").ctx);
+  await seed.beforeProviderRequest({}, context("openrouter", "fixture/concurrent:free", "seed"));
   await new Promise(resolve => setTimeout(resolve, slotMs + 20));
 
   await Promise.all([
@@ -173,35 +179,182 @@ test("concurrent Pi processes reserve shared slots without holding SQLite while 
   assert.ok(times[2] - times[1] >= slotMs, JSON.stringify(times));
 });
 
-test("429 and remaining-zero responses publish a shared cooldown that a later hook rechecks", async t => {
+test("the shared four-second slot and a shorter cooldown are fully honored", async t => {
   const { statePath } = await fixture(t);
-  const slotMs = 20;
-  const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs });
+  let wall = 1_000_000;
+  let monotonic = 0;
+  const sleeps = [];
+  const coordinator = createOpenRouterFreeCoordinator({
+    statePath,
+    now: () => wall,
+    monotonicNow: () => monotonic,
+    sleep: async milliseconds => {
+      sleeps.push(milliseconds);
+      wall += milliseconds;
+      monotonic += milliseconds;
+    },
+  });
   const first = context("openrouter", "fixture/cooldown:free", "cooldown-a");
-  await coordinator.beforeProviderRequest({}, first.ctx);
-  const reset = Date.now() + 140;
+  await coordinator.beforeProviderRequest({}, first);
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/cooldown:free", "cooldown-b"));
   coordinator.afterProviderResponse({
     status: 429,
-    headers: { "retry-after": "0.08", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) },
-  }, first.ctx);
+    headers: { "retry-after": "6", "x-ratelimit-remaining": "0" },
+  }, context("openrouter", "fixture/cooldown:free", "cooldown-b"));
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/cooldown:free", "cooldown-c"));
 
-  const started = Date.now();
-  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/cooldown:free", "cooldown-b").ctx);
-  assert.ok(Date.now() - started >= 100);
+  assert.deepEqual(sleeps, [4_000, 6_000]);
   const state = readOpenRouterCoordinatorState(statePath);
-  assert.deepEqual(state.observations.map(row => row.status), [null, 429, null]);
-  assert.equal(state.observations[1].rateRemaining, 0);
-  assert.equal(state.observations[1].rateResetMs, reset);
-  assert.equal(state.observations[1].cooldownUntilMs, reset);
+  assert.deepEqual(state.observations.map(row => row.status), [null, null, 429, null]);
+  assert.equal(state.observations[2].rateRemaining, 0);
+  assert.equal(state.observations[2].cooldownUntilMs, 1_010_000);
+});
+
+test("an hours-away reset consumes one monotonic total budget, fails open, and keeps observations", async t => {
+  const { statePath } = await fixture(t, "openrouter-free-long-cooldown-");
+  let wall = 1_800_000_000_000;
+  let monotonic = 500;
+  const sleeps = [];
+  const coordinator = createOpenRouterFreeCoordinator({
+    statePath,
+    slotMs: 5,
+    now: () => wall,
+    monotonicNow: () => monotonic,
+    sleep: async milliseconds => {
+      sleeps.push(milliseconds);
+      monotonic += milliseconds;
+      wall -= 3_600_000; // A wall-clock correction must not replenish the wait budget.
+    },
+  });
+  const first = context("openrouter", "fixture/long-cooldown:free", "long-a");
+  await coordinator.beforeProviderRequest({}, first);
+  const reset = wall + 4 * 60 * 60 * 1_000;
+  coordinator.afterProviderResponse({
+    status: 429,
+    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) },
+  }, first);
+
+  const contender = context("openrouter", "fixture/long-cooldown:free", "long-b");
+  await coordinator.beforeProviderRequest({}, contender);
+  assert.deepEqual(sleeps, [OPENROUTER_MAX_REQUEST_WAIT_MS]);
+  let state = readOpenRouterCoordinatorState(statePath);
+  assert.deepEqual(state.observations.map(row => row.status), [null, 429]);
+  assert.equal(state.coordination.cooldownUntilMs, reset);
+
+  wall = 1_800_000_000_001;
+  coordinator.afterProviderResponse({ status: 503, headers: {} }, contender);
+  state = readOpenRouterCoordinatorState(statePath);
+  assert.deepEqual(state.observations.map(row => row.status), [null, 429, 503]);
+  assert.equal(state.coordination.cooldownUntilMs, reset);
+});
+
+test("cumulative contention shares one ninety-second budget across reservation attempts", async t => {
+  const { statePath } = await fixture(t, "openrouter-free-cumulative-");
+  let wall = 20_000_000;
+  let monotonic = 0;
+  const sleeps = [];
+  const actor = createOpenRouterFreeCoordinator({
+    statePath,
+    slotMs: 60_000,
+    now: () => wall,
+    monotonicNow: () => monotonic,
+    sleep: async () => assert.fail("the synthetic actor should reserve immediately"),
+  });
+  let insertedActor = false;
+  const contender = createOpenRouterFreeCoordinator({
+    statePath,
+    slotMs: 60_000,
+    now: () => wall,
+    monotonicNow: () => monotonic,
+    sleep: async milliseconds => {
+      sleeps.push(milliseconds);
+      wall += milliseconds;
+      monotonic += milliseconds;
+      if (!insertedActor) {
+        insertedActor = true;
+        await actor.beforeProviderRequest({}, context("openrouter", "fixture/contention:free", "actor"));
+      }
+    },
+  });
+
+  await actor.beforeProviderRequest({}, context("openrouter", "fixture/contention:free", "seed"));
+  await contender.beforeProviderRequest({}, context("openrouter", "fixture/contention:free", "contender"));
+  assert.deepEqual(sleeps, [60_000, 30_000]);
+  const reservations = readOpenRouterCoordinatorState(statePath).observations.filter(row => row.status === null);
+  assert.equal(reservations.length, 2, "the exhausted contender must not reserve a slot");
+});
+
+test("budget exhaustion after reservation writes rolls back the row and slot update", async t => {
+  const { statePath } = await fixture(t, "openrouter-free-commit-budget-");
+  let monotonic = 0;
+  const originalPrepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function prepareWithBudgetCheckpoint(sql) {
+    const statement = originalPrepare.call(this, sql);
+    if (!sql.includes("INSERT INTO observations(")) return statement;
+    return new Proxy(statement, {
+      get(target, property) {
+        if (property !== "run") return Reflect.get(target, property, target);
+        return (...args) => {
+          const result = target.run(...args);
+          monotonic = OPENROUTER_MAX_REQUEST_WAIT_MS;
+          return result;
+        };
+      },
+    });
+  };
+  t.after(() => { DatabaseSync.prototype.prepare = originalPrepare; });
+  const coordinator = createOpenRouterFreeCoordinator({
+    statePath,
+    slotMs: 5,
+    now: () => 25_000_000,
+    monotonicNow: () => monotonic,
+    sleep: async () => assert.fail("an exhausted commit budget must not sleep"),
+  });
+
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/commit-budget:free", "commit-budget"));
+  const state = readOpenRouterCoordinatorState(statePath);
+  assert.equal(state.coordination.nextSlotMs, 0);
+  assert.deepEqual(state.observations, []);
+});
+
+test("cancellation stops waiting without reserving and does not suppress response accounting", async t => {
+  const { statePath } = await fixture(t, "openrouter-free-cancel-");
+  let wall = 30_000_000;
+  let monotonic = 0;
+  const controller = new AbortController();
+  let observedSignal;
+  const coordinator = createOpenRouterFreeCoordinator({
+    statePath,
+    slotMs: 5,
+    now: () => wall,
+    monotonicNow: () => monotonic,
+    sleep: async (_milliseconds, _value, options) => {
+      observedSignal = options.signal;
+      controller.abort(new Error("synthetic cancellation"));
+      options.signal.throwIfAborted();
+    },
+  });
+  const first = context("openrouter", "fixture/cancel:free", "cancel-a");
+  await coordinator.beforeProviderRequest({}, first);
+  coordinator.afterProviderResponse({ status: 429, headers: { "retry-after": "30" } }, first);
+
+  const cancelled = context("openrouter", "fixture/cancel:free", "cancel-b", controller.signal);
+  await coordinator.beforeProviderRequest({}, cancelled);
+  assert.equal(observedSignal, controller.signal);
+  let state = readOpenRouterCoordinatorState(statePath);
+  assert.deepEqual(state.observations.map(row => row.status), [null, 429]);
+  coordinator.afterProviderResponse({ status: 503, headers: {} }, cancelled);
+  state = readOpenRouterCoordinatorState(statePath);
+  assert.deepEqual(state.observations.map(row => row.status), [null, 429, 503]);
 });
 
 test("all observed retry responses are retained while one before hook represents the request", async t => {
   const { statePath } = await fixture(t);
   const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5 });
   const request = context("openrouter", "fixture/retry:free", "retry-session");
-  await coordinator.beforeProviderRequest({ payload: { mustNotPersist: "private-prompt" } }, request.ctx);
-  coordinator.afterProviderResponse({ status: 503, headers: {} }, request.ctx);
-  coordinator.afterProviderResponse({ status: 200, headers: { "x-ratelimit-remaining": "17" } }, request.ctx);
+  await coordinator.beforeProviderRequest({ payload: { mustNotPersist: "private-prompt" } }, request);
+  coordinator.afterProviderResponse({ status: 503, headers: {} }, request);
+  coordinator.afterProviderResponse({ status: 200, headers: { "x-ratelimit-remaining": "17" } }, request);
   const state = readOpenRouterCoordinatorState(statePath);
   assert.deepEqual(state.observations.map(row => row.status), [null, 503, 200]);
   assert.equal(state.observations[2].rateRemaining, 17);
@@ -213,12 +366,12 @@ test("the private store keeps only the allowlist, pseudonymizes sessions, and pr
   const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 1, maxRows: 3, now: () => clock++ });
   const sessionId = "private-opaque-session-id";
   const request = context("openrouter", "fixture/privacy:free", sessionId);
-  await coordinator.beforeProviderRequest({ payload: { prompt: "DO NOT STORE", apiKey: "fixture-secret" } }, request.ctx);
+  await coordinator.beforeProviderRequest({ payload: { prompt: "DO NOT STORE", apiKey: "fixture-secret" } }, request);
   for (const status of [400, 401, 402, 403]) {
     coordinator.afterProviderResponse({
       status,
       headers: { authorization: "fixture-secret", "x-arbitrary-private": "DO NOT STORE" },
-    }, request.ctx);
+    }, request);
   }
   const state = readOpenRouterCoordinatorState(statePath);
   assert.equal(state.observations.length, 3);
@@ -237,14 +390,14 @@ test("seven-day age cleanup is write-triggered and leaves no expired observation
   let clock = 50_000;
   const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 1, now: () => clock });
   const first = context("openrouter", "fixture/retention:free", "retention-old");
-  await coordinator.beforeProviderRequest({}, first.ctx);
-  coordinator.afterProviderResponse({ status: 200, headers: {} }, first.ctx);
+  await coordinator.beforeProviderRequest({}, first);
+  coordinator.afterProviderResponse({ status: 200, headers: {} }, first);
   assert.equal(readOpenRouterCoordinatorState(statePath).observations.length, 2);
 
   clock += OPENROUTER_RETENTION_MS + 1;
   assert.equal(readOpenRouterCoordinatorState(statePath).observations.length, 2,
     "elapsed time alone does not run a cleanup task");
-  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/retention:free", "retention-new").ctx);
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/retention:free", "retention-new"));
   const observations = readOpenRouterCoordinatorState(statePath).observations;
   assert.equal(observations.length, 1);
   assert.equal(observations[0].observedAtMs, clock);
@@ -261,7 +414,7 @@ test("unsafe pre-existing SQLite sidecars fail open before SQLite touches them",
     await symlink(target, statePath + suffix);
     const before = await lstat(target);
     const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5, busyTimeoutMs: 20 });
-    await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/sidecar:free", suffix).ctx);
+    await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/sidecar:free", suffix));
     assert.equal(await readFile(target, "utf8"), `unchanged-${suffix}`);
     assert.equal((await lstat(target)).mode, before.mode);
     assert.equal((await lstat(statePath + suffix)).isSymbolicLink(), true);
@@ -274,7 +427,7 @@ test("unsafe pre-existing SQLite sidecars fail open before SQLite touches them",
   await writeFile(statePath + "-journal", "unsafe-mode", { mode: 0o600 });
   await chmod(statePath + "-journal", 0o644);
   const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5, busyTimeoutMs: 20 });
-  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/sidecar:free", "mode").ctx);
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/sidecar:free", "mode"));
   assert.equal(await readFile(statePath + "-journal", "utf8"), "unsafe-mode");
   assert.equal((await lstat(statePath + "-journal")).mode & 0o7777, 0o644);
   await assert.rejects(readFile(statePath), { code: "ENOENT" });
@@ -289,17 +442,17 @@ test("storage substitution and lock errors are bounded and fail open", async t =
   await symlink(target, substituted.statePath);
   const bad = createOpenRouterFreeCoordinator({ statePath: substituted.statePath, slotMs: 5, busyTimeoutMs: 20 });
   const began = Date.now();
-  await bad.beforeProviderRequest({}, context("openrouter", "fixture/error:free").ctx);
+  await bad.beforeProviderRequest({}, context("openrouter", "fixture/error:free"));
   assert.ok(Date.now() - began < 500);
 
   const locked = await fixture(t, "openrouter-free-locked-");
   const good = createOpenRouterFreeCoordinator({ statePath: locked.statePath, slotMs: 5, busyTimeoutMs: 20 });
-  await good.beforeProviderRequest({}, context("openrouter", "fixture/error:free", "owner").ctx);
+  await good.beforeProviderRequest({}, context("openrouter", "fixture/error:free", "owner"));
   const db = new DatabaseSync(locked.statePath, { timeout: 0 });
   db.exec("BEGIN EXCLUSIVE");
   try {
     const started = Date.now();
-    await good.beforeProviderRequest({}, context("openrouter", "fixture/error:free", "contender").ctx);
+    await good.beforeProviderRequest({}, context("openrouter", "fixture/error:free", "contender"));
     assert.ok(Date.now() - started < 500);
   } finally {
     db.exec("ROLLBACK");
