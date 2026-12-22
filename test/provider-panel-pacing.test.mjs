@@ -45,6 +45,12 @@ function boxTexts(target, name) {
   return texts(box);
 }
 
+function progressNode(target, name) {
+  const grid = target.children[0];
+  const box = grid.children.find((c) => c.children[0]?.textContent === name);
+  return box.children.find((c) => c.tag === "progress");
+}
+
 const NOW = Date.parse("2026-01-01T00:00:00Z");
 const PACING = { services: [
   { service: "codex", state: "reported", stale: false, ageMs: 120_000,
@@ -232,17 +238,30 @@ test("panel: Codex balance zero survives rerenders", () => {
   } finally { restore(); }
 });
 
-test("panel: OpenRouter reported shows used, limit, remaining, daily percent and reset", () => {
+test("panel: OpenRouter reported shows bar, counts, percent and reset", () => {
   const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
-    used: 42, limit: 100, remaining: 58, observedAt: "2026-01-01T12:00:00Z",
+    used: 42, limit: 100, remaining: 58, observedAt: "2026-01-01T00:00:00Z",
     primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 0.42 },
     eligible: true, action: "under pace" }] };
-  const { openrouter } = renderPanel({ pacing });
-  assert.ok(openrouter.some(t => t.includes("42 of 100 daily requests · 58 remaining")));
-  assert.ok(openrouter.some(t => t.includes("Daily: 42.00% used")));
-  assert.ok(openrouter.some(t => t.includes("Resets 2026-01-02T00:00:00Z")));
-  assert.ok(openrouter.some(t => t.includes("under pace")));
-  assert.ok(!openrouter.some(t => t.includes("unavailable")));
+  const restore = installDocument();
+  try {
+    const target = makeNode("div");
+    const r = providerRenderer(target, { now: NOW });
+    r.pacing(pacing);
+    const bar = progressNode(target, "OpenRouter");
+    assert.ok(bar, "progress bar present");
+    assert.equal(bar.attrs.get("max"), "100");
+    assert.equal(bar.attrs.get("value"), "42");
+    assert.equal(bar.attrs.get("aria-label"), "OpenRouter Free daily usage");
+    const openrouter = boxTexts(target, "OpenRouter");
+    assert.ok(openrouter.some(t => t.includes("42 of 100 daily requests · 58 remaining")));
+    assert.ok(openrouter.some(t => t.includes("42.00% used")));
+    assert.ok(openrouter.some(t => t.includes("Resets 2026-01-02T00:00:00Z")));
+    assert.ok(openrouter.some(t => t.includes("under pace")));
+    assert.ok(openrouter.every(t => !t.includes("OpenRouter Free:")));
+    assert.ok(openrouter.every(t => !t.includes("Daily:")));
+    assert.ok(!openrouter.some(t => t.includes("unavailable")));
+  } finally { restore(); }
 });
 
 test("panel: OpenRouter zero used is not shown as exhaustion", () => {
@@ -250,45 +269,120 @@ test("panel: OpenRouter zero used is not shown as exhaustion", () => {
     used: 0, limit: 100, remaining: 100, observedAt: "2026-01-01T00:00:00Z",
     primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 0 },
     eligible: true, action: "under pace" }] };
-  const { openrouter } = renderPanel({ pacing });
+  const { openrouter } = renderPanel({ pacing, now: NOW });
   assert.ok(openrouter.some(t => t.includes("0 of 100 daily requests · 100 remaining")));
-  assert.ok(openrouter.some(t => t.includes("Daily: 0.00% used")));
+  assert.ok(openrouter.some(t => t.includes("0.00% used")));
   assert.ok(!openrouter.some(t => t.includes("capped")));
   assert.ok(!openrouter.some(t => t.includes("exhausted")));
 });
 
-test("panel: OpenRouter exhaustion shows capped", () => {
-  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: true,
-    used: 100, limit: 100, remaining: 0, observedAt: "2026-01-01T23:59:00Z",
+test("panel: OpenRouter fully used remains valid unless refusal", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
+    used: 100, limit: 100, remaining: 0, observedAt: "2026-01-01T00:00:00Z",
     primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 1 },
-    eligible: false, action: "capped" }] };
-  const { openrouter } = renderPanel({ pacing });
+    eligible: true, action: "under pace" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
   assert.ok(openrouter.some(t => t.includes("100 of 100 daily requests · 0 remaining")));
-  assert.ok(openrouter.some(t => t.includes("Daily: 100.00% used")));
-  assert.ok(openrouter.some(t => t.includes("capped")));
+  assert.ok(openrouter.some(t => t.includes("100.00% used")));
+  assert.ok(!openrouter.some(t => t.includes("capped")));
+});
+
+test("panel: OpenRouter active quota refusal shows capped, not positive availability", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: true,
+    used: 100, limit: 100, remaining: 0, observedAt: "2026-01-01T00:00:00Z",
+    primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 1 },
+    quotaRefusal: { resetsAt: "2026-01-02T00:00:00Z" },
+    eligible: false, action: "capped (quota refusal)" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
+  assert.ok(openrouter.every(t => !t.includes("% used")));
+  assert.ok(openrouter.some(t => t.includes("capped (quota refusal)")));
 });
 
 test("panel: OpenRouter unknown/missing service shows unavailable", () => {
   const pacing = { services: [
     { service: "codex", state: "reported", stale: false, windows: [{ window: "weekly", u: 0.16, resetsAt: "2099-01-01T00:05:00Z" }] },
   ] };
-  const { openrouter } = renderPanel({ pacing });
+  const { openrouter } = renderPanel({ pacing, now: NOW });
   assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
   assert.ok(openrouter.every(t => !t.includes("daily requests")));
 });
 
-test("panel: OpenRouter reader unavailable shows muted reason", () => {
+test("panel: OpenRouter reader unavailable shows muted", () => {
   const pacing = { services: [{ service: "openrouter-free", state: "unavailable",
     reason: "OpenRouter free daily request count unavailable or invalid." }] };
-  const { openrouter } = renderPanel({ pacing });
-  assert.ok(openrouter.some(t => t.includes("OpenRouter Free: unavailable · OpenRouter free daily request count unavailable or invalid.")));
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
 });
 
-test("panel: OpenRouter stale shows muted stale action", () => {
+test("panel: OpenRouter stale suppresses counts and bar", () => {
   const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: true, capped: false,
     used: 30, limit: 100, remaining: 70, observedAt: "2025-12-31T00:00:00Z",
     primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 0.3 },
     staleReason: "older than 30 minutes", eligible: false, action: "stale reading" }] };
-  const { openrouter } = renderPanel({ pacing });
+  const { openrouter } = renderPanel({ pacing, now: NOW });
   assert.ok(openrouter.some(t => t.includes("stale reading")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
+  assert.ok(openrouter.every(t => !t.includes("% used")));
+});
+
+test("panel: OpenRouter prior-day observedAt suppresses counts", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
+    used: 42, limit: 100, remaining: 58, observedAt: "2025-12-31T12:00:00Z",
+    primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 0.42 },
+    eligible: true, action: "under pace" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
+});
+
+test("panel: OpenRouter future observedAt suppresses counts", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
+    used: 42, limit: 100, remaining: 58, observedAt: "2026-01-01T01:00:00Z",
+    primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 0.42 },
+    eligible: true, action: "under pace" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
+});
+
+test("panel: OpenRouter older-than-30-min observedAt suppresses counts", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
+    used: 42, limit: 100, remaining: 58, observedAt: "2025-12-31T23:15:00Z",
+    primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 0.42 },
+    eligible: true, action: "under pace" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
+});
+
+test("panel: OpenRouter invalid counts suppress counts", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
+    used: 42, limit: 100, remaining: 10, observedAt: "2026-01-01T00:15:00Z",
+    primary: { window: "daily", resetsAt: "2026-01-02T00:00:00Z", u: 0.42 },
+    eligible: true, action: "under pace" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
+});
+
+test("panel: OpenRouter non-daily primary window suppresses counts", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
+    used: 42, limit: 100, remaining: 58, observedAt: "2026-01-01T00:15:00Z",
+    primary: { window: "weekly", resetsAt: "2026-01-08T00:00:00Z", u: 0.42 },
+    eligible: true, action: "under pace" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
+});
+
+test("panel: OpenRouter elapsed reset suppresses counts", () => {
+  const pacing = { services: [{ service: "openrouter-free", state: "reported", stale: false, capped: false,
+    used: 42, limit: 100, remaining: 58, observedAt: "2026-01-01T00:15:00Z",
+    primary: { window: "daily", resetsAt: "2025-12-31T00:00:00Z", u: 0.42 },
+    eligible: true, action: "under pace" }] };
+  const { openrouter } = renderPanel({ pacing, now: NOW });
+  assert.ok(openrouter.some(t => t.includes("OpenRouter Free usage unavailable.")));
+  assert.ok(openrouter.every(t => !t.includes("daily requests")));
 });

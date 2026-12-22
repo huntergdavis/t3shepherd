@@ -136,25 +136,40 @@ export function providerRenderer(target, options = {}) {
     }
     if (name === "OpenRouter") {
       const service = pacing?.services?.find((s) => s.service === "openrouter-free");
-      if (!service) {
+      const nowMs = now();
+      if (!service || service.state !== "reported") {
         children.push(tag("p", "OpenRouter Free usage unavailable.", "muted"));
-      } else if (service.state !== "reported") {
-        children.push(tag("p", "OpenRouter Free: unavailable" + (service.reason ? " · " + service.reason : ""), "muted"));
       } else {
-        const primary = service.primary;
-        const daily = primary && Number.isFinite(primary.u) ? primary.u : null;
-        const used = Number.isFinite(service.used) ? service.used : null;
-        const limit = Number.isFinite(service.limit) ? service.limit : null;
-        const remaining = Number.isFinite(service.remaining) ? service.remaining : null;
-        const parts = [];
-        if (used != null && limit != null) parts.push(used + " of " + limit + " daily requests");
-        if (remaining != null) parts.push(remaining + " remaining");
-        children.push(tag("p", "OpenRouter Free: " + parts.join(" · ")));
-        if (daily != null) children.push(tag("p", "Daily: " + (daily * 100).toFixed(2) + "% used"));
-        if (primary && primary.resetsAt) children.push(tag("p", "Resets " + formatDeskTime(primary.resetsAt), "meta"));
-        if (service.capped) children.push(tag("p", service.action, "muted"));
-        else if (service.stale) children.push(tag("p", service.action, "muted"));
-        else children.push(tag("p", service.action));
+        const observed = Date.parse(service.observedAt ?? "");
+        const observedToday = Number.isFinite(observed)
+          && new Date(observed).toISOString().slice(0, 10) === new Date(nowMs).toISOString().slice(0, 10);
+        const observedRecent = Number.isFinite(observed) && observed <= nowMs && nowMs - observed <= 30 * 60_000;
+        const primary = service.primary && service.primary.window === "daily" ? service.primary : null;
+        const resetsAt = primary && primary.resetsAt ? Date.parse(primary.resetsAt) : NaN;
+        const resetFuture = Number.isFinite(resetsAt) && resetsAt > nowMs;
+        const used = Number.isSafeInteger(service.used) ? service.used : null;
+        const limit = Number.isSafeInteger(service.limit) && service.limit > 0 ? service.limit : null;
+        const remaining = Number.isSafeInteger(service.remaining) ? service.remaining : null;
+        const countsValid = used != null && limit != null && remaining != null && used + remaining === limit;
+        const refusal = service.quotaRefusal && Date.parse(service.quotaRefusal.resetsAt ?? "") > nowMs;
+        const valid = !service.stale && !refusal && observedToday && observedRecent && primary && resetFuture && countsValid;
+        if (!valid) {
+          if (service.capped || refusal || service.stale) children.push(tag("p", service.action, "muted"));
+          else children.push(tag("p", "OpenRouter Free usage unavailable.", "muted"));
+        } else {
+          const bar = document.createElement("progress");
+          bar.setAttribute("max", String(limit));
+          bar.setAttribute("value", String(used));
+          bar.setAttribute("aria-label", "OpenRouter Free daily usage");
+          const pct = (used / limit) * 100;
+          children.push(bar);
+          children.push(tag("p", used + " of " + limit + " daily requests · " + remaining + " remaining"));
+          children.push(tag("p", pct.toFixed(2) + "% used"));
+          if (primary && primary.resetsAt)
+            children.push(tag("p", "Resets " + formatDeskTime(primary.resetsAt), "meta"));
+          if (service.capped || refusal) children.push(tag("p", service.action, "muted"));
+          else children.push(tag("p", service.action));
+        }
       }
       box.replaceChildren(...children);
       return;
