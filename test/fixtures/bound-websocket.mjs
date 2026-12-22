@@ -13,6 +13,7 @@ export function installBoundWebSocket(server, snapshot) {
       const header = body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, body.length >> 8, body.length & 255]);
       socket.write(Buffer.concat([header, body]));
     };
+    captured.onConnected?.({ send, close: () => socket.destroy() });
     socket.on('data', (data) => {
       buffer = Buffer.concat([buffer, data]);
       while (buffer.length >= 6) {
@@ -29,18 +30,28 @@ export function installBoundWebSocket(server, snapshot) {
         if (opcode === 8) { socket.end(Buffer.from([0x88, 0])); return; }
         if (opcode !== 1) continue;
         const frame = JSON.parse(payload.toString());
+        if (frame._tag === 'Ping') { send({ _tag: 'Pong' }); continue; }
+        if (frame._tag === 'Ack') { captured.onAck?.(frame.requestId); continue; }
         if (frame._tag !== 'Request') continue;
         if (captured.onRequest) {
           const value = captured.onRequest(frame.tag, frame.payload);
           send({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value } });
           continue;
         }
+        const config = { environment: captured.environment, settings: captured.settings, ...captured.config };
         if (frame.tag === 'server.getConfig') {
           captured.onConfig?.();
-          const respond = () => send({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { environment: captured.environment, settings: captured.settings, ...captured.config } } });
+          const respond = () => send({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: config } });
           if (captured.gate) captured.gate.then(respond); else respond();
         }
-        if (frame.tag === 'orchestration.subscribeShell') send({ _tag: 'Chunk', requestId: frame.id, values: [{ kind: 'snapshot', snapshot: captured.shell }] });
+        if (frame.tag === 'subscribeServerConfig') {
+          captured.onSubscribeConfig?.();
+          send({ _tag: 'Chunk', requestId: frame.id, values: [{ version: 1, type: 'snapshot', config }] });
+        }
+        if (frame.tag === 'orchestration.subscribeShell') {
+          captured.onShell?.();
+          send({ _tag: 'Chunk', requestId: frame.id, values: [{ kind: 'snapshot', snapshot: captured.shell }] });
+        }
       }
     });
     socket.on('error', () => {});

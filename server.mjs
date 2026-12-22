@@ -36,6 +36,8 @@ import { queryDecisions } from "./lib/decision-ledger.mjs";
 import { summarizeDecisionLedger } from "./lib/decision-learn.mjs";
 import { createBootstrapTiming } from "./lib/bootstrap-timing.mjs";
 import { bootstrapFailureDiagnostic, bootstrapStageError } from "./lib/bootstrap-failure.mjs";
+import { createWarmBootstrap, loadWarmBootstrapBearer } from "./lib/warm-bootstrap.mjs";
+import { createSubscriptionAlerts } from "./lib/subscription-alerts.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -49,6 +51,16 @@ const origins = new Set([local, ...deskOrigins]);
 const playStatus = createPlayStatus(process.env.DESK_PLAY_URL, origins);
 const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
+const warmBootstrapBearer = loadWarmBootstrapBearer();
+const warmBootstrapAlerts = warmBootstrapBearer ? await createSubscriptionAlerts({
+  env: process.env, service: "desk-bootstrap", bearerToken: warmBootstrapBearer,
+}) : null;
+const warmBootstrap = warmBootstrapBearer ? createWarmBootstrap({
+  t3, bearerToken: warmBootstrapBearer,
+  onStartup: warmBootstrapAlerts?.startup,
+  onVerifiedSnapshot: warmBootstrapAlerts?.verifiedSnapshot,
+  onDisconnect: warmBootstrapAlerts?.disconnected,
+}) : null;
 const recall = new URL(process.env.RECALL_URL || "http://127.0.0.1:7433");
 // Lane identity is projected server-side; the browser never sees T3 settings.
 const dir =
@@ -403,6 +415,17 @@ async function api(req, res, route) {
     return json(res, { paired: false });
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   requireDeskOwner(session);
+  let bootstrapEnvironment, warmOwnerBound = false;
+  if (route === "bootstrap" && req.method === "GET" && warmBootstrap) {
+    bootstrapEnvironment = await descriptor();
+    if (warmBootstrap.available(bootstrapEnvironment.environmentId)) {
+      requireDeskOwner(await deskSession(sessionHeaders));
+      const ownerAfter = await descriptor();
+      if (ownerAfter.environmentId !== bootstrapEnvironment.environmentId)
+        fail(503, "T3 environment changed during owner verification. Retry.");
+      bootstrapEnvironment = ownerAfter; warmOwnerBound = true;
+    }
+  }
   if (projectReportsRead) {
     if ((await descriptor()).environmentId !== readEnvironment)
       fail(503, "T3 environment changed before the report read. Retry.");
@@ -501,7 +524,7 @@ async function api(req, res, route) {
     const poolradPercent = (hostOnly || route === "bootstrap")
       ? readPoolradPercent(process.env.DESK_POOLRAD_REPO)
       : null;
-    let environment, shell, entries;
+    let environment, shell, entries, warmLease;
     if (route === "status") {
       // Status carries no lane identity, so it keeps the plain environment-scoped read.
       environment = await descriptor();
@@ -515,30 +538,45 @@ async function api(req, res, route) {
         fail(503, "T3 environment changed during the project read. Retry.");
     } else {
       Object.assign(desk, playStatus.current());
-      // The descriptor is read first and last, and the identity socket must report the same
-      // environment before any shell is read from it.
+      // A warm candidate is owner/environment bracketed: same-environment advances refresh,
+      // uncertainty falls cold, while environment mismatch or post-projection expiry fails closed.
       let bound;
       const bootstrapIdentityStartedAt = performance.now();
-      try {
-        const descriptorBeforeStartedAt = performance.now();
-        let before;
-        try { before = await descriptor(); }
-        catch { throw bootstrapStageError("descriptor-before", "T3 environment is unavailable."); }
-        if (bootstrapTimingSample) bootstrapTimingSample.descriptorBeforeMs = performance.now() - descriptorBeforeStartedAt;
+      const readCold = async expectedEnvironmentId => {
         const snapshotTiming = bootstrapTimingSample ? {} : undefined;
-        bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, before.environmentId,
-          snapshotTiming, INITIAL_DESK_SHELL_READ_TIMEOUT_MS);
+        const value = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS,
+          expectedEnvironmentId, snapshotTiming, INITIAL_DESK_SHELL_READ_TIMEOUT_MS);
         if (bootstrapTimingSample && snapshotTiming) {
           if (snapshotTiming.totalMs !== undefined) bootstrapTimingSample.readBoundSnapshotTotalMs = snapshotTiming.totalMs;
           if (snapshotTiming.firstShellChunkMs !== undefined) bootstrapTimingSample.firstShellChunkMs = snapshotTiming.firstShellChunkMs;
         }
-        let after;
-        try { after = await descriptor(); }
-        catch { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); }
-        if (before.environmentId !== bound.environment.environmentId)
-          throw bootstrapStageError("validate", "T3 environment changed during the project read.", { environmentChanged: true });
-        if (after.environmentId !== bound.environment.environmentId)
+        return value;
+      };
+      try {
+        const descriptorBeforeStartedAt = performance.now();
+        let before = bootstrapEnvironment ?? await descriptor().catch(() => { throw bootstrapStageError("descriptor-before", "T3 environment is unavailable."); });
+        if (bootstrapTimingSample) bootstrapTimingSample.descriptorBeforeMs = performance.now() - descriptorBeforeStartedAt;
+        warmLease = warmOwnerBound ? warmBootstrap.read(before.environmentId) : null;
+        bound = warmLease?.bound ?? await readCold(before.environmentId);
+        let after = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
+        if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
           throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
+        desk.poolradPercent = await poolradPercent;
+        if (warmLease) {
+          const finalEnvironment = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
+          if (finalEnvironment.environmentId !== bound.environment.environmentId)
+            throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
+          if (!warmBootstrap.isCurrent(warmLease)) {
+            const refreshed = warmBootstrap.read(finalEnvironment.environmentId);
+            if (refreshed) { bound = refreshed.bound; warmLease = refreshed; }
+            else {
+              bound = await readCold(finalEnvironment.environmentId); warmLease = null;
+              const coldAfter = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
+              if (coldAfter.environmentId !== bound.environment.environmentId)
+                throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
+            }
+          }
+        }
       } catch (error) {
         console.error(bootstrapFailureDiagnostic(error, performance.now() - bootstrapIdentityStartedAt));
         fail(503, error?.environmentChanged ? "T3 environment changed during the project read. Retry." : "T3 environment and project identity cannot be verified.");
@@ -546,7 +584,6 @@ async function api(req, res, route) {
       ({ environment, shell, entries } = bound);
       if (observeEnvironment(observation, environment.environmentId) === null)
         fail(503, "T3 environment changed during bootstrap.");
-      desk.poolradPercent = await poolradPercent;
       if (bootstrapTimingSample) bootstrapTimingSample.localProcessingStartedAt = performance.now();
     }
     if (playRuntime && environment.environmentId === playEnvironment) desk.browserPlay = true;
@@ -594,6 +631,8 @@ async function api(req, res, route) {
     };
     if (bootstrapTimingSample) bootstrapTimingSample.localProcessingMs = performance.now() - bootstrapTimingSample.localProcessingStartedAt;
     const bootstrapPayload = JSON.stringify(bootstrapBody);
+    if (warmLease && !warmBootstrap.isCurrent(warmLease))
+      fail(503, "T3 environment and project identity cannot be verified.");
     if (bootstrapTimingSample) bootstrapTimingSample.serializedBytes = Buffer.byteLength(bootstrapPayload);
     if (bootstrapTimingSample) {
       res.once("finish", () => {
@@ -1058,10 +1097,13 @@ server.on("upgrade", (req, socket, head) => {
 });
 server.on("close", () => {
   antigravityLifetime.abort();
+  warmBootstrap?.stop();
+  warmBootstrapAlerts?.stop();
   tmpConsumers.stop();
   playSaveStore?.close();
 });
 server.listen(port, "127.0.0.1", () => {
+  warmBootstrap?.start();
   void playStatus.refresh();
   tmpConsumers.start();
   bootstrapTiming.scheduleCheckpoint();
