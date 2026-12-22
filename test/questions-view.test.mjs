@@ -3629,6 +3629,45 @@ test("Inbox keeps a missing intended recipient through rerenders and restores it
   assert.equal(findControl(reply, "Send").disabled, false);
 });
 
+test("Inbox keeps an explicitly cleared replacement recipient empty across rerenders", async (t) => {
+  const threads = [
+    inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha" }),
+    inboxThread("beta", "Beta thread", { minutes: 2, updatedMinutes: 2, text: "beta" }),
+    inboxThread("gamma", "Gamma thread", { minutes: 3, updatedMinutes: 3, text: "gamma" }),
+  ];
+  const view = await mountInbox(t, threads);
+  let reply = openInboxReply(inboxRows(view)[0]);
+  const answer = reply.querySelector("textarea");
+  reply.querySelector("select").value = "beta";
+  reply.querySelector("select").emit("change");
+  answer.value = "kept reply";
+  answer.emit("input");
+
+  threads.splice(threads.findIndex((thread) => thread.id === "beta"), 1);
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  reply = inboxReply(inboxRows(view).find((candidate) => /Alpha thread/.test(view.text(candidate))));
+  const select = reply.querySelector("select");
+  select.value = "gamma";
+  select.emit("change");
+  select.value = "";
+  select.emit("change");
+
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  reply = inboxReply(inboxRows(view).find((candidate) => /Alpha thread/.test(view.text(candidate))));
+  assert.equal(reply.querySelector("select").value, "");
+  assert.equal(reply.querySelector("select").querySelector("option").disabled, true);
+  assert.equal(reply.querySelector("textarea").value, "kept reply");
+  assert.equal(findControl(reply, "Send").disabled, true);
+  await findControl(reply, "Send").onclick();
+  assert.deepEqual(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+});
+
 test("Inbox keeps an explicit replacement recipient when the missing thread returns", async (t) => {
   const threads = [
     inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha" }),

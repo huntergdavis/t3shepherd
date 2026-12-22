@@ -1111,12 +1111,13 @@ function compose(thread, draft) {
   }
   if (thread) select.value = thread;
   const initialRecipient = select.value;
-  let intendedRecipient = draft?.recipient || initialRecipient;
+  let intendedRecipient = draft?.recipient ?? initialRecipient;
   if (intendedRecipient && state.threads.some((t) => t.id === intendedRecipient)) {
     select.value = intendedRecipient;
-  } else if (draft?.recipient) {
+  } else if (draft?.recipient !== undefined) {
     const placeholder = tag("option", "Choose recipient");
     placeholder.value = "";
+    placeholder.disabled = true;
     select.insertBefore(placeholder, select.children[0] || null);
     select.value = "";
   }
