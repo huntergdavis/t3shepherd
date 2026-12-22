@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { boundedRetryJitter } from "./lib/retry-jitter.mjs";
 import { createWakeTriage } from "./lib/decisions/wake-triage.mjs";
 import { t3SocketFailureKind } from "./lib/t3-socket.mjs";
 import { candidateStore } from "./completion-candidates.mjs";
@@ -1384,7 +1385,10 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
 }
 
 
-export async function followCompletionShell({ wake, subscribe, signal, log = console.error }) {
+export const completionInitialSnapshotTimeoutMs = 120_000;
+
+export async function followCompletionShell({ wake, subscribe, signal, log = console.error,
+  random = Math.random, sleep = delay }) {
   let backoff = 1000;
   while (!signal.aborted) {
     const stream = new AbortController();
@@ -1431,9 +1435,9 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
       wake.reset();
     }
     if (signal.aborted) break;
-    const wait = backoff;
+    const wait = boundedRetryJitter(backoff, random);
     backoff = Math.min(backoff * 2, 30_000);
-    await delay(wait, undefined, { signal }).catch(() => {});
+    await sleep(wait, undefined, { signal }).catch(() => {});
   }
   wake.stop();
   await wake.idle();
