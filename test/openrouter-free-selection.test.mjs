@@ -9,9 +9,12 @@ const NEXT_MIDNIGHT = Date.UTC(2026, 11, 23);
 function service(overrides = {}) {
   return {
     service: "openrouter-free",
+    state: "reported",
     eligible: true,
     capped: false,
     stale: false,
+    used: 0,
+    limit: 10,
     remaining: 10,
     observedAt: iso(NOW - 60_000),
     primary: { resetsAt: iso(NEXT_MIDNIGHT) },
@@ -24,121 +27,90 @@ const ROSTER = [
   "openrouter/qwen/qwen3-coder:free",
 ];
 
-test("selects first available qualified model", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service(),
-    roster: ROSTER,
-    cooldowns: {},
-    history: [],
-  });
-  assert.equal(result.selected, ROSTER[0]);
-  assert.equal(result.reason, "selected");
+test("selects first available", () => {
+  const r = selectOpenRouterFree({ service: service(), roster: ROSTER, cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, ROSTER[0]);
+  assert.equal(r.reason, "selected");
+  assert.equal(r.remaining, 10);
+  assert.equal(r.warn, false);
 });
 
-test("skips cooldown-active model and picks next", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service(),
-    roster: ROSTER,
-    cooldowns: { [ROSTER[0]]: NOW + 1000 },
-    history: [],
-  });
-  assert.equal(result.selected, ROSTER[1]);
-  assert.deepEqual(result.cooldownSkipped, [ROSTER[0]]);
+test("skips cooldown", () => {
+  const r = selectOpenRouterFree({ service: service(), roster: ROSTER, cooldowns: { [ROSTER[0]]: NOW + 1 }, history: [], now: NOW });
+  assert.equal(r.model, ROSTER[1]);
 });
 
-test("cooldown expiry makes model available", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service(),
-    roster: ROSTER,
-    cooldowns: { [ROSTER[0]]: NOW - 1 },
-    history: [],
-  });
-  assert.equal(result.selected, ROSTER[0]);
+test("cooldown expiry", () => {
+  const r = selectOpenRouterFree({ service: service(), roster: ROSTER, cooldowns: { [ROSTER[0]]: NOW - 1 }, history: [], now: NOW });
+  assert.equal(r.model, ROSTER[0]);
 });
 
-test("bad IDs filtered, never invent", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service(),
-    roster: ["paid/model:paid", "openrouter/x/y", ROSTER[1]],
-    history: [],
-  });
-  assert.equal(result.selected, ROSTER[1]);
+test("bad IDs rejected", () => {
+  const r = selectOpenRouterFree({ service: service(), roster: ["openrouter/x/y", "openrouter/a/b:free\n", ROSTER[1]], cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, ROSTER[1]);
 });
 
-test("no selection when service invalid", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service({ eligible: false }),
-    roster: ROSTER,
-    history: [],
-  });
-  assert.equal(result.selected, null);
-  assert.equal(result.reason, "no-eligible-service");
+test("invalid service remaining null", () => {
+  const r = selectOpenRouterFree({ service: service({ eligible: false, remaining: 999 }), roster: ROSTER, cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, null);
+  assert.equal(r.reason, "invalid-service");
+  assert.equal(r.remaining, null);
 });
 
-test("no selection when roster exhausted by cooldowns", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service(),
-    roster: ROSTER,
-    cooldowns: { [ROSTER[0]]: NOW + 1, [ROSTER[1]]: NOW + 1 },
-    history: [],
-  });
-  assert.equal(result.selected, null);
-  assert.equal(result.reason, "roster-exhausted");
+test("roster exhausted", () => {
+  const r = selectOpenRouterFree({ service: service(), roster: ROSTER, cooldowns: { [ROSTER[0]]: NOW + 1, [ROSTER[1]]: NOW + 1 }, history: [], now: NOW });
+  assert.equal(r.model, null);
+  assert.equal(r.reason, "roster-exhausted");
 });
 
-test("one remaining with unknown history no warn", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service({ remaining: 1 }),
-    roster: ROSTER,
-    history: [],
-  });
-  assert.equal(result.selected, ROSTER[0]);
-  assert.equal(result.warn, false);
-  assert.equal(result.forecast.unknown, true);
+test("one remaining unknown no warn", () => {
+  const r = selectOpenRouterFree({ service: service({ remaining: 1, limit: 10, used: 9 }), roster: ROSTER, cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, ROSTER[0]);
+  assert.equal(r.warn, false);
+  assert.equal(r.forecast.unknown, true);
 });
 
-test("warns when estimate exceeds remaining", () => {
+test("warn when estimate exceeds remaining", () => {
   const history = [
     { model: ROSTER[0], requests: 5, success: true },
     { model: ROSTER[0], requests: 6, success: true },
   ];
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service({ remaining: 1 }),
-    roster: ROSTER,
-    history,
-  });
-  assert.equal(result.selected, ROSTER[0]);
-  assert.equal(result.warn, true);
-  assert.ok(result.warning.includes("exceeds"));
+  const r = selectOpenRouterFree({ service: service({ remaining: 1, limit: 10, used: 9 }), roster: ROSTER, cooldowns: {}, history, now: NOW });
+  assert.equal(r.warn, true);
 });
 
-test("p90 nearest rank estimate", () => {
+test("p90 nearest rank", () => {
   const history = [1,2,3,4,5,6,7,8,9,10].map(n => ({ model: ROSTER[0], requests: n, success: true }));
-  // p90 nearest rank: ceil(0.9*10)=9 -> 9th sorted = 9
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service({ remaining: 100 }),
-    roster: [ROSTER[0]],
-    history,
-  });
-  assert.equal(result.estimatedRequestsPerRun, 9);
+  const r = selectOpenRouterFree({ service: service(), roster: [ROSTER[0]], cooldowns: {}, history, now: NOW });
+  assert.equal(r.forecast.estimatedRequestsPerRun, 9);
 });
 
-test("active account refusal blocks", () => {
-  const result = selectOpenRouterFree({
-    now: NOW,
-    pacingService: service({ quotaRefusal: { resetsAt: iso(NOW + 1000) } }),
-    roster: ROSTER,
-    history: [],
-  });
-  assert.equal(result.selected, null);
-  assert.equal(result.reason, "no-eligible-service");
+test("account refusal blocks", () => {
+  const r = selectOpenRouterFree({ service: service({ quotaRefusal: { resetsAt: iso(NOW + 1000) } }), roster: ROSTER, cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, null);
+  assert.equal(r.reason, "invalid-service");
+});
+
+test("latest 50 only", () => {
+  const history = Array.from({ length: 60 }, (_, i) => ({ model: ROSTER[0], requests: i === 59 ? 100 : 1, success: true }));
+  const r = selectOpenRouterFree({ service: service(), roster: [ROSTER[0]], cooldowns: {}, history, now: NOW });
+  // latest 50 includes the 100, so p90 should be 100? With 50 samples all 1 except one 100 => p90 index 45 => 1
+  assert.equal(r.forecast.samples, 50);
+});
+
+test("negative bad history ignored", () => {
+  const history = [
+    { model: ROSTER[0], requests: -1, success: true },
+    { model: ROSTER[0], requests: 1.5, success: true },
+    { model: ROSTER[0], requests: 2, success: "yes" },
+    { model: ROSTER[0], requests: 3, success: true },
+  ];
+  const r = selectOpenRouterFree({ service: service(), roster: [ROSTER[0]], cooldowns: {}, history, now: NOW });
+  assert.equal(r.forecast.samples, 1);
+  assert.equal(r.forecast.estimatedRequestsPerRun, 3);
+});
+
+test("bad slug rejected", () => {
+  const r = selectOpenRouterFree({ service: service(), roster: ["openrouter/a/b:free?x=1", "openrouter/a/b:free"], cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, "openrouter/a/b:free");
 });
