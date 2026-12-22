@@ -58,6 +58,30 @@ function project(instances, threads) {
   return entries;
 }
 
+export function validateBoundSnapshot(config, shell, expectedEnvironmentId) {
+  const environment = config?.environment;
+  const settings = config?.settings;
+  const environmentId = typeof environment?.environmentId === "string" ? environment.environmentId.trim() : "";
+  if (!environmentId || (expectedEnvironmentId !== undefined && environmentId !== expectedEnvironmentId) ||
+      !settings || typeof settings !== "object" || Array.isArray(settings) ||
+      !shell || typeof shell !== "object" || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
+    throw bootstrapStageError("validate", "T3 identity cannot be verified.",
+      expectedEnvironmentId !== undefined && environmentId && environmentId !== expectedEnvironmentId
+        ? { environmentChanged: true } : undefined);
+  const instances = Object.hasOwn(settings, "providerInstances") ? settings.providerInstances : {};
+  if (!instances || typeof instances !== "object" || Array.isArray(instances))
+    throw bootstrapStageError("validate", "T3 identity cannot be verified.");
+  const threads = shell.threads.map((thread) => {
+    const id = providerSlug(thread?.providerInstanceId);
+    if (!id) throw bootstrapStageError("validate", "T3 provider identity cannot be verified.");
+    return { ...thread, providerInstanceId: id };
+  });
+  let entries;
+  try { entries = project(instances, threads); }
+  catch { throw bootstrapStageError("validate", "T3 provider identity cannot be verified."); }
+  return { environment: { ...environment, environmentId }, shell: { ...shell, threads }, entries };
+}
+
 // The shell and config must be served by the same T3 WebSocket. Independent
 // HTTP requests, even bracketed by descriptors, cannot exclude an A-B-A swap.
 export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEnvironmentId, timing, shellTimeoutMs = timeoutMs) {
@@ -142,25 +166,7 @@ export async function readBoundSnapshot(t3, cookie, timeoutMs = 6000, expectedEn
             }
           }
         }
-        if (config && shell) {
-          const environment = config.environment;
-          const settings = config.settings;
-          const environmentId = typeof environment?.environmentId === "string" ? environment.environmentId.trim() : "";
-          if (!environmentId || !settings || typeof settings !== "object" || Array.isArray(settings) || !Array.isArray(shell.threads) || !Array.isArray(shell.projects))
-            throw bootstrapStageError("validate", "T3 identity cannot be verified.");
-          const instances = Object.hasOwn(settings, "providerInstances") ? settings.providerInstances : {};
-          if (!instances || typeof instances !== "object" || Array.isArray(instances))
-            throw bootstrapStageError("validate", "T3 identity cannot be verified.");
-          const threads = shell.threads.map((thread) => {
-            const id = providerSlug(thread?.providerInstanceId);
-            if (!id) throw bootstrapStageError("validate", "T3 provider identity cannot be verified.");
-            return { ...thread, providerInstanceId: id };
-          });
-          let entries;
-          try { entries = project(instances, threads); }
-          catch { throw bootstrapStageError("validate", "T3 provider identity cannot be verified."); }
-          finish(null, { environment: { ...environment, environmentId }, shell: { ...shell, threads }, entries });
-        }
+        if (config && shell) finish(null, validateBoundSnapshot(config, shell, expectedEnvironmentId));
       } catch (error) {
         finish(error?.bootstrapStage ? error : bootstrapStageError("validate", "T3 identity cannot be verified."));
       }

@@ -11,10 +11,14 @@ import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 // Confirms the live wiring: server.mjs bootstrap route -> createBootstrapTiming
 // -> record on response finish. A local request drives the real route.
 test("bootstrap route records aggregate timing on response finish (no identifiers)", async () => {
+  let descriptorReads = 0;
   const upstream = http.createServer((req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/auth/session") return res.end(JSON.stringify({ authenticated: true, permissions: ["access:write"] }));
-    if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: "env-bootstrap-timing" }));
+    if (req.url === "/.well-known/t3/environment") {
+      descriptorReads++;
+      return res.end(JSON.stringify({ environmentId: "env-bootstrap-timing" }));
+    }
     if (req.url === "/api/auth/websocket-ticket/rpc") return res.end(JSON.stringify({ ticket: "fixture" }));
     res.end("{}");
   });
@@ -51,6 +55,7 @@ test("bootstrap route records aggregate timing on response finish (no identifier
       assert.equal(res.status, 200);
       await res.json();
     }
+    assert.equal(descriptorReads, 6, "the off/cold path keeps its two descriptor reads per request");
     // record() runs on response "finish"; wait for the async log to land on stderr.
     for (let n = 0; n < 50 && !stderr.includes("[bootstrap-timing]"); n++) {
       await new Promise((resolve) => setTimeout(resolve, 40));
