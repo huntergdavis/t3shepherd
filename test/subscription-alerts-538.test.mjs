@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startApprovalShellWatcher } from "../lib/approval-shell-watcher.mjs";
 import { sendThreadMessage } from "../lib/provider-alarm.mjs";
-import { createSubscriptionAlerts } from "../lib/subscription-alerts.mjs";
+import { createSubscriptionAlerts, maximumTimerDelayMs } from "../lib/subscription-alerts.mjs";
 import { followCompletionShell } from "../completion-shell-wake.mjs";
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -16,28 +16,33 @@ function token(exp, marker = "fixture-secret") {
 }
 
 function clock(start) {
-  let current = start, next = 1;
-  const timers = new Map();
+  let wall = start, monotonic = 0, next = 1;
+  const timers = new Map(), delays = [];
   return {
-    now: () => current,
+    delays,
+    now: () => wall,
+    shiftWall(ms) { wall += ms; },
     schedule(fn, delay) {
+      delays.push(delay);
       const id = next++;
-      timers.set(id, { at: current + Math.max(0, delay), fn });
+      timers.set(id, { at: monotonic + Math.max(0, delay), fn });
       return id;
     },
     cancel(id) { timers.delete(id); },
     async advance(ms, monitor) {
-      const target = current + ms;
+      const target = monotonic + ms;
       while (true) {
         await monitor.idle();
         const due = [...timers.entries()].filter(([, timer]) => timer.at <= target)
           .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
         if (!due) break;
         timers.delete(due[0]);
-        current = due[1].at;
+        wall += due[1].at - monotonic;
+        monotonic = due[1].at;
         due[1].fn();
       }
-      current = target;
+      wall += target - monotonic;
+      monotonic = target;
       await monitor.idle();
     },
   };
@@ -142,6 +147,70 @@ test("#538 bearer expiry warns from exp only, once per renewal including startup
   const serialized = readFileSync(f.path, "utf8");
   assert.doesNotMatch(serialized, /first-private-claim|changed-non-exp-claim|second-private-claim|fixture-signature/);
   assert.doesNotMatch(messages.join("\n"), /first-private-claim|changed-non-exp-claim|second-private-claim|fixture-signature/);
+});
+
+test("#538 a real 30-day bearer uses Node-safe timer chunks and warns once at the strict threshold", async t => {
+  const f = fixture(t, "long-expiry"), time = clock(5_000_000), messages = [];
+  const exp = Math.floor(time.now() / 1000) + 30 * 86400;
+  const warningAt = exp * 1000 - policy.expiryWarningMs;
+  const monitor = await createSubscriptionAlerts({
+    env: f.env, service: "completion-wake", bearerToken: token(exp),
+    now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
+    send: async input => { messages.push(input.message); return true; }, log() {},
+  });
+  await monitor.startup();
+  await monitor.verifiedSnapshot();
+  time.shiftWall(-2 * 60 * 60_000);
+  await time.advance(maximumTimerDelayMs, monitor);
+  assert.equal(messages.length, 0);
+  assert.ok(time.delays.every(delay => Number.isSafeInteger(delay) && delay >= 0 && delay <= maximumTimerDelayMs));
+
+  const untilThreshold = warningAt - time.now();
+  assert.ok(untilThreshold > 0);
+  await time.advance(untilThreshold, monitor);
+  assert.equal(messages.length, 0, "exactly five days remaining does not warn");
+  await time.advance(1, monitor);
+  assert.equal(messages.length, 1);
+  await time.advance(10 * 86400_000, monitor);
+  assert.equal(messages.length, 1, "one renewal produces one warning");
+  monitor.stop();
+});
+
+test("#538 optional config and state failures are sanitized and never block core startup or alert delivery", async t => {
+  const f = fixture(t, "state-failure"), time = clock(6_000_000), logs = [], messages = [];
+  const invalid = await createSubscriptionAlerts({
+    env: { T3_SUBSCRIPTION_ALERT_STATE: f.path }, service: "approval-activity", bearerToken: token(1),
+    log: line => logs.push(line),
+  });
+  assert.equal(invalid, null);
+
+  const unreadable = await createSubscriptionAlerts({
+    env: f.env, service: "approval-activity", bearerToken: token(1),
+    loadState: async () => { throw new Error("private-state-error"); },
+    log: line => logs.push(line),
+  });
+  assert.equal(unreadable, null);
+
+  const monitor = await createSubscriptionAlerts({
+    env: f.env, service: "approval-activity",
+    bearerToken: token(Math.floor(time.now() / 1000) + 4 * 86400, "private-claim"),
+    now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
+    saveState: async () => { throw new Error("private-write-error"); },
+    send: async input => { messages.push(input.message); return true; },
+    log: line => logs.push(line),
+  });
+  await monitor.startup();
+  await time.advance(0, monitor);
+  assert.equal(messages.length, 1, "a failed state write does not discard an already-safe alert");
+  await time.advance(60_000, monitor);
+  assert.equal(messages.length, 1);
+  assert.deepEqual(new Set(logs), new Set([
+    "Subscription alerts disabled: invalid configuration.",
+    "Subscription alerts disabled: state unavailable.",
+    "Subscription alert state write unavailable.",
+  ]));
+  assert.doesNotMatch(logs.join("\n") + messages.join("\n"), /private-state-error|private-write-error|private-claim/);
+  monitor.stop();
 });
 
 test("#538 independent CLI delivery keeps the message on stdin and carries cancellation", async () => {

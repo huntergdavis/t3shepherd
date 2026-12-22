@@ -87,7 +87,7 @@ test("Approvals checker delivers each eligible pending card to the exact lane an
   assert.deepEqual([...new Set(reads)].sort(), ["approver", "coordinator", "worker"]);
   assert.deepEqual(budgets.slice(0, 2), [
     ["orchestration.getThreadProjection", 4000, undefined],
-    ["orchestration.subscribeShell", 30_000, 4000],
+    ["orchestration.subscribeShell", 120_000, 4000],
   ]);
   assert.ok(sends.every(message => message.type === "message.dispatch" && message.threadId === "approver"
     && message.decision === undefined && message.dispatchMode.type === "queue_after_active"));
@@ -107,7 +107,8 @@ test("Approvals checker delivers each eligible pending card to the exact lane an
   ]);
 });
 
-function watcherSocketFixture(t, ticketResponse = () => Response.json({ ticket: "private-fixture-ticket" })) {
+function watcherSocketFixture(t, ticketResponse = () => Response.json({ ticket: "private-fixture-ticket" }),
+  random = () => 1) {
   const { db, options, sends, reads, state } = fixture(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   t.mock.method(globalThis, "fetch", ticketResponse);
@@ -131,6 +132,7 @@ function watcherSocketFixture(t, ticketResponse = () => Response.json({ ticket: 
     const { stop } = startApprovalShellWatcher({
       poller,
       log: line => logs.push(line),
+      random,
       subscribe: (onShellItems, signal) => t3SocketRequests(new URL("http://fixture.invalid"), null,
         environmentId, [{ tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems }],
         { bearerToken: "private-fixture-bearer", timeoutMs: initialSnapshotTimeoutMs, signal }),
@@ -157,12 +159,12 @@ const threadUpdate = (thread, sequence) => ({
   _tag: "Chunk", requestId: "1", values: [{ kind: "thread.updated", location: "active", sequence, thread }],
 });
 
-test("watcher accepts a 9.2-second snapshot and delivers a new eligible update on the same subscription", async t => {
+test("watcher accepts a 34.7-second snapshot and delivers a new eligible update on the same subscription", async t => {
   const { start, openSocket, sockets, sends, reads, state } = watcherSocketFixture(t);
   state.workerIds = ["request"];
   start();
   const socket = await openSocket();
-  t.mock.timers.tick(9200);
+  t.mock.timers.tick(34_700);
   assert.notEqual(socket.closed, true);
   socket.deliver(shellFrame({ ...threads[1], pendingRuntimeRequest: null }));
   assert.equal(socket.sent.at(-1)._tag, "Ack");
@@ -260,8 +262,8 @@ for (const hadSnapshot of [false, true]) {
   });
 }
 
-test("repeated snapshot-required gaps back off to 30 seconds and an accepted snapshot resets recovery", async t => {
-  const { start, openSocket, sockets } = watcherSocketFixture(t);
+test("repeated snapshot-required gaps use bounded jitter and an accepted snapshot resets recovery", async t => {
+  const { start, openSocket, sockets } = watcherSocketFixture(t, undefined, () => 0);
   const gap = { _tag: "Chunk", requestId: "1", values: [{ kind: "snapshot-required" }] };
   start();
   let socket = await openSocket();
@@ -280,10 +282,10 @@ test("repeated snapshot-required gaps back off to 30 seconds and an accepted sna
     assert.equal(sockets.length, count + 1);
   }
 
-  for (const delay of [0, 1000, 2000, 4000, 8000, 16_000, 30_000, 30_000]) await reconnectAfter(delay);
+  for (const delay of [0, 750, 1500, 3000, 6000, 12_000, 22_500, 22_500]) await reconnectAfter(delay);
   socket.deliver(shellFrame());
   await reconnectAfter(0);
-  await reconnectAfter(1000);
+  await reconnectAfter(750);
 });
 
 for (const kind of ["thread.updated", "thread.removed"]) {
@@ -307,11 +309,11 @@ for (const kind of ["thread.updated", "thread.removed"]) {
   });
 }
 
-test("watcher logs a typed timeout for a snapshot beyond 30 seconds without claiming or sending", async t => {
+test("watcher logs a typed timeout when the initial snapshot never arrives within 120 seconds", async t => {
   const { db, logs, openSocket, start } = watcherSocketFixture(t);
   start();
   const socket = await openSocket();
-  t.mock.timers.tick(29_999);
+  t.mock.timers.tick(119_999);
   assert.notEqual(socket.closed, true);
   t.mock.timers.tick(2);
   socket.deliver(shellFrame());
@@ -327,10 +329,10 @@ test("the handoff socket allows a slow shell but closes after four further secon
   const read = exchange(environmentId, [
     { tag: "orchestration.subscribeShell", payload: {}, snapshot: true },
     { tag: "orchestration.getThreadProjection", payload: { threadId: "worker" } },
-  ], 30_000, 4000);
+  ], 120_000, 4000);
   const timedOut = assert.rejects(read, { kind: "timeout" });
   const socket = await openSocket();
-  t.mock.timers.tick(9200);
+  t.mock.timers.tick(34_700);
   socket.deliver(shellFrame());
   assert.equal(socket.sent.at(-1).tag, "orchestration.getThreadProjection");
   t.mock.timers.tick(3999);

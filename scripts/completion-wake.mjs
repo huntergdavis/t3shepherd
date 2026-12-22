@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
+import { completionInitialSnapshotTimeoutMs, createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { mergeReadiness } from "../lib/merge-readiness.mjs";
 import { localEventReaders, validateEventSources } from "../completion-events.mjs";
@@ -72,7 +72,7 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
       console.error("Completion wake starting for " + new Set(projectIds).size + " allowed projects on loopback.");
       await followCompletionShell({ wake, signal: stop.signal, subscribe: (onShellItems, signal) =>
         send(environment, [{ tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems }],
-          signal, 30_000),
+          signal, completionInitialSnapshotTimeoutMs),
         onStartup: alerts?.startup,
         onVerifiedSnapshot: alerts?.verifiedSnapshot,
         onDisconnect: alerts?.disconnected,

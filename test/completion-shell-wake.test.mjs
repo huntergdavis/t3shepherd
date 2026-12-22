@@ -8,7 +8,7 @@ import test from "node:test";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 import { eventText, exactHeadChecks, finishedBuilds, journalBuilds, localEventReaders, validateEventSources } from "../completion-events.mjs";
 import { checksGreen } from "../lib/merge-broker.mjs";
-import { createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
+import { completionInitialSnapshotTimeoutMs, createCompletionWake, followCompletionShell } from "../completion-shell-wake.mjs";
 
 const environment = "fixture";
 const project = "project-a";
@@ -431,6 +431,78 @@ test("shell subscriber re-baselines after snapshot-required and only dispatches 
   }
 });
 
+
+test("completion shell accepts an initial snapshot after 30 seconds without an inner cutoff", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "synthetic-ticket" }));
+  const originalSocket = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", originalSocket));
+  const stop = new AbortController(), received = [];
+  let socket;
+  function SlowSnapshotSocket() {
+    socket = {
+      sent: [],
+      close() { socket.closed = true; },
+      send(raw) {
+        const frame = JSON.parse(raw);
+        if (frame._tag === "Ack") return;
+        socket.sent.push(frame);
+        if (frame.tag === "server.getConfig") queueMicrotask(() => socket.onmessage?.({ data: JSON.stringify({
+          _tag: "Exit", requestId: frame.id,
+          exit: { _tag: "Success", value: { environment: { environmentId: environment } } },
+        }) }));
+        if (frame.tag === "orchestration.subscribeShell") setTimeout(() => socket.onmessage?.({ data: JSON.stringify({
+          _tag: "Chunk", requestId: frame.id, values: snapshot([worker("running"), coordinator]),
+        }) }), 34_700);
+      },
+    };
+    queueMicrotask(() => socket.onopen?.());
+    return socket;
+  }
+  Object.defineProperty(globalThis, "WebSocket", { configurable: true, writable: true, value: SlowSnapshotSocket });
+  const pending = t3SocketRequests(new URL("http://127.0.0.1:3773"), undefined, environment,
+    [{ tag: "orchestration.subscribeShell", payload: {}, snapshot: true,
+      onShellItems: items => received.push(...items) }],
+    { bearerToken: "synthetic", signal: stop.signal, timeoutMs: completionInitialSnapshotTimeoutMs });
+  pending.catch(() => {});
+  await settle();
+  assert.equal(completionInitialSnapshotTimeoutMs, 120_000);
+  t.mock.timers.tick(30_001);
+  await settle();
+  assert.equal(received.length, 0);
+  assert.notEqual(socket.closed, true);
+  t.mock.timers.tick(4699);
+  await settle();
+  assert.equal(received[0].kind, "snapshot");
+  t.mock.timers.tick(120_001);
+  await settle();
+  assert.notEqual(socket.closed, true, "a validated stream snapshot clears the initial deadline");
+  stop.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+});
+
+test("completion reconnect backoff uses bounded jitter and resets after a validated snapshot", async () => {
+  const stop = new AbortController(), waits = [];
+  let attempts = 0;
+  const wake = {
+    checkReadbacks: async () => {}, sweep: async () => {}, recheck: async () => {}, ingest: async () => {},
+    report() {}, reset() {}, stop() {}, idle: async () => {},
+  };
+  await followCompletionShell({
+    wake, signal: stop.signal, log() {}, random: () => 0,
+    subscribe(onItems) {
+      attempts++;
+      if (attempts === 2) onItems(snapshot([], 2));
+      throw new Error("synthetic disconnect");
+    },
+    async sleep(ms) {
+      waits.push(ms);
+      if (waits.length === 3) stop.abort();
+    },
+  });
+  assert.equal(attempts, 3);
+  assert.deepEqual(waits, [750, 750, 1500]);
+});
 
 test("one long-lived scoped shell socket triggers one native queue message on a verified send socket", async t => {
   const f = fixture(t);
