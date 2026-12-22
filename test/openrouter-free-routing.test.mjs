@@ -114,3 +114,21 @@ test("regression cooled route chooses fallback and free-roster pacing", () => {
   assert.equal(r.model, "opencode-go/beam-contributor");
   assert.equal(r.pacing.service, "free-roster");
 });
+
+test("regression report-only overrun rejected without history", () => {
+  const svc = orService({ remaining: 1, used: 9, limit: 10 });
+  const r = providerForTier("fast", { defaultModel: "opencode-go/beam-contributor" }, report(svc, "openrouter-free", {
+    warn: true, historyUnknown: false, forecast: { estimatedRequestsPerRun: 5, samples: 1, successRate: 1, unknown: false, exceedsRemaining: true },
+  }), {}, { now: NOW });
+  assert.equal(r.model, "opencode-go/beam-contributor");
+  assert.equal(r.pacing.service, "free-roster");
+});
+
+test("regression malformed history cannot mask overrun", () => {
+  const svc = orService({ remaining: 1, used: 9, limit: 10 });
+  const r = providerForTier("fast", { defaultModel: "opencode-go/beam-contributor" }, report(svc, "openrouter-free", {
+    warn: true, historyUnknown: false, forecast: { estimatedRequestsPerRun: 5, samples: 1, successRate: 1, unknown: false, exceedsRemaining: true },
+  }), {}, { now: NOW, history: [{ model: "openrouter/x/y:free", requests: 1 }] });
+  assert.equal(r.model, "opencode-go/beam-contributor");
+  assert.equal(r.pacing.service, "free-roster");
+});
