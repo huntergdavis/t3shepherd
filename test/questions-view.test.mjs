@@ -3576,6 +3576,90 @@ test("Inbox reply draft and destination survive close, reopen, and list re-rende
   assert.equal(restored.querySelector("textarea").value, "kept reply");
 });
 
+test("Inbox keeps a missing intended recipient through rerenders and restores it when the thread returns", async (t) => {
+  const threads = [
+    inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha" }),
+    inboxThread("beta", "Beta thread", { minutes: 2, updatedMinutes: 2, text: "beta" }),
+  ];
+  const view = await mountInbox(t, threads, {
+    projection: () => ({
+      messages: [{ id: "m1", role: "user", createdAt: "2026-11-19T07:56:28.248Z", text: "quoted body" }],
+    }),
+  });
+  let row = inboxRows(view).find((candidate) => /Alpha thread/.test(view.text(candidate)));
+  let reply = openInboxReply(row);
+  const select = reply.querySelector("select"), answer = reply.querySelector("textarea");
+  select.value = "beta";
+  select.emit("change");
+  answer.value = "kept reply";
+  answer.emit("input");
+
+  threads.splice(threads.findIndex((thread) => thread.id === "beta"), 1);
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  row = inboxRows(view)[0];
+  reply = inboxReply(row);
+  assert.equal(reply.querySelector("select").value, "");
+  assert.equal(reply.querySelector("select").querySelector("option").textContent, "Choose recipient");
+  assert.equal(reply.querySelector("textarea").value, "kept reply");
+  assert.equal(findControl(reply, "Send").disabled, true);
+  await findControl(reply, "Send").onclick();
+  assert.deepEqual(view.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch"), []);
+
+  await findControl(row, "Messages (0)").onclick();
+  await settle();
+  await findControl(row.querySelector("section"), "Quote").onclick();
+  assert.match(reply.querySelector("textarea").value, /kept reply[\s\S]*quoted body/);
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  assert.equal(inboxReply(inboxRows(view)[0]).querySelector("select").value, "", "a repeated detached-form read keeps beta intended");
+
+  threads.push(inboxThread("beta", "Beta thread", { minutes: 2, updatedMinutes: 2, text: "beta" }));
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  reply = inboxReply(inboxRows(view).find((candidate) => /Alpha thread/.test(view.text(candidate))));
+  assert.equal(reply.querySelector("select").value, "beta");
+  assert.match(reply.querySelector("textarea").value, /kept reply[\s\S]*quoted body/);
+  assert.equal(findControl(reply, "Send").disabled, false);
+});
+
+test("Inbox keeps an explicit replacement recipient when the missing thread returns", async (t) => {
+  const threads = [
+    inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha" }),
+    inboxThread("beta", "Beta thread", { minutes: 2, updatedMinutes: 2, text: "beta" }),
+  ];
+  const view = await mountInbox(t, threads);
+  let reply = openInboxReply(inboxRows(view)[0]);
+  reply.querySelector("select").value = "beta";
+  reply.querySelector("select").emit("change");
+  reply.querySelector("textarea").value = "kept reply";
+  reply.querySelector("textarea").emit("input");
+  threads.pop();
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  reply = inboxReply(inboxRows(view)[0]);
+  reply.querySelector("select").value = "alpha";
+  reply.querySelector("select").emit("change");
+  assert.equal(findControl(reply, "Send").disabled, false);
+
+  threads.push(inboxThread("beta", "Beta thread", { minutes: 2, updatedMinutes: 2, text: "beta" }));
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  reply = inboxReply(inboxRows(view).find((candidate) => /Alpha thread/.test(view.text(candidate))));
+  assert.equal(reply.querySelector("select").value, "alpha");
+  assert.equal(reply.querySelector("textarea").value, "kept reply");
+});
+
 test("Inbox renders compact rows ordered by the latest visible message", async (t) => {
   const view = await mountInbox(t, [
     inboxThread("alpha", "Alpha thread", { minutes: 120, updatedMinutes: 1, text: "alpha body", itemCount: 4 }),
@@ -4531,6 +4615,54 @@ test("Inbox reply sends to the editable selected recipient", async (t) => {
   assert.equal(sent[0].payload.threadId, "beta");
   assert.equal(sent[0].payload.text, "same environment");
 });
+
+for (const outcome of ["intervening edit", "changed recipient", "unchanged success"]) test(
+  `Inbox successful send preserves ${outcome === "unchanged success" ? "the clear behavior for" : outcome + " during"} a held dispatch`,
+  async (t) => {
+    const held = Promise.withResolvers(), started = Promise.withResolvers();
+    let hold = false;
+    const beta = { id: "beta", projectId: "project", title: "Beta thread", status: "idle" };
+    const v = await mountShellList(t, "#inbox", undefined, {
+      decisionFixture: decisionIssue(1, "Fixture"), extraThreads: [beta],
+      holdTicket() { if (hold) { hold = false; started.resolve(); return held.promise; } },
+    });
+    const row = inboxRows(v).find((candidate) => /Fixture thread/.test(v.text(candidate)));
+    const reply = openInboxReply(row), select = reply.querySelector("select"), answer = reply.querySelector("textarea");
+    answer.value = "original message";
+    answer.emit("input");
+    hold = true;
+    const sending = findControl(reply, "Send").onclick();
+    try {
+      await started.promise;
+      if (outcome === "intervening edit") {
+        answer.value = "new edit after send started";
+        answer.emit("input");
+      } else if (outcome === "changed recipient") {
+        select.value = "beta";
+        select.emit("change");
+      }
+      held.resolve();
+      await sending;
+      await settle();
+      const sent = v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch");
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].payload.threadId, "worker");
+      assert.equal(sent[0].payload.text, "original message");
+      const currentRow = inboxRows(v).find((candidate) => /Fixture thread/.test(v.text(candidate)));
+      const currentReply = inboxReply(currentRow);
+      if (outcome === "intervening edit") {
+        assert.equal(currentReply.querySelector("textarea").value, "new edit after send started");
+        assert.equal(currentReply.querySelector("select").value, "worker");
+      } else if (outcome === "changed recipient") {
+        assert.equal(currentReply.querySelector("textarea").value, "original message");
+        assert.equal(currentReply.querySelector("select").value, "beta");
+      } else {
+        assert.equal(currentReply.querySelector("textarea").value, "");
+        assert.equal(currentReply.querySelector("select").value, "worker");
+      }
+    } finally { held.resolve(); }
+  },
+);
 
 test("Inbox compose cannot dispatch a held ticket after unpair", async (t) => {
   const held = Promise.withResolvers(), started = Promise.withResolvers();

@@ -1002,7 +1002,7 @@ function action(label, fn, shouldSchedule = () => true) {
     } catch (e) {
       feedback(e.message);
     } finally {
-      b.disabled = b.dataset.verificationBlocked === "true";
+      b.disabled = b.dataset.verificationBlocked === "true" || b.dataset.actionBlocked === "true";
       delete b.dataset.actionPending;
       if (shouldSchedule()) scheduleShellRefresh();
     }
@@ -1111,60 +1111,78 @@ function compose(thread, draft) {
   }
   if (thread) select.value = thread;
   const initialRecipient = select.value;
-  if (draft?.recipient && state.threads.some((t) => t.id === draft.recipient))
-    select.value = draft.recipient;
+  let intendedRecipient = draft?.recipient || initialRecipient;
+  if (intendedRecipient && state.threads.some((t) => t.id === intendedRecipient)) {
+    select.value = intendedRecipient;
+  } else if (draft?.recipient) {
+    const placeholder = tag("option", "Choose recipient");
+    placeholder.value = "";
+    select.insertBefore(placeholder, select.children[0] || null);
+    select.value = "";
+  }
   text.value = draft?.text || "";
   select.dataset.initialValue = initialRecipient;
-  const saveDraft = () => draft?.save(select.value, text.value);
-  select.addEventListener("change", saveDraft);
+  const saveDraft = () => draft?.save(intendedRecipient, text.value);
   text.addEventListener("input", saveDraft);
   const form = tag("div");
   let sendEpoch, sendLifecycle;
-  form.append(
-    select,
-    text,
-    action("Send", async () => {
-      const epoch = sendEpoch = nextBoundaryRead, lifecycle = sendLifecycle = pageLifecycleEpoch;
-      const current = () => generation === version && state?.env.environmentId === environmentId &&
-        lifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
-        epoch === nextBoundaryRead && content.contains(form);
-      const requireCurrent = () => { if (!current()) throw new Error("The thread view changed. Review your message before sending."); };
+  const send = action("Send", async () => {
+    const epoch = sendEpoch = nextBoundaryRead, lifecycle = sendLifecycle = pageLifecycleEpoch;
+    const current = () => generation === version && state?.env.environmentId === environmentId &&
+      lifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
+      epoch === nextBoundaryRead && content.contains(form);
+    const requireCurrent = () => { if (!current()) throw new Error("The thread view changed. Review your message before sending."); };
+    requireCurrent();
+    const rawText = text.value, recipientId = select.value;
+    const recipient = state.threads.find((t) => t.id === recipientId);
+    if (!recipient || !rawText.trim())
+      throw new Error("Choose a thread and enter a message.");
+    try {
+      await dispatch({
+        type: "message.dispatch",
+        threadId: recipient.id,
+        messageId: crypto.randomUUID(),
+        text: rawText.trim(),
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        dispatchMode: {
+          type: recipient.activeRunId
+            ? "queue_after_active"
+            : "start_immediately",
+        },
+      }, requireCurrent, environmentId);
       requireCurrent();
-      const recipient = state.threads.find((t) => t.id === select.value);
-      if (!recipient || !text.value.trim())
-        throw new Error("Choose a thread and enter a message.");
-      try {
-        await dispatch({
-          type: "message.dispatch",
-          threadId: recipient.id,
-          messageId: crypto.randomUUID(),
-          text: text.value.trim(),
-          attachments: [],
-          createdBy: "user",
-          creationSource: "web",
-          dispatchMode: {
-            type: recipient.activeRunId
-              ? "queue_after_active"
-              : "start_immediately",
-          },
-        }, requireCurrent, environmentId);
-        requireCurrent();
-      } catch (error) {
-        // A stale completion must not surface feedback in a replacement view.
-        if (current()) throw error;
-        return;
-      }
-      if (draft) {
+    } catch (error) {
+      // A stale completion must not surface feedback in a replacement view.
+      if (current()) throw error;
+      return;
+    }
+    if (draft) {
+      if (text.value === rawText && select.value === recipientId) {
+        intendedRecipient = thread;
         select.value = thread;
         text.value = "";
-        draft.save(select.value, text.value);
+      } else {
+        intendedRecipient = select.value || intendedRecipient;
       }
-      feedback("Sent to " + address(recipient));
-      await refresh();
-    }, () => generation === version && state?.env.environmentId === environmentId &&
-      sendLifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
-      sendEpoch === nextBoundaryRead && content.contains(form)),
-  );
+      draft.save(intendedRecipient, text.value);
+    }
+    feedback("Sent to " + address(recipient));
+    await refresh();
+  }, () => generation === version && state?.env.environmentId === environmentId &&
+    sendLifecycle === pageLifecycleEpoch && pageActive && boundaryVerified && boundaryReads === 0 &&
+    sendEpoch === nextBoundaryRead && content.contains(form));
+  const syncRecipient = () => {
+    intendedRecipient = select.value;
+    saveDraft();
+    send.dataset.actionBlocked = select.value ? "false" : "true";
+    send.disabled = send.dataset.actionBlocked === "true" || send.dataset.actionPending === "true";
+  };
+  select.addEventListener("change", syncRecipient);
+  send.dataset.actionBlocked = select.value ? "false" : "true";
+  send.disabled = send.dataset.actionBlocked === "true";
+  form.append(select, text, send);
   return form;
 }
 // Open Inbox drawers are keyed by thread id: shell views rebuild `content` on any
@@ -1389,13 +1407,12 @@ function threadRow(t) {
   const reply = tag("details");
   const saved = inboxReplies.get(key);
   const replyState = saved || { initialized: false, open: false, recipient: t.id, text: "" };
-  if (replyState.select) replyState.recipient = replyState.select.value;
+  if (replyState.select?.value) replyState.recipient = replyState.select.value;
   if (replyState.answer) replyState.text = replyState.answer.value;
   reply.open = replyState.open;
   reply.append(tag("summary", "Reply"));
   let answer;
   const saveReply = () => {
-    if (replyState.select) replyState.recipient = replyState.select.value;
     if (replyState.answer) replyState.text = replyState.answer.value;
   };
   const ensureReply = (open = false) => {
