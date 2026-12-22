@@ -132,6 +132,7 @@ test("the CLI records a refusal that readProviderPacing then applies", async () 
       go: () => ({ unavailable: "fixture" }),
       antigravity: () => ({ state: "checked", checkedAt: iso(OBSERVED), gemini: { state: "unavailable" },
         claudeGpt: { state: "reported", windows: [{ window: "weekly", remainingFraction: 0.5, resetsAt: iso(OBSERVED + 5 * 24 * HOUR) }] } }),
+      openrouterFree: () => null,
     } });
     const pool = report.services.find(item => item.service === "antigravity-claude-gpt");
     assert.equal(pool.action, "capped (quota refusal)");

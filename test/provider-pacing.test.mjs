@@ -305,6 +305,7 @@ test("readAntigravityUsage keeps a fully-disabled pool reported as unknown inste
       codex: () => ({ state: "unavailable" }),
       go: () => ({ state: "unavailable" }),
       antigravity: () => reading,
+      openrouterFree: () => null,
     },
   });
   const by = Object.fromEntries(report.services.map(service => [service.service, service]));
@@ -334,6 +335,7 @@ test("readProviderPacing assembles all five rows; unknown stays distinct from ze
           { window: "weekly", remainingFraction: 0.23, resetsAt: new Date(NOW + 0.83 * WEEK).toISOString() },
           { window: "5h", remainingFraction: 1, resetsAt: new Date(NOW + 4 * HOUR).toISOString() }] },
         claudeGpt: { state: "unavailable" } }),
+      openrouterFree: () => null,
     },
   });
   assert.equal(report.version, 1);
