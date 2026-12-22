@@ -71,8 +71,11 @@ retries; NULL reservation rows do not count. Anonymous sessions are not mixed,
 and request rows never imply task or run success. Session pseudonyms, response
 rows, identifiers and database paths are not returned. Rows older than the
 extension's seven-day retention horizon or later than the pacing clock are not
-used. An active account-wide cooldown from the same store excludes every
-qualified OpenRouter candidate until its epoch-millisecond deadline.
+used. Provider quota rows finish before this private observation read, and
+final eligibility uses a fresh post-read clock, so a UTC rollover or cooldown
+recorded during a slow provider read applies immediately. An active
+account-wide cooldown from the same store excludes every qualified OpenRouter
+candidate until its epoch-millisecond deadline.
 
 The validated daily `{used, limit, remaining}` account reading remains the sole
 budget authority. Observation history can only forecast whether a qualified

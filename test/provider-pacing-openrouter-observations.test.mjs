@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { promisify } from "node:util";
 import {
   createOpenRouterFreeCoordinator,
   openRouterCoordinatorStatePath,
@@ -15,8 +17,9 @@ import {
   readOpenRouterFreeObservationContext,
 } from "../lib/openrouter-free-observations.mjs";
 import { providerForTier } from "../lib/decisions/model-tier-provider.mjs";
-import { readProviderPacing } from "../lib/provider-pacing.mjs";
+import { cachedProviderPacing, readProviderPacing, readProviderPacingRows } from "../lib/provider-pacing.mjs";
 
+const exec = promisify(execFile);
 const NOW = Date.parse("2026-12-22T12:00:00Z");
 const QUALIFIED = "openrouter/nvidia/nemotron-3.5-super-vl:free";
 const RAW_MODEL = "nvidia/nemotron-3.5-super-vl:free";
@@ -78,6 +81,12 @@ async function pacing(env, remaining) {
 
 function route(report) {
   return providerForTier("fast", { defaultModel: FALLBACK }, report, {}, { now: NOW });
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
 }
 
 test("real extension response rows become separate per-session request proxies with the qualified prefix", async t => {
@@ -195,6 +204,104 @@ test("explicit history and cooldown injections preserve pure fixture computation
   assert.equal(report.recommendations.FREE.forecast.estimatedRequestsPerRun, 3);
   assert.equal(route(report).model, QUALIFIED);
   assert.equal(existsSync(f.statePath), false);
+});
+
+test("an awaited provider read uses fresh post-read time for UTC rollover and observation context", async t => {
+  const f = await fixture(t, "provider-pacing-observations-rollover-");
+  const oldNow = Date.parse("2026-12-22T23:59:59.000Z");
+  const newNow = Date.parse("2026-12-23T00:00:01.000Z");
+  let clock = oldNow;
+  let observationNow;
+  const started = deferred();
+  const release = deferred();
+  const pending = readProviderPacing({
+    env: f.env,
+    now: () => clock,
+    readers: {
+      ...baseReaders,
+      openrouterFree: async () => {
+        started.resolve();
+        return release.promise;
+      },
+      openrouterObservations: options => {
+        observationNow = options.now;
+        return { history: [], cooldowns: {} };
+      },
+    },
+  });
+  await started.promise;
+  clock = newNow;
+  release.resolve({ used: 9, limit: 10, remaining: 1, observedAt: new Date(oldNow).toISOString() });
+  const report = await pending;
+  assert.equal(observationNow, newNow);
+  assert.equal(report.checkedAt, new Date(newNow).toISOString());
+  const service = report.services.find(row => row.service === "openrouter-free");
+  assert.equal(service.state, "unavailable", "previous-day counts cannot remain eligible through midnight");
+  assert.equal(report.recommendations.FREE.service, "free-roster");
+});
+
+test("a cooldown recorded while provider rows await is applied before routing", async t => {
+  const f = await fixture(t, "provider-pacing-observations-awaited-cooldown-");
+  const started = deferred();
+  const release = deferred();
+  const pending = readProviderPacing({
+    env: f.env,
+    now: () => NOW,
+    readers: {
+      ...readers(100),
+      claude: async () => {
+        started.resolve();
+        return release.promise;
+      },
+    },
+  });
+  await started.promise;
+  let clock = NOW - 1_000;
+  const coordinator = createOpenRouterFreeCoordinator({ statePath: f.statePath, slotMs: 1, now: () => clock++ });
+  const ctx = context("awaited-cooldown-session");
+  await coordinator.beforeProviderRequest({}, ctx);
+  coordinator.afterProviderResponse({ status: 429,
+    headers: { "x-ratelimit-reset": String(NOW + 60_000), "x-ratelimit-remaining": "0" } }, ctx);
+  release.resolve({ state: "unavailable", reason: "synthetic" });
+  const report = await pending;
+  assert.equal(report.recommendations.FREE.service, "free-roster");
+  assert.equal(route(report).model, FALLBACK);
+});
+
+test("the Desk raw-row cache path never reads or returns private observation context", async t => {
+  const f = await fixture(t, "provider-pacing-observations-desk-raw-");
+  let observationReads = 0;
+  const rawReaders = {
+    ...readers(10),
+    openrouterObservations: () => {
+      observationReads++;
+      return { history: [{ model: QUALIFIED, requests: 777 }], cooldowns: { [QUALIFIED]: NOW + 1 } };
+    },
+  };
+  const readRows = () => readProviderPacingRows({ env: f.env, now: () => NOW, readers: rawReaders });
+  const cached = cachedProviderPacing(readRows, () => NOW, 120_000);
+  const project = await cached();
+  const report = project();
+  assert.equal(observationReads, 0);
+  assert.equal(report.recommendations.FREE.historyUnknown, true);
+  assert.equal(JSON.stringify(report).includes("777"), false);
+  assert.equal(existsSync(f.statePath), false);
+});
+
+test("a synthetic FIFO cannot block the private file open", async t => {
+  const f = await fixture(t, "provider-pacing-observations-fifo-");
+  await mkdir(dirname(f.statePath), { recursive: true, mode: 0o700 });
+  await chmod(dirname(f.statePath), 0o700);
+  await exec("mkfifo", [f.statePath]);
+  await chmod(f.statePath, 0o600);
+  const moduleUrl = new URL("../lib/openrouter-free-observations.mjs", import.meta.url).href;
+  const program = `import { readOpenRouterFreeObservationContext as read } from ${JSON.stringify(moduleUrl)};\n` +
+    `process.stdout.write(JSON.stringify(read({ path: ${JSON.stringify(f.statePath)}, now: ${NOW} })));`;
+  const { stdout } = await exec(process.execPath, ["--input-type=module", "--eval", program], {
+    timeout: 1_500,
+    env: { PATH: process.env.PATH, HOME: f.root, TMPDIR: f.root, NODE_NO_WARNINGS: "1" },
+  });
+  assert.deepEqual(JSON.parse(stdout), { available: false, history: [], cooldowns: {} });
 });
 
 test("missing, busy and corrupt private databases fail fast with sanitized unknown history", async t => {
