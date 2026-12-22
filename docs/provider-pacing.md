@@ -53,6 +53,14 @@ reset time uses the same form.
 | Antigravity showed "not-configured" outside the desk. | One env file, read by the CLI, route-task, the alarm and the desk route, supplies `DESK_ANTIGRAVITY_CLI` and the Claude CLI path (`lib/pacing-env.mjs`). |
 | Nothing alerted. | `scripts/provider-pacing-alarm.mjs` tells the VP thread once per state change (see Alarm). |
 
+## OpenRouter request forecast observations
+
+Default private routing reads the installed Pi coordinator's owner-only SQLite store read-only with a 150 ms busy timeout.
+One transaction reads its application ID, account cooldown and grouped responses; missing, busy or malformed state is unknown.
+Retries count, reservations do not, and a session is excluded until its last response is strictly older than ten minutes.
+The latest 50 retained groups per qualified free model feed p90; daily account totals remain the sole budget authority.
+No row, pseudonym, path or raw error is returned; provider reads finish first, eligibility uses a fresh post-read clock, and explicit injections remain pure.
+
 ## Credential rules
 
 - Pi's `~/.pi/agent/auth.json` is read in place. It is never copied, moved or
