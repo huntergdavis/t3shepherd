@@ -10,6 +10,7 @@ import { loadPacingEnv } from "../lib/pacing-env.mjs";
 import { captureQuotaRefusal, pacingServiceForModelSelection } from "../lib/quota-refusals.mjs";
 import { latestMeasuredWindowReset, readProviderPacing } from "../lib/provider-pacing.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
+import { createSubscriptionAlerts } from "../lib/subscription-alerts.mjs";
 
 // A separately scoped operator session is supplied by private FD, never by argv.
 const [environment, ...projectIds] = process.argv.slice(2);
@@ -46,6 +47,9 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
     const local = new URL("http://127.0.0.1:3773");
     const send = (env, requests, signal, timeoutMs, requestTimeoutMs) => t3SocketRequests(local, undefined, env,
       requests, { bearerToken, signal, timeoutMs, requestTimeoutMs });
+    const alerts = await createSubscriptionAlerts({
+      env: process.env, service: "completion-wake", bearerToken,
+    });
     try {
       const refusalsPath = loadPacingEnv(process.env).PROVIDER_PACING_REFUSALS;
       const wake = createCompletionWake({ db, environment, allowedProjects, eventSources: { ...sources, readers: localEventReaders(), wasDecided,
@@ -69,10 +73,14 @@ if (!environment || !projectIds.length || !desk || !isAbsolute(desk)) {
       await followCompletionShell({ wake, signal: stop.signal, subscribe: (onShellItems, signal) =>
         send(environment, [{ tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems }],
           signal, completionInitialSnapshotTimeoutMs),
+        onStartup: alerts?.startup,
+        onVerifiedSnapshot: alerts?.verifiedSnapshot,
+        onDisconnect: alerts?.disconnected,
       });
     } finally {
       process.off("SIGTERM", shutdown);
       process.off("SIGINT", shutdown);
+      alerts?.stop();
       db.close();
     }
   } catch {
