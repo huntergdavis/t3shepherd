@@ -191,8 +191,9 @@ test("50000/50000 is capped", async () => {
 
 test("default reader treats an isolated missing Pi source as unavailable without fetching", async t => {
   const isolated = await isolatedEnv(t, { credential: false });
-  t.mock.method(globalThis, "fetch", () => assert.fail("missing credentials must not fetch"));
+  const fetch = t.mock.method(globalThis, "fetch", () => null);
   const rows = await readProviderPacingRows({ env: isolated, now: () => NOW, readers: otherReaders });
+  assert.equal(fetch.mock.callCount(), 0);
   const report = computePacing(rows, { now: NOW });
   const svc = report.services.find(s => s.service === "openrouter-free");
   assert.equal(svc.state, "unavailable");
@@ -246,8 +247,9 @@ test("default reader receives an aborted signal and makes no request", async t =
   const isolated = await isolatedEnv(t);
   const controller = new AbortController();
   controller.abort();
-  t.mock.method(globalThis, "fetch", () => assert.fail("aborted reads must not fetch"));
+  const fetch = t.mock.method(globalThis, "fetch", () => null);
   const rows = await readProviderPacingRows({ env: isolated, now: () => NOW, signal: controller.signal, readers: otherReaders });
+  assert.equal(fetch.mock.callCount(), 0);
   const report = computePacing(rows, { now: NOW });
   assert.equal(report.services.find(s => s.service === "openrouter-free").state, "unavailable");
 });
