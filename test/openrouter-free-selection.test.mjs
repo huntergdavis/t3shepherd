@@ -89,12 +89,14 @@ test("one remaining unknown no warn", () => {
   assert.equal(r.forecast.unknown, true);
 });
 
-test("warn when estimate exceeds remaining", () => {
+test("excludes candidate when estimate exceeds remaining", () => {
   const history = [
     { model: ROSTER[0], requests: 5, success: true },
     { model: ROSTER[0], requests: 6, success: true },
   ];
-  const r = selectOpenRouterFree({ service: service({ remaining: 1, limit: 10, used: 9 }), roster: ROSTER, cooldowns: {}, history, now: NOW });
+  const r = selectOpenRouterFree({ service: service({ remaining: 1, limit: 10, used: 9 }), roster: [ROSTER[0]], cooldowns: {}, history, now: NOW });
+  assert.equal(r.model, null);
+  assert.equal(r.reason, "estimate-exceeds-remaining");
   assert.equal(r.warn, true);
 });
 
@@ -128,6 +130,18 @@ test("negative bad history ignored", () => {
   const r = selectOpenRouterFree({ service: service(), roster: [ROSTER[0]], cooldowns: {}, history, now: NOW });
   assert.equal(r.forecast.samples, 1);
   assert.equal(r.forecast.estimatedRequestsPerRun, 3);
+});
+
+test("request-only samples are valid without success", () => {
+  const history = [
+    { model: ROSTER[0], requests: 4 },
+    { model: ROSTER[0], requests: 5 },
+  ];
+  const r = selectOpenRouterFree({ service: service(), roster: [ROSTER[0]], cooldowns: {}, history, now: NOW });
+  assert.equal(r.model, ROSTER[0]);
+  assert.equal(r.forecast.samples, 2);
+  assert.equal(r.forecast.successCount, 0);
+  assert.equal(r.forecast.successRate, null);
 });
 
 test("bad slug rejected", () => {
