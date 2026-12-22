@@ -53,6 +53,33 @@ reset time uses the same form.
 | Antigravity showed "not-configured" outside the desk. | One env file, read by the CLI, route-task, the alarm and the desk route, supplies `DESK_ANTIGRAVITY_CLI` and the Claude CLI path (`lib/pacing-env.mjs`). |
 | Nothing alerted. | `scripts/provider-pacing-alarm.mjs` tells the VP thread once per state change (see Alarm). |
 
+## OpenRouter request forecast observations
+
+The optional Pi OpenRouter coordinator extension writes a private SQLite store
+under the active Pi agent directory. `readProviderPacing` reads that existing
+store through a no-follow read-only descriptor with a zero busy timeout. It
+never creates, initializes, repairs or mutates the database. A missing, busy,
+substituted, oversized, unrecognized or corrupt store simply leaves request
+history unknown; no raw error or filesystem path enters pacing output.
+
+Forecast samples are deliberately limited in meaning. For each qualified
+`openrouter/<vendor>/<model>:free` model, response rows are grouped by the
+extension's pseudonymous Pi session and the latest 50 session groups feed the
+selector's nearest-rank p90. This is a **per-session proxy for job requests,
+not run attribution**. Every observed response counts, including provider
+retries; NULL reservation rows do not count. Anonymous sessions are not mixed,
+and request rows never imply task or run success. Session pseudonyms, response
+rows, identifiers and database paths are not returned. Rows older than the
+extension's seven-day retention horizon or later than the pacing clock are not
+used. An active account-wide cooldown from the same store excludes every
+qualified OpenRouter candidate until its epoch-millisecond deadline.
+
+The validated daily `{used, limit, remaining}` account reading remains the sole
+budget authority. Observation history can only forecast whether a qualified
+candidate appears to fit that remaining count; it cannot add quota, override a
+refusal, infer success or authorize paid fallback. Explicit `history` and
+`cooldowns` injections remain available for pure computation and fixtures.
+
 ## Credential rules
 
 - Pi's `~/.pi/agent/auth.json` is read in place. It is never copied, moved or
