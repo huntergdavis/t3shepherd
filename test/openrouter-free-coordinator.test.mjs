@@ -4,6 +4,8 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
   chmod,
+  copyFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -20,14 +22,15 @@ import { promisify } from "node:util";
 import {
   createOpenRouterFreeCoordinator,
   isOpenRouterFreeModel,
+  OPENROUTER_RETENTION_MS,
   OPENROUTER_SLOT_MS,
   openRouterCoordinatorStatePath,
   pseudonymizePiSessionId,
   readOpenRouterCoordinatorState,
-} from "../extensions/openrouter-free-coordinator.mjs";
+} from "../extensions/openrouter-free-coordinator.js";
 
 const exec = promisify(execFile);
-const extensionPath = resolve("extensions/openrouter-free-coordinator.mjs");
+const trackedExtensionPath = resolve("extensions/openrouter-free-coordinator.js");
 const workerPath = resolve("test/fixtures/openrouter-free-coordinator-worker.mjs");
 const piCli = process.env.PI_1_11_CLI ?? join(homedir(), ".pi", "agent", "install", "releases", "1.11.0",
   "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
@@ -79,8 +82,6 @@ async function runStockPiRpc({ cwd, agentDir, prompt }) {
     piCli,
     "--mode", "rpc",
     "--no-session",
-    "--no-extensions",
-    "--extension", extensionPath,
     "--no-tools",
     "--offline",
   ], {
@@ -231,6 +232,54 @@ test("the private store keeps only the allowlist, pseudonymizes sessions, and pr
   }
 });
 
+test("seven-day age cleanup is write-triggered and leaves no expired observations after the next write", async t => {
+  const { statePath } = await fixture(t, "openrouter-free-retention-");
+  let clock = 50_000;
+  const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 1, now: () => clock });
+  const first = context("openrouter", "fixture/retention:free", "retention-old");
+  await coordinator.beforeProviderRequest({}, first.ctx);
+  coordinator.afterProviderResponse({ status: 200, headers: {} }, first.ctx);
+  assert.equal(readOpenRouterCoordinatorState(statePath).observations.length, 2);
+
+  clock += OPENROUTER_RETENTION_MS + 1;
+  assert.equal(readOpenRouterCoordinatorState(statePath).observations.length, 2,
+    "elapsed time alone does not run a cleanup task");
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/retention:free", "retention-new").ctx);
+  const observations = readOpenRouterCoordinatorState(statePath).observations;
+  assert.equal(observations.length, 1);
+  assert.equal(observations[0].observedAtMs, clock);
+  assert.equal(observations[0].status, null);
+});
+
+test("unsafe pre-existing SQLite sidecars fail open before SQLite touches them", async t => {
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    const { root, statePath } = await fixture(t, `openrouter-free-sidecar-${suffix.slice(1)}-`);
+    await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+    await chmod(dirname(statePath), 0o700);
+    const target = join(root, "substitution-target");
+    await writeFile(target, `unchanged-${suffix}`, { mode: 0o600 });
+    await symlink(target, statePath + suffix);
+    const before = await lstat(target);
+    const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5, busyTimeoutMs: 20 });
+    await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/sidecar:free", suffix).ctx);
+    assert.equal(await readFile(target, "utf8"), `unchanged-${suffix}`);
+    assert.equal((await lstat(target)).mode, before.mode);
+    assert.equal((await lstat(statePath + suffix)).isSymbolicLink(), true);
+    await assert.rejects(readFile(statePath), { code: "ENOENT" });
+  }
+
+  const { statePath } = await fixture(t, "openrouter-free-sidecar-mode-");
+  await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+  await chmod(dirname(statePath), 0o700);
+  await writeFile(statePath + "-journal", "unsafe-mode", { mode: 0o600 });
+  await chmod(statePath + "-journal", 0o644);
+  const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5, busyTimeoutMs: 20 });
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/sidecar:free", "mode").ctx);
+  assert.equal(await readFile(statePath + "-journal", "utf8"), "unsafe-mode");
+  assert.equal((await lstat(statePath + "-journal")).mode & 0o7777, 0o644);
+  await assert.rejects(readFile(statePath), { code: "ENOENT" });
+});
+
 test("storage substitution and lock errors are bounded and fail open", async t => {
   const substituted = await fixture(t, "openrouter-free-substitution-");
   await mkdir(dirname(substituted.statePath), { recursive: true, mode: 0o700 });
@@ -258,13 +307,19 @@ test("storage substitution and lock errors are bounded and fail open", async t =
   }
 });
 
-test("stock Pi 1.11.0 RPC uses only an isolated loopback provider and observes a retried response",
+test("stock Pi 1.11.0 auto-discovers the .js extension and removal rolls it back on loopback RPC",
   { timeout: 30_000, skip: !existsSync(piCli) }, async t => {
   const { root } = await fixture(t, "openrouter-free-stock-pi-");
   const cwd = join(root, "empty-project");
   const agentDir = join(root, "agent");
+  const extensionsDir = join(agentDir, "extensions");
+  const deployedExtension = join(extensionsDir, "openrouter-free-coordinator.js");
   await mkdir(cwd);
-  await mkdir(agentDir, { mode: 0o700 });
+  await mkdir(extensionsDir, { recursive: true, mode: 0o700 });
+  await chmod(agentDir, 0o700);
+  await chmod(extensionsDir, 0o700);
+  await copyFile(trackedExtensionPath, deployedExtension);
+  await chmod(deployedExtension, 0o600);
   const model = "fixture/tool-capable:free";
   let requests = 0;
   const server = createServer((req, res) => {
@@ -328,4 +383,11 @@ test("stock Pi 1.11.0 RPC uses only an isolated loopback provider and observes a
   const bytes = (await readFile(statePath)).toString("latin1");
   assert.equal(bytes.includes(prompt), false);
   assert.equal(bytes.includes("fixture-loopback-key"), false);
+
+  await rm(deployedExtension);
+  const rolledBack = await runStockPiRpc({ cwd, agentDir, prompt: "synthetic rollback control" });
+  assert.equal(requests, 3, rolledBack.stderr);
+  assert.ok(rolledBack.records.some(row => row.type === "agent_settled"));
+  assert.deepEqual(readOpenRouterCoordinatorState(statePath), state,
+    "removing the auto-discovered .js extension stops new observations");
 });

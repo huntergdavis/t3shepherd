@@ -69,8 +69,15 @@ function privateFile(path, expected) {
   return info;
 }
 
+function validateSidecars(path) {
+  for (const suffix of ["-journal", "-wal", "-shm"]) privateFile(path + suffix);
+}
+
 function prepareDatabaseFile(path) {
   privateDirectory(dirname(path));
+  // Validate every SQLite-managed sibling before SQLite can recover, replace,
+  // truncate, or otherwise touch it while opening the database.
+  validateSidecars(path);
   if (!privateFile(path)) {
     try {
       closeSync(openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
@@ -152,7 +159,7 @@ function withDatabase(path, readOnly, operation, busyTimeoutMs = 150) {
   } finally {
     db.close();
     privateFile(path);
-    privateFile(path + "-journal");
+    validateSidecars(path);
   }
 }
 
