@@ -17,7 +17,7 @@ function service(overrides = {}) {
     limit: 10,
     remaining: 10,
     observedAt: iso(NOW - 60_000),
-    primary: { resetsAt: iso(NEXT_MIDNIGHT) },
+    primary: { window: "daily", resetsAt: iso(NEXT_MIDNIGHT) },
     ...overrides,
   };
 }
@@ -57,6 +57,25 @@ test("invalid service remaining null", () => {
   assert.equal(r.remaining, null);
 });
 
+test("zero remaining despite eligible invalid", () => {
+  const r = selectOpenRouterFree({ service: service({ remaining: 0, used: 10, limit: 10 }), roster: ROSTER, cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, null);
+  assert.equal(r.reason, "invalid-service");
+  assert.equal(r.remaining, null);
+});
+
+test("nondaily window invalid", () => {
+  const r = selectOpenRouterFree({ service: service({ primary: { window: "weekly", resetsAt: iso(NEXT_MIDNIGHT) } }), roster: ROSTER, cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, null);
+  assert.equal(r.reason, "invalid-service");
+});
+
+test("wrong reset invalid", () => {
+  const r = selectOpenRouterFree({ service: service({ primary: { window: "daily", resetsAt: iso(NOW + 1000) } }), roster: ROSTER, cooldowns: {}, history: [], now: NOW });
+  assert.equal(r.model, null);
+  assert.equal(r.reason, "invalid-service");
+});
+
 test("roster exhausted", () => {
   const r = selectOpenRouterFree({ service: service(), roster: ROSTER, cooldowns: { [ROSTER[0]]: NOW + 1, [ROSTER[1]]: NOW + 1 }, history: [], now: NOW });
   assert.equal(r.model, null);
@@ -91,11 +110,12 @@ test("account refusal blocks", () => {
   assert.equal(r.reason, "invalid-service");
 });
 
-test("latest 50 only", () => {
-  const history = Array.from({ length: 60 }, (_, i) => ({ model: ROSTER[0], requests: i === 59 ? 100 : 1, success: true }));
+test("latest 50 per model: 50 other-model samples after one matching sample preserves estimate", () => {
+  const history = [{ model: ROSTER[0], requests: 7, success: true }]
+    .concat(Array.from({ length: 50 }, () => ({ model: ROSTER[1], requests: 1, success: true })));
   const r = selectOpenRouterFree({ service: service(), roster: [ROSTER[0]], cooldowns: {}, history, now: NOW });
-  // latest 50 includes the 100, so p90 should be 100? With 50 samples all 1 except one 100 => p90 index 45 => 1
-  assert.equal(r.forecast.samples, 50);
+  assert.equal(r.forecast.samples, 1);
+  assert.equal(r.forecast.estimatedRequestsPerRun, 7);
 });
 
 test("negative bad history ignored", () => {
