@@ -7,10 +7,14 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
-import { createWarmBootstrap, loadWarmBootstrapBearer } from "../lib/warm-bootstrap.mjs";
+import { createWarmBootstrap, loadWarmBootstrapBearer, warmBootstrapInitialDeadlineMs } from "../lib/warm-bootstrap.mjs";
 import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 
-const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+async function bounded(promise, label, timeoutMs = 2000) {
+  let timer;
+  try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label)), timeoutMs); })]); }
+  finally { clearTimeout(timer); }
+}
 function clock() {
   let time = 0, serial = 0;
   const timers = new Map();
@@ -35,35 +39,43 @@ function clock() {
     },
   };
 }
-function harness() {
-  const sockets = [];
+function harness(autoOpen = true) {
+  const sockets = [], waiters = new Map();
+  const waitForSocket = (index, timeoutMs = 1000) => {
+    if (sockets[index]) return Promise.resolve(sockets[index]);
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { waiters.delete(index); reject(new Error(`socket ${index} was not created`)); }, timeoutMs);
+      waiters.set(index, socket => { clearTimeout(timeout); waiters.delete(index); resolve(socket); });
+    });
+  };
   class FixtureSocket {
     constructor(url) {
       this.url = String(url); this.readyState = 0; this.sent = [];
-      sockets.push(this);
-      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+      const opened = Promise.withResolvers(); this.opened = opened.promise;
+      const index = sockets.push(this) - 1; waiters.get(index)?.(this);
+      if (autoOpen) queueMicrotask(() => { this.readyState = 1; this.onopen?.(); opened.resolve(); });
     }
     send(raw) { this.sent.push(JSON.parse(raw)); }
     emit(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
     close() { this.readyState = 3; }
     drop() { this.readyState = 3; this.onclose?.(); }
   }
-  return { sockets, FixtureSocket };
+  return { sockets, waitForSocket, FixtureSocket };
 }
 const config = environmentId => ({ environment: { environmentId }, settings: { providerInstances: { p: { driver: "pi" } } } });
 const shell = (count = 1, sequence = 1) => ({ schemaVersion: 1, snapshotSequence: sequence,
   projects: [{ id: "project", title: "Project", workspaceRoot: "/fixture" }],
   threads: Array.from({ length: count }, (_, i) => ({ id: `thread-${i}`, projectId: "project", providerInstanceId: "p" })),
   archivedThreads: [] });
-function startFixture({ environmentId = "env-A", count = 1, random = () => 0 } = {}) {
-  const time = clock(), wire = harness();
+function startFixture({ environmentId = "env-A", count = 1, random = () => 0, autoOpen = true } = {}) {
+  const time = clock(), wire = harness(autoOpen);
   const manager = createWarmBootstrap({ t3: new URL("http://127.0.0.1:1"), bearerToken: "synthetic.bearer",
     fetcher: async () => Response.json({ ticket: "fixture" }), WebSocketClass: wire.FixtureSocket,
     now: time.now, schedule: time.schedule, cancel: time.cancel, random });
   manager.start();
-  const ready = async (socket, env = environmentId, rows = shell(count)) => {
-    await flush();
-    socket ??= wire.sockets.at(-1);
+  const ready = async (index = 0, env = environmentId, rows = shell(count)) => {
+    const socket = await wire.waitForSocket(index);
+    await socket.opened;
     socket.emit({ _tag: "Chunk", requestId: "config", values: [{ version: 1, type: "snapshot", config: config(env) }] });
     socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot", snapshot: rows }] });
     return socket;
@@ -107,6 +119,44 @@ test("3350-row generation follows the pinned shell reducer cursor and never cach
   assert.equal(f.manager.read("env-A").bound.shell.threads.some(row => row.id === "new"), false);
 });
 
+test("slow initial baselines get 120 seconds independent of serving freshness and Pongs", async () => {
+  const slow = startFixture();
+  const slowSocket = await slow.wire.waitForSocket(0); await slowSocket.opened;
+  slow.time.advance(warmBootstrapInitialDeadlineMs - 1);
+  await slow.ready();
+  assert.ok(slow.manager.read("env-A"), "a valid slow baseline remains eligible");
+  slow.manager.stop();
+
+  const missing = startFixture();
+  const missingSocket = await missing.wire.waitForSocket(0); await missingSocket.opened;
+  missing.time.advance(warmBootstrapInitialDeadlineMs - 1);
+  missingSocket.emit({ _tag: "Pong" });
+  missing.time.advance(1);
+  assert.equal(missingSocket.readyState, 3, "Pongs cannot mask a missing initial baseline");
+  assert.equal(missing.manager.read("env-A"), null);
+  missing.manager.stop();
+
+  const unopened = startFixture({ autoOpen: false });
+  const unopenedSocket = await unopened.wire.waitForSocket(0);
+  unopened.time.advance(warmBootstrapInitialDeadlineMs);
+  assert.equal(unopenedSocket.readyState, 3, "the same bound covers a WebSocket that never opens");
+  unopened.manager.stop();
+});
+
+test("repository enrichment follows the pinned merge without reconnecting", async t => {
+  const f = startFixture(); t.after(() => f.manager.stop());
+  const socket = await f.ready();
+  const before = f.manager.read("env-A");
+  const project = { ...shell().projects[0], repositoryIdentity: { provider: "github", owner: "fixture", name: "repo" } };
+  socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot", resolvedRepositoryIdentityRoots: ["/fixture"],
+    snapshot: { ...shell(), projects: [project], threads: [], archivedThreads: [] } }] });
+  const enriched = f.manager.read("env-A");
+  assert.deepEqual(enriched.bound.shell.projects[0].repositoryIdentity, project.repositoryIdentity);
+  assert.equal(f.manager.isCurrent(before), false);
+  f.time.advance(1000);
+  assert.equal(f.wire.sockets.length, 1, "valid enrichment does not start reconnect backoff");
+});
+
 test("config changes, malformed updates, snapshot-required and stale heartbeat drop immediately", async () => {
   for (const invalid of [
     { requestId: "config", values: [{ version: 1, type: "settingsUpdated", payload: { settings: {} } }] },
@@ -134,24 +184,28 @@ test("drop/restart replaces the generation and an environment switch cannot serv
   first.drop();
   assert.equal(f.manager.read("env-A"), null);
   f.time.advance(1000);
-  await flush();
+  await f.ready(1, "env-B", shell(2, 9));
   assert.equal(f.wire.sockets.length, 2);
-  await f.ready(f.wire.sockets[1], "env-B", shell(2, 9));
   assert.equal(f.manager.read("env-A"), null);
   assert.equal(f.manager.read("env-B").bound.shell.snapshotSequence, 9);
   assert.equal(f.manager.isCurrent(old), false);
 });
 
-test("GET bootstrap keeps per-request owner auth before reading a warm generation", async t => {
-  let warmConfig = 0, warmShell = 0, bearerTickets = 0, cookieTickets = 0;
+test("GET bootstrap keeps owner auth and falls cold when a normal update advances during final verification", async t => {
+  let warmConfig = 0, warmShell = 0, bearerTickets = 0, cookieTickets = 0, descriptorReads = 0;
+  let liveShell = shell(2), warmPeer, updateAck, heldDescriptor;
   const upstreamSockets = new Set();
-  const upstream = http.createServer((req, res) => {
+  const upstream = http.createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
     if (req.url === "/api/auth/session") {
       const owner = req.headers.cookie === "owner";
       return res.end(JSON.stringify({ authenticated: owner, permissions: owner ? ["access:write"] : [] }));
     }
-    if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId: "env-A" }));
+    if (req.url === "/.well-known/t3/environment") {
+      descriptorReads++;
+      if (descriptorReads === heldDescriptor?.at) { heldDescriptor.seen.resolve(); await heldDescriptor.release.promise; }
+      return res.end(JSON.stringify({ environmentId: "env-A" }));
+    }
     if (req.url === "/api/auth/websocket-ticket/rpc") {
       if (req.headers.authorization) bearerTickets++; else cookieTickets++;
       return res.end(JSON.stringify({ ticket: "fixture" }));
@@ -160,7 +214,9 @@ test("GET bootstrap keeps per-request owner auth before reading a warm generatio
   });
   upstream.on("connection", socket => { upstreamSockets.add(socket); socket.on("close", () => upstreamSockets.delete(socket)); });
   installBoundWebSocket(upstream, () => ({ environment: { environmentId: "env-A" },
-    settings: config("env-A").settings, shell: shell(2),
+    settings: config("env-A").settings, shell: liveShell,
+    onConnected: peer => { warmPeer ??= peer; },
+    onAck: requestId => { if (requestId === "shell") updateAck?.resolve(); },
     onSubscribeConfig: () => warmConfig++, onShell: () => warmShell++ }));
   upstream.listen(0, "127.0.0.1"); await once(upstream, "listening");
   const reserve = http.createServer(); reserve.listen(0, "127.0.0.1"); await once(reserve, "listening");
@@ -193,4 +249,18 @@ test("GET bootstrap keeps per-request owner auth before reading a warm generatio
   assert.equal(owner.paired, true);
   assert.equal(owner.shell.threads.length, 2);
   assert.equal(cookieTickets, 0, "warm owner GET needs no cold socket");
+
+  heldDescriptor = { at: descriptorReads + 3, seen: Promise.withResolvers(), release: Promise.withResolvers() };
+  const pending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
+  await bounded(heldDescriptor.seen.promise, "final descriptor was not reached");
+  liveShell = shell(3, 2);
+  updateAck = Promise.withResolvers();
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "thread.updated", sequence: 2, location: "active",
+    thread: liveShell.threads[2] }] });
+  await bounded(updateAck.promise, "warm update was not acknowledged");
+  heldDescriptor.release.resolve();
+  const advanced = await pending;
+  assert.equal(advanced.status, 200);
+  assert.equal((await advanced.json()).shell.threads.length, 3);
+  assert.equal(cookieTickets, 1, "an advanced warm generation falls back to one owner socket");
 });

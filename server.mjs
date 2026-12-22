@@ -561,8 +561,15 @@ async function api(req, res, route) {
         }
         if (warmLease) {
           const finalEnvironment = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
-          if (finalEnvironment.environmentId !== bound.environment.environmentId || !warmBootstrap.isCurrent(warmLease))
+          if (finalEnvironment.environmentId !== bound.environment.environmentId)
             throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
+          if (!warmBootstrap.isCurrent(warmLease)) {
+            bound = await readCold(finalEnvironment.environmentId);
+            warmLease = null;
+            const coldAfter = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
+            if (coldAfter.environmentId !== bound.environment.environmentId)
+              throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
+          }
         }
       } catch (error) {
         console.error(bootstrapFailureDiagnostic(error, performance.now() - bootstrapIdentityStartedAt));

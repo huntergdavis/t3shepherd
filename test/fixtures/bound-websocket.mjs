@@ -13,6 +13,7 @@ export function installBoundWebSocket(server, snapshot) {
       const header = body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, body.length >> 8, body.length & 255]);
       socket.write(Buffer.concat([header, body]));
     };
+    captured.onConnected?.({ send, close: () => socket.destroy() });
     socket.on('data', (data) => {
       buffer = Buffer.concat([buffer, data]);
       while (buffer.length >= 6) {
@@ -30,6 +31,7 @@ export function installBoundWebSocket(server, snapshot) {
         if (opcode !== 1) continue;
         const frame = JSON.parse(payload.toString());
         if (frame._tag === 'Ping') { send({ _tag: 'Pong' }); continue; }
+        if (frame._tag === 'Ack') { captured.onAck?.(frame.requestId); continue; }
         if (frame._tag !== 'Request') continue;
         if (captured.onRequest) {
           const value = captured.onRequest(frame.tag, frame.payload);
