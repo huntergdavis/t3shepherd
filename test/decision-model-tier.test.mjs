@@ -417,7 +417,7 @@ test("FRONTIER path CLI and structured advice turn live-shape quota into concret
       claude: selected === "claude" ? () => ({ state: "reported", checkedAt, weeklyAll: { usedPercent: 25, resetsAt } }) : unavailable,
       codex: selected === "codex" ? () => ({ state: "reported", observedAt: checkedAt,
         primary: { usedPercent: 25, windowMinutes: 10080, resetsAt } }) : unavailable,
-      go: unavailable, antigravity: unavailable,
+      go: unavailable, antigravity: unavailable, openrouterFree: unavailable,
     },
   });
   for (const [service, model] of [["claude", "anthropic/claude-opus-5-5"], ["codex", "openai/gpt-6.2-sol"]]) {

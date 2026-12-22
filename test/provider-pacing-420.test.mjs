@@ -39,6 +39,7 @@ const unavailableReaders = {
   codex: () => ({ state: "unavailable", reason: "fixture" }),
   go: () => ({ unavailable: "fixture" }),
   antigravity: () => ({ state: "not-configured" }),
+  openrouterFree: () => null,
 };
 
 const by = report => Object.fromEntries(report.services.map(service => [service.service, service]));
@@ -530,6 +531,7 @@ test("readProviderPacing wires the clock into the default Go reader (#402)", asy
         claude: unavailableReaders.claude,
         codex: unavailableReaders.codex,
         antigravity: unavailableReaders.antigravity,
+        openrouterFree: unavailableReaders.openrouterFree,
         // go intentionally omitted: exercises the default wiring.
       },
     });
