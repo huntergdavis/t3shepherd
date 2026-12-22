@@ -3,11 +3,12 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { execFileSync, spawn } from "node:child_process";
-import { createWarmBootstrap, loadWarmBootstrapBearer, warmBootstrapInitialDeadlineMs } from "../lib/warm-bootstrap.mjs";
+import { createWarmBootstrap, loadWarmBootstrapBearer, warmBootstrapInitialDeadlineMs,
+  warmBootstrapParseRetryFloorMs } from "../lib/warm-bootstrap.mjs";
 import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 
 async function bounded(promise, label, timeoutMs = 2000) {
@@ -57,6 +58,7 @@ function harness(autoOpen = true) {
     }
     send(raw) { this.sent.push(JSON.parse(raw)); }
     emit(frame) { this.onmessage?.({ data: JSON.stringify(frame) }); }
+    emitRaw(data) { this.onmessage?.({ data }); }
     close() { this.readyState = 3; }
     drop() { this.readyState = 3; this.onclose?.(); }
   }
@@ -143,18 +145,67 @@ test("slow initial baselines get 120 seconds independent of serving freshness an
   unopened.manager.stop();
 });
 
-test("repository enrichment follows the pinned merge without reconnecting", async t => {
+test("repository enrichment follows the pinned project merge without changing the cursor", async t => {
   const f = startFixture(); t.after(() => f.manager.stop());
-  const socket = await f.ready();
+  const rows = shell();
+  rows.projects = [
+    { id: "resolved", workspaceRoot: "/resolved", repositoryIdentity: { name: "old" } },
+    { id: "moved", workspaceRoot: "/ours", repositoryIdentity: { name: "ours" } },
+    { id: "fill-null", workspaceRoot: "/fill", repositoryIdentity: null },
+    { id: "keep-ours", workspaceRoot: "/keep", repositoryIdentity: { name: "ours" } },
+  ];
+  const socket = await f.ready(0, "env-A", rows);
   const before = f.manager.read("env-A");
-  const project = { ...shell().projects[0], repositoryIdentity: { provider: "github", owner: "fixture", name: "repo" } };
-  socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot", resolvedRepositoryIdentityRoots: ["/fixture"],
-    snapshot: { ...shell(), projects: [project], threads: [], archivedThreads: [] } }] });
+  socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot", resolvedRepositoryIdentityRoots: ["/resolved"],
+    snapshot: { ...shell(0, 99), projects: [
+      { id: "resolved", workspaceRoot: "/resolved", repositoryIdentity: { name: "theirs" } },
+      { id: "moved", workspaceRoot: "/theirs", repositoryIdentity: { name: "theirs" } },
+      { id: "fill-null", workspaceRoot: "/fill", repositoryIdentity: { name: "theirs" } },
+      { id: "keep-ours", workspaceRoot: "/keep", repositoryIdentity: { name: "theirs" } },
+    ] } }] });
   const enriched = f.manager.read("env-A");
-  assert.deepEqual(enriched.bound.shell.projects[0].repositoryIdentity, project.repositoryIdentity);
+  assert.deepEqual(enriched.bound.shell.projects.map(project => project.repositoryIdentity),
+    [{ name: "theirs" }, { name: "ours" }, { name: "theirs" }, { name: "ours" }]);
+  assert.equal(enriched.bound.shell.snapshotSequence, 1, "global enrichment sequence never replaces our update cursor");
   assert.equal(f.manager.isCurrent(before), false);
   f.time.advance(1000);
   assert.equal(f.wire.sockets.length, 1, "valid enrichment does not start reconnect backoff");
+});
+
+test("recorded scrubbed baseline, newer enrichment, then lower updates retain one connection", async t => {
+  const recorded = JSON.parse(await readFile(new URL("./fixtures/warm-bootstrap-real-sequence.json", import.meta.url)));
+  assert.equal(recorded.provenance.kind, "recorded-scrubbed-t3-shell-sequence");
+  const [baseline, enrichment, ...updates] = recorded.frames;
+  assert.ok(enrichment.snapshot.snapshotSequence > updates.at(-1).sequence);
+  assert.ok(updates.every(frame => frame.kind === "thread.updated"));
+  const rows = {
+    schemaVersion: baseline.snapshot.schemaVersion, snapshotSequence: baseline.snapshot.snapshotSequence,
+    projects: baseline.snapshot.projects.map(project => ({ id: project.id, workspaceRoot: project.root,
+      repositoryIdentity: project.identity === null ? null : { scrubbed: "baseline" } })),
+    threads: Array.from({ length: baseline.snapshot.threads }, (_, index) =>
+      ({ id: `recorded-baseline-${index}`, projectId: baseline.snapshot.projects[0].id, providerInstanceId: "p" })),
+    archivedThreads: [],
+  };
+  const f = startFixture(); t.after(() => f.manager.stop());
+  const socket = await f.ready(0, "env-A", rows);
+  socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: enrichment.kind,
+    resolvedRepositoryIdentityRoots: enrichment.resolvedRepositoryIdentityRoots,
+    snapshot: { schemaVersion: enrichment.snapshot.schemaVersion, snapshotSequence: enrichment.snapshot.snapshotSequence,
+      projects: enrichment.snapshot.projects.map(project => ({ id: project.id, workspaceRoot: project.root,
+        repositoryIdentity: { scrubbed: "enrichment" } })), threads: [], archivedThreads: [] },
+  }] });
+  assert.equal(f.manager.read("env-A").bound.shell.snapshotSequence, baseline.snapshot.snapshotSequence,
+    "the recorded newer enrichment does not advance our cursor");
+  for (const update of updates) socket.emit({ _tag: "Chunk", requestId: "shell", values: [{
+    kind: update.kind, sequence: update.sequence, location: update.location,
+    thread: { id: update.threadId, projectId: update.projectId, providerInstanceId: "p" },
+  }] });
+  const result = f.manager.read("env-A");
+  assert.equal(result.bound.shell.snapshotSequence, updates.at(-1).sequence);
+  assert.deepEqual(result.bound.shell.projects.find(project => project.id === enrichment.snapshot.projects[0].id).repositoryIdentity,
+    { scrubbed: "enrichment" });
+  assert.equal(socket.readyState, 1);
+  assert.equal(f.wire.sockets.length, 1);
 });
 
 test("provider, keybinding and theme config noise refreshes the socket without replacing the generation", async t => {
@@ -167,6 +218,33 @@ test("provider, keybinding and theme config noise refreshes the socket without r
   }
   assert.equal(socket.sent.filter(frame => frame._tag === "Ack" && frame.requestId === "config").length, 5);
   assert.ok(f.manager.read("env-A"), "ignored config noise refreshes serving freshness");
+});
+
+test("synchronized is status-only while snapshot-required still drops", async t => {
+  const f = startFixture(); t.after(() => f.manager.stop());
+  const socket = await f.ready(), lease = f.manager.read("env-A");
+  socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: "synchronized" }] });
+  assert.equal(f.manager.isCurrent(lease), true);
+  socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
+  assert.equal(f.manager.read("env-A"), null);
+});
+
+test("socket parse failures wait at least 60 seconds before rebuilding", async () => {
+  for (const corrupt of [
+    socket => socket.emitRaw("{"),
+    socket => socket.emit({ _tag: "Chunk", requestId: "shell", values: [{ kind: "future.update", sequence: 2 }] }),
+  ]) {
+    const f = startFixture({ random: () => 0.999 });
+    const socket = await f.ready();
+    corrupt(socket);
+    assert.equal(f.manager.read("env-A"), null);
+    f.time.advance(warmBootstrapParseRetryFloorMs - 1);
+    assert.equal(f.wire.sockets.length, 1, "jitter cannot rebuild below the parse-failure floor");
+    f.time.advance(1);
+    await f.wire.waitForSocket(1);
+    assert.equal(f.wire.sockets.length, 2);
+    f.manager.stop();
+  }
 });
 
 test("config changes, malformed updates, snapshot-required and stale heartbeat drop immediately", async () => {
@@ -319,7 +397,7 @@ exec ${JSON.stringify(realGit)} "$@"
   const uncertainPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
   await bounded(heldDescriptor.seen.promise, "uncertain final descriptor was not reached");
   updateAck = Promise.withResolvers();
-  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "future.update", sequence: 3 }] });
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
   await bounded(updateAck.promise, "invalid warm update was not acknowledged");
   heldDescriptor.release.resolve();
   const uncertain = await uncertainPending;
@@ -348,7 +426,7 @@ exec ${JSON.stringify(realGit)} "$@"
   assert.ok(descriptorReads >= beforeSameEnvironment + 3, "warm A was not bracketed before Poolrad settled");
   const beforeReconnect = warmConfig, beforeReconnectShell = warmShell;
   updateAck = Promise.withResolvers();
-  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "future.update", sequence: 4 }] });
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
   await bounded(updateAck.promise, "same-environment invalidation was not acknowledged");
   await releasePoolrad();
   const sameEnvironment = await sameEnvironmentPending;
@@ -365,7 +443,7 @@ exec ${JSON.stringify(realGit)} "$@"
   for (let i = 0; i < 100 && descriptorReads < beforeSwitch + 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.ok(descriptorReads >= beforeSwitch + 3, "warm A was not bracketed before the environment switch");
   updateAck = Promise.withResolvers();
-  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "future.update", sequence: 5 }] });
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
   await bounded(updateAck.promise, "switch invalidation was not acknowledged");
   environmentId = "env-B";
   await releasePoolrad();

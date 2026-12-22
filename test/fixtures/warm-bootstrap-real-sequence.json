@@ -1,0 +1,60 @@
+{
+  "provenance": {
+    "kind": "recorded-scrubbed-t3-shell-sequence",
+    "capturedAt": "2026-12-22T22:48:04Z",
+    "source": "/home/hunter/workspace/t3shepherd-scratch/warm-probe/capture-scrubbed.json",
+    "method": "Selected in exact recorded order from the VP read-only probe. The recorder retained keys, counts, sequences, locations, and consistently scrubbed ids/roots; payload text and repository identity values were not recorded."
+  },
+  "frames": [
+    {
+      "at": 52103,
+      "kind": "snapshot",
+      "snapshot": {
+        "schemaVersion": 2,
+        "snapshotSequence": 3278089,
+        "threads": 3429,
+        "archivedThreads": 0,
+        "projects": [
+          { "id": "project-1", "root": "root-2", "identity": "present" },
+          { "id": "project-3", "root": "root-4", "identity": "present" },
+          { "id": "project-5", "root": "root-6", "identity": "present" },
+          { "id": "project-7", "root": "root-8", "identity": null },
+          { "id": "project-9", "root": "root-10", "identity": "present" }
+        ]
+      }
+    },
+    {
+      "at": 52302,
+      "kind": "snapshot",
+      "snapshot": {
+        "schemaVersion": 2,
+        "snapshotSequence": 3278183,
+        "threads": 0,
+        "archivedThreads": 0,
+        "projects": [
+          { "id": "project-1", "root": "root-2", "identity": "present" },
+          { "id": "project-5", "root": "root-6", "identity": "present" }
+        ]
+      },
+      "resolvedRepositoryIdentityRoots": ["root-6", "root-2"]
+    },
+    {
+      "at": 52801,
+      "kind": "thread.updated",
+      "sequence": 3278090,
+      "location": "active",
+      "threadId": "thread-11",
+      "threadKeys": 59,
+      "projectId": "project-3"
+    },
+    {
+      "at": 52801,
+      "kind": "thread.updated",
+      "sequence": 3278091,
+      "location": "active",
+      "threadId": "thread-12",
+      "threadKeys": 58,
+      "projectId": "project-5"
+    }
+  ]
+}
