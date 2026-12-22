@@ -55,45 +55,11 @@ reset time uses the same form.
 
 ## OpenRouter request forecast observations
 
-The optional Pi OpenRouter coordinator extension writes a private SQLite store
-under the active Pi agent directory. `readProviderPacing` invokes one bounded
-isolated helper after provider quota reads finish. The helper opens the source
-with `O_NOFOLLOW|O_NONBLOCK`, rejects every existing SQLite sidecar and a WAL
-header before SQLite is loaded, and copies a pre/post-validated consistent
-rollback-mode image into a private temporary snapshot. SQLite opens only that
-snapshot, which is unlinked before queries; the helper enforces the writer's
-exact strict schema and 100,000-row bound before grouping. The parent removes
-the scratch directory on every outcome. Only sanitized aggregate counts cross
-stdout, never database bytes or pseudonyms.
-
-The helper has a ten-second process deadline. This adds one short process to a
-default pacing read, but keeps source descriptors and POSIX lock effects out of
-the long-lived caller, prevents SQLite from following a substituted source
-path, and avoids persistent copies or source-side WAL/SHM creation. A missing,
-locked, sidecar-bearing, WAL-mode, changing, substituted, oversized,
-unrecognized, over-limit or corrupt store simply leaves request history
-unknown; no raw error or filesystem path enters pacing output.
-
-Forecast samples are deliberately limited in meaning. For each qualified
-`openrouter/<vendor>/<model>:free` model, response rows are grouped by the
-extension's pseudonymous Pi session and the latest 50 session groups feed the
-selector's nearest-rank p90. This is a **per-session proxy for job requests,
-not run attribution**. Every observed response counts, including provider
-retries; NULL reservation rows do not count. Anonymous sessions are not mixed,
-and request rows never imply task or run success. Session pseudonyms, response
-rows, identifiers and database paths are not returned. Rows older than the
-extension's seven-day retention horizon or later than the pacing clock are not
-used. Provider quota rows finish before this private observation read, and
-final eligibility uses a fresh post-read clock, so a UTC rollover or cooldown
-recorded during a slow provider read applies immediately. An active
-account-wide cooldown from the same store excludes every qualified OpenRouter
-candidate until its epoch-millisecond deadline.
-
-The validated daily `{used, limit, remaining}` account reading remains the sole
-budget authority. Observation history can only forecast whether a qualified
-candidate appears to fit that remaining count; it cannot add quota, override a
-refusal, infer success or authorize paid fallback. Explicit `history` and
-`cooldowns` injections remain available for pure computation and fixtures.
+Default private routing reads the installed Pi coordinator's owner-only SQLite store read-only with a 150 ms busy timeout.
+One transaction reads its application ID, account cooldown and grouped responses; missing, busy or malformed state is unknown.
+Retries count, reservations do not, and a session is excluded until its last response is strictly older than ten minutes.
+The latest 50 retained groups per qualified free model feed p90; daily account totals remain the sole budget authority.
+No row, pseudonym, path or raw error is returned; provider reads finish first, eligibility uses a fresh post-read clock, and explicit injections remain pure.
 
 ## Credential rules
 
