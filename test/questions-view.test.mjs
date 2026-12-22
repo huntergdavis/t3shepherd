@@ -3508,6 +3508,73 @@ const inboxThread = (id, title, { minutes, updatedMinutes, role = "user", text, 
 });
 
 const inboxRows = (view) => view.content.querySelector("ol").children;
+const inboxReply = (row) => row.querySelectorAll("details").find((item) => item.querySelector("summary")?.textContent === "Reply");
+const openInboxReply = (row) => {
+  const reply = inboxReply(row);
+  reply.open = true;
+  reply.emit("toggle");
+  return reply;
+};
+
+for (const size of [351, 1000, 3350]) test(`closed Inbox reply rows stay bounded at ${size} threads`, async (t) => {
+  const threads = Array.from({ length: size }, (_, index) =>
+    inboxThread("thread-" + index, "Thread " + index, { minutes: index + 1, updatedMinutes: index + 1, text: "body " + index }));
+  const view = await mountInbox(t, threads);
+  const rows = inboxRows(view);
+  assert.equal(rows.length, size);
+  assert.ok(rows.every((row) => [...row.descendants()].length <= 24), "each closed row has a constant element bound");
+  assert.ok(rows.every((row) => row.querySelector("select") === null), "closed uninitialized rows have no recipient select");
+});
+
+test("Inbox builds one reply composer on first open with the row recipient selected", async (t) => {
+  const view = await mountInbox(t, [
+    inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha" }),
+    inboxThread("beta", "Beta thread", { minutes: 2, updatedMinutes: 2, text: "beta" }),
+  ]);
+  const row = inboxRows(view)[0];
+  const reply = inboxReply(row);
+  assert.equal(reply.querySelector("select"), null);
+  openInboxReply(row);
+  const select = reply.querySelector("select"), answer = reply.querySelector("textarea");
+  assert.equal(select.value, "alpha");
+  assert.equal(select.querySelectorAll("option").length, 2);
+  reply.open = false;
+  reply.emit("toggle");
+  openInboxReply(row);
+  assert.equal(reply.querySelector("select"), select);
+  assert.equal(reply.querySelector("textarea"), answer);
+  assert.equal(reply.querySelectorAll("select").length, 1);
+});
+
+test("Inbox reply draft and destination survive close, reopen, and list re-render", async (t) => {
+  const view = await mountInbox(t, [
+    inboxThread("alpha", "Alpha thread", { minutes: 1, updatedMinutes: 1, text: "alpha" }),
+    inboxThread("beta", "Beta thread", { minutes: 2, updatedMinutes: 2, text: "beta" }),
+  ]);
+  const row = inboxRows(view)[0];
+  const reply = openInboxReply(row);
+  reply.querySelector("select").value = "beta";
+  reply.querySelector("textarea").value = "kept reply";
+  reply.open = false;
+  reply.emit("toggle");
+  openInboxReply(row);
+  assert.equal(reply.querySelector("select").value, "beta");
+  assert.equal(reply.querySelector("textarea").value, "kept reply");
+  reply.open = false;
+  reply.emit("toggle");
+
+  view.href.hash = "#projects";
+  await view.refresh();
+  view.href.hash = "#inbox";
+  await view.refresh();
+  const restored = inboxReply(inboxRows(view)[0]);
+  assert.equal(restored.open, false);
+  assert.equal(restored.querySelector("select").value, "beta");
+  assert.equal(restored.querySelector("textarea").value, "kept reply");
+  openInboxReply(inboxRows(view)[0]);
+  assert.equal(restored.querySelector("select").value, "beta");
+  assert.equal(restored.querySelector("textarea").value, "kept reply");
+});
 
 test("Inbox renders compact rows ordered by the latest visible message", async (t) => {
   const view = await mountInbox(t, [
@@ -3636,7 +3703,10 @@ test("quoting a drawer message pre-fills that thread's reply box and sends nothi
   const row = inboxRows(view)[0];
   await findControl(row, "Messages (3)").onclick();
   await settle();
+  assert.equal(row.querySelector("textarea"), null, "the closed reply is still uninitialized");
+  await findControl(row.querySelector("section"), "Quote").onclick();
   const replyBox = row.querySelector("textarea");
+  assert.match(replyBox.value, /> Coordinator, 2026-11-19 07:56:28 UTC: the verdict body/);
   replyBox.value = "my own draft";
   await findControl(row.querySelector("section"), "Quote").onclick();
   const boxes = view.content.querySelectorAll("textarea");
@@ -4414,7 +4484,7 @@ test("independent delayed Inbox reply cannot send after replacement by B", async
  let hold=false;
  const v=await mountShellList(t,"#inbox",undefined,{decisionFixture:decisionIssue(1,"Fixture"),holdTicket(){if(hold){started.resolve();return held.promise;}}});
  const row=inboxRows(v)[0];
- row.querySelector("textarea").value="fixture A draft";
+ openInboxReply(row).querySelector("textarea").value="fixture A draft";
  hold=true;
  const sending=findControl(row,"Send").onclick();
  await started.promise;hold=false;
@@ -4434,7 +4504,7 @@ test("Inbox reply cannot dispatch if its socket opens after an environment switc
     holdSocketOpen() { if (hold) { hold = false; started.resolve(); return held.promise; } },
   });
   const row = inboxRows(v)[0];
-  row.querySelector("textarea").value = "fixture A draft";
+  openInboxReply(row).querySelector("textarea").value = "fixture A draft";
   hold = true;
   const sending = findControl(row, "Send").onclick();
   try {
@@ -4446,14 +4516,19 @@ test("Inbox reply cannot dispatch if its socket opens after an environment switc
   } finally { held.resolve(); }
 });
 
-test("Inbox reply sends normally on a verified unchanged environment", async (t) => {
-  const v = await mountShellList(t, "#inbox", undefined, { decisionFixture: decisionIssue(1, "Fixture") });
-  const row = inboxRows(v)[0];
-  row.querySelector("textarea").value = "same environment";
-  await findControl(row, "Send").onclick(); await settle();
+test("Inbox reply sends to the editable selected recipient", async (t) => {
+  const beta = { id: "beta", projectId: "project", title: "Beta thread", status: "idle" };
+  const v = await mountShellList(t, "#inbox", undefined, {
+    decisionFixture: decisionIssue(1, "Fixture"), extraThreads: [beta],
+  });
+  const row = inboxRows(v).find((candidate) => /Fixture thread/.test(v.text(candidate)));
+  const reply = openInboxReply(row);
+  reply.querySelector("select").value = "beta";
+  reply.querySelector("textarea").value = "same environment";
+  await findControl(reply, "Send").onclick(); await settle();
   const sent = v.sockets.flatMap((socket) => socket.sent).filter((item) => item.payload?.type === "message.dispatch");
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].payload.threadId, "worker");
+  assert.equal(sent[0].payload.threadId, "beta");
   assert.equal(sent[0].payload.text, "same environment");
 });
 
@@ -4480,7 +4555,7 @@ test("Inbox compose cannot dispatch a held ticket after unpair", async (t) => {
 
 for (const kind of ["reply", "compose"]) test(`retained Inbox ${kind} sends after verified page restore`, async (t) => {
   const v = await mountShellList(t, "#inbox", undefined, { decisionFixture: decisionIssue(1, "Fixture") });
-  const panel = kind === "reply" ? inboxRows(v)[0] : v.content.querySelectorAll("details").find((item) => item.querySelector("summary")?.textContent === "Compose");
+  const panel = kind === "reply" ? openInboxReply(inboxRows(v)[0]) : v.content.querySelectorAll("details").find((item) => item.querySelector("summary")?.textContent === "Compose");
   if (kind === "compose") panel.querySelector("select").value = "worker";
   panel.querySelector("textarea").value = "retained draft";
   v.events.get("pagehide")({ persisted: true });
@@ -4500,7 +4575,7 @@ test("an Inbox send started before page restore remains fenced after restore", a
     decisionFixture: decisionIssue(1, "Fixture"),
     holdTicket() { if (hold) { hold = false; started.resolve(); return held.promise; } },
   });
-  const panel = inboxRows(v)[0]; panel.querySelector("textarea").value = "old attempt";
+  const panel = openInboxReply(inboxRows(v)[0]); panel.querySelector("textarea").value = "old attempt";
   hold = true;
   const sending = findControl(panel, "Send").onclick();
   try {

@@ -1092,7 +1092,7 @@ function navBar(view) {
   // decides each thread's "Answer questions" link, stays observable by tests. No badge is rendered.
   if (nav) { if (state) nav.dataset.questionsCount = countLabel(); else delete nav.dataset.questionsCount; }
 }
-function compose(thread) {
+function compose(thread, draft) {
   const generation = version, environmentId = state.env.environmentId;
   const text = tag("textarea");
   text.rows = 2;
@@ -1110,7 +1110,14 @@ function compose(thread) {
     select.append(o);
   }
   if (thread) select.value = thread;
-  select.dataset.initialValue = select.value;
+  const initialRecipient = select.value;
+  if (draft?.recipient && state.threads.some((t) => t.id === draft.recipient))
+    select.value = draft.recipient;
+  text.value = draft?.text || "";
+  select.dataset.initialValue = initialRecipient;
+  const saveDraft = () => draft?.save(select.value, text.value);
+  select.addEventListener("change", saveDraft);
+  text.addEventListener("input", saveDraft);
   const form = tag("div");
   let sendEpoch, sendLifecycle;
   form.append(
@@ -1147,6 +1154,11 @@ function compose(thread) {
         if (current()) throw error;
         return;
       }
+      if (draft) {
+        select.value = thread;
+        text.value = "";
+        draft.save(select.value, text.value);
+      }
       feedback("Sent to " + address(recipient));
       await refresh();
     }, () => generation === version && state?.env.environmentId === environmentId &&
@@ -1159,6 +1171,7 @@ function compose(thread) {
 // newer snapshot, so an open conversation and its fetched messages must outlive
 // the re-render without a second read.
 const inboxDrawers = new Map();
+const inboxReplies = new Map();
 const drawerKey = (thread) => JSON.stringify([thread.projectId, thread.id]);
 
 const relativeTime = (iso) => {
@@ -1288,14 +1301,15 @@ function messageItem(m, drawer) {
   li.append(head, ...messageBody(m.text));
   li.append(
     action("Quote", () => {
-      if (drawer.reply) drawer.reply.open = true;
-      if (drawer.answer) {
+      const answer = drawer.ensureReply?.() || drawer.answer;
+      if (answer) {
         // Append: a quote must never replace something the owner already typed.
-        const existing = drawer.answer.value;
+        const existing = answer.value;
         const quote = quoteText(m);
-        drawer.answer.value = existing.trim()
+        answer.value = existing.trim()
           ? existing.replace(/\s+$/, "") + "\n\n" + quote
           : quote;
+        drawer.saveReply?.();
         feedback(
           existing.trim()
             ? "Quote appended to the reply box."
@@ -1330,7 +1344,7 @@ async function loadMessages(t, drawer) {
   }
 }
 
-function toggleDrawer(t, panel, toggle, reply, answer) {
+function toggleDrawer(t, panel, toggle, reply, answer, ensureReply, saveReply) {
   if (inboxDrawers.has(drawerKey(t))) {
     inboxDrawers.delete(drawerKey(t));
     panel.hidden = true;
@@ -1338,7 +1352,8 @@ function toggleDrawer(t, panel, toggle, reply, answer) {
     return;
   }
   const drawer = {
-    panel, toggle, reply, answer, environmentId: state.env.environmentId,
+    panel, toggle, reply, answer, ensureReply, saveReply,
+    environmentId: state.env.environmentId,
     messages: null, error: null, loading: false,
   };
   inboxDrawers.set(drawerKey(t), drawer);
@@ -1370,14 +1385,49 @@ function threadRow(t) {
     li.append(excerpt);
   }
   if (t.lastError) li.append(tag("p", t.lastError, "error"));
+  const key = drawerKey(t);
   const reply = tag("details");
-  reply.append(tag("summary", "Reply"), compose(t.id));
-  const answer = reply.querySelector("textarea");
+  const saved = inboxReplies.get(key);
+  const replyState = saved || { initialized: false, open: false, recipient: t.id, text: "" };
+  if (replyState.select) replyState.recipient = replyState.select.value;
+  if (replyState.answer) replyState.text = replyState.answer.value;
+  reply.open = replyState.open;
+  reply.append(tag("summary", "Reply"));
+  let answer;
+  const saveReply = () => {
+    if (replyState.select) replyState.recipient = replyState.select.value;
+    if (replyState.answer) replyState.text = replyState.answer.value;
+  };
+  const ensureReply = (open = false) => {
+    if (open) reply.open = replyState.open = true;
+    if (!replyState.form || replyState.form.parentNode !== reply) {
+      inboxReplies.set(key, replyState);
+      replyState.form = compose(t.id, {
+        recipient: replyState.recipient,
+        text: replyState.text,
+        save(recipient, text) {
+          replyState.recipient = recipient;
+          replyState.text = text;
+        },
+      });
+      replyState.select = replyState.form.querySelector("select");
+      replyState.answer = replyState.form.querySelector("textarea");
+      replyState.initialized = true;
+      reply.append(replyState.form);
+    }
+    answer = replyState.answer;
+    return answer;
+  };
+  reply.addEventListener("toggle", () => {
+    replyState.open = reply.open;
+    if (reply.open) ensureReply();
+  });
+  if (replyState.initialized || replyState.open) ensureReply();
   const panel = tag("section", "", "thread-messages");
   const toggle = action(
     Number.isFinite(t.itemCount) ? "Messages (" + t.itemCount + ")" : "Messages",
     () =>
-      toggleDrawer(t, panel, toggle, reply, answer),
+      toggleDrawer(t, panel, toggle, reply, answer, () => ensureReply(true), saveReply),
   );
   const drawer = inboxDrawers.get(drawerKey(t));
   panel.hidden = !drawer;
@@ -1395,6 +1445,8 @@ function threadRow(t) {
     drawer.toggle = toggle;
     drawer.reply = reply;
     drawer.answer = answer;
+    drawer.ensureReply = () => ensureReply(true);
+    drawer.saveReply = saveReply;
     renderDrawer(t, drawer);
     if (!drawer.messages && !drawer.loading && !drawer.error)
       loadMessages(t, drawer);
@@ -1409,6 +1461,8 @@ function inbox() {
   const activeDrawers = new Set(state.threads.map(drawerKey));
   for (const key of inboxDrawers.keys())
     if (!activeDrawers.has(key)) inboxDrawers.delete(key);
+  for (const key of inboxReplies.keys())
+    if (!activeDrawers.has(key)) inboxReplies.delete(key);
   if (!state.threads.length) {
     content.append(
       tag(
@@ -3612,6 +3666,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
       unattributedSessions = undefined;
       issueCache = {};
       inboxDrawers.clear();
+      inboxReplies.clear();
       seenLanes.clear();
       completedNative = new Map();
       nativeAccepted = new Map();
@@ -3647,6 +3702,7 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     if (!state || next.env.environmentId !== state.env.environmentId) {
       issueCache = {};
       inboxDrawers.clear();
+      inboxReplies.clear();
       seenLanes.clear();
       completedNative = new Map();
       nativeAccepted = new Map();
@@ -3715,7 +3771,10 @@ async function refresh(snapshot, ownerAccessRequired = false, snapshotTicket) {
     if (isShellView(view)) {
       shellPause = row(
         tag("p", "Updates paused while you edit or have unsent changes."),
-        action("Refresh and discard unsent edits", refresh),
+        action("Refresh and discard unsent edits", () => {
+          inboxReplies.clear();
+          return refresh();
+        }),
       );
       shellPause.hidden = true;
       content.append(shellPause);
