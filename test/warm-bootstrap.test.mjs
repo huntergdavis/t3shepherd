@@ -2,11 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { once } from "node:events";
-import { closeSync, openSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { closeSync, existsSync, openSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createWarmBootstrap, loadWarmBootstrapBearer, warmBootstrapInitialDeadlineMs } from "../lib/warm-bootstrap.mjs";
 import { installBoundWebSocket } from "./fixtures/bound-websocket.mjs";
 
@@ -216,8 +216,9 @@ test("drop/restart replaces the generation and an environment switch cannot serv
 });
 
 test("GET bootstrap refreshes ordered advances and falls cold on an uncertain final lease", async t => {
-  let warmConfig = 0, warmShell = 0, bearerTickets = 0, cookieTickets = 0, descriptorReads = 0;
+  let environmentId = "env-A", warmConfig = 0, warmShell = 0, bearerTickets = 0, cookieTickets = 0, descriptorReads = 0;
   let liveShell = shell(2), warmPeer, updateAck, heldDescriptor;
+  const cookieTicketEnvironments = [];
   const upstreamSockets = new Set();
   const upstream = http.createServer(async (req, res) => {
     res.setHeader("content-type", "application/json");
@@ -228,27 +229,52 @@ test("GET bootstrap refreshes ordered advances and falls cold on an uncertain fi
     if (req.url === "/.well-known/t3/environment") {
       descriptorReads++;
       if (descriptorReads === heldDescriptor?.at) { heldDescriptor.seen.resolve(); await heldDescriptor.release.promise; }
-      return res.end(JSON.stringify({ environmentId: "env-A" }));
+      return res.end(JSON.stringify({ environmentId }));
     }
     if (req.url === "/api/auth/websocket-ticket/rpc") {
-      if (req.headers.authorization) bearerTickets++; else cookieTickets++;
+      if (req.headers.authorization) bearerTickets++;
+      else { cookieTickets++; cookieTicketEnvironments.push(environmentId); }
       return res.end(JSON.stringify({ ticket: "fixture" }));
     }
     res.end("{}");
   });
   upstream.on("connection", socket => { upstreamSockets.add(socket); socket.on("close", () => upstreamSockets.delete(socket)); });
-  installBoundWebSocket(upstream, () => ({ environment: { environmentId: "env-A" },
-    settings: config("env-A").settings, shell: liveShell,
-    onConnected: peer => { warmPeer ??= peer; },
-    onAck: requestId => { if (requestId === "shell") updateAck?.resolve(); },
-    onSubscribeConfig: () => warmConfig++, onShell: () => warmShell++ }));
+  installBoundWebSocket(upstream, () => {
+    let peer;
+    const socketEnvironment = environmentId;
+    return { environment: { environmentId: socketEnvironment },
+      settings: config(socketEnvironment).settings, shell: liveShell,
+      onConnected: connected => { peer = connected; },
+      onAck: requestId => { if (requestId === "shell") updateAck?.resolve(); },
+      onSubscribeConfig: () => { warmPeer = peer; warmConfig++; }, onShell: () => warmShell++ };
+  });
   upstream.listen(0, "127.0.0.1"); await once(upstream, "listening");
   const reserve = http.createServer(); reserve.listen(0, "127.0.0.1"); await once(reserve, "listening");
   const port = reserve.address().port; await new Promise(resolve => reserve.close(resolve));
   const dir = await mkdtemp(path.join(os.tmpdir(), "warm-bootstrap-route-"));
+  const repo = path.join(dir, "poolrad");
+  await mkdir(path.join(repo, "docs", "re"), { recursive: true });
+  await writeFile(path.join(repo, "docs/re/progress.json"), JSON.stringify({ merged_c_callables: 381, locked_denominator: 813 }));
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
+  git("init", "-q"); git("add", "docs/re/progress.json");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Progress fixture");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const gateDir = path.join(dir, "poolrad-gate"), binDir = path.join(dir, "bin");
+  await mkdir(gateDir, { recursive: true }); await mkdir(binDir, { recursive: true });
+  await writeFile(path.join(binDir, "git"), `#!/bin/sh
+if [ -f ${JSON.stringify(gateDir + "/gate")} ] && [ "$1" = "-C" ] && [ "$3" = "show" ] && [ "$4" = "refs/remotes/origin/main:docs/re/progress.json" ]; then
+  trap '' TERM
+  echo started > ${JSON.stringify(gateDir + "/started")}
+  while [ ! -f ${JSON.stringify(gateDir + "/release")} ]; do sleep 0.02; done
+  rm -f ${JSON.stringify(gateDir + "/gate")} ${JSON.stringify(gateDir + "/started")} ${JSON.stringify(gateDir + "/release")}
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`, { mode: 0o755 });
   const credential = path.join(dir, "reader"); await writeFile(credential, "synthetic-reader", { mode: 0o600 });
   const fd = openSync(credential, "r");
   const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir,
+    DESK_POOLRAD_REPO: repo, PATH: binDir + ":" + process.env.PATH,
     DESK_WARM_BOOTSTRAP: "1", T3_URL: `http://127.0.0.1:${upstream.address().port}` },
     stdio: ["ignore", "ignore", "ignore", fd] });
   const exited = once(child, "exit");
@@ -289,6 +315,7 @@ test("GET bootstrap refreshes ordered advances and falls cold on an uncertain fi
   assert.equal(cookieTickets, 0, "an ordered warm advance refreshes the lease without a cold socket");
 
   heldDescriptor = { at: descriptorReads + 4, seen: Promise.withResolvers(), release: Promise.withResolvers() };
+  const beforeUncertainReconnect = warmConfig, beforeUncertainReconnectShell = warmShell;
   const uncertainPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
   await bounded(heldDescriptor.seen.promise, "uncertain final descriptor was not reached");
   updateAck = Promise.withResolvers();
@@ -298,6 +325,55 @@ test("GET bootstrap refreshes ordered advances and falls cold on an uncertain fi
   const uncertain = await uncertainPending;
   assert.equal(uncertain.status, 200); assert.equal((await uncertain.json()).shell.threads.length, 3);
   assert.equal(cookieTickets, 1, "an invalidated final lease falls back to one owner socket");
+
+  const armPoolrad = () => writeFile(path.join(gateDir, "gate"), "");
+  const waitForPoolrad = async () => {
+    const started = path.join(gateDir, "started");
+    for (let i = 0; i < 150 && !existsSync(started); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(existsSync(started), true, "Poolrad read did not reach its fixture gate");
+  };
+  const releasePoolrad = () => writeFile(path.join(gateDir, "release"), "");
+  const waitForWarmReconnect = async (previousConfig, previousShell) => {
+    for (let i = 0; i < 150 && (warmConfig <= previousConfig || warmShell <= previousShell); i++)
+      await new Promise(resolve => setTimeout(resolve, 20));
+    assert.ok(warmConfig > previousConfig && warmShell > previousShell, "warm source did not reconnect");
+  };
+  await waitForWarmReconnect(beforeUncertainReconnect, beforeUncertainReconnectShell);
+
+  const beforeSameEnvironment = descriptorReads;
+  await armPoolrad();
+  const sameEnvironmentPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
+  await waitForPoolrad();
+  for (let i = 0; i < 100 && descriptorReads < beforeSameEnvironment + 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(descriptorReads >= beforeSameEnvironment + 3, "warm A was not bracketed before Poolrad settled");
+  const beforeReconnect = warmConfig, beforeReconnectShell = warmShell;
+  updateAck = Promise.withResolvers();
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "future.update", sequence: 4 }] });
+  await bounded(updateAck.promise, "same-environment invalidation was not acknowledged");
+  await releasePoolrad();
+  const sameEnvironment = await sameEnvironmentPending;
+  assert.equal(sameEnvironment.status, 200);
+  assert.equal((await sameEnvironment.json()).env.environmentId, "env-A");
+  assert.equal(cookieTickets, 2, "lost warm A falls back to one cold A read");
+  assert.equal(cookieTicketEnvironments.at(-1), "env-A");
+  await waitForWarmReconnect(beforeReconnect, beforeReconnectShell);
+
+  const beforeSwitch = descriptorReads;
+  await armPoolrad();
+  const switchedPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
+  await waitForPoolrad();
+  for (let i = 0; i < 100 && descriptorReads < beforeSwitch + 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(descriptorReads >= beforeSwitch + 3, "warm A was not bracketed before the environment switch");
+  updateAck = Promise.withResolvers();
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "future.update", sequence: 5 }] });
+  await bounded(updateAck.promise, "switch invalidation was not acknowledged");
+  environmentId = "env-B";
+  await releasePoolrad();
+  const switched = await switchedPending;
+  assert.equal(switched.status, 503);
+  assert.match((await switched.json()).error, /environment changed/i);
+  assert.equal(cookieTickets, 2, "switching A to B after owner auth opens no cold B socket");
+  assert.equal(cookieTicketEnvironments.includes("env-B"), false);
 });
 
 test("warm GET binds the owner verdict to the environment before serving cached bytes", async t => {
