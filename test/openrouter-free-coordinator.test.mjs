@@ -138,12 +138,16 @@ test("both hooks leave paid OpenRouter and unrelated providers completely untouc
   const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5 });
   const payload = { prompt: "private", nested: { secret: "fixture-secret" } };
 
+  let abortAccesses = 0;
   for (const ctx of [
     context("anthropic", "fixture-paid"),
     context("openrouter", "nvidia/nemotron"),
   ]) {
     Object.defineProperty(ctx, "abort", {
-      get() { assert.fail("the coordinator must not inspect the abort property"); },
+      get() {
+        abortAccesses++;
+        return () => {};
+      },
     });
     assert.equal(await coordinator.beforeProviderRequest({ payload }, ctx), undefined);
     assert.equal(coordinator.afterProviderResponse({
@@ -151,6 +155,7 @@ test("both hooks leave paid OpenRouter and unrelated providers completely untouc
       headers: { "x-private": "fixture-secret", "x-ratelimit-remaining": "0" },
     }, ctx), undefined);
   }
+  assert.equal(abortAccesses, 0);
   await assert.rejects(readFile(statePath), { code: "ENOENT" });
 });
 
@@ -279,19 +284,34 @@ test("cumulative contention shares one ninety-second budget across reservation a
   assert.equal(reservations.length, 2, "the exhausted contender must not reserve a slot");
 });
 
-test("elapsed lock time is charged before a reservation can be committed", async t => {
-  const { statePath } = await fixture(t, "openrouter-free-lock-budget-");
-  const readings = [0, 0, 0, OPENROUTER_MAX_REQUEST_WAIT_MS];
-  let readIndex = 0;
+test("budget exhaustion after reservation writes rolls back the row and slot update", async t => {
+  const { statePath } = await fixture(t, "openrouter-free-commit-budget-");
+  let monotonic = 0;
+  const originalPrepare = DatabaseSync.prototype.prepare;
+  DatabaseSync.prototype.prepare = function prepareWithBudgetCheckpoint(sql) {
+    const statement = originalPrepare.call(this, sql);
+    if (!sql.includes("INSERT INTO observations(")) return statement;
+    return new Proxy(statement, {
+      get(target, property) {
+        if (property !== "run") return Reflect.get(target, property, target);
+        return (...args) => {
+          const result = target.run(...args);
+          monotonic = OPENROUTER_MAX_REQUEST_WAIT_MS;
+          return result;
+        };
+      },
+    });
+  };
+  t.after(() => { DatabaseSync.prototype.prepare = originalPrepare; });
   const coordinator = createOpenRouterFreeCoordinator({
     statePath,
     slotMs: 5,
     now: () => 25_000_000,
-    monotonicNow: () => readings[Math.min(readIndex++, readings.length - 1)],
-    sleep: async () => assert.fail("an exhausted lock budget must not sleep"),
+    monotonicNow: () => monotonic,
+    sleep: async () => assert.fail("an exhausted commit budget must not sleep"),
   });
 
-  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/lock-budget:free", "lock-budget"));
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/commit-budget:free", "commit-budget"));
   const state = readOpenRouterCoordinatorState(statePath);
   assert.equal(state.coordination.nextSlotMs, 0);
   assert.deepEqual(state.observations, []);

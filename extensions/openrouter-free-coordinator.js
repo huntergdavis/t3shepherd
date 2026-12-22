@@ -90,25 +90,48 @@ function prepareDatabaseFile(path) {
   return privateFile(path);
 }
 
-function transaction(db, operation) {
-  db.exec("BEGIN IMMEDIATE");
+function remainingBudget(remainingWaitMs) {
+  if (!remainingWaitMs) return undefined;
+  const remaining = remainingWaitMs();
+  if (!(remaining > 0)) throw new Error("OpenRouter coordinator wait budget exhausted");
+  return remaining;
+}
+
+function databaseStep(db, options, operation, checkAfter = true) {
+  const remaining = remainingBudget(options.remainingWaitMs);
+  const timeout = remaining === undefined
+    ? options.busyTimeoutMs
+    : Math.min(options.busyTimeoutMs, Math.max(0, Math.floor(remaining)));
+  db.exec(`PRAGMA busy_timeout = ${timeout}`);
+  const value = operation();
+  if (checkAfter) remainingBudget(options.remainingWaitMs);
+  return value;
+}
+
+function transaction(db, operation, options) {
   try {
+    databaseStep(db, options, () => db.exec("BEGIN IMMEDIATE"));
     const value = operation();
-    db.exec("COMMIT");
+    remainingBudget(options.remainingWaitMs); // Roll back writes if the total budget expired before commit.
+    databaseStep(db, options, () => db.exec("COMMIT"), false);
     return value;
   } catch (error) {
-    try { db.exec("ROLLBACK"); } catch {}
+    try {
+      db.exec("PRAGMA busy_timeout = 0");
+      db.exec("ROLLBACK");
+    } catch {}
     throw error;
   }
 }
 
-function initialize(db) {
+function initialize(db, options) {
   const marker = db.prepare("PRAGMA application_id");
-  if (marker.get().application_id === applicationId) return;
+  if (databaseStep(db, options, () => marker.get()).application_id === applicationId) return;
   transaction(db, () => {
-    const current = marker.get().application_id;
+    const current = databaseStep(db, options, () => marker.get()).application_id;
     if (current === applicationId) return;
-    if (current !== 0 || db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+    if (current !== 0 || databaseStep(db, options,
+      () => db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get())) {
       throw new Error("Unrecognized OpenRouter coordinator database");
     }
     db.exec(`
@@ -130,34 +153,33 @@ function initialize(db) {
       CREATE INDEX observations_time ON observations(observed_at_ms);
       PRAGMA application_id = ${applicationId};
     `);
-  });
+  }, options);
 }
 
-function withDatabase(path, readOnly, operation, busyTimeoutMs = 150) {
+function withDatabase(path, readOnly, operation, busyTimeoutMs = 150, remainingWaitMs) {
   const expected = prepareDatabaseFile(path);
   const db = new DatabaseSync(path, { readOnly, timeout: 0 });
+  const options = { busyTimeoutMs: Math.max(0, Math.floor(busyTimeoutMs)), remainingWaitMs };
   try {
     privateFile(path, expected);
-    db.exec(`
-      PRAGMA busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))};
-      PRAGMA trusted_schema = OFF;
-      PRAGMA synchronous = FULL;
-    `);
+    databaseStep(db, options, () => db.exec("PRAGMA trusted_schema = OFF"));
+    databaseStep(db, options, () => db.exec("PRAGMA synchronous = FULL"));
     if (!readOnly) {
-      if (db.prepare("PRAGMA journal_mode = DELETE").get().journal_mode !== "delete") {
+      const mode = databaseStep(db, options, () => db.prepare("PRAGMA journal_mode = DELETE").get());
+      if (mode.journal_mode !== "delete") {
         throw new Error("OpenRouter coordinator requires SQLite rollback journaling");
       }
     }
-    initialize(db);
+    initialize(db, options);
     if (!readOnly) {
-      const { page_size: pageSize } = db.prepare("PRAGMA page_size").get();
+      const { page_size: pageSize } = databaseStep(db, options, () => db.prepare("PRAGMA page_size").get());
       const maxPages = Math.floor(maxDatabaseBytes / pageSize);
-      if (db.prepare(`PRAGMA max_page_count = ${maxPages}`).get().max_page_count > maxPages) {
-        throw new Error("OpenRouter coordinator database is too large");
-      }
-      db.exec("PRAGMA journal_size_limit = 262144; PRAGMA cache_spill = OFF");
+      const pages = databaseStep(db, options, () => db.prepare(`PRAGMA max_page_count = ${maxPages}`).get());
+      if (pages.max_page_count > maxPages) throw new Error("OpenRouter coordinator database is too large");
+      databaseStep(db, options, () => db.exec("PRAGMA journal_size_limit = 262144"));
+      databaseStep(db, options, () => db.exec("PRAGMA cache_spill = OFF"));
     }
-    return operation(db);
+    return operation(db, options);
   } finally {
     db.close();
     privateFile(path);
@@ -183,14 +205,14 @@ function reserve(path, sample, options) {
   validateObservation(sample);
   const { now, model, sessionPseudonym } = sample;
   const { slotMs, retentionMs, maxRows, busyTimeoutMs, remainingWaitMs } = options;
-  return withDatabase(path, false, db => transaction(db, () => {
+  return withDatabase(path, false, (db, lockOptions) => transaction(db, () => {
     const state = db.prepare("SELECT next_slot_ms AS nextSlot, cooldown_until_ms AS cooldownUntil FROM coordination WHERE singleton = 1").get();
     if (!state || !Number.isSafeInteger(state.nextSlot) || !Number.isSafeInteger(state.cooldownUntil) ||
         state.nextSlot < 0 || state.cooldownUntil < 0 ||
         state.nextSlot > now + maxCooldownMs || state.cooldownUntil > now + maxCooldownMs) {
       throw new Error("Invalid OpenRouter coordinator timing state");
     }
-    if (!(remainingWaitMs() > 0)) return { reserved: false, exhausted: true };
+    remainingBudget(remainingWaitMs);
     const waitUntil = Math.max(now, state.nextSlot, state.cooldownUntil);
     if (waitUntil > now) return { reserved: false, waitUntil };
     db.prepare("UPDATE coordination SET next_slot_ms = ? WHERE singleton = 1").run(now + slotMs);
@@ -199,7 +221,7 @@ function reserve(path, sample, options) {
     ) VALUES (?, ?, NULL, ?, NULL, NULL, NULL)`).run(now, model, sessionPseudonym);
     prune(db, now, retentionMs, maxRows);
     return { reserved: true, reservedAt: now };
-  }), busyTimeoutMs);
+  }, lockOptions), busyTimeoutMs, remainingWaitMs);
 }
 
 function numericHeader(headers, name) {
@@ -250,7 +272,7 @@ function recordResponse(path, sample, event, options) {
   validateObservation(sample);
   const { now, model, sessionPseudonym } = sample;
   const { status, remaining, reset, cooldownUntil } = responseObservation(event.status, event.headers, now, options.slotMs);
-  return withDatabase(path, false, db => transaction(db, () => {
+  return withDatabase(path, false, (db, lockOptions) => transaction(db, () => {
     if (cooldownUntil !== undefined) {
       db.prepare(`UPDATE coordination SET cooldown_until_ms = MAX(cooldown_until_ms, ?)
         WHERE singleton = 1`).run(cooldownUntil);
@@ -260,7 +282,7 @@ function recordResponse(path, sample, event, options) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?)`)
       .run(now, model, status, sessionPseudonym, remaining ?? null, reset ?? null, cooldownUntil ?? null);
     prune(db, now, options.retentionMs, options.maxRows);
-  }), options.busyTimeoutMs);
+  }, lockOptions), options.busyTimeoutMs);
 }
 
 export function createOpenRouterFreeCoordinator({
@@ -328,7 +350,7 @@ export function createOpenRouterFreeCoordinator({
         } catch {
           return; // Storage and extension failures are bounded and fail open.
         }
-        if (result.reserved || result.exhausted) return;
+        if (result.reserved) return;
         const remainingBeforeSleep = remainingWaitMs();
         if (remainingBeforeSleep <= 0) return;
         const sleepMs = Math.min(Math.max(1, result.waitUntil - observedAt), remainingBeforeSleep);
