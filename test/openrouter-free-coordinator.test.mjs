@@ -1,0 +1,331 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { createServer } from "node:http";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { promisify } from "node:util";
+import {
+  createOpenRouterFreeCoordinator,
+  isOpenRouterFreeModel,
+  OPENROUTER_SLOT_MS,
+  openRouterCoordinatorStatePath,
+  pseudonymizePiSessionId,
+  readOpenRouterCoordinatorState,
+} from "../extensions/openrouter-free-coordinator.mjs";
+
+const exec = promisify(execFile);
+const extensionPath = resolve("extensions/openrouter-free-coordinator.mjs");
+const workerPath = resolve("test/fixtures/openrouter-free-coordinator-worker.mjs");
+const piCli = process.env.PI_1_11_CLI ?? join(homedir(), ".pi", "agent", "install", "releases", "1.11.0",
+  "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js");
+
+async function fixture(t, name = "openrouter-free-coordinator-") {
+  const root = await mkdtemp(join(tmpdir(), name));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return { root, statePath: join(root, "private", "state.sqlite") };
+}
+
+function context(provider, model, sessionId = "fixture-session") {
+  let aborts = 0;
+  return {
+    ctx: {
+      model: { provider, id: model },
+      sessionManager: { getSessionId: () => sessionId },
+      signal: AbortSignal.timeout(10_000),
+      abort() { aborts++; },
+    },
+    aborts: () => aborts,
+  };
+}
+
+function runWorker(statePath, sessionId, slotMs) {
+  return exec(process.execPath, [workerPath, statePath, sessionId, String(slotMs)], {
+    env: { PATH: process.env.PATH, NODE_NO_WARNINGS: "1" },
+    timeout: 15_000,
+  }).then(({ stdout }) => JSON.parse(stdout));
+}
+
+function streamRecordParser(stream, onRecord) {
+  let pending = "";
+  stream.setEncoding("utf8");
+  stream.on("data", chunk => {
+    pending += chunk;
+    for (;;) {
+      const index = pending.indexOf("\n");
+      if (index < 0) break;
+      const line = pending.slice(0, index).replace(/\r$/, "");
+      pending = pending.slice(index + 1);
+      if (line) onRecord(JSON.parse(line));
+    }
+  });
+}
+
+async function runStockPiRpc({ cwd, agentDir, prompt }) {
+  const child = spawn(process.execPath, [
+    piCli,
+    "--mode", "rpc",
+    "--no-session",
+    "--no-extensions",
+    "--extension", extensionPath,
+    "--no-tools",
+    "--offline",
+  ], {
+    cwd,
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: dirname(agentDir),
+      TMPDIR: dirname(agentDir),
+      XDG_CACHE_HOME: join(dirname(agentDir), "cache"),
+      XDG_CONFIG_HOME: join(dirname(agentDir), "config"),
+      XDG_DATA_HOME: join(dirname(agentDir), "data"),
+      PI_CODING_AGENT_DIR: agentDir,
+      NODE_NO_WARNINGS: "1",
+      NO_COLOR: "1",
+      TERM: "dumb",
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const records = [];
+  let settle;
+  const settled = new Promise((resolve, reject) => {
+    settle = resolve;
+    child.once("error", reject);
+  });
+  streamRecordParser(child.stdout, record => {
+    records.push(record);
+    if (record.type === "agent_settled") settle();
+  });
+  child.stdin.write(JSON.stringify({ id: "prompt", type: "prompt", message: prompt }) + "\n");
+  await Promise.race([
+    settled,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("stock Pi RPC did not settle")), 20_000)),
+  ]);
+  child.stdin.end();
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0, stderr);
+  return { records, stderr };
+}
+
+function openAiSse(model) {
+  const prefix = { id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 1, model };
+  return [
+    `data: ${JSON.stringify({ ...prefix, choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ ...prefix, choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })}\n\n`,
+    "data: [DONE]\n\n",
+  ].join("");
+}
+
+test("the suffix guard is OpenRouter-only, best effort, and never rewrites payloads", async t => {
+  const { statePath } = await fixture(t);
+  assert.equal(OPENROUTER_SLOT_MS, 4_000);
+  assert.equal(isOpenRouterFreeModel("nvidia/nemotron:free"), true);
+  assert.equal(isOpenRouterFreeModel("nvidia/nemotron"), false);
+  const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5 });
+  const payload = { prompt: "private", nested: { secret: "fixture-secret" } };
+
+  const unrelated = context("anthropic", "fixture-paid");
+  assert.equal(await coordinator.beforeProviderRequest({ payload }, unrelated.ctx), undefined);
+  coordinator.afterProviderResponse({ status: 200, headers: { "x-private": "fixture-secret" } }, unrelated.ctx);
+  assert.equal(unrelated.aborts(), 0);
+  await assert.rejects(readFile(statePath), { code: "ENOENT" });
+
+  const paid = context("openrouter", "nvidia/nemotron");
+  assert.equal(await coordinator.beforeProviderRequest({ payload }, paid.ctx), undefined);
+  assert.equal(paid.aborts(), 1);
+  await assert.rejects(readFile(statePath), { code: "ENOENT" });
+});
+
+test("concurrent Pi processes reserve shared slots without holding SQLite while they wait", async t => {
+  const { statePath } = await fixture(t);
+  const slotMs = 90;
+  const seed = createOpenRouterFreeCoordinator({ statePath, slotMs, busyTimeoutMs: 500 });
+  await seed.beforeProviderRequest({}, context("openrouter", "fixture/concurrent:free", "seed").ctx);
+  await new Promise(resolve => setTimeout(resolve, slotMs + 20));
+
+  await Promise.all([
+    runWorker(statePath, "process-a", slotMs),
+    runWorker(statePath, "process-b", slotMs),
+    runWorker(statePath, "process-c", slotMs),
+  ]);
+  const state = readOpenRouterCoordinatorState(statePath);
+  const reservations = state.observations.filter(row => row.status === null);
+  assert.equal(reservations.length, 4);
+  const times = reservations.slice(1).map(row => row.observedAtMs).sort((a, b) => a - b);
+  assert.ok(times[1] - times[0] >= slotMs, JSON.stringify(times));
+  assert.ok(times[2] - times[1] >= slotMs, JSON.stringify(times));
+});
+
+test("429 and remaining-zero responses publish a shared cooldown that a later hook rechecks", async t => {
+  const { statePath } = await fixture(t);
+  const slotMs = 20;
+  const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs });
+  const first = context("openrouter", "fixture/cooldown:free", "cooldown-a");
+  await coordinator.beforeProviderRequest({}, first.ctx);
+  const reset = Date.now() + 140;
+  coordinator.afterProviderResponse({
+    status: 429,
+    headers: { "retry-after": "0.08", "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) },
+  }, first.ctx);
+
+  const started = Date.now();
+  await coordinator.beforeProviderRequest({}, context("openrouter", "fixture/cooldown:free", "cooldown-b").ctx);
+  assert.ok(Date.now() - started >= 100);
+  const state = readOpenRouterCoordinatorState(statePath);
+  assert.deepEqual(state.observations.map(row => row.status), [null, 429, null]);
+  assert.equal(state.observations[1].rateRemaining, 0);
+  assert.equal(state.observations[1].rateResetMs, reset);
+  assert.equal(state.observations[1].cooldownUntilMs, reset);
+});
+
+test("all observed retry responses are retained while one before hook represents the request", async t => {
+  const { statePath } = await fixture(t);
+  const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 5 });
+  const request = context("openrouter", "fixture/retry:free", "retry-session");
+  await coordinator.beforeProviderRequest({ payload: { mustNotPersist: "private-prompt" } }, request.ctx);
+  coordinator.afterProviderResponse({ status: 503, headers: {} }, request.ctx);
+  coordinator.afterProviderResponse({ status: 200, headers: { "x-ratelimit-remaining": "17" } }, request.ctx);
+  const state = readOpenRouterCoordinatorState(statePath);
+  assert.deepEqual(state.observations.map(row => row.status), [null, 503, 200]);
+  assert.equal(state.observations[2].rateRemaining, 17);
+});
+
+test("the private store keeps only the allowlist, pseudonymizes sessions, and prunes retention", async t => {
+  const { root, statePath } = await fixture(t);
+  let clock = 10_000;
+  const coordinator = createOpenRouterFreeCoordinator({ statePath, slotMs: 1, maxRows: 3, now: () => clock++ });
+  const sessionId = "private-opaque-session-id";
+  const request = context("openrouter", "fixture/privacy:free", sessionId);
+  await coordinator.beforeProviderRequest({ payload: { prompt: "DO NOT STORE", apiKey: "fixture-secret" } }, request.ctx);
+  for (const status of [400, 401, 402, 403]) {
+    coordinator.afterProviderResponse({
+      status,
+      headers: { authorization: "fixture-secret", "x-arbitrary-private": "DO NOT STORE" },
+    }, request.ctx);
+  }
+  const state = readOpenRouterCoordinatorState(statePath);
+  assert.equal(state.observations.length, 3);
+  assert.deepEqual(Object.keys(state.observations[0]).sort(), [
+    "cooldownUntilMs", "modelId", "observedAtMs", "rateRemaining", "rateResetMs", "sessionPseudonym", "status",
+  ]);
+  assert.ok(state.observations.every(row => row.sessionPseudonym === pseudonymizePiSessionId(sessionId)));
+  const bytes = (await readFile(statePath)).toString("latin1");
+  for (const forbidden of [sessionId, "DO NOT STORE", "fixture-secret", root, "authorization", "x-arbitrary-private"]) {
+    assert.equal(bytes.includes(forbidden), false, forbidden);
+  }
+});
+
+test("storage substitution and lock errors are bounded and fail open", async t => {
+  const substituted = await fixture(t, "openrouter-free-substitution-");
+  await mkdir(dirname(substituted.statePath), { recursive: true, mode: 0o700 });
+  await chmod(dirname(substituted.statePath), 0o700);
+  const target = join(substituted.root, "target");
+  await writeFile(target, "not sqlite", { mode: 0o600 });
+  await symlink(target, substituted.statePath);
+  const bad = createOpenRouterFreeCoordinator({ statePath: substituted.statePath, slotMs: 5, busyTimeoutMs: 20 });
+  const began = Date.now();
+  await bad.beforeProviderRequest({}, context("openrouter", "fixture/error:free").ctx);
+  assert.ok(Date.now() - began < 500);
+
+  const locked = await fixture(t, "openrouter-free-locked-");
+  const good = createOpenRouterFreeCoordinator({ statePath: locked.statePath, slotMs: 5, busyTimeoutMs: 20 });
+  await good.beforeProviderRequest({}, context("openrouter", "fixture/error:free", "owner").ctx);
+  const db = new DatabaseSync(locked.statePath, { timeout: 0 });
+  db.exec("BEGIN EXCLUSIVE");
+  try {
+    const started = Date.now();
+    await good.beforeProviderRequest({}, context("openrouter", "fixture/error:free", "contender").ctx);
+    assert.ok(Date.now() - started < 500);
+  } finally {
+    db.exec("ROLLBACK");
+    db.close();
+  }
+});
+
+test("stock Pi 1.11.0 RPC uses only an isolated loopback provider and observes a retried response",
+  { timeout: 30_000, skip: !existsSync(piCli) }, async t => {
+  const { root } = await fixture(t, "openrouter-free-stock-pi-");
+  const cwd = join(root, "empty-project");
+  const agentDir = join(root, "agent");
+  await mkdir(cwd);
+  await mkdir(agentDir, { mode: 0o700 });
+  const model = "fixture/tool-capable:free";
+  let requests = 0;
+  const server = createServer((req, res) => {
+    requests++;
+    assert.equal(req.socket.remoteAddress, "127.0.0.1");
+    assert.equal(req.method, "POST");
+    assert.equal(req.url, "/v1/chat/completions");
+    req.resume();
+    if (requests === 1) {
+      res.writeHead(429, {
+        "content-type": "application/json",
+        "retry-after": "0",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(Date.now() + 1_000),
+      });
+      res.end(JSON.stringify({ error: { message: "synthetic retry", type: "rate_limit_error" } }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(openAiSse(model));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolveClose => server.close(resolveClose)));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: {
+    openrouter: {
+      baseUrl,
+      api: "openai-completions",
+      apiKey: "fixture-loopback-key",
+      models: [{
+        id: model,
+        name: "Synthetic tool-capable free model",
+        reasoning: false,
+        input: ["text"],
+        contextWindow: 8_192,
+        maxTokens: 64,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      }],
+    },
+  } }), { mode: 0o600 });
+  await writeFile(join(agentDir, "settings.json"), JSON.stringify({
+    defaultProvider: "openrouter",
+    defaultModel: model,
+    defaultTools: [],
+    retry: {
+      enabled: false,
+      provider: { maxRetries: 1, maxRetryDelayMs: 1_000 },
+    },
+  }), { mode: 0o600 });
+
+  const prompt = "synthetic RPC prompt that must not enter coordinator storage";
+  const result = await runStockPiRpc({ cwd, agentDir, prompt });
+  assert.equal(requests, 2, result.stderr);
+  assert.ok(result.records.some(row => row.type === "agent_settled"));
+  const statePath = openRouterCoordinatorStatePath({ PI_CODING_AGENT_DIR: agentDir });
+  const state = readOpenRouterCoordinatorState(statePath);
+  assert.deepEqual(state.observations.map(row => row.status), [null, 429, 200]);
+  assert.equal(state.observations.filter(row => row.status === null).length, 1,
+    "the provider retry bypassed before_provider_request");
+  assert.ok(state.observations.every(row => row.modelId === model));
+  const bytes = (await readFile(statePath)).toString("latin1");
+  assert.equal(bytes.includes(prompt), false);
+  assert.equal(bytes.includes("fixture-loopback-key"), false);
+});
