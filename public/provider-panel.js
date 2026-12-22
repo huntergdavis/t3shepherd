@@ -118,7 +118,7 @@ export function providerRenderer(target, options = {}) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
   let antigravity;
-  for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing"]) {
+  for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing", "OpenRouter"]) {
     const box = tag("article", "", "card");
     box.append(tag("h3", name), tag("p", "Loading provider usage…", "muted"));
     providerBoxes.set(name, box);
@@ -131,6 +131,31 @@ export function providerRenderer(target, options = {}) {
     if (name === "Pacing") {
       for (const line of pacingCardLines(pacing))
         children.push(tag("p", line.text, line.meta ? "meta" : line.muted ? "muted" : ""));
+      box.replaceChildren(...children);
+      return;
+    }
+    if (name === "OpenRouter") {
+      const service = pacing?.services?.find((s) => s.service === "openrouter-free");
+      if (!service) {
+        children.push(tag("p", "OpenRouter Free usage unavailable.", "muted"));
+      } else if (service.state !== "reported") {
+        children.push(tag("p", "OpenRouter Free: unavailable" + (service.reason ? " · " + service.reason : ""), "muted"));
+      } else {
+        const primary = service.primary;
+        const daily = primary && Number.isFinite(primary.u) ? primary.u : null;
+        const used = Number.isFinite(service.used) ? service.used : null;
+        const limit = Number.isFinite(service.limit) ? service.limit : null;
+        const remaining = Number.isFinite(service.remaining) ? service.remaining : null;
+        const parts = [];
+        if (used != null && limit != null) parts.push(used + " of " + limit + " daily requests");
+        if (remaining != null) parts.push(remaining + " remaining");
+        children.push(tag("p", "OpenRouter Free: " + parts.join(" · ")));
+        if (daily != null) children.push(tag("p", "Daily: " + (daily * 100).toFixed(2) + "% used"));
+        if (primary && primary.resetsAt) children.push(tag("p", "Resets " + formatDeskTime(primary.resetsAt), "meta"));
+        if (service.capped) children.push(tag("p", service.action, "muted"));
+        else if (service.stale) children.push(tag("p", service.action, "muted"));
+        else children.push(tag("p", service.action));
+      }
       box.replaceChildren(...children);
       return;
     }
@@ -295,6 +320,7 @@ export function providerRenderer(target, options = {}) {
       render("Pacing", providerBoxes.get("Pacing"));
       render("Claude", providerBoxes.get("Claude"));
       render("Codex", providerBoxes.get("Codex"));
+      render("OpenRouter", providerBoxes.get("OpenRouter"));
     },
   };
 }
