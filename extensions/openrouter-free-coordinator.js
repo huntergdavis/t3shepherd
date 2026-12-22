@@ -10,10 +10,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 
 export const OPENROUTER_SLOT_MS = 4_000;
+export const OPENROUTER_MAX_REQUEST_WAIT_MS = 90_000;
 export const OPENROUTER_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 export const OPENROUTER_MAX_ROWS = 100_000;
 
@@ -180,7 +182,7 @@ function prune(db, now, retentionMs, maxRows) {
 function reserve(path, sample, options) {
   validateObservation(sample);
   const { now, model, sessionPseudonym } = sample;
-  const { slotMs, retentionMs, maxRows, busyTimeoutMs } = options;
+  const { slotMs, retentionMs, maxRows, busyTimeoutMs, remainingWaitMs } = options;
   return withDatabase(path, false, db => transaction(db, () => {
     const state = db.prepare("SELECT next_slot_ms AS nextSlot, cooldown_until_ms AS cooldownUntil FROM coordination WHERE singleton = 1").get();
     if (!state || !Number.isSafeInteger(state.nextSlot) || !Number.isSafeInteger(state.cooldownUntil) ||
@@ -188,6 +190,7 @@ function reserve(path, sample, options) {
         state.nextSlot > now + maxCooldownMs || state.cooldownUntil > now + maxCooldownMs) {
       throw new Error("Invalid OpenRouter coordinator timing state");
     }
+    if (!(remainingWaitMs() > 0)) return { reserved: false, exhausted: true };
     const waitUntil = Math.max(now, state.nextSlot, state.cooldownUntil);
     if (waitUntil > now) return { reserved: false, waitUntil };
     db.prepare("UPDATE coordination SET next_slot_ms = ? WHERE singleton = 1").run(now + slotMs);
@@ -267,25 +270,25 @@ export function createOpenRouterFreeCoordinator({
   maxRows = OPENROUTER_MAX_ROWS,
   busyTimeoutMs = 150,
   now = Date.now,
+  monotonicNow = () => performance.now(),
   sleep = delay,
 } = {}) {
   const path = statePath ?? openRouterCoordinatorStatePath();
   if (!isAbsolute(path) || !Number.isSafeInteger(slotMs) || slotMs < 1 || slotMs > 60_000 ||
       !Number.isSafeInteger(retentionMs) || retentionMs < 1 || retentionMs > 31 * 24 * 60 * 60 * 1_000 ||
       !Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > OPENROUTER_MAX_ROWS ||
-      !Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 1_000) {
+      !Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > 1_000 ||
+      typeof now !== "function" || typeof monotonicNow !== "function" || typeof sleep !== "function") {
     throw new TypeError("Invalid OpenRouter coordinator configuration");
   }
   const options = { slotMs, retentionMs, maxRows, busyTimeoutMs };
 
   function modelAndSession(ctx) {
-    if (ctx.model?.provider !== "openrouter") return undefined;
-    const model = ctx.model.id;
-    if (!isOpenRouterFreeModel(model)) {
-      try { ctx.abort(); } catch {}
-      return null;
-    }
-    return { model, sessionPseudonym: pseudonymizePiSessionId(ctx.sessionManager.getSessionId()) };
+    if (ctx.model?.provider !== "openrouter" || !isOpenRouterFreeModel(ctx.model.id)) return undefined;
+    return {
+      model: ctx.model.id,
+      sessionPseudonym: pseudonymizePiSessionId(ctx.sessionManager.getSessionId()),
+    };
   }
 
   return {
@@ -293,18 +296,44 @@ export function createOpenRouterFreeCoordinator({
       let identity;
       try { identity = modelAndSession(ctx); } catch { return; }
       if (!identity) return;
-      while (true) {
+      const readMonotonic = () => {
+        try {
+          const value = monotonicNow();
+          return Number.isFinite(value) ? value : undefined;
+        } catch {
+          return undefined;
+        }
+      };
+      const startedAt = readMonotonic();
+      if (startedAt === undefined) return;
+      let greatestElapsedMs = 0;
+      const remainingWaitMs = () => {
+        const current = readMonotonic();
+        if (current === undefined) return 0;
+        greatestElapsedMs = Math.max(greatestElapsedMs, current - startedAt, 0);
+        return Math.max(0, OPENROUTER_MAX_REQUEST_WAIT_MS - greatestElapsedMs);
+      };
+      while (remainingWaitMs() > 0) {
         const observedAt = integer(now());
         if (observedAt === undefined || observedAt < 0) return;
+        const remainingBeforeReserve = remainingWaitMs();
+        if (remainingBeforeReserve <= 0) return;
         let result;
         try {
-          result = reserve(path, { now: observedAt, ...identity }, options);
+          result = reserve(path, { now: observedAt, ...identity }, {
+            ...options,
+            busyTimeoutMs: Math.min(options.busyTimeoutMs, Math.floor(remainingBeforeReserve)),
+            remainingWaitMs,
+          });
         } catch {
           return; // Storage and extension failures are bounded and fail open.
         }
-        if (result.reserved) return;
+        if (result.reserved || result.exhausted) return;
+        const remainingBeforeSleep = remainingWaitMs();
+        if (remainingBeforeSleep <= 0) return;
+        const sleepMs = Math.min(Math.max(1, result.waitUntil - observedAt), remainingBeforeSleep);
         try {
-          await sleep(Math.max(1, result.waitUntil - observedAt), undefined, { signal: ctx.signal });
+          await sleep(sleepMs, undefined, { signal: ctx.signal });
         } catch {
           return;
         }
