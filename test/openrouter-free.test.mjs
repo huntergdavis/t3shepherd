@@ -124,6 +124,14 @@ test("OpenRouter reader accepts only the literal Pi api_key entry", async () => 
     assert.equal(await readOpenRouterFree(options(source, { fetcher() { calls++; } })), null);
     assert.equal(calls, 0, JSON.stringify(entry));
   }
+  const bareEnvironment = authSource({ entry: { type: "api_key", key: "OPENROUTER_API_KEY" } });
+  let bareCalls = 0;
+  assert.equal(await readOpenRouterFree(options(bareEnvironment, {
+    env: { ...bareEnvironment.env, OPENROUTER_API_KEY: "synthetic-resolved-value" },
+    fetcher() { bareCalls++; },
+  })), null);
+  assert.equal(bareCalls, 0, "the documented Pi environment name is neither resolved nor sent as a key");
+
   const literal = authSource({ entry: { type: "api_key", key: SYNTHETIC_KEY } });
   assert.ok(await readOpenRouterFree(options(literal)));
 });
@@ -135,6 +143,7 @@ test("OpenRouter reader fails closed on malformed or inconsistent quota counts",
     quota(-1, 1000, 1001),
     quota(1.5, 1000, 998.5),
     quota(1, Number.MAX_SAFE_INTEGER + 1, 0),
+    quota(0, 0, 0),
     quota(12, 1000, 987),
     quota(1001, 1000, 0),
     quota(1, 1000, "999"),
@@ -147,10 +156,15 @@ test("OpenRouter reader fails closed on malformed or inconsistent quota counts",
     }));
     assert.equal(result, null, JSON.stringify(payload));
   }
-  assert.deepEqual(await readOpenRouterFree(options(source, {
-    cacheTtlMs: 0,
-    fetcher: () => Response.json(quota(0, 0, 0)),
-  })), { used: 0, limit: 0, remaining: 0, observedAt: "2026-12-22T12:00:00.000Z" });
+  for (const expected of [
+    { used: 0, limit: 1000, remaining: 1000 },
+    { used: 1000, limit: 1000, remaining: 0 },
+  ]) {
+    assert.deepEqual(await readOpenRouterFree(options(source, {
+      cacheTtlMs: 0,
+      fetcher: () => Response.json(quota(expected.used, expected.limit, expected.remaining)),
+    })), { ...expected, observedAt: "2026-12-22T12:00:00.000Z" });
+  }
 });
 
 test("OpenRouter reader single-flights a source, expires shortly, and never crosses UTC rollover", async () => {
