@@ -157,9 +157,24 @@ test("repository enrichment follows the pinned merge without reconnecting", asyn
   assert.equal(f.wire.sockets.length, 1, "valid enrichment does not start reconnect backoff");
 });
 
+test("provider, keybinding and theme config noise refreshes the socket without replacing the generation", async t => {
+  const f = startFixture(); t.after(() => f.manager.stop());
+  const socket = await f.ready(), lease = f.manager.read("env-A");
+  for (const type of ["providerStatuses", "providerStatusDeltas", "keybindingsUpdated", "environmentThemesUpdated"]) {
+    f.time.advance(14_000);
+    socket.emit({ _tag: "Chunk", requestId: "config", values: [{ version: 1, type, payload: {} }] });
+    assert.equal(f.manager.isCurrent(lease), true, `${type} keeps the generation`);
+  }
+  assert.equal(socket.sent.filter(frame => frame._tag === "Ack" && frame.requestId === "config").length, 5);
+  assert.ok(f.manager.read("env-A"), "ignored config noise refreshes serving freshness");
+});
+
 test("config changes, malformed updates, snapshot-required and stale heartbeat drop immediately", async () => {
   for (const invalid of [
     { requestId: "config", values: [{ version: 1, type: "settingsUpdated", payload: { settings: {} } }] },
+    { requestId: "config", values: [{ version: 1, type: "snapshot", config: config("env-A") }] },
+    { requestId: "config", values: [{ version: 1, type: "futureConfig", payload: {} }] },
+    { requestId: "config", values: [{ version: 2, type: "providerStatuses", payload: {} }] },
     { requestId: "shell", values: [{ kind: "snapshot-required" }] },
     { requestId: "shell", values: [{ kind: "future.update", sequence: 2 }] },
   ]) {
@@ -184,11 +199,20 @@ test("drop/restart replaces the generation and an environment switch cannot serv
   first.drop();
   assert.equal(f.manager.read("env-A"), null);
   f.time.advance(1000);
-  await f.ready(1, "env-B", shell(2, 9));
+  const second = await f.ready(1, "env-B", shell(2, 9));
   assert.equal(f.wire.sockets.length, 2);
   assert.equal(f.manager.read("env-A"), null);
   assert.equal(f.manager.read("env-B").bound.shell.snapshotSequence, 9);
   assert.equal(f.manager.isCurrent(old), false);
+
+  second.drop();
+  f.time.advance(1999); assert.equal(f.wire.sockets.length, 2, "quick failures retain exponential backoff");
+  f.time.advance(1); const third = await f.ready(2, "env-B", shell(2, 10));
+  for (let i = 0; i < 4; i++) { f.time.advance(14_000); third.emit({ _tag: "Pong" }); }
+  f.time.advance(4000); third.drop();
+  f.time.advance(999); assert.equal(f.wire.sockets.length, 3);
+  f.time.advance(1); await f.ready(3, "env-B", shell(2, 11));
+  assert.equal(f.wire.sockets.length, 4, "60 seconds verified resets reconnect backoff");
 });
 
 test("GET bootstrap refreshes ordered advances and falls cold on an uncertain final lease", async t => {
