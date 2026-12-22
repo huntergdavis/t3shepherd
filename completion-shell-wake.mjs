@@ -1384,8 +1384,15 @@ export function createCompletionWake({ db, environment, allowedProjects, exchang
 }
 
 
-export async function followCompletionShell({ wake, subscribe, signal, log = console.error }) {
+export async function followCompletionShell({ wake, subscribe, signal, log = console.error,
+  onStartup, onVerifiedSnapshot, onDisconnect }) {
   let backoff = 1000;
+  const notify = callback => {
+    if (!callback) return;
+    try { Promise.resolve(callback()).catch(() => log("Completion wake alert callback unavailable.")); }
+    catch { log("Completion wake alert callback unavailable."); }
+  };
+  notify(onStartup);
   while (!signal.aborted) {
     const stream = new AbortController();
     const abort = AbortSignal.any([signal, stream.signal]);
@@ -1406,6 +1413,7 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
         const baseline = items.some(item => item.kind === "snapshot" && !("resolvedRepositoryIdentityRoots" in item));
         if (baseline) {
           backoff = 1000;
+          notify(onVerifiedSnapshot);
           clearInterval(safety);
           clearInterval(sweepTimer);
           sweepTimer = setInterval(() => checkOutbox(wake.sweep()), sweepIntervalMs);
@@ -1431,6 +1439,7 @@ export async function followCompletionShell({ wake, subscribe, signal, log = con
       wake.reset();
     }
     if (signal.aborted) break;
+    notify(onDisconnect);
     const wait = backoff;
     backoff = Math.min(backoff * 2, 30_000);
     await delay(wait, undefined, { signal }).catch(() => {});

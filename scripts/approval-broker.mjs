@@ -9,6 +9,7 @@ import { startApprovalShellWatcher } from "../lib/approval-shell-watcher.mjs";
 import { decodeApprovalRequestId } from "../lib/approval-request-token.mjs";
 import { approvalRoleRegistry } from "../lib/approval-role-registry.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
+import { createSubscriptionAlerts } from "../lib/subscription-alerts.mjs";
 import { createApprovalPrototype } from "../prototypes/approval-broker.mjs";
 import { localT3ApprovalAdapter } from "../prototypes/approval-t3-adapter.mjs";
 import { approvalSocketLimit, approvalSocket, listenApprovalSocket, sendApproval } from "../prototypes/approval-socket.mjs";
@@ -42,6 +43,9 @@ try {
     if (watchEnabled && (credentialType !== "bearer" || ![environmentId, approverThreadId].every(
       id => typeof id === "string" && id.length > 0 && id.length <= 256 && id.trim() === id,
     ))) throw new Error("The approval watcher requires a scoped bearer and exact environment and recipient.");
+    const alerts = watchEnabled ? await createSubscriptionAlerts({
+      env: process.env, service: "approval-activity", bearerToken: credential,
+    }) : null;
     const exchange = (env, requests, timeoutMs, afterSnapshotTimeoutMs, signal) => t3SocketRequests(new URL("http://127.0.0.1:3773"),
       undefined, env, requests, { bearerToken: credential, timeoutMs, afterSnapshotTimeoutMs, signal });
     const readHandoff = watchEnabled ? (env, requests) => {
@@ -82,9 +86,13 @@ try {
       subscribe: (onShellItems, signal) => exchange(environmentId, [
         { tag: "orchestration.subscribeShell", payload: {}, snapshot: true, onShellItems },
       ], initialSnapshotTimeoutMs, undefined, signal),
+      onStartup: alerts?.startup,
+      onVerifiedSnapshot: alerts?.verifiedSnapshot,
+      onDisconnect: alerts?.disconnected,
     });
     function shutdown() {
       broker.stopAutomaticRecovery();
+      alerts?.stop();
       watcher?.stop();
       server.close();
     }
