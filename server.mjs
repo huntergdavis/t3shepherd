@@ -415,6 +415,17 @@ async function api(req, res, route) {
     return json(res, { paired: false });
   // Host metrics, role bindings and the shared memory corpus are owner-desk resources.
   requireDeskOwner(session);
+  let bootstrapEnvironment, warmOwnerBound = false;
+  if (route === "bootstrap" && req.method === "GET" && warmBootstrap) {
+    bootstrapEnvironment = await descriptor();
+    if (warmBootstrap.available(bootstrapEnvironment.environmentId)) {
+      requireDeskOwner(await deskSession(sessionHeaders));
+      const ownerAfter = await descriptor();
+      if (ownerAfter.environmentId !== bootstrapEnvironment.environmentId)
+        fail(503, "T3 environment changed during owner verification. Retry.");
+      bootstrapEnvironment = ownerAfter; warmOwnerBound = true;
+    }
+  }
   if (projectReportsRead) {
     if ((await descriptor()).environmentId !== readEnvironment)
       fail(503, "T3 environment changed before the report read. Retry.");
@@ -527,8 +538,8 @@ async function api(req, res, route) {
         fail(503, "T3 environment changed during the project read. Retry.");
     } else {
       Object.assign(desk, playStatus.current());
-      // A warm generation is only a candidate: this request still brackets it with the live
-      // descriptor and falls back to its own owner-authenticated socket if it changes before send.
+      // A warm candidate is owner/environment bracketed: same-environment advances refresh,
+      // uncertainty falls cold, while environment mismatch or post-projection expiry fails closed.
       let bound;
       const bootstrapIdentityStartedAt = performance.now();
       const readCold = async expectedEnvironmentId => {
@@ -543,9 +554,9 @@ async function api(req, res, route) {
       };
       try {
         const descriptorBeforeStartedAt = performance.now();
-        let before = await descriptor().catch(() => { throw bootstrapStageError("descriptor-before", "T3 environment is unavailable."); });
+        let before = bootstrapEnvironment ?? await descriptor().catch(() => { throw bootstrapStageError("descriptor-before", "T3 environment is unavailable."); });
         if (bootstrapTimingSample) bootstrapTimingSample.descriptorBeforeMs = performance.now() - descriptorBeforeStartedAt;
-        warmLease = warmBootstrap?.read(before.environmentId);
+        warmLease = warmOwnerBound ? warmBootstrap.read(before.environmentId) : null;
         bound = warmLease?.bound ?? await readCold(before.environmentId);
         let after = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
         if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
@@ -564,11 +575,14 @@ async function api(req, res, route) {
           if (finalEnvironment.environmentId !== bound.environment.environmentId)
             throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
           if (!warmBootstrap.isCurrent(warmLease)) {
-            bound = await readCold(finalEnvironment.environmentId);
-            warmLease = null;
-            const coldAfter = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
-            if (coldAfter.environmentId !== bound.environment.environmentId)
-              throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
+            const refreshed = warmBootstrap.read(finalEnvironment.environmentId);
+            if (refreshed) { bound = refreshed.bound; warmLease = refreshed; }
+            else {
+              bound = await readCold(finalEnvironment.environmentId); warmLease = null;
+              const coldAfter = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
+              if (coldAfter.environmentId !== bound.environment.environmentId)
+                throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
+            }
           }
         }
       } catch (error) {

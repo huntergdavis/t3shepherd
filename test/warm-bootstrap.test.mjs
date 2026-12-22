@@ -191,7 +191,7 @@ test("drop/restart replaces the generation and an environment switch cannot serv
   assert.equal(f.manager.isCurrent(old), false);
 });
 
-test("GET bootstrap keeps owner auth and falls cold when a normal update advances during final verification", async t => {
+test("GET bootstrap refreshes ordered advances and falls cold on an uncertain final lease", async t => {
   let warmConfig = 0, warmShell = 0, bearerTickets = 0, cookieTickets = 0, descriptorReads = 0;
   let liveShell = shell(2), warmPeer, updateAck, heldDescriptor;
   const upstreamSockets = new Set();
@@ -250,7 +250,7 @@ test("GET bootstrap keeps owner auth and falls cold when a normal update advance
   assert.equal(owner.shell.threads.length, 2);
   assert.equal(cookieTickets, 0, "warm owner GET needs no cold socket");
 
-  heldDescriptor = { at: descriptorReads + 3, seen: Promise.withResolvers(), release: Promise.withResolvers() };
+  heldDescriptor = { at: descriptorReads + 4, seen: Promise.withResolvers(), release: Promise.withResolvers() };
   const pending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
   await bounded(heldDescriptor.seen.promise, "final descriptor was not reached");
   liveShell = shell(3, 2);
@@ -262,5 +262,65 @@ test("GET bootstrap keeps owner auth and falls cold when a normal update advance
   const advanced = await pending;
   assert.equal(advanced.status, 200);
   assert.equal((await advanced.json()).shell.threads.length, 3);
-  assert.equal(cookieTickets, 1, "an advanced warm generation falls back to one owner socket");
+  assert.equal(cookieTickets, 0, "an ordered warm advance refreshes the lease without a cold socket");
+
+  heldDescriptor = { at: descriptorReads + 4, seen: Promise.withResolvers(), release: Promise.withResolvers() };
+  const uncertainPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
+  await bounded(heldDescriptor.seen.promise, "uncertain final descriptor was not reached");
+  updateAck = Promise.withResolvers();
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "future.update", sequence: 3 }] });
+  await bounded(updateAck.promise, "invalid warm update was not acknowledged");
+  heldDescriptor.release.resolve();
+  const uncertain = await uncertainPending;
+  assert.equal(uncertain.status, 200); assert.equal((await uncertain.json()).shell.threads.length, 3);
+  assert.equal(cookieTickets, 1, "an invalidated final lease falls back to one owner socket");
+});
+
+test("warm GET binds the owner verdict to the environment before serving cached bytes", async t => {
+  let environmentId = "env-B", switchAfterAuth = false, warmConfig = 0, warmShell = 0, cookieTickets = 0;
+  const upstreamSockets = new Set();
+  const upstream = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/api/auth/session") {
+      const cookie = req.headers.cookie || "";
+      const authenticated = cookie === `owner-${environmentId.at(-1).toLowerCase()}`;
+      const body = { authenticated, permissions: authenticated ? ["access:write"] : [] };
+      if (switchAfterAuth && environmentId === "env-A" && cookie === "owner-a") environmentId = "env-B";
+      return res.end(JSON.stringify(body));
+    }
+    if (req.url === "/.well-known/t3/environment") return res.end(JSON.stringify({ environmentId }));
+    if (req.url === "/api/auth/websocket-ticket/rpc") {
+      if (!req.headers.authorization) cookieTickets++;
+      return res.end(JSON.stringify({ ticket: "fixture" }));
+    }
+    res.end("{}");
+  });
+  upstream.on("connection", socket => { upstreamSockets.add(socket); socket.on("close", () => upstreamSockets.delete(socket)); });
+  installBoundWebSocket(upstream, () => ({ environment: { environmentId: "env-B" }, settings: config("env-B").settings,
+    shell: shell(2), onSubscribeConfig: () => warmConfig++, onShell: () => warmShell++ }));
+  upstream.listen(0, "127.0.0.1"); await once(upstream, "listening");
+  const reserve = http.createServer(); reserve.listen(0, "127.0.0.1"); await once(reserve, "listening");
+  const port = reserve.address().port; await new Promise(resolve => reserve.close(resolve));
+  const dir = await mkdtemp(path.join(os.tmpdir(), "warm-bootstrap-auth-"));
+  const credential = path.join(dir, "reader"); await writeFile(credential, "synthetic-reader", { mode: 0o600 });
+  const fd = openSync(credential, "r");
+  const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir,
+    DESK_WARM_BOOTSTRAP: "1", T3_URL: `http://127.0.0.1:${upstream.address().port}` }, stdio: ["ignore", "ignore", "ignore", fd] });
+  const exited = once(child, "exit"); closeSync(fd);
+  t.after(async () => { child.kill("SIGTERM"); await exited; for (const socket of upstreamSockets) socket.destroy();
+    await new Promise(resolve => upstream.close(resolve)); await rm(dir, { recursive: true, force: true }); });
+  const origin = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 200 && !(warmConfig && warmShell); i++) {
+    try { await fetch(origin + "/desk/"); } catch {} await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  assert.ok(warmConfig && warmShell);
+  const normal = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner-b" } });
+  assert.equal(normal.status, 200); assert.equal((await normal.json()).env.environmentId, "env-B");
+  assert.deepEqual(await (await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner-a" } })).json(), { paired: false });
+
+  environmentId = "env-A"; switchAfterAuth = true;
+  const switched = await fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner-a" } });
+  assert.equal(switched.status, 401, "an A-only cookie cannot authorize warm B");
+  assert.match((await switched.json()).error, /pair/i);
+  assert.equal(cookieTickets, 0, "denial happens before a cold socket or warm response");
 });
