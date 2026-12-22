@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawn } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { promisify } from "node:util";
@@ -21,6 +23,8 @@ import { cachedProviderPacing, readProviderPacing, readProviderPacingRows } from
 
 const exec = promisify(execFile);
 const NOW = Date.parse("2026-12-22T12:00:00Z");
+const lockHolderPath = fileURLToPath(new URL("./fixtures/openrouter-observation-lock-holder.mjs", import.meta.url));
+const workerSourcePath = fileURLToPath(new URL("../lib/openrouter-free-observations-worker.mjs", import.meta.url));
 const QUALIFIED = "openrouter/nvidia/nemotron-3.5-super-vl:free";
 const RAW_MODEL = "nvidia/nemotron-3.5-super-vl:free";
 const FALLBACK = "opencode-go/beam-contributor";
@@ -89,13 +93,58 @@ function deferred() {
   return { promise, resolve };
 }
 
+async function createManualDatabase(statePath, {
+  modelType = "TEXT", statusConstraint = true, rows = 0, extraObject = false,
+} = {}) {
+  await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+  await chmod(dirname(statePath), 0o700);
+  const db = new DatabaseSync(statePath);
+  db.exec(`
+    CREATE TABLE coordination (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      next_slot_ms INTEGER NOT NULL,
+      cooldown_until_ms INTEGER NOT NULL
+    ) STRICT;
+    INSERT INTO coordination(singleton, next_slot_ms, cooldown_until_ms) VALUES (1, 0, 0);
+    CREATE TABLE observations (
+      observed_at_ms INTEGER NOT NULL,
+      model_id ${modelType} NOT NULL,
+      status INTEGER ${statusConstraint ? "CHECK (status IS NULL OR status BETWEEN 100 AND 599)" : ""},
+      session_pseudonym TEXT NOT NULL,
+      rate_remaining INTEGER CHECK (rate_remaining IS NULL OR rate_remaining >= 0),
+      rate_reset_ms INTEGER CHECK (rate_reset_ms IS NULL OR rate_reset_ms >= 0),
+      cooldown_until_ms INTEGER CHECK (cooldown_until_ms IS NULL OR cooldown_until_ms >= 0)
+    ) STRICT;
+    CREATE INDEX observations_time ON observations(observed_at_ms);
+    ${extraObject ? "CREATE TABLE unexpected(value INTEGER) STRICT;" : ""}
+    PRAGMA application_id = 1330792003;
+  `);
+  if (rows > 0) {
+    const insert = db.prepare(`INSERT INTO observations(
+      observed_at_ms, model_id, status, session_pseudonym, rate_remaining, rate_reset_ms, cooldown_until_ms
+    ) VALUES (?, ?, 200, ?, NULL, NULL, NULL)`);
+    db.exec("BEGIN");
+    try {
+      for (let index = 0; index < rows; index++) {
+        insert.run(NOW, RAW_MODEL, index.toString(16).padStart(64, "0"));
+      }
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+  db.close();
+  await chmod(statePath, 0o600);
+}
+
 test("real extension response rows become separate per-session request proxies with the qualified prefix", async t => {
   const f = await fixture(t);
   const coordinator = writer(f.statePath);
   await sample(coordinator, "private-session-a", [503, 200]);
   await sample(coordinator, "private-session-b", [429, 503, 503, 200]);
 
-  const observed = readOpenRouterFreeObservationContext({ env: f.env, now: NOW });
+  const observed = await readOpenRouterFreeObservationContext({ env: f.env, now: NOW });
   assert.equal(observed.available, true);
   assert.deepEqual(observed.history, [
     { model: QUALIFIED, requests: 2 },
@@ -134,7 +183,7 @@ test("only the latest 50 session proxies per qualified model feed the selector p
   await sample(coordinator, "old-outlier", Array.from({ length: 20 }, () => 503));
   for (let index = 0; index < 50; index++) await sample(coordinator, `latest-${index}`, [200]);
 
-  const observed = readOpenRouterFreeObservationContext({ env: f.env, now: NOW });
+  const observed = await readOpenRouterFreeObservationContext({ env: f.env, now: NOW });
   assert.equal(observed.history.length, 50);
   assert.ok(observed.history.every(row => row.requests === 1));
   const report = await pacing(f.env, 1);
@@ -177,7 +226,7 @@ test("the installed extension's active account cooldown excludes qualified routi
     headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(NOW + 60_000) },
   }, ctx);
 
-  const observed = readOpenRouterFreeObservationContext({ env: f.env, now: NOW });
+  const observed = await readOpenRouterFreeObservationContext({ env: f.env, now: NOW });
   assert.equal(observed.cooldowns[QUALIFIED], NOW + 60_000);
   const report = await pacing(f.env, 100);
   assert.equal(report.recommendations.FREE.service, "free-roster");
@@ -204,6 +253,45 @@ test("explicit history and cooldown injections preserve pure fixture computation
   assert.equal(report.recommendations.FREE.forecast.estimatedRequestsPerRun, 3);
   assert.equal(route(report).model, QUALIFIED);
   assert.equal(existsSync(f.statePath), false);
+});
+
+test("partial history and cooldown injections fill only the missing observation context", async t => {
+  const f = await fixture(t, "provider-pacing-observations-partial-injected-");
+  let historyOnlyReads = 0;
+  const historyOnly = await readProviderPacing({
+    env: f.env,
+    now: () => NOW,
+    history: [{ model: QUALIFIED, requests: 3 }],
+    readers: {
+      ...readers(3),
+      openrouterObservations: () => {
+        historyOnlyReads++;
+        return { history: [{ model: QUALIFIED, requests: 99 }], cooldowns: { [QUALIFIED]: NOW + 60_000 } };
+      },
+    },
+  });
+  assert.equal(historyOnlyReads, 1);
+  assert.equal(historyOnly.recommendations.FREE.service, "free-roster",
+    "the missing cooldown input is filled from observations");
+
+  let cooldownOnlyReads = 0;
+  const cooldownOnly = await readProviderPacing({
+    env: f.env,
+    now: () => NOW,
+    cooldowns: {},
+    readers: {
+      ...readers(4),
+      openrouterObservations: () => {
+        cooldownOnlyReads++;
+        return { history: [{ model: QUALIFIED, requests: 4 }], cooldowns: { [QUALIFIED]: NOW + 60_000 } };
+      },
+    },
+  });
+  assert.equal(cooldownOnlyReads, 1);
+  assert.equal(cooldownOnly.recommendations.FREE.model, QUALIFIED,
+    "the explicit empty cooldown map overrides the observed cooldown");
+  assert.equal(cooldownOnly.recommendations.FREE.forecast.estimatedRequestsPerRun, 4,
+    "the missing history input is filled from observations");
 });
 
 test("an awaited provider read uses fresh post-read time for UTC rollover and observation context", async t => {
@@ -296,20 +384,74 @@ test("a synthetic FIFO cannot block the private file open", async t => {
   await chmod(f.statePath, 0o600);
   const moduleUrl = new URL("../lib/openrouter-free-observations.mjs", import.meta.url).href;
   const program = `import { readOpenRouterFreeObservationContext as read } from ${JSON.stringify(moduleUrl)};\n` +
-    `process.stdout.write(JSON.stringify(read({ path: ${JSON.stringify(f.statePath)}, now: ${NOW} })));`;
+    `process.stdout.write(JSON.stringify(await read({ path: ${JSON.stringify(f.statePath)}, now: ${NOW} })));`;
   const { stdout } = await exec(process.execPath, ["--input-type=module", "--eval", program], {
-    timeout: 1_500,
+    timeout: 8_000,
     env: { PATH: process.env.PATH, HOME: f.root, TMPDIR: f.root, NODE_NO_WARNINGS: "1" },
   });
   assert.deepEqual(JSON.parse(stdout), { available: false, history: [], cooldowns: {} });
 });
 
-test("missing, busy and corrupt private databases fail fast with sanitized unknown history", async t => {
+test("a rollback-mode source with no sidecars is read without source mutation or persistent snapshots", async t => {
+  const f = await fixture(t, "provider-pacing-observations-source-immutable-");
+  const coordinator = writer(f.statePath);
+  await sample(coordinator, "immutable-session", [200]);
+  const before = await readFile(f.statePath);
+  const scratchBefore = (await readdir(tmpdir())).filter(name => name.startsWith("t3-openrouter-observations-")).sort();
+  for (const suffix of ["-journal", "-wal", "-shm"]) assert.equal(existsSync(f.statePath + suffix), false);
+  const observed = await readOpenRouterFreeObservationContext({ env: f.env, now: NOW });
+  assert.equal(observed.available, true);
+  assert.deepEqual(await readFile(f.statePath), before);
+  assert.deepEqual((await readdir(tmpdir())).filter(name => name.startsWith("t3-openrouter-observations-")).sort(),
+    scratchBefore, "the isolated snapshot directory is removed");
+  for (const suffix of ["-journal", "-wal", "-shm"]) assert.equal(existsSync(f.statePath + suffix), false);
+  const workerSource = await readFile(workerSourcePath, "utf8");
+  assert.doesNotMatch(workerSource, /\/proc\/self\/fd/);
+  assert.match(workerSource, /new DatabaseSync\(snapshot/);
+});
+
+test("existing SQLite sidecars are rejected without reading or mutating them", async t => {
+  for (const suffix of ["-journal", "-wal", "-shm"]) {
+    const f = await fixture(t, `provider-pacing-observations-sidecar-${suffix.slice(1)}-`);
+    const coordinator = writer(f.statePath);
+    await sample(coordinator, `sidecar-${suffix}`, [200]);
+    const databaseBefore = await readFile(f.statePath);
+    const marker = `PRIVATE ${suffix} SIDECAR`;
+    await writeFile(f.statePath + suffix, marker, { mode: 0o600 });
+    assert.deepEqual(await readOpenRouterFreeObservationContext({ env: f.env, now: NOW }), {
+      available: false, history: [], cooldowns: {},
+    });
+    assert.deepEqual(await readFile(f.statePath), databaseBefore);
+    assert.equal(await readFile(f.statePath + suffix, "utf8"), marker);
+  }
+});
+
+test("a WAL-mode header is rejected before SQLite opens and cannot create sidecars", async t => {
+  const f = await fixture(t, "provider-pacing-observations-wal-header-");
+  const coordinator = writer(f.statePath);
+  await sample(coordinator, "wal-header-session", [200]);
+  const db = new DatabaseSync(f.statePath);
+  assert.equal(db.prepare("PRAGMA journal_mode = WAL").get().journal_mode, "wal");
+  db.close();
+  await rm(f.statePath + "-wal", { force: true });
+  await rm(f.statePath + "-shm", { force: true });
+  await chmod(f.statePath, 0o600);
+  const before = await readFile(f.statePath);
+  assert.ok(before[18] === 2 || before[19] === 2);
+  assert.deepEqual(await readOpenRouterFreeObservationContext({ env: f.env, now: NOW }), {
+    available: false, history: [], cooldowns: {},
+  });
+  assert.deepEqual(await readFile(f.statePath), before);
+  assert.equal(existsSync(f.statePath + "-wal"), false);
+  assert.equal(existsSync(f.statePath + "-shm"), false);
+});
+
+test("source substitution and corrupt input fail closed without exposing private data", async t => {
   const corrupt = await fixture(t, "provider-pacing-observations-corrupt-");
   await mkdir(dirname(corrupt.statePath), { recursive: true, mode: 0o700 });
   await chmod(dirname(corrupt.statePath), 0o700);
   await writeFile(corrupt.statePath, "PRIVATE CORRUPT MARKER", { mode: 0o600 });
-  assert.deepEqual(readOpenRouterFreeObservationContext({ env: corrupt.env, now: NOW }), {
+  assert.deepEqual(await readOpenRouterFreeObservationContext({ env: corrupt.env, now: NOW }), {
     available: false, history: [], cooldowns: {},
   });
 
@@ -319,25 +461,58 @@ test("missing, busy and corrupt private databases fail fast with sanitized unkno
   const target = join(substituted.root, "private-target");
   await writeFile(target, "PRIVATE TARGET", { mode: 0o600 });
   await symlink(target, substituted.statePath);
-  assert.deepEqual(readOpenRouterFreeObservationContext({ env: substituted.env, now: NOW }), {
+  const result = await readOpenRouterFreeObservationContext({ env: substituted.env, now: NOW });
+  assert.deepEqual(result, { available: false, history: [], cooldowns: {} });
+  assert.equal(await readFile(target, "utf8"), "PRIVATE TARGET");
+  assert.equal(JSON.stringify(result).includes(substituted.statePath), false);
+  assert.equal(JSON.stringify(result).includes("PRIVATE"), false);
+});
+
+test("an independent SQLite writer keeps its lock while the isolated reader fails closed", async t => {
+  const f = await fixture(t, "provider-pacing-observations-independent-lock-");
+  const coordinator = writer(f.statePath);
+  await sample(coordinator, "locked-session", [200]);
+  const holder = spawn(process.execPath, [lockHolderPath, f.statePath], {
+    env: { PATH: process.env.PATH, NODE_NO_WARNINGS: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  t.after(() => { if (holder.exitCode === null) holder.kill("SIGKILL"); });
+  const [locked] = await once(holder.stdout, "data", { signal: AbortSignal.timeout(5_000) });
+  assert.equal(String(locked), "locked\n");
+  assert.deepEqual(await readOpenRouterFreeObservationContext({ env: f.env, now: NOW }), {
     available: false, history: [], cooldowns: {},
   });
-  assert.equal(await readFile(target, "utf8"), "PRIVATE TARGET");
-
-  const busy = await fixture(t, "provider-pacing-observations-busy-");
-  const coordinator = writer(busy.statePath);
-  await sample(coordinator, "busy-session", [200]);
-  const db = new DatabaseSync(busy.statePath, { timeout: 0 });
-  db.exec("BEGIN EXCLUSIVE");
+  const probe = new DatabaseSync(f.statePath, { timeout: 0 });
   try {
-    const started = Date.now();
-    const result = readOpenRouterFreeObservationContext({ env: busy.env, now: NOW });
-    assert.ok(Date.now() - started < 500);
-    assert.deepEqual(result, { available: false, history: [], cooldowns: {} });
-    assert.equal(JSON.stringify(result).includes("busy-session"), false);
-    assert.equal(JSON.stringify(result).includes(busy.statePath), false);
+    assert.throws(() => probe.exec("BEGIN IMMEDIATE"), /locked|busy/i,
+      "closing the isolated raw descriptor must not release another process's lock");
   } finally {
-    db.exec("ROLLBACK");
-    db.close();
+    probe.close();
   }
+  holder.stdin.end("release\n");
+  const [code] = await once(holder, "exit", { signal: AbortSignal.timeout(5_000) });
+  assert.equal(code, 0);
+  const after = new DatabaseSync(f.statePath, { timeout: 0 });
+  try { after.exec("BEGIN IMMEDIATE; ROLLBACK"); }
+  finally { after.close(); }
+});
+
+test("malformed writer types or constraints and more than 100k rows fail closed", async t => {
+  for (const [name, options] of [
+    ["type", { modelType: "INTEGER" }],
+    ["constraint", { statusConstraint: false }],
+    ["extra-object", { extraObject: true }],
+  ]) {
+    const f = await fixture(t, `provider-pacing-observations-malformed-${name}-`);
+    await createManualDatabase(f.statePath, options);
+    assert.deepEqual(await readOpenRouterFreeObservationContext({ env: f.env, now: NOW }), {
+      available: false, history: [], cooldowns: {},
+    });
+  }
+
+  const over = await fixture(t, "provider-pacing-observations-overlimit-");
+  await createManualDatabase(over.statePath, { rows: 100_001 });
+  assert.deepEqual(await readOpenRouterFreeObservationContext({ env: over.env, now: NOW }), {
+    available: false, history: [], cooldowns: {},
+  });
 });

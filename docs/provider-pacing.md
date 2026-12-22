@@ -56,11 +56,23 @@ reset time uses the same form.
 ## OpenRouter request forecast observations
 
 The optional Pi OpenRouter coordinator extension writes a private SQLite store
-under the active Pi agent directory. `readProviderPacing` reads that existing
-store through a no-follow read-only descriptor with a zero busy timeout. It
-never creates, initializes, repairs or mutates the database. A missing, busy,
-substituted, oversized, unrecognized or corrupt store simply leaves request
-history unknown; no raw error or filesystem path enters pacing output.
+under the active Pi agent directory. `readProviderPacing` invokes one bounded
+isolated helper after provider quota reads finish. The helper opens the source
+with `O_NOFOLLOW|O_NONBLOCK`, rejects every existing SQLite sidecar and a WAL
+header before SQLite is loaded, and copies a pre/post-validated consistent
+rollback-mode image into a private temporary snapshot. SQLite opens only that
+snapshot, which is unlinked before queries; the helper enforces the writer's
+exact strict schema and 100,000-row bound before grouping. The parent removes
+the scratch directory on every outcome. Only sanitized aggregate counts cross
+stdout, never database bytes or pseudonyms.
+
+The helper has a ten-second process deadline. This adds one short process to a
+default pacing read, but keeps source descriptors and POSIX lock effects out of
+the long-lived caller, prevents SQLite from following a substituted source
+path, and avoids persistent copies or source-side WAL/SHM creation. A missing,
+locked, sidecar-bearing, WAL-mode, changing, substituted, oversized,
+unrecognized, over-limit or corrupt store simply leaves request history
+unknown; no raw error or filesystem path enters pacing output.
 
 Forecast samples are deliberately limited in meaning. For each qualified
 `openrouter/<vendor>/<model>:free` model, response rows are grouped by the
