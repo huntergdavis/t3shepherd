@@ -89,6 +89,10 @@ test("regression cooled report not bypassed without cooldowns", () => {
   const report = computePacing([row], { now: REG_NOW, ...opts });
   const r = providerForTier("fast", { defaultModel: "opencode-go/beam-contributor" }, report, {}, { now: REG_NOW });
   assert.equal(r.model, "opencode-go/beam-contributor");
+
+  const r2 = providerForTier("fast", { defaultModel: "opencode-go/beam-contributor" }, report, {}, { now: REG_NOW, history: [{ model: REG_MODEL, requests: 5, success: true }] });
+  assert.equal(r2.model, "opencode-go/beam-contributor");
+  assert.equal(r2.pacing.service, "free-roster");
 });
 
 test("regression preserve warning with injected history", () => {
