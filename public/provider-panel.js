@@ -118,7 +118,7 @@ export function providerRenderer(target, options = {}) {
   const providerGrid = tag("div", "", "provider-grid");
   const providerBoxes = new Map();
   let antigravity;
-  for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing"]) {
+  for (const name of ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing", "OpenRouter"]) {
     const box = tag("article", "", "card");
     box.append(tag("h3", name), tag("p", "Loading provider usage…", "muted"));
     providerBoxes.set(name, box);
@@ -131,6 +131,46 @@ export function providerRenderer(target, options = {}) {
     if (name === "Pacing") {
       for (const line of pacingCardLines(pacing))
         children.push(tag("p", line.text, line.meta ? "meta" : line.muted ? "muted" : ""));
+      box.replaceChildren(...children);
+      return;
+    }
+    if (name === "OpenRouter") {
+      const service = pacing?.services?.find((s) => s.service === "openrouter-free");
+      const nowMs = now();
+      if (!service || service.state !== "reported") {
+        children.push(tag("p", "OpenRouter Free usage unavailable.", "muted"));
+      } else {
+        const observed = Date.parse(service.observedAt ?? "");
+        const observedToday = Number.isFinite(observed)
+          && new Date(observed).toISOString().slice(0, 10) === new Date(nowMs).toISOString().slice(0, 10);
+        const observedRecent = Number.isFinite(observed) && observed <= nowMs && nowMs - observed <= 30 * 60_000;
+        const primary = service.primary && service.primary.window === "daily" ? service.primary : null;
+        const resetsAt = primary && primary.resetsAt ? Date.parse(primary.resetsAt) : NaN;
+        const resetFuture = Number.isFinite(resetsAt) && resetsAt > nowMs;
+        const used = Number.isSafeInteger(service.used) ? service.used : null;
+        const limit = Number.isSafeInteger(service.limit) && service.limit > 0 ? service.limit : null;
+        const remaining = Number.isSafeInteger(service.remaining) ? service.remaining : null;
+        const countsValid = used != null && limit != null && remaining != null && used + remaining === limit;
+        const refusal = service.quotaRefusal && Date.parse(service.quotaRefusal.resetsAt ?? "") > nowMs;
+        const valid = !service.stale && !refusal && observedToday && observedRecent && primary && resetFuture && countsValid;
+        if (!valid) {
+          if (service.capped || refusal || service.stale) children.push(tag("p", service.action, "muted"));
+          else children.push(tag("p", "OpenRouter Free usage unavailable.", "muted"));
+        } else {
+          const bar = document.createElement("progress");
+          bar.setAttribute("max", String(limit));
+          bar.setAttribute("value", String(used));
+          bar.setAttribute("aria-label", "OpenRouter Free daily usage");
+          const pct = (used / limit) * 100;
+          children.push(bar);
+          children.push(tag("p", used + " of " + limit + " daily requests · " + remaining + " remaining"));
+          children.push(tag("p", pct.toFixed(2) + "% used"));
+          if (primary && primary.resetsAt)
+            children.push(tag("p", "Resets " + formatDeskTime(primary.resetsAt), "meta"));
+          if (service.capped || refusal) children.push(tag("p", service.action, "muted"));
+          else children.push(tag("p", service.action));
+        }
+      }
       box.replaceChildren(...children);
       return;
     }
@@ -295,6 +335,7 @@ export function providerRenderer(target, options = {}) {
       render("Pacing", providerBoxes.get("Pacing"));
       render("Claude", providerBoxes.get("Claude"));
       render("Codex", providerBoxes.get("Codex"));
+      render("OpenRouter", providerBoxes.get("OpenRouter"));
     },
   };
 }

@@ -2219,7 +2219,7 @@ test("Gemini shows only reported T3 Antigravity Gemini quota and never a guessed
     await view.tick(0);
     const grid = view.elements.get("#desk-providers").children[0];
     assert.deepEqual([...grid.querySelectorAll("h3")].map(node => node.textContent),
-      ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing"]);
+      ["Claude", "Codex", "OpenCode Go", "Gemini", "Pacing", "OpenRouter"]);
     const card = [...grid.querySelectorAll("article")].find(article => article.querySelectorAll("h3")[0]?.textContent === "Gemini");
     assert.match(view.text(card), /Open Google AI Studio/);
     assert.doesNotMatch(view.text(card), /\$\s?\d|Prepaid credit balance unavailable/);
