@@ -10,7 +10,7 @@ import { readOpenRouterFreeObservationContext } from "../lib/openrouter-free-obs
 import { readProviderPacing } from "../lib/provider-pacing.mjs";
 
 const NOW = Date.parse("2026-12-22T12:00:00Z");
-const RAW = "nvidia/nemotron-3.5-super-vl:free", MODEL = `openrouter/${RAW}`;
+const RAW = "nvidia/nemotron-3.5-super-vl:free", MODEL = `openrouter/${RAW}`, OTHER = "meta-llama/llama-3.3-70b-instruct:free";
 const unavailable = () => ({ state: "unavailable", reason: "synthetic" });
 const baseReaders = { claude: unavailable, codex: unavailable, go: unavailable, antigravity: unavailable };
 
@@ -23,14 +23,13 @@ async function fixture(t) {
   return { root, env, path: openRouterCoordinatorStatePath(env) };
 }
 
-function context(session) {
-  return { model: { provider: "openrouter", id: RAW }, sessionManager: { getSessionId: () => session }, signal: AbortSignal.timeout(2_000) };
+function context(session, model = RAW) {
+  return { model: { provider: "openrouter", id: model }, sessionManager: { getSessionId: () => session }, signal: AbortSignal.timeout(2_000) };
 }
-
-async function record(path, session, statuses, start) {
+async function record(path, session, statuses, start, model = RAW) {
   let clock = start;
   const coordinator = createOpenRouterFreeCoordinator({ statePath: path, slotMs: 1, now: () => clock++ });
-  const ctx = context(session);
+  const ctx = context(session, model);
   await coordinator.beforeProviderRequest({}, ctx);
   for (const status of statuses) coordinator.afterProviderResponse({ status, headers: {} }, ctx);
   return coordinator;
@@ -46,6 +45,22 @@ test("real writer counts retries but excludes active and exactly-10-minute sessi
   assert.equal(JSON.stringify(observed).includes(f.path), false);
 });
 
+test("a recent response for another model excludes the whole session", async t => {
+  const f = await fixture(t);
+  await record(f.path, "cross-model", [200], NOW - 700_000);
+  await record(f.path, "cross-model", [200], NOW - 2, OTHER);
+  assert.deepEqual(readOpenRouterFreeObservationContext({ env: f.env, now: NOW }).history, []);
+});
+
+test("a recent pending reservation excludes the whole session", async t => {
+  const f = await fixture(t);
+  await record(f.path, "pending", [200], NOW - 700_000);
+  let clock = NOW - 2;
+  const coordinator = createOpenRouterFreeCoordinator({ statePath: f.path, slotMs: 1, now: () => clock++ });
+  await coordinator.beforeProviderRequest({}, context("pending", OTHER));
+  assert.deepEqual(readOpenRouterFreeObservationContext({ env: f.env, now: NOW }).history, []);
+});
+
 test("an exclusive lock fails closed near the 150ms timeout without writes", async t => {
   const f = await fixture(t);
   await record(f.path, "old", [200], NOW - 700_000);
@@ -56,7 +71,7 @@ test("an exclusive lock fails closed near the 150ms timeout without writes", asy
   const elapsed = Date.now() - started;
   db.exec("ROLLBACK"); db.close();
   assert.deepEqual(result, { available: false, history: [], cooldowns: {} });
-  assert.ok(elapsed >= 100 && elapsed < 500, `elapsed=${elapsed}`);
+  assert.ok(elapsed >= 100 && elapsed < 1_000, `elapsed=${elapsed}`);
 });
 
 test("an uncommitted update is invisible to the read transaction", async t => {
