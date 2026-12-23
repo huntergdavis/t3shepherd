@@ -133,7 +133,12 @@ keeps an aged reading from being treated as fresh. Refs #401
 When a service's set of conditions differs from the last delivered set
 (including when it clears), one message goes to the VP thread through T3's own
 `t3 thread send`. The state file is written only after a successful send, so a
-failed delivery is retried on the next run. `--dry-run` prints the message and
+definite failure (nonzero exit, missing CLI) is retried on the next run. A send
+that times out or is killed is UNKNOWN, not a success: the alarm (or
+subscription alert) is saved, no immediate retry happens, and exactly one
+resend runs about 15 minutes later, across a restart, labelled "may repeat an
+earlier alert" and saying recovered when that condition has since cleared. After
+that one attempt there is no further retry. `--dry-run` prints the message and
 saves nothing.
 
 ## Agent quota refusals (#431)

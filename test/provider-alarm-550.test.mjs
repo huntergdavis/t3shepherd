@@ -4,22 +4,31 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { SEND_THREAD_TIMEOUT_MS, runProviderAlarm, sendThreadMessage } from "../lib/provider-alarm.mjs";
+import { RESEND_DELAY_MS, SEND_THREAD_TIMEOUT_MS, SEND_UNKNOWN, runProviderAlarm, sendThreadMessage } from "../lib/provider-alarm.mjs";
 
-// Focused #550: shared send timeout is 180s. The fake CLI accepts stdin then
-// hangs; the short test timeout proves sendThreadMessage bounds elapsed time
-// instead of waiting forever. No real messages, credentials, or services.
-test("sendThreadMessage defaults to 180s and bounds a hanging fake CLI (ambiguous timeout, no resend)", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "alarm-550-"));
+// Focused #550: the shared send timeout is 180s, and a send that times out or
+// is killed is UNKNOWN, not success: it is persisted, never retried at once,
+// and resent exactly once about 15 minutes later, across restarts. Fake
+// executable and synthetic report only; no real messages, credentials or
+// services.
+
+const START = Date.parse("2026-12-23T00:00:00Z");
+
+async function hangingCli(t) {
+  const dir = await mkdtemp(join(tmpdir(), "alarm-550-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const script = join(dir, "fake-t3.mjs");
   await writeFile(script, "process.stdin.resume(); setInterval(() => {}, 1000);\n");
+  return script;
+}
 
+test("sendThreadMessage defaults to 180s, reports UNKNOWN on timeout, failure on nonzero exit", async t => {
+  const script = await hangingCli(t);
   assert.equal(SEND_THREAD_TIMEOUT_MS, 180_000);
 
   const seen = [];
   const started = Date.now();
-  const delivered = await sendThreadMessage({
+  const outcome = await sendThreadMessage({
     cli: process.execPath,
     home: "/tmp/fake-home",
     thread: "thread-fixture",
@@ -30,18 +39,14 @@ test("sendThreadMessage defaults to 180s and bounds a hanging fake CLI (ambiguou
       return execFile(process.execPath, [script, ...args], opts, cb);
     },
   });
-  const elapsed = Date.now() - started;
-
-  // Ambiguous timeout: CLI may have accepted before kill, so suppress resend.
-  assert.equal(delivered, true);
+  assert.equal(outcome, SEND_UNKNOWN, "a killed send is ambiguous, not success");
   assert.equal(seen[0].timeout, 200);
   assert.equal(seen[0].killSignal, "SIGKILL");
   assert.deepEqual(seen[0].args.slice(0, 4), ["thread", "send", "--base-dir", "/tmp/fake-home"]);
-  assert.ok(elapsed < 5000, `expected kill near timeout, got ${elapsed}ms`);
+  assert.ok(Date.now() - started < 5000);
 
-  // Default timeout is the shared 180s constant.
   let defaultTimeout;
-  await sendThreadMessage({
+  assert.equal(await sendThreadMessage({
     cli: process.execPath,
     thread: "thread-fixture",
     message: "hello",
@@ -49,105 +54,147 @@ test("sendThreadMessage defaults to 180s and bounds a hanging fake CLI (ambiguou
       defaultTimeout = opts.timeout;
       return execFile(process.execPath, ["-e", "process.exit(0)"], opts, cb);
     },
-  });
-  assert.equal(defaultTimeout, 180_000);
-});
+  }), true);
+  assert.equal(defaultTimeout, 180_000, "the shared timeout is 180s");
 
-test("sendThreadMessage reports success when the fake CLI exits 0", async () => {
-  const delivered = await sendThreadMessage({
-    cli: process.execPath,
-    thread: "thread-fixture",
-    message: "hello",
-    timeout: 5000,
-    run: (_cli, _args, opts, cb) => execFile(process.execPath, ["-e", "process.stdin.resume(); process.stdin.on('end',()=>process.exit(0));"], opts, cb),
-  });
-  assert.equal(delivered, true);
-});
-
-test("sendThreadMessage reports definite failure for a nonzero exit (retry allowed)", async () => {
-  const delivered = await sendThreadMessage({
-    cli: process.execPath,
-    thread: "thread-fixture",
-    message: "hello",
-    timeout: 5000,
+  assert.equal(await sendThreadMessage({
+    cli: process.execPath, thread: "thread-fixture", message: "hello", timeout: 5000,
     run: (_cli, _args, opts, cb) => execFile(process.execPath, ["-e", "process.exit(2)"], opts, cb),
-  });
-  assert.equal(delivered, false);
+  }), false, "a nonzero exit is a definite failure");
+
+  assert.equal(await sendThreadMessage({
+    cli: "/nonexistent/fake-t3", thread: "thread-fixture", message: "hello", timeout: 5000,
+  }), false, "a missing CLI is a definite failure");
 });
 
-function alarmReport() {
+function alarmReport(conditions = ["high:weekly"]) {
   return {
     checkedAt: "2026-12-23T00:00:00Z",
     recommendations: { MID: { service: "opencode-go" }, FRONTIER: { service: "codex" } },
     services: [{
-      service: "codex", label: "Codex", action: "pause", state: "reported", stale: false, capped: false,
-      primary: { window: "weekly", u: 0.95 }, windows: [{ name: "weekly", u: 0.95 }],
+      service: "codex", label: "Codex", action: "pause", state: "reported", stale: false,
+      capped: conditions.includes("capped"),
+      primary: conditions.includes("high:weekly") ? { window: "weekly", u: 0.95 } : { window: "weekly", u: 0.5 },
+      windows: [{ name: "weekly", u: conditions.includes("high:weekly") ? 0.95 : 0.5 }],
       short: null, extraWindows: [], ageMs: 1000, sourceKind: "live",
     }],
   };
 }
 
-test("provider alarm: ambiguous timeout saves state so restart does not resend the same outage", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "alarm-550-restart-"));
+async function alarmEnv(t) {
+  const dir = await mkdtemp(join(tmpdir(), "alarm-550-state-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const script = join(dir, "fake-t3.mjs");
-  await writeFile(script, "process.stdin.resume(); setInterval(() => {}, 1000);\n");
-  const statePath = join(dir, "alarm-state.json");
-  const env = {
-    PROVIDER_PACING_ALARM_STATE: statePath,
-    PROVIDER_PACING_ALARM_THREAD: "vp-thread",
-    PROVIDER_PACING_T3_CLI: process.execPath,
-    PROVIDER_PACING_T3_HOME: dir,
+  return {
+    dir,
+    statePath: join(dir, "alarm-state.json"),
+    env: {
+      PROVIDER_PACING_ALARM_STATE: join(dir, "alarm-state.json"),
+      PROVIDER_PACING_ALARM_THREAD: "vp-thread",
+      PROVIDER_PACING_T3_CLI: process.execPath,
+      PROVIDER_PACING_T3_HOME: dir,
+    },
   };
-  let sends = 0;
-  const hangingSend = ({ cli, home, thread, message, signal, timeout }) => {
-    sends++;
+}
+
+test("provider alarm: UNKNOWN is persisted, no immediate retry, exactly one resend across restart", async t => {
+  const { statePath, env } = await alarmEnv(t);
+  const script = await hangingCli(t);
+  const sends = [];
+  // Each call is a fresh process reading the same state file (restart-safe).
+  const unknownSend = ({ thread, message }) => {
+    sends.push(message);
     return sendThreadMessage({
-      cli, home, thread, message, signal, timeout: 200,
+      cli: process.execPath, thread, message, timeout: 200,
       run: (_cli, args, opts, cb) => execFile(process.execPath, [script, ...args], opts, cb),
     });
   };
-
-  // First run: ambiguous timeout. Must not cause an immediate duplicate retry
-  // and must persist state so a restart does not resend the same incident.
-  const first = await runProviderAlarm({
-    env, now: () => Date.parse("2026-12-23T00:00:00Z"),
+  const run = at => runProviderAlarm({
+    env, now: () => at,
     readPacing: async () => alarmReport(),
     readJournal: async () => ({ ok: true, text: "" }),
-    send: hangingSend,
+    send: unknownSend,
   });
-  assert.equal(first.configured, true);
+
+  const first = await run(START);
   assert.equal(first.changes.length, 1);
-  assert.equal(first.delivered, true, "ambiguous timeout is treated as no-resend");
-  assert.equal(sends, 1);
+  assert.equal(first.outcome, SEND_UNKNOWN);
+  assert.equal(first.delivered, false);
+  assert.equal(first.resendPending, true);
+  assert.equal(first.resendAt, START + RESEND_DELAY_MS);
+  assert.equal(sends.length, 1);
   const saved = JSON.parse(await readFile(statePath, "utf8"));
   assert.deepEqual(saved.conditions.codex, ["high:weekly"]);
+  assert.equal(saved.pendingResend.dueAt, START + RESEND_DELAY_MS);
 
-  // Restart/new run with the same incident: no resend.
-  const second = await runProviderAlarm({
-    env, now: () => Date.parse("2026-12-23T00:05:00Z"),
-    readPacing: async () => alarmReport(),
-    readJournal: async () => ({ ok: true, text: "" }),
-    send: hangingSend,
-  });
-  assert.equal(second.changes.length, 0);
-  assert.equal(second.delivered, false);
-  assert.equal(sends, 1, "no resend after restart for the same ambiguous outage");
+  // No immediate retry, and none 5 minutes later; the alarm is not repeated.
+  const early = await run(START + 5 * 60_000);
+  assert.equal(early.resendPending, true);
+  assert.equal(sends.length, 1);
+
+  // At the due time exactly one resend runs, labelled as possibly repeating.
+  const resend = await run(START + RESEND_DELAY_MS);
+  assert.equal(resend.resend, true);
+  assert.equal(sends.length, 2);
+  assert.match(resend.message, /may repeat an earlier alert/i);
+  assert.match(sends[1], /Provider usage alarm/);
+
+  // The resend was UNKNOWN too: after that attempt there is no further retry.
+  const after = await run(START + RESEND_DELAY_MS + 60 * 60_000);
+  assert.equal(after.resendPending, false);
+  assert.equal(sends.length, 2);
+  const settled = JSON.parse(await readFile(statePath, "utf8"));
+  assert.equal(settled.pendingResend, undefined);
 });
 
-test("provider alarm: dry run writes nothing and does not send", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "alarm-550-dryrun-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const statePath = join(dir, "alarm-state.json");
-  const env = {
-    PROVIDER_PACING_ALARM_STATE: statePath,
-    PROVIDER_PACING_ALARM_THREAD: "vp-thread",
-    PROVIDER_PACING_T3_CLI: process.execPath,
-    PROVIDER_PACING_T3_HOME: dir,
-  };
+test("provider alarm: a resend after recovery says recovered", async t => {
+  const { env } = await alarmEnv(t);
+  const sends = [];
+  const run = (at, report) => runProviderAlarm({
+    env, now: () => at,
+    readPacing: async () => report,
+    readJournal: async () => ({ ok: true, text: "" }),
+    send: async ({ message }) => {
+      sends.push(message);
+      return sends.length === 1 ? SEND_UNKNOWN : true;
+    },
+  });
+
+  assert.equal((await run(START, alarmReport(["capped"]))).outcome, SEND_UNKNOWN);
+  const resend = await run(START + RESEND_DELAY_MS, alarmReport([]));
+  assert.equal(resend.resend, true);
+  assert.deepEqual(resend.recovered, ["codex"]);
+  assert.match(resend.message, /may repeat an earlier alert/i);
+  assert.match(resend.message, /Recovered by 2026-12-23T00:15:00\.000Z: codex back to ok/);
+});
+
+test("provider alarm: a clear failure retries on the next run and a success is final", async t => {
+  const { statePath, env } = await alarmEnv(t);
+  const outcomes = [false, true];
+  const sends = [];
+  const run = at => runProviderAlarm({
+    env, now: () => at,
+    readPacing: async () => alarmReport(),
+    readJournal: async () => ({ ok: true, text: "" }),
+    send: async ({ message }) => { sends.push(message); return outcomes.shift(); },
+  });
+
+  const failed = await run(START);
+  assert.equal(failed.delivered, false);
+  assert.equal(failed.resendPending, false);
+  await assert.rejects(readFile(statePath, "utf8"), "a definite failure saves no state, so it retries");
+
+  const delivered = await run(START + 10 * 60_000);
+  assert.equal(delivered.delivered, true);
+  assert.equal(sends.length, 2);
+  assert.equal((await run(START + 20 * 60_000)).changes.length, 0);
+  assert.equal(sends.length, 2, "a delivered alarm is final");
+});
+
+test("provider alarm: dry run writes nothing and does not send", async t => {
+  const { statePath, env } = await alarmEnv(t);
   let sends = 0;
   const result = await runProviderAlarm({
-    env, deliver: false, now: () => Date.parse("2026-12-23T00:00:00Z"),
+    env, deliver: false, now: () => START,
     readPacing: async () => alarmReport(),
     readJournal: async () => ({ ok: true, text: "" }),
     send: async () => { sends++; return true; },

@@ -4,8 +4,14 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { sendThreadMessage } from "../lib/provider-alarm.mjs";
+import { RESEND_DELAY_MS, SEND_UNKNOWN, sendThreadMessage } from "../lib/provider-alarm.mjs";
 import { createSubscriptionAlerts } from "../lib/subscription-alerts.mjs";
+
+// Focused #550: a subscription alert send that times out or is killed is
+// UNKNOWN. It is persisted, not retried at once, and resent exactly once about
+// 15 minutes later (across a restart), labelled as possibly repeating an
+// earlier alert and recovered when the outage has ended. A clear failure
+// retries normally; a success is final. Fake clock, synthetic CLI, no sends.
 
 function token(exp, kind = "session", signature = "fixture-signature") {
   return Buffer.from(JSON.stringify({ kind, exp })).toString("base64url") + "." + signature;
@@ -60,56 +66,102 @@ async function fixture(t, name) {
 
 const policy = { outageAfterMs: 300_000, expiryWarningMs: 432_000_000, retryAfterMs: 60_000 };
 
-test("#550 subscription alert: ambiguous timeout (hanging fake CLI) does not resend after restart", async t => {
-  const f = await fixture(t, "restart"), time = clock(1_800_000_000_000);
-  const messages = [];
+async function hangingCli(t) {
   const dir = await mkdtemp(join(tmpdir(), "t3-alert-550-cli-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const script = join(dir, "fake-t3.mjs");
   await writeFile(script, "process.stdin.resume(); setInterval(() => {}, 1000);\n");
+  return script;
+}
 
-  let sends = 0;
-  const hangingSend = async (input) => {
-    sends++;
+function hangingSend(script, messages) {
+  return input => {
     messages.push(input.message);
-    // Real sendThreadMessage path with a fake executable that accepts then hangs.
     return sendThreadMessage({
-      cli: process.execPath,
-      home: input.home,
-      thread: input.thread,
-      message: input.message,
-      signal: input.signal,
-      timeout: 200,
+      cli: process.execPath, thread: input.thread, message: input.message, timeout: 200,
       run: (_cli, args, opts, cb) => execFile(process.execPath, [script, ...args], opts, cb),
     });
   };
+}
 
-  // First process: outage becomes due, delivery times out ambiguously.
-  let monitor = await createSubscriptionAlerts({
+test("#550 subscription alert: timeout is UNKNOWN, no immediate retry, one resend across restart", async t => {
+  const f = await fixture(t, "restart"), time = clock(1_800_000_000_000), sends = [];
+  const script = await hangingCli(t);
+  const options = {
     env: f.env, service: "approval-activity", bearerToken: token(time.now() + 10 * 86400_000),
     now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
-    send: hangingSend, log() {},
+    send: hangingSend(script, sends), log() {},
+  };
+
+  let monitor = await createSubscriptionAlerts(options);
+  await monitor.startup();
+  await monitor.verifiedSnapshot();
+  await monitor.disconnected();
+  await time.advance(300_001, monitor);
+  assert.equal(sends.length, 1, "one UNKNOWN send attempt");
+  // No immediate retry: the retry interval passes with nothing sent.
+  await time.advance(60_000, monitor);
+  assert.equal(sends.length, 1, "UNKNOWN is not retried after retryAfterMs");
+  monitor.stop();
+  let saved = JSON.parse(await readFile(f.path, "utf8"));
+  assert.equal(saved.pendingResend.kind, "outage");
+  assert.equal(saved.pendingResend.dueAt, time.now() + RESEND_DELAY_MS - 60_000);
+
+  // Restart in a new process: the single resend is still due once, then final.
+  const time2 = clock(time.now());
+  monitor = await createSubscriptionAlerts({ ...options, now: time2.now, schedule: time2.schedule, cancel: time2.cancel });
+  await monitor.startup();
+  await time2.advance(RESEND_DELAY_MS - 61_000, monitor);
+  assert.equal(sends.length, 1, "no resend before it is due");
+  await time2.advance(1_000, monitor);
+  assert.equal(sends.length, 2, "exactly one resend");
+  assert.match(sends[1], /may repeat an earlier alert/i);
+  await time2.advance(RESEND_DELAY_MS, monitor);
+  assert.equal(sends.length, 2, "after the resend attempt there is no further retry");
+  monitor.stop();
+  saved = JSON.parse(await readFile(f.path, "utf8"));
+  assert.equal(saved.pendingResend, undefined);
+  assert.equal(saved.pendingOutages, 0);
+});
+
+test("#550 subscription alert: the one resend is normal (unlabelled) after a clear failure retry", async t => {
+  const f = await fixture(t, "definite"), time = clock(1_800_000_000_000), messages = [];
+  const outcomes = [false, true];
+  const monitor = await createSubscriptionAlerts({
+    env: f.env, service: "approval-activity", bearerToken: token(time.now() + 10 * 86400_000),
+    now: time.now, schedule: time.schedule, cancel: time.cancel, policy, log() {},
+    send: async input => { messages.push(input.message); return outcomes.shift(); },
   });
   await monitor.startup();
+  await monitor.verifiedSnapshot();
+  await monitor.disconnected();
   await time.advance(300_001, monitor);
-  assert.equal(sends, 1, "one ambiguous send attempt");
-  assert.match(messages[0], /subscription alert/);
-  monitor.stop();
-
-  // Restart: same state file, same outage still unresolved in time window.
-  const time2 = clock(time.now());
-  const monitor2 = await createSubscriptionAlerts({
-    env: f.env, service: "approval-activity", bearerToken: token(time2.now() + 10 * 86400_000),
-    now: time2.now, schedule: time2.schedule, cancel: time2.cancel, policy,
-    send: hangingSend, log() {},
-  });
-  await monitor2.startup();
-  await time2.advance(120_000, monitor2);
-  assert.equal(sends, 1, "no resend after restart for the same ambiguous outage");
-  monitor2.stop();
-
+  assert.equal(messages.length, 1, "first attempt fails definitely");
+  await time.advance(60_000, monitor);
+  assert.equal(messages.length, 2, "a clear failure retries normally");
+  assert.doesNotMatch(messages[1], /May repeat an earlier alert/);
   const saved = JSON.parse(await readFile(f.path, "utf8"));
-  assert.equal(saved.pendingOutages, 0);
+  assert.equal(saved.pendingResend, undefined);
+  await time.advance(3_600_000, monitor);
+  assert.equal(messages.length, 2, "a success is final");
+  monitor.stop();
+});
+
+test("#550 subscription alert: a successful send is final and schedules nothing", async t => {
+  const f = await fixture(t, "success"), time = clock(1_800_000_000_000), messages = [];
+  const monitor = await createSubscriptionAlerts({
+    env: f.env, service: "completion-wake", bearerToken: token(time.now() + 10 * 86400_000),
+    now: time.now, schedule: time.schedule, cancel: time.cancel, policy, log() {},
+    send: async input => { messages.push(input.message); return true; },
+  });
+  await monitor.startup();
+  await monitor.verifiedSnapshot();
+  await monitor.disconnected();
+  await time.advance(300_001, monitor);
+  assert.equal(messages.length, 1);
+  await time.advance(3_600_000, monitor);
+  assert.equal(messages.length, 1, "one continuing outage does not repeat");
+  monitor.stop();
 });
 
 test("#550 subscription alert: 1min blip then 1h healthy then new disconnect alerts (no stale blip)", async t => {
@@ -120,17 +172,12 @@ test("#550 subscription alert: 1min blip then 1h healthy then new disconnect ale
     send: async input => { messages.push(input.message); return true; }, log() {},
   });
   await monitor.startup();
-  // 1 minute blip: disconnect then recover before 5 minute threshold.
   await monitor.disconnected();
   await time.advance(60_000, monitor);
   await monitor.verifiedSnapshot();
   assert.equal(messages.length, 0, "blip under threshold must not alert");
-
-  // 1 hour healthy.
   await time.advance(3_600_000, monitor);
   assert.equal(messages.length, 0, "no stale blip message during healthy period");
-
-  // New disconnect (distinct incident) must alert.
   await monitor.disconnected();
   await time.advance(300_001, monitor);
   assert.equal(messages.length, 1, "distinct new incident must alert");
@@ -157,20 +204,19 @@ test("#550 subscription alert: recovered wording only when reporting the same ou
   await monitor.startup();
   await monitor.verifiedSnapshot();
   await monitor.disconnected();
-  await time.advance(300_001, monitor); // outage queued, first delivery fails
+  await time.advance(300_001, monitor);
   assert.equal(attempt, 1);
   assert.equal(messages.length, 0);
 
   // Recovery happens before retry delivery; report must attribute recovery.
   await monitor.verifiedSnapshot();
-  await time.advance(60_000, monitor); // retryAfterMs
+  await time.advance(60_000, monitor);
   assert.equal(messages.length, 1);
   assert.match(messages[0], /subscription alert/);
   assert.match(messages[0], /recovered/);
   assert.match(messages[0], /started 20\d\d-.*Z/);
   assert.match(messages[0], /recovered at 20\d\d-.*Z/);
 
-  // Distinct new incident after healthy period must alert normally.
   await time.advance(3_600_000, monitor);
   await monitor.disconnected();
   await time.advance(300_001, monitor);
@@ -182,7 +228,6 @@ test("#550 subscription alert: recovered wording only when reporting the same ou
 
 test("#550 subscription alert: legacy state without recovery attribution still loads", async t => {
   const f = await fixture(t, "legacy"), time = clock(1_800_000_000_000), messages = [];
-  // Legacy v1 state: no outageStartedAt/outageRecoveredAt keys.
   await writeFile(f.path, JSON.stringify({
     version: 1,
     service: "completion-wake",
@@ -199,8 +244,48 @@ test("#550 subscription alert: legacy state without recovery attribution still l
     send: async input => { messages.push(input.message); return true; }, log() {},
   });
   await monitor.startup();
-  await time.advance(180_001, monitor); // remaining time to cross 5 min
+  await time.advance(180_001, monitor);
   assert.equal(messages.length, 1);
   assert.match(messages[0], /subscription alert/);
+  monitor.stop();
+});
+
+test("#550 subscription alert: malformed pending resend state is rejected, never sent", async t => {
+  const f = await fixture(t, "bad-resend"), time = clock(1_800_000_000_000), logs = [], messages = [];
+  await writeFile(f.path, JSON.stringify({
+    version: 1, service: "approval-activity", disconnectedAt: time.now(), outageQueued: false,
+    pendingOutages: 1, warnedExpiry: null, pendingExpiry: null,
+    pendingResend: { dueAt: -1, kind: "outage" },
+  }) + "\n");
+  const monitor = await createSubscriptionAlerts({
+    env: f.env, service: "approval-activity", bearerToken: token(time.now() + 10 * 86400_000),
+    now: time.now, schedule: time.schedule, cancel: time.cancel, policy,
+    send: async input => { messages.push(input.message); return true; },
+    log: line => logs.push(line),
+  });
+  assert.equal(monitor, null);
+  assert.deepEqual(logs, ["Subscription alerts disabled: state unavailable."]);
+  assert.equal(messages.length, 0);
+  assert.doesNotMatch(logs.join("\n"), /-1|private/);
+});
+
+test("#550 subscription alert: an UNKNOWN expiry warning gets one labelled resend", async t => {
+  const f = await fixture(t, "expiry"), time = clock(1_800_000_000_000), messages = [];
+  const exp = time.now() + 4 * 86400_000;
+  const monitor = await createSubscriptionAlerts({
+    env: f.env, service: "approval-activity", bearerToken: token(exp),
+    now: time.now, schedule: time.schedule, cancel: time.cancel, policy, log() {},
+    send: async input => { messages.push(input.message); return messages.length === 1 ? SEND_UNKNOWN : true; },
+  });
+  await monitor.startup();
+  await monitor.verifiedSnapshot();
+  await time.advance(0, monitor);
+  assert.equal(messages.length, 1);
+  await time.advance(RESEND_DELAY_MS, monitor);
+  assert.equal(messages.length, 2);
+  assert.match(messages[1], /may repeat an earlier alert/i);
+  assert.match(messages[1], /credential alert/);
+  await time.advance(RESEND_DELAY_MS, monitor);
+  assert.equal(messages.length, 2);
   monitor.stop();
 });
