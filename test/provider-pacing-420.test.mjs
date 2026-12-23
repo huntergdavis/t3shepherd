@@ -600,6 +600,44 @@ test("alarm raises at 85% in any window, on stale readings and on gateway 429s, 
   assert.equal((await runProviderAlarm({ env: {}, now, readPacing: async () => report })).configured, false);
 });
 
+test("alarm carries confirmed Antigravity quota conditions through missing readings", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "pacing-563-alarm-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const env = { PROVIDER_PACING_ALARM_STATE: join(dir, "state.json"), PROVIDER_PACING_ALARM_THREAD: "vp-thread-fixture",
+    PROVIDER_PACING_T3_CLI: "/fixture/t3" };
+  const sent = [];
+  const service = overrides => ({ service: "antigravity-gemini", label: "Antigravity Gemini", action: "fixture", ...overrides });
+  const run = row => runProviderAlarm({ env, now, readPacing: async () => ({ services: [row] }),
+    readJournal: async () => ({ ok: true, text: "" }),
+    send: async delivery => { sent.push(delivery.message); return true; } });
+
+  const high = service({ state: "reported", windows: [{ name: "weekly", u: 0.9 }] });
+  assert.equal((await run(high)).delivered, true);
+  assert.deepEqual((await run(service({ state: "unavailable" }))).changes, [], "missing does not send a false recovery");
+  assert.deepEqual((await run(high)).changes, [], "the same confirmed high reading is still silent");
+
+  const critical = service({ state: "reported", windows: [{ name: "weekly", u: 0.96 }] });
+  assert.deepEqual((await run(critical)).changes, [{ service: "antigravity-gemini", before: ["high:weekly"],
+    after: ["critical:weekly", "high:weekly"] }]);
+  assert.equal(sent.length, 2);
+
+  const recovered = service({ state: "reported", windows: [{ name: "weekly", u: 0.4 }] });
+  assert.deepEqual((await run(recovered)).changes, [{ service: "antigravity-gemini",
+    before: ["critical:weekly", "high:weekly"], after: [] }], "a readable recovery clears the carried condition");
+
+  await run(high);
+  const refused = await run(service({ state: "unavailable", quotaRefusal: { resetsAt: iso(NOW + HOUR) } }));
+  assert.deepEqual(refused.changes, [{ service: "antigravity-gemini", before: ["high:weekly"],
+    after: ["capped", "high:weekly", "quota-refusal"] }], "a new refusal is added while quota readings are missing");
+
+  const claudeEnv = { ...env, PROVIDER_PACING_ALARM_STATE: join(dir, "claude-state.json") };
+  const claude = overrides => ({ service: "antigravity-claude-gpt", label: "Antigravity Claude/GPT pool", action: "fixture", ...overrides });
+  const runClaude = row => runProviderAlarm({ env: claudeEnv, now, readPacing: async () => ({ services: [row] }),
+    readJournal: async () => ({ ok: true, text: "" }), send: async () => true });
+  await runClaude(claude({ state: "reported", short: { u: 0.9 } }));
+  assert.deepEqual((await runClaude(claude({ state: "unavailable" }))).conditions["antigravity-claude-gpt"], ["high:5h"]);
+});
+
 test("alarm sends at 85% and 95% thresholds, but not between or above them", () => {
   const conditions = used => alarmConditions({ services: [{ service: "codex", state: "reported",
     windows: [{ name: "weekly", u: used / 100 }] }] }).codex;
