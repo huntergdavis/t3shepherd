@@ -253,7 +253,9 @@ NODE
           within "$HEALTH_TIMEOUT" http_ok "${LOCAL_URL}${rel}" || { echo "health: ${LOCAL_URL}${rel} not 200"; return 1; }
         done
       fi
-      if [[ $TEAM_CHECK == 1 ]]; then team_ok || { echo "health: team_directory VP lookup failed"; return 1; }; fi ;;
+      if [[ $TEAM_CHECK == 1 ]]; then
+        within "$HEALTH_TIMEOUT" team_ok || { echo "health: team_directory VP lookup failed"; return 1; }
+      fi ;;
     watcher) within "$HEALTH_TIMEOUT" logged 'Approval broker ready' || { echo "health: watcher never ready"; return 1; } ;;
     wake) within "$HEALTH_TIMEOUT" logged 'Completion wake sweep .*"interrupted":false' || { echo "health: no complete wake sweep"; return 1; } ;;
   esac
