@@ -33,7 +33,7 @@ test("Reports CLI runs by real path and through the release symlink, and stays q
   assert.equal(direct.stderr, "");
   const report = JSON.parse(direct.stdout);
   assert.equal(report.revision, revision);
-  assert.deepEqual(report.panels.map(panel => panel.count), [2, 1]);
+  assert.deepEqual(report.panels.map(panel => panel.count), [1]);
 
   const linked = run(linkedScript, repo);
   assert.equal(linked.status, 0, linked.stderr);

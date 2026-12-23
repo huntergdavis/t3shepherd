@@ -68,7 +68,7 @@ test("the owner Host panel read carries the monitor with source and sample time,
   await once(reserve, "listening");
   const port = reserve.address().port;
   await new Promise((resolve) => reserve.close(resolve));
-  const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(process.env.TMPDIR || os.tmpdir(), "host-monitor-"));
+  const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(os.tmpdir(), "host-monitor-"));
   const git = (...args) => execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
   git("init", "-q");
   const manifest = "docs/re/progress.json";
@@ -103,45 +103,29 @@ test("the owner Host panel read carries the monitor with source and sample time,
     const snapshot = await (await report("paired")).json();
     assert.equal(snapshot.environmentId, "env-A");
     assert.equal(snapshot.report.total, 813);
-    assert.deepEqual(snapshot.report.panels.map(panel => panel.count), [381, 2]);
-    assert.deepEqual(snapshot.report.panels[1].groups.map(group => group.ids), [["OVL_001C_00F4"], ["OVL_0086_1100"]]);
+    assert.deepEqual(snapshot.report.panels.map(panel => panel.count), [2]);
+    assert.deepEqual(snapshot.report.panels[0].groups.map(group => group.ids), [["OVL_001C_00F4"], ["OVL_0086_1100"]]);
     assert.deepEqual(await (await report("paired")).json(), snapshot);
-    const first = await (await read("paired")).json();
+    let first;
+    for (let n = 0; n < 100; n++) {
+      first = await (await read("paired")).json();
+      if (first.poolradPercent === 381 * 100 / 813) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
     assert.equal(first.poolradPercent, 381 * 100 / 813);
+    assert.equal(first.poolradRefreshedAt, null, "a failed background fetch does not invent a successful refresh time");
     await setProgress(382);
     publish();
-    assert.equal((await (await read("paired")).json()).poolradPercent, 382 * 100 / 813);
-    await setProgress(814);
-    publish();
-    assert.equal((await (await read("paired")).json()).poolradPercent, null);
-    await setProgress(382, 815);
-    publish();
-    assert.equal((await (await read("paired")).json()).poolradPercent, null);
-    for (const invalidManifest of [
-      '{"merged_c_callables":382,"locked_denominator":813,"unrelated":true}',
-      '{"merged_c_callables":0,"merged_c_callables":382,"locked_denominator":813}',
-      String.raw`{"merged_c_callables":0,"merged_c_callabl\u0065s":382,"locked_denominator":813}`,
-      '{"merged_c_callables":382,"locked_denominator":815,"locked_denominator":813}',
-      '{"merged_c_callables":382.5,"locked_denominator":813}',
-      "not-json",
-    ]) {
-      await writeFile(path.join(dir, manifest), invalidManifest);
-      publish();
-      const response = await read("paired");
-      assert.equal(response.status, 200);
-      assert.equal((await response.json()).poolradPercent, null, invalidManifest);
-    }
-    const escapedManifest = String.raw`{"locked_denominator":813, "merged_c_callabl\u0065s":382}`;
-    await writeFile(path.join(dir, manifest), escapedManifest);
-    publish();
-    assert.equal((await (await read("paired")).json()).poolradPercent, 382 * 100 / 813);
+    const cached = await (await read("paired")).json();
+    assert.equal(cached.poolradPercent, 381 * 100 / 813, "page reads retain the last good value and do not read or fetch inline");
+    assert.equal(cached.poolradRefreshedAt, null);
     await setLedger(["OVL_0086_1100,docs/re/fixture.md", "OVL_0086_1100,docs/re/fixture.md"]);
     publish();
     assert.equal((await (await report("paired")).json()).report, null);
     git("update-ref", "-d", "refs/remotes/origin/main");
     const unavailable = await read("paired");
     assert.equal(unavailable.status, 200);
-    assert.equal((await unavailable.json()).poolradPercent, null);
+    assert.equal((await unavailable.json()).poolradPercent, 381 * 100 / 813);
     const monitor = first.host.monitor;
     assert.ok(Number.isFinite(monitor.now));
     for (const name of ["pressure", "load", "space"]) {

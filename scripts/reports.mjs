@@ -15,7 +15,7 @@ const labels = {
 };
 
 export function poolradReport(progress, ledger, revision) {
-  const { merged_c_callables: bounded, locked_denominator: total } = parseProgress(progress) ?? {};
+  const { locked_denominator: total } = parseProgress(progress) ?? {};
   const [header, ...rows] = ledger.trimEnd().split(/\r?\n/);
   if (header !== "id,evidence_doc" || total === undefined) return null;
   const groups = new Map();
@@ -29,7 +29,7 @@ export function poolradReport(progress, ledger, revision) {
     if (!groups.has(unit)) groups.set(unit, []);
     groups.get(unit).push(id);
   }
-  if (ids.size > bounded) return null;
+  if (ids.size > total) return null;
   const strictGroups = [...groups.keys()].sort().map(unit => ({
     label: labels[unit] ?? unit.replace("OVL_", "Overlay U").replace("RES_", "Resident "),
     ids: groups.get(unit).sort(),
@@ -40,7 +40,6 @@ export function poolradReport(progress, ledger, revision) {
     denominatorLabel: "Working census",
     total,
     panels: [
-      { title: "Bounded C callables", count: bounded, groups: [], description: "Aggregate count from the merged progress manifest." },
       { title: "Strict full-C", count: ids.size, groups: strictGroups, description: "Credited functions grouped by original unit.", remainderLabel: "Remaining strict credits" },
     ],
   };

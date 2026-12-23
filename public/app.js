@@ -1,4 +1,4 @@
-import { compactDeskStatus, nextProviderReset } from "./compact-provider-usage.js";
+import { compactDeskStatus, nextProviderReset, poolradTooltip } from "./compact-provider-usage.js";
 import { formatDeskTime, pacingCardLines } from "./provider-pacing-card.js";
 import { providerRenderer } from "./provider-panel.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
@@ -52,7 +52,7 @@ if (themePicker) {
 
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
 let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderPacing, compactProviderExpiry, compactProviderRenderer;
-let compactPoolradPercent;
+let compactPoolradPercent, compactPoolradRefreshedAt;
 const compactProviderNode = document.querySelector("#compact-provider-usage");
 compactProviderNode?.addEventListener("keydown", event => {
   if (event.key !== "Home" && event.key !== "End") return;
@@ -64,15 +64,21 @@ function renderCompactProviders() {
   if (!compactProviderNode) return;
   const now = Date.now();
   compactProviderNode.textContent = compactDeskStatus(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolradPercent, now, compactProviderPacing);
+  const hasRefreshedAt = compactPoolradRefreshedAt !== null && compactPoolradRefreshedAt !== undefined && compactPoolradRefreshedAt !== "";
+  const refreshed = hasRefreshedAt ? Number(compactPoolradRefreshedAt) : NaN;
+  compactProviderNode.title = poolradTooltip(compactPoolradRefreshedAt, now);
   const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
-  if (reset !== null && compactHostVisible()) {
-    compactProviderExpiry = setTimeout(renderCompactProviders, Math.min(reset - now, 2_147_483_647));
+  const staleAt = Number.isFinite(refreshed) && refreshed + 60 * 60_000 > now ? refreshed + 60 * 60_000 + 1 : null;
+  const nextRender = [reset, staleAt].filter(value => value !== null).sort((a, b) => a - b)[0] ?? null;
+  if (nextRender !== null && compactHostVisible()) {
+    compactProviderExpiry = setTimeout(renderCompactProviders, Math.min(nextRender - now, 2_147_483_647));
     compactProviderExpiry?.unref?.();
   }
 }
-function renderCompactPoolrad(value) {
-  if (value === compactPoolradPercent) return;
+function renderCompactPoolrad(value, refreshedAt) {
+  if (value === compactPoolradPercent && refreshedAt === compactPoolradRefreshedAt) return;
   compactPoolradPercent = value;
+  compactPoolradRefreshedAt = refreshedAt;
   renderCompactProviders();
 }
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
@@ -154,7 +160,7 @@ function setCompactHost(next) {
     compactHostRefresh?.stop();
     for (const poll of compactProviderPolls) poll.stop();
     compactProviderPolls = [];
-    compactProviderConfig = compactProviderGo = compactProviderGemini = compactProviderPacing = compactPoolradPercent = undefined;
+    compactProviderConfig = compactProviderGo = compactProviderGemini = compactProviderPacing = compactPoolradPercent = compactPoolradRefreshedAt = undefined;
     renderCompactProviders();
     compactHostRefresh = null;
     compactHostEnvironment = environmentId;
@@ -162,7 +168,7 @@ function setCompactHost(next) {
     hostToggle.setAttribute("aria-expanded", "false");
   }
   renderCompactHost(next?.desk.host);
-  renderCompactPoolrad(next?.desk.poolradPercent);
+  renderCompactPoolrad(next?.desk.poolradPercent, next?.desk.poolradRefreshedAt);
   if (environmentId && !compactHostRefresh) {
     let authority;
     compactHostRefresh = createHostRefresh({
@@ -178,7 +184,7 @@ function setCompactHost(next) {
           return;
         }
         renderCompactHost(nextStatus.host);
-        renderCompactPoolrad(nextStatus.poolradPercent);
+        renderCompactPoolrad(nextStatus.poolradPercent, nextStatus.poolradRefreshedAt);
       },
       failed(error) {
         if (authority >= verifiedDeskRead) handleDeskAccessLoss(error);

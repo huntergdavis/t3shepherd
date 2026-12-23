@@ -404,13 +404,6 @@ exec ${JSON.stringify(realGit)} "$@"
   assert.equal(uncertain.status, 200); assert.equal((await uncertain.json()).shell.threads.length, 3);
   assert.equal(cookieTickets, 1, "an invalidated final lease falls back to one owner socket");
 
-  const armPoolrad = () => writeFile(path.join(gateDir, "gate"), "");
-  const waitForPoolrad = async () => {
-    const started = path.join(gateDir, "started");
-    for (let i = 0; i < 150 && !existsSync(started); i++) await new Promise(resolve => setTimeout(resolve, 20));
-    assert.equal(existsSync(started), true, "Poolrad read did not reach its fixture gate");
-  };
-  const releasePoolrad = () => writeFile(path.join(gateDir, "release"), "");
   const waitForWarmReconnect = async (previousConfig, previousShell) => {
     for (let i = 0; i < 150 && (warmConfig <= previousConfig || warmShell <= previousShell); i++)
       await new Promise(resolve => setTimeout(resolve, 20));
@@ -419,16 +412,15 @@ exec ${JSON.stringify(realGit)} "$@"
   await waitForWarmReconnect(beforeUncertainReconnect, beforeUncertainReconnectShell);
 
   const beforeSameEnvironment = descriptorReads;
-  await armPoolrad();
+  heldDescriptor = { at: descriptorReads + 4, seen: Promise.withResolvers(), release: Promise.withResolvers() };
   const sameEnvironmentPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
-  await waitForPoolrad();
-  for (let i = 0; i < 100 && descriptorReads < beforeSameEnvironment + 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(descriptorReads >= beforeSameEnvironment + 3, "warm A was not bracketed before Poolrad settled");
+  await bounded(heldDescriptor.seen.promise, "same-environment final descriptor was not reached");
+  assert.ok(descriptorReads >= beforeSameEnvironment + 4, "warm A was bracketed through the final descriptor");
   const beforeReconnect = warmConfig, beforeReconnectShell = warmShell;
   updateAck = Promise.withResolvers();
   warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
   await bounded(updateAck.promise, "same-environment invalidation was not acknowledged");
-  await releasePoolrad();
+  heldDescriptor.release.resolve();
   const sameEnvironment = await sameEnvironmentPending;
   assert.equal(sameEnvironment.status, 200);
   assert.equal((await sameEnvironment.json()).env.environmentId, "env-A");
@@ -436,22 +428,28 @@ exec ${JSON.stringify(realGit)} "$@"
   assert.equal(cookieTicketEnvironments.at(-1), "env-A");
   await waitForWarmReconnect(beforeReconnect, beforeReconnectShell);
 
-  const beforeSwitch = descriptorReads;
-  await armPoolrad();
+  heldDescriptor = { at: descriptorReads + 4, seen: Promise.withResolvers(), release: Promise.withResolvers() };
   const switchedPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
-  await waitForPoolrad();
-  for (let i = 0; i < 100 && descriptorReads < beforeSwitch + 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
-  assert.ok(descriptorReads >= beforeSwitch + 3, "warm A was not bracketed before the environment switch");
+  await bounded(heldDescriptor.seen.promise, "switch final descriptor was not reached");
   updateAck = Promise.withResolvers();
   warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
   await bounded(updateAck.promise, "switch invalidation was not acknowledged");
   environmentId = "env-B";
-  await releasePoolrad();
+  heldDescriptor.release.resolve();
   const switched = await switchedPending;
   assert.equal(switched.status, 503);
   assert.match((await switched.json()).error, /environment changed/i);
   assert.equal(cookieTickets, 2, "switching A to B after owner auth opens no cold B socket");
   assert.equal(cookieTicketEnvironments.includes("env-B"), false);
+  environmentId = "env-A";
+
+  await writeFile(path.join(gateDir, "gate"), "");
+  const nonblocking = await bounded(fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } }),
+    "bootstrap waited for the Poolrad background reader");
+  assert.equal(nonblocking.status, 200);
+  assert.equal((await nonblocking.json()).env.environmentId, "env-A");
+  assert.equal(existsSync(path.join(gateDir, "started")), false,
+    "bootstrap must use the cached Poolrad snapshot instead of starting a git read");
 });
 
 test("warm GET binds the owner verdict to the environment before serving cached bytes", async t => {

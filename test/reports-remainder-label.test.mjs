@@ -42,6 +42,30 @@ function allText(node) {
   return texts;
 }
 
+test("poolradReport rejects strict rows above the total", () => {
+  const rows = Array.from({ length: 814 }, (_, index) =>
+    `OVL_0086_${index.toString(16).toUpperCase().padStart(4, "0")},docs/re/fixture.md`);
+  assert.equal(poolradReport(
+    '{"merged_c_callables":415,"locked_denominator":813}',
+    "id,evidence_doc\n" + rows.join("\n") + "\n",
+    "fixture",
+  ), null);
+});
+
+test("poolradReport accepts strict rows above the prior bounded count", () => {
+  const rows = Array.from({ length: 415 }, (_, index) =>
+    `OVL_0086_${index.toString(16).toUpperCase().padStart(4, "0")},docs/re/fixture.md`);
+  const report = poolradReport(
+    '{"merged_c_callables":402,"locked_denominator":813}',
+    "id,evidence_doc\n" + rows.join("\n") + "\n",
+    "fixture",
+  );
+  assert.equal(report.panels.length, 1);
+  assert.equal(report.panels[0].title, "Strict full-C");
+  assert.equal(report.panels[0].count, 415);
+  assert.equal(report.total, 813);
+});
+
 test("poolradReport carries remainder label in strict grouped panel metadata", () => {
   const report = poolradReport(
     '{"merged_c_callables":5,"locked_denominator":813}',
