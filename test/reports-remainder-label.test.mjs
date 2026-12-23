@@ -42,6 +42,16 @@ function allText(node) {
   return texts;
 }
 
+test("poolradReport rejects strict rows above the total", () => {
+  const rows = Array.from({ length: 814 }, (_, index) =>
+    `OVL_0086_${index.toString(16).toUpperCase().padStart(4, "0")},docs/re/fixture.md`);
+  assert.equal(poolradReport(
+    '{"merged_c_callables":415,"locked_denominator":813}',
+    "id,evidence_doc\n" + rows.join("\n") + "\n",
+    "fixture",
+  ), null);
+});
+
 test("poolradReport accepts strict rows above the prior bounded count", () => {
   const rows = Array.from({ length: 415 }, (_, index) =>
     `OVL_0086_${index.toString(16).toUpperCase().padStart(4, "0")},docs/re/fixture.md`);

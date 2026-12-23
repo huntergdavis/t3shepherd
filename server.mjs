@@ -1103,12 +1103,19 @@ server.on("upgrade", (req, socket, head) => {
   proxyUpgrade(req, socket, head, t3);
 });
 server.on("close", () => {
+  poolradProgress.stop();
   antigravityLifetime.abort();
   warmBootstrap?.stop();
   warmBootstrapAlerts?.stop();
   tmpConsumers.stop();
   playSaveStore?.close();
 });
+const shutdown = () => {
+  poolradProgress.stop();
+  server.close();
+};
+process.once("SIGTERM", shutdown);
+process.once("SIGINT", shutdown);
 server.listen(port, "127.0.0.1", () => {
   warmBootstrap?.start();
   void playStatus.refresh();

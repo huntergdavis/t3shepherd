@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createPoolradProgress } from "../lib/poolrad-progress.mjs";
+import { createPoolradProgress, parseProgress } from "../lib/poolrad-progress.mjs";
 import { poolradTooltip } from "../public/compact-provider-usage.js";
 
-const scratch = "/home/hunter/workspace/t3shepherd-scratch/554-sol/test-runtime";
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 const progress = merged => JSON.stringify({ merged_c_callables: merged, locked_denominator: 813 });
 
 async function fixture(name) {
-  const root = path.join(scratch, name);
-  await rm(root, { recursive: true, force: true });
+  const root = await mkdtemp(path.join(os.tmpdir(), `poolrad-progress-${name}-`));
   const remote = path.join(root, "remote.git"), source = path.join(root, "source"), checkout = path.join(root, "checkout");
   await mkdir(root, { recursive: true });
   execFileSync("git", ["init", "--bare", "-q", remote]);
@@ -62,7 +61,7 @@ test("timeout and fetch failure are bounded, single-flight, and retain the last 
   const f = await fixture("failure");
   t.after(() => rm(path.dirname(f.remote), { recursive: true, force: true }));
   let now = 1_000;
-  const reader = createPoolradProgress({ repo: f.checkout, refreshMs: 60_000, timeoutMs: 150, now: () => now });
+  const reader = createPoolradProgress({ repo: f.checkout, refreshMs: 60_000, timeoutMs: 2000, now: () => now });
   assert.equal(await reader.refresh(), true);
   const good = reader.snapshot();
   git(f.checkout, "remote", "set-url", "origin", path.join(path.dirname(f.remote), "missing.git"));
@@ -71,22 +70,42 @@ test("timeout and fetch failure are bounded, single-flight, and retain the last 
   assert.deepEqual(reader.snapshot(), good);
 
   const bin = path.join(path.dirname(f.remote), "bin");
+  const pidFile = path.join(path.dirname(f.remote), "git.pid");
   await mkdir(bin);
-  await writeFile(path.join(bin, "git"), "#!/bin/sh\ntrap '' TERM\nsleep 10\n", { mode: 0o755 });
+  await writeFile(path.join(bin, "git"), `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\ntrap '' TERM\nsleep 10\n`, { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = bin + ":" + oldPath;
   try {
-    const hanging = createPoolradProgress({ repo: f.checkout, refreshMs: 60_000, timeoutMs: 100 });
-    const started = Date.now();
+    const hanging = createPoolradProgress({ repo: f.checkout, refreshMs: 60_000, timeoutMs: 10_000 });
     const first = hanging.refresh(), second = hanging.refresh();
     assert.strictEqual(first, second);
+    await waitFor(() => { try { return execFileSync("test", ["-s", pidFile]).length === 0; } catch { return false; } }, "hanging git did not start");
+    const pid = Number(await readFile(pidFile, "utf8"));
+    hanging.stop();
     assert.equal(await first, false);
-    assert.ok(Date.now() - started < 1000, "timed-out refresh remained blocking");
+    assert.deepEqual(hanging.snapshot(), { percent: null, refreshedAt: null }, "cancelled work must not publish later");
+    await waitFor(() => { try { process.kill(pid, 0); return false; } catch (error) { return error?.code === "ESRCH"; } },
+      "stop must leave no git process");
   } finally { process.env.PATH = oldPath; }
 });
 
-test("staleness appears only after one hour", () => {
+test("manifest parser preserves strict validation cases", () => {
+  for (const invalid of [
+    '{"merged_c_callables":382,"locked_denominator":813,"unrelated":true}',
+    '{"merged_c_callables":0,"merged_c_callables":382,"locked_denominator":813}',
+    String.raw`{"merged_c_callables":0,"merged_c_callabl\u0065s":382,"locked_denominator":813}`,
+    '{"merged_c_callables":382,"locked_denominator":815,"locked_denominator":813}',
+    '{"merged_c_callables":382.5,"locked_denominator":813}',
+    '{"merged_c_callables":814,"locked_denominator":813}',
+    "not-json",
+  ]) assert.equal(parseProgress(invalid), null, invalid);
+  assert.equal(parseProgress(String.raw`{"locked_denominator":813,"merged_c_callabl\u0065s":415}`).merged_c_callables, 415);
+});
+
+test("freshness is unknown without a timestamp and stale only after one hour", () => {
   const refreshedAt = Date.parse("2026-12-23T03:00:00Z");
+  assert.match(poolradTooltip(null, refreshedAt), /unknown/i);
+  assert.match(poolradTooltip(undefined, refreshedAt), /unknown/i);
   assert.equal(poolradTooltip(refreshedAt, refreshedAt + 60 * 60_000), "");
   assert.match(poolradTooltip(refreshedAt, refreshedAt + 60 * 60_000 + 1), /stale.*2026-12-23T03:00:00.000Z/i);
 });

@@ -411,6 +411,38 @@ exec ${JSON.stringify(realGit)} "$@"
   };
   await waitForWarmReconnect(beforeUncertainReconnect, beforeUncertainReconnectShell);
 
+  const beforeSameEnvironment = descriptorReads;
+  heldDescriptor = { at: descriptorReads + 4, seen: Promise.withResolvers(), release: Promise.withResolvers() };
+  const sameEnvironmentPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
+  await bounded(heldDescriptor.seen.promise, "same-environment final descriptor was not reached");
+  assert.ok(descriptorReads >= beforeSameEnvironment + 4, "warm A was bracketed through the final descriptor");
+  const beforeReconnect = warmConfig, beforeReconnectShell = warmShell;
+  updateAck = Promise.withResolvers();
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
+  await bounded(updateAck.promise, "same-environment invalidation was not acknowledged");
+  heldDescriptor.release.resolve();
+  const sameEnvironment = await sameEnvironmentPending;
+  assert.equal(sameEnvironment.status, 200);
+  assert.equal((await sameEnvironment.json()).env.environmentId, "env-A");
+  assert.equal(cookieTickets, 2, "lost warm A falls back to one cold A read");
+  assert.equal(cookieTicketEnvironments.at(-1), "env-A");
+  await waitForWarmReconnect(beforeReconnect, beforeReconnectShell);
+
+  heldDescriptor = { at: descriptorReads + 4, seen: Promise.withResolvers(), release: Promise.withResolvers() };
+  const switchedPending = fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } });
+  await bounded(heldDescriptor.seen.promise, "switch final descriptor was not reached");
+  updateAck = Promise.withResolvers();
+  warmPeer.send({ _tag: "Chunk", requestId: "shell", values: [{ kind: "snapshot-required" }] });
+  await bounded(updateAck.promise, "switch invalidation was not acknowledged");
+  environmentId = "env-B";
+  heldDescriptor.release.resolve();
+  const switched = await switchedPending;
+  assert.equal(switched.status, 503);
+  assert.match((await switched.json()).error, /environment changed/i);
+  assert.equal(cookieTickets, 2, "switching A to B after owner auth opens no cold B socket");
+  assert.equal(cookieTicketEnvironments.includes("env-B"), false);
+  environmentId = "env-A";
+
   await writeFile(path.join(gateDir, "gate"), "");
   const nonblocking = await bounded(fetch(origin + "/desk/api/bootstrap", { headers: { cookie: "owner" } }),
     "bootstrap waited for the Poolrad background reader");

@@ -64,8 +64,9 @@ function renderCompactProviders() {
   if (!compactProviderNode) return;
   const now = Date.now();
   compactProviderNode.textContent = compactDeskStatus(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolradPercent, now, compactProviderPacing);
-  const refreshed = Number(compactPoolradRefreshedAt);
-  compactProviderNode.title = poolradTooltip(refreshed, now);
+  const hasRefreshedAt = compactPoolradRefreshedAt !== null && compactPoolradRefreshedAt !== undefined && compactPoolradRefreshedAt !== "";
+  const refreshed = hasRefreshedAt ? Number(compactPoolradRefreshedAt) : NaN;
+  compactProviderNode.title = poolradTooltip(compactPoolradRefreshedAt, now);
   const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
   const staleAt = Number.isFinite(refreshed) && refreshed + 60 * 60_000 > now ? refreshed + 60 * 60_000 + 1 : null;
   const nextRender = [reset, staleAt].filter(value => value !== null).sort((a, b) => a - b)[0] ?? null;

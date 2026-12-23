@@ -171,42 +171,38 @@ exec ${JSON.stringify(realGit)} "$@"
     const get = (cookie = "paired") => fetch(origin + "/desk/api/bootstrap", { headers: cookie ? { cookie } : {} });
     const waitFor = async (predicate, ms = 3000) => {
       const deadline = Date.now() + ms;
-      while (Date.now() < deadline) { if (predicate()) return true; await new Promise((r) => setTimeout(r, 20)); }
-      return predicate();
+      while (Date.now() < deadline) { if (await predicate()) return true; await new Promise((r) => setTimeout(r, 20)); }
+      return Boolean(await predicate());
     };
 
     // Signed-out still paired:false.
     assert.deepEqual(await (await get(null)).json(), { paired: false });
 
-    // Poolrad is held; the snapshot read must still complete before Poolrad is released.
+    // Poolrad is held; owner authentication and the snapshot must remain nonblocking.
     const gate = Promise.withResolvers();
     configGate = gate.promise;
     const seen = Promise.withResolvers();
     onConfig = () => seen.resolve();
     const pending = get();
-    pending.catch(() => {});
     assert.equal(await waitFor(() => existsSync(path.join(gateDir, "started"))), true, "poolrad git should have started");
     assert.equal(await Promise.race([seen.promise.then(() => true), new Promise((r) => setTimeout(() => r(false), 1500))]), true,
       "snapshot read should start while poolrad is still pending");
     gate.resolve();
     configGate = null;
     onConfig = null;
-    const settledEarly = await Promise.race([pending.then(() => true, () => true), new Promise((r) => setTimeout(() => r(false), 300))]);
-    assert.equal(settledEarly, false, "bootstrap response must wait for held poolrad after snapshot completes");
-    await writeFile(path.join(gateDir, "release"), "");
-    const delayed = await (await pending).json();
+    const early = await Promise.race([pending, new Promise((_, reject) => setTimeout(() => reject(new Error("bootstrap blocked on poolrad")), 1500))]);
+    const delayed = await early.json();
     assert.equal(delayed.paired, true);
     assert.equal(delayed.env.environmentId, "env-A");
-    assert.equal(delayed.desk.poolradPercent, 381 * 100 / 813);
+    assert.equal(delayed.desk.poolradPercent, null);
     assert.deepEqual(delayed.desk.identities.shared, { id: "shared", driver: "pi", displayName: "Agent A" });
     assert.equal(delayed.shell.projects[0].title, "Pilot");
 
-    // Poolrad failure still yields the same null field.
-    git("update-ref", "-d", "refs/remotes/origin/main");
-    const failed = await (await get()).json();
-    assert.equal(failed.paired, true);
-    assert.equal(failed.env.environmentId, "env-A");
-    assert.equal(failed.desk.poolradPercent, null);
+    await writeFile(path.join(gateDir, "release"), "");
+    assert.equal(await waitFor(async () => {
+      const body = await (await get()).json();
+      return body.desk.poolradPercent === 381 * 100 / 813;
+    }), true, "poolrad value should become correct after the background refresh completes");
 
     // Environment change still 503 (socket environment disagrees with descriptor).
     socketEnv = "env-B";

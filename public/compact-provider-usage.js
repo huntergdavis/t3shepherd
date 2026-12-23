@@ -126,8 +126,11 @@ export function compactProviderUsage(config, go, antigravity, now = Date.now(), 
 }
 
 export function poolradTooltip(refreshedAt, now = Date.now()) {
+  if (refreshedAt === null || refreshedAt === undefined || refreshedAt === "")
+    return "Poolrad progress freshness unknown.";
   const refreshed = Number(refreshedAt);
-  return Number.isFinite(refreshed) && now - refreshed > 60 * 60_000
+  if (!Number.isFinite(refreshed)) return "Poolrad progress freshness unknown.";
+  return now - refreshed > 60 * 60_000
     ? "Poolrad progress is stale; last successful refresh " + new Date(refreshed).toISOString() : "";
 }
 

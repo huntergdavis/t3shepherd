@@ -68,7 +68,7 @@ test("the owner Host panel read carries the monitor with source and sample time,
   await once(reserve, "listening");
   const port = reserve.address().port;
   await new Promise((resolve) => reserve.close(resolve));
-  const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(process.env.TMPDIR || os.tmpdir(), "host-monitor-"));
+  const origin = "http://127.0.0.1:" + port, dir = await mkdtemp(path.join(os.tmpdir(), "host-monitor-"));
   const git = (...args) => execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
   git("init", "-q");
   const manifest = "docs/re/progress.json";
@@ -106,7 +106,12 @@ test("the owner Host panel read carries the monitor with source and sample time,
     assert.deepEqual(snapshot.report.panels.map(panel => panel.count), [2]);
     assert.deepEqual(snapshot.report.panels[0].groups.map(group => group.ids), [["OVL_001C_00F4"], ["OVL_0086_1100"]]);
     assert.deepEqual(await (await report("paired")).json(), snapshot);
-    const first = await (await read("paired")).json();
+    let first;
+    for (let n = 0; n < 100; n++) {
+      first = await (await read("paired")).json();
+      if (first.poolradPercent === 381 * 100 / 813) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
     assert.equal(first.poolradPercent, 381 * 100 / 813);
     assert.equal(first.poolradRefreshedAt, null, "a failed background fetch does not invent a successful refresh time");
     await setProgress(382);

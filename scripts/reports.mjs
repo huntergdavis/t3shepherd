@@ -29,6 +29,7 @@ export function poolradReport(progress, ledger, revision) {
     if (!groups.has(unit)) groups.set(unit, []);
     groups.get(unit).push(id);
   }
+  if (ids.size > total) return null;
   const strictGroups = [...groups.keys()].sort().map(unit => ({
     label: labels[unit] ?? unit.replace("OVL_", "Overlay U").replace("RES_", "Resident "),
     ids: groups.get(unit).sort(),
