@@ -32,6 +32,10 @@ export async function main(args, env = loadPacingEnv(process.env), dependencies 
   console.log(result.message);
   if (dryRun) return 0;
   if (!result.delivered) {
+    if (result.unknown || result.suppressed) {
+      console.log("provider-pacing-alarm: delivery ambiguous; state saved, retry suppressed.");
+      return 0;
+    }
     console.error("provider-pacing-alarm: delivery to the VP thread failed; state not saved, will retry.");
     return 1;
   }
