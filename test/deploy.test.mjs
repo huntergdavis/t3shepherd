@@ -10,7 +10,7 @@ const script = path.resolve("scripts/deploy.sh");
 
 // A sandbox with a git repo (A <- B on origin/main, C off main), a releases folder,
 // unit files, and stub gh/systemctl/journalctl/curl/ps on PATH driven by files in state/.
-function sandbox(t, { statusHook = null } = {}) {
+function sandbox(t, { statusHook = null, teamFailures = 0 } = {}) {
   const root = mkdtempSync(path.join(tmpdir(), "t3-deploy-test-"));
   t.after(() => {
     spawnSync("chmod", ["-R", "u+w", root]);
@@ -18,7 +18,10 @@ function sandbox(t, { statusHook = null } = {}) {
   });
   const repo = path.join(root, "repo"), releases = path.join(root, "releases"), units = path.join(root, "units");
   const bin = path.join(root, "bin"), state = path.join(root, "state");
-  for (const dir of [repo, releases, units, bin, state]) mkdirSync(dir, { recursive: true });
+  const home = path.join(root, "home"), temp = path.join(root, "tmp"), piDir = path.join(root, "pi-agent");
+  for (const dir of [repo, releases, units, bin, state, home, temp, piDir]) mkdirSync(dir, { recursive: true });
+  // Keep extensionless command mocks in their own CommonJS package boundary.
+  writeFileSync(path.join(bin, "package.json"), "{\"type\":\"commonjs\"}\n");
   const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main");
   git("config", "user.email", "test@example.invalid");
@@ -27,6 +30,16 @@ function sandbox(t, { statusHook = null } = {}) {
     writeFileSync(path.join(repo, "server.mjs"), body);
     mkdirSync(path.join(repo, "scripts"), { recursive: true });
     writeFileSync(path.join(repo, "scripts", "deploy.sh"), readFileSync(script));
+    writeFileSync(path.join(repo, "scripts", "team-mcp.mjs"), `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from "node:fs";
+const counter = process.env.T3_TEST_TEAM_COUNTER;
+let attempt = 0;
+try { attempt = Number(readFileSync(counter, "utf8")); } catch {}
+attempt += 1;
+writeFileSync(counter, String(attempt));
+if (attempt <= Number(process.env.T3_TEST_TEAM_FAILURES || 0)) process.exit(1);
+process.stdout.write('{"approvalAuthority":1}\\n');
+`);
     mkdirSync(path.join(repo, "public"), { recursive: true });
     writeFileSync(path.join(repo, "public", "app.js"), "import \"./module.js\";\n");
     writeFileSync(path.join(repo, "public", "module.js"), "export const x = 1;\n");
@@ -75,9 +88,11 @@ exit 0\n`);
   stub("ps", `cat "${state}/ps" 2>/dev/null; exit 0\n`);
   writeFileSync(path.join(state, "runs.json"), JSON.stringify([{ databaseId: 7, status: "completed", conclusion: "success" }]));
   const env = {
-    ...process.env, PATH: `${bin}:${process.env.PATH}`, T3_DEPLOY_REPO: repo, T3_DEPLOY_RELEASES: releases,
+    ...process.env, HOME: home, TMPDIR: temp, PI_CODING_AGENT_DIR: piDir,
+    PATH: `${bin}:${process.env.PATH}`, T3_DEPLOY_REPO: repo, T3_DEPLOY_RELEASES: releases,
     T3_DEPLOY_CURRENT: current, T3_DEPLOY_UNITS: units, T3_DEPLOY_LOG: path.join(state, "deploy.log"),
     T3_DEPLOY_NO_FETCH: "1", T3_DEPLOY_HEALTH_TIMEOUT: "2", T3_DEPLOY_SETTLE: "0", T3_DEPLOY_TEAM_CHECK: "0",
+    T3_TEST_TEAM_COUNTER: path.join(state, "team-attempts"), T3_TEST_TEAM_FAILURES: String(teamFailures),
   };
   const run = (...args) => spawnSync("bash", [script, ...args], { env, encoding: "utf8" });
   const write = (name, text) => writeFileSync(path.join(state, name), text);
@@ -135,6 +150,39 @@ test("desk deploy switches, passes health, makes the release read-only and recor
   const receipts = readdirSync(path.join(s.releases, ".receipts"));
   assert.equal(receipts.length, 1);
   assert.throws(() => writeFileSync(path.join(s.releaseB, "server.mjs"), "tampered"), /EACCES/);
+});
+
+test("team_directory health retries a transient failure and deploys without rollback", (t) => {
+  const s = sandbox(t, { teamFailures: 1 });
+  const r = spawnSync("bash", [script, "desk", s.B], {
+    env: { ...s.env, T3_DEPLOY_TEAM_CHECK: "1", T3_DEPLOY_HEALTH_TIMEOUT: "5" }, encoding: "utf8",
+  });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readlinkSync(s.current), s.releaseB);
+  assert.equal(s.read("team-attempts"), "2");
+  assert.doesNotMatch(s.read("deploy.log"), /rolled-back|rollback-unhealthy/);
+});
+
+test("persistent team_directory failure is bounded and rolls back", (t) => {
+  const s = sandbox(t, { teamFailures: 100 });
+  const started = Date.now();
+  const r = spawnSync("bash", [script, "desk", s.B], {
+    env: { ...s.env, T3_DEPLOY_TEAM_CHECK: "1", T3_DEPLOY_HEALTH_TIMEOUT: "5" }, encoding: "utf8",
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.ok(elapsed < 30000, `team check and rollback took ${elapsed}ms`);
+  assert.equal(readlinkSync(s.current), s.prevA);
+  assert.match(r.stdout, /health check failed; rolling back/);
+  assert.match(s.read("deploy.log"), /rollback-unhealthy desk .*reason="health check failed"/);
+});
+
+test("disabled team_directory gate skips the check", (t) => {
+  const s = sandbox(t, { teamFailures: 100 });
+  const r = s.run("desk", s.B);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(readlinkSync(s.current), s.releaseB);
+  assert.equal(existsSync(path.join(s.state, "team-attempts")), false);
 });
 
 test("a failed restart is rolled back and logged", (t) => {
