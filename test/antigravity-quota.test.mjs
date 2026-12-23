@@ -29,7 +29,7 @@ if (args.length === 1 && args[0] === '--version') {
 }
 const name = args[1]?.slice(1);
 if (!['usage', 'credits'].includes(name) || JSON.stringify(args) !==
-    JSON.stringify(['--print', '/' + name, '--output-format', 'json', '--print-timeout', '15s'])) process.exit(1);
+    JSON.stringify(['--print', '/' + name, '--output-format', 'json', '--print-timeout', '45s'])) process.exit(1);
 writeFileSync(join(process.env.HOME, name + ".pid"), String(process.pid));
 function report() {
 const data = name === 'usage' ? { groups: [
@@ -181,7 +181,7 @@ test("Antigravity credit watchdog kills a hung command and retains its independe
   const f = await fixture(t);
   const controller = new AbortController();
   t.after(() => controller.abort());
-  const read = cachedAntigravityQuota({ ...f, signal: controller.signal });
+  const read = cachedAntigravityQuota({ ...f, signal: controller.signal, commandTimeoutMs: 5_000 });
   await f.variant("timeout");
   assert.deepEqual(await read("bound"), { state: "checking" });
   const credits = await until(() => f.pid("credits"), "hung credits child");

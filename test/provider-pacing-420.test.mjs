@@ -578,7 +578,8 @@ test("alarm raises at 85% in any window, on stale readings and on gateway 429s, 
   const failed = await run();
   assert.equal(failed.delivered, false);
   assert.equal(sent.length, 1);
-  await assert.rejects(readFile(env.PROVIDER_PACING_ALARM_STATE, "utf8"), "failed delivery saves no state, so it retries");
+  const failedState = JSON.parse(await readFile(env.PROVIDER_PACING_ALARM_STATE, "utf8"));
+  assert.deepEqual(failedState.conditions, {}, "failed delivery does not advance delivered conditions, so it retries");
   healthy = true;
   const first = await run();
   assert.equal(first.delivered, true);
