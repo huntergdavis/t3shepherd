@@ -8,7 +8,7 @@ import { createPoolradProgress, parseProgress } from "../lib/poolrad-progress.mj
 import { poolradTooltip } from "../public/compact-provider-usage.js";
 
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
-const progress = merged => JSON.stringify({ merged_c_callables: merged, locked_denominator: 813 });
+const progress = (merged, total = 813) => JSON.stringify({ merged_c_callables: merged, locked_denominator: total });
 
 async function fixture(name) {
   const root = await mkdtemp(path.join(os.tmpdir(), `poolrad-progress-${name}-`));
@@ -89,17 +89,28 @@ test("timeout and fetch failure are bounded, single-flight, and retain the last 
   } finally { process.env.PATH = oldPath; }
 });
 
-test("manifest parser preserves strict validation cases", () => {
+test("manifest parser accepts bounded integer totals and preserves strict validation", () => {
+  for (const valid of [
+    progress(415, 813),
+    progress(415, 769),
+    progress(0, 1),
+    progress(10_000, 10_000),
+  ]) assert.deepEqual(parseProgress(valid), JSON.parse(valid), valid);
+
   for (const invalid of [
+    progress(0, 0),
+    progress(0, -1),
+    progress(0, 10_001),
+    progress(382.5, 813),
+    progress(814, 813),
+    progress(-1, 769),
     '{"merged_c_callables":382,"locked_denominator":813,"unrelated":true}',
     '{"merged_c_callables":0,"merged_c_callables":382,"locked_denominator":813}',
     String.raw`{"merged_c_callables":0,"merged_c_callabl\u0065s":382,"locked_denominator":813}`,
     '{"merged_c_callables":382,"locked_denominator":815,"locked_denominator":813}',
-    '{"merged_c_callables":382.5,"locked_denominator":813}',
-    '{"merged_c_callables":814,"locked_denominator":813}',
     "not-json",
   ]) assert.equal(parseProgress(invalid), null, invalid);
-  assert.equal(parseProgress(String.raw`{"locked_denominator":813,"merged_c_callabl\u0065s":415}`).merged_c_callables, 415);
+  assert.equal(parseProgress(String.raw`{"locked_denominator":769,"merged_c_callabl\u0065s":415}`).merged_c_callables, 415);
 });
 
 test("freshness is unknown without a timestamp and stale only after one hour", () => {
