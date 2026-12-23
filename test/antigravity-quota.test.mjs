@@ -153,12 +153,12 @@ test("Antigravity starts both commands in parallel and serves cached data during
   assert.deepEqual(await read("foreign"), { state: "scope-unverified" });
   const partial = await settled(read);
   assert.equal(partial.quota.checkedAt, new Date(clock).toISOString());
-  assert.deepEqual(partial.aiCredits, { state: "unavailable" });
+  assert.deepEqual(partial.aiCredits, result.aiCredits, "failed credit refresh retains its last good value and timestamp");
   assert.equal((await f.calls()).trim().split("\n").length, 6);
   clock += 60_000;
   await f.variant("unknown");
   assert.deepEqual(await read("bound"), { ...partial, refreshing: true });
-  assert.deepEqual(await settled(read), { state: "unsupported-version" });
+  assert.deepEqual(await settled(read), partial, "failed whole refresh retains the last good Desk sample");
   assert.equal((await f.calls()).trim().split("\n").length, 7, "unqualified version runs no slash command");
 });
 

@@ -16,15 +16,15 @@ const report = row => ({ checkedAt: "2026-12-23T08:00:00.000Z", services: [row],
 async function alarmFixture(t) {
   const dir = await mkdtemp(join(tmpdir(), "provider-alarm-558-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  let clock = Date.parse("2026-12-23T08:00:00Z"), row = service("reported"), messages = [];
+  let clock = Date.parse("2026-12-23T08:00:00Z"), row = service("reported"), messages = [], delivery = true;
   const env = { PROVIDER_PACING_ALARM_STATE: join(dir, "state.json"), PROVIDER_PACING_ALARM_THREAD: "vp-fixture",
     PROVIDER_PACING_T3_CLI: "/fixture/t3" };
   const run = () => runProviderAlarm({ env, now: () => clock, readPacing: async () => report(row),
-    readJournal: async () => ({ ok: true, text: "" }), send: async ({ message }) => { messages.push(message); return true; } });
+    readJournal: async () => ({ ok: true, text: "" }), send: async ({ message }) => { messages.push(message); return delivery; } });
   await run();
   messages = [];
-  return { run, set: value => { row = value; }, advance: ms => { clock += ms; }, messages: () => messages,
-    state: () => readFile(env.PROVIDER_PACING_ALARM_STATE, "utf8").then(JSON.parse) };
+  return { run, set: value => { row = value; }, advance: ms => { clock += ms; }, deliver: value => { delivery = value; },
+    messages: () => messages, state: () => readFile(env.PROVIDER_PACING_ALARM_STATE, "utf8").then(JSON.parse) };
 }
 
 test("#558 Antigravity flapping every 11 minutes for three hours sends no message and keeps the last delivered state", async t => {
@@ -62,15 +62,45 @@ test("#558 a full hour outage sends unavailable once, then one recovery; a short
   assert.equal(f.messages().length, 2);
 });
 
-test("#558 crossing 85% during an outage alerts immediately once the reading is available", async t => {
+test("#558 quota conditions remain immediate and independent of availability debounce", async t => {
   const f = await alarmFixture(t);
-  f.set(service("unavailable"));
-  await f.run();
-  f.advance(11 * MINUTE);
   f.set(service("reported", 85));
   await f.run();
+  f.set(service("reported", 95));
+  await f.run();
+  assert.equal(f.messages().length, 1, "the already-alarmed same window stays silent at 95%");
+
+  f.set({ ...service("unavailable"), quotaRefusal: { resetsAt: "2026-12-24T08:00:00.000Z" } });
+  await f.run();
+  assert.equal(f.messages().length, 2, "a new quota refusal is immediate during an unreadable sample");
+  assert.match(f.messages()[1], /high:weekly -> capped, quota-refusal/);
+});
+
+test("#558 availability age is counted from the last good reading", async t => {
+  const f = await alarmFixture(t);
+  f.advance(30 * MINUTE);
+  f.set(service("reported"));
+  await f.run();
+  f.advance(61 * MINUTE);
+  f.set(service("unavailable"));
+  await f.run();
   assert.equal(f.messages().length, 1);
-  assert.match(f.messages()[0], /ok -> high:weekly/);
+  assert.match(f.messages()[0], /ok -> unavailable/);
+});
+
+test("#558 failed recovery delivery followed by a bad reading does not announce a false recovery", async t => {
+  const f = await alarmFixture(t);
+  f.set(service("unavailable"));
+  f.advance(61 * MINUTE);
+  await f.run();
+  f.deliver(false);
+  f.set(service("reported"));
+  await f.run();
+  assert.match(f.messages()[1], /unavailable -> ok/);
+  f.set(service("unavailable"));
+  await f.run();
+  assert.equal(f.messages().length, 2, "the next failed sample preserves the delivered unavailable state");
+  assert.deepEqual((await f.state()).conditions["antigravity-gemini"], ["unavailable"]);
 });
 
 test("#558 cached pacing stays nonblocking and preserves the last good Antigravity reading with its true age", async () => {
