@@ -6,8 +6,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-
-const scratchRoot = "/home/hunter/workspace/t3shepherd-scratch";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const bounded = (promise, label, ms = 3_000) => Promise.race([
   promise,
@@ -57,8 +57,7 @@ async function openRequest(port, request) {
 }
 
 async function startDesk(t, upstreamPort) {
-  await mkdir(scratchRoot, { recursive: true });
-  const root = await mkdtemp(`${scratchRoot}/sol-564-`);
+  const root = await mkdtemp(join(tmpdir(), "bound-desk-shutdown-"));
   for (const name of ["home", "tmp", "pi", "data"]) await mkdir(`${root}/${name}`);
   const port = await reservePort();
   const child = spawn(process.execPath, ["server.mjs"], {
