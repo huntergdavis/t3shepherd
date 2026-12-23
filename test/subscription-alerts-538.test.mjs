@@ -188,7 +188,8 @@ test("#538 outage age and pending dedup survive a process restart in private bou
   monitor.stop();
   const saved = JSON.parse(readFileSync(f.path, "utf8"));
   assert.deepEqual(Object.keys(saved).sort(), [
-    "disconnectedAt", "outageQueued", "pendingExpiry", "pendingOutages", "service", "version", "warnedExpiry",
+    "deliveryUnknown", "deliveryUnknownKind", "deliveryUnknownToken", "disconnectedAt", "outageDeliveryToken",
+    "outageQueued", "pendingExpiry", "pendingOutages", "recoveredAt", "service", "version", "warnedExpiry",
   ]);
   assert.ok(saved.pendingOutages >= 0 && saved.pendingOutages <= 1_000_000);
 });
@@ -328,7 +329,7 @@ test("#538 independent CLI delivery keeps the message on stdin and carries cance
       return { stdin: { on() {}, end(value) { input = value; callback(null); } } };
     },
   });
-  assert.equal(await delivered, true);
+  assert.equal((await delivered).delivered, true);
   assert.equal(observed.cli, "/fixture/t3");
   assert.deepEqual(observed.args, ["thread", "send", "--base-dir", "/fixture/home", "vp-thread", "-"]);
   assert.equal(observed.options.signal, controller.signal);
