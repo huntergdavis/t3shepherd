@@ -93,6 +93,26 @@ done
 UNIT=$(unit_for "$SERVICE") || refuse "service must be desk, watcher or wake"
 [[ $SHA =~ ^[0-9a-f]{40}$ ]] || refuse "merge-sha must be a full 40-character commit SHA"
 
+# Self-check (#542): before any release side effects, resolve the requested target to an
+# immutable commit and require the executing deploy.sh to match its copy there byte-for-byte.
+# Fail closed on a missing/unreadable/different copy. No override bypasses this.
+_SELF_SCRIPT=$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || true)
+[[ -n $_SELF_SCRIPT && -r $_SELF_SCRIPT ]] || refuse "cannot resolve the running deploy.sh path; run a readable copy of scripts/deploy.sh"
+git -C "$REPO" cat-file -e "$SHA^{commit}" 2>/dev/null || refuse "$SHA is not a commit in $REPO"
+git -C "$REPO" cat-file -e "$SHA:scripts/deploy.sh" 2>/dev/null || \
+  refuse "target commit ${SHA:0:12} has no scripts/deploy.sh; use the reviewed target script (git -C $REPO show $SHA:scripts/deploy.sh) and re-run from a matching copy"
+_SELF_TARGET=$(mktemp 2>/dev/null) || refuse "cannot create a temp file for the deploy.sh self-check"
+trap 'rm -f "$_SELF_TARGET" 2>/dev/null' EXIT
+if ! git -C "$REPO" show "$SHA:scripts/deploy.sh" > "$_SELF_TARGET" 2>/dev/null; then
+  rm -f "$_SELF_TARGET"; refuse "target commit ${SHA:0:12} scripts/deploy.sh is unreadable; use the reviewed target script and re-run from a matching copy"
+fi
+[[ -s $_SELF_TARGET ]] || { rm -f "$_SELF_TARGET"; refuse "target commit ${SHA:0:12} scripts/deploy.sh is empty; use the reviewed target script and re-run from a matching copy"; }
+if ! cmp -s "$_SELF_TARGET" "$_SELF_SCRIPT"; then
+  rm -f "$_SELF_TARGET"; refuse "executing deploy.sh differs from $SHA:scripts/deploy.sh; run the matching reviewed copy (git -C $REPO show $SHA:scripts/deploy.sh) instead of overriding or a stale script"
+fi
+rm -f "$_SELF_TARGET"
+trap - EXIT
+
 # One deploy at a time, host-wide, from before the gates until the end.
 mkdir -p "$RELEASES"
 exec 9>"$RELEASES/.deploy.lock"

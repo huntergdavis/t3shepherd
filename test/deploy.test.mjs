@@ -25,6 +25,8 @@ function sandbox(t, { statusHook = null } = {}) {
   git("config", "user.name", "test");
   const commit = (body) => {
     writeFileSync(path.join(repo, "server.mjs"), body);
+    mkdirSync(path.join(repo, "scripts"), { recursive: true });
+    writeFileSync(path.join(repo, "scripts", "deploy.sh"), readFileSync(script));
     mkdirSync(path.join(repo, "public"), { recursive: true });
     writeFileSync(path.join(repo, "public", "app.js"), "import \"./module.js\";\n");
     writeFileSync(path.join(repo, "public", "module.js"), "export const x = 1;\n");
@@ -304,4 +306,52 @@ test("a desk deploy whose import graph has a missing module fails health and rol
   assert.equal(r.status, 1, r.stdout + r.stderr);
   assert.match(r.stdout + r.stderr, /could not enumerate desk import graph/);
   assert.equal(readlinkSync(s.current), s.prevA);
+});
+
+test("deploy self-check passes when the executing script matches the target commit (--dry-run)", (t) => {
+  const s = sandbox(t);
+  const r = s.run("desk", s.B, "--dry-run");
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /dry run: gates passed/);
+  assert.doesNotMatch(r.stderr, /REFUSED/);
+  assert.equal(readlinkSync(s.current), s.prevA);
+  assert.equal(existsSync(s.releaseB), false);
+});
+
+test("deploy self-check refuses when the executing script differs from the target commit", (t) => {
+  const s = sandbox(t);
+  const repo = path.join(path.dirname(s.releases), "repo");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+  git("checkout", "-q", "main");
+  writeFileSync(path.join(repo, "scripts", "deploy.sh"), "#!/bin/bash\necho different\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "tamper deploy.sh");
+  const E = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/main", E);
+  const r = s.run("desk", E, "--dry-run");
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /executing deploy\.sh differs from/);
+  assert.equal(readlinkSync(s.current), s.prevA);
+  assert.equal(existsSync(path.join(s.releases, E.slice(0, 7))), false);
+  assert.equal(existsSync(path.join(s.releases, ".deploy.lock")), false);
+  assert.equal(existsSync(path.join(s.state, "systemctl.log")), false);
+  assert.equal(existsSync(path.join(s.state, "deploy.log")), false);
+});
+
+test("deploy self-check refuses when the target commit has no scripts/deploy.sh", (t) => {
+  const s = sandbox(t);
+  const repo = path.join(path.dirname(s.releases), "repo");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" }).trim();
+  git("checkout", "-q", "main");
+  rmSync(path.join(repo, "scripts", "deploy.sh"));
+  git("add", "-A");
+  git("commit", "-q", "-m", "remove deploy.sh");
+  const E = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/main", E);
+  const r = s.run("desk", E, "--dry-run");
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /has no scripts\/deploy\.sh/);
+  assert.equal(readlinkSync(s.current), s.prevA);
+  assert.equal(existsSync(path.join(s.releases, E.slice(0, 7))), false);
+  assert.equal(existsSync(path.join(s.releases, ".deploy.lock")), false);
 });
