@@ -34,7 +34,11 @@ import { prepareRoleHistory } from "./lib/role-history.mjs";
 import { PROJECTS } from "./lib/project-registry.mjs";
 import { queryDecisions } from "./lib/decision-ledger.mjs";
 import { summarizeDecisionLedger } from "./lib/decision-learn.mjs";
-import { createBootstrapTiming } from "./lib/bootstrap-timing.mjs";
+import {
+  createBootstrapTiming,
+  recordBootstrapTiming,
+  scheduleBootstrapTimingCheckpoint,
+} from "./lib/bootstrap-timing.mjs";
 import { bootstrapFailureDiagnostic, bootstrapStageError } from "./lib/bootstrap-failure.mjs";
 import { createWarmBootstrap, loadWarmBootstrapBearer } from "./lib/warm-bootstrap.mjs";
 import { createSubscriptionAlerts } from "./lib/subscription-alerts.mjs";
@@ -643,8 +647,10 @@ async function api(req, res, route) {
     if (bootstrapTimingSample) bootstrapTimingSample.serializedBytes = Buffer.byteLength(bootstrapPayload);
     if (bootstrapTimingSample) {
       res.once("finish", () => {
-        bootstrapTimingSample.responseFinishMs = performance.now() - bootstrapTimingSample.startedAt;
-        bootstrapTiming.record(bootstrapTimingSample);
+        try {
+          bootstrapTimingSample.responseFinishMs = performance.now() - bootstrapTimingSample.startedAt;
+          recordBootstrapTiming(bootstrapTiming, bootstrapTimingSample);
+        } catch {}
       });
     }
     res.setHeader("Content-Type", "application/json");
@@ -1130,6 +1136,8 @@ const shutdown = () => {
     return;
   }
   shuttingDown = true;
+  const lastResortShutdownTimer = setTimeout(() => process.exit(0), 8_000);
+  lastResortShutdownTimer.unref();
   poolradProgress.stop();
   for (const connection of upgradedConnections) connection.close();
   upgradedConnections.clear();
@@ -1145,5 +1153,5 @@ server.listen(port, "127.0.0.1", () => {
   warmBootstrap?.start();
   void playStatus.refresh();
   tmpConsumers.start();
-  bootstrapTiming.scheduleCheckpoint();
+  scheduleBootstrapTimingCheckpoint(bootstrapTiming);
 });
