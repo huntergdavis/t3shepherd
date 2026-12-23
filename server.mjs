@@ -1093,6 +1093,7 @@ const server = http.createServer(async (req, res) => {
     json(res, { error: error.status ? error.message : "Service unavailable." });
   }
 });
+const upgradedConnections = new Set();
 server.on("upgrade", (req, socket, head) => {
   if (
     !valid(req) ||
@@ -1100,7 +1101,9 @@ server.on("upgrade", (req, socket, head) => {
     !origins.has(req.headers.origin)
   )
     return socket.destroy();
-  proxyUpgrade(req, socket, head, t3);
+  const connection = proxyUpgrade(req, socket, head, t3);
+  upgradedConnections.add(connection);
+  socket.once("close", () => upgradedConnections.delete(connection));
 });
 server.on("close", () => {
   poolradProgress.stop();
@@ -1110,12 +1113,34 @@ server.on("close", () => {
   tmpConsumers.stop();
   playSaveStore?.close();
 });
-const shutdown = () => {
-  poolradProgress.stop();
-  server.close();
+let shuttingDown = false;
+let shutdownTimer;
+const finishShutdown = () => {
+  clearTimeout(shutdownTimer);
+  process.exitCode = 0;
 };
-process.once("SIGTERM", shutdown);
-process.once("SIGINT", shutdown);
+const forceShutdown = () => {
+  for (const connection of upgradedConnections) connection.close();
+  upgradedConnections.clear();
+  server.closeAllConnections();
+};
+const shutdown = () => {
+  if (shuttingDown) {
+    forceShutdown();
+    return;
+  }
+  shuttingDown = true;
+  poolradProgress.stop();
+  for (const connection of upgradedConnections) connection.close();
+  upgradedConnections.clear();
+  server.close(finishShutdown);
+  server.closeIdleConnections();
+  shutdownTimer = setTimeout(() => {
+    forceShutdown();
+  }, 5_000);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
 server.listen(port, "127.0.0.1", () => {
   warmBootstrap?.start();
   void playStatus.refresh();
