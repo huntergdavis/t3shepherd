@@ -18,7 +18,7 @@ import { cachedProviderPacing, readProviderPacingRows } from "./lib/provider-pac
 import { readQuotaRefusals } from "./lib/quota-refusals.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
-import { readPoolradPercent } from "./lib/poolrad-progress.mjs";
+import { createPoolradProgress } from "./lib/poolrad-progress.mjs";
 import { createDashboardClient, relayDashboardStream } from "./lib/gomodel-dashboard-desk.mjs";
 import { DASHBOARD_CSP, DASHBOARD_PREFIX } from "./lib/gomodel-dashboard-routes.mjs";
 
@@ -253,6 +253,12 @@ const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
 const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
+const poolradProgress = createPoolradProgress({
+  repo: process.env.DESK_POOLRAD_REPO,
+  refreshMs: Number(process.env.DESK_POOLRAD_REFRESH_MS) || undefined,
+  timeoutMs: Number(process.env.DESK_POOLRAD_FETCH_TIMEOUT_MS) || undefined,
+});
+poolradProgress.start();
 // The GoModel dashboard sidecar's private socket. The Desk holds no gateway credential.
 const goModelDashboard = createDashboardClient(process.env.DESK_GOMODEL_DASHBOARD_SOCKET);
 
@@ -521,16 +527,16 @@ async function api(req, res, route) {
       },
     };
     const hostOnly = route === "status" && new URL(req.url, "http://desk").searchParams.get("panel") === "host";
-    const poolradPercent = (hostOnly || route === "bootstrap")
-      ? readPoolradPercent(process.env.DESK_POOLRAD_REPO)
-      : null;
+    const poolrad = (hostOnly || route === "bootstrap") ? poolradProgress.snapshot() : null;
     let environment, shell, entries, warmLease;
     if (route === "status") {
       // Status carries no lane identity, so it keeps the plain environment-scoped read.
       environment = await descriptor();
       if (hostOnly) {
-        desk.poolradPercent = await poolradPercent;
-        return json(res, { environmentId: environment.environmentId, host: desk.host, poolradPercent: desk.poolradPercent });
+        desk.poolradPercent = poolrad.percent;
+        desk.poolradRefreshedAt = poolrad.refreshedAt;
+        return json(res, { environmentId: environment.environmentId, host: desk.host,
+          poolradPercent: desk.poolradPercent, poolradRefreshedAt: desk.poolradRefreshedAt });
       }
       Object.assign(desk, await playStatus.read());
       ({ shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId));
@@ -561,7 +567,8 @@ async function api(req, res, route) {
         let after = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
         if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
           throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
-        desk.poolradPercent = await poolradPercent;
+        desk.poolradPercent = poolrad.percent;
+        desk.poolradRefreshedAt = poolrad.refreshedAt;
         if (warmLease) {
           const finalEnvironment = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
           if (finalEnvironment.environmentId !== bound.environment.environmentId)

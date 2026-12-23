@@ -125,6 +125,12 @@ export function compactProviderUsage(config, go, antigravity, now = Date.now(), 
   ].join(" | ");
 }
 
+export function poolradTooltip(refreshedAt, now = Date.now()) {
+  const refreshed = Number(refreshedAt);
+  return Number.isFinite(refreshed) && now - refreshed > 60 * 60_000
+    ? "Poolrad progress is stale; last successful refresh " + new Date(refreshed).toISOString() : "";
+}
+
 export function compactDeskStatus(config, go, antigravity, poolradPercent, now = Date.now(), pacing = null) {
   const poolrad = Number.isFinite(poolradPercent) && poolradPercent >= 0 && poolradPercent <= 100
     ? poolradPercent.toFixed(1) + "%" : "—";
