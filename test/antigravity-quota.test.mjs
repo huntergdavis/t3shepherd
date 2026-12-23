@@ -29,7 +29,7 @@ if (args.length === 1 && args[0] === '--version') {
 }
 const name = args[1]?.slice(1);
 if (!['usage', 'credits'].includes(name) || JSON.stringify(args) !==
-    JSON.stringify(['--print', '/' + name, '--output-format', 'json', '--print-timeout', '15s'])) process.exit(1);
+    JSON.stringify(['--print', '/' + name, '--output-format', 'json', '--print-timeout', '45s'])) process.exit(1);
 writeFileSync(join(process.env.HOME, name + ".pid"), String(process.pid));
 function report() {
 const data = name === 'usage' ? { groups: [
@@ -66,7 +66,7 @@ if (variant.startsWith('held') || (variant === 'timeout' && name === 'credits'))
 }
 
 async function until(check, label) {
-  const deadline = performance.now() + 30_000;
+  const deadline = performance.now() + 60_000;
   while (performance.now() < deadline) {
     const result = await check();
     if (result) return result;
