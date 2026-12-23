@@ -25,6 +25,8 @@ function sandbox(t, { statusHook = null } = {}) {
   git("config", "user.name", "test");
   const commit = (body) => {
     writeFileSync(path.join(repo, "server.mjs"), body);
+    mkdirSync(path.join(repo, "scripts"), { recursive: true });
+    writeFileSync(path.join(repo, "scripts", "deploy.sh"), readFileSync(script));
     mkdirSync(path.join(repo, "public"), { recursive: true });
     writeFileSync(path.join(repo, "public", "app.js"), "import \"./module.js\";\n");
     writeFileSync(path.join(repo, "public", "module.js"), "export const x = 1;\n");
