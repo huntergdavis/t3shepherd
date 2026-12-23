@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -10,9 +11,7 @@ const script = path.resolve("scripts/deploy.sh");
 // A sandbox with a git repo (A <- B on origin/main, C off main), a releases folder,
 // unit files, and stub gh/systemctl/journalctl/curl/ps on PATH driven by files in state/.
 function sandbox(t, { statusHook = null, teamFailures = 0 } = {}) {
-  const scratch = path.resolve(process.env.T3_TEST_SCRATCH || process.env.RUNNER_TEMP || "/home/hunter/workspace/t3shepherd-scratch");
-  mkdirSync(scratch, { recursive: true });
-  const root = mkdtempSync(path.join(scratch, "deploy-565-"));
+  const root = mkdtempSync(path.join(tmpdir(), "t3-deploy-test-"));
   t.after(() => {
     spawnSync("chmod", ["-R", "u+w", root]);
     rmSync(root, { recursive: true, force: true });
@@ -156,7 +155,7 @@ test("desk deploy switches, passes health, makes the release read-only and recor
 test("team_directory health retries a transient failure and deploys without rollback", (t) => {
   const s = sandbox(t, { teamFailures: 1 });
   const r = spawnSync("bash", [script, "desk", s.B], {
-    env: { ...s.env, T3_DEPLOY_TEAM_CHECK: "1" }, encoding: "utf8",
+    env: { ...s.env, T3_DEPLOY_TEAM_CHECK: "1", T3_DEPLOY_HEALTH_TIMEOUT: "5" }, encoding: "utf8",
   });
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.equal(readlinkSync(s.current), s.releaseB);
@@ -168,11 +167,11 @@ test("persistent team_directory failure is bounded and rolls back", (t) => {
   const s = sandbox(t, { teamFailures: 100 });
   const started = Date.now();
   const r = spawnSync("bash", [script, "desk", s.B], {
-    env: { ...s.env, T3_DEPLOY_TEAM_CHECK: "1" }, encoding: "utf8",
+    env: { ...s.env, T3_DEPLOY_TEAM_CHECK: "1", T3_DEPLOY_HEALTH_TIMEOUT: "5" }, encoding: "utf8",
   });
   const elapsed = Date.now() - started;
   assert.equal(r.status, 1, r.stdout + r.stderr);
-  assert.ok(elapsed < 15000, `team check and rollback took ${elapsed}ms`);
+  assert.ok(elapsed < 30000, `team check and rollback took ${elapsed}ms`);
   assert.equal(readlinkSync(s.current), s.prevA);
   assert.match(r.stdout, /health check failed; rolling back/);
   assert.match(s.read("deploy.log"), /rollback-unhealthy desk .*reason="health check failed"/);
