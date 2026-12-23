@@ -560,8 +560,10 @@ test("alarm raises at 85% in any window, on stale readings and on gateway 429s, 
   const conditions = alarmConditions(report, gatewayRefusals(journal));
   assert.deepEqual(conditions.claude, ["high:5h"]);
   assert.deepEqual(conditions.codex, ["stale"]);
-  assert.deepEqual(conditions["opencode-go"], ["capped", "high:weekly", "limit-refusal"]);
-  assert.deepEqual(conditions["antigravity-gemini"], ["unavailable"]);
+  assert.deepEqual(conditions["opencode-go"], ["capped", "critical:weekly", "high:weekly", "limit-refusal"]);
+  assert.deepEqual(conditions["antigravity-gemini"], [], "Antigravity availability is omitted from the alarm");
+  assert.deepEqual(alarmConditions({ services: [{ service: "antigravity-claude-gpt", state: "reported", stale: true }] })["antigravity-claude-gpt"], []);
+  assert.deepEqual(alarmConditions({ services: [{ service: "antigravity-gemini", state: "unavailable", quotaRefusal: {} }] })["antigravity-gemini"], ["capped", "quota-refusal"], "refusals still alarm");
   assert.deepEqual(alarmTransitions(conditions, conditions), []);
   assert.deepEqual(alarmTransitions({ ...conditions, codex: [] }, conditions), [{ service: "codex", before: [], after: ["stale"] }]);
 
@@ -592,10 +594,19 @@ test("alarm raises at 85% in any window, on stale readings and on gateway 429s, 
   assert.equal(sent.length, 2, "additional 429s do not repeat an active alert");
   // Clearing is a state change too.
   const cleared = await run({ readJournal: async () => ({ ok: true, text: "" }) });
-  assert.deepEqual(cleared.changes, [{ service: "opencode-go", before: ["capped", "high:weekly", "limit-refusal"], after: ["capped", "high:weekly"] }]);
+  assert.deepEqual(cleared.changes, [{ service: "opencode-go", before: ["capped", "critical:weekly", "high:weekly", "limit-refusal"], after: ["capped", "critical:weekly", "high:weekly"] }]);
   assert.equal(sent.length, 3);
   // Missing configuration is reported, not guessed.
   assert.equal((await runProviderAlarm({ env: {}, now, readPacing: async () => report })).configured, false);
+});
+
+test("alarm sends at 85% and 95% thresholds, but not between or above them", () => {
+  const conditions = used => alarmConditions({ services: [{ service: "codex", state: "reported",
+    windows: [{ name: "weekly", u: used / 100 }] }] }).codex;
+  const sequence = [84, 86, 94, 95, 96].map(conditions);
+  assert.deepEqual(sequence, [[], ["high:weekly"], ["high:weekly"],
+    ["critical:weekly", "high:weekly"], ["critical:weekly", "high:weekly"]]);
+  assert.deepEqual(sequence.slice(1).map((after, i) => alarmTransitions({ codex: sequence[i] }, { codex: after }).length), [1, 0, 1, 0]);
 });
 
 test("alarm CLI dry run prints the change and saves nothing", async t => {

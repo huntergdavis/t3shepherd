@@ -332,7 +332,15 @@ test("#538 independent CLI delivery keeps the message on stdin and carries cance
   assert.equal(observed.cli, "/fixture/t3");
   assert.deepEqual(observed.args, ["thread", "send", "--base-dir", "/fixture/home", "vp-thread", "-"]);
   assert.equal(observed.options.signal, controller.signal);
+  assert.equal(observed.options.timeout, 180_000);
   assert.equal(input, "fixed alert");
+
+  const logs = [];
+  const failed = error => sendThreadMessage({ cli: "/fixture/t3", thread: "vp", message: "fixed", log: line => logs.push(line),
+    run: (_cli, _args, _options, callback) => { queueMicrotask(() => callback(error)); return { stdin: { on() {}, end() {} } }; } });
+  assert.equal(await failed({ killed: true, signal: "SIGKILL", code: null }), false);
+  assert.equal(await failed({ killed: false, signal: null, code: 7 }), false);
+  assert.deepEqual(logs, ["sendThreadMessage: timed out after 180 seconds.", "sendThreadMessage: exited with code 7."]);
 });
 
 test("#538 stopping aborts an in-flight independent delivery and schedules no retry", async t => {
