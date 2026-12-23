@@ -56,7 +56,7 @@ async function openRequest(port, request) {
   return { socket, response };
 }
 
-async function startDesk(t, upstreamPort) {
+async function startDesk(t, upstreamPort, { preload } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bound-desk-shutdown-"));
   for (const name of ["home", "tmp", "pi", "data"]) await mkdir(`${root}/${name}`);
   const port = await reservePort();
@@ -68,6 +68,7 @@ async function startDesk(t, upstreamPort) {
       DESK_DATA: `${root}/data`,
       PORT: String(port),
       T3_URL: `http://127.0.0.1:${upstreamPort}`,
+      ...(preload ? { NODE_OPTIONS: `--import=${preload}` } : {}),
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -133,7 +134,47 @@ test("SIGTERM closes idle HTTP and both sides of an upgraded WebSocket, then exi
   assert.ok(Date.now() - started < 2_000, "clean shutdown should not wait for the force cutoff");
 });
 
-test("SIGTERM gives an active HTTP request five seconds to drain, then forces a clean exit", { timeout: 15_000 }, async (t) => {
+test("SIGTERM exits through the unref'd last resort when an unrelated handle remains", { timeout: 25_000 }, async (t) => {
+  const upstream = http.createServer((req, res) => res.end("fixture"));
+  const upstreamPort = await listen(upstream);
+  t.after(() => new Promise((resolve) => { upstream.closeAllConnections(); upstream.close(resolve); }));
+  const preload = new URL("./fixtures/retain-process-handle.mjs", import.meta.url).pathname;
+  const desk = await startDesk(t, upstreamPort, { preload });
+  const started = Date.now();
+  desk.child.kill("SIGTERM");
+  const result = await exited(desk.child, 10_000);
+  const elapsed = Date.now() - started;
+  assert.deepEqual(result, { code: 0, signal: null }, desk.stderr());
+  assert.ok(elapsed >= 7_500, `last-resort exit ran too early: ${elapsed}ms`);
+  assert.ok(elapsed < 10_000, `last-resort exit exceeded its bound: ${elapsed}ms`);
+});
+
+test("a repeated shutdown signal keeps forcing active connections immediately", { timeout: 20_000 }, async (t) => {
+  let upstreamRequest;
+  const upstream = http.createServer((req, res) => { upstreamRequest = { req, res }; });
+  const upstreamPort = await listen(upstream);
+  t.after(() => new Promise((resolve) => {
+    upstreamRequest?.res.destroy();
+    upstream.closeAllConnections();
+    upstream.close(resolve);
+  }));
+  const desk = await startDesk(t, upstreamPort);
+  const socket = net.connect(desk.port, "127.0.0.1");
+  await once(socket, "connect");
+  socket.write("GET /held HTTP/1.1\r\nHost: 127.0.0.1:" + desk.port + "\r\nConnection: keep-alive\r\n\r\n");
+  for (let attempt = 0; attempt < 100 && !upstreamRequest; attempt++) await wait(10);
+  assert.ok(upstreamRequest, "fixture did not receive the active request");
+  const started = Date.now();
+  desk.child.kill("SIGTERM");
+  await wait(50);
+  desk.child.kill("SIGTERM");
+  const result = await exited(desk.child, 3_000);
+  assert.deepEqual(result, { code: 0, signal: null }, desk.stderr());
+  assert.ok(Date.now() - started < 3_000, "repeated signal should retain the immediate force path");
+  socket.destroy();
+});
+
+test("SIGTERM gives an active HTTP request five seconds to drain, then forces a clean exit", { timeout: 25_000 }, async (t) => {
   let upstreamRequest;
   const upstream = http.createServer((req, res) => {
     upstreamRequest = { req, res };

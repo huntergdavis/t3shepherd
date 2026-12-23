@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createBootstrapTiming } from "../lib/bootstrap-timing.mjs";
+import {
+  createBootstrapTiming,
+  recordBootstrapTiming,
+  scheduleBootstrapTimingCheckpoint,
+} from "../lib/bootstrap-timing.mjs";
 
 const sample = (overrides = {}) => ({
   descriptorBeforeMs: 12.3,
@@ -37,6 +41,33 @@ test("bootstrap timing snapshot exposes aggregate timing fields only", () => {
     "responseFinishMs",
   ]);
   assert.equal(logs.length, 0);
+});
+
+test("record failures, including logger failures, drop only the diagnostic sample", () => {
+  const timing = createBootstrapTiming({ log: () => { throw new Error("synthetic log failure"); } });
+  assert.doesNotThrow(() => {
+    timing.record(sample());
+    timing.record(sample());
+    timing.record(sample());
+  });
+  assert.equal(timing.snapshot().count, 3);
+
+  assert.doesNotThrow(() => recordBootstrapTiming({ record() { throw new Error("synthetic record failure"); } }, sample()));
+});
+
+test("checkpoint invocation and logger failures stay isolated", () => {
+  assert.doesNotThrow(() => scheduleBootstrapTimingCheckpoint({ scheduleCheckpoint() { throw new Error("synthetic checkpoint failure"); } }));
+
+  let callback;
+  const timing = createBootstrapTiming({
+    log: () => { throw new Error("synthetic checkpoint logger failure"); },
+    setTimeout: (fn) => {
+      callback = fn;
+      return { unref() {} };
+    },
+  });
+  timing.scheduleCheckpoint();
+  assert.doesNotThrow(() => callback());
 });
 
 test("bootstrap timing emits at samples 3,4,5 then every 20 thereafter; no identifiers", () => {
