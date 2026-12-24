@@ -42,6 +42,7 @@ import {
 import { bootstrapFailureDiagnostic, bootstrapStageError } from "./lib/bootstrap-failure.mjs";
 import { createWarmBootstrap, loadWarmBootstrapBearer } from "./lib/warm-bootstrap.mjs";
 import { createSubscriptionAlerts } from "./lib/subscription-alerts.mjs";
+import { createT3MemoryMonitor } from "./lib/t3-memory-monitor.mjs";
 
 const port = Number(process.env.PORT || 3774);
 const local = "http://127.0.0.1:" + port;
@@ -55,6 +56,7 @@ const origins = new Set([local, ...deskOrigins]);
 const playStatus = createPlayStatus(process.env.DESK_PLAY_URL, origins);
 const hosts = new Set([...origins].map((origin) => new URL(origin).host));
 const t3 = new URL(process.env.T3_URL || "http://127.0.0.1:3773");
+const pacingEnv = loadPacingEnv();
 const warmBootstrapBearer = loadWarmBootstrapBearer();
 const warmBootstrapAlerts = warmBootstrapBearer ? await createSubscriptionAlerts({
   env: process.env, service: "desk-bootstrap", bearerToken: warmBootstrapBearer,
@@ -139,6 +141,7 @@ const bootstrapTiming = createBootstrapTiming();
 const tmpConsumers = createTmpConsumers();
 // Sample locally; history begins when this desk process starts, never backfills.
 const hostHistory = [];
+const t3MemoryMonitor = await createT3MemoryMonitor({ env: pacingEnv });
 let previousCpu;
 function sampleHost() {
   const cpus = os.cpus();
@@ -150,6 +153,7 @@ function sampleHost() {
   const now = Date.now();
   hostHistory.push({ time: now, cpu, memory: 100 * (1 - os.freemem() / os.totalmem()) });
   while (hostHistory.length && hostHistory[0].time < now - 30 * 60 * 1000) hostHistory.shift();
+  void t3MemoryMonitor.sample();
 }
 sampleHost();
 setInterval(sampleHost, 15000).unref();
@@ -317,7 +321,6 @@ const playSave = playSaveRoute({ identity: playSaveIdentity, store: playSaveStor
 });
 
 const antigravityLifetime = new AbortController();
-const pacingEnv = loadPacingEnv();
 const localQuotaOrigin = ["127.0.0.1", "[::1]"].includes(t3.hostname);
 const antigravityQuota = cachedAntigravityQuota({ env: pacingEnv, cwd: dir, signal: antigravityLifetime.signal });
 // Host observations (and their in-flight/cache entries) belong only to the
