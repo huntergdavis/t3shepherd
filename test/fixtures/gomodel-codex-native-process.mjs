@@ -131,6 +131,9 @@ if (mode === "auth") {
     // note 1553-1555, authenticateWebSocketUpgrade 1584-1636, jti comment
     // 1602-1604, verifyRequestDpopProof call ~1612; SessionStore.ts
     // verifyWebSocketToken 1086-1156; dpop.ts check/consume ~88-139).
+    // Re-read at v0.1.17 (7d83e0cad934e53da313b1e4e410695d9706669d): same
+    // contract; verifyWebSocketToken 1083-1153, media-ticket note 1595-1597,
+    // authenticateWebSocketUpgrade 1626-1659, jti comment 1645-1646.
     assert.ok(session);
     sessions.set(socket, session);
     note("rpc");
