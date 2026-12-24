@@ -23,10 +23,18 @@ approved a live restart.
 1. **Pre-check (read only).** No run in `preparing`, `starting` or `running` on a live
    (not archived, not deleted) thread, read from T3's `statev2.sqlite` with a read-only
    connection, and the Switch device detached (see "Switch probe"). If either is not
-   true it checks again every minute for at most 30 minutes, then restarts anyway.
-   The last read before the restart is the list of threads recorded as cut off. A run
+   true it checks again every minute.
+   - **Up to 30 minutes:** both must be clear.
+   - **From 30 minutes:** running turns may be cut off, but an attached or unverifiable
+     Switch is never interrupted. It keeps waiting for the Switch, up to 60 minutes in
+     total, and restarts the moment the Switch is detached.
+   - **At 60 minutes with the Switch still attached (or "unknown"):** T3 is **not**
+     restarted. The run fails loud (exit 7), records the state and sends its one message
+     saying so and listing the turns still running.
+
+   The last read before a restart is the list of threads recorded as cut off. A run
    in `waiting` (approval or question) does not block; `queued` is not running.
-   An unreadable state counts as busy and is reported as "unknown".
+   An unreadable turn state counts as busy and is reported as "unknown".
 2. **Restart** `t3shepard-t3.service` with `systemctl --user restart`. That unit name is
    a constant, not a setting. No data migration, no backup, no rollback.
 3. **Health**, templated on the 0.1.17 upgrade script's checks without its stop, copy or
@@ -34,7 +42,8 @@ approved a live restart.
    (`http://127.0.0.1:3773/.well-known/t3/environment`, loopback only) to answer with a
    `serverVersion`, ending early if the unit enters `failed`. Then 12 tries 5 seconds
    apart; at least 3 must answer. Otherwise the run fails loud (exit 3).
-4. **Helpers reconnected** (read only), within 2 minutes: the Desk warm bootstrap
+4. **Helpers reconnected** (read only), within 6 minutes (a full shell read takes
+   32-61 s live against a 120 s limit, then the start, ticket and a 30 s reconnect backoff): the Desk warm bootstrap
    (`t3shepherd.service`), the approval watcher and the completion wake must each have an
    active unit and a subscription-alert state file (`lib/subscription-alerts.mjs`,
    under `DESK_DATA`) written **after the restart began** with no open outage
@@ -60,6 +69,7 @@ also leaves the unit in `failed`. No environment is ever printed.
 | 4 | A helper did not reconnect |
 | 5 | The VP message was not delivered |
 | 6 | The VP thread could not be resolved (nothing sent) |
+| 7 | Not restarted: the Switch was still attached after 60 minutes |
 
 The earliest failure sets the exit code. Every run, including failures, writes
 `last-run.json` (mode 0600) in the state directory with the outcome, the cut-off
@@ -67,27 +77,54 @@ threads and the full message text.
 
 ## Switch probe
 
-The Switch check is an operator-owned, **read-only** executable named by
-`T3_RESTART_SWITCH_CHECK` (absolute path). It is run with no arguments, a bare
-`PATH` and a 30 second limit: exit 0 means detached, exit 1 means attached, anything
-else (including a timeout) is "unknown" and counts as busy. The script refuses to run
-(exit 2) until it is set. What "detached" means is the VP's definition, so the probe is
-the VP's to supply. Nothing here touches the Switch.
+`scripts/switch-attached-probe.sh` is the default probe. It is read only: it runs `ss`
+and `pgrep` and nothing else, never touches the Switch, and is silent. Attached means
+either:
+
+- an established TCP connection from this PC to the Switch address, any port
+  (`ss -tnH state established dst <address>` prints something), or
+- a live run-driver process (`pgrep -f <pattern>`), ignoring the probe itself and its caller.
+
+Exit 0 detached, 1 attached, 2 unknown (missing or malformed address, or `ss` or `pgrep`
+failing). The planned restart treats anything but 0 as "not detached", never as
+detached. The address and the pattern come from the environment file below, never from
+this public repository. `T3_RESTART_SWITCH_CHECK` can name a different read-only
+executable with the same exit codes; the settings are then optional.
 
 ## Configuration
 
-`~/.config/t3shepherd/planned-t3-restart.env` (plain `KEY=VALUE`, paths only, no
-credentials), read through the unit's `EnvironmentFile=`:
+`~/.config/t3shepherd/planned-t3-restart.env` (plain `KEY=VALUE`, paths and addresses
+only, no credentials), read through the unit's `EnvironmentFile=`:
 
 | Key | Default |
 |---|---|
-| `T3_RESTART_SWITCH_CHECK` | required, absolute |
+| `T3_RESTART_SWITCH_IP` | required with the bundled probe: the Switch IPv4 address |
+| `T3_RESTART_SWITCH_RUN_PATTERN` | none: an extended regex for `pgrep -f` that matches the LookingGlassNX run-driver's command line. Unset skips the process check |
+| `T3_RESTART_SWITCH_CHECK` | the bundled `scripts/switch-attached-probe.sh`; an absolute path to override it |
 | `T3_RESTART_T3_HOME` | `~/.local/share/t3shepard/t3` |
 | `T3_RESTART_DESK_DATA` | `~/.local/share/t3shepard/desk` |
 | `T3_RESTART_DESCRIPTOR_URL` | `http://127.0.0.1:3773/.well-known/t3/environment` |
 | `T3_RESTART_CLI` | `~/.local/bin/t3` |
 | `T3_RESTART_CLI_HOME` | none (the `--base-dir` of the CLI profile that sends the message) |
 | `T3_RESTART_STATE_DIR` | `~/.local/state/t3shepherd/planned-restart` |
+
+Only the two `T3_RESTART_SWITCH_IP` and `T3_RESTART_SWITCH_RUN_PATTERN` keys are passed to
+the probe, with a bare `PATH`. The run-driver pattern is pending from the LookingGlassNX
+coordinator; until it is set only the connection check applies.
+
+## Time budget
+
+`TimeoutStartSec=5400` (90 minutes) covers the worst case, about 75 minutes:
+
+| Step | Longest |
+|---|---|
+| Pre-check (30 min for turns, then up to 30 more for the Switch) | 60 min |
+| Wait for the descriptor | 5 min |
+| 12 health tries, 5 s apart | 1 min |
+| Helpers reconnect | 6 min |
+| VP lookup and one send (`t3 thread send` has a 180 s limit) | about 3 min |
+
+The test suite fails if the timeout drops below this total plus 10 minutes.
 
 ## Check without restarting
 
@@ -106,7 +143,7 @@ Nothing below happens until the owner approves a time.
 ```sh
 install -d ~/.config/systemd/user ~/.config/t3shepherd
 cp packaging/t3shepherd-planned-t3-restart.service packaging/t3shepherd-planned-t3-restart.timer ~/.config/systemd/user/
-$EDITOR ~/.config/t3shepherd/planned-t3-restart.env       # at least T3_RESTART_SWITCH_CHECK
+$EDITOR ~/.config/t3shepherd/planned-t3-restart.env       # at least T3_RESTART_SWITCH_IP
 systemctl --user edit t3shepherd-planned-t3-restart.timer # add the schedule, for example:
 #   [Timer]
 #   OnCalendar=*-*-* 04:00:00 America/Los_Angeles
@@ -135,11 +172,14 @@ does, and is safe only before the restart step.
 ## Limits and open points
 
 - A run row stuck in `running` for a thread with no live process (an earlier crash)
-  makes the pre-check wait the full 30 minutes, then restart anyway. It is then listed
-  as cut off.
+  makes the pre-check wait the full 30 minutes, then restart anyway (if the Switch is
+  detached). It is then listed as cut off.
 - Turns cut off by the restart do not resume by themselves. The message tells the VP
   which ones to restart.
 - The helper check relies on the existing subscription-alert state files; it does not
   read any logs, tokens or credentials.
-- The VP defines "Switch detached" (the probe above). Until a probe exists the script
-  refuses to run, which keeps the timer harmless.
+- A probe that cannot tell (exit 2, for example `ss` missing) holds the restart back for
+  up to 60 minutes and then fails loud without restarting. That is deliberate: an
+  unverified Switch is never interrupted.
+- Until `T3_RESTART_SWITCH_IP` is set the script refuses to run (exit 2), which keeps the
+  timer harmless.

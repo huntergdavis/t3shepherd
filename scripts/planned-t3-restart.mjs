@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describeThreads, exitCodes, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
 import {
-  readDescriptorVersion, readHelperStates, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
+  readDescriptorVersion, readHelperStates, switchProbeKeys, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
   saveRunRecord, sendToThread, t3UnitFailed,
 } from "../lib/planned-t3-restart-host.mjs";
 
@@ -14,7 +14,7 @@ import {
 //   node scripts/planned-t3-restart.mjs --check  read-only: print running turns and the Switch state
 // Silent on success. On failure it prints one line to stderr and exits non-zero:
 //   1 restart failed, 2 not configured, 3 health failed, 4 helper did not reconnect,
-//   5 VP message failed, 6 VP thread not resolved.
+//   5 VP message failed, 6 VP thread not resolved, 7 not restarted: Switch still attached after 60 min.
 // It sends exactly one message to the VP thread per run. Settings come from the unit's
 // environment file; only the keys below are read, and the environment is never printed.
 
@@ -23,7 +23,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 export function plannedRestartConfig(env) {
   const home = env.HOME || homedir();
   const config = {
-    switchCheck: env.T3_RESTART_SWITCH_CHECK,
+    // Default: the bundled read-only probe, which needs the Switch address (and optionally a
+    // run-driver pattern) from the environment file. Neither is stored in this public repo.
+    switchCheck: env.T3_RESTART_SWITCH_CHECK || join(here, "switch-attached-probe.sh"),
+    bundledProbe: !env.T3_RESTART_SWITCH_CHECK,
+    switchSettings: Object.fromEntries(switchProbeKeys.map(key => [key, env[key] ?? ""])),
     t3Home: env.T3_RESTART_T3_HOME || join(home, ".local/share/t3shepard/t3"),
     deskData: env.T3_RESTART_DESK_DATA || join(home, ".local/share/t3shepard/desk"),
     descriptorUrl: env.T3_RESTART_DESCRIPTOR_URL || "http://127.0.0.1:3773/.well-known/t3/environment",
@@ -33,7 +37,9 @@ export function plannedRestartConfig(env) {
     teamScript: join(here, "team-mcp.mjs"),
   };
   const missing = [];
-  if (!config.switchCheck || !isAbsolute(config.switchCheck)) missing.push("T3_RESTART_SWITCH_CHECK (absolute path of the read-only Switch probe)");
+  if (!isAbsolute(config.switchCheck)) missing.push("T3_RESTART_SWITCH_CHECK must be an absolute path");
+  if (config.bundledProbe && !config.switchSettings.T3_RESTART_SWITCH_IP)
+    missing.push("T3_RESTART_SWITCH_IP (the Switch address for the bundled probe)");
   for (const key of ["t3Home", "deskData", "cli", "stateDir"]) if (!isAbsolute(config[key])) missing.push(key + " must be absolute");
   if (config.cliHome && !isAbsolute(config.cliHome)) missing.push("T3_RESTART_CLI_HOME must be absolute");
   return { config, missing };
@@ -51,7 +57,7 @@ export async function main(args, env = process.env, dependencies = {}) {
   }
   const host = {
     readRunning: () => readRunningTurns(config.t3Home),
-    readSwitch: () => runSwitchCheck(config.switchCheck),
+    readSwitch: () => runSwitchCheck(config.switchCheck, undefined, config.switchSettings),
     ...dependencies,
   };
   if (args.includes("--check")) {

@@ -11,7 +11,8 @@ WorkingDirectory=%h/workspace/t3shepard-current
 # the script then refuses to run and exits 2.
 EnvironmentFile=-%h/.config/t3shepherd/planned-t3-restart.env
 ExecStart=/usr/bin/node scripts/planned-t3-restart.mjs
-# Up to 30 min waiting + 5 min startup + 1 min health + 2 min helpers + 3 min message.
-TimeoutStartSec=3600
+# Budget: up to 60 min waiting (30 min for busy turns, then up to 30 more for the Switch) + 5 min
+# startup + 1 min health + 6 min helpers + about 3 min message = about 75 min; 90 min leaves margin.
+TimeoutStartSec=5400
 UMask=0077
 NoNewPrivileges=yes

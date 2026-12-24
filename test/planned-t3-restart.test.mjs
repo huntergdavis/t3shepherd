@@ -68,8 +68,8 @@ test("busy then idle: waits, retries every minute, does not force, restarts once
   assert.match(out.message, /Restarted after 2 min of waiting; nothing was running\./);
 });
 
-test("busy for 30 minutes: restarts anyway and records the threads still running", async () => {
-  const w = world({ state: { runningReads: [busy], switchReads: ["attached"], helperRounds: [okHelpers] } });
+test("busy for 30 minutes with the Switch detached: restarts anyway and records the threads still running", async () => {
+  const w = world({ state: { runningReads: [busy], switchReads: ["attached", "detached"], helperRounds: [okHelpers] } });
   const out = await runPlannedRestart(w.deps);
   assert.equal(out.code, 0, "forcing is not a failure");
   assert.equal(out.result.forced, true);
@@ -77,21 +77,71 @@ test("busy for 30 minutes: restarts anyway and records the threads still running
   assert.equal(restarts(w.log).length, 1);
   assert.equal(restarts(w.log)[0][1] - Date.parse("2026-12-25T17:00:00Z"), 30 * minute, "restart happens at the 30 minute mark, not before");
   assert.deepEqual(out.result.cutOff.threads, busy);
-  assert.equal(out.result.switchState, "attached");
+  assert.equal(out.result.switchState, "detached");
   assert.equal(sends(w.log).length, 1);
   assert.match(out.message, /restarted anyway/);
   assert.match(out.message, /Turns cut off \(2\): t-1 \(Writer lane\) \[project p-1\]; t-2 \(Reviewer\) \[project p-2\]/);
-  assert.match(out.message, /Switch at restart: attached\./);
+  assert.match(out.message, /Switch at restart: detached\./);
 });
 
-test("an unreadable turn state or Switch probe counts as busy until the deadline, then is reported as unknown", async () => {
-  const w = world({ state: { runningReads: [new Error("db locked")], switchReads: ["unknown"], helperRounds: [okHelpers] } });
+test("an unreadable turn state counts as busy until the 30 minute mark, then is reported as unknown", async () => {
+  const w = world({ state: { runningReads: [new Error("db locked")], switchReads: ["detached"], helperRounds: [okHelpers] } });
   const out = await runPlannedRestart(w.deps);
   assert.equal(out.result.forced, true);
+  assert.equal(out.result.waitedMs, plannedRestartPolicy.maxWaitMs);
   assert.equal(out.result.cutOff.known, false);
   assert.match(out.message, /Turns cut off: unknown/);
-  assert.match(out.message, /Switch at restart: unknown\./);
   assert.equal(out.code, 0);
+});
+
+test("Switch attached past 30 minutes: running turns no longer block, the Switch does; it lets go at 45 min", async () => {
+  const attachedFor = 45;
+  let reads = 0;
+  const w = world({ state: { runningReads: [busy], helperRounds: [okHelpers] },
+    deps: { readSwitch: async () => (reads++ < attachedFor ? "attached" : "detached") } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.code, 0);
+  assert.equal(out.result.forced, true);
+  assert.equal(out.result.waitedMs, 45 * minute);
+  assert.equal(restarts(w.log).length, 1);
+  assert.equal(restarts(w.log)[0][1] - Date.parse("2026-12-25T17:00:00Z"), 45 * minute);
+  assert.deepEqual(out.result.cutOff.threads, busy, "the cut-off list is the last read before the restart");
+  assert.match(out.message, /Turns cut off \(2\)/);
+});
+
+test("Switch still attached at 60 minutes: no restart, fail loud (exit 7), one message, the state recorded", async () => {
+  const w = world({ state: { runningReads: [busy], switchReads: ["attached"], helperRounds: [okHelpers] } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.code, exitCodes.switchStillAttached);
+  assert.equal(restarts(w.log).length, 0, "T3 is never restarted");
+  assert.equal(out.result.restart, "skipped");
+  assert.equal(out.result.waitedMs, plannedRestartPolicy.maxSwitchWaitMs);
+  assert.equal(out.result.health, null);
+  assert.equal(w.log.filter(([kind]) => kind === "helpers").length, 0);
+  assert.equal(sends(w.log).length, 1);
+  assert.match(out.message, /T3 was NOT restarted/);
+  assert.match(out.message, /Still running, not cut off \(2\): t-1/);
+  assert.match(out.message, /Switch at the last check: attached\./);
+  assert.doesNotMatch(out.message, /Turns cut off/);
+  assert.equal(out.result.outcome, "NOT RESTARTED (Switch still attached after 60 min)");
+  assert.ok(w.log.some(entry => entry[0] === "record" && entry[1] === exitCodes.switchStillAttached));
+});
+
+test("an unverifiable Switch is never treated as detached: it waits the full 60 minutes and does not restart", async () => {
+  const w = world({ state: { runningReads: [[]], switchReads: ["unknown"], helperRounds: [okHelpers] } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.code, exitCodes.switchStillAttached);
+  assert.equal(restarts(w.log).length, 0);
+  assert.match(out.message, /Switch at the last check: unknown\./);
+});
+
+test("an idle server whose Switch detaches at 50 minutes restarts then, not forced by the clock alone", async () => {
+  let reads = 0;
+  const w = world({ state: { runningReads: [[]], helperRounds: [okHelpers] }, deps: { readSwitch: async () => (reads++ < 50 ? "attached" : "detached") } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.code, 0);
+  assert.equal(out.result.waitedMs, 50 * minute);
+  assert.equal(out.result.cutOff.threads.length, 0);
 });
 
 test("a Switch that is attached keeps an otherwise idle server waiting", async () => {
@@ -142,6 +192,22 @@ test("helper not reconnecting: waits the helper window, fails loud with the help
   assert.ok(w.log.filter(([kind]) => kind === "helpers").length > 1, "polled more than once before giving up");
   // every poll compares against the moment the restart began
   assert.ok(w.log.filter(([kind]) => kind === "helpers").every(([, since]) => since === restarts(w.log)[0][1]));
+});
+
+test("helpers get at least 6 minutes: a full shell read takes up to 61 s, then start, ticket and a 30 s backoff", async () => {
+  assert.ok(plannedRestartPolicy.helperWaitMs >= 6 * minute);
+  const stuck = helperSpecs.map(({ name }) => ({ name, ok: false, reason: "still disconnected" }));
+  const w = world({ state: { helperRounds: [stuck] } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.code, exitCodes.helpersNotReconnected);
+  const polls = w.log.filter(([kind]) => kind === "helpers");
+  const sinceRestart = w.clock() - restarts(w.log)[0][1];
+  assert.ok(sinceRestart >= 6 * minute, "kept polling for the full window");
+  assert.ok(polls.length >= 6 * 12, "polled every 5 s");
+  // a helper that reconnects after 5 minutes (backoff included) still passes
+  let rounds = 0;
+  const late = world({ state: {}, deps: { helperStates: async () => (rounds++ < 60 ? stuck : okHelpers) } });
+  assert.equal((await runPlannedRestart(late.deps)).code, 0);
 });
 
 test("helper that reconnects a little later passes", async () => {
@@ -237,6 +303,11 @@ test("Switch probe: exit 0 detached, exit 1 attached, anything else unknown", as
   assert.equal(await runSwitchCheck("/p", fake(2)), "unknown");
   assert.equal(await runSwitchCheck("/p", fake("ENOENT")), "unknown");
   assert.equal(await runSwitchCheck("/p", fake("timeout")), "unknown");
+  // only the two probe settings reach the probe; nothing else from the settings object does
+  let seen;
+  await runSwitchCheck("/p", (path, args, options, callback) => { seen = options.env; callback(null); },
+    { T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver", T3_RESTART_CLI: "x", SECRET: "y", T3_RESTART_SWITCH_CHECK: "z" });
+  assert.deepEqual(seen, { PATH: "/usr/bin:/bin", T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver" });
 });
 
 test("descriptor: loopback http only, returns the server version, refuses anything else", async () => {
@@ -320,17 +391,21 @@ function capture() {
   return { out, restore: () => { console.log = log; console.error = error; } };
 }
 
-test("refuses to run without an absolute Switch probe path, and says only what is missing", async () => {
+test("refuses to run without the Switch address (bundled probe) or with a relative probe path, and says only what is missing", async () => {
   const { out, restore } = capture();
   let code;
   try { code = await main([], { HOME: "/home/x", UNRELATED_SECRET: "must-not-appear" }); } finally { restore(); }
   assert.equal(code, exitCodes.notConfigured);
   assert.equal(out.stdout.length, 0);
   assert.equal(out.stderr.length, 1);
-  assert.match(out.stderr[0], /T3_RESTART_SWITCH_CHECK/);
+  assert.match(out.stderr[0], /T3_RESTART_SWITCH_IP/);
   assert.doesNotMatch(out.stderr[0], /must-not-appear/);
-  assert.equal(plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_CHECK: "/bin/true" }).missing.length, 0);
+  assert.equal(plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_CHECK: "/bin/true" }).missing.length, 0, "a custom probe needs no address");
   assert.equal(plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_CHECK: "relative" }).missing.length, 1);
+  const bundled = plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver" });
+  assert.deepEqual(bundled.missing, []);
+  assert.match(bundled.config.switchCheck, /scripts\/switch-attached-probe\.sh$/);
+  assert.deepEqual(bundled.config.switchSettings, { T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver" });
 });
 
 test("a successful run prints nothing at all; a failed one prints exactly one stderr line", async () => {
@@ -380,7 +455,10 @@ test("unit files: not installed by the repo, timer has no schedule, service cann
   assert.doesNotMatch(active(service), /\b(Wants|Requires|BindsTo|PartOf|Requisite)=.*t3shepard-t3/);
   assert.match(active(service), /^Type=oneshot$/m);
   assert.match(active(service), /^ExecStart=\/usr\/bin\/node scripts\/planned-t3-restart\.mjs$/m);
-  assert.match(active(service), /^TimeoutStartSec=3600$/m);
+  const timeoutSeconds = Number(/^TimeoutStartSec=(\d+)$/m.exec(active(service))?.[1]);
+  const worstCaseMs = plannedRestartPolicy.maxSwitchWaitMs + plannedRestartPolicy.startupWaitMs
+    + plannedRestartPolicy.healthTries * plannedRestartPolicy.healthIntervalMs + plannedRestartPolicy.helperWaitMs + 3 * minute;
+  assert.ok(timeoutSeconds * 1000 >= worstCaseMs + 10 * minute, "60 wait + 5 startup + 1 health + 6 helpers + 3 message, with 10 minutes spare");
   assert.equal(active(service).match(/systemctl/g), null, "units never embed a restart command");
 });
 
