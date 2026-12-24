@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 
-const [root, agentDir, piPackage] = process.argv.slice(2);
+const [root, agentDir, piPackage, shellPath, mode = "active"] = process.argv.slice(2);
 const {
   createAgentSession,
   DefaultResourceLoader,
@@ -12,7 +12,11 @@ const {
 const resourceLoader = new DefaultResourceLoader({ cwd: root, agentDir });
 await resourceLoader.reload();
 const settingsManager = SettingsManager.create(root, agentDir);
-settingsManager.applyOverrides({ defaultTools: ["bash"] });
+settingsManager.applyOverrides({
+  defaultTools: mode === "active" ? ["bash"] : ["read"],
+  shellPath,
+  shellCommandPrefix: "export PI_FILTER_PREFIX_MARKER=prefix",
+});
 const { session } = await createAgentSession({
   resourceLoader,
   settingsManager,
@@ -21,7 +25,11 @@ const { session } = await createAgentSession({
 await session.bindExtensions({});
 
 try {
-  const probe = `const {spawnSync}=require("node:child_process");const child=spawnSync(process.execPath,["-e","process.stdout.write(JSON.stringify({token:Object.hasOwn(process.env,'T3_MCP_BEARER_TOKEN'),keep:process.env.FIXTURE_KEEP,override:process.env.COMMAND_OVERRIDE||null}))"],{encoding:"utf8"});process.stdout.write(JSON.stringify({token:Object.hasOwn(process.env,'T3_MCP_BEARER_TOKEN'),keep:process.env.FIXTURE_KEEP,descendant:JSON.parse(child.stdout)}));`;
+  if (mode === "reduced") {
+    assert.equal(session.getActiveToolNames().includes("bash"), false);
+    process.stdout.write(JSON.stringify({ reduced: true }) + "\n");
+  } else {
+  const probe = `const {spawnSync}=require("node:child_process");const child=spawnSync(process.execPath,["-e","process.stdout.write(JSON.stringify({token:Object.hasOwn(process.env,'T3_MCP_BEARER_TOKEN'),keep:process.env.FIXTURE_KEEP,override:process.env.COMMAND_OVERRIDE||null,shell:process.env.PI_FILTER_SHELL_MARKER,prefix:process.env.PI_FILTER_PREFIX_MARKER,path:(process.env.PATH||'').split(':').filter(Boolean).length}))"],{encoding:"utf8"});process.stdout.write(JSON.stringify({token:Object.hasOwn(process.env,'T3_MCP_BEARER_TOKEN'),keep:process.env.FIXTURE_KEEP,shell:process.env.PI_FILTER_SHELL_MARKER,prefix:process.env.PI_FILTER_PREFIX_MARKER,path:(process.env.PATH||'').split(':').filter(Boolean).length,descendant:JSON.parse(child.stdout)}));`;
   const bash = session.getToolDefinition("bash");
   assert.ok(bash);
   const result = await bash.execute("fixture", {
@@ -35,25 +43,27 @@ try {
   });
   assert.equal(result.structuredContent.exit_code, 0, result.structuredContent.output);
   assert.deepEqual(JSON.parse(result.structuredContent.output), {
-    token: false, keep: "kept", descendant: { token: false, keep: "kept", override: "local" },
+    token: false, keep: "kept", shell: "custom", prefix: "prefix", path: 3,
+    descendant: { token: false, keep: "kept", override: "local", shell: "custom", prefix: "prefix", path: 3 },
   });
 
   const userBash = await session.extensionRunner.emitUserBash({
     type: "user_bash", command: "fixture", excludeFromContext: false, cwd: root,
   });
   assert.ok(userBash?.operations);
-  let output = "";
-  const userResult = await userBash.operations.exec(
+  const userResult = await session.executeBash(
     `${JSON.stringify(process.execPath)} -e ${JSON.stringify(probe)}`,
-    root,
-    { onData: chunk => { output += chunk.toString("utf8"); } },
+    undefined,
+    { operations: userBash.operations, excludeFromContext: false },
   );
   assert.equal(userResult.exitCode, 0);
-  assert.deepEqual(JSON.parse(output), {
-    token: false, keep: "kept", descendant: { token: false, keep: "kept", override: null },
+  assert.deepEqual(JSON.parse(userResult.output), {
+    token: false, keep: "kept", shell: "custom", prefix: "prefix", path: 3,
+    descendant: { token: false, keep: "kept", override: null, shell: "custom", prefix: "prefix", path: 3 },
   });
   assert.equal(process.env.T3_MCP_BEARER_TOKEN, "made-up-t3-bearer-sentinel-574");
   process.stdout.write(JSON.stringify({ bash: true, userBash: true, parent: true }) + "\n");
+  }
 } finally {
   session.dispose();
 }

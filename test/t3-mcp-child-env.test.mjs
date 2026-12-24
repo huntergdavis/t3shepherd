@@ -19,7 +19,6 @@ const fallbackWorker = resolve("test/fixtures/t3-mcp-child-env-fallback-worker.m
 const piRoot = process.env.PI_1_11_DIST;
 const integration = typeof piRoot === "string" && piRoot.startsWith("/");
 const piPackage = integration ? join(piRoot, "index.js") : undefined;
-const piCli = integration ? join(piRoot, "bundle", "cli.js") : undefined;
 
 async function fixture(t) {
   const root = await mkdtemp(join(tmpdir(), "t3-mcp-child-env-"));
@@ -79,31 +78,31 @@ test("user_bash fallback preserves stock parent variables when options.env is ab
   assert.deepEqual(JSON.parse(stdout), { passed: true });
 });
 
-test("isolated Pi extension registers filtered bash and user_bash handlers", { skip: !integration }, async t => {
+test("isolated Pi extension preserves stock shell settings, PATH, handlers, and reduced tools", { skip: !integration }, async t => {
   const f = await fixture(t);
   await deployExtension(f);
-  const { stdout, stderr } = await exec(process.execPath, [worker, f.root, f.agent, piPackage], {
+  const shell = join(f.root, "fixture-shell");
+  await writeFile(shell, "#!/bin/sh\nexport PI_FILTER_SHELL_MARKER=custom\nexec /bin/bash \"$@\"\n");
+  await chmod(shell, 0o700);
+  const active = await exec(process.execPath, [worker, f.root, f.agent, piPackage, shell, "active"], {
     cwd: f.root,
     env: cleanEnv(f),
-    timeout: 30_000,
+    timeout: 60_000,
   });
-  assert.equal(stderr, "");
-  assert.deepEqual(JSON.parse(stdout), { bash: true, userBash: true, parent: true });
+  assert.equal(active.stderr, "");
+  assert.deepEqual(JSON.parse(active.stdout), { bash: true, userBash: true, parent: true });
+  const reduced = await exec(process.execPath, [worker, f.root, f.agent, piPackage, shell, "reduced"], {
+    cwd: f.root,
+    env: cleanEnv(f),
+    timeout: 60_000,
+  });
+  assert.equal(reduced.stderr, "");
+  assert.deepEqual(JSON.parse(reduced.stdout), { reduced: true });
 });
 
-test("stock Pi auto-discovers the proposed profile layout", { skip: !integration }, async t => {
+test("loaded filter and stock Pi authenticated MCP tools/call work together", { skip: !integration }, async t => {
   const f = await fixture(t);
   await deployExtension(f);
-  const { stderr } = await exec(process.execPath, [piCli, "--help"], {
-    cwd: f.root,
-    env: cleanEnv(f),
-    timeout: 15_000,
-  });
-  assert.equal(stderr, "");
-});
-
-test("stock Pi performs authenticated loopback MCP tools/call", { skip: !integration }, async t => {
-  const f = await fixture(t);
   let toolsCall = 0;
   const server = createServer(async (req, res) => {
     assert.equal(req.headers.authorization === `Bearer ${sentinel}`, true);
@@ -138,7 +137,7 @@ const loader = new DefaultResourceLoader({ cwd: ${JSON.stringify(f.root)}, agent
 await loader.reload();
 const { session } = await createAgentSession({ resourceLoader: loader, sessionManager: SessionManager.inMemory(${JSON.stringify(f.root)}) });
 await session.bindExtensions({});
-try { const ready = Date.now() + 10000; while (!session.getToolDefinition("mcp__t3_fixture__ping") && Date.now() < ready) await new Promise(r => setTimeout(r, 20)); const tool = session.getToolDefinition("mcp__t3_fixture__ping"); if (!tool) throw new Error("fixture MCP tool unavailable"); const result = await tool.execute("fixture", {}, undefined, undefined, {}); if (result.isError) throw new Error("fixture MCP call failed"); } finally { session.dispose(); }
+try { const bash = session.getToolDefinition("bash"); if (!bash) throw new Error("filtered bash unavailable"); const shellResult = await bash.execute("shell", { command: process.execPath + " -e \\\"process.stdout.write(String(Object.hasOwn(process.env,'T3_MCP_BEARER_TOKEN')))\\\"" }, undefined, undefined, { cwd: ${JSON.stringify(f.root)}, sessionManager: session.sessionManager }); if (shellResult.structuredContent.output !== "false") throw new Error("filtered shell proof failed"); const ready = Date.now() + 10000; while (!session.getToolDefinition("mcp__t3_fixture__ping") && Date.now() < ready) await new Promise(r => setTimeout(r, 20)); const tool = session.getToolDefinition("mcp__t3_fixture__ping"); if (!tool) throw new Error("fixture MCP tool unavailable"); const result = await tool.execute("fixture", {}, undefined, undefined, {}); if (result.isError) throw new Error("fixture MCP call failed"); } finally { session.dispose(); }
 `);
   await exec(process.execPath, [script], { cwd: f.root, env: cleanEnv(f), timeout: 20_000 });
   assert.equal(toolsCall, 1);
