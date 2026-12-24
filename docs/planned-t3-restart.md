@@ -20,7 +20,7 @@ approved a live restart.
 
 ## What a run does
 
-1. **Pre-check (read only).** No run in `preparing`, `starting` or `running` on a live
+1. **Pre-check (read only).** No run in `preparing`, `starting`, `running` or `waiting` on a live
    (not archived, not deleted) thread, read from T3's `statev2.sqlite` with a read-only
    connection, and the Switch device detached (see "Switch probe"). If either is not
    true it checks again every minute.
@@ -32,8 +32,10 @@ approved a live restart.
      restarted. The run fails loud (exit 7), records the state and sends its one message
      saying so and listing the turns still running.
 
-   The last read before a restart is the list of threads recorded as cut off. A run
-   in `waiting` (approval or question) does not block; `queued` is not running.
+   The last read before a restart is the list of threads recorded as cut off. A run in
+   `waiting` (parked on an approval or question card) blocks like a running turn and is
+   listed as cut off if the restart is forced, because the restart drops the pending card.
+   `queued` is not running.
    An unreadable turn state counts as busy and is reported as "unknown".
 2. **Restart** `t3shepard-t3.service` with `systemctl --user restart`. That unit name is
    a constant, not a setting. No data migration, no backup, no rollback.
@@ -132,9 +134,15 @@ The test suite fails if the timeout drops below this total plus 10 minutes.
 node scripts/planned-t3-restart.mjs --check
 ```
 
-Prints the running turns and the Switch state and changes nothing. Exit 0 only when
-idle and detached. Run it from a shell, not from a T3 agent, if the owner wants the
-live answer.
+A read-only preflight. It prints the running turns (including `waiting`), the Switch state,
+whether the VP thread resolves through `team_directory`, and whether each of the three helper
+state files (`desk/warm-bootstrap/subscription-alert.json`,
+`desk/approval-broker/subscription-alert-approval-watcher.json`,
+`desk/completion-wake/subscription-alert-completion-wake.json`) exists and parses. It does not
+restart, does not send anything, and does not check that a helper's unit is active or that its
+file is fresh: those only mean something after a restart. Exit 0 only when idle, the Switch is
+detached, the VP resolves and all three files are readable; otherwise 1. Run it from a shell,
+not from a T3 agent, if the owner wants the live answer.
 
 ## Arm (owner decision: the time)
 
@@ -169,9 +177,24 @@ To remove it completely, delete the two unit files and the timer drop-in
 already in progress; `systemctl --user stop t3shepherd-planned-t3-restart.service`
 does, and is safe only before the restart step.
 
+## When T3 stays down, and the restart client's timeout
+
+- **The VP message needs a running T3.** It is sent with `t3 thread send`, which talks to the
+  server, and the VP thread is resolved through the same environment descriptor. If T3 stays
+  down (the restart fails, or health fails with no answers), the message cannot be delivered.
+  The outcome is then only the exit code (1 or 3), the one stderr line, the failed unit and
+  `last-run.json` in the state directory, which holds the outcome, the cut-off threads and the
+  full message text. There is exactly one send attempt, so nothing is retried or resent later.
+- **`systemctl --user restart` has a 180 s client timeout.** The script kills only its
+  `systemctl` client after 180 s. systemd's own restart job is not cancelled, so T3 may still
+  come up afterwards. The run counts the restart as failed (exit 1, no health or helper check)
+  and says so in the message and record. After an exit 1, check
+  `systemctl --user status t3shepard-t3.service` before doing anything else; do not simply
+  re-run the job.
+
 ## Limits and open points
 
-- A run row stuck in `running` for a thread with no live process (an earlier crash)
+- A run row stuck in `running` or `waiting` for a thread with no live process (an earlier crash)
   makes the pre-check wait the full 30 minutes, then restart anyway (if the Switch is
   detached). It is then listed as cut off.
 - Turns cut off by the restart do not resume by themselves. The message tells the VP

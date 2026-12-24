@@ -5,13 +5,14 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describeThreads, exitCodes, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
 import {
-  readDescriptorVersion, readHelperStates, switchProbeKeys, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
+  checkHelperStateFiles, readDescriptorVersion, readHelperStates, switchProbeKeys, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
   saveRunRecord, sendToThread, t3UnitFailed,
 } from "../lib/planned-t3-restart-host.mjs";
 
 // Planned T3 restart (#594, part of #576). Runs OUTSIDE T3, from the systemd user timer.
 //   node scripts/planned-t3-restart.mjs          restart (timer path)
-//   node scripts/planned-t3-restart.mjs --check  read-only: print running turns and the Switch state
+//   node scripts/planned-t3-restart.mjs --check  read-only preflight: running turns, the Switch state,
+//                                                 VP resolution and the three helper state files
 // Silent on success. On failure it prints one line to stderr and exits non-zero:
 //   1 restart failed, 2 not configured, 3 health failed, 4 helper did not reconnect,
 //   5 VP message failed, 6 VP thread not resolved, 7 not restarted: Switch still attached after 60 min.
@@ -58,6 +59,8 @@ export async function main(args, env = process.env, dependencies = {}) {
   const host = {
     readRunning: () => readRunningTurns(config.t3Home),
     readSwitch: () => runSwitchCheck(config.switchCheck, undefined, config.switchSettings),
+    resolveVp: () => resolveVpThread({ script: config.teamScript, deskData: config.deskData }),
+    checkHelperFiles: () => checkHelperStateFiles(config.deskData),
     ...dependencies,
   };
   if (args.includes("--check")) {
@@ -65,7 +68,11 @@ export async function main(args, env = process.env, dependencies = {}) {
     const switchState = await Promise.resolve().then(host.readSwitch).catch(() => "unknown");
     console.log("Running turns: " + (turns.value ? (turns.value.length ? turns.value.length + ": " + describeThreads(turns.value) : "none") : "unknown"));
     console.log("Switch: " + switchState);
-    return turns.value && !turns.value.length && switchState === "detached" ? 0 : 1;
+    const vp = await Promise.resolve().then(host.resolveVp).then(thread => Boolean(thread), () => false);
+    console.log("VP thread: " + (vp ? "resolved" : "NOT resolved"));
+    const files = await Promise.resolve().then(host.checkHelperFiles).catch(() => [{ name: "helper state files", ok: false, reason: "unreadable" }]);
+    console.log("Helper state files: " + files.map(({ name, ok, reason }) => name + " " + (ok ? "ok" : "NOT ok (" + reason + ")")).join("; "));
+    return turns.value && !turns.value.length && switchState === "detached" && vp && files.every(file => file.ok) ? 0 : 1;
   }
   const outcome = await runPlannedRestart({
     now: Date.now,

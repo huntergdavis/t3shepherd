@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { buildRestartMessage, exitCodes, plannedRestartPolicy, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
-import { helperSpecs, readDescriptorVersion, readHelperStates, readRunningTurns, resolveVpThread, runSwitchCheck, saveRunRecord } from "../lib/planned-t3-restart-host.mjs";
+import { checkHelperStateFiles, helperSpecs, readDescriptorVersion, readHelperStates, readRunningTurns, resolveVpThread, runSwitchCheck, saveRunRecord } from "../lib/planned-t3-restart-host.mjs";
 import { main, plannedRestartConfig } from "../scripts/planned-t3-restart.mjs";
 
 const minute = 60_000;
@@ -291,6 +291,7 @@ test("running turns are read read-only: active runs of live threads only", t => 
   assert.deepEqual(readRunningTurns(home), [
     { threadId: "a", title: "Running", projectId: "pa" },
     { threadId: "b", title: "Starting twice", projectId: "pb" },
+    { threadId: "f", title: "Waiting on approval", projectId: "pf" },
   ]);
   assert.throws(() => readRunningTurns(join(dir, "missing")));
 });
@@ -427,7 +428,9 @@ test("a successful run prints nothing at all; a failed one prints exactly one st
 test("--check reads only: never restarts or messages, exit 0 only when idle and detached", async () => {
   const env = { HOME: "/home/x", T3_RESTART_SWITCH_CHECK: "/bin/true" };
   const trap = async () => { throw new Error("must not be called"); };
-  const deps = { restart: trap, send: trap, resolveVp: trap, readRunning: async () => busy, readSwitch: async () => "detached" };
+  const okFiles = helperSpecs.map(({ name }) => ({ name, ok: true }));
+  const deps = { restart: trap, send: trap, readRunning: async () => busy, readSwitch: async () => "detached",
+    resolveVp: async () => "vp-thread", checkHelperFiles: async () => okFiles };
   let capturing = capture(), code;
   try { code = await main(["--check"], env, deps); } finally { capturing.restore(); }
   assert.equal(code, 1);
@@ -442,6 +445,66 @@ test("--check reads only: never restarts or messages, exit 0 only when idle and 
   capturing = capture();
   try { code = await main(["--restart-now"], env, deps); } finally { capturing.restore(); }
   assert.equal(code, 2);
+});
+
+test("--check also verifies VP resolution and the three helper state files, still read only", async () => {
+  const env = { HOME: "/home/x", T3_RESTART_SWITCH_CHECK: "/bin/true" };
+  const trap = async () => { throw new Error("must not be called"); };
+  const okFiles = helperSpecs.map(({ name }) => ({ name, ok: true }));
+  const idle = { restart: trap, send: trap, readRunning: async () => [], readSwitch: async () => "detached",
+    resolveVp: async () => "vp-thread", checkHelperFiles: async () => okFiles };
+  const run = async deps => {
+    const capturing = capture();
+    try { return { code: await main(["--check"], env, deps), ...capturing.out }; } finally { capturing.restore(); }
+  };
+  const good = await run(idle);
+  assert.equal(good.code, 0);
+  assert.match(good.stdout.join("\n"), /VP thread: resolved/);
+  assert.match(good.stdout.join("\n"), /Helper state files: Desk warm bootstrap ok; approval watcher ok; completion wake ok/);
+  assert.doesNotMatch(good.stdout.join("\n"), /vp-thread/, "the address itself is not printed");
+  const noVp = await run({ ...idle, resolveVp: trap });
+  assert.equal(noVp.code, 1);
+  assert.match(noVp.stdout.join("\n"), /VP thread: NOT resolved/);
+  const missing = await run({ ...idle, checkHelperFiles: async () => okFiles.map((file, index) => index === 1 ? { ...file, ok: false, reason: "state file missing" } : file) });
+  assert.equal(missing.code, 1);
+  assert.match(missing.stdout.join("\n"), /approval watcher NOT ok \(state file missing\)/);
+  const broken = await run({ ...idle, checkHelperFiles: trap });
+  assert.equal(broken.code, 1);
+});
+
+test("a run in waiting (approval or question card) blocks until the deadline and is listed as cut off when forced", async () => {
+  const waiting = [{ threadId: "w-1", title: "Needs approval", projectId: "p-1" }];
+  const w = world({ state: { runningReads: [waiting], switchReads: ["detached"], helperRounds: [okHelpers] } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.result.forced, true);
+  assert.equal(out.result.waitedMs, plannedRestartPolicy.maxWaitMs);
+  assert.match(out.message, /Turns cut off \(1\): w-1 \(Needs approval\)/);
+  const clears = world({ state: { runningReads: [waiting, waiting, []], switchReads: ["detached"], helperRounds: [okHelpers] } });
+  const idleOut = await runPlannedRestart(clears.deps);
+  assert.equal(idleOut.result.forced, false);
+  assert.equal(idleOut.result.waitedMs, 2 * minute);
+});
+
+test("helper state files: existing and parseable pass; missing, unparseable and unrecognized fail", async () => {
+  const files = {
+    [helperSpecs[0].file]: JSON.stringify({ version: 1, disconnectedAt: null }),
+    [helperSpecs[1].file]: "{nope",
+    [helperSpecs[2].file]: JSON.stringify({ version: 2 }),
+  };
+  const readText = async path => {
+    const entry = Object.entries(files).find(([file]) => path.endsWith(file));
+    if (!entry) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    return entry[1];
+  };
+  const states = await checkHelperStateFiles("/desk", { readText });
+  assert.deepEqual(states.map(state => [state.ok, state.reason]), [[true, undefined], [false, "state unreadable"], [false, "state file not recognized"]]);
+  const none = await checkHelperStateFiles("/desk", { readText: async () => { throw Object.assign(new Error("x"), { code: "ENOENT" }); } });
+  assert.ok(none.every(state => state.reason === "state file missing"));
+  assert.deepEqual(helperSpecs.map(spec => spec.file), [
+    "warm-bootstrap/subscription-alert.json",
+    "approval-broker/subscription-alert-approval-watcher.json",
+    "completion-wake/subscription-alert-completion-wake.json",
+  ]);
 });
 
 // ---- the shipped files stay un-armed ----
