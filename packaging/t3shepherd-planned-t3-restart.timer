@@ -1,0 +1,8 @@
+[Unit]
+Description=Planned nightly T3 restart (#594, #576). NOT ARMED until the owner picks a time.
+[Timer]
+# No OnCalendar= on purpose: this timer never fires until the owner sets one (see
+# docs/planned-t3-restart.md, "Arm"). Do not add a default time here.
+Persistent=false
+[Install]
+WantedBy=timers.target

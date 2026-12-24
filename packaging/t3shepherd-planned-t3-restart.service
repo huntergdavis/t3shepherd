@@ -1,0 +1,17 @@
+[Unit]
+Description=Planned T3 restart (#594): wait for an idle moment, restart t3shepard-t3.service, verify, tell the VP once
+# Deliberately no Wants=, Requires=, BindsTo= or PartOf= on t3shepard-t3.service: this job runs
+# outside T3 and must survive the restart it performs.
+After=t3shepard-t3.service
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/t3shepard-current
+# Settings (the Switch probe, the t3 CLI profile and state paths) live in this file. See
+# docs/planned-t3-restart.md. The leading "-" keeps a missing file from breaking unit loading;
+# the script then refuses to run and exits 2.
+EnvironmentFile=-%h/.config/t3shepherd/planned-t3-restart.env
+ExecStart=/usr/bin/node scripts/planned-t3-restart.mjs
+# Up to 30 min waiting + 5 min startup + 1 min health + 2 min helpers + 3 min message.
+TimeoutStartSec=3600
+UMask=0077
+NoNewPrivileges=yes
