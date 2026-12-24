@@ -2512,12 +2512,19 @@ function startStatusPolling(generation, view, update = () => {}) {
   clearInterval(hostTimer);
   hostTimer = null;
   if (!pageActive || document.visibilityState === "hidden") return;
-  hostTimer = setInterval(async () => {
+  // One status read per view at a time: a tick that finds the previous read still
+  // pending is skipped, so a slow full-shell read is never abandoned by the next
+  // tick and its late answer is still applied. `timer` ties the read to this poller;
+  // any teardown or restart replaces hostTimer, which discards the late answer.
+  let inFlight = false;
+  const timer = hostTimer = setInterval(async () => {
+    if (inFlight) return;
+    inFlight = true;
     const request = ++statusSequence;
     const boundaryAtStart = nextBoundaryRead;
     try {
       const next = await api("/desk/api/status");
-      if (generation !== version || request !== statusSequence || boundaryAtStart !== nextBoundaryRead || scope()[0] !== view) return;
+      if (hostTimer !== timer || generation !== version || request !== statusSequence || boundaryAtStart !== nextBoundaryRead || scope()[0] !== view) return;
       if (typeof next.environmentId !== "string" || !next.environmentId.trim() || next.environmentId !== state.env.environmentId) {
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
@@ -2536,7 +2543,7 @@ function startStatusPolling(generation, view, update = () => {}) {
       }
       update(next);
     } catch (error) {
-      if (generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view) {
+      if (hostTimer === timer && generation === version && request === statusSequence && boundaryAtStart === nextBoundaryRead && scope()[0] === view) {
         shellDirty = true;
         shellBoundaryCheckNeeded = true;
         ++nextBoundaryRead;
@@ -2544,6 +2551,8 @@ function startStatusPolling(generation, view, update = () => {}) {
         if (view === "projects") scheduleShellRefresh(); else retryBoundary().catch(() => {});
       }
       // Keep the last telemetry sample visible while authority is revalidated.
+    } finally {
+      inFlight = false;
     }
   }, 15000);
   hostTimer?.unref?.();

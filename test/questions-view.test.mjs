@@ -3066,9 +3066,9 @@ for (const sourceOnly of [true, false]) test(
   },
 );
 
-test("host status updates every same-root card and rejects out-of-order or foreign-environment replies", async (t) => {
-  const first = Promise.withResolvers(), second = Promise.withResolvers(), foreign = Promise.withResolvers();
-  const requests = [first, second, foreign];
+test("host status updates every same-root card and applies a late reply once and rejects foreign-environment replies", async (t) => {
+  const first = Promise.withResolvers(), foreign = Promise.withResolvers();
+  const requests = [first, foreign];
   const root = "/workspace/fixture-root";
   const view = await mountShellList(t, "#projects", undefined, {
     getStatus: () => requests.shift().promise,
@@ -3077,11 +3077,10 @@ test("host status updates every same-root card and rejects out-of-order or forei
   });
   const status = (env, bytes) => Response.json({ environmentId: env, roles: [], host: { name: "fixture", history: [] }, workspaceUsage: { [root]: { pending: false, bytes, checkedAt: Date.now() } } });
   await view.tick(15000);
+  // The second tick is skipped while the first read is pending (single flight).
   await view.tick(15000);
-  second.resolve(status("fixture", 12288));
-  await settle();
-  assert.equal((view.text().match(/12\.0 KiB allocated/g) || []).length, 2);
-  first.resolve(status("fixture", 4096));
+  assert.equal(requests.length, 1);
+  first.resolve(status("fixture", 12288));
   await settle();
   assert.equal((view.text().match(/12\.0 KiB allocated/g) || []).length, 2);
   await view.tick(15000);
@@ -7456,4 +7455,57 @@ test("a browser timeout blocks a repeat decision and never claims approval", asy
     assert.equal(button.dataset.actionBlocked, "true", label);
   }
   assert.equal(approvalPosts(view).length, 1);
+});
+
+// ---- Status polling is single flight per view (#578) ----
+
+const statusFixture = (roles) => Response.json({ environmentId: "fixture", roles, host: { name: "fixture", history: [] }, workspaceUsage: {} });
+
+test("three status ticks with one hanging read issue one request and apply the late answer", async (t) => {
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+  const held = Promise.withResolvers();
+  let reads = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { roles, getStatus: () => { reads++; return held.promise; } });
+  const links = () => [...view.content.descendants()].filter((node) => node.tag === "a").map((node) => node.href);
+  await view.tick(15000);
+  await view.tick(15000);
+  await view.tick(15000);
+  assert.equal(reads, 1);
+  roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+  held.resolve(statusFixture(roles));
+  await settle();
+  await view.tick(500);
+  await settle();
+  assert.ok(links().includes("#workspace/replacement"));
+  assert.ok(!links().includes("#workspace/original"));
+  await view.tick(15000);
+  assert.equal(reads, 2);
+});
+
+test("a failed status read is retried on the next tick", async (t) => {
+  let reads = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, {
+    getStatus: () => { reads++; return reads === 1 ? Response.json({ error: "down" }, { status: 503 }) : statusFixture([]); },
+  });
+  await view.tick(15000);
+  await settle();
+  assert.equal(reads, 1);
+  await view.tick(15000);
+  assert.equal(reads, 2);
+});
+
+test("leaving the view discards a hanging status read and stops polling", async (t) => {
+  const roles = [{ project: "project", role: "Coordinator", thread: "original" }];
+  const held = Promise.withResolvers();
+  let reads = 0;
+  const view = await mountShellList(t, "#projects/project", undefined, { roles, getStatus: () => { reads++; return held.promise; } });
+  await view.tick(15000);
+  assert.equal(reads, 1);
+  view.setPaired(false);
+  await view.refresh();
+  roles.splice(0, roles.length, { project: "project", role: "Coordinator", thread: "replacement" });
+  held.resolve(statusFixture(roles));
+  await settle();
+  await view.tick(30000);
+  assert.equal(reads, 1);
 });
