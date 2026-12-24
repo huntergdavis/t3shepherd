@@ -80,7 +80,7 @@ test("busy for 30 minutes with the Switch detached: restarts anyway and records 
   assert.equal(out.result.switchState, "detached");
   assert.equal(sends(w.log).length, 1);
   assert.match(out.message, /restarted anyway/);
-  assert.match(out.message, /Turns cut off \(2\): t-1 \(Writer lane\) \[project p-1\]; t-2 \(Reviewer\) \[project p-2\]/);
+  assert.match(out.message, /Running turns cut off \(2\): t-1 \(Writer lane\) \[project p-1\]; t-2 \(Reviewer\) \[project p-2\]/);
   assert.match(out.message, /Switch at restart: detached\./);
 });
 
@@ -106,7 +106,7 @@ test("Switch attached past 30 minutes: running turns no longer block, the Switch
   assert.equal(restarts(w.log).length, 1);
   assert.equal(restarts(w.log)[0][1] - Date.parse("2026-12-25T17:00:00Z"), 45 * minute);
   assert.deepEqual(out.result.cutOff.threads, busy, "the cut-off list is the last read before the restart");
-  assert.match(out.message, /Turns cut off \(2\)/);
+  assert.match(out.message, /Running turns cut off \(2\)/);
 });
 
 test("Switch still attached at 60 minutes: no restart, fail loud (exit 7), one message, the state recorded", async () => {
@@ -120,19 +120,89 @@ test("Switch still attached at 60 minutes: no restart, fail loud (exit 7), one m
   assert.equal(w.log.filter(([kind]) => kind === "helpers").length, 0);
   assert.equal(sends(w.log).length, 1);
   assert.match(out.message, /T3 was NOT restarted/);
-  assert.match(out.message, /Still running, not cut off \(2\): t-1/);
+  assert.match(out.message, /Running turns, not cut off \(2\): t-1/);
   assert.match(out.message, /Switch at the last check: attached\./);
   assert.doesNotMatch(out.message, /Turns cut off/);
   assert.equal(out.result.outcome, "NOT RESTARTED (Switch still attached after 60 min)");
   assert.ok(w.log.some(entry => entry[0] === "record" && entry[1] === exitCodes.switchStillAttached));
 });
 
-test("an unverifiable Switch is never treated as detached: it waits the full 60 minutes and does not restart", async () => {
-  const w = world({ state: { runningReads: [[]], switchReads: ["unknown"], helperRounds: [okHelpers] } });
+test("UNKNOWN Switch state does not hold the restart back: it restarts at 30 minutes and says why", async () => {
+  const w = world({ state: { runningReads: [[]], helperRounds: [okHelpers] },
+    deps: { readSwitch: async () => ({ state: "unknown", reason: "probe exit 2: ss failed" }) } });
   const out = await runPlannedRestart(w.deps);
-  assert.equal(out.code, exitCodes.switchStillAttached);
-  assert.equal(restarts(w.log).length, 0);
-  assert.match(out.message, /Switch at the last check: unknown\./);
+  assert.equal(out.code, 0);
+  assert.equal(out.result.forced, true);
+  assert.equal(out.result.waitedMs, 30 * minute);
+  assert.equal(restarts(w.log).length, 1);
+  assert.equal(restarts(w.log)[0][1] - Date.parse("2026-12-25T17:00:00Z"), 30 * minute);
+  assert.match(out.message, /Switch state unknown: probe exit 2: ss failed\./);
+  assert.equal(sends(w.log).length, 1);
+  // a probe that cannot even run, or that answers with something unrecognized, is also unknown
+  const crashed = await runPlannedRestart(world({ state: { helperRounds: [okHelpers] }, deps: { readSwitch: async () => { throw new Error("x"); } } }).deps);
+  assert.match(crashed.message, /Switch state unknown: the probe could not be run\./);
+  const odd = await runPlannedRestart(world({ state: { helperRounds: [okHelpers] }, deps: { readSwitch: async () => "maybe" } }).deps);
+  assert.match(odd.message, /Switch state unknown: unrecognized probe answer\./);
+  assert.equal(odd.code, 0);
+});
+
+test("unknown Switch with turns still running at 30 minutes: restarts and lists them", async () => {
+  const w = world({ state: { runningReads: [busy], helperRounds: [okHelpers] }, deps: { readSwitch: async () => ({ state: "unknown", reason: "probe timed out after 30 s" }) } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.code, 0);
+  assert.match(out.message, /Running turns cut off \(2\)/);
+  assert.match(out.message, /probe timed out after 30 s/);
+});
+
+const GiB = 2 ** 30;
+test("attached at 60 minutes and T3 memory not above 6.5 GiB: no restart, exit 7, the one message names the memory", async () => {
+  for (const bytes of [3 * GiB, 6.5 * GiB]) {
+    const w = world({ state: { runningReads: [busy], switchReads: ["attached"], helperRounds: [okHelpers] }, deps: { readMemory: async () => ({ bytes, source: "monitor sample" }) } });
+    const out = await runPlannedRestart(w.deps);
+    assert.equal(out.code, exitCodes.switchStillAttached, "exactly 6.5 GiB is not above the limit");
+    assert.equal(restarts(w.log).length, 0);
+    assert.equal(sends(w.log).length, 1);
+    assert.match(out.message, new RegExp("NOT restarted: the Switch was still attached after 60 min\\. T3 memory " + (bytes / GiB).toFixed(1) + " GiB \\(limit 6\\.5 GiB\\)"));
+  }
+  const unreadable = world({ state: { runningReads: [[]], switchReads: ["attached"] }, deps: { readMemory: async () => { throw new Error("none"); } } });
+  const out = await runPlannedRestart(unreadable.deps);
+  assert.equal(out.code, exitCodes.switchStillAttached, "memory that cannot be read never forces a restart");
+  assert.match(out.message, /T3 memory unknown/);
+});
+
+test("attached for 60 minutes but T3 memory above 6.5 GiB: restarts anyway and says so", async () => {
+  const w = world({ state: { runningReads: [busy], switchReads: ["attached"], helperRounds: [okHelpers] },
+    deps: { readMemory: async () => ({ bytes: 6.6 * GiB, source: "/proc" }) } });
+  const out = await runPlannedRestart(w.deps);
+  assert.equal(out.code, 0);
+  assert.equal(restarts(w.log).length, 1);
+  assert.equal(restarts(w.log)[0][1] - Date.parse("2026-12-25T17:00:00Z"), 60 * minute);
+  assert.equal(out.result.memoryOverride, true);
+  assert.equal(out.result.forced, true);
+  assert.match(out.message, /still attached after 60 min, but T3 memory 6\.6 GiB is above 6\.5 GiB, so T3 was restarted anyway/);
+  assert.match(out.message, /Switch at restart: attached\./);
+  assert.match(out.message, /Running turns cut off \(2\)/);
+  assert.equal(sends(w.log).length, 1);
+});
+
+test("memory is only read at the 60 minute mark, never earlier", async () => {
+  let reads = 0;
+  const w = world({ state: { runningReads: [[]], switchReads: ["attached", "attached", "detached"], helperRounds: [okHelpers] }, deps: { readMemory: async () => { reads++; return { bytes: 9 * GiB }; } } });
+  assert.equal((await runPlannedRestart(w.deps)).code, 0);
+  assert.equal(reads, 0, "a Switch that lets go early never needs the memory check");
+});
+
+test("running and waiting cut-off threads are listed separately", async () => {
+  const mixed = [{ threadId: "r-1", title: "Runner", projectId: "p", state: "running" }, { threadId: "w-1", title: "Asker", projectId: "p", state: "waiting" },
+    { threadId: "r-2", title: "Other", projectId: "p", state: "running" }];
+  const w = world({ state: { runningReads: [mixed], switchReads: ["detached"], helperRounds: [okHelpers] } });
+  const out = await runPlannedRestart(w.deps);
+  const lines = out.message.split("\n");
+  assert.ok(lines.includes("Running turns cut off (2): r-1 (Runner) [project p]; r-2 (Other) [project p]"));
+  assert.ok(lines.includes("Waiting runs (approval or question cards) cut off (1): w-1 (Asker) [project p]"));
+  const held = await runPlannedRestart(world({ state: { runningReads: [mixed], switchReads: ["attached"] } }).deps);
+  assert.ok(held.message.includes("Running turns, not cut off (2): r-1"));
+  assert.ok(held.message.includes("Waiting runs (approval or question cards), not cut off (1): w-1"));
 });
 
 test("an idle server whose Switch detaches at 50 minutes restarts then, not forced by the clock alone", async () => {
@@ -289,9 +359,9 @@ test("running turns are read read-only: active runs of live threads only", t => 
   thread.run("g", "pg", "Queued", null, null); run.run("r8", "g", "queued", null);
   db.close();
   assert.deepEqual(readRunningTurns(home), [
-    { threadId: "a", title: "Running", projectId: "pa" },
-    { threadId: "b", title: "Starting twice", projectId: "pb" },
-    { threadId: "f", title: "Waiting on approval", projectId: "pf" },
+    { threadId: "a", title: "Running", projectId: "pa", state: "running" },
+    { threadId: "b", title: "Starting twice", projectId: "pb", state: "running" },
+    { threadId: "f", title: "Waiting on approval", projectId: "pf", state: "waiting" },
   ]);
   assert.throws(() => readRunningTurns(join(dir, "missing")));
 });
@@ -299,16 +369,18 @@ import * as import_fs from "node:fs";
 
 test("Switch probe: exit 0 detached, exit 1 attached, anything else unknown", async () => {
   const fake = code => (path, args, options, callback) => { assert.deepEqual(args, []); assert.deepEqual(Object.keys(options.env), ["PATH"]); callback(code === 0 ? null : Object.assign(new Error("x"), { code, killed: code === "timeout" })); };
-  assert.equal(await runSwitchCheck("/p", fake(0)), "detached");
-  assert.equal(await runSwitchCheck("/p", fake(1)), "attached");
-  assert.equal(await runSwitchCheck("/p", fake(2)), "unknown");
-  assert.equal(await runSwitchCheck("/p", fake("ENOENT")), "unknown");
-  assert.equal(await runSwitchCheck("/p", fake("timeout")), "unknown");
+  assert.deepEqual(await runSwitchCheck("/p", fake(0)), { state: "detached" });
+  assert.deepEqual(await runSwitchCheck("/p", fake(1)), { state: "attached" });
+  assert.deepEqual(await runSwitchCheck("/p", fake(2)), { state: "unknown", reason: "probe exit 2" });
+  assert.deepEqual(await runSwitchCheck("/p", fake("ENOENT")), { state: "unknown", reason: "probe could not be run" });
+  assert.deepEqual(await runSwitchCheck("/p", fake("timeout")), { state: "unknown", reason: "probe timed out after 30 s" });
+  // a one-line reason on stderr is carried along, sanitized and bounded
+  assert.deepEqual(await runSwitchCheck("/p", (path, args, options, callback) => callback(Object.assign(new Error("x"), { code: 2 }), "", "ss failed\nsecond line\n")), { state: "unknown", reason: "probe exit 2: ss failed" });
   // only the two probe settings reach the probe; nothing else from the settings object does
   let seen;
   await runSwitchCheck("/p", (path, args, options, callback) => { seen = options.env; callback(null); },
-    { T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver", T3_RESTART_CLI: "x", SECRET: "y", T3_RESTART_SWITCH_CHECK: "z" });
-  assert.deepEqual(seen, { PATH: "/usr/bin:/bin", T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver" });
+    { T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver", T3_RESTART_SWITCH_RUN_DIR_GLOB: "/g/*", T3_RESTART_SWITCH_RUN_RECENT_MINUTES: "20", T3_RESTART_CLI: "x", SECRET: "y", T3_RESTART_SWITCH_CHECK: "z" });
+  assert.deepEqual(seen, { PATH: "/usr/bin:/bin", T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver", T3_RESTART_SWITCH_RUN_DIR_GLOB: "/g/*", T3_RESTART_SWITCH_RUN_RECENT_MINUTES: "20" });
 });
 
 test("descriptor: loopback http only, returns the server version, refuses anything else", async () => {
@@ -392,21 +464,26 @@ function capture() {
   return { out, restore: () => { console.log = log; console.error = error; } };
 }
 
-test("refuses to run without the Switch address (bundled probe) or with a relative probe path, and says only what is missing", async () => {
+test("refuses to run with a relative probe path, and says only what is wrong; the real flow is never reached", async () => {
   const { out, restore } = capture();
   let code;
-  try { code = await main([], { HOME: "/home/x", UNRELATED_SECRET: "must-not-appear" }); } finally { restore(); }
+  const trap = async () => { throw new Error("must not be called"); };
+  try { code = await main([], { HOME: "/home/x", T3_RESTART_SWITCH_CHECK: "relative", UNRELATED_SECRET: "must-not-appear" },
+    { readRunning: trap, readSwitch: trap, restart: trap, send: trap, sleep: trap }); } finally { restore(); }
   assert.equal(code, exitCodes.notConfigured);
   assert.equal(out.stdout.length, 0);
   assert.equal(out.stderr.length, 1);
-  assert.match(out.stderr[0], /T3_RESTART_SWITCH_IP/);
+  assert.match(out.stderr[0], /T3_RESTART_SWITCH_CHECK/);
   assert.doesNotMatch(out.stderr[0], /must-not-appear/);
-  assert.equal(plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_CHECK: "/bin/true" }).missing.length, 0, "a custom probe needs no address");
-  assert.equal(plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_CHECK: "relative" }).missing.length, 1);
-  const bundled = plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver" });
+  assert.equal(plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_CHECK: "/bin/true" }).missing.length, 0);
+  // the bundled probe needs no setting to be accepted: with nothing configured it answers "unknown"
+  const bundled = plannedRestartConfig({ HOME: "/h", T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver",
+    T3_RESTART_SWITCH_RUN_DIR_GLOB: "/tmp/run-*", T3_RESTART_SWITCH_RUN_RECENT_MINUTES: "20", T3_RESTART_CLI: "/x" });
   assert.deepEqual(bundled.missing, []);
   assert.match(bundled.config.switchCheck, /scripts\/switch-attached-probe\.sh$/);
-  assert.deepEqual(bundled.config.switchSettings, { T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver" });
+  assert.deepEqual(bundled.config.switchSettings, { T3_RESTART_SWITCH_IP: "192.0.2.7", T3_RESTART_SWITCH_RUN_PATTERN: "driver",
+    T3_RESTART_SWITCH_RUN_DIR_GLOB: "/tmp/run-*", T3_RESTART_SWITCH_RUN_RECENT_MINUTES: "20" });
+  assert.deepEqual(plannedRestartConfig({ HOME: "/h" }).missing, []);
 });
 
 test("a successful run prints nothing at all; a failed one prints exactly one stderr line", async () => {
@@ -430,7 +507,7 @@ test("--check reads only: never restarts or messages, exit 0 only when idle and 
   const trap = async () => { throw new Error("must not be called"); };
   const okFiles = helperSpecs.map(({ name }) => ({ name, ok: true }));
   const deps = { restart: trap, send: trap, readRunning: async () => busy, readSwitch: async () => "detached",
-    resolveVp: async () => "vp-thread", checkHelperFiles: async () => okFiles };
+    resolveVp: async () => "vp-thread", checkHelperFiles: async () => okFiles, readMemory: async () => ({ bytes: 3 * 2 ** 30, source: "monitor sample" }) };
   let capturing = capture(), code;
   try { code = await main(["--check"], env, deps); } finally { capturing.restore(); }
   assert.equal(code, 1);
@@ -452,7 +529,7 @@ test("--check also verifies VP resolution and the three helper state files, stil
   const trap = async () => { throw new Error("must not be called"); };
   const okFiles = helperSpecs.map(({ name }) => ({ name, ok: true }));
   const idle = { restart: trap, send: trap, readRunning: async () => [], readSwitch: async () => "detached",
-    resolveVp: async () => "vp-thread", checkHelperFiles: async () => okFiles };
+    resolveVp: async () => "vp-thread", checkHelperFiles: async () => okFiles, readMemory: async () => ({ bytes: 3 * 2 ** 30, source: "monitor sample" }) };
   const run = async deps => {
     const capturing = capture();
     try { return { code: await main(["--check"], env, deps), ...capturing.out }; } finally { capturing.restore(); }
@@ -473,12 +550,12 @@ test("--check also verifies VP resolution and the three helper state files, stil
 });
 
 test("a run in waiting (approval or question card) blocks until the deadline and is listed as cut off when forced", async () => {
-  const waiting = [{ threadId: "w-1", title: "Needs approval", projectId: "p-1" }];
+  const waiting = [{ threadId: "w-1", title: "Needs approval", projectId: "p-1", state: "waiting" }];
   const w = world({ state: { runningReads: [waiting], switchReads: ["detached"], helperRounds: [okHelpers] } });
   const out = await runPlannedRestart(w.deps);
   assert.equal(out.result.forced, true);
   assert.equal(out.result.waitedMs, plannedRestartPolicy.maxWaitMs);
-  assert.match(out.message, /Turns cut off \(1\): w-1 \(Needs approval\)/);
+  assert.match(out.message, /Waiting runs \(approval or question cards\) cut off \(1\): w-1 \(Needs approval\)/);
   const clears = world({ state: { runningReads: [waiting, waiting, []], switchReads: ["detached"], helperRounds: [okHelpers] } });
   const idleOut = await runPlannedRestart(clears.deps);
   assert.equal(idleOut.result.forced, false);
@@ -528,5 +605,5 @@ test("unit files: not installed by the repo, timer has no schedule, service cann
 test("only the T3 unit is ever restarted: the unit name is a constant, not configuration", () => {
   const source = readFileSync(new URL("../lib/planned-t3-restart-host.mjs", import.meta.url), "utf8");
   assert.match(source, /export const t3Unit = "t3shepard-t3\.service"/);
-  assert.equal([...source.matchAll(/systemctl\(\[("[a-z-]+")/g)].map(match => match[1]).sort().join(), '"is-active","restart","show"');
+  assert.equal([...new Set([...source.matchAll(/systemctl\(\[("[a-z-]+")/g)].map(match => match[1]))].sort().join(), '"is-active","restart","show"');
 });

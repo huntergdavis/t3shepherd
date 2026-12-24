@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describeThreads, exitCodes, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
 import {
-  checkHelperStateFiles, readDescriptorVersion, readHelperStates, switchProbeKeys, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
+  checkHelperStateFiles, readDescriptorVersion, readT3Memory, readHelperStates, switchProbeKeys, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
   saveRunRecord, sendToThread, t3UnitFailed,
 } from "../lib/planned-t3-restart-host.mjs";
 
@@ -15,7 +15,8 @@ import {
 //                                                 VP resolution and the three helper state files
 // Silent on success. On failure it prints one line to stderr and exits non-zero:
 //   1 restart failed, 2 not configured, 3 health failed, 4 helper did not reconnect,
-//   5 VP message failed, 6 VP thread not resolved, 7 not restarted: Switch still attached after 60 min.
+//   5 VP message failed, 6 VP thread not resolved, 7 not restarted: Switch attached for 60 min and
+//   T3 memory not above 6.5 GiB.
 // It sends exactly one message to the VP thread per run. Settings come from the unit's
 // environment file; only the keys below are read, and the environment is never printed.
 
@@ -24,8 +25,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 export function plannedRestartConfig(env) {
   const home = env.HOME || homedir();
   const config = {
-    // Default: the bundled read-only probe, which needs the Switch address (and optionally a
-    // run-driver pattern) from the environment file. Neither is stored in this public repo.
+    // Default: the bundled read-only probe, which reads the Switch address (and optionally a
+    // run-driver pattern) from the environment file. Neither is stored in this public repo. A missing
+    // address makes the probe answer "unknown", which does not block the restart.
     switchCheck: env.T3_RESTART_SWITCH_CHECK || join(here, "switch-attached-probe.sh"),
     bundledProbe: !env.T3_RESTART_SWITCH_CHECK,
     switchSettings: Object.fromEntries(switchProbeKeys.map(key => [key, env[key] ?? ""])),
@@ -39,8 +41,6 @@ export function plannedRestartConfig(env) {
   };
   const missing = [];
   if (!isAbsolute(config.switchCheck)) missing.push("T3_RESTART_SWITCH_CHECK must be an absolute path");
-  if (config.bundledProbe && !config.switchSettings.T3_RESTART_SWITCH_IP)
-    missing.push("T3_RESTART_SWITCH_IP (the Switch address for the bundled probe)");
   for (const key of ["t3Home", "deskData", "cli", "stateDir"]) if (!isAbsolute(config[key])) missing.push(key + " must be absolute");
   if (config.cliHome && !isAbsolute(config.cliHome)) missing.push("T3_RESTART_CLI_HOME must be absolute");
   return { config, missing };
@@ -59,6 +59,7 @@ export async function main(args, env = process.env, dependencies = {}) {
   const host = {
     readRunning: () => readRunningTurns(config.t3Home),
     readSwitch: () => runSwitchCheck(config.switchCheck, undefined, config.switchSettings),
+    readMemory: () => readT3Memory(config.deskData),
     resolveVp: () => resolveVpThread({ script: config.teamScript, deskData: config.deskData }),
     checkHelperFiles: () => checkHelperStateFiles(config.deskData),
     ...dependencies,
@@ -67,12 +68,15 @@ export async function main(args, env = process.env, dependencies = {}) {
     const turns = await Promise.resolve().then(host.readRunning).then(value => ({ value }), () => ({ value: null }));
     const switchState = await Promise.resolve().then(host.readSwitch).catch(() => "unknown");
     console.log("Running turns: " + (turns.value ? (turns.value.length ? turns.value.length + ": " + describeThreads(turns.value) : "none") : "unknown"));
-    console.log("Switch: " + switchState);
+    console.log("Switch: " + (switchState && typeof switchState === "object"
+      ? switchState.state + (switchState.reason ? " (" + switchState.reason + ")" : "") : switchState));
+    const memory = await Promise.resolve().then(host.readMemory).catch(() => null);
+    console.log("T3 memory: " + (memory ? (memory.bytes / 2 ** 30).toFixed(1) + " GiB (" + memory.source + ")" : "unknown"));
     const vp = await Promise.resolve().then(host.resolveVp).then(thread => Boolean(thread), () => false);
     console.log("VP thread: " + (vp ? "resolved" : "NOT resolved"));
     const files = await Promise.resolve().then(host.checkHelperFiles).catch(() => [{ name: "helper state files", ok: false, reason: "unreadable" }]);
     console.log("Helper state files: " + files.map(({ name, ok, reason }) => name + " " + (ok ? "ok" : "NOT ok (" + reason + ")")).join("; "));
-    return turns.value && !turns.value.length && switchState === "detached" && vp && files.every(file => file.ok) ? 0 : 1;
+    return turns.value && !turns.value.length && (switchState?.state ?? switchState) === "detached" && vp && files.every(file => file.ok) ? 0 : 1;
   }
   const outcome = await runPlannedRestart({
     now: Date.now,
