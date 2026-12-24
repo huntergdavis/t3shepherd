@@ -11,8 +11,8 @@ export default function t3McpChildEnv(pi) {
   const bashTool = createBashTool(process.cwd(), { spawnHook: filterT3McpSpawnContext });
   pi.registerTool({
     ...bashTool,
-    execute(id, params, signal, onUpdate) {
-      return bashTool.execute(id, params, signal, onUpdate);
+    execute(id, params, signal, onUpdate, ctx) {
+      return bashTool.execute(id, params, signal, onUpdate, ctx);
     },
   });
 

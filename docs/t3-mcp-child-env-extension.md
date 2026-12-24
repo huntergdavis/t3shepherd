@@ -6,9 +6,9 @@
 
 | Path | Result | Evidence |
 |---|---|---|
-| Built-in `bash` tool | Filtered | Actual Pi 1.11.0 `createBashTool` execution with `spawnHook`; child and descendant lacked the synthetic name while another variable and a command-local override survived. |
-| Bash reached through `codemode` | Filtered by the same registered tool | Static execution-path proof: Pi codemode calls registered tools through `ctx.executeTool`; this extension replaces the registered `bash` tool. The bash tool itself has actual execution proof. A separate end-to-end model-dispatched codemode run is **OPEN**. |
-| User `!` / `!!` shell | Filtered | Actual Pi 1.11.0 `createLocalBashOperations` execution through the same operations object returned by the documented `user_bash` hook. Interactive key dispatch itself is static inference from Pi's `emitUserBash` path. |
+| Built-in `bash` tool | Filtered | Actual Pi 1.11.0 extension registration and registered-tool execution with `spawnHook`; child and descendant lacked the synthetic name while another variable and a command-local override survived. The wrapper forwards Pi's extension context. |
+| Bash reached through `codemode` | Filtered by the same registered tool | Static execution-path proof: Pi codemode calls registered tools through `ctx.executeTool`; this extension replaces the registered `bash` tool. The registered bash tool has actual execution proof. A separate end-to-end model-dispatched codemode run is **OPEN**. |
+| User `!` / `!!` shell | Filtered | Actual Pi 1.11.0 extension registration, `emitUserBash`, and returned operations execution. Pi's real bash executor omits `options.env`; the wrapper therefore copies the stock parent shell environment before deleting only the target. Interactive key dispatch itself is static inference. |
 | Repository-owned project extensions | N/A | Inventory found only `extensions/openrouter-free-coordinator.js`. Its `DatabaseSync.exec` calls execute SQLite statements, not child processes or shells; it has no `node:child_process`, `pi.exec`, spawn, or executable launch site. |
 | Other extensions using direct `node:child_process` or `pi.exec` | **OPEN / not protected** | Pi 1.11.0 exposes no process-wide extension spawn hook. A disposable isolated extension-like child-process fixture proves that such a child still inherits the synthetic sentinel. No global monkey patch is used. |
 
@@ -31,4 +31,4 @@ Rollback is removal of those two copied files followed by the next Pi start. No 
 
 ## Focused verification
 
-Tests launch the Pi shell backend only after constructing a minimal clean environment with a private unique directory under `/home/hunter/workspace/t3shepherd-scratch/`, synthetic absolute `HOME`, `TMPDIR`, and `PI_CODING_AGENT_DIR`, and a made-up sentinel. They assert booleans and selected non-secret fixture values rather than dumping environments or headers. A stock Pi MCP client authenticates only to a loopback fake server with the made-up bearer, proving the parent remains usable for T3-style MCP authentication.
+Portable tests use `mkdtemp(join(tmpdir(), ...))` and retain meaningful helper and unsupported-boundary coverage without Pi installed. Pi integration tests are opt-in with an absolute `PI_1_11_DIST` path; otherwise only those tests skip. The integration child is launched with a minimal clean environment, synthetic absolute `HOME`, `TMPDIR`, and `PI_CODING_AGENT_DIR`, and a made-up sentinel. Tests assert booleans and selected non-secret fixture values rather than dumping environments or headers. A stock Pi MCP client performs an authenticated `tools/call` only against a loopback fake server, proving the parent remains usable for T3-style MCP authentication.
