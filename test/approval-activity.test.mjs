@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { setImmediate as settle } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { approvalDigest, initialSnapshotTimeoutMs, createApprovalActivityPoller, formatApprovalActivity, matchesApprovalHandoff, reconcileApprovalHandoff, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
+import { approvalActivityId, approvalDigest, deliverApprovalActivity, initialSnapshotTimeoutMs, createApprovalActivityPoller, formatApprovalActivity, matchesApprovalHandoff, reconcileApprovalHandoff, resolveApprovalHandoff } from "../lib/approval-activity.mjs";
 import { startApprovalShellWatcher } from "../lib/approval-shell-watcher.mjs";
 import { t3SocketRequests } from "../lib/t3-socket.mjs";
 
@@ -105,6 +105,34 @@ test("Approvals checker delivers each eligible pending card to the exact lane an
     ["workers", "worker", "second", "dispatch-recorded", 4],
     ["coord", "coordinator", "request", "dispatch-recorded", 4],
   ]);
+});
+
+test("manual delivery uses the deterministic activity id and differs across cards and requests", async t => {
+  const { options, sends } = fixture(t);
+  const deliver = (threadId, requestId, reviewedCard) => deliverApprovalActivity({
+    expectedEnvironmentId: environmentId, projectId: threads.find(x => x.id === threadId).projectId,
+    threadId, requestId, approverThreadId, reviewedCard }, options);
+  const digest = (threadId, requestId) => {
+    const thread = threads.find(x => x.id === threadId);
+    return approvalDigest(matchApproval(projection(thread, [requestId]),
+      { environmentId, projectId: thread.projectId, threadId, requestId }));
+  };
+  const workerRequest = digest("worker", "request"), workerSecond = digest("worker", "second");
+  const coordinatorRequest = digest("coordinator", "request");
+  await deliver("worker", "request", workerRequest);
+  await deliver("worker", "request", workerRequest);
+  const [first, repeat] = sends;
+  assert.equal(first.commandId, first.messageId);
+  assert.equal(first.commandId, repeat.commandId);
+  assert.equal(first.messageId, repeat.messageId);
+  assert.equal(first.commandId, approvalActivityId({ expectedEnvironmentId: environmentId, projectId: "workers",
+    threadId: "worker", requestId: "request", approverThreadId, reviewedCard: workerRequest }));
+  await deliver("worker", "second", workerSecond);
+  await deliver("coordinator", "request", coordinatorRequest);
+  assert.equal(new Set(sends.map(message => message.commandId)).size, 3, "different requests and cards differ");
+  assert.ok(sends.every(message => message.commandId === message.messageId));
+  assert.notEqual(first.commandId, approvalActivityId({ expectedEnvironmentId: environmentId, projectId: "workers",
+    threadId: "worker", requestId: "request", approverThreadId, reviewedCard: workerSecond }), "a changed card differs");
 });
 
 function watcherSocketFixture(t, ticketResponse = () => Response.json({ ticket: "private-fixture-ticket" }),
