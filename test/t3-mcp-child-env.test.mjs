@@ -8,7 +8,6 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import {
-  createFilteredUserBashOperations,
   filterT3McpSpawnContext,
   omitT3McpBearer,
 } from "../lib/t3-mcp-child-env.mjs";
@@ -16,6 +15,7 @@ import {
 const exec = promisify(execFile);
 const sentinel = "made-up-t3-bearer-sentinel-574";
 const worker = resolve("test/fixtures/t3-mcp-child-env-worker.mjs");
+const fallbackWorker = resolve("test/fixtures/t3-mcp-child-env-fallback-worker.mjs");
 const piRoot = process.env.PI_1_11_DIST;
 const integration = typeof piRoot === "string" && piRoot.startsWith("/");
 const piPackage = integration ? join(piRoot, "index.js") : undefined;
@@ -60,29 +60,23 @@ test("filter removes exactly the T3 bearer from a copied environment", () => {
     { command: "x", cwd: "/fixture", env: filtered });
 });
 
-test("user_bash fallback preserves stock parent variables when options.env is absent", async () => {
-  const priorToken = process.env.T3_MCP_BEARER_TOKEN;
-  const priorKeep = process.env.T3_MCP_FILTER_FIXTURE_KEEP;
-  process.env.T3_MCP_BEARER_TOKEN = sentinel;
-  process.env.T3_MCP_FILTER_FIXTURE_KEEP = "kept";
-  let observed;
-  const operations = createFilteredUserBashOperations({
-    async exec(command, cwd, options) {
-      observed = { command, cwd, options };
-      return { exitCode: 0 };
+test("user_bash fallback preserves stock parent variables when options.env is absent", async t => {
+  const f = await fixture(t);
+  const { stdout, stderr } = await exec(process.execPath, [fallbackWorker], {
+    cwd: f.root,
+    env: {
+      HOME: f.home,
+      TMPDIR: f.temp,
+      PATH: "/usr/bin:/bin",
+      PI_CODING_AGENT_DIR: f.agent,
+      T3_MCP_BEARER_TOKEN: sentinel,
+      T3_MCP_FILTER_FIXTURE_KEEP: "kept",
+      NODE_NO_WARNINGS: "1",
     },
+    timeout: 10_000,
   });
-  try {
-    await operations.exec("command", "/cwd", { onData() {}, signal: undefined });
-    assert.equal(observed.options.env.T3_MCP_BEARER_TOKEN, undefined);
-    assert.equal(observed.options.env.T3_MCP_FILTER_FIXTURE_KEEP, "kept");
-    assert.equal(typeof observed.options.onData, "function");
-  } finally {
-    if (priorToken === undefined) delete process.env.T3_MCP_BEARER_TOKEN;
-    else process.env.T3_MCP_BEARER_TOKEN = priorToken;
-    if (priorKeep === undefined) delete process.env.T3_MCP_FILTER_FIXTURE_KEEP;
-    else process.env.T3_MCP_FILTER_FIXTURE_KEEP = priorKeep;
-  }
+  assert.equal(stderr, "");
+  assert.deepEqual(JSON.parse(stdout), { passed: true });
 });
 
 test("isolated Pi extension registers filtered bash and user_bash handlers", { skip: !integration }, async t => {
@@ -112,7 +106,7 @@ test("stock Pi performs authenticated loopback MCP tools/call", { skip: !integra
   const f = await fixture(t);
   let toolsCall = 0;
   const server = createServer(async (req, res) => {
-    assert.equal(req.headers.authorization, `Bearer ${sentinel}`);
+    assert.equal(req.headers.authorization === `Bearer ${sentinel}`, true);
     if (req.method === "DELETE") return void res.writeHead(204).end();
     if (req.method === "GET") return void res.writeHead(405).end();
     let body = "";
