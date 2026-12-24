@@ -34,13 +34,22 @@ never scans or rewrites the retained history.
 
 At monitor startup, and then at most once per 24 hours, serialized compaction
 removes lines older than 14 days and then oldest lines until the journal is at
-most 8 MiB. Compaction atomically replaces the file. Only `ENOENT` means no
-prior journal: any other read error, or a directory/write/rename failure,
-preserves the existing file, emits one sanitized diagnostic, and disables this
-optional monitor without rejecting Desk startup. Replay consumes sample and
-delivery lines together; an incomplete final line is ignored and removed by
-startup compaction. A send still in flight when the process exits has no result
-line and is eligible to retry after restart.
+most 8 MiB. Compaction atomically replaces the file. A malformed completed line
+or a read error moves the original inode, without reading or replacing its
+bytes, to the fixed private `t3-memory-history.ndjson.quarantine` path. The move
+uses a non-clobbering hard link followed by unlink, so an existing quarantine is
+never replaced. After a successful move the monitor creates a fresh journal,
+continues, and emits one sanitized recovery line. Restart reads the fresh
+journal and does not repeat recovery. A malformed unterminated final line is
+treated as a torn append instead: preceding good rows survive startup
+compaction and no quarantine is created.
+
+Only `ENOENT` means no prior journal. If quarantine is unsafe or fails, or if
+directory/fresh-journal compaction fails, the preserved original or quarantine
+is left in place, one sanitized disabled line is emitted, and this optional
+monitor disables without rejecting Desk startup. Replay consumes sample and
+delivery lines together. A send still in flight when the process exits has no
+result line and is eligible to retry after restart.
 
 ## Emergency rule
 

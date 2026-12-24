@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createT3MemoryMonitor, systemMainPid, t3MemoryPolicy } from "../lib/t3-memory-monitor.mjs";
@@ -232,28 +232,77 @@ test("#576 compacted orphan delivery result still replays the successful latch",
   assert.equal(sends, 0);
 });
 
-test("#576 unreadable or uncompacted private state disables safely without replacing history", async t => {
-  for (const failure of ["mkdir", "read", "write", "rename"]) {
-    const f = fixture(t, "startup-" + failure), original = "preserve-this-history\n";
-    const path = join(f.directory, "t3-memory-history.ndjson");
+test("#576 corrupt completed rows quarantine once, preserve bytes, and restart cleanly", async t => {
+  const f = fixture(t, "corrupt-recovery"), path = join(f.directory, "t3-memory-history.ndjson");
+  const original = '{"type":"sample","at":"2027-01-15T08:00:00.000Z"}\nnot-json\n';
+  writeFileSync(path, original);
+  const logs = [];
+  const options = { env: f.env, now: () => 1_800_000_000_000,
+    ...processFixture({ memory: () => ({ rssBytes: 1, swapBytes: 0 }) }),
+    send: async () => true, log: line => logs.push(line) };
+  let monitor = await createT3MemoryMonitor(options);
+  assert.equal(monitor.configured, true);
+  assert.equal(readFileSync(monitor.quarantinePath, "utf8"), original);
+  assert.equal(readFileSync(path, "utf8"), "");
+  assert.deepEqual(logs, ["T3 memory monitor: private state quarantined; monitoring restarted."]);
+  await monitor.sample();
+  await monitor.idle();
+  const backup = readFileSync(monitor.quarantinePath, "utf8");
+
+  monitor = await createT3MemoryMonitor(options);
+  assert.equal(monitor.configured, true);
+  assert.equal(readFileSync(monitor.quarantinePath, "utf8"), backup, "restart never replaces the backup");
+  assert.equal(logs.length, 1, "recovery is logged only once");
+});
+
+test("#576 torn final append keeps good rows without quarantine", async t => {
+  const f = fixture(t, "torn-tail"), path = join(f.directory, "t3-memory-history.ndjson");
+  const good = { type: "sample", at: "2027-01-15T08:00:00.000Z", pid: 123,
+    rssBytes: 1, swapBytes: 0, uptimeSeconds: 1, directChildren: 0 };
+  writeFileSync(path, JSON.stringify(good) + "\n" + '{"type":"delivery"');
+  const logs = [];
+  const monitor = await createT3MemoryMonitor({ env: f.env, now: () => Date.parse(good.at),
+    ...processFixture({ memory: () => ({ rssBytes: 1, swapBytes: 0 }) }),
+    send: async () => true, log: line => logs.push(line) });
+  assert.equal(monitor.configured, true);
+  assert.deepEqual(journal(path), [good]);
+  assert.deepEqual(logs, []);
+  assert.throws(() => readFileSync(monitor.quarantinePath, "utf8"), error => error.code === "ENOENT");
+});
+
+test("#576 unreadable journal recovers, while unsafe quarantine or initialization disables", async t => {
+  const denied = Object.assign(new Error("synthetic private-state failure"), { code: "EACCES" });
+  for (const failure of ["none", "existing-backup", "link", "unlink", "write", "rename"]) {
+    const f = fixture(t, "recovery-" + failure), original = "private-original-bytes\n";
+    const path = join(f.directory, "t3-memory-history.ndjson"), backup = path + ".quarantine";
     writeFileSync(path, original);
-    const logs = [], calls = { write: 0, rename: 0 };
-    const denied = Object.assign(new Error("synthetic private-state failure"), { code: "EACCES" });
+    if (failure === "existing-backup") writeFileSync(backup, "older-backup\n");
+    const logs = [];
     const storage = {
-      mkdir: failure === "mkdir" ? async () => { throw denied; } : mkdir,
-      readFile: failure === "read" ? async () => { throw denied; } : readFile,
+      mkdir,
+      readFile: async () => { throw denied; },
       appendFile,
-      writeFile: async (...args) => { calls.write++; if (failure === "write") throw denied; return writeFile(...args); },
-      rename: failure === "rename" ? async () => { calls.rename++; throw denied; } : rename,
+      link: failure === "link" ? async () => { throw denied; } : link,
+      unlink: failure === "unlink" ? async () => { throw denied; } : unlink,
+      writeFile: failure === "write" ? async () => { throw denied; } : writeFile,
+      rename: failure === "rename" ? async () => { throw denied; } : rename,
     };
     const monitor = await createT3MemoryMonitor({ env: f.env, storage,
       ...processFixture({ memory: () => ({ rssBytes: 1, swapBytes: 0 }) }),
-      send: async () => { throw new Error("must not send"); }, log: line => logs.push(line) });
-    assert.equal(monitor.configured, false);
-    assert.equal(await monitor.sample(), false);
-    assert.deepEqual(logs, ["T3 memory monitor: private state unavailable; monitoring disabled."]);
-    assert.equal(readFileSync(path, "utf8"), original, failure + " preserves the original history");
-    if (failure === "read") assert.equal(calls.write, 0, "a non-ENOENT read failure never compacts");
+      send: async () => true, log: line => logs.push(line) });
+    if (failure === "none") {
+      assert.equal(monitor.configured, true);
+      assert.equal(readFileSync(backup, "utf8"), original);
+      assert.equal(readFileSync(path, "utf8"), "");
+      assert.deepEqual(logs, ["T3 memory monitor: private state quarantined; monitoring restarted."]);
+    } else {
+      assert.equal(monitor.configured, false);
+      assert.equal(await monitor.sample(), false);
+      assert.deepEqual(logs, ["T3 memory monitor: private state unavailable; monitoring disabled."]);
+      const preserved = failure === "existing-backup" || failure === "link" ? path : backup;
+      assert.equal(readFileSync(preserved, "utf8"), failure === "existing-backup" ? original : original);
+      if (failure === "existing-backup") assert.equal(readFileSync(backup, "utf8"), "older-backup\n");
+    }
   }
 });
 
