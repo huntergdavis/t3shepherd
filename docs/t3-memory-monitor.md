@@ -34,7 +34,10 @@ never scans or rewrites the retained history.
 
 At monitor startup, and then at most once per 24 hours, serialized compaction
 removes lines older than 14 days and then oldest lines until the journal is at
-most 8 MiB. Compaction atomically replaces the file. Replay consumes sample and
+most 8 MiB. Compaction atomically replaces the file. Only `ENOENT` means no
+prior journal: any other read error, or a directory/write/rename failure,
+preserves the existing file, emits one sanitized diagnostic, and disables this
+optional monitor without rejecting Desk startup. Replay consumes sample and
 delivery lines together; an incomplete final line is ignored and removed by
 startup compaction. A send still in flight when the process exits has no result
 line and is eligible to retry after restart.
@@ -58,8 +61,10 @@ below 6 GiB or the PID changes.
 Delivery is asynchronous and single-flight, so the sender's 180-second timeout
 does not block minute samples. Failed delivery appends a failed result and is
 retried on a later eligible sample. A successful result is latched and replayed
-across monitor restart. If a slow result arrives after a below-6-GiB sample or
-PID turnover, it belongs to the old cycle and cannot latch the new one.
+across monitor restart. The in-memory latch rechecks PID and re-arm generation
+after the result append completes; journal ordering gives replay the same
+outcome. If a slow result arrives after a below-6-GiB sample or PID turnover,
+it belongs to the old cycle and cannot latch the new one.
 
 Delivery reuses the provider alarm's already-authorized
 `PROVIDER_PACING_ALARM_THREAD`, `PROVIDER_PACING_T3_CLI`, and optional

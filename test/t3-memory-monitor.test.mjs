@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -230,6 +230,62 @@ test("#576 compacted orphan delivery result still replays the successful latch",
   assert.equal(await monitor.sample(), true);
   await monitor.idle();
   assert.equal(sends, 0);
+});
+
+test("#576 unreadable or uncompacted private state disables safely without replacing history", async t => {
+  for (const failure of ["mkdir", "read", "write", "rename"]) {
+    const f = fixture(t, "startup-" + failure), original = "preserve-this-history\n";
+    const path = join(f.directory, "t3-memory-history.ndjson");
+    writeFileSync(path, original);
+    const logs = [], calls = { write: 0, rename: 0 };
+    const denied = Object.assign(new Error("synthetic private-state failure"), { code: "EACCES" });
+    const storage = {
+      mkdir: failure === "mkdir" ? async () => { throw denied; } : mkdir,
+      readFile: failure === "read" ? async () => { throw denied; } : readFile,
+      appendFile,
+      writeFile: async (...args) => { calls.write++; if (failure === "write") throw denied; return writeFile(...args); },
+      rename: failure === "rename" ? async () => { calls.rename++; throw denied; } : rename,
+    };
+    const monitor = await createT3MemoryMonitor({ env: f.env, storage,
+      ...processFixture({ memory: () => ({ rssBytes: 1, swapBytes: 0 }) }),
+      send: async () => { throw new Error("must not send"); }, log: line => logs.push(line) });
+    assert.equal(monitor.configured, false);
+    assert.equal(await monitor.sample(), false);
+    assert.deepEqual(logs, ["T3 memory monitor: private state unavailable; monitoring disabled."]);
+    assert.equal(readFileSync(path, "utf8"), original, failure + " preserves the original history");
+    if (failure === "read") assert.equal(calls.write, 0, "a non-ENOENT read failure never compacts");
+  }
+});
+
+test("#576 delayed delivery append rechecks re-arm and replay matches runtime", async t => {
+  const f = fixture(t, "delayed-result"), release = Promise.withResolvers();
+  let now = 1_800_000_000_000, memory = { rssBytes: 7.1 * GiB, swapBytes: 0 }, sends = 0;
+  const storage = {
+    mkdir, readFile, rename, writeFile,
+    appendFile: async (path, data, options) => {
+      if (JSON.parse(data).type === "delivery") await release.promise;
+      return appendFile(path, data, options);
+    },
+  };
+  const options = { env: f.env, now: () => now, storage,
+    ...processFixture({ memory: () => memory }), send: async () => { sends++; return true; }, log() {} };
+  let monitor = await createT3MemoryMonitor(options);
+  for (let i = 0; i < 3; i++) { assert.equal(await monitor.sample(), true); now += 60_000; }
+  memory = { rssBytes: 5.9 * GiB, swapBytes: 0 };
+  const lowSample = monitor.sample();
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  assert.equal(await lowSample, true);
+  await monitor.idle();
+
+  monitor = await createT3MemoryMonitor(options);
+  memory = { rssBytes: 7.1 * GiB, swapBytes: 0 };
+  now += 60_000;
+  for (let i = 0; i < 3; i++) { assert.equal(await monitor.sample(), true); await monitor.idle(); now += 60_000; }
+  assert.equal(sends, 2, "runtime and replay both leave the new cycle unlatched");
+  const results = journal(monitor.historyPath).filter(line => line.type === "delivery");
+  assert.deepEqual(results.map(line => line.latched), [true, true],
+    "journal ordering lets the intervening low sample clear the earlier provisional latch");
 });
 
 test("#576 MainPID wrapper preserves only narrow user-bus locators", async () => {
