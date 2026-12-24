@@ -91,3 +91,5 @@ The MainPID helper gives `systemctl --user` only `PATH`, `LC_ALL`, an absolute
 `DBUS_SESSION_BUS_ADDRESS`), never the rest of the parent environment. The
 monitor only alerts; it never restarts T3 or changes heap, unit, core, or
 restart policy.
+
+A planned quiet-hour restart is prepared, not armed, in [planned-t3-restart.md](planned-t3-restart.md) (#594).
