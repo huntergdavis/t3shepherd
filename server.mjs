@@ -193,6 +193,9 @@ function filesystemStats(dir) {
     return { total: fs.blocks * fs.bsize, free: fs.bavail * fs.bsize, sampledAt: Date.now() };
   } catch { return null; }
 }
+// Role assignments are ordered by arrival: a slow shell read must not let an older request overwrite a newer committed choice.
+let roleRequestSerial = 0;
+const roleCommitted = new Map();
 let observationSerial = 0, latestObservation = 0, observedEnvironment = null, environmentRevision = 0;
 function observeEnvironment(serial, id) {
   // A late conflicting observation cannot select the current environment, but
@@ -871,6 +874,8 @@ async function api(req, res, route) {
       )
     )
       fail(400, "Choose a role and a thread.");
+    const roleSerial = ++roleRequestSerial;
+    const roleKey = JSON.stringify([input.expectedEnvironmentId, project, role.toLowerCase()]);
     const environment = await descriptor(true);
     if (environment.environmentId !== input.expectedEnvironmentId)
       fail(409, "T3 environment changed before role assignment. Retry.");
@@ -895,6 +900,8 @@ async function api(req, res, route) {
         db.exec("COMMIT");
         return json(res, { saved: false });
       }
+      if (roleCommitted.get(roleKey) > roleSerial)
+        fail(409, "A newer role assignment replaced this one.");
       const occupied = db
         .prepare(
           "SELECT project,role FROM bindings WHERE environment_id=? AND thread=? AND until IS NULL",
@@ -929,6 +936,7 @@ async function api(req, res, route) {
         Number(registerApprovals),
       );
       db.exec("COMMIT");
+      roleCommitted.set(roleKey, roleSerial);
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;

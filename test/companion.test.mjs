@@ -111,14 +111,15 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
   let switchDuringShell = false, foreignTicket = false;
   let projectArchived = false, duplicateProject = false, duplicateThread = false, wrongDetailId = false;
   let descriptorGate = null, shellReads = 0;
-  let delayedRoleLookup = null, approvalGate = null, activityFixture = false;
+  let delayedRoleLookup = null, approvalGate = null, activityFixture = false, homeFixture = false;
+  const threadGates = new Map();
   const createdAt = "2026-11-21T12:00:00.000Z";
   const request = { id: "r1", kind: "command", nodeId: "n1", status: "pending", createdAt,
     responseCapability: { type: "live", providerSessionId: "owner-fixture-session" } };
   const card = { id: "approval-1", threadId: "original", requestId: request.id, requestKind: request.kind,
     nodeId: request.nodeId, type: "approval_request", status: "waiting", updatedAt: createdAt, title: "Fixture command" };
   const ownerFrames = [];
-  const ownerProjection = (id) => ({ thread: { id, projectId: activityFixture && ["approver", "vp"].includes(id) ? "home" : "p" }, runtimeRequests: [request], turnItems: [card] });
+  const ownerProjection = (id) => ({ thread: { id, projectId: (activityFixture && ["approver", "vp"].includes(id)) || id === "h1" ? "home" : "p" }, runtimeRequests: [request], turnItems: [card] });
   const playRequests = [];
   const upstream = http.createServer((req, res) => {
     if (req.url === "/fixture-play?keep=1") {
@@ -167,10 +168,11 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
                 canonicalKey: "github.com/test/pilot",
               },
             },
-            ...(activityFixture ? [{ id: "home", title: "Home" }] : []),
+            ...(activityFixture || homeFixture ? [{ id: "home", title: "Home" }] : []),
             ...(duplicateProject ? [{ id: "p", title: "Archived duplicate", archivedAt: "2026-01-01T00:00:00Z" }] : []),
           ],
-          threads: [...["original", "replacement", "rival", "late"].map((id) => ({ id, projectId: "p", providerInstanceId: "shared" })),
+          threads: [...["original", "replacement", "rival", "late", "t1", "t2", "t3"].map((id) => ({ id, projectId: "p", providerInstanceId: "shared" })),
+            ...(homeFixture ? [{ id: "h1", projectId: "home", providerInstanceId: "shared" }] : []),
             ...(activityFixture ? ["approver", "vp"].map(id => ({ id, projectId: "home", providerInstanceId: "shared" })) : []),
             ...(duplicateThread ? [{ id: "late", projectId: "other", providerInstanceId: "shared", archivedAt: "2026-01-01T00:00:00Z" }] : [])],
         });
@@ -183,7 +185,12 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     if (req.url.startsWith("/api/orchestration/threads/")) {
       const requested = decodeURIComponent(req.url.split("/").at(-1));
       const reply = () => res.end(JSON.stringify({ projection: ownerProjection(wrongDetailId ? "different" : requested) }));
-      if (req.url.endsWith("/late") && delayedRoleLookup) {
+      const gate = threadGates.get(requested);
+      if (gate) {
+        threadGates.delete(requested);
+        gate.started.resolve();
+        gate.release.promise.then(reply);
+      } else if (req.url.endsWith("/late") && delayedRoleLookup) {
         delayedRoleLookup.started.resolve();
         delayedRoleLookup.release.promise.then(reply);
       } else if (approvalGate?.stage === "projection") {
@@ -431,6 +438,61 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
     assert.deepEqual(await (await delayed).json(), { saved: false });
     const afterRace = await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json();
     assert.deepEqual(afterRace.roles.find((r) => r.role.toLowerCase() === "researcher"), { role: "researcher", project: "p", thread: "rival" });
+    // #582: overlapping assignments resolve to the latest request even when their shell reads finish in reverse order.
+    const hold = (thread) => { const gate = { started: Promise.withResolvers(), release: Promise.withResolvers() }; threadGates.set(thread, gate); return gate; };
+    const bindIn = (project, role, thread) => fetch(origin + "/desk/api/role", { method: "POST",
+      headers: { cookie: "paired", "content-type": "application/json", origin },
+      body: JSON.stringify({ role, thread, project, expectedEnvironmentId: envId }) });
+    const boundTo = async (project, role) => (await (await fetch(origin + "/desk/api/status", { headers: { cookie: "paired" } })).json())
+      .roles.filter((entry) => entry.project === project && entry.role.toLowerCase() === role.toLowerCase()).map((entry) => entry.thread);
+    homeFixture = true;
+    {
+      const first = hold("t1"), second = hold("t2");
+      const older = bindIn("p", "Tester", "t1");
+      await first.started.promise;
+      const newer = bindIn("p", "Tester", "t2");
+      await second.started.promise;
+      second.release.resolve();
+      assert.equal((await newer).status, 200);
+      first.release.resolve();
+      assert.equal((await older).status, 409, "the older response finishing last is rejected");
+      assert.deepEqual(await boundTo("p", "Tester"), ["t2"], "reversed completion keeps the latest choice");
+      // Different project, same role name, overlapping and reversed: each project keeps its own latest choice.
+      const pOld = hold("t1"), hOnly = hold("h1");
+      const pFirst = bindIn("p", "Scout", "t1");
+      await pOld.started.promise;
+      const homeBind = bindIn("home", "Scout", "h1");
+      await hOnly.started.promise;
+      const pNewer = hold("t3");
+      const pSecond = bindIn("p", "Scout", "t3");
+      await pNewer.started.promise;
+      hOnly.release.resolve(); pNewer.release.resolve();
+      assert.equal((await homeBind).status, 200);
+      assert.equal((await pSecond).status, 200);
+      pOld.release.resolve();
+      assert.equal((await pFirst).status, 409);
+      assert.deepEqual([await boundTo("p", "Scout"), await boundTo("home", "Scout")], [["t3"], ["h1"]], "projects stay independent");
+      // The same thread repeated while its first read is still pending commits once and stays bound.
+      const again = hold("t2");
+      const repeatFirst = bindIn("p", "Tester", "t2");
+      await again.started.promise;
+      assert.equal((await bindIn("p", "Tester", "t2")).status, 200);
+      again.release.resolve();
+      assert.equal((await repeatFirst).status, 409);
+      assert.deepEqual(await boundTo("p", "Tester"), ["t2"]);
+      // A failed newer choice leaves the older one standing and the user can retry.
+      const slow = hold("t1");
+      const stale = bindIn("p", "Tester", "t1");
+      await slow.started.promise;
+      assert.equal((await bindIn("p", "Tester", "missing-thread")).status, 400);
+      slow.release.resolve();
+      assert.equal((await stale).status, 200);
+      assert.equal((await bindIn("p", "Tester", "t3")).status, 409, "t3 already fills Scout");
+      assert.equal((await bindIn("p", "Tester", "t2")).status, 200, "retry after the error succeeds");
+      assert.deepEqual(await boundTo("p", "Tester"), ["t2"]);
+    }
+    homeFixture = false;
+    { const cleanup = new DatabaseSync(path.join(dir, "roles.db")); cleanup.exec("DELETE FROM bindings WHERE role IN ('Tester','Scout')"); cleanup.close(); }
     delayedRoleLookup = { started: Promise.withResolvers(), release: Promise.withResolvers() };
     const archivedRace = bind("Writer", "late", origin, true);
     await delayedRoleLookup.started.promise;
