@@ -2289,6 +2289,11 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
     problem.setAttribute("role", "alert");
     const done = tag("p", "", "meta");
     const environmentId = state.env.environmentId;
+    const decisionButtons = [];
+    // A browser-side abort says nothing about what the server did. Keep the
+    // decision disabled until Questions refresh shows the request's real state.
+    const unconfirmed = (error) => error?.name === "TimeoutError" || error?.name === "AbortError";
+    const blockDecisions = () => { for (const b of decisionButtons) { b.dataset.actionBlocked = "true"; b.disabled = true; } };
     const decide = (decision, label) =>
       action(label, async () => {
         problem.textContent = "";
@@ -2299,6 +2304,8 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
           const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(q.approvalSnapshot));
           if (!canRespond() || epoch !== nextBoundaryRead) return;
           const reviewedCard = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+          // A large T3 can take minutes; the desk waits for the server rather than abandoning a decision.
+          done.textContent = "Still working… waiting for T3 to confirm (up to 4 minutes). Do not press again.";
           const result = await api("/desk/api/approval", {
             threadId: q.thread.id,
             requestId: q.id,
@@ -2307,6 +2314,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
             reviewedCard,
             decision,
           });
+          done.textContent = "";
           if (!canRespond() || epoch !== nextBoundaryRead) return;
           if (confirmationSequence(result) === null) {
             // The server writes `failed` for this shape; if it ever answers 2xx
@@ -2322,7 +2330,11 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
             " just now · audit " +
             result.auditId;
         } catch (error) {
-          if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
+          done.textContent = "";
+          if (unconfirmed(error)) {
+            blockDecisions();
+            problem.textContent = "The desk stopped waiting before T3 confirmed this decision, and it may still be delivered. Do not retry; check the request in T3.";
+          } else if (canRespond() && epoch === nextBoundaryRead) problem.textContent = error.message;
         }
       });
     const controls = q.decisions.map((decision) => {
@@ -2330,6 +2342,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
       const label = option?.label || (decision === "accept" ? "Approve this request" : "Deny this request");
       const button = decide(decision, label);
       button.dataset.nativeResponse = "true";
+      decisionButtons.push(button);
       return option?.warning ? row(button, tag("small", option.warning)) : button;
     });
     const activityStatus = tag("p", "", "meta");
@@ -2343,6 +2356,7 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
         const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(q.approvalSnapshot));
         if (!current()) return;
         const reviewedCard = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+        activityStatus.textContent = "Still working… waiting for T3 to confirm (up to 4 minutes).";
         const result = await api("/desk/api/approval/activity", {
           expectedEnvironmentId: environmentId, projectId: q.thread.projectId, threadId: q.thread.id,
           requestId: q.id, approverThreadId: recipient, reviewedCard,
@@ -2351,7 +2365,11 @@ function nativeQuestionCard(q, c, onAnswered, canRespond = () => true) {
           ? "Delivery is unconfirmed. Check the Approvals thread."
           : "T3 recorded the handoff. Provider delivery is unverified.";
       } catch (error) {
-        if (current()) activityStatus.textContent = error.message;
+        if (unconfirmed(error)) {
+          sendActivity.dataset.actionBlocked = "true";
+          sendActivity.disabled = true;
+          activityStatus.textContent = "Delivery is unconfirmed and may still arrive. Check the Approvals thread before retrying.";
+        } else if (current()) activityStatus.textContent = error.message;
       }
     });
     sendActivity.dataset.approvalActivity = "true";

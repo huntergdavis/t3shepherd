@@ -7422,3 +7422,38 @@ test("Gemini orders quota, credits, key state and unheaded CLI usage while keepi
   await view.tick(60_000);
   assert.equal(reads, 6);
 });
+
+// ---- Full-shell approval waits (#578) ----
+
+test("an approval shows Still working while T3 is slow and the late success lands once", async (t) => {
+  let release;
+  const view = await mountApproval(t, {
+    respond: (body) => new Promise((resolve) => {
+      release = () => resolve(Response.json({ outcome: "accepted", auditId: 41, decision: body.decision, sequence: 12 }));
+    }),
+  });
+  const pressed = findControl(view.card, "Approve this request").onclick();
+  await settle();
+  assert.match(view.text(view.card), /Still working… waiting for T3/);
+  assert.equal(approvalPosts(view).length, 1);
+  release();
+  await pressed;
+  assert.doesNotMatch(view.text(view.card), /Still working/);
+  assert.match(view.text(view.card), /Approved just now · audit 41/);
+  assert.equal(approvalPosts(view).length, 1);
+});
+
+test("a browser timeout blocks a repeat decision and never claims approval", async (t) => {
+  const view = await mountApproval(t, {
+    respond: () => { throw new DOMException("The operation timed out.", "TimeoutError"); },
+  });
+  await findControl(view.card, "Approve this request").onclick();
+  assert.match(view.text(view.card), /Do not retry; check the request in T3/);
+  assert.doesNotMatch(view.text(view.card), /Still working|Approved just now/);
+  for (const label of ["Approve this request", "Deny this request"]) {
+    const button = findControl(view.card, label);
+    assert.equal(button.disabled, true, label);
+    assert.equal(button.dataset.actionBlocked, "true", label);
+  }
+  assert.equal(approvalPosts(view).length, 1);
+});
