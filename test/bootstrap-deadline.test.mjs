@@ -4,9 +4,10 @@ import {
   api,
   DESK_BOOTSTRAP_FETCH_ABORT_MS,
   DESK_FETCH_ABORT_MS,
+  DESK_FULL_SHELL_FETCH_ABORT_MS,
 } from "../public/t3.js";
 
-test("only initial GET bootstrap receives the client budget aligned to the slow-shell server path", async (t) => {
+test("initial GET bootstrap and the full-shell refresh receive budgets aligned to the slow-shell server path", async (t) => {
   const bounds = [];
   t.mock.method(AbortSignal, "timeout", (ms) => {
     bounds.push(ms);
@@ -19,5 +20,5 @@ test("only initial GET bootstrap receives the client budget aligned to the slow-
   await api("/desk/api/status");
 
   assert.equal(DESK_BOOTSTRAP_FETCH_ABORT_MS, 210_000);
-  assert.deepEqual(bounds, [DESK_BOOTSTRAP_FETCH_ABORT_MS, DESK_FETCH_ABORT_MS, DESK_FETCH_ABORT_MS]);
+  assert.deepEqual(bounds, [DESK_BOOTSTRAP_FETCH_ABORT_MS, DESK_FULL_SHELL_FETCH_ABORT_MS, DESK_FULL_SHELL_FETCH_ABORT_MS]);
 });

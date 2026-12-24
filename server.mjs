@@ -17,6 +17,7 @@ import { loadPacingEnv } from "./lib/pacing-env.mjs";
 import { cachedProviderPacing, readProviderPacingRows } from "./lib/provider-pacing.mjs";
 import { readQuotaRefusals } from "./lib/quota-refusals.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
+import { FULL_SHELL_READ_TIMEOUT_MS, SHELL_READ_TIMEOUT_MS } from "./lib/shell-deadlines.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
 import { createPoolradProgress } from "./lib/poolrad-progress.mjs";
 import { createDashboardClient, relayDashboardStream } from "./lib/gomodel-dashboard-desk.mjs";
@@ -238,14 +239,14 @@ async function payload(req, limit) {
     fail(400, "Invalid JSON.");
   }
 }
-const SHELL_READ_TIMEOUT_MS = 30000;
-// Only the initial authenticated Desk bootstrap may wait longer for the full shell.
-// Ticket, socket-open, config, refresh, and every unrelated route keep the 30 s bound.
-const INITIAL_DESK_SHELL_READ_TIMEOUT_MS = 120000;
+// Desk routes that need the whole shell wait up to 120 s for the snapshot alone
+// (see lib/shell-deadlines.mjs). Ticket, socket-open, config, projection,
+// descriptor, dispatch and every unrelated route keep their original bounds.
+const INITIAL_DESK_SHELL_READ_TIMEOUT_MS = FULL_SHELL_READ_TIMEOUT_MS;
 async function readT3Shell(cookie, environmentId, threadId) {
   const requests = [
     ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
-    { tag: "orchestration.subscribeShell", payload: {}, snapshot: true },
+    { tag: "orchestration.subscribeShell", payload: {}, snapshot: true, timeoutMs: FULL_SHELL_READ_TIMEOUT_MS },
   ];
   try {
     // The full shell snapshot is ~1.9 MB and took 9–13 s under host load on
@@ -724,7 +725,7 @@ async function api(req, res, route) {
     // No entries in the response: the next bootstrap sends the shell's instances.
     let bound;
     const bootstrapIdentityStartedAt = performance.now();
-    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS); }
+    try { bound = await readBoundSnapshot(t3, sessionHeaders.cookie, SHELL_READ_TIMEOUT_MS, undefined, undefined, FULL_SHELL_READ_TIMEOUT_MS); }
     catch (error) {
       console.error(bootstrapFailureDiagnostic(error, performance.now() - bootstrapIdentityStartedAt));
       fail(503, "T3 environment and project identity cannot be verified.");
@@ -824,7 +825,11 @@ async function api(req, res, route) {
     ) || !validApprovalRequestId(requestId) || typeof reviewedCard !== "string" || !/^[a-f0-9]{64}$/.test(reviewedCard))
       fail(400, "Review the exact approval and select its registered recipient.");
     return json(res, await deliverApprovalActivity(input, {
-      exchange: (environmentId, requests) => t3SocketRequests(t3, sessionHeaders.cookie, environmentId, requests, { timeoutMs: SHELL_READ_TIMEOUT_MS }),
+      // Only the snapshot waits longer; the projections and the dispatch after it
+      // share a fresh window no longer than the original 30 s.
+      exchange: (environmentId, requests) => t3SocketRequests(t3, sessionHeaders.cookie, environmentId,
+        requests.map(request => request.snapshot ? { ...request, timeoutMs: FULL_SHELL_READ_TIMEOUT_MS } : request),
+        { timeoutMs: SHELL_READ_TIMEOUT_MS, afterSnapshotTimeoutMs: SHELL_READ_TIMEOUT_MS }),
       readRoles: (environmentId) => activeBindings.all(environmentId),
     }));
   }

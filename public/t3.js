@@ -5,13 +5,30 @@ export const DESK_FETCH_ABORT_MS = 45000;
 // Initial GET /desk/api/bootstrap alone covers the server's bounded worst case:
 // session + two descriptors + ticket/config + 120 s shell wait + response overhead.
 export const DESK_BOOTSTRAP_FETCH_ABORT_MS = 210000;
+// Desk routes whose server side reads the full shell (status, role assignment,
+// identity refresh, approval decision and approval handoff) wait up to 120 s for
+// the snapshot, then run the unchanged dispatch windows: 210 s worst case in
+// lib/shell-deadlines.mjs. The browser must outlast that so it never abandons a
+// decision the server is still sending; it keeps a 30 s margin.
+export const DESK_FULL_SHELL_FETCH_ABORT_MS = 240000;
 // Give nativeQuestions time after the fetch abort to report per-thread errors
 // and retain unverified rows before the desk uses its source backstop.
 export const NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS + 5000;
 
+const FULL_SHELL_WRITES = new Set(["/desk/api/approval", "/desk/api/approval/activity", "/desk/api/role"]);
+export function deskFetchAbortMs(path, body) {
+  if (path === "/desk/api/bootstrap")
+    return body === undefined ? DESK_BOOTSTRAP_FETCH_ABORT_MS
+      : body?.refresh === true ? DESK_FULL_SHELL_FETCH_ABORT_MS : DESK_FETCH_ABORT_MS;
+  if (body !== undefined) return FULL_SHELL_WRITES.has(path) ? DESK_FULL_SHELL_FETCH_ABORT_MS : DESK_FETCH_ABORT_MS;
+  const [route, query = ""] = path.split("?");
+  // The host and project-disk panels never read the shell; other status reads do.
+  return route === "/desk/api/status" && !["host", "project-disk"].includes(new URLSearchParams(query).get("panel"))
+    ? DESK_FULL_SHELL_FETCH_ABORT_MS : DESK_FETCH_ABORT_MS;
+}
+
 export async function api(path, body, signal) {
-  const timeout = AbortSignal.timeout(path === "/desk/api/bootstrap" && body === undefined
-    ? DESK_BOOTSTRAP_FETCH_ABORT_MS : DESK_FETCH_ABORT_MS);
+  const timeout = AbortSignal.timeout(deskFetchAbortMs(path, body));
   const res = await fetch(path, {
     method: body === undefined ? "GET" : "POST",
     headers: {
