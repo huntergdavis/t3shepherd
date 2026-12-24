@@ -91,6 +91,10 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
       AND (a.environment_id=? OR a.environment_id IS NULL)
       AND a.outcome IN ('send-pending','dispatch-unknown')
       AND a.id=(SELECT MAX(b.id) FROM approvals b WHERE b.attempt=a.attempt) LIMIT 1`);
+  // A request T3 already accepted is settled whichever decision is pressed next.
+  // Legacy rows without an environment are treated as matching, like `unresolved`.
+  const recorded = db.prepare(`SELECT 1 FROM approvals WHERE project=? AND thread=? AND request=?
+      AND (environment_id=? OR environment_id IS NULL) AND outcome='accepted' LIMIT 1`);
   const latestAttempt = db.prepare("SELECT outcome FROM approvals WHERE attempt=? ORDER BY id DESC LIMIT 1");
   const insert = db.prepare(
     `INSERT INTO approvals(decided_at,actor,source,environment_id,environment_verified,send_attempted,project,thread,request,decision,outcome,attempt,detail)
@@ -195,8 +199,11 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
         // can never be missing from the trail; the outcome row follows it and both
         // carry the attempt id. Append-only: no row is ever updated.
         const retryBlocked = "A prior decision may have been sent. Check the request in T3 Workspace.";
+        const alreadyRecorded = "A decision for this request was already recorded by T3; check it in T3.";
         if (unresolved.get(project, threadId, requestId, base.environmentId))
           return refuse(retryBlocked, project);
+        if (recorded.get(project, threadId, requestId, base.environmentId))
+          return refuse(alreadyRecorded, project);
         const attempt = randomUUID();
         base.sendAttempted = false;
         record({ ...base, project, outcome: "dispatching", attempt });
@@ -230,6 +237,9 @@ export function createApprovals({ db, dispatch, now = () => new Date().toISOStri
                 if (latestAttempt.get(attempt)?.outcome !== "dispatching" ||
                     unresolved.get(project, threadId, requestId, base.environmentId))
                   throw new Error(retryBlocked);
+                // Same writer lock: another process may have recorded T3's acceptance.
+                if (recorded.get(project, threadId, requestId, base.environmentId))
+                  throw new Error(alreadyRecorded);
                 record({ ...base, sendAttempted: true, project, outcome: "send-pending", attempt });
                 db.exec("COMMIT");
               } catch (error) {

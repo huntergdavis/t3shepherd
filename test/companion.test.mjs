@@ -558,12 +558,9 @@ test("proxy preserves sign-in and limits framing; roles require the paired owner
       decision: "acceptForSession",
       outcome: "refused",
     });
-    const reviewedCard = createHash("sha256").update(approvalSnapshot(matchApproval(ownerProjection("original"), {
-      projectId: "p", threadId: "original", requestId: "r1",
-    }))).digest("hex");
+    // T3 records one decision per request, so each decision reviews its own request.
     for (const decision of ["accept", "decline"]) {
-      const reply = await approval({ threadId: "original", requestId: "r1", decision,
-        expectedEnvironmentId: envId, expectedProjectId: "p", reviewedCard }, { origin });
+      const reply = await approval(reviewApproval(`r1-${decision}`, decision), { origin });
       assert.equal(reply.status, 200, JSON.stringify(await reply.clone().json()));
       const result = await reply.json();
       assert.equal(result.sequence, 17);

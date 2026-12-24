@@ -363,7 +363,7 @@ test("every attempt writes its own rows and nothing else does", async (t) => {
   const { approvals, rows } = setup();
   const attempts = [
     { decision: "accept" },              // intent + outcome
-    { decision: "decline" },             // intent + outcome
+    { decision: "decline", requestId: "other-request" }, // intent + outcome (a different request)
     { decision: "acceptAlways" },        // refused
     { decision: "accept", threadId: "missing" }, // refused
     { decision: "accept", scope: new Set() },    // refused
