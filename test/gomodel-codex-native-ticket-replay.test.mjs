@@ -144,6 +144,8 @@ test("native process fixture keeps RPC ticket reusable (stock verifies without c
   // 1553-1555, authenticateWebSocketUpgrade 1584-1636, jti comment 1602-1604,
   // verifyRequestDpopProof call ~1612; dpop.ts check/consume ~88-139). The
   // fixture has no DPoP proof model, so it must not overstate ticket single-use.
+  // Re-read at v0.1.17 (7d83e0cad934e53da313b1e4e410695d9706669d): unchanged;
+  // authenticateWebSocketUpgrade 1626-1659 still leaves ticket reuse to the jti.
   const second = await wsUpgrade(port, ticket);
   assert.equal(second.status, 101,
     "same ticket should remain verifiable (stock does not consume tickets); stderr=" + stderr);
