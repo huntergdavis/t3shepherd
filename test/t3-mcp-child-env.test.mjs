@@ -6,9 +6,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import {
   filterT3McpSpawnContext,
+  normalizePiShellPath,
   omitT3McpBearer,
 } from "../lib/t3-mcp-child-env.mjs";
 
@@ -50,6 +52,13 @@ async function deployExtension(f) {
   await copyFile(resolve("lib/t3-mcp-child-env.mjs"), join(f.agent, "lib/t3-mcp-child-env.mjs"));
 }
 
+test("shell path normalization matches stock tilde and file URL forms", () => {
+  const home = "/synthetic/home";
+  assert.equal(normalizePiShellPath("~", home), home);
+  assert.equal(normalizePiShellPath("~/mybash", home), join(home, "mybash"));
+  assert.equal(normalizePiShellPath("file:///synthetic/mybash", home), "/synthetic/mybash");
+});
+
 test("filter removes exactly the T3 bearer from a copied environment", () => {
   const original = { T3_MCP_BEARER_TOKEN: sentinel, FIXTURE_KEEP: "kept", EMPTY: "" };
   const filtered = omitT3McpBearer(original);
@@ -81,17 +90,19 @@ test("user_bash fallback preserves stock parent variables when options.env is ab
 test("isolated Pi extension preserves stock shell settings, PATH, handlers, and reduced tools", { skip: !integration }, async t => {
   const f = await fixture(t);
   await deployExtension(f);
-  const shell = join(f.root, "fixture-shell");
+  const shell = join(f.home, "fixture-shell");
   await writeFile(shell, "#!/bin/sh\nexport PI_FILTER_SHELL_MARKER=custom\nexec /bin/bash \"$@\"\n");
   await chmod(shell, 0o700);
-  const active = await exec(process.execPath, [worker, f.root, f.agent, piPackage, shell, "active"], {
-    cwd: f.root,
-    env: cleanEnv(f),
-    timeout: 60_000,
-  });
-  assert.equal(active.stderr, "");
-  assert.deepEqual(JSON.parse(active.stdout), { bash: true, userBash: true, parent: true });
-  const reduced = await exec(process.execPath, [worker, f.root, f.agent, piPackage, shell, "reduced"], {
+  for (const configuredShell of ["~/fixture-shell", pathToFileURL(shell).href]) {
+    const active = await exec(process.execPath, [worker, f.root, f.agent, piPackage, configuredShell, "active"], {
+      cwd: f.root,
+      env: cleanEnv(f),
+      timeout: 60_000,
+    });
+    assert.equal(active.stderr, "");
+    assert.deepEqual(JSON.parse(active.stdout), { bash: true, userBash: true, parent: true });
+  }
+  const reduced = await exec(process.execPath, [worker, f.root, f.agent, piPackage, pathToFileURL(shell).href, "reduced"], {
     cwd: f.root,
     env: cleanEnv(f),
     timeout: 60_000,
@@ -139,7 +150,7 @@ const { session } = await createAgentSession({ resourceLoader: loader, sessionMa
 await session.bindExtensions({});
 try { const bash = session.getToolDefinition("bash"); if (!bash) throw new Error("filtered bash unavailable"); const shellResult = await bash.execute("shell", { command: process.execPath + " -e \\\"process.stdout.write(String(Object.hasOwn(process.env,'T3_MCP_BEARER_TOKEN')))\\\"" }, undefined, undefined, { cwd: ${JSON.stringify(f.root)}, sessionManager: session.sessionManager }); if (shellResult.structuredContent.output !== "false") throw new Error("filtered shell proof failed"); const ready = Date.now() + 10000; while (!session.getToolDefinition("mcp__t3_fixture__ping") && Date.now() < ready) await new Promise(r => setTimeout(r, 20)); const tool = session.getToolDefinition("mcp__t3_fixture__ping"); if (!tool) throw new Error("fixture MCP tool unavailable"); const result = await tool.execute("fixture", {}, undefined, undefined, {}); if (result.isError) throw new Error("fixture MCP call failed"); } finally { session.dispose(); }
 `);
-  await exec(process.execPath, [script], { cwd: f.root, env: cleanEnv(f), timeout: 20_000 });
+  await exec(process.execPath, [script], { cwd: f.root, env: cleanEnv(f), timeout: 60_000 });
   assert.equal(toolsCall, 1);
 });
 

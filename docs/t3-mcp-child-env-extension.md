@@ -6,7 +6,7 @@
 
 | Path | Result | Evidence |
 |---|---|---|
-| Built-in `bash` tool | Filtered | Actual Pi 1.11.0 session registration and registered-tool execution with `spawnHook`; child and descendant lacked the synthetic name while another variable and a command-local override survived. The wrapper forwards Pi's extension context and preserves configured `shellPath` and `shellCommandPrefix`. |
+| Built-in `bash` tool | Filtered | Actual Pi 1.11.0 session registration and registered-tool execution with `spawnHook`; child and descendant lacked the synthetic name while another variable and a command-local override survived. The wrapper forwards Pi's extension context and preserves configured `shellPath` (including `~/` and `file://`) and `shellCommandPrefix`. |
 | Bash reached through `codemode` | Filtered by the same registered tool | Static execution-path proof: Pi codemode calls registered tools through `ctx.executeTool`; this extension replaces the registered `bash` tool. The registered bash tool has actual execution proof. A separate end-to-end model-dispatched codemode run is **OPEN**. |
 | User `!` / `!!` shell | Filtered | Actual Pi 1.11.0 session registration, `emitUserBash`, and stock `session.executeBash` execution with the returned operations. The wrapper rebuilds stock PATH including the Pi bin directory, preserves configured `shellPath`, and leaves `shellCommandPrefix` to stock `executeBash` before deleting only the target. Interactive key dispatch itself is static inference. |
 | Repository-owned project extensions | N/A | Inventory found only `extensions/openrouter-free-coordinator.js`. Its `DatabaseSync.exec` calls execute SQLite statements, not child processes or shells; it has no `node:child_process`, `pi.exec`, spawn, or executable launch site. |
@@ -26,7 +26,7 @@ No installation is performed by this change. After both security reviews, the VP
 ~/.pi/agent/lib/t3-mcp-child-env.mjs
 ```
 
-Keep their relative layout unchanged and owner-only. Activation occurs on the next Pi start (or an explicitly approved reload). The VP first enables one disposable test thread using fake credentials and a loopback fake MCP server. Broad rollout follows only after that canary and review.
+Keep their relative layout unchanged and owner-only. Activation occurs on the next Pi start (or an explicitly approved reload). The VP first starts one disposable T3 RPC test thread using fake credentials and a loopback fake MCP server. That canary must invoke the registered shell tool and verify only a presence boolean showing the child key is absent; this catches a `session_start` failure that could otherwise leave stock tools unfiltered. Broad rollout follows only after that VP-only canary and review.
 
 Rollback is removal of those two copied files followed by the next Pi start. No launcher, service, MCP setting, installed Pi file, T3 runtime, or global parent environment is changed.
 

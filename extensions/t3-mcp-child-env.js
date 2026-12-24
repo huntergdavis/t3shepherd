@@ -7,6 +7,7 @@ import { delimiter, join } from "node:path";
 import {
   createFilteredUserBashOperations,
   filterT3McpSpawnContext,
+  normalizePiShellPath,
   withPiBin,
 } from "../lib/t3-mcp-child-env.mjs";
 
@@ -15,7 +16,7 @@ export default function t3McpChildEnv(pi) {
 
   pi.on("session_start", () => {
     const settings = pi.getSettings();
-    const shellPath = settings.shellPath;
+    const shellPath = normalizePiShellPath(settings.shellPath);
     const commandPrefix = settings.shellCommandPrefix;
     const activeTools = pi.getActiveTools();
     const bashWasActive = activeTools.includes("bash");
