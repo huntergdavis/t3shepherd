@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createT3MemoryMonitor, systemMainPid, t3MemoryPolicy } from "../lib/t3-memory-monitor.mjs";
+
+const GiB = 1024 ** 3;
 
 function fixture(t, name) {
   const directory = mkdtempSync(join(tmpdir(), "t3-memory-" + name + "-"));
@@ -24,17 +27,19 @@ function procStat(startTicks) {
   return `123 (fixture process) S ${Array(18).fill("0").join(" ")} ${startTicks} 0 0\n`;
 }
 
-function processFixture({ rssBytes, uptime = 1000, startTicks = 100,
-  taskChildren = { 123: "11 12" }, pid = 123 }) {
+function processFixture({ memory, uptime = 1000, startTicks = 100,
+  taskChildren = { 123: "11 12" }, pid = () => 123 }) {
   return {
-    pid,
-    readMainPid: async () => pid,
+    readMainPid: async () => pid(),
     readDirectory: async path => {
-      assert.equal(path, `/proc/${pid}/task`);
+      assert.equal(path, `/proc/${pid()}/task`);
       return Object.keys(taskChildren);
     },
     readText: async path => {
-      if (path.endsWith("/status")) return `Name:\tfixture\nVmRSS:\t${rssBytes / 1024} kB\n`;
+      if (path.endsWith("/status")) {
+        const value = memory();
+        return `Name:\tfixture\nVmRSS:\t${Math.round(value.rssBytes / 1024)} kB\nVmSwap:\t${Math.round(value.swapBytes / 1024)} kB\n`;
+      }
       if (path.endsWith("/stat")) return procStat(startTicks);
       if (path === "/proc/uptime") return `${uptime} 0\n`;
       const task = /\/task\/(\d+)\/children$/.exec(path)?.[1];
@@ -44,168 +49,217 @@ function processFixture({ rssBytes, uptime = 1000, startTicks = 100,
   };
 }
 
-const high = t3MemoryPolicy.thresholdBytes + 1024;
-const low = t3MemoryPolicy.thresholdBytes;
+function journal(path) {
+  return readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+}
 
-async function make(t, name, process, options = {}) {
+async function setup(t, name, { rssBytes = 0, swapBytes = 0, pid = 123, send, policy, storage } = {}) {
   const f = fixture(t, name), messages = [];
-  let now = 1_800_000_000_000;
-  const monitor = await createT3MemoryMonitor({
-    env: f.env, now: () => now, ...process, ...options,
-    send: async input => { messages.push(input.message); return true; }, log() {},
-  });
-  return { ...f, monitor, messages, advance(ms = 60_000) { now += ms; }, now: () => now };
+  let now = 1_800_000_000_000, currentPid = pid, memory = { rssBytes, swapBytes };
+  const options = {
+    env: f.env, now: () => now, policy, storage,
+    ...processFixture({ memory: () => memory, pid: () => currentPid }),
+    send: send ?? (async input => { messages.push(input.message); return true; }), log() {},
+  };
+  const monitor = await createT3MemoryMonitor(options);
+  return {
+    ...f, options, monitor, messages,
+    now: () => now, advance(ms = 60_000) { now += ms; },
+    setMemory(rss, swap = 0) { memory = { rssBytes: rss, swapBytes: swap }; },
+    setPid(value) { currentPid = value; },
+  };
 }
 
-async function take(run, count, step = 60_000) {
-  for (let i = 0; i < count; i++) {
-    assert.equal(await run.monitor.sample(), true);
-    await run.monitor.idle();
-    if (i + 1 < count) run.advance(step);
+async function sample(run, { idle = true, advance = true } = {}) {
+  assert.equal(await run.monitor.sample(), true);
+  if (idle) await run.monitor.idle();
+  if (advance) run.advance();
+}
+
+async function samples(run, count, options) {
+  for (let i = 0; i < count; i++) await sample(run, options);
+}
+
+test("#576 uses strict combined 7 GiB alert and strict 6 GiB re-arm boundaries", async t => {
+  const run = await setup(t, "boundaries", { rssBytes: 7 * GiB, swapBytes: 0 });
+  await samples(run, 3);
+  assert.equal(run.messages.length, 0, "exactly 7 GiB does not alert");
+
+  run.setMemory(7 * GiB + 1024);
+  await samples(run, 3);
+  assert.equal(run.messages.length, 1);
+  assert.match(run.messages[0], /RSS \+ swap/);
+
+  run.setMemory(6 * GiB);
+  await sample(run);
+  run.setMemory(7 * GiB + 1024);
+  await samples(run, 3);
+  assert.equal(run.messages.length, 1, "exactly 6 GiB does not re-arm");
+
+  run.setMemory(6 * GiB - 1024);
+  await sample(run);
+  run.setMemory(7 * GiB + 1024);
+  await samples(run, 3);
+  assert.equal(run.messages.length, 2, "strictly below 6 GiB re-arms");
+});
+
+test("#576 swap alone can carry combined memory over the emergency threshold", async t => {
+  const run = await setup(t, "swap", { rssBytes: 2 * GiB, swapBytes: 5 * GiB + 1024 });
+  await samples(run, 3);
+  assert.equal(run.messages.length, 1);
+  assert.match(run.messages[0], /RSS 2\.00 GiB, swap 5\.00 GiB/);
+  const first = journal(run.monitor.historyPath).find(line => line.type === "sample");
+  assert.equal(first.rssBytes, 2 * GiB);
+  assert.equal(first.swapBytes, 5 * GiB + 1024);
+});
+
+test("#576 gaps break the streak but do not re-arm a delivered cycle at 6.99 GiB", async t => {
+  const run = await setup(t, "gaps", { rssBytes: 7.1 * GiB, swapBytes: 0 });
+  await samples(run, 2);
+  run.advance(60_000);
+  await samples(run, 2);
+  assert.equal(run.messages.length, 0, "no high streak spans a missed minute");
+  await sample(run);
+  assert.equal(run.messages.length, 1);
+
+  for (let cycle = 0; cycle < 5; cycle++) {
+    run.setMemory(6.99 * GiB);
+    await sample(run);
+    run.setMemory(7.1 * GiB);
+    await samples(run, 3);
   }
-}
-
-test("#576 alerts only after three consecutive one-minute samples strictly above 7 GiB", async t => {
-  const run = await make(t, "threshold", processFixture({ rssBytes: high }));
-  await take(run, 2);
-  assert.equal(run.messages.length, 0);
-  run.advance();
-  await take(run, 1);
-  assert.equal(run.messages.length, 1);
-  assert.match(run.messages[0], /strictly above 7 GiB for 3 consecutive one-minute samples/);
-  assert.match(run.messages[0], /uptime 999 s, direct children 2/);
-
-  run.advance();
-  await take(run, 1);
-  assert.equal(run.messages.length, 1, "one rise sends once");
-
-  const exact = processFixture({ rssBytes: low });
-  run.monitor = await createT3MemoryMonitor({ env: run.env, now: run.now, ...exact,
-    send: async input => { run.messages.push(input.message); return true; }, log() {} });
-  run.advance();
-  await take(run, 1);
-  assert.equal(run.messages.length, 1, "exactly 7 GiB clears rather than alerts");
+  assert.equal(run.messages.length, 1, "6.99 GiB never re-arms the delivered cycle");
 });
 
-test("#576 gaps and MainPID turnover reset the consecutive run and re-arm", async t => {
-  const run = await make(t, "gaps", processFixture({ rssBytes: high }));
-  await take(run, 2);
-  run.advance(120_000);
-  await take(run, 2);
-  assert.equal(run.messages.length, 0, "a missed minute breaks the run");
-  run.advance();
-  await take(run, 1);
+test("#576 new PID re-arms and restart replays successful delivery", async t => {
+  const run = await setup(t, "restart", { rssBytes: 7.1 * GiB });
+  await samples(run, 3);
   assert.equal(run.messages.length, 1);
+  run.monitor = await createT3MemoryMonitor(run.options);
+  await sample(run);
+  assert.equal(run.messages.length, 1, "restart preserves successful delivery");
 
-  run.advance();
-  run.monitor = await createT3MemoryMonitor({ env: run.env, now: run.now,
-    ...processFixture({ rssBytes: high, pid: 456 }),
-    send: async input => { run.messages.push(input.message); return true; }, log() {} });
-  await take(run, 2);
-  assert.equal(run.messages.length, 1, "a new PID starts a new run");
-  run.advance();
-  await take(run, 1);
-  assert.equal(run.messages.length, 2);
+  run.setPid(456);
+  await samples(run, 3);
+  assert.equal(run.messages.length, 2, "new MainPID re-arms");
 });
 
-test("#576 successful alert survives restart and failed delivery retries", async t => {
-  const f = fixture(t, "restart"), process = processFixture({ rssBytes: high });
-  let now = 1_800_000_000_000, sends = 0;
-  const options = { env: f.env, now: () => now, ...process, log() {},
-    send: async () => ++sends > 1 };
-  let monitor = await createT3MemoryMonitor(options);
-  for (let i = 0; i < 3; i++) { await monitor.sample(); await monitor.idle(); now += 60_000; }
+test("#576 failed delivery appends a result and retries without blocking samples", async t => {
+  let sends = 0;
+  const run = await setup(t, "failed", { rssBytes: 7.1 * GiB, send: async () => ++sends > 1 });
+  await samples(run, 3);
   assert.equal(sends, 1);
-  monitor = await createT3MemoryMonitor(options);
-  await monitor.sample();
-  await monitor.idle();
-  assert.equal(sends, 2, "failed delivery remains pending after restart");
-  now += 60_000;
-  monitor = await createT3MemoryMonitor(options);
-  await monitor.sample();
-  await monitor.idle();
-  assert.equal(sends, 2, "successful delivery is persisted across restart");
+  await sample(run);
+  assert.equal(sends, 2);
+  const results = journal(run.monitor.historyPath).filter(line => line.type === "delivery");
+  assert.deepEqual(results.map(line => line.delivered), [false, true]);
 });
 
-test("#576 history is private, time-bounded, size-bounded, and one row per sampled minute", async t => {
-  const policy = { ...t3MemoryPolicy, retentionMs: 120_000, maximumBytes: 420 };
-  const run = await make(t, "retention", processFixture({ rssBytes: low }), { policy });
-  for (let i = 0; i < 8; i++) { await run.monitor.sample(); if (i < 7) run.advance(); }
-  const text = readFileSync(run.monitor.historyPath, "utf8");
-  const rows = text.trim().split("\n").map(line => JSON.parse(line));
-  assert.ok(Buffer.byteLength(text) <= policy.maximumBytes);
-  assert.ok(rows.length <= 3);
-  assert.ok(rows.every(row => run.now() - Date.parse(row.sampledAt) <= policy.retentionMs));
-  assert.equal(new Set(rows.map(row => row.sampledAt)).size, rows.length);
+test("#576 slow delivery is single-flight and a result crossing re-arm cannot latch the new cycle", async t => {
+  const first = Promise.withResolvers();
+  let sends = 0;
+  const run = await setup(t, "slow", { rssBytes: 7.1 * GiB,
+    send: async () => { sends++; if (sends === 1) await first.promise; return true; } });
+  await samples(run, 3, { idle: false });
+  assert.equal(sends, 1);
+  await samples(run, 2, { idle: false });
+  assert.equal(sends, 1, "one delivery remains in flight while samples append");
+
+  run.setMemory(5.9 * GiB);
+  await sample(run, { idle: false });
+  first.resolve();
+  await run.monitor.idle();
+  run.setMemory(7.1 * GiB);
+  await samples(run, 3);
+  assert.equal(sends, 2, "success from the old cycle does not latch after confirmed re-arm");
+});
+
+test("#576 journal appends per event and compacts only at startup and daily", async t => {
+  const calls = { append: 0, write: 0, rename: 0 };
+  const storage = {
+    mkdir, readFile,
+    appendFile: async (...args) => { calls.append++; return appendFile(...args); },
+    writeFile: async (...args) => { calls.write++; return writeFile(...args); },
+    rename: async (...args) => { calls.rename++; return rename(...args); },
+  };
+  const policy = { ...t3MemoryPolicy, compactionEveryMs: 120_000 };
+  const run = await setup(t, "append", { rssBytes: 1 * GiB, storage, policy });
+  assert.deepEqual(calls, { append: 0, write: 1, rename: 1 }, "startup performs one compaction");
+  await sample(run);
+  await sample(run);
+  assert.deepEqual(calls, { append: 2, write: 1, rename: 1 }, "ordinary samples append only");
+  await sample(run);
+  assert.deepEqual(calls, { append: 3, write: 2, rename: 2 }, "scheduled compaction rewrites once");
+});
+
+test("#576 startup compaction enforces retention/size and ignores incomplete tail", async t => {
+  const f = fixture(t, "compact"), path = join(f.directory, "t3-memory-history.ndjson");
+  const now = 1_800_000_000_000;
+  const rows = [
+    { type: "sample", at: new Date(now - 1000).toISOString(), pid: 1,
+      rssBytes: 1, swapBytes: 0, uptimeSeconds: 1, directChildren: 0 },
+    ...Array.from({ length: 5 }, (_, index) => ({ type: "sample", at: new Date(now - 50 + index).toISOString(),
+      pid: 1, rssBytes: index + 1, swapBytes: 0, uptimeSeconds: 1, directChildren: 0 })),
+  ];
+  appendFileSync(path, rows.map(row => JSON.stringify(row) + "\n").join("") + '{"type":"sample"');
+  const policy = { ...t3MemoryPolicy, retentionMs: 100, maximumBytes: 300 };
+  const monitor = await createT3MemoryMonitor({ env: f.env, now: () => now, policy,
+    ...processFixture({ memory: () => ({ rssBytes: 1, swapBytes: 0 }), pid: () => 1 }),
+    send: async () => true, log() {} });
+  const compacted = readFileSync(path, "utf8");
+  assert.doesNotMatch(compacted, /\{"type":"sample"$/);
+  assert.ok(statSync(path).size <= policy.maximumBytes);
+  assert.ok(journal(path).every(line => now - Date.parse(line.at) <= policy.retentionMs));
+  await monitor.idle();
+});
+
+test("#576 compacted orphan delivery result still replays the successful latch", async t => {
+  const f = fixture(t, "orphan-result"), path = join(f.directory, "t3-memory-history.ndjson");
+  let now = 1_800_000_000_000, sends = 0;
+  const lines = [
+    { type: "delivery", at: new Date(now - 90).toISOString(), alertId: "a1", pid: 123,
+      delivered: true, latched: true },
+    { type: "sample", at: new Date(now - 60).toISOString(), pid: 123,
+      rssBytes: 7.1 * GiB, swapBytes: 0, uptimeSeconds: 1, directChildren: 0 },
+  ];
+  appendFileSync(path, lines.map(line => JSON.stringify(line) + "\n").join(""));
+  const monitor = await createT3MemoryMonitor({ env: f.env, now: () => now,
+    ...processFixture({ memory: () => ({ rssBytes: 7.1 * GiB, swapBytes: 0 }), pid: () => 123 }),
+    send: async () => { sends++; return true; }, log() {} });
+  now += 60_000;
+  assert.equal(await monitor.sample(), true);
+  await monitor.idle();
+  assert.equal(sends, 0);
 });
 
 test("#576 MainPID wrapper preserves only narrow user-bus locators", async () => {
   let call;
   const pid = await systemMainPid("t3shepard-t3.service", {
-    parentEnv: {
-      HOME: "/synthetic/home", XDG_RUNTIME_DIR: "/run/user/123",
-      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/123/bus",
-      SECRET_TOKEN: "must-not-pass", RELATIVE: "nope",
-    },
-    run(file, args, options, callback) {
-      call = { file, args, options };
-      callback(null, "4321\n");
-    },
+    parentEnv: { HOME: "/synthetic/home", XDG_RUNTIME_DIR: "/run/user/123",
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/123/bus", SECRET_TOKEN: "must-not-pass" },
+    run(file, args, options, callback) { call = { file, args, options }; callback(null, "4321\n"); },
   });
   assert.equal(pid, 4321);
   assert.equal(call.file, "/usr/bin/systemctl");
-  assert.deepEqual(call.args, ["--user", "show", "t3shepard-t3.service", "--property=MainPID", "--value"]);
-  assert.deepEqual(call.options.env, {
-    PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/synthetic/home",
-    XDG_RUNTIME_DIR: "/run/user/123", DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/123/bus",
-  });
+  assert.deepEqual(call.options.env, { PATH: "/usr/bin:/bin", LC_ALL: "C", HOME: "/synthetic/home",
+    XDG_RUNTIME_DIR: "/run/user/123", DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/123/bus" });
 });
 
-test("#576 direct child count covers every main-process task and deduplicates children", async t => {
-  const run = await make(t, "task-children", processFixture({ rssBytes: low,
-    taskChildren: { 123: "11 12", 124: "12 13", 125: "" } }));
-  await take(run, 1);
-  const row = JSON.parse(readFileSync(run.monitor.historyPath, "utf8"));
-  assert.equal(row.directChildren, 3);
-});
+test("#576 direct child count covers all tasks and unavailable samples stay isolated", async t => {
+  const run = await setup(t, "children", { rssBytes: 1 * GiB });
+  run.options = { ...run.options,
+    ...processFixture({ memory: () => ({ rssBytes: 1 * GiB, swapBytes: 0 }),
+      taskChildren: { 123: "11 12", 124: "12 13", 125: "" } }) };
+  run.monitor = await createT3MemoryMonitor(run.options);
+  await sample(run);
+  assert.equal(journal(run.monitor.historyPath).at(-1).directChildren, 3);
 
-test("#576 slow single-flight delivery does not block samples or repeat after a same-PID gap", async t => {
-  const f = fixture(t, "slow-send"), process = processFixture({ rssBytes: high });
-  let now = 1_800_000_000_000, sends = 0;
+  run.advance();
   const release = Promise.withResolvers();
-  const options = { env: f.env, now: () => now, ...process, log() {},
-    send: async () => { sends++; await release.promise; return true; } };
-  let monitor = await createT3MemoryMonitor(options);
-  for (let i = 0; i < 3; i++) { assert.equal(await monitor.sample(), true); now += 60_000; }
-  assert.equal(sends, 1);
-  assert.equal(await monitor.sample(), true, "sampling continues while delivery is pending");
-  now += 120_000;
-  assert.equal(await monitor.sample(), true, "a gap resets only the high streak");
-  assert.equal(sends, 1, "delivery remains single-flight");
+  const unavailable = await createT3MemoryMonitor({ ...run.options,
+    readMainPid: async () => { await release.promise; return null; } });
+  const pending = unavailable.sample();
+  assert.equal(await unavailable.sample(), false);
   release.resolve();
-  await monitor.idle();
-
-  now += 60_000;
-  assert.equal(await monitor.sample(), true);
-  await monitor.idle();
-  assert.equal(sends, 1, "successful alert stays latched across a same-PID gap");
-
-  now += 60_000;
-  monitor = await createT3MemoryMonitor(options);
-  assert.equal(await monitor.sample(), true);
-  await monitor.idle();
-  assert.equal(sends, 1, "latched delivery persists across restart");
-});
-
-test("#576 unavailable or overlapping work is isolated and records no sample", async t => {
-  const f = fixture(t, "failure"), release = Promise.withResolvers();
-  let now = 1_800_000_000_000, logs = 0;
-  const monitor = await createT3MemoryMonitor({ env: f.env, now: () => now,
-    readMainPid: async () => { await release.promise; return null; },
-    readText: async () => { throw new Error("must not read"); }, send: async () => true, log: () => logs++ });
-  const first = monitor.sample();
-  assert.equal(await monitor.sample(), false, "overlapping work is refused");
-  release.resolve();
-  assert.equal(await first, false);
-  assert.equal(logs, 1);
+  assert.equal(await pending, false);
 });

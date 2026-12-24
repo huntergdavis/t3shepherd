@@ -1,53 +1,75 @@
 # External T3 memory monitor (#576)
 
 The Desk process reuses its existing 15-second `sampleHost` timer to gate one
-external T3 process sample per UTC minute. It does not add a timer, modify T3,
-or inspect the T3 heap. Sampling failures are isolated from Desk operation and
-concurrent samples are refused.
+external T3 process sample per UTC minute. It adds no timer, modifies no T3
+code or unit, and does not inspect the T3 heap. Sampling and journal failures
+are isolated from Desk operation; overlapping samples and deliveries are
+single-flight.
 
 Process identity comes only from `systemctl --user show
 t3shepard-t3.service --property=MainPID --value`. For that PID the monitor reads:
 
-- RSS from `/proc/<pid>/status` `VmRSS`, whose kernel unit is KiB; stored as bytes.
+- `VmRSS` and `VmSwap` from the same `/proc/<pid>/status` read. Linux reports
+  both in KiB; each is converted to bytes. Alert comparisons use their sum.
 - process start ticks from `/proc/<pid>/stat` and host uptime from `/proc/uptime`;
   uptime is stored as whole seconds. `CLK_TCK` defaults to 100 and may be set by
   `T3_MEMORY_MONITOR_CLK_TCK` for the host.
 - direct child count from every `/proc/<pid>/task/<tid>/children` file, with
   child PIDs deduplicated. Linux records children per task, so reading only the
   thread-group leader can miss children created by another thread. This is a
-  point-in-time count of direct children only: it excludes grandchildren, and
-  process/task churn can make a sample unavailable rather than produce a
-  knowingly partial count.
-- sample time as ISO 8601 UTC (`Z`).
+  point-in-time direct-only count: it excludes grandchildren, and task churn
+  makes the whole sample unavailable rather than knowingly partial.
+- sample and delivery-result times as ISO 8601 UTC (`Z`).
 
 It never reads process environments, command lines, payloads, headers, logs, or
 credentials. It does not enumerate T3 environments.
 
-History is private NDJSON beside the existing provider-alarm state file as
-`t3-memory-history.ndjson` (directory mode 0700, file mode 0600). Each successful
-minute writes one aggregate row. Rows older than 14 days are removed, then the
-oldest rows are removed until the file is at most 8 MiB. Writes replace the file
-atomically.
+## Private append-only journal
 
-The initial emergency rule is exactly: RSS **strictly greater than 7 GiB**
-(7 × 1024³ bytes) in three consecutive one-minute samples. Exactly 7 GiB is not
-high. A gap longer than 90 seconds or an unavailable sample breaks the consecutive
-high run, so no streak spans a gap. It does not clear an already delivered
-alert for the same MainPID. MainPID turnover or a confirmed sample at or below
-7 GiB re-arms delivery; there is no second or lower threshold. One successful
-alert is sent per rise. Delivery is single-flight and does not block later
-minute samples even if the sender takes up to 180 seconds. A failed delivery
-retries on a later eligible sample. Successful delivery is recorded in history,
-stays latched across same-process sampling gaps, and survives monitor restart.
+The private NDJSON journal is beside the existing provider-alarm state file as
+`t3-memory-history.ndjson` (directory mode 0700, file mode 0600). A successful
+minute sample appends exactly one `sample` line. A completed send separately
+appends one `delivery` result line keyed to that sample's alert ID. Sampling
+never scans or rewrites the retained history.
+
+At monitor startup, and then at most once per 24 hours, serialized compaction
+removes lines older than 14 days and then oldest lines until the journal is at
+most 8 MiB. Compaction atomically replaces the file. Replay consumes sample and
+delivery lines together; an incomplete final line is ignored and removed by
+startup compaction. A send still in flight when the process exits has no result
+line and is eligible to retry after restart.
+
+## Emergency rule
+
+The initial rule is exactly:
+
+- alert after **RSS + swap is strictly greater than 7 GiB**
+  (`7 × 1024³` bytes) for three consecutive one-minute samples;
+- re-arm only after **RSS + swap is strictly less than 6 GiB**
+  (`6 × 1024³` bytes), or after MainPID changes.
+
+Exactly 7 GiB does not count high. Exactly 6 GiB does not re-arm. A gap longer
+than 90 seconds or an unavailable sample breaks the consecutive high streak,
+so no streak spans a gap, but neither condition re-arms a delivered cycle.
+Values from 6 GiB through 7 GiB likewise do not re-arm. Thus repeated
+7.1/7.1/7.1/6.99 GiB cycles produce only one alert until a confirmed sample is
+below 6 GiB or the PID changes.
+
+Delivery is asynchronous and single-flight, so the sender's 180-second timeout
+does not block minute samples. Failed delivery appends a failed result and is
+retried on a later eligible sample. A successful result is latched and replayed
+across monitor restart. If a slow result arrives after a below-6-GiB sample or
+PID turnover, it belongs to the old cycle and cannot latch the new one.
 
 Delivery reuses the provider alarm's already-authorized
 `PROVIDER_PACING_ALARM_THREAD`, `PROVIDER_PACING_T3_CLI`, and optional
-`PROVIDER_PACING_T3_HOME` settings and the existing `t3 thread send` sender.
-If those settings or the existing state path are unsuitable, monitoring stays
-disabled; tests and disabled sandboxes therefore cannot fall through to a live
-destination. The monitor never chooses a destination or accesses a credential.
+`PROVIDER_PACING_T3_HOME` settings and existing `t3 thread send` sender. If
+those settings or the state path are unsuitable, monitoring stays disabled;
+tests and disabled sandboxes cannot fall through to a live destination. The
+monitor never chooses a destination or accesses a credential.
+
 The MainPID helper gives `systemctl --user` only `PATH`, `LC_ALL`, an absolute
 `HOME`, and validated user-bus locators (`XDG_RUNTIME_DIR` and, when present,
-`DBUS_SESSION_BUS_ADDRESS`), never the rest of the parent environment.
-It only alerts; it never restarts T3 or changes heap, unit, core, or restart
-policy.
+`DBUS_SESSION_BUS_ADDRESS`), never the rest of the parent environment. The
+monitor only alerts; it never restarts T3 or changes heap, unit, core, or
+restart policy.
