@@ -541,8 +541,48 @@ test("readProviderPacing wires the clock into the default Go reader (#402)", asy
   }
 });
 
-const gatewayLine = (provider, status, type) => JSON.stringify({ time: iso(NOW), level: "WARN", msg: "request failed",
-  type, status, message: "synthetic org detail", provider, method: "POST", path: "/v1/messages" });
+const gatewayLine = (provider, status, type, message = "synthetic org detail", time = NOW) => JSON.stringify({
+  time: iso(time), level: "WARN", msg: "request failed", type, status, message, provider, method: "POST",
+  path: "https://gateway.invalid/v1/messages", request_id: "request-placeholder",
+});
+
+const OVERLOAD = "The inference service is overloaded. Please try again later.";
+const LIMIT = "OpenCode Go usage limit reached (weekly, resets in 3h 12m). To keep going now, an owner or admin can turn on Use balance at <url> (it switches back to your Go allowance when the limit resets).";
+const RETRY = "Rate limit exceeded. Please try again later.";
+
+test("gateway overloads report without becoming limit refusals", async () => {
+  const lines = [
+    gatewayLine("opencode_go", 429, "rate_limit_error", OVERLOAD, NOW - 14 * 60_000),
+    gatewayLine("opencode_go", 429, "rate_limit_error", OVERLOAD, NOW - 10 * 60_000),
+    gatewayLine("opencode_go", 429, "rate_limit_error", OVERLOAD, NOW - 1),
+    gatewayLine("opencode_go", 429, "rate_limit_error", OVERLOAD, NOW - 16 * 60_000),
+    gatewayLine("opencode_go", 429, "rate_limit_error", LIMIT),
+    gatewayLine("opencode_go", 429, "rate_limit_error", RETRY),
+    gatewayLine("opencode_go", 400, "rate_limit_error", OVERLOAD),
+    gatewayLine("opencode_go", 429, "rate_limit_error", null),
+    gatewayLine("opencode_go", 429, "rate_limit_error", "unknown"),
+  ];
+  const report = { services: [{ service: "opencode-go", label: "OpenCode Go", state: "reported", action: "ok" }] };
+  assert.deepEqual(gatewayRefusals(gatewayLine("opencode_go", 429, "rate_limit_error", LIMIT)), { "opencode-go": 1 });
+  assert.deepEqual(gatewayRefusals(gatewayLine("opencode_go", 429, "rate_limit_error", RETRY)), { "opencode-go": 1 });
+  assert.deepEqual(gatewayRefusals(lines.join("\n")), { "opencode-go": 5 },
+    "limit, generic retry, non-429 rate_limit_error, non-string and unknown messages remain refusals");
+  const result = await runProviderAlarm({ env: {}, now, deliver: false, readPacing: async () => report,
+    readJournal: async () => ({ ok: true, text: lines.join("\n") }) });
+  assert.deepEqual(result.conditions["opencode-go"], ["limit-refusal"], "mixed genuine limits still alarm immediately");
+  assert.deepEqual(result.reports, ["Provider gateway report: opencode-go had 3 explicit inference-service overloads in the last 15 minutes."]);
+  assert.doesNotMatch(result.reports.join("\n"), /request-placeholder|gateway\.invalid|3h 12m|Please try again/);
+
+  const onlyTwo = await runProviderAlarm({ env: {}, now, deliver: false, readPacing: async () => report,
+    readJournal: async () => ({ ok: true, text: lines.slice(0, 2).join("\n") }) });
+  assert.deepEqual(onlyTwo.conditions["opencode-go"], []);
+  assert.deepEqual(onlyTwo.reports, []);
+
+  const outsideWindow = await runProviderAlarm({ env: {}, now, deliver: false, readPacing: async () => report,
+    readJournal: async () => ({ ok: true, text: Array(3).fill(gatewayLine("opencode_go", 429, "rate_limit_error", OVERLOAD, NOW - 16 * 60_000)).join("\n") }) });
+  assert.deepEqual(outsideWindow.conditions["opencode-go"], []);
+  assert.deepEqual(outsideWindow.reports, []);
+});
 
 test("alarm raises at 85% in any window, on stale readings and on gateway 429s, once per state change", async t => {
   const journal = [
@@ -669,11 +709,13 @@ test("alarm CLI dry run prints the change and saves nothing", async t => {
   const logs = [];
   t.mock.method(console, "log", line => logs.push(line));
   let sent = false;
-  const code = await alarmMain(["--dry-run"], env, { readPacing: async () => report,
-    readJournal: async () => ({ ok: true, text: "" }), send: async () => { sent = true; return true; } });
+  const code = await alarmMain(["--dry-run"], env, { now, readPacing: async () => report,
+    readJournal: async () => ({ ok: true, text: Array(3).fill(gatewayLine("opencode_go", 429, "rate_limit_error", OVERLOAD)).join("\n") }),
+    send: async () => { sent = true; return true; } });
   assert.equal(code, 0);
   assert.equal(sent, false);
   assert.match(logs.join("\n"), /Codex · unavailable: ok -> unavailable/);
+  assert.match(logs.join("\n"), /Provider gateway report: opencode-go had 3 explicit inference-service overloads in the last 15 minutes\./);
   await assert.rejects(readFile(env.PROVIDER_PACING_ALARM_STATE, "utf8"));
   t.mock.method(console, "error", () => {});
   assert.equal(await alarmMain([], {}, { readPacing: async () => report }), 2);

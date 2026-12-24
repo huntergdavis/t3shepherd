@@ -25,6 +25,7 @@ export async function main(args, env = loadPacingEnv(process.env), dependencies 
     console.error("provider-pacing-alarm: " + result.reason);
     return 2;
   }
+  for (const report of result.reports ?? []) console.log(report);
   if (!result.changes.length) {
     console.log("No alarm state change.");
     return 0;
