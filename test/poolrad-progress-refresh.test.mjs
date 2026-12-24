@@ -26,6 +26,10 @@ async function fixture(name) {
   return { remote, source, checkout };
 }
 
+// Remove an owned fixture. Retries ENOTEMPTY/EBUSY races with a killed git child still
+// releasing files; persistent failures are thrown, not swallowed.
+const removeFixture = root => rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
+
 async function waitFor(predicate, message) {
   for (let i = 0; i < 100; i++) {
     if (predicate()) return;
@@ -36,13 +40,15 @@ async function waitFor(predicate, message) {
 
 test("background refresh observes remote main without changing the checkout", async t => {
   const f = await fixture("moves");
-  t.after(() => rm(path.dirname(f.remote), { recursive: true, force: true }));
+  let reader;
+  // node:test runs after-hooks in registration order: stop the reader before removing its checkout.
+  t.after(async () => { reader?.stop(); await removeFixture(path.dirname(f.remote)); });
   const before = git(f.checkout, "rev-parse", "HEAD");
   git(f.source, "tag", "not-for-desk");
   git(f.source, "branch", "not-main");
   git(f.source, "push", "-q", "origin", "refs/tags/not-for-desk", "refs/heads/not-main");
-  const reader = createPoolradProgress({ repo: f.checkout, refreshMs: 40, timeoutMs: 1000 });
-  reader.start(); t.after(() => reader.stop());
+  reader = createPoolradProgress({ repo: f.checkout, refreshMs: 40, timeoutMs: 1000 });
+  reader.start();
   await waitFor(() => reader.snapshot().percent === 381 * 100 / 813, "initial refresh did not settle");
 
   await writeFile(path.join(f.source, "docs/re/progress.json"), progress(415));
@@ -59,7 +65,7 @@ test("background refresh observes remote main without changing the checkout", as
 
 test("timeout and fetch failure are bounded, single-flight, and retain the last good value", async t => {
   const f = await fixture("failure");
-  t.after(() => rm(path.dirname(f.remote), { recursive: true, force: true }));
+  t.after(() => removeFixture(path.dirname(f.remote)));
   let now = 1_000;
   const reader = createPoolradProgress({ repo: f.checkout, refreshMs: 60_000, timeoutMs: 2000, now: () => now });
   assert.equal(await reader.refresh(), true);
