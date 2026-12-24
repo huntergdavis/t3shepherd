@@ -72,7 +72,11 @@ does not block minute samples. Failed delivery appends a failed result and is
 retried on a later eligible sample. A successful result is latched and replayed
 across monitor restart. The in-memory latch rechecks PID and re-arm generation
 after the result append completes; journal ordering gives replay the same
-outcome. If a slow result arrives after a below-6-GiB sample or PID turnover,
+outcome. If the send succeeds but appending its result fails, the same recheck
+still latches delivery in memory and emits one sanitized persistence error, so
+that process does not resend the rise after storage recovers. That fallback
+latch is memory-only and is lost if the monitor restarts before a result can be
+persisted. If a slow result arrives after a below-6-GiB sample or PID turnover,
 it belongs to the old cycle and cannot latch the new one.
 
 Delivery reuses the provider alarm's already-authorized

@@ -155,6 +155,31 @@ test("#576 failed delivery appends a result and retries without blocking samples
   assert.deepEqual(results.map(line => line.delivered), [false, true]);
 });
 
+test("#576 successful send stays memory-latched when its result append fails once", async t => {
+  const f = fixture(t, "result-persist-failure");
+  let now = 1_800_000_000_000, sends = 0, rejectResult = true;
+  const logs = [];
+  const storage = {
+    link, mkdir, readFile, rename, unlink, writeFile,
+    appendFile: async (path, data, options) => {
+      if (JSON.parse(data).type === "delivery" && rejectResult) {
+        rejectResult = false;
+        throw Object.assign(new Error("synthetic result append failure"), { code: "EIO" });
+      }
+      return appendFile(path, data, options);
+    },
+  };
+  const monitor = await createT3MemoryMonitor({ env: f.env, now: () => now, storage,
+    ...processFixture({ memory: () => ({ rssBytes: 7.1 * GiB, swapBytes: 0 }) }),
+    send: async () => { sends++; return true; }, log: line => logs.push(line) });
+  for (let i = 0; i < 3; i++) { assert.equal(await monitor.sample(), true); await monitor.idle(); now += 60_000; }
+  assert.equal(sends, 1);
+  assert.deepEqual(logs, ["T3 memory monitor: delivery succeeded but result persistence failed."]);
+  assert.equal(await monitor.sample(), true);
+  await monitor.idle();
+  assert.equal(sends, 1, "a recovered sample append does not resend the same in-memory rise");
+});
+
 test("#576 slow delivery is single-flight and a result crossing re-arm cannot latch the new cycle", async t => {
   const first = Promise.withResolvers();
   let sends = 0;
