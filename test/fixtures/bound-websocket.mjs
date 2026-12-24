@@ -49,7 +49,7 @@ export function installBoundWebSocket(server, snapshot) {
           send({ _tag: 'Chunk', requestId: frame.id, values: [{ version: 1, type: 'snapshot', config }] });
         }
         if (frame.tag === 'orchestration.subscribeShell') {
-          captured.onShell?.();
+          captured.onShell?.(frame.payload);
           send({ _tag: 'Chunk', requestId: frame.id, values: [{ kind: 'snapshot', snapshot: captured.shell }] });
         }
       }

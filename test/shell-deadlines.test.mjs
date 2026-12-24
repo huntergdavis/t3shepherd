@@ -191,3 +191,56 @@ test("only the full-shell routes read the shell, so the 45 s and 50 s budgets st
   // Native Questions talk to T3 over the browser socket, not the desk shell reader.
   assert.match(client, /NATIVE_QUESTIONS_DEADLINE_MS = DESK_FETCH_ABORT_MS \+ 5000/);
 });
+
+// #578: GET status alone may ask for the filtered shell, and only if this socket's own verified config says so.
+for (const [label, extra, expected] of [
+  ["advertised", { shellThreadFamilies: true }, { omitIdleSubagents: true }],
+  ["absent", {}, {}],
+  ["false", { shellThreadFamilies: false }, {}],
+  ["not literally true", { shellThreadFamilies: "true" }, {}],
+]) {
+  test(`a capability-gated shell payload is decided from the verified config: ${label}`, async (t) => {
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "x" }));
+    const sockets = fakeSocket(t, (socket, frame) => {
+      if (frame.tag === "server.getConfig") socket.reply("0", { ...config, ...extra });
+      if (frame.tag === "orchestration.subscribeShell") socket.chunk("1", { projects: [], threads: [] });
+    });
+    const shell = { tag: "orchestration.subscribeShell", snapshot: true, timeoutMs: FULL_SHELL_READ_TIMEOUT_MS,
+      payload: verified => verified?.shellThreadFamilies === true ? { omitIdleSubagents: true } : {} };
+    await t3SocketRequests(new URL("http://t3.test"), "c", "env", [shell], { timeoutMs: SHELL_READ_TIMEOUT_MS });
+    assert.deepEqual(sockets[0].frames.find(frame => frame.tag === "orchestration.subscribeShell").payload, expected);
+  });
+}
+
+test("a filtered status read keeps the unchanged 30 s config and 120 s snapshot deadlines", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ticket: "x" }));
+  const sockets = fakeSocket(t, (socket, frame) => { if (frame.tag === "server.getConfig") socket.reply("0", { ...config, shellThreadFamilies: true }); });
+  const shell = { tag: "orchestration.subscribeShell", payload: () => ({ omitIdleSubagents: true }), snapshot: true, timeoutMs: FULL_SHELL_READ_TIMEOUT_MS };
+  const read = t3SocketRequests(new URL("http://t3.test"), "c", "env", [shell], { timeoutMs: SHELL_READ_TIMEOUT_MS });
+  const outcome = assert.rejects(read, /did not confirm/);
+  await flush();
+  t.mock.timers.tick(FULL_SHELL_READ_TIMEOUT_MS - 1);
+  await flush();
+  assert.equal(sockets.length, 1);
+  t.mock.timers.tick(1);
+  await outcome;
+});
+
+test("only GET status opts into the filtered shell; approval, activity, role, bootstrap and refresh stay full", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const source = await readFile(new URL("../server.mjs", import.meta.url), "utf8");
+  const lines = source.split("\n");
+  const opted = lines.flatMap((line, i) => line.includes("projectsOnly: true") ? [i + 1] : []);
+  assert.equal(opted.length, 1, `projectsOnly callers: ${opted}`);
+  assert.match(lines[opted[0] - 1], /readT3Shell\(sessionHeaders\.cookie, environment\.environmentId, undefined, \{ projectsOnly: true \}\)/);
+  assert.equal(source.includes("omitIdleSubagents"), true);
+  assert.equal(source.split("omitIdleSubagents").length - 1, 1, "the option name appears once, in the gated payload");
+  for (const file of ["../provider-identity.mjs", "../lib/warm-bootstrap.mjs", "../lib/approval-activity.mjs", "../approvals.mjs", "../completion-shell-wake.mjs", "../lib/approval-shell-watcher.mjs"])
+    assert.equal((await readFile(new URL(file, import.meta.url), "utf8")).includes("omitIdleSubagents"), false, file);
+  // The status route's only shell consumer is the projects list.
+  const start = lines.findIndex(line => line.includes('if (route === "status") {'));
+  const end = lines.findIndex((line, i) => i > start && line.includes('if (route === "status") return json(res, desk);'));
+  const region = lines.slice(start, end).join("\n").replace(/shell\.projects/g, "");
+  assert.doesNotMatch(region, /shell\.(threads|archivedThreads)|shellThreads\(/);
+});

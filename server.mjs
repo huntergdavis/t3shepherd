@@ -243,10 +243,15 @@ async function payload(req, limit) {
 // (see lib/shell-deadlines.mjs). Ticket, socket-open, config, projection,
 // descriptor, dispatch and every unrelated route keep their original bounds.
 const INITIAL_DESK_SHELL_READ_TIMEOUT_MS = FULL_SHELL_READ_TIMEOUT_MS;
-async function readT3Shell(cookie, environmentId, threadId) {
+// projectsOnly is for a caller that reads no thread row (GET status uses shell.projects alone). It asks T3 to
+// omit idle subagent threads only when this socket's own config advertises shellThreadFamilies === true;
+// otherwise, and for every other caller, the payload is the original full read. Deadlines are unchanged.
+async function readT3Shell(cookie, environmentId, threadId, { projectsOnly = false } = {}) {
+  const shellPayload = projectsOnly
+    ? config => config?.shellThreadFamilies === true ? { omitIdleSubagents: true } : {} : {};
   const requests = [
     ...(threadId ? [{ tag: "orchestration.getThreadProjection", payload: { threadId } }] : []),
-    { tag: "orchestration.subscribeShell", payload: {}, snapshot: true, timeoutMs: FULL_SHELL_READ_TIMEOUT_MS },
+    { tag: "orchestration.subscribeShell", payload: shellPayload, snapshot: true, timeoutMs: FULL_SHELL_READ_TIMEOUT_MS },
   ];
   try {
     // The full shell snapshot is ~1.9 MB and took 9–13 s under host load on
@@ -547,7 +552,8 @@ async function api(req, res, route) {
           poolradPercent: desk.poolradPercent, poolradRefreshedAt: desk.poolradRefreshedAt });
       }
       Object.assign(desk, await playStatus.read());
-      ({ shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId));
+      // Status reads only shell.projects below (workspace roots and usage), never a thread row.
+      ({ shell } = await readT3Shell(sessionHeaders.cookie, environment.environmentId, undefined, { projectsOnly: true }));
       if ((await descriptor()).environmentId !== environment.environmentId)
         fail(503, "T3 environment changed during the project read. Retry.");
     } else {
