@@ -9,7 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { cachedAntigravityQuota, readAntigravityUsage } from "../lib/antigravity-quota.mjs";
 
-async function fixture(t, resetTimes = ["2026-11-30T00:00:00Z", "2026-11-30T05:00:00Z"]) {
+async function fixture(t, resetTimes = ["2026-11-30T00:00:00Z", "2026-11-30T05:00:00Z"], fractions = [0, 0.75]) {
   const home = await mkdtemp(join(tmpdir(), "antigravity-test-"));
   t.after(() => rm(home, { recursive: true, force: true }));
   const cwd = join(home, "desk");
@@ -34,8 +34,8 @@ writeFileSync(join(process.env.HOME, name + ".pid"), String(process.pid));
 function report() {
 const data = name === 'usage' ? { groups: [
   { name: 'Gemini Models', buckets: [
-    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0, reset_time: ${JSON.stringify(resetTimes[0])} },
-    { id: 'gemini-5h', window: '5h', remaining_fraction: 0.75, reset_time: ${JSON.stringify(resetTimes[1])} },
+    { id: 'gemini-weekly', window: 'weekly', remaining_fraction: ${JSON.stringify(fractions[0])}, reset_time: ${JSON.stringify(resetTimes[0])} },
+    { id: 'gemini-5h', window: '5h', remaining_fraction: ${JSON.stringify(fractions[1])}, reset_time: ${JSON.stringify(resetTimes[1])} },
     { id: 'other-5h', window: '5h', remaining_fraction: 1 },
   ] },
   { name: 'Claude and GPT models', buckets: [{ id: '3p-weekly', window: 'weekly', remaining_fraction: 0.9 }] },
@@ -200,6 +200,29 @@ test("Antigravity drops impossible resets without losing either quota window or 
     { window: "5h", remainingFraction: 0.75, resetsAt: null },
   ]);
   assert.equal(usage.aiCredits.balance, 71);
+});
+
+test("Antigravity clamps a fraction just above 1 to fully remaining in the cached Desk reader (agy 1.6.4)", async t => {
+  // agy 1.6.4 /usage: gemini-weekly 1.000739 and gemini-5h 1.004674, both with a reset_time.
+  const f = await fixture(t, ["2026-11-30T00:00:00Z", "2026-11-30T05:00:00Z"], [1.000739, 1.004674]);
+  const usage = await settled(cachedAntigravityQuota(f));
+  assert.equal(usage.quota.state, "reported");
+  assert.deepEqual(usage.quota.windows, [
+    { window: "weekly", remainingFraction: 1, resetsAt: "2026-11-30T00:00:00.000Z" },
+    { window: "5h", remainingFraction: 1, resetsAt: "2026-11-30T05:00:00.000Z" },
+  ]);
+  for (const [resets, fractions, expected] of [
+    // After the clamp, a fully-remaining bucket with no reset is still no window.
+    [[null, null], [1.0, 1.02], []],
+    // Above 2, negative or not a number stays unreadable; a normal fraction is unchanged.
+    [["2026-11-30T00:00:00Z", "2026-11-30T05:00:00Z"], [2.5, 0.41], [{ window: "5h", remainingFraction: 0.41, resetsAt: "2026-11-30T05:00:00.000Z" }]],
+    [["2026-11-30T00:00:00Z", "2026-11-30T05:00:00Z"], [-0.1, "1.0"], []],
+  ]) {
+    const g = await fixture(t, resets, fractions);
+    const quota = (await settled(cachedAntigravityQuota(g))).quota;
+    assert.equal(quota.state, "reported", JSON.stringify(fractions));
+    assert.deepEqual(quota.windows, expected, JSON.stringify(fractions));
+  }
 });
 
 test("Antigravity preserves valid leap-day resets with fractional seconds and UTC offsets", async t => {
