@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { readAntigravityUsage } from "../lib/antigravity-quota.mjs";
 import { parseClaudeReset, parseClaudeUsage } from "../lib/claude-usage.mjs";
 import { readCodexRateLimits } from "../lib/codex-rate-limits.mjs";
-import { computePacing, pacingPolicy, readProviderPacing } from "../lib/provider-pacing.mjs";
+import { computePacing, pacingPolicy, readProviderPacing, readProviderPacingRows } from "../lib/provider-pacing.mjs";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../scripts/provider-pacing.mjs", import.meta.url));
@@ -229,6 +229,41 @@ test("readAntigravityUsage reports Gemini and the separate Claude/GPT pool in on
   const unsupported = await agyFixture(t, { version: "2.0.0" });
   assert.equal((await readAntigravityUsage({ env: unsupported.env, cwd: unsupported.home, now })).state, "unsupported-version");
   assert.equal((await readAntigravityUsage({ env: {}, cwd: f.home, now })).state, "not-configured");
+});
+
+test("readAntigravityUsage clamps agy 1.6.4 fractions just above 1 and keeps the no-reset rule after the clamp", async t => {
+  const f = await agyFixture(t, { version: "1.6.4", groups: [
+    { name: "Gemini Models", buckets: [
+      { id: "gemini-weekly", window: "weekly", remaining_fraction: 1.000739, reset_time: "2026-12-14T17:35:52Z" },
+      { id: "gemini-5h", window: "5h", remaining_fraction: 1.004674, reset_time: "2026-12-10T22:49:27Z" }] },
+    { name: "Claude and GPT models", buckets: [
+      { id: "3p-weekly", window: "weekly", remaining_fraction: 1.02, reset_time: null },
+      { id: "3p-5h", window: "5h", remaining_fraction: 1.0, reset_time: null }] },
+  ] });
+  const reading = await readAntigravityUsage({ env: f.env, cwd: f.home, now });
+  assert.equal(reading.state, "checked");
+  assert.deepEqual(reading.gemini, { state: "reported", windows: [
+    { window: "weekly", remainingFraction: 1, resetsAt: "2026-12-14T17:35:52.000Z" },
+    { window: "5h", remainingFraction: 1, resetsAt: "2026-12-10T22:49:27.000Z" },
+  ] });
+  assert.deepEqual(reading.claudeGpt, { state: "reported", windows: [] }, "disabled 3p buckets behave as before");
+  // The pacing rows show 0% used (100% left), never a negative use or 101% left.
+  const none = async () => ({ state: "unavailable", reason: "stub" });
+  const rows = await readProviderPacingRows({ env: f.env, cwd: f.home, now, readers: {
+    claude: none, codex: none, go: none, openrouterFree: none, antigravity: async () => reading } });
+  const gemini = JSON.stringify(rows).match(/"usedPercent":[^,}]+/g);
+  assert.ok(gemini?.length >= 2, JSON.stringify(rows));
+  for (const used of gemini) assert.equal(used, '"usedPercent":0');
+  const odd = await agyFixture(t, { version: "1.6.4", groups: [
+    { name: "Gemini Models", buckets: [
+      { id: "gemini-weekly", window: "weekly", remaining_fraction: 2.5, reset_time: "2026-12-14T17:35:52Z" },
+      { id: "gemini-5h", window: "5h", remaining_fraction: 0.41, reset_time: "2026-12-10T22:49:27Z" }] },
+    { name: "Claude and GPT models", buckets: [
+      { id: "3p-weekly", window: "weekly", remaining_fraction: -0.1, reset_time: "2026-12-16T16:36:00Z" }] },
+  ] });
+  const oddReading = await readAntigravityUsage({ env: odd.env, cwd: odd.home, now });
+  assert.deepEqual(oddReading.gemini.windows, [{ window: "5h", remainingFraction: 0.41, resetsAt: "2026-12-10T22:49:27.000Z" }]);
+  assert.deepEqual(oddReading.claudeGpt.windows, []);
 });
 
 test("readAntigravityUsage skips disabled buckets but keeps the rest of the pool and the other pool (#441)", async t => {
