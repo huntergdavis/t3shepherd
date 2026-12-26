@@ -705,7 +705,8 @@ test("alarm CLI dry run prints the change and saves nothing", async t => {
   t.after(() => rm(dir, { recursive: true, force: true }));
   const env = { PROVIDER_PACING_ALARM_STATE: join(dir, "state.json") };
   const report = computePacing([], { now: NOW });
-  report.services.push({ service: "codex", label: "Codex", state: "unavailable", action: "unavailable" });
+  report.services.push({ service: "codex", label: "Codex", state: "unavailable", action: "unavailable" },
+    { service: "claude", label: "Claude", state: "reported", action: "capped", capped: true });
   const logs = [];
   t.mock.method(console, "log", line => logs.push(line));
   let sent = false;
@@ -714,7 +715,10 @@ test("alarm CLI dry run prints the change and saves nothing", async t => {
     send: async () => { sent = true; return true; } });
   assert.equal(code, 0);
   assert.equal(sent, false);
-  assert.match(logs.join("\n"), /Codex · unavailable: ok -> unavailable/);
+  // #420 debounce: a first failed read is held (shown), a real limit is reported at once.
+  assert.match(logs.join("\n"), /Held \(#420\): codex unavailable after a failed read since \S+Z; reported only if it persists for 5 minutes\./);
+  assert.doesNotMatch(logs.join("\n"), /Codex · unavailable: ok -> unavailable/);
+  assert.match(logs.join("\n"), /Claude · capped: ok -> capped/);
   assert.match(logs.join("\n"), /Provider gateway report: opencode-go had 3 explicit inference-service overloads in the last 15 minutes\./);
   await assert.rejects(readFile(env.PROVIDER_PACING_ALARM_STATE, "utf8"));
   t.mock.method(console, "error", () => {});
