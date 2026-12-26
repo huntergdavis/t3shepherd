@@ -178,3 +178,47 @@ test("#420 review B2: a prior real stale reading does not count as a reported ou
   const same = await r.run([fallback("codex")], T0 + 10 * MIN);
   assert.deepEqual([same.changes, same.held], [[], []]);
 });
+
+test("#420 review N1: a failed read never clears or re-announces limits already reported", async t => {
+  const capped = ok("opencode-go", { capped: true, windows: [{ name: "monthly", u: 1 }] });
+  const limits = ["capped", "critical:monthly", "high:monthly"];
+  const high = ok("opencode-go", { windows: [{ name: "monthly", u: 0.96 }] });
+  const recovered = ok("opencode-go");
+  for (const [label, real, conditions] of [["capped", capped, limits], ["high/critical", high, ["critical:monthly", "high:monthly"]]]) {
+    // One failed read: no message; the next good read with the limit still there: no message either.
+    const blip = await harness(t);
+    await blip.run([real], T0);
+    assert.equal(blip.sent.length, 1, label + ": the limit is reported once");
+    const one = await blip.run([failed("opencode-go")], T0 + 10 * MIN);
+    assert.deepEqual(one.changes, [], label + ": one failed read: no message (no false 'ok')");
+    assert.deepEqual(one.conditions["opencode-go"], conditions, label + ": the reported limit is carried");
+    assert.deepEqual((await blip.run([real], T0 + 20 * MIN)).changes, [], label + ": good read, limit still there: no message");
+    assert.equal(blip.sent.length, 1);
+    // One failed read, then a good read with the limit gone: one 'ok'.
+    const gone = await harness(t);
+    await gone.run([real], T0);
+    await gone.run([failed("opencode-go")], T0 + 10 * MIN);
+    assert.deepEqual((await gone.run([recovered], T0 + 20 * MIN)).changes, [{ service: "opencode-go", before: conditions, after: [] }]);
+    assert.equal(gone.sent.length, 2);
+    // Two failed reads 5+ minutes apart: the outage is added to the limit, not swapped for it; recovery is one message.
+    const outage = await harness(t);
+    await outage.run([real], T0);
+    await outage.run([failed("opencode-go")], T0 + 10 * MIN);
+    const confirmed = await outage.run([failed("opencode-go")], T0 + 20 * MIN);
+    assert.deepEqual(confirmed.changes, [{ service: "opencode-go", before: conditions, after: [...conditions, "unavailable"].sort() }]);
+    assert.deepEqual((await outage.run([failed("opencode-go")], T0 + 30 * MIN)).changes, [], label + ": no repeats while it lasts");
+    assert.deepEqual((await outage.run([real], T0 + 40 * MIN)).changes,
+      [{ service: "opencode-go", before: [...conditions, "unavailable"].sort(), after: conditions }], label + ": outage over, limit stays");
+    assert.equal(outage.sent.length, 3);
+  }
+  // An agent quota refusal is read separately from the usage reading: it stays as currently reported.
+  const refusal = { quotaRefusal: { resetsAt: new Date(T0 + 60 * MIN).toISOString() } };
+  const r = await harness(t);
+  await r.run([ok("claude", refusal)], T0);
+  assert.equal(r.sent.length, 1);
+  const during = await r.run([{ ...failed("claude"), ...refusal }], T0 + 10 * MIN);
+  assert.deepEqual(during.changes, [], "refusal still recorded during a failed read: no message");
+  assert.deepEqual(during.conditions.claude, ["capped", "quota-refusal"]);
+  assert.deepEqual((await r.run([ok("claude", refusal)], T0 + 20 * MIN)).changes, []);
+  assert.equal(r.sent.length, 1);
+});
