@@ -134,10 +134,39 @@ export function poolradTooltip(refreshedAt, now = Date.now()) {
     ? "Poolrad progress is stale; last successful refresh " + new Date(refreshed).toISOString() : "";
 }
 
-export function compactDeskStatus(config, go, antigravity, poolradPercent, now = Date.now(), pacing = null) {
-  const poolrad = Number.isFinite(poolradPercent) && poolradPercent >= 0 && poolradPercent <= 100
-    ? poolradPercent.toFixed(1) + "%" : "—";
+// The Desk's Poolrad figure is the share of functions in readable C
+// (docs/re/readable_progress.json), labelled as such; without that manifest it
+// is an em dash, never the merged-functions percentage.
+export function compactDeskStatus(config, go, antigravity, poolradReadablePercent, now = Date.now(), pacing = null) {
+  const poolrad = Number.isFinite(poolradReadablePercent) && poolradReadablePercent >= 0 && poolradReadablePercent <= 100
+    ? poolradReadablePercent.toFixed(1) + "% readable" : "—";
   return compactProviderUsage(config, go, antigravity, now, pacing) + " | Poolrad " + poolrad;
+}
+
+// The Poolrad fields of a Desk payload (bootstrap desk or host status). Only
+// the readable-C fields are used: a payload with just the old poolradPercent
+// (merged functions) yields no figure, so the bar shows a dash.
+export function poolradFromPayload(source) {
+  return { readablePercent: source?.poolradReadablePercent, readable: source?.poolradReadable,
+    total: source?.poolradTotal, reason: source?.poolradReason, refreshedAt: source?.poolradRefreshedAt };
+}
+
+// The Desk's top-bar text and title for a payload.
+export function compactDeskView(config, go, antigravity, payload, now = Date.now(), pacing = null) {
+  const poolrad = poolradFromPayload(payload);
+  return { text: compactDeskStatus(config, go, antigravity, poolrad.readablePercent, now, pacing), title: poolradStatusTooltip(poolrad, now) };
+}
+
+// Tooltip: "N of 771 functions in readable C", or why there is no figure, then
+// the freshness note (poolradTooltip) when there is one.
+export function poolradStatusTooltip({ readable, total, reason, refreshedAt } = {}, now = Date.now()) {
+  const counted = Number.isInteger(readable) && Number.isInteger(total) && total > 0 && readable >= 0 && readable <= total;
+  const first = counted ? `${readable} of ${total} functions in readable C`
+    : reason === "missing" ? "Poolrad readable-C progress unavailable: docs/re/readable_progress.json is not on main yet."
+    : reason === "invalid" ? "Poolrad readable-C progress unavailable: docs/re/readable_progress.json on main is not the expected {readable_c_callables, locked_denominator: 771}."
+    : "Poolrad readable-C progress has not been read yet.";
+  const freshness = poolradTooltip(refreshedAt, now);
+  return freshness ? first + "\n" + freshness : first;
 }
 
 export function nextProviderReset(config, go, antigravity, now = Date.now()) {

@@ -79,10 +79,11 @@ test("each window expires independently, including a refreshing Gemini cache", (
 });
 
 
-test("the Desk appends Poolrad to the provider statuses and falls back without changing them", () => {
+test("the Desk appends Poolrad readable C to the provider statuses and falls back without changing them", () => {
   const providers = compactProviderUsage(null, null, null);
-  assert.equal(compactDeskStatus(null, null, null, 381 * 100 / 813), providers + " | Poolrad 46.9%");
-  assert.equal(compactDeskStatus(null, null, null, 0), providers + " | Poolrad 0.0%");
+  assert.equal(compactDeskStatus(null, null, null, 469 * 100 / 771), providers + " | Poolrad 60.8% readable");
+  assert.equal(compactDeskStatus(null, null, null, 0), providers + " | Poolrad 0.0% readable");
+  assert.equal(compactDeskStatus(null, null, null, 100), providers + " | Poolrad 100.0% readable");
   for (const unavailable of [null, undefined, NaN, "46.9", 101, -1]) {
     assert.equal(compactDeskStatus(null, null, null, unavailable), providers + " | Poolrad —");
   }

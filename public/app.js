@@ -1,4 +1,4 @@
-import { compactDeskStatus, nextProviderReset, poolradTooltip } from "./compact-provider-usage.js";
+import { compactDeskView, nextProviderReset, poolradFromPayload } from "./compact-provider-usage.js";
 import { formatDeskTime, pacingCardLines } from "./provider-pacing-card.js";
 import { providerRenderer } from "./provider-panel.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
@@ -52,7 +52,7 @@ if (themePicker) {
 
 let compactHostRefresh, compactHostEnvironment, compactHostSample, compactHostReceivedAt, compactHostReceivedWall, workspaceEnvironment;
 let compactProviderPolls = [], compactProviderConfig, compactProviderGo, compactProviderGemini, compactProviderPacing, compactProviderExpiry, compactProviderRenderer;
-let compactPoolradPercent, compactPoolradRefreshedAt;
+let compactPoolrad, compactPoolradRefreshedAt;
 const compactProviderNode = document.querySelector("#compact-provider-usage");
 compactProviderNode?.addEventListener("keydown", event => {
   if (event.key !== "Home" && event.key !== "End") return;
@@ -63,10 +63,11 @@ function renderCompactProviders() {
   clearTimeout(compactProviderExpiry);
   if (!compactProviderNode) return;
   const now = Date.now();
-  compactProviderNode.textContent = compactDeskStatus(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolradPercent, now, compactProviderPacing);
+  const view = compactDeskView(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolrad, now, compactProviderPacing);
+  compactProviderNode.textContent = view.text;
   const hasRefreshedAt = compactPoolradRefreshedAt !== null && compactPoolradRefreshedAt !== undefined && compactPoolradRefreshedAt !== "";
   const refreshed = hasRefreshedAt ? Number(compactPoolradRefreshedAt) : NaN;
-  compactProviderNode.title = poolradTooltip(compactPoolradRefreshedAt, now);
+  compactProviderNode.title = view.title;
   const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
   const staleAt = Number.isFinite(refreshed) && refreshed + 60 * 60_000 > now ? refreshed + 60 * 60_000 + 1 : null;
   const nextRender = [reset, staleAt].filter(value => value !== null).sort((a, b) => a - b)[0] ?? null;
@@ -75,10 +76,14 @@ function renderCompactProviders() {
     compactProviderExpiry?.unref?.();
   }
 }
-function renderCompactPoolrad(value, refreshedAt) {
-  if (value === compactPoolradPercent && refreshedAt === compactPoolradRefreshedAt) return;
-  compactPoolradPercent = value;
-  compactPoolradRefreshedAt = refreshedAt;
+// `source` is the bootstrap desk or the host status: poolradReadablePercent,
+// poolradReadable, poolradTotal, poolradReason, poolradRefreshedAt.
+function renderCompactPoolrad(source) {
+  const next = poolradFromPayload(source);
+  if (JSON.stringify(next) === JSON.stringify(poolradFromPayload(compactPoolrad))) return;
+  compactPoolrad = source ? { poolradReadablePercent: next.readablePercent, poolradReadable: next.readable, poolradTotal: next.total,
+    poolradReason: next.reason, poolradRefreshedAt: next.refreshedAt } : undefined;
+  compactPoolradRefreshedAt = next.refreshedAt;
   renderCompactProviders();
 }
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
@@ -160,7 +165,7 @@ function setCompactHost(next) {
     compactHostRefresh?.stop();
     for (const poll of compactProviderPolls) poll.stop();
     compactProviderPolls = [];
-    compactProviderConfig = compactProviderGo = compactProviderGemini = compactProviderPacing = compactPoolradPercent = compactPoolradRefreshedAt = undefined;
+    compactProviderConfig = compactProviderGo = compactProviderGemini = compactProviderPacing = compactPoolrad = compactPoolradRefreshedAt = undefined;
     renderCompactProviders();
     compactHostRefresh = null;
     compactHostEnvironment = environmentId;
@@ -168,7 +173,7 @@ function setCompactHost(next) {
     hostToggle.setAttribute("aria-expanded", "false");
   }
   renderCompactHost(next?.desk.host);
-  renderCompactPoolrad(next?.desk.poolradPercent, next?.desk.poolradRefreshedAt);
+  renderCompactPoolrad(next?.desk);
   if (environmentId && !compactHostRefresh) {
     let authority;
     compactHostRefresh = createHostRefresh({
@@ -184,7 +189,7 @@ function setCompactHost(next) {
           return;
         }
         renderCompactHost(nextStatus.host);
-        renderCompactPoolrad(nextStatus.poolradPercent, nextStatus.poolradRefreshedAt);
+        renderCompactPoolrad(nextStatus);
       },
       failed(error) {
         if (authority >= verifiedDeskRead) handleDeskAccessLoss(error);
