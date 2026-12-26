@@ -48,11 +48,13 @@ async function setup(t) {
     PATH: process.env.PATH, HOME: home, PI_START_GATE_REAL: fake, PI_START_GATE_DIR: join(home, "gate"),
     PI_START_GATE_EXTENSION: extension, PI_START_GATE_SLOTS: "2", PI_START_GATE_WAIT_S: "5",
     PI_START_GATE_READY_S: "8", PI_START_GATE_KILL_GRACE_S: "1", FAKE_LOG: log,
+    PI_START_GATE_STATE: join(home, "state"),
   };
   const events = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map(JSON.parse);
   const starts = async () => (await events()).filter((event) => event.at !== undefined);
   const readies = async () => (await events()).filter((event) => event.readyAt !== undefined);
-  return { home, env, starts, readies };
+  const gateLog = () => readFile(join(home, "state", "gate.log"), "utf8").catch(() => "");
+  return { home, env, starts, readies, gateLog, extension };
 }
 
 // Starts the gate like T3 starts Pi: piped stdio, resolves with exit info.
@@ -93,8 +95,10 @@ test("#599: an RPC start keeps T3's PID and stdio, and a ready Pi keeps running 
   assert.match(result.stdout, /"started"[\s\S]*"get_state"/, "stdin and stdout reach Pi directly");
   const [only] = await f.starts();
   assert.equal(only.pid, run.child.pid);
-  assert.deepEqual(only.args, ["--mode", "rpc", "--extension", "/x/ext.ts"]);
+  assert.deepEqual(only.args, ["--mode", "rpc", "--extension", "/x/ext.ts", "--extension", f.extension],
+    "the readiness extension is added explicitly");
   assert.equal(only.readyFile, true);
+  assert.match(await f.gateLog(), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ready pid=\d+ age=\d+s$/m, "readiness time is logged");
 });
 
 test("#599: a start that never reports ready is stopped and T3 sees its stdout close", { timeout: 90_000 }, async t => {
@@ -104,7 +108,7 @@ test("#599: a start that never reports ready is stopped and T3 sees its stdout c
   const result = await run.exited;
   assert.equal(result.signal, "SIGTERM");
   assert.ok(closedMs >= 3_000 && closedMs < 6_000, "stdout closed " + closedMs + " ms after start (deadline 3 s)");
-  assert.match(await readFile(join(f.home, "gate", "gate.log"), "utf8"), /not ready after 3s: stopping/);
+  assert.match(await f.gateLog(), /Z kill: not ready, SIGTERM pid=\d+ age=[34]s$/m);
 });
 
 test("#599: a stuck start that ignores SIGTERM is killed after the grace period", { timeout: 90_000 }, async t => {
@@ -113,7 +117,7 @@ test("#599: a stuck start that ignores SIGTERM is killed after the grace period"
   const result = await run.exited;
   assert.equal(result.signal, "SIGKILL");
   assert.ok(result.ms >= 6_000 && result.ms < 9_000, "killed " + result.ms + " ms after start (deadline 5 s + 1 s grace)");
-  assert.match(await readFile(join(f.home, "gate", "gate.log"), "utf8"), /SIGKILL/);
+  assert.match(await f.gateLog(), /kill: still running, SIGKILL pid=\d+ age=\d+s/);
 });
 
 test("#599: three simultaneous starts with two slots: the third waits until a slot is released", { timeout: 90_000 }, async t => {
@@ -141,10 +145,39 @@ test("#599: with no slot free within the wait, the start fails fast (exit 75) in
   const result = await blocked.exited;
   assert.equal(result.code, 75);
   assert.ok(result.ms < 3_000, "failed after " + result.ms + " ms");
-  assert.match(result.stderr, /no Pi start slot free/);
+  assert.match(result.stderr, /^start gate: no slot free within 1s \(exit 75\)$/m);
+  assert.match(await f.gateLog(), /no-slot wait=1s exit=75/);
   holder.child.stdin.end();
   await holder.exited;
   assert.equal((await f.starts()).length, 1, "the refused start never launched Pi");
+});
+
+test("#599: the ready timeout comes from the conf file without a code change; 0 means never stop", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const { PI_START_GATE_READY_S, ...env } = f.env;
+  await writeFile(join(f.home, "ready-seconds"), "2\n");
+  const conf = start(env, undefined, { PI_START_GATE_CONF: join(f.home, "ready-seconds"), FAKE_READY_MS: "-1" });
+  const result = await conf.exited;
+  assert.equal(result.signal, "SIGTERM");
+  assert.ok(result.ms < 5_000, "stopped at the conf file's 2 s: " + result.ms + " ms");
+  await writeFile(join(f.home, "ready-seconds"), "0\n");
+  const never = start(env, undefined, { PI_START_GATE_CONF: join(f.home, "ready-seconds"), FAKE_READY_MS: "-1" });
+  await new Promise((done) => setTimeout(done, 3_000));
+  assert.equal(never.child.exitCode, null, "0 disables stopping");
+  never.child.stdin.end();
+  assert.equal((await never.exited).code, 0);
+});
+
+test("#599: with T3's --no-extensions the readiness extension is still loaded explicitly", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const run = start(f.env, ["--mode", "rpc", "--no-session", "--offline", "--no-extensions"], { FAKE_READY_MS: "100" });
+  for (let i = 0; !(await f.gateLog()).includes(" ready "); i++) {
+    assert.ok(i < 200, "ready logged");
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  run.child.stdin.end();
+  await run.exited;
+  assert.deepEqual((await f.starts())[0].args, ["--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--extension", f.extension]);
 });
 
 test("#599: fail-open: no usable state directory or no readiness extension never blocks or stops Pi", { timeout: 90_000 }, async t => {

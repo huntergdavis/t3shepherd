@@ -1,7 +1,9 @@
-// t3-start-ready (#599): readiness signal for scripts/pi-start-gate.sh. A
-// no-op unless the gate set PI_START_GATE_READY_FILE for this Pi process. On
-// the first session_start, which Pi emits after every extension has loaded,
-// it creates that file; the gate then releases its start slot and stops
+// t3-start-ready (#599): readiness signal for scripts/pi-start-gate.sh, which
+// loads it explicitly (`--extension`) for each gated RPC start; it is not
+// installed among Pi's auto-discovered extensions. A no-op unless the gate set
+// PI_START_GATE_READY_FILE. On the first session_start, which Pi emits after
+// every extension has loaded and before it reads any RPC request, it creates
+// that file; the gate then releases its start slot and stops
 // watching the start deadline. The variable is removed from this process's
 // environment at load, so tool and shell children never inherit it.
 import { closeSync, openSync } from "node:fs";
