@@ -1,37 +1,58 @@
 #!/bin/sh
 # pi-start-gate (#599): T3's Pilot Pi binaryPath points here. Every Pi
-# invocation that is not `--mode rpc` execs the real Pi launcher at once.
-# For an RPC start (one per T3 provider session) it:
-#  - waits up to PI_START_GATE_WAIT_S for one of PI_START_GATE_SLOTS flock
-#    slots, so at most that many Pi sessions start at the same time; with no
-#    free slot it exits 75 at once ("start gate: no slot"), which T3 reports
-#    as "pi process exited with code 75";
+# invocation that is not a T3 session start execs the real Pi launcher at
+# once, ungated.
+# For a T3 session start (see below) it:
+#  - waits for one of PI_START_GATE_SLOTS flock slots, so at most that many
+#    Pi sessions start at the same time, for up to PI_START_GATE_WAIT_S (50)
+#    seconds from its own start, inside T3's 60 s new_session limit; only
+#    then it exits 75 ("start gate: no slot after Ns"), which T3 reports as
+#    "pi process exited with code 75";
 #  - adds `--extension <t3-start-ready.js>` (explicit, so it loads even with
 #    T3's --no-extensions) and execs the real Pi in this same process (T3
 #    keeps its PID and talks to Pi's stdio directly; no proxy);
 #  - leaves a watchdog that releases the slot when that extension reports
 #    Pi's first session_start (startup, before any RPC request), or Pi exits,
 #    and that stops a Pi whose ready file never appeared within the ready
-#    timeout (SIGTERM, then SIGKILL), so T3 sees Pi's stdout close and fails
+#    timeout (after ready the watchdog exits and never acts again) (SIGTERM, then SIGKILL), so T3 sees Pi's stdout close and fails
 #    the run promptly. Every kill, slot refusal and readiness time is logged
 #    (UTC time, pid, age; never the environment or arguments).
+# Timers use milliseconds (GNU date %N), so a deadline of N seconds acts
+# between N and N+0.25 seconds after exec, never before.
 # The ready timeout is PI_START_GATE_READY_S, else the number in the
 # PI_START_GATE_CONF file, else 75; 0 disables stopping (slot cap only).
 # Fail-open: if the gate cannot work (no flock, no state directory, no fifo,
 # no readiness extension), it execs Pi normally.
 real=${PI_START_GATE_REAL:-$HOME/.pi/agent/bin/pi}
 
+# Only T3's own session starts are gated: `--mode rpc` together with the
+# extension T3 adds to every provider session (`--extension
+# .../pi-t3-mcp-extension.ts`). Anything else, including the owner typing
+# `pi` in a terminal, execs the real Pi untouched.
 rpc=0
+t3=0
 previous=
 for argument in "$@"; do
-  if [ "$previous" = "--mode" ] && [ "$argument" = "rpc" ]; then rpc=1; fi
-  if [ "$argument" = "--mode=rpc" ]; then rpc=1; fi
+  case $previous in
+    --mode) [ "$argument" = rpc ] && rpc=1 ;;
+    --extension|-e) case $argument in */pi-t3-mcp-extension.ts) t3=1 ;; esac ;;
+  esac
+  case $argument in
+    --mode=rpc) rpc=1 ;;
+    --extension=*/pi-t3-mcp-extension.ts) t3=1 ;;
+  esac
   previous=$argument
 done
-if [ "$rpc" != 1 ] || [ "${PI_START_GATE:-on}" = off ]; then exec "$real" "$@"; fi
+if [ "$rpc" != 1 ] || [ "$t3" != 1 ] || [ "${PI_START_GATE:-on}" = off ]; then exec "$real" "$@"; fi
+now_ms() {
+  t=$(date +%s%3N)
+  case $t in ''|*[!0-9]*) t=$(( $(date +%s) * 1000 )) ;; esac
+  echo "$t"
+}
+gate_start=$(now_ms)
 
 slots=${PI_START_GATE_SLOTS:-2}
-wait_s=${PI_START_GATE_WAIT_S:-30}
+wait_s=${PI_START_GATE_WAIT_S:-50}
 grace_s=${PI_START_GATE_KILL_GRACE_S:-5}
 state=${PI_START_GATE_STATE:-$HOME/.local/share/t3shepard/pi-start-gate}
 conf=${PI_START_GATE_CONF:-$state/ready-seconds}
@@ -65,7 +86,7 @@ log() {
     printf '%s %s pid=%s age=%ss\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$pi_pid" "$2" >> "$logfile"
   ) 2>/dev/null
 }
-now() { date +%s; }
+age() { echo $(( ($(now_ms) - $1) / 1000 )); }
 pi_pid=$$
 
 (
@@ -73,8 +94,9 @@ pi_pid=$$
   answer() { [ "$answered" = 1 ] || { answered=1; printf '%s\n' "$1" > "$fifo"; }; }
   trap 'answer error' EXIT
   acquired=
-  queued=$(now)
-  end=$(( queued + wait_s ))
+  # The slot wait counts against T3's 60 s new_session limit, which starts
+  # with this process: wait at most wait_s from the gate's own start.
+  end=$(( gate_start + wait_s * 1000 ))
   while :; do
     slot=1
     while [ "$slot" -le "$slots" ]; do
@@ -82,29 +104,30 @@ pi_pid=$$
       exec 9>&-
       slot=$((slot + 1))
     done
-    [ "$(now)" -ge "$end" ] && break
+    [ "$(now_ms)" -ge "$end" ] && break
     sleep 0.2
   done
-  if [ -z "$acquired" ]; then log "no-slot wait=${wait_s}s exit=75" "$(( $(now) - queued ))"; answer busy; exit 0; fi
+  if [ -z "$acquired" ]; then log "no-slot exit=75" "$(age "$gate_start")"; answer busy; exit 0; fi
   answer go
-  start=$(now)
+  start=$(now_ms)
   hold=$ready_s
   [ "$hold" -gt 0 ] || hold=75
+  hold_ms=$(( hold * 1000 ))
   while kill -0 "$pi_pid" 2>/dev/null; do
-    if [ -e "$ready" ]; then rm -f "$ready"; log ready "$(( $(now) - start ))"; exit 0; fi
-    if [ $(( $(now) - start )) -ge "$hold" ]; then
+    if [ -e "$ready" ]; then rm -f "$ready"; log ready "$(age "$start")"; exit 0; fi
+    if [ $(( $(now_ms) - start )) -ge "$hold_ms" ]; then
       # Stop only a Pi whose ready file never appeared (checked once more here).
       if [ "$watch" = 1 ] && [ ! -e "$ready" ]; then
-        log "kill: not ready, SIGTERM" "$(( $(now) - start ))"
+        log "kill: not ready, SIGTERM" "$(age "$start")"
         kill -TERM "$pi_pid" 2>/dev/null
         waited=0
         while [ "$waited" -lt "$grace_s" ] && kill -0 "$pi_pid" 2>/dev/null; do sleep 1; waited=$((waited + 1)); done
         if kill -0 "$pi_pid" 2>/dev/null; then
-          log "kill: still running, SIGKILL" "$(( $(now) - start ))"
+          log "kill: still running, SIGKILL" "$(age "$start")"
           kill -KILL "$pi_pid" 2>/dev/null
         fi
       else
-        log "slot released at timeout without readiness (not stopped)" "$(( $(now) - start ))"
+        log "slot released at timeout without readiness (not stopped)" "$(age "$start")"
       fi
       rm -f "$ready"
       exit 0
@@ -122,7 +145,7 @@ case $decision in
     export PI_START_GATE_READY_FILE
     exec "$real" "$@" ;;
   busy)
-    printf 'start gate: no slot free within %ss (exit 75)\n' "$wait_s" >&2
+    printf 'start gate: no slot after %ss (exit 75)\n' "$(age "$gate_start")" >&2
     exit 75 ;;
   *) exec "$real" "$@" ;;
 esac

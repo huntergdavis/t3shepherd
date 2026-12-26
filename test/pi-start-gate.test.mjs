@@ -58,7 +58,8 @@ async function setup(t) {
 }
 
 // Starts the gate like T3 starts Pi: piped stdio, resolves with exit info.
-function start(env, args = ["--mode", "rpc", "--extension", "/x/ext.ts"], extra = {}) {
+const T3_ARGS = ["--mode", "rpc", "--extension", "/x/caches/pi-t3-mcp-extension.ts"];
+function start(env, args = T3_ARGS, extra = {}) {
   const child = spawn("sh", [gate, ...args], { env: { ...env, ...extra }, stdio: ["pipe", "pipe", "pipe"] });
   const begun = Date.now();
   let stdout = "", stderr = "";
@@ -95,7 +96,7 @@ test("#599: an RPC start keeps T3's PID and stdio, and a ready Pi keeps running 
   assert.match(result.stdout, /"started"[\s\S]*"get_state"/, "stdin and stdout reach Pi directly");
   const [only] = await f.starts();
   assert.equal(only.pid, run.child.pid);
-  assert.deepEqual(only.args, ["--mode", "rpc", "--extension", "/x/ext.ts", "--extension", f.extension],
+  assert.deepEqual(only.args, [...T3_ARGS, "--extension", f.extension],
     "the readiness extension is added explicitly");
   assert.equal(only.readyFile, true);
   assert.match(await f.gateLog(), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ready pid=\d+ age=\d+s$/m, "readiness time is logged");
@@ -145,8 +146,8 @@ test("#599: with no slot free within the wait, the start fails fast (exit 75) in
   const result = await blocked.exited;
   assert.equal(result.code, 75);
   assert.ok(result.ms < 3_000, "failed after " + result.ms + " ms");
-  assert.match(result.stderr, /^start gate: no slot free within 1s \(exit 75\)$/m);
-  assert.match(await f.gateLog(), /no-slot wait=1s exit=75/);
+  assert.match(result.stderr, /^start gate: no slot after [12]s \(exit 75\)$/m);
+  assert.match(await f.gateLog(), /no-slot exit=75 pid=\d+ age=[12]s/);
   holder.child.stdin.end();
   await holder.exited;
   assert.equal((await f.starts()).length, 1, "the refused start never launched Pi");
@@ -168,16 +169,57 @@ test("#599: the ready timeout comes from the conf file without a code change; 0 
   assert.equal((await never.exited).code, 0);
 });
 
-test("#599: with T3's --no-extensions the readiness extension is still loaded explicitly", { timeout: 90_000 }, async t => {
+test("#599: only T3 session starts are gated; a terminal pi or any other invocation runs untouched", { timeout: 90_000 }, async t => {
   const f = await setup(t);
-  const run = start(f.env, ["--mode", "rpc", "--no-session", "--offline", "--no-extensions"], { FAKE_READY_MS: "100" });
+  const ungated = [[], ["--mode", "rpc"], ["--mode", "rpc", "--no-session", "--no-extensions"],
+    ["--mode", "rpc", "--extension", "/tmp/t3-pi-suggestion-x/suggestion-guard.ts"],
+    ["--mode", "rpc", "--extension", "/x/evil-pi-t3-mcp-extension.ts"], ["--mode", "rpc", "--extension", "/x/pi-t3-mcp-extension.ts.bak"],
+    ["--extension", "/x/pi-t3-mcp-extension.ts"], ["-p", "hello", "--extension", "/x/pi-t3-mcp-extension.ts"]];
+  for (const args of ungated) {
+    const run = start(f.env, args, { FAKE_READY_MS: "-1" });
+    run.child.stdin.end();
+    assert.equal((await run.exited).code, 0, args.join(" "));
+    const last = (await f.starts()).at(-1);
+    assert.deepEqual(last.args, args, "arguments untouched: " + args.join(" "));
+    assert.equal(last.readyFile, false, "ungated: " + args.join(" "));
+  }
+  assert.equal(existsSync(join(f.home, "gate")), false, "no gate state for ungated runs");
+  for (const args of [["--mode", "rpc", "-e", "/x/pi-t3-mcp-extension.ts"], ["--mode=rpc", "--extension=/x/pi-t3-mcp-extension.ts"]]) {
+    const run = start(f.env, args, { FAKE_READY_MS: "100" });
+    run.child.stdin.end();
+    await run.exited;
+    const last = (await f.starts()).at(-1);
+    assert.equal(last.readyFile, true, "gated: " + args.join(" "));
+    assert.deepEqual(last.args, [...args, "--extension", f.extension]);
+  }
+});
+
+test("#599: the deadline ends at ready: a Pi ready before it is never stopped, one not ready is", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  // Scaled boundary (deadline 6 s): ready at ~4 s survives well past 6 s, and its watchdog has exited
+  // (the only slot is free again); never ready by 6 s is stopped at 6 s.
+  const extra = { PI_START_GATE_READY_S: "6", PI_START_GATE_SLOTS: "1" };
+  const early = start(f.env, undefined, { ...extra, FAKE_READY_MS: "3000" });
   for (let i = 0; !(await f.gateLog()).includes(" ready "); i++) {
     assert.ok(i < 200, "ready logged");
     await new Promise((done) => setTimeout(done, 100));
   }
-  run.child.stdin.end();
-  await run.exited;
-  assert.deepEqual((await f.starts())[0].args, ["--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--extension", f.extension]);
+  const next = start(f.env, undefined, { ...extra, FAKE_READY_MS: "100" });
+  for (let i = 0; (await f.starts()).length < 2; i++) {
+    assert.ok(i < 100, "the slot was released at ready");
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  next.child.stdin.end();
+  await next.exited;
+  await new Promise((done) => setTimeout(done, 5_000));
+  assert.equal(early.child.exitCode, null, "still running past the deadline after ready");
+  assert.doesNotMatch(await f.gateLog(), /kill/);
+  early.child.stdin.end();
+  assert.equal((await early.exited).code, 0);
+  const late = start(f.env, undefined, { ...extra, FAKE_READY_MS: "8000" });
+  const result = await late.exited;
+  assert.equal(result.signal, "SIGTERM", "not ready at the deadline: stopped");
+  assert.ok(result.ms >= 6_000 && result.ms < 8_500, result.ms + " ms");
 });
 
 test("#599: fail-open: no usable state directory or no readiness extension never blocks or stops Pi", { timeout: 90_000 }, async t => {
@@ -188,7 +230,7 @@ test("#599: fail-open: no usable state directory or no readiness extension never
   noDir.child.stdin.end();
   assert.equal((await noDir.exited).code, 0);
   assert.equal((await f.starts())[0].readyFile, false, "Pi ran ungated");
-  // Without the extension Pi cannot report ready; the gate keeps the slot to the deadline but never stops Pi.
+  // Without the readiness extension file Pi cannot report ready; the gate keeps the slot to the deadline but never stops Pi.
   const noExtension = start(f.env, undefined, { PI_START_GATE_EXTENSION: join(f.home, "absent.js"), FAKE_READY_MS: "-1" });
   await new Promise((done) => setTimeout(done, 4_500));
   assert.equal(noExtension.child.exitCode, null);
