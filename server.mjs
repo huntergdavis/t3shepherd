@@ -276,6 +276,9 @@ const poolradProgress = createPoolradProgress({
   timeoutMs: Number(process.env.DESK_POOLRAD_FETCH_TIMEOUT_MS) || undefined,
 });
 poolradProgress.start();
+// The Desk's Poolrad figure: functions in readable C (docs/re/readable_progress.json).
+const poolradFields = (poolrad) => ({ poolradReadablePercent: poolrad.readablePercent, poolradReadable: poolrad.readable,
+  poolradTotal: poolrad.total, poolradReason: poolrad.reason, poolradRefreshedAt: poolrad.refreshedAt });
 // The GoModel dashboard sidecar's private socket. The Desk holds no gateway credential.
 const goModelDashboard = createDashboardClient(process.env.DESK_GOMODEL_DASHBOARD_SOCKET);
 
@@ -549,10 +552,8 @@ async function api(req, res, route) {
       // Status carries no lane identity, so it keeps the plain environment-scoped read.
       environment = await descriptor();
       if (hostOnly) {
-        desk.poolradPercent = poolrad.percent;
-        desk.poolradRefreshedAt = poolrad.refreshedAt;
-        return json(res, { environmentId: environment.environmentId, host: desk.host,
-          poolradPercent: desk.poolradPercent, poolradRefreshedAt: desk.poolradRefreshedAt });
+        Object.assign(desk, poolradFields(poolrad));
+        return json(res, { environmentId: environment.environmentId, host: desk.host, ...poolradFields(poolrad) });
       }
       Object.assign(desk, await playStatus.read());
       // Status reads only shell.projects below (workspace roots and usage), never a thread row.
@@ -584,8 +585,7 @@ async function api(req, res, route) {
         let after = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
         if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
           throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
-        desk.poolradPercent = poolrad.percent;
-        desk.poolradRefreshedAt = poolrad.refreshedAt;
+        Object.assign(desk, poolradFields(poolrad));
         if (warmLease) {
           const finalEnvironment = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
           if (finalEnvironment.environmentId !== bound.environment.environmentId)

@@ -332,16 +332,16 @@ test("GET bootstrap refreshes ordered advances and falls cold on an uncertain fi
   const dir = await mkdtemp(path.join(os.tmpdir(), "warm-bootstrap-route-"));
   const repo = path.join(dir, "poolrad");
   await mkdir(path.join(repo, "docs", "re"), { recursive: true });
-  await writeFile(path.join(repo, "docs/re/progress.json"), JSON.stringify({ merged_c_callables: 381, locked_denominator: 813 }));
+  await writeFile(path.join(repo, "docs/re/readable_progress.json"), JSON.stringify({ readable_c_callables: 381, locked_denominator: 771 }));
   const git = (...args) => execFileSync("git", ["-C", repo, ...args], { stdio: "ignore" });
-  git("init", "-q"); git("add", "docs/re/progress.json");
+  git("init", "-q"); git("add", "docs/re/readable_progress.json");
   git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Progress fixture");
   git("update-ref", "refs/remotes/origin/main", "HEAD");
   const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
   const gateDir = path.join(dir, "poolrad-gate"), binDir = path.join(dir, "bin");
   await mkdir(gateDir, { recursive: true }); await mkdir(binDir, { recursive: true });
   await writeFile(path.join(binDir, "git"), `#!/bin/sh
-if [ -f ${JSON.stringify(gateDir + "/gate")} ] && [ "$1" = "-C" ] && [ "$3" = "show" ] && [ "$4" = "refs/remotes/origin/main:docs/re/progress.json" ]; then
+if [ -f ${JSON.stringify(gateDir + "/gate")} ] && [ "$1" = "-C" ] && [ "$3" = "show" ] && [ "$4" = "refs/remotes/origin/main:docs/re/readable_progress.json" ]; then
   trap '' TERM
   echo started > ${JSON.stringify(gateDir + "/started")}
   while [ ! -f ${JSON.stringify(gateDir + "/release")} ]; do sleep 0.02; done
