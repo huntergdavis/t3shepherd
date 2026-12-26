@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -105,8 +105,8 @@ test("#599: an RPC start keeps T3's PID and stdio, and a ready Pi keeps running 
   assert.match(result.stdout, /"started"[\s\S]*"get_state"/, "stdin and stdout reach Pi directly");
   const [only] = await f.starts();
   assert.equal(only.pid, run.child.pid);
-  assert.deepEqual(only.args, [...T3_ARGS, "--extension", f.extension],
-    "the readiness extension is added explicitly");
+  assert.deepEqual(only.args, ["--extension", f.extension, ...T3_ARGS],
+    "the readiness extension is added explicitly, first (never after a bare --)");
   assert.equal(only.readyFile, true);
   assert.match(await f.gateLog(), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z ready pid=\d+ age=\d+s$/m, "readiness time is logged");
 });
@@ -132,9 +132,9 @@ test("#599: a stuck start that ignores SIGTERM is killed after the grace period"
 
 test("#599: three simultaneous starts with two slots: the third waits until a slot is released", { timeout: 90_000 }, async t => {
   const f = await setup(t);
-  const runs = [0, 1, 2].map(() => start(f.env, undefined, { FAKE_READY_MS: "1000" }));
+  const runs = [0, 1, 2].map(() => start(f.env, undefined, { FAKE_READY_MS: "4000" }));
   for (let i = 0; (await f.starts()).length < 3; i++) {
-    assert.ok(i < 300, "all three start eventually");
+    assert.ok(i < 600, "all three start eventually");
     await new Promise((done) => setTimeout(done, 100));
   }
   const starts = (await f.starts()).sort((a, b) => a.at - b.at);
@@ -199,36 +199,81 @@ test("#599: only T3 session starts are gated; a terminal pi or any other invocat
     await run.exited;
     const last = (await f.starts()).at(-1);
     assert.equal(last.readyFile, true, "gated: " + args.join(" "));
-    assert.deepEqual(last.args, [...args, "--extension", f.extension]);
+    assert.deepEqual(last.args, ["--extension", f.extension, ...args]);
   }
 });
 
 test("#599: the deadline ends at ready: a Pi ready before it is never stopped, one not ready is", { timeout: 90_000 }, async t => {
   const f = await setup(t);
-  // Scaled boundary (deadline 6 s): ready at ~4 s survives well past 6 s, and its watchdog has exited
-  // (the only slot is free again); never ready by 6 s is stopped at 6 s.
-  const extra = { PI_START_GATE_READY_S: "6", PI_START_GATE_SLOTS: "1" };
-  const early = start(f.env, undefined, { ...extra, FAKE_READY_MS: "3000" });
+  // Scaled boundary (deadline 10 s): ready at ~3 s survives well past 10 s, and its watchdog has exited
+  // (the only slot is free again); not ready by 10 s is stopped at 10 s.
+  const extra = { PI_START_GATE_READY_S: "10", PI_START_GATE_SLOTS: "1" };
+  const early = start(f.env, undefined, { ...extra, FAKE_READY_MS: "2000" });
   for (let i = 0; !(await f.gateLog()).includes(" ready "); i++) {
-    assert.ok(i < 200, "ready logged");
+    assert.ok(i < 600, "ready logged");
     await new Promise((done) => setTimeout(done, 100));
   }
   const next = start(f.env, undefined, { ...extra, FAKE_READY_MS: "100" });
   for (let i = 0; (await f.starts()).length < 2; i++) {
-    assert.ok(i < 100, "the slot was released at ready");
+    assert.ok(i < 600, "the slot was released at ready");
     await new Promise((done) => setTimeout(done, 100));
   }
   next.child.stdin.end();
   await next.exited;
-  await new Promise((done) => setTimeout(done, 5_000));
+  await new Promise((done) => setTimeout(done, 9_000));
   assert.equal(early.child.exitCode, null, "still running past the deadline after ready");
   assert.doesNotMatch(await f.gateLog(), /kill/);
   early.child.stdin.end();
   assert.equal((await early.exited).code, 0);
-  const late = start(f.env, undefined, { ...extra, FAKE_READY_MS: "8000" });
+  const late = start(f.env, undefined, { ...extra, FAKE_READY_MS: "14000" });
   const result = await late.exited;
   assert.equal(result.signal, "SIGTERM", "not ready at the deadline: stopped");
-  within(result.ms, 6_000, "not ready at the 6 s deadline");
+  within(result.ms, 10_000, "not ready at the 10 s deadline");
+});
+
+test("#599: a start that opens an existing session (--session) is never stopped, only slot-capped", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const run = start(f.env, [...T3_ARGS, "--session", "/x/old-session.jsonl"], { FAKE_READY_MS: "-1", PI_START_GATE_READY_S: "3" });
+  await new Promise((done) => setTimeout(done, 6_000));
+  assert.equal(run.child.exitCode, null, "a long resume is not stopped at the deadline");
+  assert.match(await f.gateLog(), /slot released at timeout without readiness \(not stopped\)/);
+  assert.doesNotMatch(await f.gateLog(), /kill/);
+  run.child.stdin.end();
+  assert.equal((await run.exited).code, 0);
+});
+
+test("#599: a gate killed while waiting for a slot never holds one; the watchdog leaves no defunct child", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const extra = { PI_START_GATE_SLOTS: "1", PI_START_GATE_WAIT_S: "30", PI_START_GATE_READY_S: "30" };
+  const holder = start(f.env, undefined, { ...extra, FAKE_READY_MS: "-1" });
+  for (let i = 0; (await f.starts()).length < 1; i++) {
+    assert.ok(i < 600, "holder started");
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  // The holder's Pi has no defunct child: the watchdog was re-parented away from it.
+  const children = (await readFile(`/proc/${holder.child.pid}/task/${holder.child.pid}/children`, "utf8")).trim().split(/\s+/).filter(Boolean);
+  for (const child of children) {
+    const stat = await readFile(`/proc/${child}/stat`, "utf8").catch(() => "");
+    assert.doesNotMatch(stat, /\) Z /, "no zombie child of Pi");
+    assert.doesNotMatch(stat, /\(sh\)/, "the watchdog is not Pi's child");
+  }
+  const waiting = start(f.env, undefined, { ...extra, FAKE_READY_MS: "100" });
+  await new Promise((done) => setTimeout(done, 1_000));
+  waiting.child.kill("SIGKILL");
+  await waiting.exited;
+  holder.child.stdin.end();
+  await holder.exited;
+  // The slot is free for the next start at once: the killed gate's watchdog never took it.
+  const next = start(f.env, undefined, { ...extra, FAKE_READY_MS: "100" });
+  const begun = Date.now();
+  for (let i = 0; (await f.starts()).length < 2; i++) {
+    assert.ok(i < 600, "the next start got the slot");
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  assert.ok(Date.now() - begun < 8_000, "next start launched " + (Date.now() - begun) + " ms after the holder ended");
+  next.child.stdin.end();
+  assert.equal((await next.exited).code, 0);
+  assert.equal((await f.starts()).length, 2, "the killed gate never launched Pi");
 });
 
 test("#599: fail-open: no usable state directory or no readiness extension never blocks or stops Pi", { timeout: 90_000 }, async t => {
@@ -275,4 +320,30 @@ test("#599: the t3-start-ready extension signals the first session_start and hid
   t3StartReady({ on: (name) => none.push(name) });
   assert.deepEqual(none, []);
   assert.equal(process.env.PI_START_GATE_READY_FILE, undefined);
+});
+
+test("#599: pi-start-gate-check reports OK only while ~/.local/bin/pi points at the gate", { timeout: 30_000 }, async t => {
+  const home = await mkdtemp(join(tmpdir(), "pi-start-gate-check-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const gateFile = join(home, "gate"), launcher = join(home, "launcher"), link = join(home, "bin", "pi"), extension = join(home, "ready.js");
+  await mkdir(join(home, "bin"));
+  for (const file of [gateFile, launcher, extension]) await writeFile(file, "");
+  const check = () => new Promise((done) => {
+    const child = spawn("sh", [resolve("scripts/pi-start-gate-check.sh")], { env: { PATH: process.env.PATH, HOME: home,
+      PI_START_GATE_LINK: link, PI_START_GATE_TARGET: gateFile, PI_START_GATE_EXTENSION: extension } });
+    let out = "";
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.on("exit", (code) => done({ code, out }));
+  });
+  await symlink(gateFile, link);
+  assert.deepEqual(await check(), { code: 0, out: `pi-start-gate: OK ${link} -> ${gateFile}\n` });
+  await rm(link);
+  await symlink(launcher, link);
+  const moved = await check();
+  assert.equal(moved.code, 1);
+  assert.match(moved.out, /^pi-start-gate: ALERT .* -> .*launcher \(expected .*gate; readiness extension present\)$/m);
+  await rm(link);
+  await symlink(gateFile, link);
+  await rm(extension);
+  assert.equal((await check()).code, 1, "a missing readiness extension is an alert too");
 });

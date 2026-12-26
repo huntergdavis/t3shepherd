@@ -31,6 +31,7 @@ real=${PI_START_GATE_REAL:-$HOME/.pi/agent/bin/pi}
 # `pi` in a terminal, execs the real Pi untouched.
 rpc=0
 t3=0
+resume=0
 previous=
 for argument in "$@"; do
   case $previous in
@@ -40,6 +41,7 @@ for argument in "$@"; do
   case $argument in
     --mode=rpc) rpc=1 ;;
     --extension=*/pi-t3-mcp-extension.ts) t3=1 ;;
+    --session|--session=*|--resume|-r|--continue|-c|--fork|--fork=*) resume=1 ;;
   esac
   previous=$argument
 done
@@ -78,11 +80,19 @@ fifo=$dir/fifo.$$
 ready=$dir/ready.$$
 rm -f "$fifo" "$ready"
 mkfifo -m 600 "$fifo" 2>/dev/null || exec "$real" "$@"
+# Hold the fifo open read-write: neither side's open or write can block, and
+# the decision survives either side exiting first.
+exec 7<>"$fifo" || exec "$real" "$@"
 # Without the readiness extension Pi can never report ready: hold the slot
-# until the timeout but never stop Pi. A timeout of 0 never stops Pi either.
+# until the timeout but never stop Pi. A timeout of 0 never stops Pi either,
+# and neither does a start that opens an existing session (`--session`,
+# `--resume`, `--continue`, `--fork`): loading a large old session can
+# legitimately take long, so those starts get the slot cap only.
+# The extension goes first, so it can never land after a bare `--`.
 watch=1
-if [ -f "$extension" ]; then set -- "$@" --extension "$extension"; else watch=0; fi
+if [ -f "$extension" ]; then set -- --extension "$extension" "$@"; else watch=0; fi
 [ "$ready_s" -gt 0 ] || watch=0
+[ "$resume" = 0 ] || watch=0
 
 # One line per event, rotated at 256 KiB to one previous file.
 log() {
@@ -97,9 +107,12 @@ log() {
 age() { echo $(( ($(now_ms) - $1) / 1000 )); }
 pi_pid=$$
 
-(
+# The watchdog is double-forked: the intermediate subshell exits at once, so
+# the watchdog is re-parented away from Pi and never lingers as a defunct
+# child of it.
+( (
   answered=0
-  answer() { [ "$answered" = 1 ] || { answered=1; printf '%s\n' "$1" > "$fifo"; }; }
+  answer() { [ "$answered" = 1 ] || { answered=1; printf '%s\n' "$1" >&7; exec 7>&-; }; }
   trap 'answer error' EXIT
   acquired=
   # The slot wait counts against T3's 60 s new_session limit, which starts
@@ -113,6 +126,8 @@ pi_pid=$$
       slot=$((slot + 1))
     done
     [ "$(now_ms)" -ge "$end" ] && break
+    # A gate killed while waiting never takes a slot.
+    kill -0 "$pi_pid" 2>/dev/null || exit 0
     sleep 0.2
   done
   if [ -z "$acquired" ]; then log "no-slot exit=75" "$(age "$gate_start")"; answer busy; exit 0; fi
@@ -143,9 +158,10 @@ pi_pid=$$
     sleep 0.25
   done
   rm -f "$ready"
-) </dev/null >/dev/null 2>&1 &
+) </dev/null >/dev/null 2>&1 & )
 
-IFS= read -r decision < "$fifo"
+IFS= read -r decision <&7
+exec 7<&-
 rm -f "$fifo"
 case $decision in
   go)
