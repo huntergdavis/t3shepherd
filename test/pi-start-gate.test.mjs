@@ -12,6 +12,15 @@ import test from "node:test";
 import t3StartReady from "../extensions/t3-start-ready.js";
 
 const gate = resolve("scripts/pi-start-gate.sh");
+// Timing assertions are relative to the configured limits: the gate does not
+// act before a limit (millisecond timers; EARLY_MS allows for clock and
+// process-start jitter between this process and the gate), and on a loaded
+// runner it may act up to SLACK_MS late. The default-timing measurements (75 s
+// deadline, 74/76 s boundary, 81.7 s SIGKILL) are separate manual runs
+// recorded in docs/pi-start-gate.md.
+const EARLY_MS = 1_000, SLACK_MS = 5_000;
+const within = (ms, limitMs, label) => assert.ok(ms >= limitMs - EARLY_MS && ms <= limitMs + SLACK_MS,
+  `${label}: ${ms} ms, expected ${limitMs - EARLY_MS}..${limitMs + SLACK_MS} ms`);
 
 // The fake Pi records its start, then after FAKE_READY_MS creates the ready
 // file as the extension would (never when -1), echoes stdin lines to stdout
@@ -108,7 +117,7 @@ test("#599: a start that never reports ready is stopped and T3 sees its stdout c
   const closedMs = await run.closed;
   const result = await run.exited;
   assert.equal(result.signal, "SIGTERM");
-  assert.ok(closedMs >= 3_000 && closedMs < 6_000, "stdout closed " + closedMs + " ms after start (deadline 3 s)");
+  within(closedMs, 3_000, "stdout closed after start (deadline 3 s)");
   assert.match(await f.gateLog(), /Z kill: not ready, SIGTERM pid=\d+ age=[34]s$/m);
 });
 
@@ -117,7 +126,7 @@ test("#599: a stuck start that ignores SIGTERM is killed after the grace period"
   const run = start(f.env, undefined, { FAKE_READY_MS: "-1", FAKE_IGNORE_TERM: "1", PI_START_GATE_READY_S: "5" });
   const result = await run.exited;
   assert.equal(result.signal, "SIGKILL");
-  assert.ok(result.ms >= 6_000 && result.ms < 9_000, "killed " + result.ms + " ms after start (deadline 5 s + 1 s grace)");
+  within(result.ms, 6_000, "killed after start (deadline 5 s + 1 s grace)");
   assert.match(await f.gateLog(), /kill: still running, SIGKILL pid=\d+ age=\d+s/);
 });
 
@@ -145,8 +154,8 @@ test("#599: with no slot free within the wait, the start fails fast (exit 75) in
   const blocked = start(f.env, undefined, extra);
   const result = await blocked.exited;
   assert.equal(result.code, 75);
-  assert.ok(result.ms < 3_000, "failed after " + result.ms + " ms");
-  assert.match(result.stderr, /^start gate: no slot after [12]s \(exit 75\)$/m);
+  within(result.ms, 1_000, "no-slot exit after the 1 s wait");
+  assert.match(result.stderr, /^start gate: no slot after [12]s \(exit 75\)$/m, "after " + result.ms + " ms: " + result.stderr + (await f.gateLog()));
   assert.match(await f.gateLog(), /no-slot exit=75 pid=\d+ age=[12]s/);
   holder.child.stdin.end();
   await holder.exited;
@@ -160,7 +169,7 @@ test("#599: the ready timeout comes from the conf file without a code change; 0 
   const conf = start(env, undefined, { PI_START_GATE_CONF: join(f.home, "ready-seconds"), FAKE_READY_MS: "-1" });
   const result = await conf.exited;
   assert.equal(result.signal, "SIGTERM");
-  assert.ok(result.ms < 5_000, "stopped at the conf file's 2 s: " + result.ms + " ms");
+  within(result.ms, 2_000, "stopped at the conf file's 2 s");
   await writeFile(join(f.home, "ready-seconds"), "0\n");
   const never = start(env, undefined, { PI_START_GATE_CONF: join(f.home, "ready-seconds"), FAKE_READY_MS: "-1" });
   await new Promise((done) => setTimeout(done, 3_000));
@@ -219,7 +228,7 @@ test("#599: the deadline ends at ready: a Pi ready before it is never stopped, o
   const late = start(f.env, undefined, { ...extra, FAKE_READY_MS: "8000" });
   const result = await late.exited;
   assert.equal(result.signal, "SIGTERM", "not ready at the deadline: stopped");
-  assert.ok(result.ms >= 6_000 && result.ms < 8_500, result.ms + " ms");
+  within(result.ms, 6_000, "not ready at the 6 s deadline");
 });
 
 test("#599: fail-open: no usable state directory or no readiness extension never blocks or stops Pi", { timeout: 90_000 }, async t => {

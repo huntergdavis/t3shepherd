@@ -20,7 +20,7 @@ T3 0.1.17 starts Pilot Pi from the `binaryPath` in its settings (`providerInstan
 - **Watchdog.** It releases the slot when Pi reports ready or exits. **The deadline ends at ready:**
   - once the ready file appears, the watchdog logs `ready` and exits, and never acts on that Pi again;
   - long work after startup, including a long `switch_session` resume of an old session, is never touched;
-  - timers use milliseconds, so a deadline of N s never acts before N s after exec.
+  - timers use the monotonic clock (`/proc/uptime`, read without forking) in milliseconds, so a deadline of N s never acts before N s after exec.
   - It stops Pi (SIGTERM, then SIGKILL 5 s later) only when the ready file never appeared within the ready timeout, checked once more just before the kill. The default timeout is 75 s; see Settings.
   - T3's RPC request races Pi's stdout closing, so a stopped Pi fails the run at once.
   - Readiness has one channel, the file. Pi's stdout goes straight to T3, so the gate cannot see Pi's output; "no ready" means the ready file never appeared.

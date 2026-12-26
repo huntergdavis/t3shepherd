@@ -17,8 +17,8 @@
 #    timeout (after ready the watchdog exits and never acts again) (SIGTERM, then SIGKILL), so T3 sees Pi's stdout close and fails
 #    the run promptly. Every kill, slot refusal and readiness time is logged
 #    (UTC time, pid, age; never the environment or arguments).
-# Timers use milliseconds (GNU date %N), so a deadline of N seconds acts
-# between N and N+0.25 seconds after exec, never before.
+# Timers use the monotonic clock in milliseconds, so a deadline of N seconds
+# acts between N and N+0.25 seconds after exec, never before.
 # The ready timeout is PI_START_GATE_READY_S, else the number in the
 # PI_START_GATE_CONF file, else 75; 0 disables stopping (slot cap only).
 # Fail-open: if the gate cannot work (no flock, no state directory, no fifo,
@@ -44,10 +44,18 @@ for argument in "$@"; do
   previous=$argument
 done
 if [ "$rpc" != 1 ] || [ "$t3" != 1 ] || [ "${PI_START_GATE:-on}" = off ]; then exec "$real" "$@"; fi
+# Milliseconds on the monotonic clock, read from /proc/uptime by the shell
+# itself (10 ms resolution, no fork, immune to wall-clock steps); GNU date
+# milliseconds only where /proc is missing.
 now_ms() {
-  t=$(date +%s%3N)
-  case $t in ''|*[!0-9]*) t=$(( $(date +%s) * 1000 )) ;; esac
-  echo "$t"
+  if read -r up _ < /proc/uptime 2>/dev/null; then
+    whole=${up%.*}
+    frac=${up#*.}
+    frac=${frac#0}
+    echo $(( whole * 1000 + ${frac:-0} * 10 ))
+  else
+    date +%s%3N
+  fi
 }
 gate_start=$(now_ms)
 
