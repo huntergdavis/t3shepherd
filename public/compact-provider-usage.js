@@ -143,6 +143,20 @@ export function compactDeskStatus(config, go, antigravity, poolradReadablePercen
   return compactProviderUsage(config, go, antigravity, now, pacing) + " | Poolrad " + poolrad;
 }
 
+// The Poolrad fields of a Desk payload (bootstrap desk or host status). Only
+// the readable-C fields are used: a payload with just the old poolradPercent
+// (merged functions) yields no figure, so the bar shows a dash.
+export function poolradFromPayload(source) {
+  return { readablePercent: source?.poolradReadablePercent, readable: source?.poolradReadable,
+    total: source?.poolradTotal, reason: source?.poolradReason, refreshedAt: source?.poolradRefreshedAt };
+}
+
+// The Desk's top-bar text and title for a payload.
+export function compactDeskView(config, go, antigravity, payload, now = Date.now(), pacing = null) {
+  const poolrad = poolradFromPayload(payload);
+  return { text: compactDeskStatus(config, go, antigravity, poolrad.readablePercent, now, pacing), title: poolradStatusTooltip(poolrad, now) };
+}
+
 // Tooltip: "N of 771 functions in readable C", or why there is no figure, then
 // the freshness note (poolradTooltip) when there is one.
 export function poolradStatusTooltip({ readable, total, reason, refreshedAt } = {}, now = Date.now()) {

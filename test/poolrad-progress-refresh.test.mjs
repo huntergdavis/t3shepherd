@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createPoolradProgress, parseProgress, parseReadableProgress, READABLE_DENOMINATOR } from "../lib/poolrad-progress.mjs";
-import { compactDeskStatus, compactProviderUsage, poolradStatusTooltip, poolradTooltip } from "../public/compact-provider-usage.js";
+import { compactDeskStatus, compactDeskView, compactProviderUsage, poolradStatusTooltip, poolradTooltip } from "../public/compact-provider-usage.js";
 
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 const progress = (merged, total = 813) => JSON.stringify({ merged_c_callables: merged, locked_denominator: total });
@@ -146,7 +146,17 @@ test("readable manifest parser: exactly two integer members, denominator pinned 
     '{"readable_c_callables":1,"readable_c_callables":469,"locked_denominator":771}',
     String.raw`{"readable_c_callables":1,"readable_c_callabl\u0065s":469,"locked_denominator":771}`,
     "[469,771]", "null", "not-json", progress(469, 771),
+    // Review B3: the raw tokens must be plain integers; JS rounding must not make them valid.
+    '{"readable_c_callables":771.0000000000000001,"locked_denominator":771}',
+    '{"readable_c_callables":-1e-999,"locked_denominator":771}',
+    '{"readable_c_callables":469,"locked_denominator":771.0000000000000001}',
+    '{"readable_c_callables":4.69e2,"locked_denominator":771}',
+    '{"readable_c_callables":469.0,"locked_denominator":771}',
+    '{"readable_c_callables":-0,"locked_denominator":771}',
+    '{"readable_c_callables":0469,"locked_denominator":771}',
   ]) assert.equal(parseReadableProgress(invalid), null, invalid);
+  // Digits inside a string member name do not count as number tokens.
+  assert.equal(parseReadableProgress(String.raw`{"readable_c_callabl\u0065s":469,"locked_denominator":771}`).readable_c_callables, 469);
 });
 
 test("without readable_progress.json on main the Desk shows a dash, never the progress.json percentage", async t => {
@@ -186,4 +196,36 @@ test("tooltip: N of 771 functions in readable C, plus the unchanged freshness no
     "469 of 771 functions in readable C\nPoolrad progress is stale; last successful refresh 2026-12-26T20:00:00.000Z");
   assert.equal(poolradStatusTooltip({ readable: 469, total: 771 }, refreshedAt), "469 of 771 functions in readable C\nPoolrad progress freshness unknown.");
   assert.match(poolradStatusTooltip({}, refreshedAt), /has not been read yet/);
+});
+
+test("review B1: an oversized manifest on main is a dash with an 'invalid' reason, not the last figure", async t => {
+  const f = await fixture("oversize");
+  t.after(() => removeFixture(path.dirname(f.remote)));
+  let now = 1_000;
+  const reader = createPoolradProgress({ repo: f.checkout, refreshMs: 60_000, timeoutMs: 5000, now: () => now });
+  await writeFile(path.join(f.source, "docs/re/readable_progress.json"), readable(469));
+  commitAll(f.source, "good");
+  assert.equal(await reader.refresh(), true);
+  assert.equal(reader.snapshot().readablePercent, 469 * 100 / 771);
+  await writeFile(path.join(f.source, "docs/re/readable_progress.json"), "x".repeat(4097));
+  commitAll(f.source, "oversized");
+  now = 2_000;
+  assert.equal(await reader.refresh(), false);
+  assert.deepEqual(reader.snapshot(), { readablePercent: null, readable: null, total: null, reason: "invalid", refreshedAt: 2_000 });
+});
+
+test("Desk wiring: top-bar text and title for old-only, good and invalid payloads", () => {
+  const providers = compactProviderUsage(null, null, null);
+  const now = Date.parse("2026-12-26T20:30:00Z"), refreshedAt = Date.parse("2026-12-26T20:00:00Z");
+  // A payload with only the old merged-function field (an old server) shows a dash, never 100.0%.
+  assert.deepEqual(compactDeskView(null, null, null, { poolradPercent: 100, poolradRefreshedAt: refreshedAt }, now),
+    { text: providers + " | Poolrad —", title: "Poolrad readable-C progress has not been read yet." });
+  assert.deepEqual(compactDeskView(null, null, null, { poolradReadablePercent: 469 * 100 / 771, poolradReadable: 469, poolradTotal: 771,
+    poolradReason: null, poolradRefreshedAt: refreshedAt }, now), { text: providers + " | Poolrad 60.8% readable", title: "469 of 771 functions in readable C" });
+  const invalid = compactDeskView(null, null, null, { poolradReadablePercent: null, poolradReadable: null, poolradTotal: null,
+    poolradReason: "invalid", poolradRefreshedAt: refreshedAt }, now);
+  assert.equal(invalid.text, providers + " | Poolrad —");
+  assert.match(invalid.title, /not the expected/);
+  assert.match(compactDeskView(null, null, null, { poolradReason: "missing", poolradRefreshedAt: refreshedAt }, now).title, /not on main yet/);
+  assert.deepEqual(compactDeskView(null, null, null, undefined, now).text, providers + " | Poolrad —");
 });

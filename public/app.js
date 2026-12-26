@@ -1,4 +1,4 @@
-import { compactDeskStatus, nextProviderReset, poolradStatusTooltip } from "./compact-provider-usage.js";
+import { compactDeskView, nextProviderReset, poolradFromPayload } from "./compact-provider-usage.js";
 import { formatDeskTime, pacingCardLines } from "./provider-pacing-card.js";
 import { providerRenderer } from "./provider-panel.js";
 import { compactHostMetrics, createHostRefresh } from "./host-strip.js";
@@ -63,10 +63,11 @@ function renderCompactProviders() {
   clearTimeout(compactProviderExpiry);
   if (!compactProviderNode) return;
   const now = Date.now();
-  compactProviderNode.textContent = compactDeskStatus(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolrad?.readablePercent, now, compactProviderPacing);
+  const view = compactDeskView(compactProviderConfig, compactProviderGo, compactProviderGemini, compactPoolrad, now, compactProviderPacing);
+  compactProviderNode.textContent = view.text;
   const hasRefreshedAt = compactPoolradRefreshedAt !== null && compactPoolradRefreshedAt !== undefined && compactPoolradRefreshedAt !== "";
   const refreshed = hasRefreshedAt ? Number(compactPoolradRefreshedAt) : NaN;
-  compactProviderNode.title = poolradStatusTooltip({ ...compactPoolrad, refreshedAt: compactPoolradRefreshedAt }, now);
+  compactProviderNode.title = view.title;
   const reset = nextProviderReset(compactProviderConfig, compactProviderGo, compactProviderGemini, now);
   const staleAt = Number.isFinite(refreshed) && refreshed + 60 * 60_000 > now ? refreshed + 60 * 60_000 + 1 : null;
   const nextRender = [reset, staleAt].filter(value => value !== null).sort((a, b) => a - b)[0] ?? null;
@@ -78,12 +79,11 @@ function renderCompactProviders() {
 // `source` is the bootstrap desk or the host status: poolradReadablePercent,
 // poolradReadable, poolradTotal, poolradReason, poolradRefreshedAt.
 function renderCompactPoolrad(source) {
-  const next = { readablePercent: source?.poolradReadablePercent, readable: source?.poolradReadable,
-    total: source?.poolradTotal, reason: source?.poolradReason };
-  const refreshedAt = source?.poolradRefreshedAt;
-  if (JSON.stringify(next) === JSON.stringify(compactPoolrad) && refreshedAt === compactPoolradRefreshedAt) return;
-  compactPoolrad = next;
-  compactPoolradRefreshedAt = refreshedAt;
+  const next = poolradFromPayload(source);
+  if (JSON.stringify(next) === JSON.stringify(poolradFromPayload(compactPoolrad))) return;
+  compactPoolrad = source ? { poolradReadablePercent: next.readablePercent, poolradReadable: next.readable, poolradTotal: next.total,
+    poolradReason: next.reason, poolradRefreshedAt: next.refreshedAt } : undefined;
+  compactPoolradRefreshedAt = next.refreshedAt;
   renderCompactProviders();
 }
 const metricNodes = Object.fromEntries(["cpu", "ram", "disk", "temperature"]
