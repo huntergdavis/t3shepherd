@@ -26,6 +26,8 @@ export async function main(args, env = loadPacingEnv(process.env), dependencies 
     return 2;
   }
   for (const report of result.reports ?? []) console.log(report);
+  for (const { service, conditions, since } of result.held ?? [])
+    console.log(`Held (#420): ${service} ${conditions.join(", ")} after a failed read since ${since}; reported only if it persists for 5 minutes.`);
   if (!result.changes.length) {
     console.log("No alarm state change.");
     return 0;
