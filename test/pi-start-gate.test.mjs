@@ -1,0 +1,194 @@
+// #599: scripts/pi-start-gate.sh and extensions/t3-start-ready.js, offline.
+// A fake Pi (a small node script) stands in for the real launcher; short
+// gate timings stand in for the production defaults.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import t3StartReady from "../extensions/t3-start-ready.js";
+
+const gate = resolve("scripts/pi-start-gate.sh");
+
+// The fake Pi records its start, then after FAKE_READY_MS creates the ready
+// file as the extension would (never when -1), echoes stdin lines to stdout
+// like an RPC peer, and exits when stdin closes. FAKE_IGNORE_TERM makes it
+// ignore SIGTERM, like a Pi stuck in synchronous extension loading.
+const FAKE = `
+const { appendFileSync, closeSync, openSync } = require("node:fs");
+const log = process.env.FAKE_LOG;
+appendFileSync(log, JSON.stringify({ pid: process.pid, at: Date.now(), args: process.argv.slice(2),
+  readyFile: Boolean(process.env.PI_START_GATE_READY_FILE) }) + "\\n");
+if (process.env.FAKE_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
+const readyMs = Number(process.env.FAKE_READY_MS ?? "0");
+if (readyMs >= 0 && process.env.PI_START_GATE_READY_FILE)
+  setTimeout(() => {
+    appendFileSync(log, JSON.stringify({ pid: process.pid, readyAt: Date.now() }) + "\\n");
+    closeSync(openSync(process.env.PI_START_GATE_READY_FILE, "a"));
+  }, readyMs);
+process.stdout.write(JSON.stringify({ type: "started" }) + "\\n");
+process.stdin.on("data", (chunk) => process.stdout.write(chunk));
+process.stdin.on("end", () => process.exit(Number(process.env.FAKE_EXIT ?? "0")));
+setInterval(() => {}, 1000);
+`;
+
+async function setup(t) {
+  const home = await mkdtemp(join(tmpdir(), "pi-start-gate-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const fake = join(home, "pi");
+  await writeFile(fake, `#!${process.execPath}\n${FAKE}`);
+  await chmod(fake, 0o700);
+  const extension = join(home, "t3-start-ready.js");
+  await writeFile(extension, "// present\n");
+  const log = join(home, "fake.log");
+  const env = {
+    PATH: process.env.PATH, HOME: home, PI_START_GATE_REAL: fake, PI_START_GATE_DIR: join(home, "gate"),
+    PI_START_GATE_EXTENSION: extension, PI_START_GATE_SLOTS: "2", PI_START_GATE_WAIT_S: "5",
+    PI_START_GATE_READY_S: "8", PI_START_GATE_KILL_GRACE_S: "1", FAKE_LOG: log,
+  };
+  const events = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map(JSON.parse);
+  const starts = async () => (await events()).filter((event) => event.at !== undefined);
+  const readies = async () => (await events()).filter((event) => event.readyAt !== undefined);
+  return { home, env, starts, readies };
+}
+
+// Starts the gate like T3 starts Pi: piped stdio, resolves with exit info.
+function start(env, args = ["--mode", "rpc", "--extension", "/x/ext.ts"], extra = {}) {
+  const child = spawn("sh", [gate, ...args], { env: { ...env, ...extra }, stdio: ["pipe", "pipe", "pipe"] });
+  const begun = Date.now();
+  let stdout = "", stderr = "";
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  // T3 notices a dead Pi when its stdout closes: that is the time measured.
+  const closed = once(child.stdout, "close").then(() => Date.now() - begun);
+  const exited = once(child, "exit").then(([code, signal]) => ({ code, signal, ms: Date.now() - begun, stdout, stderr }));
+  return { child, closed, exited };
+}
+
+test("#599: a non-RPC invocation execs Pi directly with its arguments and exit code", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const run = start(f.env, ["--version"], { FAKE_EXIT: "3" });
+  run.child.stdin.end();
+  const result = await run.exited;
+  assert.equal(result.code, 3);
+  const [only] = await f.starts();
+  assert.deepEqual(only.args, ["--version"]);
+  assert.equal(only.pid, run.child.pid, "exec keeps the PID T3 started");
+  assert.equal(only.readyFile, false);
+  assert.equal(existsSync(join(f.home, "gate")), false, "no gate state for a non-RPC run");
+});
+
+test("#599: an RPC start keeps T3's PID and stdio, and a ready Pi keeps running past the deadline", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const run = start(f.env, undefined, { FAKE_READY_MS: "200", PI_START_GATE_READY_S: "5" });
+  run.child.stdin.write('{"type":"get_state","id":"t3-1"}\n');
+  await new Promise((done) => setTimeout(done, 6_500));
+  assert.equal(run.child.exitCode, null, "a Pi that reported ready is never stopped");
+  run.child.stdin.end();
+  const result = await run.exited;
+  assert.equal(result.code, 0);
+  assert.match(result.stdout, /"started"[\s\S]*"get_state"/, "stdin and stdout reach Pi directly");
+  const [only] = await f.starts();
+  assert.equal(only.pid, run.child.pid);
+  assert.deepEqual(only.args, ["--mode", "rpc", "--extension", "/x/ext.ts"]);
+  assert.equal(only.readyFile, true);
+});
+
+test("#599: a start that never reports ready is stopped and T3 sees its stdout close", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const run = start(f.env, undefined, { FAKE_READY_MS: "-1", PI_START_GATE_READY_S: "3" });
+  const closedMs = await run.closed;
+  const result = await run.exited;
+  assert.equal(result.signal, "SIGTERM");
+  assert.ok(closedMs >= 3_000 && closedMs < 6_000, "stdout closed " + closedMs + " ms after start (deadline 3 s)");
+  assert.match(await readFile(join(f.home, "gate", "gate.log"), "utf8"), /not ready after 3s: stopping/);
+});
+
+test("#599: a stuck start that ignores SIGTERM is killed after the grace period", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const run = start(f.env, undefined, { FAKE_READY_MS: "-1", FAKE_IGNORE_TERM: "1", PI_START_GATE_READY_S: "5" });
+  const result = await run.exited;
+  assert.equal(result.signal, "SIGKILL");
+  assert.ok(result.ms >= 6_000 && result.ms < 9_000, "killed " + result.ms + " ms after start (deadline 5 s + 1 s grace)");
+  assert.match(await readFile(join(f.home, "gate", "gate.log"), "utf8"), /SIGKILL/);
+});
+
+test("#599: three simultaneous starts with two slots: the third waits until a slot is released", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const runs = [0, 1, 2].map(() => start(f.env, undefined, { FAKE_READY_MS: "1000" }));
+  for (let i = 0; (await f.starts()).length < 3; i++) {
+    assert.ok(i < 300, "all three start eventually");
+    await new Promise((done) => setTimeout(done, 100));
+  }
+  const starts = (await f.starts()).sort((a, b) => a.at - b.at);
+  const firstReady = Math.min(...(await f.readies()).filter((r) => r.pid !== starts[2].pid).map((r) => r.readyAt));
+  assert.ok(starts[2].at >= firstReady, "the third Pi starts only after one of the first two reported ready: " +
+    (starts[2].at - firstReady) + " ms");
+  assert.ok(starts[1].at < firstReady, "the first two start together, without waiting");
+  for (const run of runs) run.child.stdin.end();
+  for (const run of runs) assert.equal((await run.exited).code, 0);
+});
+
+test("#599: with no slot free within the wait, the start fails fast (exit 75) instead of hanging", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const extra = { PI_START_GATE_SLOTS: "1", PI_START_GATE_WAIT_S: "1", FAKE_READY_MS: "-1", PI_START_GATE_READY_S: "6" };
+  const holder = start(f.env, undefined, extra);
+  await new Promise((done) => setTimeout(done, 300));
+  const blocked = start(f.env, undefined, extra);
+  const result = await blocked.exited;
+  assert.equal(result.code, 75);
+  assert.ok(result.ms < 3_000, "failed after " + result.ms + " ms");
+  assert.match(result.stderr, /no Pi start slot free/);
+  holder.child.stdin.end();
+  await holder.exited;
+  assert.equal((await f.starts()).length, 1, "the refused start never launched Pi");
+});
+
+test("#599: fail-open: no usable state directory or no readiness extension never blocks or stops Pi", { timeout: 90_000 }, async t => {
+  const f = await setup(t);
+  const file = join(f.home, "not-a-dir");
+  await writeFile(file, "");
+  const noDir = start(f.env, undefined, { PI_START_GATE_DIR: join(file, "gate"), FAKE_READY_MS: "-1" });
+  noDir.child.stdin.end();
+  assert.equal((await noDir.exited).code, 0);
+  assert.equal((await f.starts())[0].readyFile, false, "Pi ran ungated");
+  // Without the extension Pi cannot report ready; the gate keeps the slot to the deadline but never stops Pi.
+  const noExtension = start(f.env, undefined, { PI_START_GATE_EXTENSION: join(f.home, "absent.js"), FAKE_READY_MS: "-1" });
+  await new Promise((done) => setTimeout(done, 4_500));
+  assert.equal(noExtension.child.exitCode, null);
+  noExtension.child.stdin.end();
+  assert.equal((await noExtension.exited).code, 0);
+  // PI_START_GATE=off bypasses the gate entirely.
+  const off = start(f.env, undefined, { PI_START_GATE: "off" });
+  off.child.stdin.end();
+  assert.equal((await off.exited).code, 0);
+  assert.equal((await f.starts()).at(-1).readyFile, false);
+});
+
+test("#599: the t3-start-ready extension signals the first session_start and hides the variable from children", { timeout: 90_000 }, async t => {
+  const home = await mkdtemp(join(tmpdir(), "t3-start-ready-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const file = join(home, "ready");
+  const handlers = [];
+  const pi = { on: (name, handler) => handlers.push([name, handler]) };
+  process.env.PI_START_GATE_READY_FILE = file;
+  t3StartReady(pi);
+  assert.equal(process.env.PI_START_GATE_READY_FILE, undefined, "removed at load");
+  assert.deepEqual(handlers.map(([name]) => name), ["session_start"]);
+  assert.equal(existsSync(file), false, "nothing before session_start");
+  handlers[0][1]({ reason: "startup" });
+  assert.equal(existsSync(file), true);
+  await rm(file);
+  handlers[0][1]({ reason: "new" });
+  assert.equal(existsSync(file), false, "only the first session_start signals");
+  // Without the variable, or with a relative path, it registers nothing.
+  const none = [];
+  t3StartReady({ on: (name) => none.push(name) });
+  process.env.PI_START_GATE_READY_FILE = "relative/ready";
+  t3StartReady({ on: (name) => none.push(name) });
+  assert.deepEqual(none, []);
+  assert.equal(process.env.PI_START_GATE_READY_FILE, undefined);
+});
