@@ -1,152 +1,139 @@
 # Pi start gate (#599)
 
-T3 0.1.17 starts Pilot Pi from the `binaryPath` in its settings (`providerInstances.pilot-pi.config.binaryPath = /home/hunter/.local/bin/pi`) and sends `new_session` with a 60 s limit. Under host load, Pi starts passed that limit in bursts. Failed starts stayed in `starting` for minutes, and many starts at once fed the load that caused them. T3 is a compiled binary and is not patched. This gate works entirely outside it, applies to new Pi sessions only, and needs no T3 restart.
+T3 0.1.17 starts Pilot Pi from `providerInstances.pilot-pi.config.binaryPath` and gives `new_session` 60 s. Under host load, Pi starts passed that limit in bursts, and failed starts stayed visible as `starting` for minutes. T3 is a compiled binary and is not patched. This gate runs outside it and affects new Pi sessions only.
+
+## Conclusions first
+
+- **The kill is a backstop cleanup, not a rescue.** T3 itself gives up at 60 s and stops Pi: `PiRpc.terminatePiProcess` in the 0.1.17 bundle sends SIGTERM, then SIGKILL 20 s later. The gate stops a fresh start whose readiness hook never fired 75 s after exec. That only matters if T3's own cleanup did not happen. It cannot make a slow start succeed.
+- **The concurrency cap does not beat "no cap" on this host.** It is therefore off by default (`PI_START_GATE_SLOTS=0`). It is still configurable, for a host where Pi starts are most of the CPU load; see "Cap: measured and modelled" below.
+- **The readiness log is the lasting value.** Every gated start's time to ready, and every kill, goes to `gate.log`. Start-time trends become visible without reading T3 traces.
+- **Why runs 325/326 sat in `starting` for ~4m40 is not established.** Their traces had rotated, and current failed starts end at 60–77 s. Nothing here claims to fix that.
+
+If the owner prefers, ship only the readiness log and the backstop kill: that is the default configuration.
 
 ## What it does
 
-`scripts/pi-start-gate.sh` replaces what `~/.local/bin/pi` points to.
+`scripts/pi-start-gate.sh`:
 
-- **Only T3 session starts are gated.** A start is gated only when it has `--mode rpc` together with an `--extension` (or `-e`) whose path ends in `/pi-t3-mcp-extension.ts`, the extension T3 0.1.17 adds to every provider session (`buildPiRpcLaunch`). Everything else execs the real launcher `~/.pi/agent/bin/pi` at once, untouched, with no gate state:
-  - the owner typing `pi` in a terminal, `pi update`, `--version`, `-p`;
-  - other RPC clients;
-  - T3's extension-less RPC starts (prompt suggestions with `--no-extensions`).
-  The environment is never read for this, and never logged.
-- **At most two concurrent starts.** A T3 start waits for one of two `flock` slots (`$XDG_RUNTIME_DIR/pi-start-gate-<uid>/slot.N`) for as long as T3's 60 s `new_session` limit allows, leaving a margin: up to **50 s from the gate's own start**, since the wait counts against T3's limit.
-  - Only then does it exit **75**, with `start gate: no slot after <N>s (exit 75)` on stderr.
-  - T3 0.1.17 reports this as `Pi RPC new_session failed: pi process exited with code 75.` (`describePiStdoutClosure` in its bundle). T3 logs only the stderr length, so the exit code is the key.
-- **Readiness extension, same process.** With a slot, the gate puts `--extension <state>/t3-start-ready.js` *first* in the arguments, so it can never fall after a bare `--`, which Pi would read as messages. It then `exec`s the real Pi in the same process.
-  - The explicit `-e` loads even under T3's `--no-extensions`: Pi docs say "Explicit `-e` paths still load". It is not installed among Pi's auto-discovered extensions.
-  - T3 keeps the PID it started and talks to Pi's stdio directly: no proxy, nothing in the RPC path.
-- **Watchdog.** The watchdog is double-forked: it is re-parented away from Pi and never lingers as a defunct child of Pi. The gate and the watchdog share the decision fifo through a read-write descriptor, so neither side's open or write can block. A gate killed while it waits for a slot never takes one: the watchdog checks the gate is alive on every poll, and releases at once a slot it took for a gate that is gone. The watchdog releases the slot when Pi reports ready or exits. **The deadline ends at ready:**
-  - once the ready file appears, the watchdog logs `ready` and exits, and never acts on that Pi again;
-  - long work after startup, including a long `switch_session` resume of an old session, is never touched;
-  - a start that opens an existing session at launch (`--session`, `--resume`, `--continue`, `--fork`) is never stopped, because loading a large old session can legitimately take long. Those starts get the slot cap only, and their slot is released at the deadline if Pi is not ready;
-  - timers use the monotonic clock (`/proc/uptime`, read without forking) in milliseconds, so a deadline of N s never acts before N s after exec.
-  - It stops Pi (SIGTERM, then SIGKILL 5 s later) only when the ready file never appeared within the ready timeout, checked once more just before the kill. The default timeout is 75 s; see Settings.
-  - T3's RPC request races Pi's stdout closing, so a stopped Pi fails the run at once.
-  - Readiness has one channel, the file. Pi's stdout goes straight to T3, so the gate cannot see Pi's output; "no ready" means the ready file never appeared.
-- **Readiness signal.** `extensions/t3-start-ready.js` creates the ready file on the first `session_start`. It removes `PI_START_GATE_READY_FILE` from Pi's environment at load, so tool and shell children never see it.
-- **Log.** Every kill, every no-slot exit and every readiness time is written to `~/.local/share/t3shepard/pi-start-gate/gate.log`, rotated at 256 KiB to `gate.log.1`.
-  - Line format: `<UTC time> <event> pid=<pid> age=<s>s`.
-  - Never the environment or arguments.
-- **Fail-open.** In each of these cases the gate execs Pi normally and nothing is blocked or stopped:
-  - no `flock`;
-  - no usable private run directory, or no fifo;
-  - the watchdog fails before answering;
-  - `PI_START_GATE=off`.
+- **Gates only T3 provider-session starts:** `--mode rpc` with `--extension`/`-e` ending in `/pi-t3-mcp-extension.ts` **and** the same path in `T3_PI_MCP_EXTENSION_PATH`.
+  - T3 0.1.17 `buildPiRpcLaunch` sets both: `[T3_PI_MCP_EXTENSION_PATH]: extensionPath`. The value is compared, never logged.
+  - Everything else execs the real launcher at once, untouched, with no gate state: the owner's terminal `pi`, a human `pi --mode rpc` naming the same extension, `pi update`, `-p`, and T3's extension-less starts (prompt suggestions).
+- **Requires a verified readiness hook.** `t3-start-ready.js` must be installed in the state directory, and `hook-verified` must hold the running Pi version (`~/.pi/agent/install/current-version`). `scripts/pi-start-gate-verify.sh` writes it after one real Pi start proves the hook fires.
+  - A missing hook, an unverified one, or a hook verified for an older Pi version bypasses the gate entirely: no cap, no kill, a `bypass` log line.
+  - A Pi upgrade therefore turns the gate off until the hook is re-verified.
+- **Requires private directories.** The state and run directories must be owned by this user, mode 0700, and not a symlink. Otherwise the gate execs Pi ungated.
+- **Optional cap** (`PI_START_GATE_SLOTS`, default 0 = off). A start waits for one of N `flock` slots, for up to 50 s from the gate's own start on the monotonic clock, inside T3's 60 s limit. Then it exits 75 with `start gate: no slot after Ns (exit 75)`. T3 reports that as `pi process exited with code 75`.
+  - The gate takes the lock and hands it to the watchdog. It closes its own copy before exec, so Pi never holds it.
+  - A `flock` error other than "busy" execs Pi ungated.
+  - A gate killed while waiting holds nothing: the lock dies with it.
+- **Execs Pi in the same process,** with `--extension <hook>` prepended, so it never lands after a bare `--`. T3 keeps its PID and Pi's own stdin, stdout and stderr; there is no proxy.
+- **Double-forked watchdog,** so it is never a defunct child of Pi.
+  - It logs `ready` when the hook claims readiness on Pi's first `session_start`.
+  - For a fresh start that never became ready within the timeout (default 75 s from just before exec; `PI_START_GATE_READY_S` or the `ready-seconds` file; `0` = never), it sends SIGTERM, then SIGKILL after 5 s.
+  - **Atomic decision:** the hook and the watchdog's timeout both `mkdir` the same claim directory, so exactly one wins. A late hook does nothing, and the watchdog acts only if it won.
+  - **Lifetime-stable target:** every signal is preceded by checking that the PID still has the `/proc` start time recorded at launch, so a reused PID is never signalled.
+  - Starts that open an existing session (`--session`, `--resume`, `--continue`, `--fork`) are never stopped, only capped.
+- **Log:** `~/.local/share/t3shepard/pi-start-gate/gate.log`, rotated at 256 KiB to `.1`. Each line is `<UTC time> <event> pid=<pid> age=<s>s`. Never the environment or arguments.
 
-  If the extension file is missing, the gate still limits concurrent starts but never stops Pi; the slot is released at the timeout.
+## Evidence
 
-### Readiness proof (real Pi 1.11.0, nice 10, no T3)
+Real Pi 1.11.0, nice 10, no T3 involved.
 
-- **Real agent directory**, with T3's `--extension .../pi-t3-mcp-extension.ts`, the readiness extension and a probe extension, at 2026-12-26T01:37:43Z with load about 12:
-  - `session_start` fired at startup, before any request: `startup@9.5s`;
-  - the ready file appeared at 9.6 s;
-  - `new_session` succeeded at 13.8 s (`new@13.6s`), and so did a second one (`new@15.9s`);
-  - `switch_session` to the first session file succeeded at 20.0 s (`resume@19.8s`).
-- **Through the gate itself** (test state directory, real launcher, `--no-session --offline --no-extensions` plus an explicit readiness extension), at 01:40:41Z: `ready pid=… age=11s`, and `new_session` succeeded at 11.4 s.
+- **Readiness fires early on every T3 launch form.** With the real agent dir, T3's `pi-t3-mcp-extension.ts` and the hook, at 2026-12-26T01:37:43Z:
+  - `session_start` at startup, `startup@9.5s`, before any request;
+  - then `new_session` (`new@13.6s`), another `new_session` (`new@15.9s`) and `switch_session` (`resume@19.8s`) all succeeded.
+- **Worst real cold resume.** `--session` with a copy of the largest local session (90 MiB), plus T3's extension, at 02:36:20Z with load about 16: `startup@6.7s`, `get_state` answered at 7.0 s. That is far under the 75 s limit, and `--session` starts are exempt from the kill anyway.
+- **Hook verification.** `pi-start-gate-verify.sh` against Pi 1.11.0 at 02:35:53Z: "hook verified for Pi 1.11.0 (ready after ~2 s)".
+- **Defaults, fake Pi.**
+  - Sleep-based fake ready 74 s vs 76 s after exec, at 01:56:18Z: the 74 s Pi kept running past 95 s; the 76 s Pi was stopped at 75.5 s.
+  - A SIGTERM-deaf fake was SIGKILLed at 81.7 s.
+  - These were measured with an earlier head. The timer is now monotonic and the decision atomic; the test suite covers the same boundary scaled to 10 s.
 
-Every T3 RPC start passes the startup `session_start`, so readiness does not depend on which lifecycle request T3 sends first.
+## Cap: measured and modelled
 
-### What T3 already does
+`scripts/pi-start-gate-harness.mjs` uses real CPU: 5 simultaneous fakes pinned to one core, ready within 60 s:
 
-In 0.1.17 the bundle's `PiRpc.terminatePiProcess` sends SIGTERM, then SIGKILL after 20 s. T3 therefore already stops a Pi it timed out. The gate adds two things:
-- a kill independent of T3's timer, for a start T3 is still waiting on;
-- the concurrency cap.
-
-Runs 325/326 sat in `starting` for 4m40. That cause is not established: those traces have rotated, and current failed starts end at 60–77 s.
-
-Why a readiness file and not a stdio proxy? The first stdout line is not a readiness signal, because Pi can emit extension events before it is ready. A proxy would keep a second node process in every RPC message for the life of each Pi.
-
-### Boundary and load evidence
-
-- **Default 75 s deadline, fake Pi ready 74 s or 76 s after exec** (sleep-based, measured from `/proc` exec time), at 2026-12-26T01:56:18Z:
-  - the 74 s Pi logged `ready … age=73s` and was still running at 95 s;
-  - the 76 s Pi was stopped at 75.5 s (`kill: not ready, SIGTERM … age=75s`).
-- **`scripts/pi-start-gate-harness.mjs`:** five simultaneous fake starts, each burning a fixed amount of CPU before ready. All five are pinned to one core at nice 19 to emulate contention cheaply. Success means ready within 60 s.
-
-  | CPU per start | Without gate | With gate (2 slots, 50 s wait) |
-  |---|---|---|
-  | 10 s (2026-12-26T01:48:26Z) | 5/5 (all at ~53 s) | 5/5 (20, 20, 41, 41, 51 s) |
-  | 14 s (01:50:20Z) | **0/5** (all time out together) | **2/5** (50, 50 s; then two timeouts and one `no slot after 50s`) |
-
-  Without the gate, every start shares the CPU and all of them finish late together. With the gate, the first starts finish early. The gate never did worse in these runs and did better under overload.
-
-Trade-off: slot waiting counts against T3's 60 s limit, so waits end at 50 s from the gate's start. A start that waited long has less time left to start.
-
-## Settings
-
-| Setting | Default | Meaning |
+| CPU per start | No cap | Cap 2 |
 |---|---|---|
-| `PI_START_GATE_READY_S`, else the number in `~/.local/share/t3shepard/pi-start-gate/ready-seconds` (`PI_START_GATE_CONF`) | 75 | Stop a Pi whose ready file never appeared after this many seconds; `0` never stops (slot cap only). Edit the file to change it; no code change or restart. |
-| `PI_START_GATE_SLOTS` | 2 | Concurrent RPC starts |
-| `PI_START_GATE_WAIT_S` | 50 | Longest wait for a slot, counted from the gate's start, before exit 75 |
-| `PI_START_GATE_KILL_GRACE_S` | 5 | SIGTERM to SIGKILL |
-| `PI_START_GATE` | on | `off` bypasses the gate |
+| 10 s | 5/5 | 5/5 |
+| 14 s | 0/5 | 2/5 |
 
-## Install (VP, only after the first review passes)
+`scripts/pi-start-gate-sim.mjs` is pure arithmetic, so it costs no CPU. It counts ready within 60 s; waiters give up at 50 s. "share" is processor sharing on 8 cores with background load; "additive" is review Sol's model.
+
+| Scenario | No cap | Cap 2 | Cap 3 | Cap 4 |
+|---|---|---|---|---|
+| share: 5 starts, 8 s CPU, bg 4 (low) | 5/5 | 5/5 | 5/5 | 5/5 |
+| share: 5 starts, 8 s CPU, bg 20 (today's load) | 5/5 | 4/5 | 5/5 | 5/5 |
+| share: 10 starts, 8 s CPU, bg 30 (burst) | 10/10 | 2/10 | 3/10 | 4/10 |
+| share: 10 starts, 25 s CPU, bg 20 (old bundle) | 0/10 | 0/10 | 0/10 | 0/10 |
+| share: 5 starts, 14 s CPU, 1 core, bg 0 (harness) | 0/5 | 4/5 | 3/5 | 4/5 |
+| additive: 5 starts, 23 s + 4 s (Sol) | 5/5 | 4/5 | 5/5 | 5/5 |
+| additive: 5 starts, 10 s + 4 s | 5/5 | 5/5 | 5/5 | 5/5 |
+| additive: 10 starts, 23 s + 4 s | 10/10 | 4/10 | 6/10 | 7/10 |
+
+A cap only helps when Pi starts are most of the CPU demand: the one-core harness. On this 8-core host with a background load of 15–30, Pi starts are a small share of the CPU. Capping them barely speeds the admitted starts, while queued starts lose their 60 s. Hence the default is no cap. The real fix for start time was making each start cheaper, through the prebuilt pi-antigravity bundle.
+
+## Install (VP, only after review)
+
+Preferred is a **T3-only path**, so the owner's shared `pi` launcher stays untouched. Set `providerInstances.pilot-pi.config.binaryPath` to `/home/hunter/.local/share/t3shepard/bin/pi-start-gate`.
+- Whether T3 0.1.17 picks a changed `binaryPath` up for new sessions without a restart is not established. Read-only evidence is that it streams provider settings (`streamSettings`, `haveProviderSnapshotSettingsChanged`), but use the planned restart to be sure.
+- The discriminator also makes the shared-launcher route safe: point `~/.local/bin/pi` at the gate instead. Human invocations still pass straight through.
 
 ```sh
 install -d -m 700 ~/.local/share/t3shepard/pi-start-gate
 install -m 600 extensions/t3-start-ready.js ~/.local/share/t3shepard/pi-start-gate/t3-start-ready.js
 install -m 700 scripts/pi-start-gate.sh ~/.local/share/t3shepard/bin/pi-start-gate
-ln -sfn ../share/t3shepard/bin/pi-start-gate ~/.local/bin/pi
+sh scripts/pi-start-gate-verify.sh          # one real Pi start; writes hook-verified
+# then EITHER set binaryPath to ~/.local/share/t3shepard/bin/pi-start-gate (preferred)
+# OR: ln -sfn ../share/t3shepard/bin/pi-start-gate ~/.local/bin/pi
 ```
 
-New Pi sessions use the gate from then on. Running sessions and T3 itself are untouched; no restart is needed.
+**Pi upgrades.** Managed `pi update` stages and activates a release inside `~/.pi/agent/install` only: `staging/`, `releases/<version>`, `current-version`. `~/.pi/agent/bin/pi` reads `current-version`. Neither that launcher nor `~/.local/bin/pi` is rewritten. Because the hook is verified per Pi version, the gate bypasses itself after an upgrade until `pi-start-gate-verify.sh` is run again. A Pi *installer* run could re-point `~/.local/bin/pi`.
 
-`pi update` survives this. I re-verified this read-only against Pi 1.11.0 `dist/package-manager-cli.js`. `runManagedSelfUpdate` writes only under the managed root `~/.pi/agent/install`: `staging/`, `releases/<version>` and `current-version`, plus the release launcher's shebang. It never writes `~/.local/bin/pi` or `~/.pi/agent/bin/pi`. The gate execs `~/.pi/agent/bin/pi` by absolute path, and that launcher follows `current-version`, so an update changes only which Pi release runs.
-
-Check after any `pi update` or Pi reinstall: a fresh *installer* run could recreate the symlink. Add this one-line check to the hourly check:
+**Hourly check line:**
 
 ```sh
-sh ~/workspace/t3shepard/scripts/pi-start-gate-check.sh   # "pi-start-gate: OK …" (exit 0) or "ALERT …" (exit 1)
+sh ~/workspace/t3shepard/scripts/pi-start-gate-check.sh   # "OK …" (exit 0) or "ALERT …" (exit 1)
 ```
 
-It reports `ALERT` when `~/.local/bin/pi` no longer resolves to the gate, or when the readiness extension is missing. It reads only paths.
+It reports ALERT when the link no longer resolves to the gate, the hook is missing, or the hook is not verified for the running Pi version. It reads only paths and version files.
 
 ## Rollback
 
-One line restores the old binaryPath target:
+One command restores the old target:
+- if `binaryPath` was changed: set it back to `/home/hunter/.local/bin/pi`;
+- if the shared link was changed: `ln -sfn ../../.pi/agent/bin/pi ~/.local/bin/pi`.
 
-```sh
-ln -sfn ../../.pi/agent/bin/pi ~/.local/bin/pi
-```
-
-To keep the gate but stop all kills, write `0` to `ready-seconds`.
+To keep the gate but disable kills, write `0` to `ready-seconds`.
 
 ## Retry of failed starts (#599 part 2)
 
-Existing paths, checked before inventing anything:
-
-- **`t3` CLI (0.1.17).** It has `thread list/start/send/show/configure`, `workflow`, `trace`, `mcp` and others. There is no command to run a scheduled task now or to retry a run. `t3 thread send` would add a duplicate message, and the run could execute twice if the first start succeeded late.
-- **T3 MCP tools** (`run_scheduled_task_now`, `t3_thread_send`). Agents in T3 threads already hold the authority to call them. A host-side watcher would need its own MCP connection, i.e. a new credential. That is not created here.
-- **"Registered lane run failed" events.** Coordinators already receive them.
-
-The available path that needs no credential is procedural. When a coordinator receives a lane- or scheduled-run failure whose error is `Pi RPC new_session failed: timed out after 60000ms` or `pi process exited with code 75` (the gate's no-slot exit), it retries once:
-- `run_scheduled_task_now` for a scheduled task;
-- re-dispatch for a lane job;
-- the run id is recorded, so there is at most one retry per run, and never a retry of a retry.
-
-For an automatic retry, T3 must change. In the turn-start service, when `loadFromProvider` fails with `PiRpcTimeoutError`, or with `PiRpcError` from the child's stdout closing, on `new_session` or `switch_session`, it should retry the start once after about 30 s for runs from a scheduled task or a queued message, and record the attempt on the run; a second failure fails normally. An alternative is a CLI operation "retry run `<runId>`" under T3's existing local auth.
+Accepted by the VP as "gate alone". The coordinator files the T3 issue: retry a start once after `new_session` times out or the child exits, for scheduled and queued runs. A host watcher would need a new credential, and none is created.
 
 ## Tests
 
-`nice -n 10 node --test --test-concurrency=1 test/pi-start-gate.test.mjs` runs offline with a fake Pi (14 tests):
+`nice -n 10 node --test --test-concurrency=1 test/pi-start-gate.test.mjs` runs offline. It uses a fake Pi (explicit `.cjs` behind a sh shim) in fresh `os.tmpdir()` directories, so the repo's `"type": "module"` never applies. 12 tests:
 
-- non-RPC passthrough keeps arguments, exit code and PID;
-- an RPC start keeps PID and stdio, and a ready Pi outlives the deadline;
-- a never-ready start is stopped, and its stdout closes at the deadline;
-- a SIGTERM-ignoring start is killed after the grace period;
-- with three simultaneous starts and two slots, the third starts only after one reports ready;
-- with no slot free in time, the start exits 75 with `start gate: no slot after Ns`;
-- the deadline ends at ready: a Pi ready before the deadline is never stopped and frees its slot, and one not ready is stopped (scaled to 10 s);
-- only T3 session starts are gated (the discriminator); a terminal `pi`, bare RPC, suggestion starts and look-alike paths run untouched;
-- a `--session` start is never stopped, only slot-capped;
-- a gate killed while waiting for a slot never holds one;
-- the watchdog leaves no defunct child under Pi;
-- `pi-start-gate-check.sh` reports OK or ALERT;
-- the ready timeout comes from the conf file, and `0` never stops Pi;
-- fail-open without a run directory, without the extension, and with `PI_START_GATE=off`;
-- every kill, no-slot exit and readiness time is logged;
-- the extension signals only the first `session_start` and hides its variable.
+- **Discriminator:**
+  - human RPC, environment and argument mismatch, suggestion starts and look-alike paths stay untouched;
+  - the `-e` and `=` forms are gated;
+  - the hook is prepended.
+- **Gated start:**
+  - PID, stdin, stdout and stderr are kept, and readiness is logged;
+  - a ready Pi is never stopped;
+  - with the hook missing, unverified or verified for another Pi version, the gate is bypassed: no cap, no kill.
+- **Kill and deadline:**
+  - a never-ready start is stopped at its deadline, and a SIGTERM-deaf one gets SIGKILL;
+  - the scaled ready boundary (ready at 9 s survives a 10 s deadline, ready at 11 s is stopped);
+  - ready at the deadline: exactly one of "ready" and "kill" for each Pi, and a killed Pi never won the claim;
+  - resume starts are never stopped.
+- **Settings:** the conf file timeout, `0` never stops, and non-numeric settings fall back to defaults.
+- **Optional cap:** with three starts and two slots, the third waits for a ready slot; no slot ends in exit 75 with the message.
+- **Fail-open:** a `flock` error, a 0755 state directory, a symlinked run directory, and `PI_START_GATE=off`.
+- **Cleanup:**
+  - a gate killed mid-wait, or a crash before exec, leaves no slot, helper or stale claim;
+  - the watchdog is not Pi's child.
+- **Hook unit:** claims once, atomically, and hides its variable.
+- **Check script:** OK, a Pi upgrade gives ALERT, and a moved link gives ALERT.
+
+Timing assertions run from the configured limit − 1 s to the limit + 5 s, on the monotonic clock.
