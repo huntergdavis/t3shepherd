@@ -122,7 +122,7 @@ test("#420: an old version-1 state file loads, keeps its delivered conditions an
   await writeFile(h.statePath, JSON.stringify({ version: 1, savedAt: "2026-12-26T04:03:17.222Z", conditions: {
     claude: ["unavailable"], codex: ["stale"], "opencode-go": [], "openrouter-free": ["unavailable"] } }) + "\n");
   assert.deepEqual(await readAlarmStateFull(h.statePath), { conditions: { claude: ["unavailable"], codex: ["stale"], "opencode-go": [],
-    "openrouter-free": ["unavailable"] }, pending: {} });
+    "openrouter-free": ["unavailable"] }, pending: {}, reported: {} });
   // Those outages were reported under version 1, so their recovery is reported normally.
   const recovered = await h.run([ok("claude"), ok("codex"), ok("opencode-go"), ok("openrouter-free")], T0);
   assert.deepEqual(recovered.changes.map((change) => [change.service, change.after]), [["claude", []], ["codex", []], ["openrouter-free", []]]);
@@ -132,4 +132,49 @@ test("#420: an old version-1 state file loads, keeps its delivered conditions an
   // Malformed pending entries are ignored, not fatal.
   await writeFile(h.statePath, JSON.stringify({ version: 2, conditions: {}, pending: { claude: "x", codex: { since: 5 } } }));
   assert.deepEqual((await readAlarmStateFull(h.statePath)).pending, {});
+});
+
+test("#420 review B1: a recorded first failure older than 30 minutes, or dated in the future, is not trusted", async t => {
+  const h = await harness(t);
+  for (const since of ["2026-12-20T03:28:00.000Z", new Date(T0 + 60 * MIN).toISOString(), "not a date"]) {
+    await writeFile(h.statePath, JSON.stringify({ version: 2, conditions: { claude: [] },
+      pending: { claude: { since, conditions: ["unavailable"] } } }));
+    const fresh = await h.run([failed("claude")], T0);
+    assert.deepEqual(fresh.changes, [], `pending since ${since}: the fresh failure is a first failure`);
+    assert.deepEqual(fresh.held, [{ service: "claude", conditions: ["unavailable"], since: new Date(T0).toISOString() }], "replaced by now");
+    assert.deepEqual(JSON.parse(await readFile(h.statePath, "utf8")).pending.claude.since, new Date(T0).toISOString());
+  }
+  assert.deepEqual((await h.run([failed("claude")], T0 + 5 * MIN)).changes, [{ service: "claude", before: [], after: ["unavailable"] }],
+    "then confirmed 5 minutes later");
+  // Inside the 30-minute window a second failure of a different kind (fallback stale, then unavailable) still confirms.
+  const k = await harness(t);
+  await k.run([ok("codex")], T0);
+  await k.run([fallback("codex")], T0 + 10 * MIN);
+  assert.deepEqual((await k.run([failed("codex")], T0 + 20 * MIN)).changes, [{ service: "codex", before: [], after: ["unavailable"] }]);
+  // Beyond it, the old first failure is replaced and the new one waits again.
+  const late = await harness(t);
+  await late.run([ok("codex")], T0);
+  await late.run([fallback("codex")], T0 + 10 * MIN);
+  const after = await late.run([failed("codex")], T0 + 41 * MIN);
+  assert.deepEqual(after.changes, []);
+  assert.equal(after.held[0].since, new Date(T0 + 41 * MIN).toISOString());
+});
+
+test("#420 review B2: a prior real stale reading does not count as a reported outage; the first failure is still held", async t => {
+  const h = await harness(t);
+  const liveStale = ok("codex", { action: "stale reading", stale: true, sourceKind: "live" });
+  assert.deepEqual((await h.run([liveStale], T0)).changes, [{ service: "codex", before: [], after: ["stale"] }], "real stale at once");
+  const first = await h.run([failed("codex")], T0 + 10 * MIN);
+  assert.deepEqual(first.changes, [], "first failed read after real stale: held, and no false 'stale -> ok'");
+  assert.deepEqual(first.held.map((entry) => entry.conditions), [["unavailable"]]);
+  const second = await h.run([failed("codex")], T0 + 20 * MIN);
+  assert.deepEqual(second.changes, [{ service: "codex", before: ["stale"], after: ["unavailable"] }], "reported 5+ minutes later");
+  assert.deepEqual(JSON.parse(await readFile(h.statePath, "utf8")).reported, { codex: ["unavailable"] });
+  // Now a reported failed-read outage: a further change of failure kind is reported at once.
+  assert.deepEqual((await h.run([fallback("codex")], T0 + 21 * MIN)).changes, [{ service: "codex", before: ["unavailable"], after: ["stale"] }]);
+  // A real stale reading followed by the aged fallback (also "stale"): no change, nothing held.
+  const r = await harness(t);
+  await r.run([liveStale], T0);
+  const same = await r.run([fallback("codex")], T0 + 10 * MIN);
+  assert.deepEqual([same.changes, same.held], [[], []]);
 });
