@@ -432,6 +432,13 @@ async function run() {
     await alert("T3 upgrade 0.1.18 FAILED (" + failed + ") and the stop could not be proven, so NOTHING was renamed. Originals are safe in " + dir + ". When T3 is stopped: " + manifest.recovery);
     return 9;
   }
+  // This run's own backup folder only; every original must still be there before anything is renamed.
+  const missing = names.filter(name => !lstatSync(join(originals, name), { throwIfNoEntry: false }));
+  if (missing.length) {
+    manifest.outcome = "ROLLBACK NOT STARTED: originals missing from " + originals + ": " + missing.join(" "); save();
+    await alert("T3 upgrade 0.1.18 FAILED (" + failed + ") and the originals are incomplete in " + originals + " (" + missing.join(" ") + "); nothing was renamed. T3 is stopped.");
+    return 9;
+  }
   try {
     for (const name of names) {
       if (present(name)) aside(join(userdata, name));
