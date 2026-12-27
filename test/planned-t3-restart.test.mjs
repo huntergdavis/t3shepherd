@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { buildRestartMessage, exitCodes, plannedRestartPolicy, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
 import { checkHelperStateFiles, helperSpecs, readDescriptorVersion, readHelperStates, readRunningTurns, resolveVpThread, runSwitchCheck, saveRunRecord } from "../lib/planned-t3-restart-host.mjs";
 import { main, plannedRestartConfig } from "../scripts/planned-t3-restart.mjs";
+import { acquireRestartLock, restartLockPath } from "../lib/t3-restart-interlock.mjs";
 
 const minute = 60_000;
 const busy = [{ threadId: "t-1", title: "Writer lane", projectId: "p-1" }, { threadId: "t-2", title: "Reviewer", projectId: "p-2" }];
@@ -490,16 +491,66 @@ test("a successful run prints nothing at all; a failed one prints exactly one st
   const env = { HOME: "/home/x", T3_RESTART_SWITCH_CHECK: "/bin/true", SECRET_TOKEN: "do-not-print" };
   const good = world({ state: { helperRounds: [okHelpers] } });
   let capturing = capture(), code;
-  try { code = await main([], env, good.deps); } finally { capturing.restore(); }
+  const interlock = { acquireLock: () => () => {}, upgradeBlocker: () => null,
+    systemctl: () => ({ status: 0, stdout: "LoadState=not-found\nActiveState=inactive\n" }) };
+  try { code = await main([], env, { ...good.deps, ...interlock }); } finally { capturing.restore(); }
   assert.equal(code, 0);
   assert.deepEqual(capturing.out, { stdout: [], stderr: [] });
   const bad = world({ state: { versions: [new Error("down")] } });
   capturing = capture();
-  try { code = await main([], env, bad.deps); } finally { capturing.restore(); }
+  try { code = await main([], env, { ...bad.deps, ...interlock }); } finally { capturing.restore(); }
   assert.equal(code, exitCodes.healthFailed);
   assert.equal(capturing.out.stdout.length, 0);
   assert.equal(capturing.out.stderr.length, 1);
   assert.doesNotMatch(JSON.stringify(capturing.out) + JSON.stringify(sends(bad.log)), /do-not-print/);
+});
+
+test("normal restart refuses under the real upgrade flock before probing or restarting", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "restart-flock-"));
+  const release = acquireRestartLock(restartLockPath(dir));
+  t.after(() => { release(); rmSync(dir, { recursive: true, force: true }); });
+  const trap = () => assert.fail("called after upgrade lock refusal");
+  const { out, restore } = capture();
+  try {
+    const code = await main([], { HOME: dir, XDG_RUNTIME_DIR: dir, T3_RESTART_SWITCH_CHECK: "/bin/true" },
+      { readRunning: trap, readSwitch: trap, restart: trap, upgradeBlocker: trap });
+    assert.equal(code, 8);
+    assert.match(out.stderr[0], /restart\/upgrade lock held/);
+  } finally { restore(); }
+});
+
+test("normal restart refuses an armed, active or due upgrade timer and a nonterminal run before any stop", async () => {
+  const env = { HOME: "/home/x", T3_RESTART_SWITCH_CHECK: "/bin/true" };
+  for (const [state, problem] of [
+    ["UnitFileState=enabled\nActiveState=inactive\nNextElapseUSecRealtime=n/a", /upgrade timer armed/],
+    ["UnitFileState=disabled\nActiveState=active\nNextElapseUSecRealtime=n/a", /upgrade timer armed/],
+    [`UnitFileState=disabled\nActiveState=inactive\nNextElapseUSecRealtime=@${Math.floor(Date.now() / 1000) + 60}`, /due within 24 hours/],
+    [null, /upgrade journal is not terminal/],
+  ]) {
+    let held = false, queried = 0, probes = 0;
+    const trap = () => { probes++; throw new Error("unexpected operation after interlock"); };
+    const { out, restore } = capture();
+    try {
+      const code = await main([], env, {
+        acquireLock: () => { held = true; return () => { held = false; }; },
+        upgradeBlocker: () => state ? null : "upgrade journal is not terminal",
+        systemctl: (...argv) => {
+          assert.ok(held);
+          assert.ok(argv.includes("t3shepherd-upgrade-0118.timer"));
+          assert.ok(argv.includes("NextElapseUSecRealtime"));
+          queried++;
+          return { status: 0, stdout: `LoadState=loaded\n${state}\n` };
+        },
+        readRunning: trap, readSwitch: trap, restart: trap, send: trap,
+      });
+      assert.equal(code, 8);
+      assert.equal(out.stderr.length, 1);
+      assert.match(out.stderr[0], problem);
+      assert.equal(probes, 0);
+      assert.equal(queried, state ? 1 : 0);
+      assert.equal(held, false);
+    } finally { restore(); }
+  }
 });
 
 test("--check reads only: never restarts or messages, exit 0 only when idle and detached", async () => {

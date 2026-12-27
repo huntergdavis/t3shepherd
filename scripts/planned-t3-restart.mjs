@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describeThreads, exitCodes, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
+import { acquireRestartLock, armedUpgradeIssue, restartLockPath, unresolvedUpgrade } from "../lib/t3-restart-interlock.mjs";
 import {
   checkHelperStateFiles, readDescriptorVersion, readT3Memory, readHelperStates, switchProbeKeys, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
   saveRunRecord, sendToThread, t3UnitFailed,
@@ -16,8 +18,8 @@ import {
 // Silent on success. On failure it prints one line to stderr and exits non-zero:
 //   1 restart failed, 2 not configured, 3 health failed, 4 helper did not reconnect,
 //   5 VP message failed, 6 VP thread not resolved, 7 not restarted: Switch attached for 60 min and
-//   T3 memory not above 6.5 GiB.
-// It sends exactly one message to the VP thread per run. Settings come from the unit's
+//   T3 memory not above 6.5 GiB, 8 refused by the upgrade interlock.
+// It sends exactly one message for a run that passes the interlock to the VP thread per run. Settings come from the unit's
 // environment file; only the keys below are read, and the environment is never printed.
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -78,20 +80,38 @@ export async function main(args, env = process.env, dependencies = {}) {
     console.log("Helper state files: " + files.map(({ name, ok, reason }) => name + " " + (ok ? "ok" : "NOT ok (" + reason + ")")).join("; "));
     return turns.value && !turns.value.length && (switchState?.state ?? switchState) === "detached" && vp && files.every(file => file.ok) ? 0 : 1;
   }
-  const outcome = await runPlannedRestart({
-    now: Date.now,
-    sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
-    readVersion: () => readDescriptorVersion(config.descriptorUrl),
-    restart: () => restartT3(),
-    unitFailed: () => t3UnitFailed(),
-    helperStates: since => readHelperStates(config.deskData, since),
-    resolveVp: () => resolveVpThread({ script: config.teamScript, deskData: config.deskData }),
-    send: (thread, message) => sendToThread({ cli: config.cli, home: config.cliHome }, thread, message),
-    saveRecord: record => saveRunRecord(config.stateDir, record),
-    ...host,
-  });
-  if (outcome.code !== exitCodes.ok) console.error("planned-t3-restart: " + outcome.result.outcome);
-  return outcome.code;
+  let release;
+  try {
+    release = (dependencies.acquireLock ?? acquireRestartLock)(restartLockPath(env.XDG_RUNTIME_DIR));
+    if (!release) throw new Error("restart/upgrade lock held");
+    const blocker = (dependencies.upgradeBlocker ?? unresolvedUpgrade)(
+      join(dirname(config.t3Home), "upgrade-backups"), config.t3Home, config.cli);
+    if (blocker) throw new Error(blocker);
+    const systemctl = dependencies.systemctl ?? ((...argv) =>
+      spawnSync("/usr/bin/systemctl", ["--user", ...argv], { encoding: "utf8", timeout: 10_000, env }));
+    const armed = armedUpgradeIssue(systemctl);
+    if (armed) throw new Error(armed);
+  } catch (error) {
+    release?.();
+    console.error("planned-t3-restart: refused by upgrade interlock: " + error.message);
+    return 8;
+  }
+  try {
+    const outcome = await runPlannedRestart({
+      now: Date.now,
+      sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+      readVersion: () => readDescriptorVersion(config.descriptorUrl),
+      restart: () => restartT3(),
+      unitFailed: () => t3UnitFailed(),
+      helperStates: since => readHelperStates(config.deskData, since),
+      resolveVp: () => resolveVpThread({ script: config.teamScript, deskData: config.deskData }),
+      send: (thread, message) => sendToThread({ cli: config.cli, home: config.cliHome }, thread, message),
+      saveRecord: record => saveRunRecord(config.stateDir, record),
+      ...host,
+    });
+    if (outcome.code !== exitCodes.ok) console.error("planned-t3-restart: " + outcome.result.outcome);
+    return outcome.code;
+  } finally { release(); }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(await realpath(process.argv[1])).href)
