@@ -674,25 +674,33 @@ test("merge refusal reports only the bounded GitHub diagnostics in the result an
 
 test("merge refusal redacts credentials in kept fields and never echoes credential headers", async t => {
   const fakeToken = "ghs_0123456789abcdefghijklmnopqrstuvwxyz";
-  const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.fixture_signature-";
+  const fakeJwts = ['{"alg":"HS256"}', '  {"alg":"HS256"}', '{\n  "alg":"HS256"\n}']
+    .map(header => `${Buffer.from(header).toString("base64url")}.e30.fixture_signature-`);
+  const docsUrl = "https://docs.github.com/rest/pulls/pulls#merge-a-pull-request";
+  const requestId = "ABCD:1234:56789:ABCDEF:12345678";
   const { broker, pass, accept } = await setup(t, { mergeResponse: [403, {
-    message: `Access denied for ${fakeToken} (${TOKEN}), ${fakeJwt}.\nAuthorization: Bearer inline-auth-fixture\nCookie: session=inline-cookie-fixture\n${PEM}`,
-    documentation_url: "https://docs.github.com/",
+    message: `Access denied for ${fakeToken} (${TOKEN}), ${fakeJwts.join(", ")}.\nAuthorization: Bearer inline-auth-fixture\nCookie: session=inline-cookie-fixture\n${PEM}`,
+    documentation_url: docsUrl,
   }, {
     Authorization: "Bearer header-auth-fixture",
     "Set-Cookie": "session=header-cookie-fixture",
     "X-Api-Key": "header-key-fixture",
-    "X-GitHub-Request-Id": `request-id ${fakeJwt}`,
+    "X-GitHub-Request-Id": requestId,
     "X-Accepted-GitHub-Permissions": "api_key=inline-key-fixture",
+    "X-RateLimit-Remaining": fakeJwts.join(", "),
   }] });
   await pass(R1);
   await pass(R2);
   const result = await accept();
   assert.equal(result.outcome, "merge-failed");
   const expected = {
-    message: "Access denied for [redacted token] ([redacted token]), [redacted token]. [redacted credential] [redacted credential] [redacted key]",
-    documentation_url: "https://docs.github.com/",
-    headers: { "x-github-request-id": "request-id [redacted token]", "x-accepted-github-permissions": "[redacted credential]" },
+    message: "Access denied for [redacted token] ([redacted token]), [redacted token], [redacted token], [redacted token]. [redacted credential] [redacted credential] [redacted key]",
+    documentation_url: docsUrl,
+    headers: {
+      "x-github-request-id": requestId,
+      "x-accepted-github-permissions": "[redacted credential]",
+      "x-ratelimit-remaining": "[redacted token], [redacted token], [redacted token]",
+    },
   };
   assert.equal(result.message, `GitHub did not merge (HTTP 403). GitHub response: ${JSON.stringify(expected)}`);
   assert.deepEqual(result.detail, { status: 403, github: expected });
