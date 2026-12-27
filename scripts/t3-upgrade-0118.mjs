@@ -39,6 +39,7 @@ const LIVE = Object.freeze({
   plannedTimer: "t3shepherd-planned-t3-restart.timer",
   expect: "0.1.18", healthExpect: "0.1.18", oldVersion: "0.1.17", minFree: 40e9, reserve: 20e9, pi: true,
   piProvider: "pilot-pi", piModel: "opencode-go/iceman-contributor-free", piProject: HOME + "/workspace/t3shepard",
+  modelsStore: HOME + "/.pi/agent/models-store.json",
   idleMs: 30 * MIN, stopMs: 3 * MIN, copyMs: 25 * MIN, upMs: 15 * MIN, rollbackStartMs: 5 * MIN,
 });
 const STATE = ["statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm"];
@@ -156,6 +157,15 @@ async function preflight() {
     const line = existsSync(C.sums) ? readFileSync(C.sums, "utf8").split("\n").find(l => l.endsWith("  t3-0.1.18-linux-x64.tar.gz")) ?? "" : "";
     if (line.split(" ")[0] !== C.tarballSha256 || !existsSync(C.tarball) || await sha256(C.tarball) !== C.tarballSha256) problems.push("tarball checksum mismatch");
     if (await sha256(join(C.runtimeNew, "t3")).catch(() => "") !== C.binarySha256) problems.push("new binary sha256 is not the pinned one");
+  }
+  // The Pi smoke model must be zero-cost in Pi's models store (no paid fallback).
+  if (C.pi) {
+    try {
+      const [provider, ...rest] = C.piModel.split("/");
+      const model = (JSON.parse(readFileSync(C.modelsStore, "utf8"))?.[provider]?.models ?? []).find(entry => entry?.id === rest.join("/"));
+      if (!model?.cost || !["input", "output", "cacheRead", "cacheWrite"].every(key => model.cost[key] === 0)) problems.push(C.piModel + " is not zero-cost in " + C.modelsStore);
+    } catch (error) { problems.push("models store unreadable: " + error.message); }
+    if (C.piProvider !== "pilot-pi") problems.push("Pi provider must be pilot-pi");
   }
   let target = "";
   try { target = readlinkSync(C.link); } catch { problems.push("link " + C.link + " is not a symlink"); }
