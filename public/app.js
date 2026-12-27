@@ -76,12 +76,12 @@ function renderCompactProviders() {
     compactProviderExpiry?.unref?.();
   }
 }
-// `source` is the bootstrap desk or the host status: poolradReadablePercent,
-// poolradReadable, poolradTotal, poolradReason, poolradRefreshedAt.
+// `source` is the bootstrap desk or the host status: poolradNamedPercent,
+// poolradNamed, poolradTotal, poolradReason, poolradRefreshedAt.
 function renderCompactPoolrad(source) {
   const next = poolradFromPayload(source);
   if (JSON.stringify(next) === JSON.stringify(poolradFromPayload(compactPoolrad))) return;
-  compactPoolrad = source ? { poolradReadablePercent: next.readablePercent, poolradReadable: next.readable, poolradTotal: next.total,
+  compactPoolrad = source ? { poolradNamedPercent: next.namedPercent, poolradNamed: next.named, poolradTotal: next.total,
     poolradReason: next.reason, poolradRefreshedAt: next.refreshedAt } : undefined;
   compactPoolradRefreshedAt = next.refreshedAt;
   renderCompactProviders();
