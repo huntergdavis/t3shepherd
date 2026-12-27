@@ -82,6 +82,7 @@ also leaves the unit in `failed`. No environment is ever printed.
 | 7 | Not restarted: the Switch was still attached after 60 minutes and T3 memory was not above 6.5 GiB |
 | 8 | Upgrade mode: the upgrade was not done (preflight failed, aborted before the switch, or rolled back); the old runtime is healthy |
 | 9 | Upgrade mode: rollback failed, or the old runtime did not come back healthy (loud; the backup is left untouched) |
+| 10 | Upgrade mode: upgraded, but the backup's quick_check failed (the backup is not safe to restore) |
 
 The earliest failure sets the exit code. Every run, including failures, writes
 `last-run.json` (mode 0600) in the state directory with the outcome, the cut-off
@@ -255,7 +256,7 @@ exactly the restart above. With them, after the same wait for an idle moment
 3. **Backup**, consistent because T3 is stopped.
    - `cp -a --reflink=auto` of every `userdata` entry except `logs`, `caches`, `providers`, `server-browser`, `tmp`, `*-tmp` and `usage-scan-cache*`.
    - On this host's ext4 that is a real copy: about 15 GB, a few minutes to about 15 under load.
-   - **Verification:** every file's size equals the original, plus the SQLite header (magic, and the schema cookie at offset 40 equal to the original's). The copy is deliberately not opened with SQLite: even a read-only open may write `-shm`, which would spoil a byte-identical restore. There is no `VACUUM` or `integrity_check`.
+   - **Verification inside the downtime:** every file's size equals the original, plus the SQLite header (magic, and the schema cookie at offset 40 equal to the original's). The copy is deliberately not opened normally with SQLite: even a read-only open may write `-shm`, which would spoil a byte-identical restore. There is no `VACUUM` or `integrity_check`.
    - `manifest.json` records the paths, sizes, sha256 of files up to 64 MiB (not the database trio), the old link target and version, the thread count, the bytes and the duration.
    - A failed copy deletes the partial backup and starts the old runtime (exit 8).
 4. **Switch.** A symlink to `<runtime>/t3` under a temporary name, renamed over the live link (atomic).
@@ -266,6 +267,7 @@ exactly the restart above. With them, after the same wait for an idle moment
    - one MCP call: `team_directory` through `scripts/team-mcp.mjs` against the descriptor, the way the job resolves the VP. T3's own MCP endpoint needs a bearer token the host job does not hold.
    - one Pi session: `t3 thread start --provider <P> --model <M> --title "[planned-restart smoke] <time>" --wait <project> "Reply with the single word OK."`, which must exit 0. The CLI has no archive command, so that thread stays, titled. `T3_RESTART_UPGRADE_PI_CHECK=off` skips it and says so.
    - helpers reconnected (6 minutes, as above).
+   - **Migration record**, read only. `user_version`, `schema_version` and the applied migrations in T3's `effect_sql_migrations` table are read before the stop (live: 164 rows, `user_version` 0, `schema_version` 443) and again once the new version is up. Both go into the manifest's `migration` field, and the message says whether the new version migrated the database, i.e. whether a link-only rollback would have been enough.
 6. **Automatic rollback** on the first failed check:
    - stop the unit (kill it if it does not stop);
    - repoint the link to the recorded old target;
@@ -274,7 +276,12 @@ exactly the restart above. With them, after the same wait for an idle moment
    - start, and require the **old** version healthy (3 of 12 within 5 minutes); then check the helpers.
 
    Rolled back: exit 8. Rollback failed: exit 9, and the backup is left untouched.
-7. **The one message** adds:
+7. **Backup quick_check, outside the downtime.** After a successful upgrade, once the main message is sent, the job runs `PRAGMA quick_check` on the **backup copy**, never the live database: `scripts/t3-backup-quickcheck.mjs` under `nice -n 19 ionice -c 3`, with a 60-minute limit.
+   - The copy is opened read-only with `?immutable=1`, so SQLite writes nothing beside it and it stays byte-identical.
+   - The result goes to `<backup>/quick_check.json`.
+   - One short second VP message follows: `backup quick_check ok|FAILED, took N min`. On failure it says the backup is not safe to restore, and the job exits **10**.
+   - It runs inside the job, not detached, because systemd stops a oneshot unit's leftover processes.
+8. **The main message** adds:
    - the version before and after;
    - the backup size and duration;
    - the start/migration time;
@@ -293,7 +300,7 @@ exactly the restart above. With them, after the same wait for an idle moment
 | `T3_RESTART_BACKUP_DIR` | `<backup root>/<UTC stamp>` |
 | `T3_RESTART_UPGRADE_PI_PROJECT`, `_PROVIDER`, `_MODEL` | required unless `T3_RESTART_UPGRADE_PI_CHECK=off` |
 
-**Rehearsal on a copy.**
+**Rehearsal** (owner decision 2026-12-26: no copy of the live data). Run it against a throwaway unit with an **empty** new base directory on its own port: start that unit once on the old runtime so it creates its database, then run the job against it.
 - Without `T3_RESTART_UPGRADE_LIVE=1`, the run is a rehearsal. It **refuses** (exit 2, nothing touched) unless the unit, the live link, the T3 home and the descriptor URL **all** differ from the live defaults.
 - A rehearsal sends **no** VP message: it prints it, prefixed `[REHEARSAL]`, and records it in `last-run.json`. It also skips the live helper check.
 - Point `T3_RESTART_STATE_DIR` at a rehearsal directory too.
@@ -306,7 +313,7 @@ exactly the restart above. With them, after the same wait for an idle moment
 
 It is read only.
 
-**Time.** The unit's `TimeoutStartSec` is 9900 s (165 min). The worst case is about 140 min: the 60 minute wait, stop 3, copy up to 15, migration up to 15, checks about 14, then a full rollback (stop 4, restore up to 15, start 5, health 1, helpers 6) and the message.
+**Time.** The unit's `TimeoutStartSec` is 13500 s (225 min). The worst case is about 205 min: the 60 minute wait, stop 3, copy up to 15, migration up to 15, checks about 14, then either a full rollback (stop 4, restore up to 15, start 5, health 1, helpers 6) and the message, or, after a successful upgrade, the backup quick_check (up to 60 min, outside the downtime) and the second message.
 
 **Roll back by hand**, in one command, for example after the job exited 0 but the owner wants 0.1.17 back:
 

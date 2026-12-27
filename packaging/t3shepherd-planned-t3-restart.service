@@ -14,7 +14,9 @@ ExecStart=/usr/bin/node scripts/planned-t3-restart.mjs
 # Budget: up to 60 min waiting (30 min for busy turns, then up to 30 more for the Switch) + 5 min
 # startup + 1 min health + 6 min helpers + about 3 min message = about 75 min. Upgrade mode adds
 # stop 3 + backup copy (~15 GB) up to 15 + migration up to 15 + Pi and MCP checks 6 + a rollback
-# (stop 4, restore up to 15, start 5, health 1, helpers 6) = up to about 145 min; 165 min leaves margin.
-TimeoutStartSec=9900
+# (stop 4, restore up to 15, start 5, health 1, helpers 6) = up to about 145 min, then after a
+# successful upgrade the backup's quick_check (outside the downtime, up to 60 min) and a second short
+# message: about 205 min; 225 min leaves margin.
+TimeoutStartSec=13500
 UMask=0077
 NoNewPrivileges=yes

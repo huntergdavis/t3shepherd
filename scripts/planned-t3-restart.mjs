@@ -7,7 +7,7 @@ import { describeThreads, exitCodes, plannedRestartPolicy, runPlannedRestart } f
 import { healthCheck, sameVersion } from "../lib/planned-t3-upgrade.mjs";
 import {
   backupEntries, freeBytes, inside, latestManifest, liveThreadCount, makeBackup, piSmoke, readManifest, restoreBackup, runtimeVersion,
-  stopUnit, switchLink, unitCommand, walk, command,
+  stopUnit, switchLink, unitCommand, walk, command, readSchemaState, migrationSummary, updateManifest, quickCheckBackup,
 } from "../lib/planned-t3-upgrade-host.mjs";
 import { readlink } from "node:fs/promises";
 import {
@@ -100,7 +100,9 @@ export function upgradeHost(config, effects = {}) {
       const threadCount = liveThreadCount(config.t3Home);
       const oldVersion = await fx.readVersion().catch(() => "");
       if (!oldVersion) return { ok: false, reason: "the running server's version is unreadable" };
-      return { ok: true, oldTarget, oldVersion, threadCount, stateBytes, backupDir: up.backupDir };
+      // Read only, like the pre-check: the schema before, to tell later whether the new version migrated it.
+      const schema = (() => { try { return readSchemaState(join(userdata, "statev2.sqlite")); } catch { return null; } })();
+      return { ok: true, oldTarget, oldVersion, threadCount, stateBytes, backupDir: up.backupDir, schema };
     },
     stop: () => stopUnit({ unit: up.unit, userdata, sleep }),
     backup: pre => makeBackup({ t3Home: config.t3Home, backupDir: up.backupDir, oldTarget: pre.oldTarget, oldVersion: pre.oldVersion,
@@ -111,6 +113,11 @@ export function upgradeHost(config, effects = {}) {
     mcpCheck: () => resolveVpThread({ script: config.teamScript, deskData: config.deskData, t3Url: new URL(config.descriptorUrl).origin }),
     piCheck: () => up.pi ? piSmoke({ cli: config.cli, cliHome: config.cliHome, ...up.pi }) : { skipped: "T3_RESTART_UPGRADE_PI_CHECK=off" },
     rollback: manifestPath => restoreBackup(manifestPath, { sleep }),
+    schemaAfter: () => readSchemaState(join(userdata, "statev2.sqlite")),
+    summarize: migrationSummary,
+    recordMigration: (manifestPath, migration) => updateManifest(manifestPath, { migration }),
+    quickCheck: manifestPath => quickCheckBackup(manifestPath, { script: join(here, "t3-backup-quickcheck.mjs"),
+      timeoutMs: plannedRestartPolicy.quickCheckTimeoutMs }),
   };
 }
 
@@ -210,7 +217,7 @@ export async function main(args, env = process.env, dependencies = {}) {
     saveRecord: record => saveRunRecord(config.stateDir, record),
     ...host,
   });
-  if (outcome.rehearsal) console.log(outcome.message);
+  if (outcome.rehearsal) { console.log(outcome.message); if (outcome.quickMessage) console.log(outcome.quickMessage); }
   if (outcome.code !== exitCodes.ok) console.error("planned-t3-restart: " + outcome.result.outcome);
   return outcome.code;
 }

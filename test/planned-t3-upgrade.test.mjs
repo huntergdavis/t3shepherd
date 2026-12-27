@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { exitCodes, plannedRestartPolicy, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
 import { helperSpecs } from "../lib/planned-t3-restart-host.mjs";
 import { sameVersion } from "../lib/planned-t3-upgrade.mjs";
-import { excludedEntry, latestManifest, makeBackup, restoreBackup, switchLink } from "../lib/planned-t3-upgrade-host.mjs";
+import { excludedEntry, latestManifest, makeBackup, migrationSummary, quickCheckBackup, readSchemaState, restoreBackup, switchLink, updateManifest } from "../lib/planned-t3-upgrade-host.mjs";
 import { main, plannedRestartConfig, rollbackMain, upgradeHost } from "../scripts/planned-t3-restart.mjs";
 
 const minute = 60_000;
@@ -56,18 +56,24 @@ function world({ upgrade = {}, state = {}, rehearsal = false } = {}) {
       mcpCheck: step("mcp", "vp-thread"),
       piCheck: step("pi", true),
       rollback: step("rollback", () => { s.versions = s.afterRollback ?? ["0.1.17"]; versionReads = 0; }),
+      schemaAfter: step("schema", () => s.schemaAfter ?? { userVersion: 0, schemaVersion: 450, migrations: [1, 2, 3] }),
+      summarize: (before, after) => migrationSummary(before ?? { userVersion: 0, schemaVersion: 443, migrations: [1, 2] }, after),
+      recordMigration: step("record-migration", undefined),
+      quickCheck: step("quickcheck", () => s.quickCheck ?? { ok: true, result: "ok", ms: 12 * minute }),
       ...upgrade,
     },
   };
   return { deps, log, state: s, names: () => log.map(entry => entry[0]).filter(name => !["record"].includes(name)) };
 }
 const message = w => w.log.find(entry => entry[0] === "send")?.[1] ?? "";
+const allSends = w => w.log.filter(entry => entry[0] === "send").map(entry => entry[1]);
 
 test("#594 upgrade: normal path backs up, switches, checks everything and reports once", async () => {
   const w = world();
   const outcome = await runPlannedRestart(w.deps);
   assert.equal(outcome.code, exitCodes.ok);
-  assert.deepEqual(w.names(), ["preflight", "stop", "backup", "switch", "start", "threads", "mcp", "pi", "helpers", "send"]);
+  assert.deepEqual(w.names(), ["preflight", "stop", "backup", "switch", "start", "threads", "mcp", "pi", "helpers", "schema",
+    "record-migration", "send", "quickcheck", "send"], "quick_check only after the new T3 is up and the main message is sent");
   assert.equal(outcome.result.upgrade.outcome, "upgraded");
   const text = message(w);
   assert.match(text, /Upgrade to 0\.1\.18: done\./);
@@ -76,7 +82,10 @@ test("#594 upgrade: normal path backs up, switches, checks everything and report
   assert.match(text, /Start\/migration: 0\.0 min\./);
   assert.match(text, /Checks: version 0\.1\.18 up ok; health ok \(12 of 12\); threads ok \(12 live, 12 before\); MCP call ok; Pi session ok; helpers ok\./);
   assert.match(text, /Rollback: no\./);
-  assert.equal(w.log.filter(entry => entry[0] === "send").length, 1, "exactly one message");
+  assert.match(text, /DB migrated by the new version: schema_version 443 -> 450, user_version 0 -> 0, migrations 2 -> 3 \(a link-only rollback would not be enough\)\./);
+  const [, second] = allSends(w);
+  assert.equal(allSends(w).length, 2, "the main message and one short quick_check message");
+  assert.equal(second, "Planned T3 upgrade (#594): backup quick_check ok, took 12.0 min (/backups/stamp/manifest.json).");
 });
 
 test("#594 upgrade: a failed preflight stops nothing, restarts on the old runtime and says why (exit 8)", async () => {
@@ -340,6 +349,78 @@ test("#594 upgrade: the unit's start timeout covers the upgrade worst case with 
   const p = plannedRestartPolicy;
   const worst = p.maxSwitchWaitMs + 3 * minute /* stop */ + 15 * minute /* backup copy */ + p.upgradeStartupWaitMs + minute /* health */
     + 6 * minute /* Pi and MCP */ + p.helperWaitMs + 4 * minute /* rollback stop */ + 15 * minute /* restore */ + p.rollbackStartupWaitMs
-    + minute + p.helperWaitMs + 3 * minute /* message */;
+    + minute + p.helperWaitMs + 3 * minute /* message */ + p.quickCheckTimeoutMs + 3 * minute /* second message */;
   assert.ok(seconds * 1000 >= worst + 10 * minute, `TimeoutStartSec ${seconds} s vs worst ${worst / 60_000} min + 10`);
+});
+
+test("#594 upgrade: a failed backup quick_check is reported in the second message as unsafe to restore (exit 10)", async () => {
+  const w = world({ state: { quickCheck: { ok: false, result: "*** in database main *** Page 7: btreeInitPage() returns error code 11", ms: 30 * minute } } });
+  const outcome = await runPlannedRestart(w.deps);
+  assert.equal(outcome.code, exitCodes.backupCheckFailed);
+  assert.equal(outcome.result.upgrade.outcome, "upgraded", "the upgrade itself stands");
+  const [, second] = allSends(w);
+  assert.match(second, /backup quick_check FAILED, took 30\.0 min: \*\*\* in database main .*NOT safe to restore; rollback from it is not safe\./);
+  // Not run when the upgrade was rolled back or not done.
+  const rolled = world({ state: { threadCount: 1 } });
+  await runPlannedRestart(rolled.deps);
+  assert.ok(!rolled.names().includes("quickcheck"));
+});
+
+test("#594 upgrade: an unmigrated database is reported as link-only-rollback-safe; rehearsal prints the second message", async () => {
+  const w = world({ rehearsal: true, state: { schemaAfter: { userVersion: 0, schemaVersion: 443, migrations: [1, 2] } } });
+  const outcome = await runPlannedRestart(w.deps);
+  assert.equal(outcome.code, exitCodes.ok);
+  assert.match(outcome.message, /DB not migrated by the new version \(schema and migrations unchanged; a link-only rollback would have been enough\)\./);
+  assert.equal(allSends(w).length, 0);
+  assert.match(outcome.quickMessage, /^\[REHEARSAL\] Planned T3 upgrade \(#594\): backup quick_check ok/);
+});
+
+test("#594 upgrade host: schema state, migration summary and manifest update are read-only and exact", async t => {
+  const root = mkdtempSync(join(tmpdir(), "t3-schema-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "statev2.sqlite");
+  const db = new DatabaseSync(path);
+  db.exec("CREATE TABLE effect_sql_migrations (migration_id INTEGER, created_at TEXT, name TEXT); INSERT INTO effect_sql_migrations VALUES (1,'x','a'),(2,'x','b')");
+  db.close();
+  const before = readSchemaState(path);
+  assert.deepEqual(before.migrations, [1, 2]);
+  const again = new DatabaseSync(path);
+  again.exec("INSERT INTO effect_sql_migrations VALUES (3,'x','c'); CREATE TABLE added (x)");
+  again.close();
+  const after = readSchemaState(path);
+  const summary = migrationSummary(before, after);
+  assert.equal(summary.migrated, true);
+  assert.deepEqual(summary.added, [3]);
+  assert.equal(summary.after.schemaVersion, before.schemaVersion + 1);
+  assert.equal(migrationSummary(before, before).migrated, false);
+  assert.deepEqual(migrationSummary(null, after), { known: false });
+  const manifestPath = join(root, "manifest.json");
+  writeFileSync(manifestPath, JSON.stringify({ version: 1, complete: true }));
+  await updateManifest(manifestPath, { migration: summary });
+  assert.deepEqual(JSON.parse(readFileSync(manifestPath, "utf8")).migration.added, [3]);
+});
+
+test("#594 backup quick_check: runs on the copy at low priority, writes nothing beside the database, reports corruption", async t => {
+  const root = mkdtempSync(join(tmpdir(), "t3-quickcheck-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "userdata"));
+  const path = join(root, "userdata", "statev2.sqlite");
+  const db = new DatabaseSync(path);
+  db.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1)");
+  db.close();
+  const script = new URL("../scripts/t3-backup-quickcheck.mjs", import.meta.url).pathname;
+  const calls = [];
+  const run = (file, args, options, callback) => { calls.push([file, ...args.slice(0, 4)]); return execFile(file, args, options, callback); };
+  const ok = await quickCheckBackup(join(root, "manifest.json"), { script, run });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(calls[0], ["nice", "-n", "19", "ionice", "-c"], "nice 19, ionice idle");
+  assert.deepEqual(readdirSync(join(root, "userdata")), ["statev2.sqlite"], "immutable read: no -shm, -wal or lock file");
+  assert.equal(JSON.parse(readFileSync(join(root, "quick_check.json"), "utf8")).ok, true);
+  // Corrupt page 2 of the copy.
+  const bytes = readFileSync(path);
+  bytes.fill(0xff, 4096, 8192);
+  writeFileSync(path, bytes);
+  const bad = await quickCheckBackup(join(root, "manifest.json"), { script, run });
+  assert.equal(bad.ok, false);
+  assert.equal(JSON.parse(readFileSync(join(root, "quick_check.json"), "utf8")).ok, false);
 });
