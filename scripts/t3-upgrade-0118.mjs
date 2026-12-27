@@ -327,40 +327,72 @@ function durableWrite(path, text) {
   try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
 }
 
-// Put the originals recorded in a backup folder back in place and start 0.1.17. Used by the
-// automatic rollback and by --recover. Refuses (nothing renamed, returns 9) unless: the stop is
-// proven (KILL the cgroup and re-prove once), every expected original is in the folder, and the
-// folder holds nothing ambiguous. Sets aside EVERY allowlisted working name that exists now
-// (collision-safe <name>.failed-0118[.N]), moves exactly the recorded originals back, verifies them in
-// place, relinks atomically, and only then starts.
-async function restoreOriginals(dir, originalsList, oldTarget, keep = []) {
+// Put the originals back and start 0.1.17. Used by the automatic rollback and by --recover.
+// IDEMPOTENT and RESUMABLE, per file over the fixed allowlist (Codex F1):
+//   - an original still in the backup folder: set its working counterpart aside (if present), rename it back;
+//   - an expected original absent from the backup folder but present in userdata: already back (or never
+//     moved), skipped; only this script moves originals, so that file IS the original;
+//   - an expected original in neither place: inconsistent, refuse before anything is touched.
+// Order: the small files first, the DB trio LAST (-shm, -wal, then statev2.sqlite), so a main DB that is
+// back means everything is back. If nothing is left in the backup folder, nothing is stopped or set
+// aside (0.1.17 may already be running on the originals): only the link is checked and T3 started.
+// T3 is started only after every original is verified in place and the link verified.
+const RESTORE_ORDER = [...ENTRIES.filter(name => !STATE.includes(name)), "statev2.sqlite-shm", "statev2.sqlite-wal", "statev2.sqlite"];
+async function restoreOriginals(dir, expected, oldTarget) {
   const originals = join(dir, "userdata");
-  // Validate the backup folder FIRST: an invalid or already-used folder stops nothing and renames nothing.
-  const missing = originalsList.filter(name => !lstatSync(join(originals, name), { throwIfNoEntry: false }));
-  if (missing.length) return { code: 9, why: "originals missing from " + originals + ": " + missing.join(" ") + "; nothing was stopped or renamed" };
-  const extra = readdirSync(originals).filter(name => !originalsList.includes(name));
+  const inBackup = name => lstatSync(join(originals, name), { throwIfNoEntry: false });
+  // Validate FIRST: nothing is stopped or renamed for an inconsistent folder.
+  const extra = readdirSync(originals).filter(name => !RESTORE_ORDER.includes(name) || (expected && !expected.includes(name)));
   if (extra.length) return { code: 9, why: "unexpected entries in " + originals + ": " + extra.join(" ") + "; nothing was stopped or renamed" };
-  formerMainPid = Number((() => { try { return show("MainPID"); } catch { return "0"; } })()) || formerMainPid;
-  let proven = await stopUnit(3 * MIN);
-  if (!proven) { systemctl("kill", "-s", "KILL", C.unit); proven = await stopUnit(1 * MIN); }
-  if (!proven) return { code: 9, why: "the stop could not be proven, so nothing was renamed" };
-  // Rehearsal-only: a sidecar the new server might leave behind after a KILL must be set aside too.
-  // It is a REAL WAL: a writer commits row 18 into the working DB and dies by SIGKILL (no checkpoint).
-  if (rehearsal && process.env.T3U_FAULT === "sidecar") {
-    sh(process.execPath, ["-e", `const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(${JSON.stringify(join(userdata, "statev2.sqlite"))});
-      d.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO rehearsal_marker VALUES (18)"); process.kill(process.pid, "SIGKILL");`], 30_000);
-    log("rehearsal: working -wal left by a killed writer: " + (present("statev2.sqlite-wal")?.size ?? 0) + " bytes");
-  }
+  const list = expected ?? RESTORE_ORDER.filter(name => inBackup(name) || present(name)); // no manifest: the folder contents decide
+  const lost = list.filter(name => !inBackup(name) && !present(name));
+  if (lost.length || !list.includes("statev2.sqlite")) return { code: 9, why: "originals in neither place: " + (lost.join(" ") || "statev2.sqlite") + "; nothing was stopped or renamed" };
+  const pendingNames = RESTORE_ORDER.filter(name => list.includes(name) && inBackup(name));
+  if (pendingNames.length) {
+    log("to restore: " + pendingNames.join(" ") + (list.length > pendingNames.length ? "; already in place: " + list.filter(name => !pendingNames.includes(name)).join(" ") : ""));
+    formerMainPid = Number((() => { try { return show("MainPID"); } catch { return "0"; } })()) || formerMainPid;
+    let proven = await stopUnit(3 * MIN);
+    if (!proven) { systemctl("kill", "-s", "KILL", C.unit); proven = await stopUnit(1 * MIN); }
+    if (!proven) return { code: 9, why: "the stop could not be proven, so nothing was renamed" };
+    // Rehearsal-only: a sidecar the new server might leave behind after a KILL must be set aside too.
+    // It is a REAL WAL: a writer commits row 18 into the working DB and dies by SIGKILL (no checkpoint).
+    if (rehearsal && mode === "--run" && process.env.T3U_FAULT === "sidecar") {
+      sh(process.execPath, ["-e", `const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(${JSON.stringify(join(userdata, "statev2.sqlite"))});
+        d.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO rehearsal_marker VALUES (18)"); process.kill(process.pid, "SIGKILL");`], 30_000);
+      log("rehearsal: working -wal left by a killed writer: " + (present("statev2.sqlite-wal")?.size ?? 0) + " bytes");
+    }
+    try {
+      const putBack = name => {
+        if (rehearsal && mode === "--run" && process.env.T3U_FAULT === "restore-small" && name === "model-manifest.json") throw new Error("injected rehearsal fault: restore of " + name);
+        if (present(name)) log("aside: " + basename(aside(join(userdata, name))));
+        renameSync(join(originals, name), join(userdata, name));
+        log("restored: " + name);
+      };
+      // 1. small files: each original back, or a working-only name set aside.
+      for (const name of RESTORE_ORDER.filter(name => !STATE.includes(name))) {
+        if (pendingNames.includes(name)) putBack(name);
+        else if (!list.includes(name) && present(name)) log("aside: " + basename(aside(join(userdata, name))));
+      }
+      // 2. the DB trio, only while the main DB is not back: every working trio name aside first, then -shm, -wal, main.
+      if (pendingNames.includes("statev2.sqlite")) {
+        for (const name of [...STATE, "statev2.sqlite-journal"]) if ((pendingNames.includes(name) || !list.includes(name)) && present(name)) log("aside: " + basename(aside(join(userdata, name))));
+        const foreign = [...STATE, "statev2.sqlite-journal"].filter(name => !list.includes(name) && present(name));
+        if (foreign.length) throw new Error("still present after setting aside: " + foreign.join(" "));
+        for (const name of RESTORE_ORDER.filter(name => STATE.includes(name) && pendingNames.includes(name))) putBack(name);
+      } else {
+        for (const name of RESTORE_ORDER.filter(name => STATE.includes(name) && pendingNames.includes(name))) throw new Error(name + " still in the backup folder while statev2.sqlite is back");
+      }
+      if (rehearsal && mode === "--run" && process.env.T3U_FAULT === "restore-after-db") throw new Error("injected rehearsal fault: after the DB trio returned");
+    } catch (error) {
+      return { code: 9, why: "restore stopped (" + error.message + "); T3 left STOPPED, not started on an incomplete state; the recovery command resumes it" };
+    }
+  } else log("every original already in place; nothing stopped or set aside");
   try {
-    for (const name of [...ENTRIES, "statev2.sqlite-journal"]) if (!keep.includes(name) && present(name)) log("aside: " + basename(aside(join(userdata, name))));
-    const foreign = [...STATE, "statev2.sqlite-journal"].filter(name => !keep.includes(name) && present(name));
-    if (foreign.length) throw new Error("still present after setting aside: " + foreign.join(" "));
-    for (const name of originalsList) renameSync(join(originals, name), join(userdata, name));
-    const notBack = originalsList.filter(name => !present(name) || lstatSync(join(originals, name), { throwIfNoEntry: false }));
+    const notBack = list.filter(name => !present(name) || inBackup(name));
     if (notBack.length) throw new Error("originals not in place: " + notBack.join(" "));
     relink(oldTarget);
     if (readlinkSync(C.link) !== oldTarget) throw new Error("link not back on " + oldTarget);
-  } catch (error) { return { code: 9, why: "restore failed before start (" + error.message + "); T3 left STOPPED, not started on an incomplete state" }; }
+  } catch (error) { return { code: 9, why: "restore failed before start (" + error.message + "); T3 left STOPPED; the recovery command resumes it" }; }
   systemctl("start", C.unit);
   const old = await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs);
   return old.ok ? { code: 8, why: "", version: old.version } : { code: 9, why: "originals are back but " + C.oldVersion + " is not answering" };
@@ -469,9 +501,10 @@ async function run() {
   const rollback = (why, checks = []) => rolling ??= (async () => {
     log("ROLLBACK: " + why);
     phase("rollback");
-    const result = await restoreOriginals(dir, moved, pre.target, names.filter(name => !moved.includes(name)));
+    const result = await restoreOriginals(dir, names, pre.target);
     manifest.outcome = result.code === 8 ? "rolled back after " + why : "ROLLBACK FAILED (" + why + "): " + result.why; save();
     phase(result.code === 8 ? "rolled-back" : "rollback-failed");
+    if (result.code === 8) try { writeFileSync(join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt"), "T3 0.1.18 upgrade ROLLED BACK " + new Date().toISOString() + "; 0.1.17 runs on the original files. Nothing to do.\n", { mode: 0o600 }); } catch { /* informational */ }
     if (result.code !== 8) {
       await alert("T3 upgrade 0.1.18 FAILED (" + why + ") and the rollback did not complete: " + result.why + ". Originals: " + originals + ". Recovery (after fixing the cause): " + manifest.recovery);
       return 9;
@@ -490,6 +523,9 @@ async function run() {
     manifest.recovery = recoveryCommand(dir);
     durableWrite(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
     durableWrite(join(dir, "phase"), "swapping " + new Date().toISOString() + "\n");
+    // F2: the recovery instruction exists BEFORE any rename, and works from the folder contents alone.
+    try { writeFileSync(join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt"), "T3 0.1.18 upgrade started " + new Date().toISOString() + ".\nIf T3 is down or not on 0.1.17/0.1.18 after 01:00, restore 0.1.17 on the original files with:\n" + manifest.recovery + "\n(The command is safe to re-run; it resumes a partial restore and refuses an inconsistent one.)\n", { mode: 0o600 }); }
+    catch (error) { log("desktop recovery note FAILED: " + error.message); }
   } catch (error) {
     log("backup folder, manifest or phase journal could not be written: " + error.message + "; nothing renamed");
     systemctl("start", C.unit);
@@ -501,7 +537,11 @@ async function run() {
   // From the first rename on, any exception or termination signal runs the rollback.
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => { rollback("signal " + signal).then(code => process.exit(code)); });
   try {
-    for (const name of names) { renameSync(join(userdata, name), join(originals, name)); moved.push(name); }
+    for (const name of names) {
+      renameSync(join(userdata, name), join(originals, name)); moved.push(name);
+      // Rehearsal-only: block right after the FIRST rename so the wrapper can SIGKILL here.
+      if (rehearsal && process.env.T3U_HANG === "first-rename" && moved.length === 1) { log("rehearsal: hanging at phase first-rename"); while (true) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000); }
+    }
     if (!names.every(name => lstatSync(join(originals, name), { throwIfNoEntry: false }))) return await rollback("originals not all in the backup folder");
     phase("swapped");
     // Re-measure: same mount, and the working copy plus the reserve still fit (stopped state).
@@ -559,6 +599,7 @@ async function run() {
     if (failed) return await rollback(failed, checks);
     manifest.outcome = "upgraded"; save();
     phase("upgraded");
+    try { writeFileSync(join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt"), "T3 0.1.18 upgrade DONE " + new Date().toISOString() + ". Nothing to do. (Running the recovery command now would roll back to 0.1.17; the originals are in " + originals + ".)\n", { mode: 0o600 }); } catch { /* informational */ }
     for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.removeAllListeners(signal);
     // Everything below is after a healthy upgrade: nothing here can roll it back.
     try {
@@ -604,12 +645,13 @@ if (mode === "--preflight") {
   // Manual recovery: the same restore as the automatic rollback, bound to this unit and link.
   let code;
   try {
-    const manifest = JSON.parse(readFileSync(join(recoverDir, "manifest.json"), "utf8"));
     logFile = join(recoverDir, "upgrade.log");
-    if (manifest.unit !== C.unit || manifest.link !== C.link || !Array.isArray(manifest.originals) || typeof manifest.oldTarget !== "string")
-      throw new Error("the manifest does not belong to " + C.unit + " / " + C.link);
+    let manifest = null;
+    try { manifest = JSON.parse(readFileSync(join(recoverDir, "manifest.json"), "utf8")); } catch { log("no readable manifest: the folder contents and the fixed allowlist decide"); }
+    if (manifest && (manifest.unit !== C.unit || manifest.link !== C.link || !Array.isArray(manifest.originals) || manifest.oldTarget !== C.oldTarget))
+      throw new Error("the manifest does not belong to " + C.unit + " / " + C.link + " / " + C.oldTarget);
     log("RECOVER from " + recoverDir);
-    const result = await restoreOriginals(recoverDir, manifest.originals, manifest.oldTarget);
+    const result = await restoreOriginals(recoverDir, manifest?.originals, C.oldTarget);
     log(result.code === 8 ? "recovered: " + result.version + " running on the original files" : "recover REFUSED or FAILED: " + result.why);
     code = result.code === 8 ? 0 : 9;
   } catch (error) { log("recover refused: " + error.message); code = 2; }

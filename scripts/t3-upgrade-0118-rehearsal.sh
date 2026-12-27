@@ -99,7 +99,7 @@ check "exit 8" '[ $code = 8 ]'; check "no new backup folder" '[ $(backups) = $n 
 check "0.1.17 answering" 'wait_version 0.1.17'; check "stop not proven per log" 'grep -q "stop NOT proven" "$R/case-d.log"'
 
 # (R3) SIGKILL of the script right after the swap (before the link / after the start), then the manual line.
-for at in copied started; do
+for at in first-rename started; do
   echo "== (R3 kill at $at) SIGKILL of the script, then the manual recovery line"
   marker
   n=$(backups)
@@ -108,15 +108,27 @@ for at in copied started; do
   for i in $(seq 1 150); do grep -q "hanging at phase $at" "$R/case-kill-$at.log" && break; sleep 2; done
   kill -9 $pid; wait $pid 2>/dev/null
   K=$R/backups/$(ls "$R/backups" | tail -1)
-  check "script was SIGKILLed at phase $at, after the first rename" 'grep -q "^$at " "$K/phase" && [ $(backups) = $((n + 1)) ] && [ -f "$K/userdata/statev2.sqlite" ]'
+  check "script was SIGKILLed at $at, after the first rename" 'grep -q "hanging at phase $at" "$R/case-kill-$at.log" && [ $(backups) = $((n + 1)) ] && [ -f "$K/userdata/statev2.sqlite" ]'
   RECOVER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).recovery)' "$K/manifest.json")
-  sh -c "$RECOVER" > "$R/recover-kill-$at.log" 2>&1; rc=$?
+  env -u T3U_FAULT sh -c "$RECOVER" > "$R/recover-kill-$at.log" 2>&1; rc=$?
   check "manual line exit 0" '[ $rc = 0 ]'
   check "0.1.17 answering, link 0.1.17" 'wait_version 0.1.17 && readlink "$R/bin/t3" | grep -q 0.1.17'
   check "original DB in place (rows 1..17), backup folder emptied of it" '[ "$(rows "$R/home/userdata/statev2.sqlite")" = 17/17 ] && [ ! -e "$K/userdata/statev2.sqlite" ]'
   check "working set aside" 'ls "$R/home/userdata" | grep -q "statev2.sqlite.failed-0118"'
-  sh -c "$RECOVER" > "$R/recover-kill-$at-again.log" 2>&1; rc=$?
-  check "second manual run refuses (originals no longer in the backup folder), 0.1.17 still answering" '[ $rc != 0 ] && wait_version 0.1.17'
+  env -u T3U_FAULT sh -c "$RECOVER" > "$R/recover-kill-$at-again.log" 2>&1; rc=$?
+  check "second manual run is a no-op (exit 0, nothing stopped or set aside), 0.1.17 answering, original 17/17" '[ $rc = 0 ] && grep -q "already in place; nothing stopped" "$R/recover-kill-$at-again.log" && ! grep -q "aside:" "$R/recover-kill-$at-again.log" && wait_version 0.1.17 && [ "$(rows "$R/home/userdata/statev2.sqlite")" = 17/17 ]'
+done
+
+# (F1) resumable restore: the rollback fails on a LATER small-file restore, or after the DB trio returned; the manual line resumes.
+for f in restore-small restore-after-db; do
+  marker
+  T3U_HEALTH_EXPECT=0.1.99 T3U_UP_MS=60000 T3U_FAULT=$f run_case "(F1 $f) rollback interrupted, then the manual line resumes it" $f
+  K=$R/backups/$(ls "$R/backups" | tail -1)
+  check "rollback stopped (exit 9), T3 NOT started on a partial set" '[ $code = 9 ] && ! systemctl --user is-active --quiet $UNIT'
+  RECOVER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).recovery)' "$K/manifest.json")
+  env -u T3U_FAULT sh -c "$RECOVER" > "$R/recover-$f.log" 2>&1; rc=$?
+  check "manual line completes: exit 0, 0.1.17 answering, link 0.1.17" '[ $rc = 0 ] && wait_version 0.1.17 && readlink "$R/bin/t3" | grep -q 0.1.17'
+  check "original 17/17 in place, backup folder empty of originals" '[ "$(rows "$R/home/userdata/statev2.sqlite")" = 17/17 ] && [ -z "$(ls "$K/userdata")" ]'
 done
 
 for fault in verify link; do
