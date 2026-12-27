@@ -71,7 +71,7 @@ check "0.1.17 answering after recovery" 'wait_version 0.1.17'; check "link 0.1.1
 check "0.1.18 working set kept aside" 'ls "$R/home/userdata" | grep -q "statev2.sqlite.failed-0118"'
 
 n=$(backups)
-# The original gets a marker table with rows 1..17 (committed, checkpointed by the script's WAL rule).
+# The original gets a marker table with rows 1..17 (committed; possibly still in the original's WAL, which is renamed as is).
 rows() { node -e 'const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(process.argv[1], { readOnly: true }); const r = d.prepare("SELECT COUNT(*) n, MAX(x) m FROM rehearsal_marker").get(); console.log(r.n + "/" + r.m)' "$1" 2>/dev/null; }
 marker() { node -e 'const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(process.argv[1]); d.exec("PRAGMA busy_timeout=10000; CREATE TABLE IF NOT EXISTS rehearsal_marker(x); DELETE FROM rehearsal_marker"); for (let i = 1; i <= 17; i++) d.exec("INSERT INTO rehearsal_marker VALUES (" + i + ")"); d.close()' "$R/home/userdata/statev2.sqlite"; }
 marker

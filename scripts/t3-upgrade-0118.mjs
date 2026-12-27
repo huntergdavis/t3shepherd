@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // One-time T3 0.1.17 -> 0.1.18 upgrade, 2026-12-26 23:00 PST (#594). Runs OUTSIDE T3 from its own
-// user unit. SWAP design: after a proven stop (and a WAL checkpoint so the WAL is empty) the ORIGINAL
+// user unit. SWAP design: after a proven stop (no checkpoint; nothing writes the originals) the ORIGINAL
 // state files are RENAMED into a new backup folder (instant, never touched again) and a working COPY is made for
 // 0.1.18; a rollback renames the working copy aside and the originals back. Nothing is ever deleted;
 // on any doubt 0.1.17 is started again on the original files.
@@ -10,7 +10,7 @@
 // Exit: 0 upgraded; 10 upgraded but the quick_check of the original (backup) database failed; 8 not
 // upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable or rollback failed
 // (notify-send + desktop file + issue comment); 2 refused, locked or bad usage.
-// Worst case (step limits): preflight ~2, idle wait 30, 0.1.17 answering 5, stop 3, WAL checkpoint ~1,
+// Worst case (step limits): preflight ~2, idle wait 30, 0.1.17 answering 5, stop 3,
 // working copy 25, up-check 15 (version, threads, MCP, Pi <= 5, all inside it), rollback 9 (stop 3,
 // kill + re-prove 1, renames, start 5) = 90 min (105 with T3_UPGRADE_UP_MINUTES=30). After a success
 // the non-fatal helper check (<= 6 min) and the quick_check run with T3 already up.
@@ -446,23 +446,8 @@ async function run() {
   }
   log("stopped (proven)");
 
-  // WAL rule: with T3 stopped, fold a non-empty WAL into the database (one normal connection,
-  // PRAGMA wal_checkpoint(TRUNCATE)) and require it empty before the swap; otherwise start 0.1.17.
-  const walSize = () => lstatSync(join(userdata, "statev2.sqlite-wal"), { throwIfNoEntry: false })?.size ?? 0;
-  if (walSize() > 0) {
-    try {
-      const db = new DatabaseSync(join(userdata, "statev2.sqlite"));
-      try { db.exec("PRAGMA busy_timeout = 5000"); db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get(); } finally { db.close(); }
-    } catch (error) { log("WAL checkpoint failed: " + error.message); }
-    log("WAL checkpoint done; WAL now " + walSize() + " bytes");
-  }
-  if (walSize() > 0) {
-    systemctl("start", C.unit);
-    const up = await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs);
-    if (!up.ok) { await alert("T3 upgrade 0.1.18 NOT done (the WAL could not be emptied) and 0.1.17 is not answering. Nothing was renamed. Start it: systemctl --user start " + C.unit); return 9; }
-    await tell("T3 upgrade 0.1.18 NOT done: the database WAL could not be emptied with T3 stopped. Nothing was renamed; 0.1.17 is running.");
-    return 8;
-  }
+  // VP rule (swap design): no checkpoint. The originals are only RENAMED and stay bit-exact, WAL
+  // included; the working copy is a plain copy of the whole trio.
 
   // Swap: rename the originals into a new backup folder (same filesystem), then copy a working set.
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
@@ -525,11 +510,10 @@ async function run() {
     try {
       if (statSync(originals).dev !== statSync(userdata).dev) throw new Error("backup folder not on the userdata mount");
       let need = 0;
-      for (const name of names) if (name !== "statev2.sqlite-shm") need += bytesOf(treeSizes(join(originals, name)));
+      for (const name of names) need += bytesOf(treeSizes(join(originals, name)));
       const fsNow = statfsSync(userdata);
       if (fsNow.bavail * fsNow.bsize < need + C.reserve) throw new Error("only " + (fsNow.bavail * fsNow.bsize / 1e9).toFixed(1) + " GB free for a " + (need / 1e9).toFixed(1) + " GB copy + " + (C.reserve / 1e9) + " GB reserve");
-      // The originals' -shm is not copied: 0.1.18 creates its own (the WAL is empty).
-      for (const name of names.filter(name => name !== "statev2.sqlite-shm")) {
+      for (const name of names) {
         const info = lstatSync(join(originals, name));
         if (info.isSymbolicLink()) throw new Error(name + " is a symlink");
         const r = sh("cp", ["-a", "--reflink=auto", join(originals, name), join(userdata, name)], left(copyDeadline));

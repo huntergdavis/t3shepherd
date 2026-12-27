@@ -36,12 +36,12 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
    **Residual risk:** a foreign process of the same user, outside T3's cgroup and not descended from T3, that opened the database by hand and made itself non-dumpable cannot be seen.
 
    Not proven: start (0.1.17 unchanged) and end, exit 8.
-4. **WAL rule.** With T3 stopped and proven, a non-empty `statev2.sqlite-wal` is folded in with one normal connection running `PRAGMA wal_checkpoint(TRUNCATE)`. The WAL must then be empty (or absent); otherwise 0.1.17 is started again and nothing is renamed (exit 8).
+4. **No checkpoint (VP rule, swap design).** Nothing writes the originals: they are only renamed and stay bit-exact, WAL included. The post-upgrade `quick_check` of the original runs only if its WAL is empty or absent, otherwise it is skipped with a note.
 5. **Swap.**
    - A new 0700 folder `upgrade-backups/<UTC stamp>/userdata/` is created (at run time; preflight creates nothing). The manifest (with the recovery command) and the phase journal are written and fsynced **before the first rename**; if that fails, nothing is renamed.
-   - The **originals are renamed** into it: the `statev2.sqlite` trio (WAL empty after step 4), `settings.json`, `server-owner.sqlite` (+ journal), `relay-clients`, `secrets`, `keybindings.json` and `model-manifest.json`. They are never touched again.
+   - The **originals are renamed** into it: the `statev2.sqlite` trio (as it is, WAL included), `settings.json`, `server-owner.sqlite` (+ journal), `relay-clients`, `secrets`, `keybindings.json` and `model-manifest.json`. They are never touched again.
    - Free space is measured again with T3 stopped (copy size + 20 GB) and the backup folder must be on the same mount.
-   - A **working copy** is then made back into `userdata` (`cp -a --reflink=auto`, sizes per file, SQLite header magic, a 25-minute shared budget). The originals' `-shm` is **not** copied; 0.1.18 builds its own. The binary's sha256 is checked again.
+   - A **working copy** is then made back into `userdata` (`cp -a --reflink=auto`, sizes per file, SQLite header magic, a 25-minute shared budget). It is a plain copy of the whole trio.1.18 builds its own. The binary's sha256 is checked again.
    - Any failure renames the partial working entries aside, renames the originals back, and starts 0.1.17 (exit 8).
 6. **Switch** the link (temp symlink + rename), start, then check against **one absolute 15-minute deadline that starts before the link switch**; a late reply counts as a failure. The checks:
    - version contains 0.1.18 (3 answers in a row);
@@ -66,7 +66,7 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
 11. **Lock:** every `--run` and `--recover`, live or rehearsal, takes one `flock` (`$XDG_RUNTIME_DIR/t3-upgrade-0118.lock`) on a file the script itself opened. The lock lasts for the process lifetime, with no environment bypass. A live `--run` refused by the lock still re-enables the planned-restart timer.
 12. **Timer state:** after re-enabling, the script checks that the planned-restart timer is `enabled/active`, and alerts if not. That timer has `Persistent=false`, so re-arming after 23:00 does not fire a second restart tonight; its next fire is tomorrow 23:00 PST.
 
-**Worst case = 90 min** (sum of the step limits):
+**Worst case ≤ 90 min** (sum of the step limits):
 
 | Step | Limit |
 |---|---|
@@ -74,7 +74,6 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
 | idle wait | 30 |
 | 0.1.17 answering | 5 |
 | stop proof | 3 |
-| WAL checkpoint | ~1 |
 | working copy | 25 |
 | up-check (version, threads, MCP, Pi ≤ 5 inside it) | 15 |
 | rollback (stop 3, kill + re-prove 1, renames, start 5) | 9 |
