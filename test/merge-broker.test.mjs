@@ -53,7 +53,7 @@ async function fakeGitHub(overrides = {}) {
     const url = new URL(req.url, "http://x");
     const path = url.pathname;
     state.requests.push({ method: req.method, path, body, auth: req.headers.authorization });
-    const send = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+    const send = (status, value, headers) => { res.writeHead(status, { "content-type": "application/json", ...headers }); res.end(JSON.stringify(value)); };
     const repoPath = `/repos/${REPO}`;
     if (path.startsWith("/repos/") && !path.startsWith(repoPath)) return send(404, { message: "nope" });
     if (path === `${repoPath}/installation`) return verifyJwt(req.headers.authorization) ? send(200, { id: 77, permissions: state.permissions }) : send(401, {});
@@ -97,7 +97,8 @@ async function fakeGitHub(overrides = {}) {
     }
     if (path === `${repoPath}/pulls/7/merge` && req.method === "PUT") {
       if (body.sha !== pr.head.sha) return send(409, { message: "Head branch was modified" });
-      if (state.mergeFailures > 0) { state.mergeFailures--; return send(405, { message: "secret upstream detail" }); }
+      if (state.mergeResponse) return send(...state.mergeResponse);
+      if (state.mergeFailures > 0) { state.mergeFailures--; return send(405, { message: "Merge not allowed", errors: ["secret upstream detail"] }); }
       assert.equal(body.merge_method, "merge");
       Object.assign(pr, { merged: true, state: "closed", merge_commit_sha: MERGE_SHA });
       return send(200, { merged: true, sha: MERGE_SHA });
@@ -627,6 +628,99 @@ test("pagination ignores an understated total_count and fails closed on short or
   assert.deepEqual(gh.writes(), []);
 });
 
+function acceptResultAudit(broker, result) {
+  const row = broker.db.prepare("SELECT outcome, detail FROM audit WHERE attempt_id = ? AND step = 'result'").get(result.attemptId);
+  assert.equal(row.outcome, result.outcome);
+  return JSON.parse(row.detail);
+}
+
+test("merge refusal reports only the bounded GitHub diagnostics in the result and audit", async t => {
+  const expected = {
+    message: "Resource not accessible by integration. " + "m".repeat(259) + "🙂",
+    documentation_url: "https://docs.github.com/" + "d".repeat(276),
+    headers: {
+      "x-github-request-id": "A".repeat(300),
+      "x-accepted-github-permissions": "p".repeat(300),
+      "retry-after": "1".repeat(300),
+      "x-ratelimit-remaining": "0".repeat(300),
+    },
+  };
+  const { gh, broker, pass, accept } = await setup(t, { mergeResponse: [403, {
+    message: "\u009b1;31m\u202e\u2066Resource\u009dwindow title\u009c\u0085\x1b[0m" + expected.message.slice("Resource".length) + " not retained",
+    documentation_url: expected.documentation_url + "not retained",
+    errors: ["not retained"],
+  }, {
+    "X-GitHub-Request-Id": expected.headers["x-github-request-id"] + "not retained",
+    "X-Accepted-GitHub-Permissions": expected.headers["x-accepted-github-permissions"] + "not retained",
+    "Retry-After": expected.headers["retry-after"] + "9",
+    "X-RateLimit-Remaining": expected.headers["x-ratelimit-remaining"] + "9",
+    "X-Unrelated-Header": "not retained",
+  }] });
+  await pass(R1);
+  await pass(R2);
+  const result = await accept();
+  assert.equal(result.outcome, "merge-failed");
+  assert.equal(result.message, `GitHub did not merge (HTTP 403). GitHub response: ${JSON.stringify(expected)}`);
+  assert.deepEqual(result.detail, { status: 403, github: expected });
+  assert.deepEqual(acceptResultAudit(broker, result), { message: result.message, ...result.detail });
+
+  gh.mergeResponse[0] = 409;
+  const changed = await accept();
+  assert.equal(changed.outcome, "head-changed");
+  assert.equal(changed.message, "GitHub refused the merge because the head moved.");
+  assert.equal(changed.detail, undefined);
+  assert.deepEqual(acceptResultAudit(broker, changed), { message: changed.message });
+});
+
+test("merge refusal redacts credentials in kept fields and never echoes credential headers", async t => {
+  const fakeToken = "ghs_0123456789abcdefghijklmnopqrstuvwxyz";
+  const fakeJwts = ['{"alg":"HS256"}', '  {"alg":"HS256"}', '{\n  "alg":"HS256"\n}']
+    .map(header => `${Buffer.from(header).toString("base64url")}.e30.fixture_signature-`);
+  const docsUrl = "https://docs.github.com/rest/pulls/pulls#merge-a-pull-request";
+  const requestId = "ABCD:1234:56789:ABCDEF:12345678";
+  const { broker, pass, accept } = await setup(t, { mergeResponse: [403, {
+    message: `Access denied for ${fakeToken} (${TOKEN}), ${fakeJwts.join(", ")}.\nAuthorization: Bearer inline-auth-fixture\nCookie: session=inline-cookie-fixture\n${PEM}`,
+    documentation_url: docsUrl,
+  }, {
+    Authorization: "Bearer header-auth-fixture",
+    "Set-Cookie": "session=header-cookie-fixture",
+    "X-Api-Key": "header-key-fixture",
+    "X-GitHub-Request-Id": requestId,
+    "X-Accepted-GitHub-Permissions": "api_key=inline-key-fixture",
+    "X-RateLimit-Remaining": fakeJwts.join(", "),
+  }] });
+  await pass(R1);
+  await pass(R2);
+  const result = await accept();
+  assert.equal(result.outcome, "merge-failed");
+  const expected = {
+    message: "Access denied for [redacted token] ([redacted token]), [redacted token], [redacted token], [redacted token]. [redacted credential] [redacted credential] [redacted key]",
+    documentation_url: docsUrl,
+    headers: {
+      "x-github-request-id": requestId,
+      "x-accepted-github-permissions": "[redacted credential]",
+      "x-ratelimit-remaining": "[redacted token], [redacted token], [redacted token]",
+    },
+  };
+  assert.equal(result.message, `GitHub did not merge (HTTP 403). GitHub response: ${JSON.stringify(expected)}`);
+  assert.deepEqual(result.detail, { status: 403, github: expected });
+  assert.deepEqual(acceptResultAudit(broker, result), { message: result.message, ...result.detail });
+});
+
+test("a clean merge succeeds with a fetch adapter that uses plain-object headers", async t => {
+  const fetchImpl = async (url, opts) => {
+    const response = await fetch(url, opts);
+    if (opts.method !== "PUT") return response;
+    return { status: response.status, json: () => response.json(), headers: {} };
+  };
+  const { pass, accept } = await setup(t, {}, { fetch: fetchImpl });
+  await pass(R1);
+  await pass(R2);
+  const result = await accept();
+  assert.equal(result.outcome, "merged", JSON.stringify(result));
+  assert.equal(result.mergeSha, MERGE_SHA);
+});
+
 test("a lost merge response is resolved from GitHub's record, and a write-ahead row precedes it", async t => {
   let drop = true;
   const fetchImpl = async (url, opts) => {
@@ -649,10 +743,14 @@ test("a lost merge response with no merge upstream is reported as uncertain, not
     if (opts.method === "PUT") throw new TypeError("socket hang up");
     return fetch(url, opts);
   };
-  const { gh, pass, accept } = await setup(t, {}, { fetch: fetchImpl });
+  const { gh, broker, pass, accept } = await setup(t, {}, { fetch: fetchImpl });
   await pass(R1);
   await pass(R2);
-  assert.equal((await accept()).outcome, "merge-uncertain");
+  const result = await accept();
+  assert.equal(result.outcome, "merge-uncertain");
+  assert.equal(result.message, "The merge response was lost and the pull request is not merged at this head.");
+  assert.equal(result.detail, undefined);
+  assert.deepEqual(acceptResultAudit(broker, result), { message: result.message });
   assert.equal(gh.pr.merged, false);
 });
 
