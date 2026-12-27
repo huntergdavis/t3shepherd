@@ -81,9 +81,15 @@ if (mode === "--rearm" && process.env.EXIT_CODE === "exited" && process.env.EXIT
 const LOCK = rehearsal ? join(C.backupRoot, ".t3-upgrade-0118.lock") : restartLockPath(process.env.XDG_RUNTIME_DIR);
 let releaseLock;
 if (!["--preflight", "--guard-start"].includes(mode)) {
-  try { releaseLock = acquireRestartLock(LOCK, { wait: mode === "--trial-expired" }); }
+  try { releaseLock = acquireRestartLock(LOCK, { wait: mode === "--trial-expired", waitMs: mode === "--rearm" ? MIN : 0 }); }
   catch (error) { console.error("t3-upgrade-0118: " + error.message); process.exit(2); }
-  if (!releaseLock) { console.error("t3-upgrade-0118: restart/upgrade lock held; refused"); process.exit(2); }
+  if (!releaseLock) {
+    if (mode === "--rearm") {
+      console.error("t3-upgrade-0118: re-arm lock still held after 60 seconds. Run: cd ~/workspace/t3shepard-current && node scripts/t3-upgrade-0118.mjs --rearm");
+      process.exit(9);
+    }
+    console.error("t3-upgrade-0118: restart/upgrade lock held; refused"); process.exit(2);
+  }
 }
 
 const userdata = join(C.home, "userdata");
@@ -749,12 +755,7 @@ async function commit() {
     throw new Error("forward-only markers disagree; do not restore 0.1.17");
   const committedNote = () => note("T3 0.1.18 COMMITTED. Forward only. Read-only originals retained at " + t.old +
     " for at least seven days (through " + new Date(fence.retainUntil).toISOString() + ").");
-  if (fence?.stage === "ready" && savedPhase?.phase === "committed") {
-    cancelExpiry();
-    committedNote();
-    log("already committed; no settings, credentials or processes changed");
-    return 0;
-  }
+  const alreadyCommitted = fence?.stage === "ready" && savedPhase?.phase === "committed";
   if (!rehearsal && !process.env.T3_UPGRADE_COOKIE_FILE) throw new Error("COMMIT requires T3_UPGRADE_COOKIE_FILE for authorization verification");
   if (!fence) {
     const saved = readPhase();
@@ -819,23 +820,33 @@ async function commit() {
   assertPair("new");
   verifyUnitBinding();
   if (!checkAuthorization(userdata, { reference: t.old })) throw new Error("candidate identity changed before forward continuation");
-  phase("commit-ready", { fence, continue: commitCommand });
-  await pauseAt("commit-ready");
+  if (!alreadyCommitted) {
+    phase("commit-ready", { fence, continue: commitCommand });
+    await pauseAt("commit-ready");
+  }
   const deadline = Date.now() + C.upMs;
   if (!["active", "activating"].includes(show("ActiveState"))) {
     if (!(await confirmStopped(Math.min(deadline, Date.now() + C.stopMs)))) throw new Error("could not prove the committed T3 unit stopped");
     if (!checkAuthorization(userdata, { reference: t.old, timeout: left(deadline) })) throw new Error("candidate identity changed before forward restart");
     if (systemctl("start", C.unit).status !== 0) throw new Error("committed 0.1.18 restart failed");
+    if (alreadyCommitted) log("started the stopped committed 0.1.18 on its verified pair");
   }
   await pauseAt("commit-started");
   if (!(await waitVersion(C.expect, deadline)).ok) throw new Error("committed 0.1.18 is not answering");
   verifyUnitBinding();
   let authorized = false;
   do {
-    authorized = checkAuthorization(userdata, { reference: t.old, serving: true, connect: trial.linked ? "linked" : "held", timeout: left(deadline) });
+    authorized = checkAuthorization(userdata, { reference: t.old, serving: true,
+      connect: alreadyCommitted ? "inspect" : trial.linked ? "linked" : "held", timeout: left(deadline) });
     if (!authorized && left(deadline) > 0) await sleep(Math.min(5000, left(deadline)));
   } while (!authorized && left(deadline) > 0);
   if (!authorized) throw new Error("committed Connect/browser authorization was not verified; do not re-link or roll back");
+  if (alreadyCommitted) {
+    cancelExpiry();
+    committedNote();
+    log("already committed; serving authorization verified without restoring settings or credentials again");
+    return 0;
+  }
   if (JSON.stringify(holdSnapshot(userdata).settings) !== JSON.stringify(trial.snapshot.settings))
     throw new Error("0.1.18 rewrote settings after the byte-exact restore; verify the version migration before handback");
   log("COMMIT settings still byte-identical after the 0.1.18 restart");

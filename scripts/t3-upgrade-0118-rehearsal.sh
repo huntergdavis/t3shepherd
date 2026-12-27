@@ -504,7 +504,9 @@ for at in commit-stopped commit-intent-durable commit-fenced commit-restoring co
     kill -KILL "$child" && wait_child; [ "$rc" = 137 ] || die "could not kill COMMIT at $at"
     case "$at" in
         commit-fenced) mv "$R/backups/userdata-0118/phase.json" "$D/lost-phase.fixture" || die 'remove the auxiliary phase in fixture';;
-        commit-recorded) mv "$R/backups/userdata-0118/commit.json" "$D/lost-fence.fixture" || die 'remove the forward-only fence in fixture';;
+        commit-recorded)
+            stop_unit
+            mv "$R/backups/userdata-0118/commit.json" "$D/lost-fence.fixture" || die 'remove the forward-only fence after the simulated shutdown';;
     esac
     case "$at" in
         commit-stopped|commit-intent-durable) [ ! -e "$R/backups/userdata-0118/commit.json" ] || die 'forward-only fence was published too early';;
@@ -520,8 +522,10 @@ for at in commit-stopped commit-intent-durable commit-fenced commit-restoring co
     case "$at" in
         commit-fenced) pass 'lost auxiliary phase recovered from intact forward-only fence';;
         commit-recorded)
-            [ "$before" = "$(pid)" ] && [ -f "$R/backups/userdata-0118/commit.json" ] || die 'lost COMMIT marker was not repaired without restarting the serving candidate'
-            pass 'lost fence repaired from recorded receipt without restarting the serving candidate';;
+            [ "$before" = 0 ] && [ "$(pid)" -gt 0 ] && [ -f "$R/backups/userdata-0118/commit.json" ] || die 'lost COMMIT marker repair did not start the stopped candidate'
+            serving=$(pid)
+            upgrade --commit > "$D/commit-repeat.log" 2>&1 && [ "$(pid)" = "$serving" ] || die 'repeat COMMIT restarted the already-serving candidate'
+            pass 'lost fence repaired and the stopped committed candidate served; repeat COMMIT left its PID unchanged';;
     esac
     pass "SIGKILL at $at required exactly one continuation: --commit"
     trial_cases=$((trial_cases + 1)); finish

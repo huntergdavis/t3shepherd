@@ -1,10 +1,11 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describeThreads, exitCodes, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
-import { acquireRestartLock, restartLockPath, unresolvedUpgrade } from "../lib/t3-restart-interlock.mjs";
+import { acquireRestartLock, armedUpgradeIssue, restartLockPath, unresolvedUpgrade } from "../lib/t3-restart-interlock.mjs";
 import {
   checkHelperStateFiles, readDescriptorVersion, readT3Memory, readHelperStates, switchProbeKeys, readRunningTurns, restartT3, resolveVpThread, runSwitchCheck,
   saveRunRecord, sendToThread, t3UnitFailed,
@@ -86,6 +87,10 @@ export async function main(args, env = process.env, dependencies = {}) {
     const blocker = (dependencies.upgradeBlocker ?? unresolvedUpgrade)(
       join(dirname(config.t3Home), "upgrade-backups"), config.t3Home, config.cli);
     if (blocker) throw new Error(blocker);
+    const systemctl = dependencies.systemctl ?? ((...argv) =>
+      spawnSync("/usr/bin/systemctl", ["--user", ...argv], { encoding: "utf8", timeout: 10_000, env }));
+    const armed = armedUpgradeIssue(systemctl);
+    if (armed) throw new Error(armed);
   } catch (error) {
     release?.();
     console.error("planned-t3-restart: refused by upgrade interlock: " + error.message);

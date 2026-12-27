@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -273,7 +274,8 @@ test("separate service cleanup rearms after SIGKILL but never rearms for a block
   try {
     assert.equal(run("--run").status, 2);
     assert.equal(run("--recover").status, 2);
-    assert.equal(run("--rearm").status, 2);
+    assert.equal(run("--rearm", { EXIT_CODE: "exited", EXIT_STATUS: "2" }).status, 0);
+    assert.equal(acquireRestartLock(restartLockPath(dir), { waitMs: 60 }), null);
     assert.deepEqual(readTimerFixture(f).calls, []);
   } finally { release(); }
   assert.equal(run("--rearm", { EXIT_CODE: "exited", EXIT_STATUS: "2" }).status, 0);
@@ -285,6 +287,22 @@ test("separate service cleanup rearms after SIGKILL but never rearms for a block
   const count = readTimerFixture(f).calls.length;
   assert.equal(run("--rearm", { EXIT_CODE: "exited", EXIT_STATUS: "8" }).status, 0);
   assert.equal(readTimerFixture(f).calls.length, count, "already restored timers must not be mutated again");
+});
+
+test("killed owner's cleanup waits through real flock contention and rearms after release", async t => {
+  const dir = temp(t), f = timerFixture(dir, { onlyUpgrade: true });
+  const holder = spawn("/usr/bin/flock", ["-F", restartLockPath(dir), "/bin/sh", "-c", "printf 'held\\n'; read x"],
+    { stdio: ["pipe", "pipe", "ignore"] });
+  t.after(() => { holder.stdin.destroy(); holder.kill(); });
+  const [ready] = await once(holder.stdout, "data");
+  assert.match(String(ready), /held/);
+  const post = spawn(process.execPath, ["scripts/t3-upgrade-0118.mjs", "--rearm"],
+    { env: { ...f.env, EXIT_CODE: "killed", EXIT_STATUS: "KILL" }, stdio: ["ignore", "ignore", "ignore"] });
+  const done = once(post, "exit");
+  const release = setTimeout(() => holder.stdin.end("release\n"), 750);
+  t.after(() => { clearTimeout(release); post.kill(); });
+  assert.equal((await done)[0], 0);
+  assert.deepEqual(Object.keys(readTimerFixture(f).states).filter(k => readTimerFixture(f).states[k]), [plannedTimer]);
 });
 
 test("invalid service-only startup budget is not mistaken for lock contention by ExecStopPost", t => {
