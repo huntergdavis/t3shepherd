@@ -45,7 +45,8 @@ approved a live restart.
    `queued` is not running.
    An unreadable turn state counts as busy and is reported as "unknown".
 2. **Restart** `t3shepard-t3.service` with `systemctl --user restart`. That unit name is
-   a constant, not a setting. No data migration, no backup, no rollback.
+   a constant, not a setting. No data migration, no backup, no rollback. (Upgrade mode,
+   below, replaces steps 2 to 4 when, and only when, its two keys are set.)
 3. **Health**, templated on the 0.1.17 upgrade script's checks without its stop, copy or
    link steps: wait up to 5 minutes for the descriptor
    (`http://127.0.0.1:3773/.well-known/t3/environment`, loopback only) to answer with a
@@ -79,6 +80,9 @@ also leaves the unit in `failed`. No environment is ever printed.
 | 5 | The VP message was not delivered |
 | 6 | The VP thread could not be resolved (nothing sent) |
 | 7 | Not restarted: the Switch was still attached after 60 minutes and T3 memory was not above 6.5 GiB |
+| 8 | Upgrade mode: the upgrade was not done (preflight failed, aborted before the switch, or rolled back); the old runtime is healthy |
+| 9 | Upgrade mode: rollback failed, or the old runtime did not come back healthy (loud; the backup is left untouched) |
+| 10 | Upgrade mode: upgraded, but the backup's quick_check failed (the backup is not safe to restore) |
 
 The earliest failure sets the exit code. Every run, including failures, writes
 `last-run.json` (mode 0600) in the state directory with the outcome, the cut-off
@@ -230,3 +234,161 @@ does, and is safe only before the restart step.
 - The 6.5 GiB override needs a readable memory figure; without one an attached Switch is
   never overridden.
 - Each probe runs under a 30 second limit and the pre-check repeats it every minute.
+
+## Upgrade mode (#594)
+
+Off unless the env file sets **both** `T3_RESTART_UPGRADE_RUNTIME` (the target runtime directory,
+holding `t3`) and `T3_RESTART_UPGRADE_VERSION` (for example `0.1.18`). Without them the job is
+exactly the restart above. With them, after the same wait for an idle moment
+(`lib/planned-t3-upgrade.mjs`, host effects in `lib/planned-t3-upgrade-host.mjs`):
+
+1. **Preflight, read only.** Before anything is stopped:
+   - `<runtime>/t3 --version` must equal the expected version (a leading `v` is ignored);
+   - the live link (`T3_RESTART_LIVE_LINK`) must be a readable symlink, and its target is recorded;
+   - the backup directory must not be inside the T3 home, and its filesystem must have free space of at least 1.3 × the bytes to copy, **and at least 20 GB must stay free after the backup** (VP disk rule: there is one backup of about 15 GB on a disk with about 63 GB free);
+   - the live thread count (not archived, not deleted; read-only SQLite) and the running `serverVersion` are recorded.
+
+   **On any failure nothing is switched:** a normal restart on the old runtime follows, and the one message says
+   `Upgrade preflight failed: <reason>`. Exit 8.
+2. **Stop.** `systemctl --user stop <unit>`, then wait until the unit has no main process and
+   `fuser` finds no process holding `statev2.sqlite`, `-wal` or `-shm` (up to 3 minutes). On a timeout the
+   old runtime is started again, untouched (exit 8).
+3. **Backup**, consistent because T3 is stopped.
+   - `cp -a --reflink=auto` of **only what the server needs**: `statev2.sqlite` with `-wal` and `-shm`, `settings.json`, `secrets`, `server-owner.sqlite` (and its journal), `relay-clients`, `model-manifest.json`, `keybindings.json`, and T3's own provider files.
+     - "T3's own provider files" means everything in `providers/<driver>/<instance>/` except the provider CLI's profile directories `antigravity-acp` and `usage-home`. That keeps `config/` and `t3-runtime-modes.json`.
+     - The CLI's profile is excluded because the provider CLI writes it, not the T3 server. It holds the CLI's OAuth token, conversations, brain and binaries (about 1.2 GB), and restoring it would roll back a rotated token.
+     - Not copied: `logs`, `caches`, `usage-scan-cache*`, `server-browser`, worktrees and anything else.
+   - On this host's ext4 that is a real copy of the database (about 14 GB): a few minutes to about 15 under load.
+   - The job creates the backup directory itself and **deletes nothing it did not create**. A failed copy removes only its own partial directory. A rollback replaces only the entries it backed up, plus the new run's `-wal`/`-shm`. A successful run keeps the backup; the VP decides when to remove it. Other backups and old runtimes are never touched.
+   - **Verification inside the downtime:** every file's size equals the original, plus the SQLite header (magic, and the schema cookie at offset 40 equal to the original's). The copy is deliberately not opened normally with SQLite: even a read-only open may write `-shm`, which would spoil a byte-identical restore. There is no `VACUUM` or `integrity_check`.
+   - `manifest.json` records the paths, sizes, sha256 of files up to 64 MiB (not the database trio), the old link target and version, the thread count, the bytes and the duration.
+   - A failed copy deletes the partial backup and starts the old runtime (exit 8).
+4. **Switch.** A symlink to `<runtime>/t3` under a temporary name, renamed over the live link (atomic).
+5. **Start and up-check.** Each step must pass:
+   - the descriptor answers `serverVersion` equal to the expected version within **15 minutes** (the migration of a 14 GB database may take long; the time is reported). A different version, or a `failed` unit, ends the wait.
+   - the existing 3 of 12 health.
+   - the live thread count is **at least** the recorded one. T3 was stopped in between, so nothing can archive; fewer means loss.
+   - one MCP call: `team_directory` through `scripts/team-mcp.mjs` against the descriptor, the way the job resolves the VP. It must answer a well-formed list; an empty one, as in a rehearsal, counts. T3's own MCP endpoint needs a bearer token the host job does not hold.
+   - one Pi session, with a **free model only**.
+     - The model (`<provider>/<id>`, for example `opencode-go/iceman-contributor-free` via the `pilot-pi` provider) must be in `~/.pi/agent/models-store.json` with every cost at 0 (`T3_RESTART_PI_MODELS_STORE` overrides the path).
+     - It runs `t3 thread start --provider <P> --model <M> --title "[planned-restart smoke] <time>" --wait <project> "Reply with the single word OK."`, which must exit 0. A failure rolls back.
+     - If no free model is configured, or `T3_RESTART_UPGRADE_PI_CHECK=off`, no session is started. The check is reported as **FAILED (NOT RUN: <why>)**, but the upgrade is not rolled back for that.
+     - The CLI has no archive command, so the smoke thread stays, titled.
+   - helpers reconnected (6 minutes, as above).
+   - **Migration record**, read only. `user_version`, `schema_version` and the applied migrations in T3's `effect_sql_migrations` table are read before the stop (live: 164 rows, `user_version` 0, `schema_version` 443) and again once the new version is up. Both go into the manifest's `migration` field, and the message says whether the new version migrated the database, i.e. whether a link-only rollback would have been enough.
+6. **Automatic rollback** on the first failed check:
+   - stop the unit (kill it if it does not stop);
+   - repoint the link to the recorded old target;
+   - delete the new `-wal`/`-shm`;
+   - restore every backed-up entry from the copy, and verify sizes and checksums;
+   - start, and require the **old** version healthy (3 of 12 within 5 minutes); then check the helpers.
+
+   Rolled back: exit 8. Rollback failed: exit 9, and the backup is left untouched.
+7. **Backup quick_check, outside the downtime.** After a successful upgrade, once the main message is sent, the job runs `PRAGMA quick_check` on the **backup copy**, never the live database: `scripts/t3-backup-quickcheck.mjs` under `nice -n 19 ionice -c 3`, with a 60-minute limit.
+   - The copy is opened read-only with `?immutable=1`, so SQLite writes nothing beside it and it stays byte-identical.
+   - The result goes to `<backup>/quick_check.json`.
+   - One short second VP message follows: `backup quick_check ok|FAILED, took N min`. On failure it says the backup is not safe to restore, and the job exits **10**.
+   - It runs inside the job, not detached, because systemd stops a oneshot unit's leftover processes.
+8. **The main message** adds:
+   - the version before and after;
+   - the backup size and duration;
+   - the start/migration time;
+   - each check;
+   - whether a rollback happened, and how long it took.
+
+| Key | Default |
+|---|---|
+| `T3_RESTART_UPGRADE_RUNTIME` | none (mode off) |
+| `T3_RESTART_UPGRADE_VERSION` | none (mode off) |
+| `T3_RESTART_UPGRADE_LIVE` | unset. Set `1` **only** in the live env file |
+| `T3_RESTART_UNIT` | `t3shepard-t3.service` |
+| `T3_RESTART_LIVE_LINK` | `~/.local/bin/t3` |
+| `T3_RESTART_T3_HOME`, `T3_RESTART_DESCRIPTOR_URL`, `T3_RESTART_CLI_HOME` | as above |
+| `T3_RESTART_BACKUP_ROOT` | `~/.local/share/t3shepard/upgrade-backups` |
+| `T3_RESTART_BACKUP_DIR` | `<backup root>/<UTC stamp>` |
+| `T3_RESTART_UPGRADE_PI_PROJECT`, `_PROVIDER`, `_MODEL` | required unless `T3_RESTART_UPGRADE_PI_CHECK=off` |
+
+**Rehearsal** (owner decision 2026-12-26: no copy of the live data). Run it against a throwaway unit with an **empty** new base directory on its own port: start that unit once on the old runtime so it creates its database, then run the job against it.
+- Without `T3_RESTART_UPGRADE_LIVE=1`, the run is a rehearsal. It **refuses** (exit 2, nothing touched) unless the unit, the live link, the T3 home and the descriptor URL **all** differ from the live defaults.
+- A rehearsal sends **no** VP message: it prints it, prefixed `[REHEARSAL]`, and records it in `last-run.json`. It also skips the live helper check.
+- Point `T3_RESTART_STATE_DIR` at a rehearsal directory too.
+
+**Dry run.** `node scripts/planned-t3-restart.mjs --check` with the same environment also prints the upgrade preflight:
+- versions;
+- live thread count;
+- bytes to back up and where;
+- or the reason it would fail.
+
+It is read only.
+
+**Time.** The unit's `TimeoutStartSec` is 13500 s (225 min). The worst case is about 205 min: the 60 minute wait, stop 3, copy up to 15, migration up to 15, checks about 14, then either a full rollback (stop 4, restore up to 15, start 5, health 1, helpers 6) and the message, or, after a successful upgrade, the backup quick_check (up to 60 min, outside the downtime) and the second message.
+
+**Roll back by hand**, in one command, for example after the job exited 0 but the owner wants 0.1.17 back:
+
+```sh
+sh scripts/t3-rollback.sh            # newest complete manifest under the backup root
+sh scripts/t3-rollback.sh ~/.local/share/t3shepard/upgrade-backups/<stamp>/manifest.json
+```
+
+It loads the planned-restart env file. A backup of the live T3 needs `T3_RESTART_UPGRADE_LIVE=1` there. It then does the same restore as the automatic rollback and requires the old version healthy. Exit 0 restored and healthy; 2 no manifest, or refused; 9 restore failed or not healthy (backup untouched).
+
+**Limits.**
+- The Pi smoke thread stays in T3: there is no archive command in the CLI.
+- The MCP check uses the t3shepherd `team_directory` tool, not T3's own MCP endpoint.
+- The thread count reads `orchestration_v2_projection_threads`. If 0.1.18 renamed that table, the check fails and rolls back: the copy rehearsal will show it.
+
+### Rehearsal recipe (throwaway unit, empty base directory, port 3799, no live paths)
+
+Run from the deployed checkout (the one that contains this script). Nothing below names the live unit, link, home, port or env file. The VP messages are printed, not sent.
+
+```sh
+R=$HOME/.local/share/t3shepard/rehearsal
+RT=$HOME/.local/share/t3shepard/runtime
+mkdir -p "$R/home" "$R/bin" "$R/state" "$R/backups"
+ln -sfn "$RT/t3-0.1.17-linux-x64/t3" "$R/bin/t3"          # the rehearsal's own "live link", on 0.1.17
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/t3-rehearsal.service <<'UNIT'
+[Unit]
+Description=T3 upgrade rehearsal (#594): throwaway server, empty base dir, port 3799
+[Service]
+ExecStart=%h/.local/share/t3shepard/rehearsal/bin/t3 serve --host 127.0.0.1 --port 3799 --base-dir %h/.local/share/t3shepard/rehearsal/home --no-browser
+Environment=T3CODE_HOME=%h/.local/share/t3shepard/rehearsal/home
+Nice=10
+UNIT
+systemctl --user daemon-reload
+systemctl --user start t3-rehearsal.service
+curl -s http://127.0.0.1:3799/.well-known/t3/environment     # expect "serverVersion" 0.1.17; it creates its own statev2.sqlite
+cat > "$R/rehearsal.env" <<ENV
+T3_RESTART_UPGRADE_RUNTIME=$RT/t3-0.1.18-linux-x64
+T3_RESTART_UPGRADE_VERSION=0.1.18
+T3_RESTART_UNIT=t3-rehearsal.service
+T3_RESTART_LIVE_LINK=$R/bin/t3
+T3_RESTART_T3_HOME=$R/home
+T3_RESTART_DESCRIPTOR_URL=http://127.0.0.1:3799/.well-known/t3/environment
+T3_RESTART_BACKUP_ROOT=$R/backups
+T3_RESTART_STATE_DIR=$R/state
+T3_RESTART_SWITCH_CHECK=/bin/true
+T3_RESTART_UPGRADE_PI_CHECK=off
+ENV
+( set -a; . "$R/rehearsal.env"; set +a; nice -n 10 node scripts/planned-t3-restart.mjs --check )   # read only
+( set -a; . "$R/rehearsal.env"; set +a; nice -n 10 node scripts/planned-t3-restart.mjs ); echo "exit $?"
+```
+
+Expected:
+- exit 0, with two printed `[REHEARSAL]` messages;
+- "Upgrade to 0.1.18: done", the migration verdict, and "Pi session FAILED (NOT RUN: T3_RESTART_UPGRADE_PI_CHECK=off)";
+- `readlink "$R/bin/t3"` shows the 0.1.18 runtime;
+- the descriptor reports 0.1.18;
+- `$R/backups/<stamp>/manifest.json` and `quick_check.json` exist.
+
+Then rehearse the manual rollback and clean up (only the rehearsal's own files):
+
+```sh
+T3_RESTART_ENV_FILE="$R/rehearsal.env" sh scripts/t3-rollback.sh; echo "exit $?"   # expect 0, link back on 0.1.17
+curl -s http://127.0.0.1:3799/.well-known/t3/environment                            # expect 0.1.17
+systemctl --user stop t3-rehearsal.service
+rm ~/.config/systemd/user/t3-rehearsal.service && systemctl --user daemon-reload
+rm -rf "$R"
+```
+
+Not established: whether a second T3 server on the same host shares any per-user state outside its base directory. The rehearsal binds only 127.0.0.1:3799 and its own base directory; watch the live T3 while it runs.
