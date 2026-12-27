@@ -42,9 +42,9 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
      - Preflight also checks that the model is zero-cost in `~/.pi/agent/models-store.json`.
      - Smoke against the **live 0.1.17** T3, 2026-12-27T02:58Z, an allowed one-off on the free model: `t3 thread start --base-dir … --provider pilot-pi --model opencode-go/iceman-contributor-free --title "[smoke 0.1.18 prep]" --wait --json /home/hunter/workspace/t3shepard "Reply with the single word OK."`.
      - Result: exit 0 in 10 s, with `{"threadId":"mcp:0303151f-…","runId":"run:thread:…:ordinal:1","status":"completed","reply":"OK","error":null}`. The 0.1.18 CLI's `finishRun` prints the same fields.
-7. **Rollback:**
+7. **Rollback**, one function for every failure after the first rename (a failed check, any exception, or SIGTERM/SIGINT/SIGHUP). A durable `phase` file in the backup folder records swapping/swapped/copied/linked/started/upgraded/rollback/rolled-back. Steps:
    - stop with proof; if needed, KILL and prove again. Not provable after KILL: **nothing is renamed**, exit 9 with alerts.
-   - rename the working set aside (`<name>.failed-0118[.N]`);
+   - rename **every** allowlisted name that exists now aside (`<name>.failed-0118[.N]`). That includes sidecars the new server created (`-wal`, `-shm`, `-journal`), not only the names seen before. Originals that never existed stay absent.
    - rename the originals back (instant);
    - relink to the recorded 0.1.17 target, start, and require 0.1.17 to answer.
 8. **Alerts**, each independent: a desktop file `~/Desktop/T3-DOWN-run-this-to-restore-0.1.17.txt`, `notify-send`, and `gh issue comment 594`. They fire when T3 is down at the end, when the stop cannot be proven during a rollback, or on any unexpected error after the stop.
@@ -138,5 +138,9 @@ Results, 2026-12-27 02:31-02:35Z (18:31-18:35 PST), **ALL PASS**:
 | (b) failing health check (expect 0.1.99, 1 min) | 8 | rolled back, link → 0.1.17, 0.1.17 answering, originals moved back |
 | (c) failing working copy (unreadable file in `secrets`) | 8 | originals back, link → 0.1.17, 0.1.17 answering |
 | (d) unprovable stop (another process holds `statev2.sqlite`) | 8 | nothing renamed, no new backup folder, 0.1.17 answering |
+| recovery line with a process holding the database | 1 | refused ("a process still holds the database"), nothing renamed |
+| (b) with a leftover `-wal` injected at rollback | 8 | the `-wal` set aside as `statev2.sqlite-wal.failed-0118`, not left next to the restored DB |
+| injected failure in the working-copy verification | 8 | rolled back, 0.1.17 answering |
+| injected failure in the link step | 8 | rolled back, 0.1.17 answering |
 
 An earlier run (02:20Z) failed the MCP check once after 0.1.18 had migrated the database. It rolled back to 0.1.17 on the originals correctly, which is how the MCP retry came to be added.

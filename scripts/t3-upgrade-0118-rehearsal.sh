@@ -7,6 +7,8 @@
 #   (b) failing health check         exit 8, link 0.1.17, 0.1.17 answering, originals back, working set *.failed-0118
 #   (c) failing working copy         exit 8, link 0.1.17, 0.1.17 answering, originals back
 #   (d) unprovable stop (holder)     exit 8, nothing renamed, no new backup folder
+#   (fault verify / fault link)     exit 8, injected failure after the swap rolls back, 0.1.17 answering
+#   the recovery line refuses while a process holds the database
 # The Pi turn is not rehearsed (no provider in an empty T3). Nothing is deleted.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -52,16 +54,25 @@ check "originals in the backup folder" '[ -f "$A/userdata/statev2.sqlite" ]'
 check "working db in place" '[ -f "$R/home/userdata/statev2.sqlite" ]'
 
 echo "== (r) the manifest's recovery line"
-sh -c "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1]+"manifest.json","utf8")).recovery)' "$A")"
+RECOVER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1]+"manifest.json","utf8")).recovery)' "$A")
+sleep 600 3< "$R/home/userdata/statev2.sqlite" &
+holder=$!
+out=$(sh -c "$RECOVER" 2>&1); rc=$?
+kill $holder 2>/dev/null
+echo "  with a holder: rc=$rc: $out" | cut -c1-200
+check "recovery refuses while a process holds the database" '[ $rc != 0 ] && echo "$out" | grep -q "refused"'
+check "nothing renamed by the refused recovery" '[ -f "$A/userdata/statev2.sqlite" ]'
+sh -c "$RECOVER"
 check "0.1.17 answering after recovery" 'wait_version 0.1.17'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'
 check "0.1.18 working set kept aside" 'ls "$R/home/userdata" | grep -q "statev2.sqlite.failed-0118"'
 
 n=$(backups)
-T3U_HEALTH_EXPECT=0.1.99 T3U_UP_MS=60000 run_case "(b) failing health check (expects 0.1.99 within 1 min)" b
+T3U_HEALTH_EXPECT=0.1.99 T3U_UP_MS=60000 T3U_FAULT=sidecar run_case "(b) failing health check (expects 0.1.99 within 1 min), a leftover -wal at rollback" b
 check "exit 8" '[ $code = 8 ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'; check "0.1.17 answering" '[ "$(version)" = 0.1.17 ]'
 B=$(ls -d "$R"/backups/*/ | tail -1)
 check "originals moved back (backup folder emptied of the db)" '[ ! -e "$B/userdata/statev2.sqlite" ] && [ $(backups) = $((n + 1)) ]'
-check "rolled back per log" 'grep -q "rolled back after version check" "$R/case-b.log"'
+check "rolled back per log" 'grep -q "phase rolled-back" "$R/case-b.log"'
+check "the new server's sidecars were set aside, not left next to the restored DB" 'grep -q "aside: statev2.sqlite-wal.failed-0118" "$R/case-b.log"'
 
 mkdir -p "$R/home/userdata/secrets" && echo x > "$R/home/userdata/secrets/unreadable-fixture" && chmod 000 "$R/home/userdata/secrets/unreadable-fixture"
 run_case "(c) failing working copy (unreadable file in secrets)" c
@@ -77,6 +88,11 @@ kill $holder 2>/dev/null
 check "exit 8" '[ $code = 8 ]'; check "no new backup folder" '[ $(backups) = $n ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'
 check "0.1.17 answering" 'wait_version 0.1.17'; check "stop not proven per log" 'grep -q "stop NOT proven" "$R/case-d.log"'
 
+for fault in verify link; do
+  T3U_FAULT=$fault run_case "(fault $fault) injected failure after the swap" $fault
+  check "exit 8" '[ $code = 8 ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'; check "0.1.17 answering" 'wait_version 0.1.17'
+  check "rolled back per log" 'grep -q "phase rolled-back" "$R/case-$fault.log"'
+done
 systemctl --user stop $UNIT
 echo "== $( [ $fails = 0 ] && echo ALL PASS || echo "$fails FAILED" ); throwaway unit stopped. Logs: $R/case-*.log, $R/backups/*/upgrade.log"
 echo "   Remove later (rehearsal only): ~/.config/systemd/user/$UNIT and $R"
