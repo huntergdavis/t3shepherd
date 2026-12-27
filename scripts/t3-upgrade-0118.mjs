@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // One-time T3 0.1.17 -> 0.1.18 upgrade, 2026-12-26 23:00 PST (#594). Runs OUTSIDE T3 from its own
-// user unit. SWAP design: after a proven stop the ORIGINAL state files are RENAMED into a new backup
-// folder (instant, bit-exact, WAL included, never touched again) and a working COPY is made for
+// user unit. SWAP design: after a proven stop (and a WAL checkpoint so the WAL is empty) the ORIGINAL
+// state files are RENAMED into a new backup folder (instant, never touched again) and a working COPY is made for
 // 0.1.18; a rollback renames the working copy aside and the originals back. Nothing is ever deleted;
 // on any doubt 0.1.17 is started again on the original files.
 //   node scripts/t3-upgrade-0118.mjs --preflight          read only (22:15)
@@ -9,8 +9,9 @@
 //   node scripts/t3-upgrade-0118.mjs --rehearsal --run    throwaway unit from T3U_* env; live is refused
 // Exit: 0 upgraded; 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable or
 // rollback failed (notify-send + desktop file + issue comment); 2 refused, locked or bad usage.
-// Worst case <= 90 min: preflight 2, idle wait 30, stop 3, swap + working copy 25, up-check 15
-// (version, threads, MCP, Pi all inside it), rollback 10 (stop 3 + kill 1, renames, start 5).
+// Worst case <= 90 min: preflight 2, idle wait 30, stop 3, WAL checkpoint ~1, swap + working copy 25,
+// up-check 15 (version, threads, MCP, Pi <= 5 min, all inside it), rollback 10 (stop 3 + kill 1,
+// renames, start 5).
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
@@ -37,6 +38,7 @@ const LIVE = Object.freeze({
   desktop: HOME + "/Desktop",
   deskData: HOME + "/.local/share/t3shepard/desk",
   plannedTimer: "t3shepherd-planned-t3-restart.timer",
+  ownTimer: "t3shepherd-upgrade-0118.timer",
   expect: "0.1.18", healthExpect: "0.1.18", oldVersion: "0.1.17", minFree: 40e9, reserve: 20e9, pi: true,
   piProvider: "pilot-pi", piModel: "opencode-go/iceman-contributor-free", piProject: HOME + "/workspace/t3shepard",
   modelsStore: HOME + "/.pi/agent/models-store.json",
@@ -300,9 +302,9 @@ function mcpCall(deadline) {
 }
 // One Pi turn with the FREE model; proof is the CLI JSON {runId, status: "completed", reply}.
 function piTurn(deadline) {
-  if (!C.pi) return { ok: true, detail: "not run (rehearsal: no provider)" };
+  if (!C.pi) { log("Pi step NOT rehearsed (an empty T3 has no provider)"); return { ok: true, detail: "Pi step NOT rehearsed" }; }
   const r = sh(C.link, ["thread", "start", "--base-dir", C.home, "--provider", C.piProvider, "--model", C.piModel,
-    "--title", "[upgrade 0.1.18 smoke] " + new Date().toISOString(), "--wait", "--json", C.piProject, "Reply with the single word OK."], Math.min(10 * MIN, left(deadline)));
+    "--title", "[upgrade 0.1.18 smoke] " + new Date().toISOString(), "--wait", "--json", C.piProject, "Reply with the single word OK."], Math.min(5 * MIN, left(deadline)));
   let json = null;
   try { json = JSON.parse(String(r.stdout).trim()); } catch { /* not JSON */ }
   const ok = r.status === 0 && left(deadline) > 0 && typeof json?.runId === "string" && json.runId !== "" && json.status === "completed" && /\bok\b/i.test(String(json.reply ?? ""));
@@ -334,6 +336,24 @@ async function run() {
     return 8;
   }
   log("stopped (proven)");
+
+  // WAL rule: with T3 stopped, fold a non-empty WAL into the database (one normal connection,
+  // PRAGMA wal_checkpoint(TRUNCATE)) and require it empty before the swap; otherwise start 0.1.17.
+  const walSize = () => lstatSync(join(userdata, "statev2.sqlite-wal"), { throwIfNoEntry: false })?.size ?? 0;
+  if (walSize() > 0) {
+    try {
+      const db = new DatabaseSync(join(userdata, "statev2.sqlite"));
+      try { db.exec("PRAGMA busy_timeout = 5000"); db.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get(); } finally { db.close(); }
+    } catch (error) { log("WAL checkpoint failed: " + error.message); }
+    log("WAL checkpoint done; WAL now " + walSize() + " bytes");
+  }
+  if (walSize() > 0) {
+    systemctl("start", C.unit);
+    const up = await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs);
+    if (!up.ok) { await alert("T3 upgrade 0.1.18 NOT done (the WAL could not be emptied) and 0.1.17 is not answering. Nothing was renamed. Start it: systemctl --user start " + C.unit); return 9; }
+    await tell("T3 upgrade 0.1.18 NOT done: the database WAL could not be emptied with T3 stopped. Nothing was renamed; 0.1.17 is running.");
+    return 8;
+  }
 
   // Swap: rename the originals into a new backup folder (same filesystem), then copy a working set.
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
@@ -469,10 +489,15 @@ if (mode === "--preflight") {
   try { code = await run(); }
   catch (error) {
     log("UNEXPECTED: " + error.stack);
-    await alert("T3 upgrade 0.1.18: unexpected error (" + String(error.message).slice(0, 200) + "). Check: systemctl --user status " + C.unit + "; journalctl --user -u t3-upgrade-0118.service");
+    await alert("T3 upgrade 0.1.18: unexpected error (" + String(error.message).slice(0, 200) + "). Check: systemctl --user status " + C.unit + "; journalctl --user -u t3shepherd-upgrade-0118.service");
     code = 9;
   }
-  // The normal planned-restart timer was stopped for tonight by the installer: start it again on every path.
-  if (!rehearsal) { const r = systemctl("start", C.plannedTimer); log("planned-restart timer " + (r.status === 0 ? "started again" : "could NOT be started again")); }
+  // The installer swapped the timers for tonight: re-enable the normal planned-restart timer on every
+  // path (its unit file is not touched) so tomorrow's restart is not lost, and disable this one-shot.
+  if (!rehearsal) {
+    const r = systemctl("enable", "--now", C.plannedTimer);
+    log("planned-restart timer " + (r.status === 0 ? "re-enabled" : "could NOT be re-enabled: run systemctl --user enable --now " + C.plannedTimer));
+    systemctl("disable", C.ownTimer);
+  }
   process.exitCode = code;
 }

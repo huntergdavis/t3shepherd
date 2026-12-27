@@ -4,6 +4,6 @@ Description=One-time T3 0.1.18 upgrade at 2026-12-26 23:00 PST (#594)
 OnCalendar=2026-12-26 23:00:00 America/Los_Angeles
 AccuracySec=1s
 Persistent=false
-Unit=t3-upgrade-0118.service
+Unit=t3shepherd-upgrade-0118.service
 [Install]
 WantedBy=timers.target
