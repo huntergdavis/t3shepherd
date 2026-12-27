@@ -276,8 +276,8 @@ const poolradProgress = createPoolradProgress({
   timeoutMs: Number(process.env.DESK_POOLRAD_FETCH_TIMEOUT_MS) || undefined,
 });
 poolradProgress.start();
-// The Desk's Poolrad figure: functions in readable C (docs/re/readable_progress.json).
-const poolradFields = (poolrad) => ({ poolradReadablePercent: poolrad.readablePercent, poolradReadable: poolrad.readable,
+// The Desk's Poolrad figure: functions with a proven name (docs/readable/names.csv).
+const poolradFields = (poolrad) => ({ poolradNamedPercent: poolrad.namedPercent, poolradNamed: poolrad.named,
   poolradTotal: poolrad.total, poolradReason: poolrad.reason, poolradRefreshedAt: poolrad.refreshedAt });
 // The GoModel dashboard sidecar's private socket. The Desk holds no gateway credential.
 const goModelDashboard = createDashboardClient(process.env.DESK_GOMODEL_DASHBOARD_SOCKET);

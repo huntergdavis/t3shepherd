@@ -72,25 +72,26 @@ test("the owner Host panel read carries the monitor with source and sample time,
   const git = (...args) => execFileSync("git", ["-C", dir, ...args], { stdio: "ignore" });
   git("init", "-q");
   const manifest = "docs/re/progress.json";
-  const readableManifest = "docs/re/readable_progress.json";
+  const namesCsv = "docs/readable/names.csv";
   const ledger = "docs/re/strict_full_c_addresses.csv";
   await mkdir(path.join(dir, "docs", "re"), { recursive: true });
+  await mkdir(path.join(dir, "docs", "readable"), { recursive: true });
   const setProgress = (merged, total = 813) => writeFile(path.join(dir, manifest),
     JSON.stringify({ merged_c_callables: merged, locked_denominator: total }));
-  const setReadable = (readable) => writeFile(path.join(dir, readableManifest),
-    JSON.stringify({ readable_c_callables: readable, locked_denominator: 771 }));
+  const setNamed = (named) => writeFile(path.join(dir, namesCsv),
+    "name,kind,id,confidence\n" + Array.from({ length: named }, (_, i) => `name_${i},routine,${i},proven\n`).join(""));
   const setLedger = (rows) => writeFile(path.join(dir, ledger), "id,evidence_doc\n" + rows.join("\n") + "\n");
   const publish = () => {
-    git("add", "--all", "docs/re");
+    git("add", "--all", "docs");
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Progress fixture");
     git("update-ref", "refs/remotes/origin/main", "HEAD");
   };
   await setProgress(381);
-  await setReadable(469);
+  await setNamed(469);
   await setLedger(["OVL_0086_1100,docs/re/fixture.md", "OVL_001C_00F4,docs/re/fixture.md"]);
   publish();
   await setProgress(900); // Uncommitted workspace contents must never be read.
-  await setReadable(700);
+  await setNamed(700);
   const child = spawn(process.execPath, ["server.mjs"], { env: { ...process.env, PORT: String(port), DESK_DATA: dir, DESK_POOLRAD_REPO: dir, T3_URL: "http://127.0.0.1:" + upstream.address().port }, stdio: "ignore" });
   try {
     for (let n = 0, ready = false; n < 100 && !ready; n++) {
@@ -114,21 +115,22 @@ test("the owner Host panel read carries the monitor with source and sample time,
     let first;
     for (let n = 0; n < 100; n++) {
       first = await (await read("paired")).json();
-      if (first.poolradReadablePercent === 469 * 100 / 771) break;
+      if (first.poolradNamedPercent === 469 * 100 / 771) break;
       await new Promise(resolve => setTimeout(resolve, 20));
     }
-    // The Desk shows readable C (readable_progress.json), not the merged-function figure (progress.json).
-    assert.equal(first.poolradReadablePercent, 469 * 100 / 771);
-    assert.equal(first.poolradReadable, 469);
+    // The Desk shows naming progress (names.csv), not the merged-function figure (progress.json).
+    assert.equal(first.poolradNamedPercent, 469 * 100 / 771);
+    assert.equal(first.poolradNamed, 469);
     assert.equal(first.poolradTotal, 771);
     assert.equal(first.poolradReason, null);
     assert.equal(first.poolradPercent, undefined, "the old function percentage is not sent");
+    assert.equal(first.poolradReadablePercent, undefined, "the old readable percentage is not sent");
     assert.equal(first.poolradRefreshedAt, null, "a failed background fetch does not invent a successful refresh time");
     await setProgress(382);
-    await setReadable(470);
+    await setNamed(470);
     publish();
     const cached = await (await read("paired")).json();
-    assert.equal(cached.poolradReadablePercent, 469 * 100 / 771, "page reads retain the last good value and do not read or fetch inline");
+    assert.equal(cached.poolradNamedPercent, 469 * 100 / 771, "page reads retain the last good value and do not read or fetch inline");
     assert.equal(cached.poolradRefreshedAt, null);
     await setLedger(["OVL_0086_1100,docs/re/fixture.md", "OVL_0086_1100,docs/re/fixture.md"]);
     publish();
@@ -136,7 +138,7 @@ test("the owner Host panel read carries the monitor with source and sample time,
     git("update-ref", "-d", "refs/remotes/origin/main");
     const unavailable = await read("paired");
     assert.equal(unavailable.status, 200);
-    assert.equal((await unavailable.json()).poolradReadablePercent, 469 * 100 / 771);
+    assert.equal((await unavailable.json()).poolradNamedPercent, 469 * 100 / 771);
     const monitor = first.host.monitor;
     assert.ok(Number.isFinite(monitor.now));
     for (const name of ["pressure", "load", "space"]) {
