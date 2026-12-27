@@ -45,7 +45,8 @@ approved a live restart.
    `queued` is not running.
    An unreadable turn state counts as busy and is reported as "unknown".
 2. **Restart** `t3shepard-t3.service` with `systemctl --user restart`. That unit name is
-   a constant, not a setting. No data migration, no backup, no rollback.
+   a constant, not a setting. No data migration, no backup, no rollback. (Upgrade mode,
+   below, replaces steps 2 to 4 when, and only when, its two keys are set.)
 3. **Health**, templated on the 0.1.17 upgrade script's checks without its stop, copy or
    link steps: wait up to 5 minutes for the descriptor
    (`http://127.0.0.1:3773/.well-known/t3/environment`, loopback only) to answer with a
@@ -79,6 +80,8 @@ also leaves the unit in `failed`. No environment is ever printed.
 | 5 | The VP message was not delivered |
 | 6 | The VP thread could not be resolved (nothing sent) |
 | 7 | Not restarted: the Switch was still attached after 60 minutes and T3 memory was not above 6.5 GiB |
+| 8 | Upgrade mode: the upgrade was not done (preflight failed, aborted before the switch, or rolled back); the old runtime is healthy |
+| 9 | Upgrade mode: rollback failed, or the old runtime did not come back healthy (loud; the backup is left untouched) |
 
 The earliest failure sets the exit code. Every run, including failures, writes
 `last-run.json` (mode 0600) in the state directory with the outcome, the cut-off
@@ -230,3 +233,91 @@ does, and is safe only before the restart step.
 - The 6.5 GiB override needs a readable memory figure; without one an attached Switch is
   never overridden.
 - Each probe runs under a 30 second limit and the pre-check repeats it every minute.
+
+## Upgrade mode (#594)
+
+Off unless the env file sets **both** `T3_RESTART_UPGRADE_RUNTIME` (the target runtime directory,
+holding `t3`) and `T3_RESTART_UPGRADE_VERSION` (for example `0.1.18`). Without them the job is
+exactly the restart above. With them, after the same wait for an idle moment
+(`lib/planned-t3-upgrade.mjs`, host effects in `lib/planned-t3-upgrade-host.mjs`):
+
+1. **Preflight, read only.** Before anything is stopped:
+   - `<runtime>/t3 --version` must equal the expected version (a leading `v` is ignored);
+   - the live link (`T3_RESTART_LIVE_LINK`) must be a readable symlink, and its target is recorded;
+   - the backup directory must not be inside the T3 home, and its filesystem must have free space of at least 1.3 × the bytes to copy;
+   - the live thread count (not archived, not deleted; read-only SQLite) and the running `serverVersion` are recorded.
+
+   **On any failure nothing is switched:** a normal restart on the old runtime follows, and the one message says
+   `Upgrade preflight failed: <reason>`. Exit 8.
+2. **Stop.** `systemctl --user stop <unit>`, then wait until the unit has no main process and
+   `fuser` finds no process holding `statev2.sqlite`, `-wal` or `-shm` (up to 3 minutes). On a timeout the
+   old runtime is started again, untouched (exit 8).
+3. **Backup**, consistent because T3 is stopped.
+   - `cp -a --reflink=auto` of every `userdata` entry except `logs`, `caches`, `providers`, `server-browser`, `tmp`, `*-tmp` and `usage-scan-cache*`.
+   - On this host's ext4 that is a real copy: about 15 GB, a few minutes to about 15 under load.
+   - **Verification:** every file's size equals the original, plus the SQLite header (magic, and the schema cookie at offset 40 equal to the original's). The copy is deliberately not opened with SQLite: even a read-only open may write `-shm`, which would spoil a byte-identical restore. There is no `VACUUM` or `integrity_check`.
+   - `manifest.json` records the paths, sizes, sha256 of files up to 64 MiB (not the database trio), the old link target and version, the thread count, the bytes and the duration.
+   - A failed copy deletes the partial backup and starts the old runtime (exit 8).
+4. **Switch.** A symlink to `<runtime>/t3` under a temporary name, renamed over the live link (atomic).
+5. **Start and up-check.** Each step must pass:
+   - the descriptor answers `serverVersion` equal to the expected version within **15 minutes** (the migration of a 14 GB database may take long; the time is reported). A different version, or a `failed` unit, ends the wait.
+   - the existing 3 of 12 health.
+   - the live thread count is **at least** the recorded one. T3 was stopped in between, so nothing can archive; fewer means loss.
+   - one MCP call: `team_directory` through `scripts/team-mcp.mjs` against the descriptor, the way the job resolves the VP. T3's own MCP endpoint needs a bearer token the host job does not hold.
+   - one Pi session: `t3 thread start --provider <P> --model <M> --title "[planned-restart smoke] <time>" --wait <project> "Reply with the single word OK."`, which must exit 0. The CLI has no archive command, so that thread stays, titled. `T3_RESTART_UPGRADE_PI_CHECK=off` skips it and says so.
+   - helpers reconnected (6 minutes, as above).
+6. **Automatic rollback** on the first failed check:
+   - stop the unit (kill it if it does not stop);
+   - repoint the link to the recorded old target;
+   - delete the new `-wal`/`-shm`;
+   - restore every backed-up entry from the copy, and verify sizes and checksums;
+   - start, and require the **old** version healthy (3 of 12 within 5 minutes); then check the helpers.
+
+   Rolled back: exit 8. Rollback failed: exit 9, and the backup is left untouched.
+7. **The one message** adds:
+   - the version before and after;
+   - the backup size and duration;
+   - the start/migration time;
+   - each check;
+   - whether a rollback happened, and how long it took.
+
+| Key | Default |
+|---|---|
+| `T3_RESTART_UPGRADE_RUNTIME` | none (mode off) |
+| `T3_RESTART_UPGRADE_VERSION` | none (mode off) |
+| `T3_RESTART_UPGRADE_LIVE` | unset. Set `1` **only** in the live env file |
+| `T3_RESTART_UNIT` | `t3shepard-t3.service` |
+| `T3_RESTART_LIVE_LINK` | `~/.local/bin/t3` |
+| `T3_RESTART_T3_HOME`, `T3_RESTART_DESCRIPTOR_URL`, `T3_RESTART_CLI_HOME` | as above |
+| `T3_RESTART_BACKUP_ROOT` | `~/.local/share/t3shepard/upgrade-backups` |
+| `T3_RESTART_BACKUP_DIR` | `<backup root>/<UTC stamp>` |
+| `T3_RESTART_UPGRADE_PI_PROJECT`, `_PROVIDER`, `_MODEL` | required unless `T3_RESTART_UPGRADE_PI_CHECK=off` |
+
+**Rehearsal on a copy.**
+- Without `T3_RESTART_UPGRADE_LIVE=1`, the run is a rehearsal. It **refuses** (exit 2, nothing touched) unless the unit, the live link, the T3 home and the descriptor URL **all** differ from the live defaults.
+- A rehearsal sends **no** VP message: it prints it, prefixed `[REHEARSAL]`, and records it in `last-run.json`. It also skips the live helper check.
+- Point `T3_RESTART_STATE_DIR` at a rehearsal directory too.
+
+**Dry run.** `node scripts/planned-t3-restart.mjs --check` with the same environment also prints the upgrade preflight:
+- versions;
+- live thread count;
+- bytes to back up and where;
+- or the reason it would fail.
+
+It is read only.
+
+**Time.** The unit's `TimeoutStartSec` is 9900 s (165 min). The worst case is about 140 min: the 60 minute wait, stop 3, copy up to 15, migration up to 15, checks about 14, then a full rollback (stop 4, restore up to 15, start 5, health 1, helpers 6) and the message.
+
+**Roll back by hand**, in one command, for example after the job exited 0 but the owner wants 0.1.17 back:
+
+```sh
+sh scripts/t3-rollback.sh            # newest complete manifest under the backup root
+sh scripts/t3-rollback.sh ~/.local/share/t3shepard/upgrade-backups/<stamp>/manifest.json
+```
+
+It loads the planned-restart env file. A backup of the live T3 needs `T3_RESTART_UPGRADE_LIVE=1` there. It then does the same restore as the automatic rollback and requires the old version healthy. Exit 0 restored and healthy; 2 no manifest, or refused; 9 restore failed or not healthy (backup untouched).
+
+**Limits.**
+- The Pi smoke thread stays in T3: there is no archive command in the CLI.
+- The MCP check uses the t3shepherd `team_directory` tool, not T3's own MCP endpoint.
+- The thread count reads `orchestration_v2_projection_threads`. If 0.1.18 renamed that table, the check fails and rolls back: the copy rehearsal will show it.
