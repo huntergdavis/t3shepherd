@@ -7,8 +7,9 @@
 //   node scripts/t3-upgrade-0118.mjs --preflight          read only (22:15)
 //   node scripts/t3-upgrade-0118.mjs --run                the upgrade (23:00 timer)
 //   node scripts/t3-upgrade-0118.mjs --rehearsal --run    throwaway unit from T3U_* env; live is refused
-// Exit: 0 upgraded; 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable or
-// rollback failed (notify-send + desktop file + issue comment); 2 refused, locked or bad usage.
+// Exit: 0 upgraded; 10 upgraded but the quick_check of the original (backup) database failed; 8 not
+// upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable or rollback failed
+// (notify-send + desktop file + issue comment); 2 refused, locked or bad usage.
 // Worst case (step limits): preflight ~2, idle wait 30, 0.1.17 answering 5, stop 3, WAL checkpoint ~1,
 // working copy 25, up-check 15 (version, threads, MCP, Pi <= 5, all inside it), rollback 9 (stop 3,
 // kill + re-prove 1, renames, start 5) = 90 min (105 with T3_UPGRADE_UP_MINUTES=30). After a success
@@ -274,7 +275,9 @@ function aside(path) {
 function recoveryCommand(dir, oldTarget) {
   const names = ENTRIES.join(" ");
   return `flock -n "\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/t3-upgrade-0118.lock" sh -c 'set -e; systemctl --user stop ${C.unit}; ` +
-    `[ "$(systemctl --user show ${C.unit} -p MainPID --value)" = 0 ]; cd ${userdata}; ! fuser -s ${STATE.join(" ")} 2>/dev/null; ` +
+    `case "$(systemctl --user show ${C.unit} -p ActiveState --value)" in inactive|failed) ;; *) echo "T3 still active: stop it first"; exit 1;; esac; ` +
+    `[ "$(systemctl --user show ${C.unit} -p MainPID --value)" = 0 ] || { echo "T3 still has a main process"; exit 1; }; cd ${userdata}; ` +
+    `if fuser -s ${STATE.join(" ")} 2>/dev/null; then echo "a process still holds the database"; exit 1; fi; ` +
     `for f in ${names}; do if [ -e "${dir}/userdata/$f" ]; then if [ -e "$f" ]; then mv -n "$f" "$f.failed-0118.$(date +%s)"; fi; mv -n "${dir}/userdata/$f" "$f"; fi; done; ` +
     `ln -s ${oldTarget} ${C.link}.recover-$$ && mv -T ${C.link}.recover-$$ ${C.link}; systemctl --user start ${C.unit}'`;
 }
@@ -454,14 +457,18 @@ async function run() {
       "Helpers (warning only): " + helpers + ".", "Cut off: " + (busy.map(t => t.threadId).join(" ") || "none") + "."].join("\n"));
     // Optional, non-fatal: quick_check of the ORIGINAL database, only if its WAL is empty or absent.
     const wal = lstatSync(join(originals, "statev2.sqlite-wal"), { throwIfNoEntry: false });
+    let code = 0;
     if (wal && wal.size > 0) { log("quick_check skipped: the original WAL is not empty"); manifest.quickCheck = "skipped: original WAL not empty"; }
     else {
       const qc = sh("nice", ["-n", "19", "ionice", "-c", "3", process.execPath, join(here, "t3-backup-quickcheck.mjs"), join(originals, "statev2.sqlite")], 90 * MIN);
       manifest.quickCheck = String(qc.stdout).trim();
-      await tell("T3 upgrade: quick_check of the original database " + (qc.status === 0 ? "ok" : "NOT ok") + ": " + manifest.quickCheck.slice(0, 300));
+      // A failed check does not roll back a healthy upgrade, but the run exits 10 and says so loudly.
+      if (qc.status !== 0) code = 10;
+      await tell(qc.status === 0 ? "T3 upgrade: quick_check of the original (backup) database ok: " + manifest.quickCheck.slice(0, 200)
+        : "T3 upgrade: quick_check of the ORIGINAL (backup) database FAILED: " + manifest.quickCheck.slice(0, 300) + ". 0.1.18 is running; the backup in " + dir + " may NOT be safe to roll back to.");
     }
     save();
-    return 0;
+    return code;
   }
 
   // Rollback: proven stop (KILL and re-prove if needed), working set aside, originals back, relink.

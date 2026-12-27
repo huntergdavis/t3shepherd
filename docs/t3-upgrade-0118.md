@@ -83,7 +83,7 @@ With `T3_UPGRADE_UP_MINUTES=30` the total is 105 min. After a success, the non-f
 
 **Helpers (non-fatal):** after a success, the VP message reports whether the Desk, the approval watcher and the completion wake reconnected (active unit, and a subscription-alert state written after the restart with `disconnectedAt: null`, waiting up to 6 min), as a warning. The fatal checks are only version, thread count, MCP call and Pi turn. The quick_check comes after success, outside this budget.
 
-Exit codes: 0 upgraded; 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable, or rollback failed; 2 refused, locked or bad usage.
+Exit codes: 0 upgraded; 10 upgraded but the quick_check of the original database failed (no rollback, loud message); 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable, or rollback failed; 2 refused, locked or bad usage.
 
 ## Install (VP)
 
