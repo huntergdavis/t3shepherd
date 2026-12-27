@@ -201,45 +201,77 @@ async function preflight() {
   } catch (error) { problems.push("free space unreadable: " + error.message); return { ok: false, problems, free: 0, target, bytes }; }
 }
 
-// Stop proof: inactive (or failed) AND MainPID 0 AND no process of this user holds a state file,
-// compared by device+inode over /proc/*/fd. Processes of other users are skipped (they cannot open
-// these 0600 files). For our own processes any probe error means "not proven", with exceptions the
-// kernel makes unreadable and that cannot be T3: zombies (state Z: no open files at all), and
-// system programs installed under /usr whose command line names nothing of T3 or Pi (non-dumpable or
-// capability-holding session daemons: systemd --user, ssh-agent, kwin_wayland, powerdevil...).
-// The T3 unit's own cgroup must also be empty (see stopped()).
-function unreadableIsSafe(pid) {
-  const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
-  if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z")) return true;
-  const cmdline = readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0");
-  const text = cmdline.join(" ");
-  if (/t3shepard|t3shepherd|\.pi\/|statev2|\/t3\b|node/.test(text)) return false;
-  return cmdline[0].startsWith("/usr/") || text === "(sd-pam)" || readFileSync("/proc/" + pid + "/comm", "utf8").trim() === "(sd-pam)";
+// Stop proof (structural, no command-line heuristics):
+//  - the unit is inactive (or failed), MainPID 0, and its cgroup subtree holds no process at all
+//    (cgroup.procs of the unit cgroup and every child cgroup): T3 and anything it started are gone;
+//  - every process of this user whose /proc/<pid>/fd is readable is checked by device+inode against
+//    the state files;
+//  - a process whose fds are unreadable (non-dumpable or capability-holding) is accepted only if it is
+//    a zombie (no open files), or if its /proc/<pid>/cgroup (always readable) is OUTSIDE the unit's
+//    cgroup subtree AND its parent chain does not reach the former MainPID. If its cgroup cannot be
+//    read, the stop is NOT proven.
+// Residual risk (documented): a foreign process of the same user, outside T3's cgroup and not
+// descended from T3, that opened the database by hand and made itself non-dumpable cannot be seen.
+let formerMainPid = 0;
+const unitCgroup = () => systemctl("show", C.unit, "-p", "ControlGroup", "--value").stdout.trim();
+function cgroupProcs(dir) {
+  let count = 0;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) if (entry.isDirectory()) count += cgroupProcs(join(dir, entry.name));
+  const procs = join(dir, "cgroup.procs");
+  if (existsSync(procs)) count += readFileSync(procs, "utf8").trim().split("\n").filter(Boolean).length;
+  return count;
 }
-function holders() {
+function unitCgroupEmpty() {
+  const cg = unitCgroup();
+  if (!cg) return true; // a stopped unit may have no cgroup at all
+  const dir = join("/sys/fs/cgroup", cg);
+  return !existsSync(dir) || cgroupProcs(dir) === 0;
+}
+const statFields = pid => { const s = readFileSync("/proc/" + pid + "/stat", "utf8"); return s.slice(s.lastIndexOf(")") + 2).split(" "); };
+function unreadableIsSafe(pid, cg) {
+  const fields = statFields(pid);
+  if (fields[0] === "Z") return { safe: true, why: "zombie" };
+  let path;
+  try { path = readFileSync("/proc/" + pid + "/cgroup", "utf8").trim().split("\n").find(line => line.startsWith("0::"))?.slice(3); }
+  catch { return { safe: false, why: "cgroup unreadable" }; }
+  if (!path) return { safe: false, why: "cgroup unknown" };
+  if (cg && (path === cg || path.startsWith(cg + "/"))) return { safe: false, why: "inside the T3 unit cgroup " + path };
+  // Parent chain, best effort: never a descendant of the former T3 main process.
+  for (let parent = Number(fields[1]), hops = 0; parent > 1 && hops < 64; hops++) {
+    if (formerMainPid && parent === formerMainPid) return { safe: false, why: "descendant of the former T3 main process" };
+    try { parent = Number(statFields(parent)[1]); } catch { break; }
+  }
+  return { safe: true, why: "outside the T3 cgroup (" + path + ")" };
+}
+// Returns the number of holders; throws when the proof cannot be completed.
+function holders(report) {
   const inodes = new Set();
   for (const name of STATE) { const info = present(name); if (info) inodes.add(info.dev + ":" + info.ino); }
-  const uid = process.getuid();
+  const uid = process.getuid(), cg = unitCgroup();
   let held = 0;
   for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
     let owner;
     try { owner = statSync("/proc/" + pid).uid; } catch (error) { if (error.code === "ENOENT") continue; throw error; }
     if (owner !== uid || Number(pid) === process.pid) continue;
-    let fds;
-    try { fds = readdirSync("/proc/" + pid + "/fd"); } catch (error) {
-      if (error.code === "ENOENT") continue;
-      if (error.code === "EACCES" && unreadableIsSafe(pid)) continue;
-      throw error;
-    }
-    for (const fd of fds) {
-      let info;
-      try { info = statSync("/proc/" + pid + "/fd/" + fd); } catch (error) {
-        if (error.code === "ENOENT") continue;
-        if (error.code === "EACCES" && unreadableIsSafe(pid)) break;
-        throw error;
+    let fds = null;
+    try { fds = readdirSync("/proc/" + pid + "/fd"); } catch (error) { if (error.code === "ENOENT") continue; if (error.code !== "EACCES") throw error; }
+    if (fds) {
+      for (const fd of fds) {
+        let info;
+        try { info = statSync("/proc/" + pid + "/fd/" + fd); } catch (error) {
+          if (error.code === "ENOENT") continue;
+          if (error.code !== "EACCES") throw error;
+          fds = null; // part of the fds unreadable: judge the process structurally below
+          break;
+        }
+        if (inodes.has(info.dev + ":" + info.ino)) held++;
       }
-      if (inodes.has(info.dev + ":" + info.ino)) held++;
+      if (fds) continue;
     }
+    let verdict;
+    try { verdict = unreadableIsSafe(pid, cg); } catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    if (report) report.push(pid + " " + verdict.why);
+    if (!verdict.safe) throw new Error("pid " + pid + " unreadable and " + verdict.why);
   }
   return held;
 }
@@ -247,11 +279,7 @@ function stopped() {
   try {
     const state = systemctl("is-active", C.unit).stdout.trim();
     const pid = systemctl("show", C.unit, "-p", "MainPID", "--value").stdout.trim();
-    // The unit's cgroup must hold no process (T3 and every child it started are gone).
-    const cgroup = systemctl("show", C.unit, "-p", "ControlGroup", "--value").stdout.trim();
-    const procs = cgroup ? join("/sys/fs/cgroup", cgroup, "cgroup.procs") : "";
-    const cgroupEmpty = !procs || !existsSync(procs) || readFileSync(procs, "utf8").trim() === "";
-    return (state === "inactive" || state === "failed") && pid === "0" && cgroupEmpty && holders() === 0;
+    return (state === "inactive" || state === "failed") && pid === "0" && unitCgroupEmpty() && holders() === 0;
   } catch (error) { log("stop proof error: " + error.message); return false; }
 }
 async function stopUnit(ms) {
@@ -340,6 +368,7 @@ async function run() {
   const migrationBefore = lastMigration, threadsBefore = threadCount();
   log("before: " + before.version + ", migration " + migrationBefore + ", " + threadsBefore + " live threads, cut off: " + (busy.map(t => t.threadId).join(" ") || "none"));
 
+  formerMainPid = Number(systemctl("show", C.unit, "-p", "MainPID", "--value").stdout.trim()) || 0;
   // Stop with proof. Not proven: start (a no-op if it still runs) and end; nothing was touched.
   if (!(await stopUnit(C.stopMs))) {
     log("stop NOT proven; nothing touched");
@@ -388,6 +417,7 @@ async function run() {
   const rollback = (why, checks = []) => rolling ??= (async () => {
     log("ROLLBACK: " + why);
     phase("rollback");
+    formerMainPid = Number(systemctl("show", C.unit, "-p", "MainPID", "--value").stdout.trim()) || formerMainPid;
     let proven = await stopUnit(3 * MIN);
     if (!proven) { systemctl("kill", "-s", "KILL", C.unit); proven = await stopUnit(1 * MIN); }
     if (!proven) {
@@ -530,6 +560,9 @@ async function run() {
 
 if (mode === "--preflight") {
   const pre = await preflight();
+  // Informational: processes whose fds this user cannot read, and how the stop proof would judge them.
+  try { const report = []; holders(report); log("unreadable processes (stop proof would accept): " + (report.join("; ") || "none")); }
+  catch (error) { log("stop proof would currently refuse: " + error.message); }
   log("preflight " + (pre.ok ? "OK" : "FAILED: " + pre.problems.join("; ")) + "; free " + (pre.free / 1e9).toFixed(1) + " GB; state " + (pre.bytes / 1e9).toFixed(1) + " GB; link " + pre.target);
   process.exitCode = pre.ok ? 0 : 8;
 } else {

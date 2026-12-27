@@ -25,7 +25,17 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
    - the unit's cgroup is empty;
    - no process of this user holds a state file, compared by **device+inode** over `/proc/*/fd`.
 
-   A probe error means "not proven", with two exceptions the kernel makes unreadable and that cannot be T3: zombies, and `/usr` system programs whose command line names nothing of T3 or Pi (systemd --user, ssh-agent, kwin_wayland, powerdevil). Not proven: start (0.1.17 unchanged) and end, exit 8.
+   The proof is structural, with no command-line heuristics:
+   - the unit's cgroup subtree must hold no process (`cgroup.procs` of the unit cgroup and every child cgroup);
+   - every readable process of this user is checked by inode;
+   - a process whose fds are unreadable (non-dumpable or capability-holding) is accepted only if it is a zombie (no open files), or if its always-readable `/proc/<pid>/cgroup` is **outside** the unit's cgroup subtree **and** its parent chain does not reach the former T3 MainPID;
+   - an unreadable cgroup means not proven.
+
+   `--preflight` prints every unreadable pid with how the proof judges it.
+
+   **Residual risk:** a foreign process of the same user, outside T3's cgroup and not descended from T3, that opened the database by hand and made itself non-dumpable cannot be seen.
+
+   Not proven: start (0.1.17 unchanged) and end, exit 8.
 4. **WAL rule.** With T3 stopped and proven, a non-empty `statev2.sqlite-wal` is folded in with one normal connection running `PRAGMA wal_checkpoint(TRUNCATE)`. The WAL must then be empty (or absent); otherwise 0.1.17 is started again and nothing is renamed (exit 8).
 5. **Swap.**
    - A new 0700 folder `upgrade-backups/<UTC stamp>/userdata/` is created.
@@ -142,5 +152,9 @@ Results, 2026-12-27 02:31-02:35Z (18:31-18:35 PST), **ALL PASS**:
 | (b) with a leftover `-wal` injected at rollback | 8 | the `-wal` set aside as `statev2.sqlite-wal.failed-0118`, not left next to the restored DB |
 | injected failure in the working-copy verification | 8 | rolled back, 0.1.17 answering |
 | injected failure in the link step | 8 | rolled back, 0.1.17 answering |
+| (g) non-dumpable `python3` holding `statev2.sqlite` on stdin, **inside** the unit cgroup | 8 | stop not proven ("inside the T3 unit cgroup"), nothing touched |
+| (h) the same holder **outside** the unit cgroup | 0 | accepted structurally (the documented residual risk), upgrade done |
+
+Codex's leftover-WAL fixture, reproduced with the script's rename order: the original has 17 rows and no sidecars; the working copy commits row 18 in its WAL and "dies" without a checkpoint, leaving `-wal` and `-shm`. After the rollback, every present name is set aside and the original is renamed back. The restored database reads **17 rows, max 17**, so row 18 is not replayed.
 
 An earlier run (02:20Z) failed the MCP check once after 0.1.18 had migrated the database. It rolled back to 0.1.17 on the originals correctly, which is how the MCP retry came to be added.

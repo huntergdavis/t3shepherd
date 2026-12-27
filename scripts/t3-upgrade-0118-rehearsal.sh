@@ -9,6 +9,8 @@
 #   (d) unprovable stop (holder)     exit 8, nothing renamed, no new backup folder
 #   (fault verify / fault link)     exit 8, injected failure after the swap rolls back, 0.1.17 answering
 #   the recovery line refuses while a process holds the database
+#   (g) non-dumpable holder inside the unit cgroup: exit 8, nothing touched
+#   (h) non-dumpable holder outside the unit cgroup: accepted structurally (documented residual risk), exit 0
 # The Pi turn is not rehearsed (no provider in an empty T3). Nothing is deleted.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
@@ -93,6 +95,25 @@ for fault in verify link; do
   check "exit 8" '[ $code = 8 ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'; check "0.1.17 answering" 'wait_version 0.1.17'
   check "rolled back per log" 'grep -q "phase rolled-back" "$R/case-$fault.log"'
 done
+# Structural stop proof with a NON-DUMPABLE holder (fds unreadable), holding statev2.sqlite on stdin.
+holder_py='import ctypes, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); time.sleep(900)'
+n=$(backups)
+python3 -c "$holder_py" < "$R/home/userdata/statev2.sqlite" &
+holder=$!
+sleep 1
+cg=$(systemctl --user show $UNIT -p ControlGroup --value)
+echo $holder > "/sys/fs/cgroup$cg/cgroup.procs"
+T3U_STOP_MS=20000 run_case "(g) non-dumpable holder INSIDE the T3 unit cgroup" g
+kill -9 $holder 2>/dev/null
+check "exit 8" '[ $code = 8 ]'; check "no new backup folder" '[ $(backups) = $n ]'; check "stop not proven per log" 'grep -q "stop NOT proven" "$R/case-g.log"'
+check "0.1.17 answering" 'wait_version 0.1.17'
+python3 -c "$holder_py" < "$R/home/userdata/statev2.sqlite" &
+holder=$!
+sleep 1
+run_case "(h) non-dumpable holder OUTSIDE the T3 cgroup (residual risk, accepted structurally)" h
+kill -9 $holder 2>/dev/null
+check "exit 0 (proof accepts it: outside the unit cgroup, not a T3 descendant)" '[ $code = 0 ]'
+check "0.1.18 answering" '[ "$(version)" = 0.1.18 ]'
 systemctl --user stop $UNIT
 echo "== $( [ $fails = 0 ] && echo ALL PASS || echo "$fails FAILED" ); throwaway unit stopped. Logs: $R/case-*.log, $R/backups/*/upgrade.log"
 echo "   Remove later (rehearsal only): ~/.config/systemd/user/$UNIT and $R"
