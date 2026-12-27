@@ -1,0 +1,12 @@
+[Unit]
+Description=One-time T3 0.1.17 -> 0.1.18 upgrade (#594), runs outside T3; nothing deleted, 0.1.17 on any doubt
+# No Wants/Requires/BindsTo/PartOf on t3shepard-t3.service: it must survive stopping T3.
+After=t3shepard-t3.service
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/t3shepard-current
+# One run at a time; every step has its own limit inside the script (worst case about 95 minutes).
+ExecStart=/usr/bin/flock -n %t/t3-upgrade-0118.lock /usr/bin/node scripts/t3-upgrade-0118.mjs --run
+TimeoutStartSec=infinity
+UMask=0077
+NoNewPrivileges=yes
