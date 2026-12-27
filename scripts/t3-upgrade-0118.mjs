@@ -99,7 +99,16 @@ if (mode !== "--preflight") {
 const userdata = join(C.home, "userdata");
 const sh = (file, argv, timeoutMs) => spawnSync(file, argv, { encoding: "utf8", timeout: Math.max(1_000, timeoutMs), killSignal: "SIGKILL" });
 const systemctl = (...argv) => sh("systemctl", ["--user", ...argv], 60_000);
-const sleep = ms => new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+// Forward-path cancellation (Codex F4): a fatal signal only sets `cancelled` and aborts the forward
+// waits; the ONE control flow then runs the rollback. The forward path checks after every await (and
+// yields to deliver pending signals) before any link switch or start.
+let cancelled = null;
+const forwardAbort = new AbortController();
+const sleep = (ms, signal) => new Promise(resolve => {
+  const timer = setTimeout(resolve, Math.max(0, ms));
+  signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+});
+const checkpoint = async () => { await new Promise(resolve => setImmediate(resolve)); if (cancelled) throw new Error("cancelled by " + cancelled); };
 const left = deadline => deadline - Date.now();
 let logFile = null;
 const pending = [];
@@ -123,13 +132,15 @@ async function descriptorVersion(deadline) {
   } catch { return ""; }
 }
 // Up = 3 answers in a row containing `want`, all before `deadline`.
-async function waitVersion(want, deadline) {
+async function waitVersion(want, deadline, signal) {
   let streak = 0, last = "";
   while (left(deadline) > 0) {
     last = await descriptorVersion(deadline);
     streak = sameVersion(last, want) ? streak + 1 : 0;
     if (streak >= 3) return { ok: true, version: last };
-    await sleep(Math.min(5_000, left(deadline)));
+    if (signal?.aborted) break;
+    await sleep(Math.min(5_000, left(deadline)), signal);
+    if (signal?.aborted) break;
   }
   return { ok: false, version: last };
 }
@@ -231,15 +242,36 @@ function show(property) {
   if (r.status !== 0) throw new Error("systemctl show " + property + " failed");
   return r.stdout.trim();
 }
-const unitCgroup = () => show("ControlGroup");
-// The unit cgroup is empty: cgroup.events "populated 0" (covers the whole subtree), or the cgroup is gone.
+// The unit's cgroup(s): the one systemd reports now, the one recorded while the unit ran, and every
+// directory named after the unit anywhere in this user's systemd tree (a positive search, so a blank
+// ControlGroup never counts as "empty" by itself). Any read error throws = not proven.
+let recordedCg = "";
+const USER_TREE = "/user.slice/user-" + process.getuid() + ".slice/user@" + process.getuid() + ".service";
+function unitCgroups() {
+  const found = new Set();
+  const now = show("ControlGroup");
+  if (now) { found.add(now); recordedCg = now; }
+  if (recordedCg) found.add(recordedCg);
+  const walk = (rel, depth) => {
+    for (const entry of readdirSync(join("/sys/fs/cgroup", rel), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === C.unit) found.add(rel + "/" + entry.name);
+      else if (depth < 6) walk(rel + "/" + entry.name, depth + 1);
+    }
+  };
+  walk(USER_TREE, 0); // throws if this user's systemd tree cannot be read
+  return [...found];
+}
+// Proven empty: every identified unit cgroup reports "populated 0" in cgroup.events (covers the
+// whole subtree), or its directory is positively gone. Unreadable = throws = not proven.
 function unitCgroupEmpty() {
   if (show("Id") !== C.unit) throw new Error("systemctl reports a different unit id");
-  const cg = unitCgroup();
-  if (!cg) return true; // a stopped unit has no cgroup any more
-  const dir = join("/sys/fs/cgroup", cg);
-  if (!existsSync(dir)) return true;
-  return /^populated 0$/m.test(readFileSync(join(dir, "cgroup.events"), "utf8"));
+  for (const cg of unitCgroups()) {
+    const dir = join("/sys/fs/cgroup", cg);
+    if (!lstatSync(dir, { throwIfNoEntry: false })) continue; // removed
+    if (!/^populated 0$/m.test(readFileSync(join(dir, "cgroup.events"), "utf8"))) return false;
+  }
+  return true;
 }
 const statFields = pid => { const s = readFileSync("/proc/" + pid + "/stat", "utf8"); return s.slice(s.lastIndexOf(")") + 2).split(" "); };
 function unreadableIsSafe(pid, cg) {
@@ -249,7 +281,8 @@ function unreadableIsSafe(pid, cg) {
   try { path = readFileSync("/proc/" + pid + "/cgroup", "utf8").trim().split("\n").find(line => line.startsWith("0::"))?.slice(3); }
   catch { return { safe: false, why: "cgroup unreadable" }; }
   if (!path) return { safe: false, why: "cgroup unknown" };
-  if (cg && (path === cg || path.startsWith(cg + "/"))) return { safe: false, why: "inside the T3 unit cgroup " + path };
+  const inside = cg.find(unitCg => path === unitCg || path.startsWith(unitCg + "/"));
+  if (inside) return { safe: false, why: "inside the T3 unit cgroup " + path };
   // Parent chain, best effort: never a descendant of the former T3 main process.
   for (let parent = Number(fields[1]), hops = 0; parent > 1 && hops < 64; hops++) {
     if (formerMainPid && parent === formerMainPid) return { safe: false, why: "descendant of the former T3 main process" };
@@ -261,7 +294,7 @@ function unreadableIsSafe(pid, cg) {
 function holders(report) {
   const inodes = new Set();
   for (const name of STATE) { const info = present(name); if (info) inodes.add(info.dev + ":" + info.ino); }
-  const uid = process.getuid(), cg = unitCgroup();
+  const uid = process.getuid(), cg = unitCgroups();
   let held = 0;
   for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
     let owner;
@@ -298,6 +331,7 @@ function stopped() {
 }
 async function stopUnit(ms) {
   const deadline = Date.now() + ms;
+  try { unitCgroups(); } catch { /* recorded where possible; the proof below decides */ }
   sh("systemctl", ["--user", "stop", C.unit], left(deadline));
   while (left(deadline) > 0) { if (stopped()) return true; await sleep(2_000); }
   return stopped();
@@ -499,6 +533,7 @@ async function run() {
   // The one rollback for every failure after the first rename (checks, exceptions, signals).
   let rolling = null;
   const rollback = (why, checks = []) => rolling ??= (async () => {
+    if (cancelled) why = cancelled + " (" + why + ")";
     log("ROLLBACK: " + why);
     phase("rollback");
     const result = await restoreOriginals(dir, names, pre.target);
@@ -535,7 +570,11 @@ async function run() {
     return 8;
   }
   // From the first rename on, any exception or termination signal runs the rollback.
-  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => { rollback("signal " + signal).then(code => process.exit(code)); });
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => {
+    if (cancelled) return;
+    cancelled = "signal " + signal; log("received " + signal + ": the forward path stops at its next step and rolls back");
+    forwardAbort.abort();
+  });
   try {
     for (const name of names) {
       renameSync(join(userdata, name), join(originals, name)); moved.push(name);
@@ -544,6 +583,7 @@ async function run() {
     }
     if (!names.every(name => lstatSync(join(originals, name), { throwIfNoEntry: false }))) return await rollback("originals not all in the backup folder");
     phase("swapped");
+    await checkpoint();
     // Re-measure: same mount, and the working copy plus the reserve still fit (stopped state).
     const copyDeadline = Date.now() + C.copyMs, copyStart = Date.now();
     let bytes = 0;
@@ -564,7 +604,11 @@ async function run() {
       }
       fault("verify");
       if (headerMagic(join(userdata, "statev2.sqlite")) !== "SQLite format 3\0") throw new Error("working database header check failed");
+      await checkpoint();
+      // Rehearsal-only: a slow (asynchronous) verify step, so a signal can arrive while it is awaited.
+      if (rehearsal && process.env.T3U_FAULT === "slow-verify") { log("rehearsal: slow verify (30 s)"); await sleep(30_000, forwardAbort.signal); }
       if (!rehearsal && await sha256(join(C.runtimeNew, "t3")) !== C.binarySha256) throw new Error("new binary sha256 changed since preflight");
+      await checkpoint();
       if (left(copyDeadline) < 0) throw new Error("copy phase over its time limit");
     } catch (error) { return await rollback("working copy failed: " + error.message); }
     manifest.copy = { bytes, ms: Date.now() - copyStart }; save();
@@ -574,13 +618,16 @@ async function run() {
     // Switch, start, bounded up-check: the clock starts BEFORE the link switch and the start.
     const upDeadline = Date.now() + C.upMs, upStart = Date.now();
     fault("link");
+    await checkpoint();
     relink(join(C.runtimeNew, "t3"));
     phase("linked");
+    await checkpoint();
     systemctl("start", C.unit);
     phase("started");
     const checks = [];
     let failed = "";
-    const up = await waitVersion(C.healthExpect, upDeadline);
+    const up = await waitVersion(C.healthExpect, upDeadline, forwardAbort.signal);
+    await checkpoint();
     checks.push("version " + (up.ok ? up.version : "NOT " + C.healthExpect + " (" + (up.version || "no answer") + ")") + " after " + ((Date.now() - upStart) / MIN).toFixed(1) + " min");
     if (!up.ok) failed = "version check";
     manifest.migrationAfter = up.ok ? lastMigration : null;
@@ -589,14 +636,17 @@ async function run() {
     if (!failed) {
       // team-mcp gives its descriptor read only 4 s; under load that can miss once, so up to 3 tries.
       let ok = false, tries = 0;
-      while (!ok && tries < 3 && left(upDeadline) > 0) { tries++; ok = mcpCall(upDeadline); if (!ok) await sleep(Math.min(5_000, left(upDeadline))); }
+      while (!ok && tries < 3 && left(upDeadline) > 0) { tries++; ok = mcpCall(upDeadline); if (!ok) { await sleep(Math.min(5_000, left(upDeadline)), forwardAbort.signal); await checkpoint(); } }
       checks.push("MCP " + (ok ? "ok" : "FAILED") + " (" + tries + " tries)"); if (!ok) failed = "MCP call";
     }
+    await checkpoint();
     if (!failed) { const pi = piTurn(upDeadline); checks.push("Pi " + (pi.ok ? "ok" : "FAILED") + " (" + pi.detail + ")"); if (!pi.ok) failed = "Pi turn"; }
+    await checkpoint();
     if (!failed && left(upDeadline) < 0) failed = "up-check deadline";
     manifest.checks = checks; save();
     log("checks: " + checks.join("; "));
     if (failed) return await rollback(failed, checks);
+    await checkpoint();
     manifest.outcome = "upgraded"; save();
     phase("upgraded");
     try { writeFileSync(join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt"), "T3 0.1.18 upgrade DONE " + new Date().toISOString() + ". Nothing to do. (Running the recovery command now would roll back to 0.1.17; the originals are in " + originals + ".)\n", { mode: 0o600 }); } catch { /* informational */ }

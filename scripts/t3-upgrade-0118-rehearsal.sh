@@ -99,7 +99,7 @@ check "exit 8" '[ $code = 8 ]'; check "no new backup folder" '[ $(backups) = $n 
 check "0.1.17 answering" 'wait_version 0.1.17'; check "stop not proven per log" 'grep -q "stop NOT proven" "$R/case-d.log"'
 
 # (R3) SIGKILL of the script right after the swap (before the link / after the start), then the manual line.
-for at in first-rename started; do
+for at in first-rename swapped linked; do
   echo "== (R3 kill at $at) SIGKILL of the script, then the manual recovery line"
   marker
   n=$(backups)
@@ -119,10 +119,29 @@ for at in first-rename started; do
   check "second manual run is a no-op (exit 0, nothing stopped or set aside), 0.1.17 answering, original 17/17" '[ $rc = 0 ] && grep -q "already in place; nothing stopped" "$R/recover-kill-$at-again.log" && ! grep -q "aside:" "$R/recover-kill-$at-again.log" && wait_version 0.1.17 && [ "$(rows "$R/home/userdata/statev2.sqlite")" = 17/17 ]'
 done
 
+# (F4) a fatal signal while the forward path awaits: exactly one rollback, 0.1.18 never linked/started after the signal.
+f4() { # $1 name, $2 log line to wait for
+  marker
+  echo "== (F4 $1) SIGTERM while the forward path awaits"
+  nice -n 10 node "$here/t3-upgrade-0118.mjs" --rehearsal --run > "$R/case-f4-$1.log" 2>&1 &
+  pid=$!
+  for i in $(seq 1 150); do grep -q "$2" "$R/case-f4-$1.log" && break; sleep 2; done
+  sleep 3; kill -TERM $pid; wait $pid; code=$?
+  L=$R/case-f4-$1.log
+  check "exit 8 (rolled back)" '[ $code = 8 ]'
+  check "exactly one rollback" '[ $(grep -c "ROLLBACK:" "$L") = 1 ]'
+  check "no link switch or start after the signal" '! sed -n "/received SIGTERM/,\$p" "$L" | grep -qE "phase (linked|started)"'
+  check "link 0.1.17, 0.1.17 answering, original 17/17" 'readlink "$R/bin/t3" | grep -q 0.1.17 && wait_version 0.1.17 && [ "$(rows "$R/home/userdata/statev2.sqlite")" = 17/17 ]'
+}
+T3U_FAULT=slow-verify f4 verify "rehearsal: slow verify"
+T3U_HEALTH_EXPECT=0.1.99 T3U_UP_MS=120000 f4 upcheck "phase started"
+unset T3U_FAULT T3U_HEALTH_EXPECT T3U_UP_MS 2>/dev/null
+
 # (F1) resumable restore: the rollback fails on a LATER small-file restore, or after the DB trio returned; the manual line resumes.
 for f in restore-small restore-after-db; do
   marker
   T3U_HEALTH_EXPECT=0.1.99 T3U_UP_MS=60000 T3U_FAULT=$f run_case "(F1 $f) rollback interrupted, then the manual line resumes it" $f
+  unset T3U_FAULT T3U_HEALTH_EXPECT T3U_UP_MS 2>/dev/null
   K=$R/backups/$(ls "$R/backups" | tail -1)
   check "rollback stopped (exit 9), T3 NOT started on a partial set" '[ $code = 9 ] && ! systemctl --user is-active --quiet $UNIT'
   RECOVER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).recovery)' "$K/manifest.json")
