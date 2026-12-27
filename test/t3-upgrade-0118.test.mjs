@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { buildWorkingCopy, copyPlan, durableJson, selectLink, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
-import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold } from "../lib/t3-upgrade-connect-hold.mjs";
+import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold, verifyPrivateProviderAuth } from "../lib/t3-upgrade-connect-hold.mjs";
 import { firstCommit, newTrial, protectOriginal, startupIssue, trialMs } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
 import { acquireRestartLock, plannedTimer, plannedUnit, restartLockPath, unresolvedUpgrade, upgradeTimer, upgradeTimerPreflight } from "../lib/t3-restart-interlock.mjs";
@@ -126,6 +126,29 @@ test("private copy preserves WAL, holds Connect/Antigravity and restores exact f
   assert.throws(() => copyPlan(old, { mounts: new Set() }), /mount or symlink/);
 });
 
+test("private trial refuses copied managed OAuth files and enabled native managed OAuth", t => {
+  const dir = temp(t), secrets = join(dir, "secrets");
+  mkdirSync(secrets);
+  const settings = join(dir, "settings.json");
+  verifyPrivateProviderAuth(dir);
+  const credential = join(secrets, "provider-auth-synthetic.bin");
+  mkdirSync(credential); // the gate uses names only; it never opens a credential
+  assert.throws(() => verifyPrivateProviderAuth(dir), /OAuth credentials are present/);
+  rmSync(credential, { recursive: true });
+  const provider = { driver: "codex", config: { setupMode: "managed" } };
+  writeFileSync(settings, JSON.stringify({ providerInstances: { managed: provider } }));
+  assert.throws(() => verifyPrivateProviderAuth(dir), /enabled T3-managed OAuth provider/);
+  provider.enabled = false;
+  writeFileSync(settings, JSON.stringify({ providerInstances: { managed: provider } }));
+  verifyPrivateProviderAuth(dir);
+  writeFileSync(settings, JSON.stringify({ providerInstances: { managed: provider },
+    projectSettingsOverrides: { p: { providerInstances: { managed: { enabled: true } } } } }));
+  assert.throws(() => verifyPrivateProviderAuth(dir), /enabled T3-managed OAuth provider/);
+  provider.enabled = true; provider.config.setupMode = "existing";
+  writeFileSync(settings, JSON.stringify({ providerInstances: { managed: provider } }));
+  verifyPrivateProviderAuth(dir);
+});
+
 test("minute 44 commit wins, minute 45 cannot commit, and reboot cannot start uncommitted candidate", t => {
   const boot = "308fa0a7-4bb8-47d2-8863-5f2446c28bb5";
   const otherBoot = "68aa776f-d370-4c12-848c-f36962404647";
@@ -180,6 +203,8 @@ test("upgrade preflight refuses an active/queued normal service and enabled norm
   assert.match(upgradeTimerPreflight(systemctl, start).problems[0], /activating/);
   status = "inactive"; job = "215 /org/fake";
   assert.match(upgradeTimerPreflight(systemctl, start).problems[0], /queued/);
+  job = "";
+  assert.match(upgradeTimerPreflight(systemctl, start).problems[0], /not enabled but still has an active state/);
 });
 
 const target = Date.parse("2026-12-29T07:00:00Z") / 1000;
@@ -257,4 +282,19 @@ test("separate service cleanup rearms after SIGKILL but never rearms for a block
   assert.equal(killed.status, 0, killed.stderr);
   assert.deepEqual(Object.keys(readTimerFixture(f).states).filter(k => readTimerFixture(f).states[k]), [plannedTimer]);
   assert.match(readFileSync("packaging/t3shepherd-upgrade-0118.service", "utf8"), /^ExecStopPost=.*t3-upgrade-0118\.mjs --rearm$/m);
+  const count = readTimerFixture(f).calls.length;
+  assert.equal(run("--rearm", { EXIT_CODE: "exited", EXIT_STATUS: "8" }).status, 0);
+  assert.equal(readTimerFixture(f).calls.length, count, "already restored timers must not be mutated again");
+});
+
+test("invalid service-only startup budget is not mistaken for lock contention by ExecStopPost", t => {
+  const f = timerFixture(temp(t), { onlyUpgrade: true });
+  const args = ["scripts/t3-upgrade-0118.mjs"];
+  const run = spawnSync(process.execPath, [...args, "--run"], { env: { ...f.env, T3_UPGRADE_UP_MINUTES: "invalid" }, encoding: "utf8" });
+  assert.equal(run.status, 8, run.stderr);
+  assert.deepEqual(readTimerFixture(f).calls, [], "invalid config must not reach the service operations");
+  const post = spawnSync(process.execPath, [...args, "--rearm"],
+    { env: { ...f.env, T3_UPGRADE_UP_MINUTES: "invalid", EXIT_CODE: "exited", EXIT_STATUS: String(run.status) }, encoding: "utf8" });
+  assert.equal(post.status, 0, post.stderr);
+  assert.deepEqual(Object.keys(readTimerFixture(f).states).filter(k => readTimerFixture(f).states[k]), [plannedTimer]);
 });

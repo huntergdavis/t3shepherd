@@ -98,7 +98,12 @@ try:
             print('T3 Connect: existing link state could not be verified')
             raise SystemExit(1)
         print('T3 Connect linked: ' + ('YES' if linked else 'NO'))
-        if a.connect_state != 'inspect' and linked != (a.connect_state == 'linked'):
+        tunnel = state.get('managedTunnelActive')
+        print('T3 Connect managed tunnel configured: ' + ('YES' if tunnel is True else 'NO' if tunnel is False else 'UNKNOWN'))
+        reachability = state.get('reachability')
+        status = reachability.get('status') if isinstance(reachability, dict) else None
+        print('T3 Connect reported reachability: ' + (status if status in ('reachable', 'unreachable') else 'unknown'))
+        if (a.connect_state == 'held' and tunnel is True) or (a.connect_state != 'inspect' and linked != (a.connect_state == 'linked')):
             raise SystemExit(1)
 except (OSError, ValueError, UnicodeError, http.client.HTTPException):
     print("T3 authorization: required file or loopback check failed")

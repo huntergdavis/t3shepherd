@@ -5,15 +5,15 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
-  realpathSync, renameSync, statSync, statfsSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+  realpathSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { readHelperStates, readRunningTurns, resolveVpThread, sendToThread } from "../lib/planned-t3-restart-host.mjs";
 import { acquireRestartLock, describeTimer, plannedTimer, restartLockPath, timerStatus, unresolvedUpgrade, upgradeJournal, upgradeTimer, upgradeTimerPreflight } from "../lib/t3-restart-interlock.mjs";
-import { buildWorkingCopy, copyPlan, durableJson, entry, mainDb, selectLink, sqliteTrio, syncPath, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
-import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold } from "../lib/t3-upgrade-connect-hold.mjs";
-import { bootIdentity, firstCommit, monotonicMs, newTrial, protectOriginal, readCommit, readTrial, remainingTrial, startupIssue, trialMs } from "../lib/t3-upgrade-trial.mjs";
+import { buildWorkingCopy, copyPlan, durableBytes, durableJson, entry, mainDb, selectLink, sqliteTrio, syncPath, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
+import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold, verifyPrivateProviderAuth } from "../lib/t3-upgrade-connect-hold.mjs";
+import { bootIdentity, firstCommit, monotonicMs, newTrial, protectionPlan, protectOriginal, readCommit, readTrial, remainingTrial, startupIssue, trialMs, validateCommit } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
 
 const HOME = "/home/hunter";
@@ -42,10 +42,10 @@ const args = process.argv.slice(2);
 const rehearsal = args.includes("--rehearsal");
 const modes = args.filter(arg => arg !== "--rehearsal");
 const [mode] = modes;
-const argc = mode === "--expire" ? 2 : 1;
+const argc = mode === "--trial-expired" ? 2 : 1;
 if (modes.length !== argc || args.length !== argc + Number(rehearsal) ||
-    !["--preflight", "--run", "--recover", "--commit", "--expire", "--guard-start", "--rearm"].includes(mode) ||
-    (mode === "--expire" && !/^[a-f0-9-]{36}$/.test(modes[1]))) {
+    !["--preflight", "--run", "--recover", "--commit", "--trial-expired", "--guard-start", "--rearm"].includes(mode) ||
+    (mode === "--trial-expired" && !/^[a-f0-9-]{36}$/.test(modes[1]))) {
   console.error("usage: t3-upgrade-0118.mjs [--rehearsal] --preflight|--run|--recover|--commit"); process.exit(2);
 }
 
@@ -55,7 +55,7 @@ const C = { ...LIVE };
 // migration of the 14 GB database. Set T3_UPGRADE_UP_MINUTES in a unit drop-in if the VP chooses so.
 if (["--run", "--commit", "--preflight"].includes(mode) && process.env.T3_UPGRADE_UP_MINUTES !== undefined) {
   const minutes = Number(process.env.T3_UPGRADE_UP_MINUTES);
-  if (!Number.isInteger(minutes) || minutes < 15 || minutes > 30) { console.error("t3-upgrade-0118: T3_UPGRADE_UP_MINUTES must be 15..30"); process.exit(2); }
+  if (!Number.isInteger(minutes) || minutes < 15 || minutes > 30) { console.error("t3-upgrade-0118: T3_UPGRADE_UP_MINUTES must be 15..30"); process.exit(8); }
   C.upMs = minutes * MIN;
 }
 const real = path => { try { return realpathSync(path); } catch { return path; } };
@@ -81,7 +81,7 @@ if (mode === "--rearm" && process.env.EXIT_CODE === "exited" && process.env.EXIT
 const LOCK = rehearsal ? join(C.backupRoot, ".t3-upgrade-0118.lock") : restartLockPath(process.env.XDG_RUNTIME_DIR);
 let releaseLock;
 if (!["--preflight", "--guard-start"].includes(mode)) {
-  try { releaseLock = acquireRestartLock(LOCK, { wait: mode === "--expire" }); }
+  try { releaseLock = acquireRestartLock(LOCK, { wait: mode === "--trial-expired" }); }
   catch (error) { console.error("t3-upgrade-0118: " + error.message); process.exit(2); }
   if (!releaseLock) { console.error("t3-upgrade-0118: restart/upgrade lock held; refused"); process.exit(2); }
 }
@@ -92,6 +92,7 @@ const journalDir = join(C.backupRoot, upgradeJournal);
 const phasePath = join(journalDir, "phase.json");
 const trialPath = join(journalDir, "trial.json");
 const commitPath = join(journalDir, "commit.json");
+const commitIntentPath = join(journalDir, "commit-intent.json");
 const expiryUnit = rehearsal ? C.unit.replace(/\.service$/, "") + "-expiry" : "t3shepherd-upgrade-0118-expiry";
 const getBoot = () => rehearsal && process.env.T3U_BOOT_FILE ? readFileSync(process.env.T3U_BOOT_FILE, "utf8").trim() : bootIdentity();
 const readTopology = () => topology(C.home, C.link, C.oldTarget, newTarget);
@@ -200,10 +201,12 @@ export function versionOf(text) {
 export const sameVersion = (text, want) => { const got = versionOf(text); return got !== "" && got === versionOf(want); };
 async function preflight() {
   const problems = [];
+  if ([expiryTimer, expiryService].some(unit => expiryFragment(unit) || entry(expiryFile(unit))))
+    problems.push("stale trial expiry unit; run --recover before trying another activation");
   try { log("verified logical userdata path: " + verifyUnitBinding().userdata); }
   catch (error) { problems.push(error.message); }
   if (!rehearsal) {
-    if (!process.env.T3_UPGRADE_COOKIE_FILE) problems.push("set T3_UPGRADE_COOKIE_FILE to the approved private browser cookie file");
+    if (!isAbsolute(process.env.T3_UPGRADE_COOKIE_FILE ?? "")) problems.push("set T3_UPGRADE_COOKIE_FILE to the absolute path of the approved private browser cookie file");
     try {
       const { normal, upgrade, problems: conflicts } = upgradeTimerPreflight(systemctl);
       log(describeTimer(normal));
@@ -238,6 +241,8 @@ async function preflight() {
         layout.candidateExists || layout.partialExists) throw new Error("expected the original pair and vacant candidate slots");
     const plan = copyPlan(layout.original, { exclude: hideConnect });
     bytes = plan.bytes;
+    protectionPlan(layout.original); // validate retention eligibility before stopping anything
+    verifyPrivateProviderAuth(layout.original);
     holdSnapshot(layout.original); // read/validate only the audited original inputs
     log("userdata copy is private; Connect files are held out before the candidate starts");
     const fs = statfsSync(C.home);
@@ -414,24 +419,70 @@ function readPhase() {
   if (typeof saved?.phase !== "string") throw new Error("invalid upgrade phase");
   return saved;
 }
-const timerActive = () => systemctl("is-active", "--quiet", expiryUnit + ".timer").status === 0;
-function cancelExpiry() {
-  if (!entry(trialPath) || !timerActive()) return;
-  const r = systemctl("stop", expiryUnit + ".timer");
-  if (r.status !== 0 || timerActive()) log("deadline timer could not be cancelled; its callback checks the durable state under the lock");
+const phaseOrNull = () => { try { return readPhase(); } catch { return null; } };
+const forwardPhase = saved => ["commit-restoring", "commit-ready", "committed"].includes(saved?.phase);
+function hasForwardBoundary(saved = phaseOrNull()) {
+  const old = entry(userdata + ".0117");
+  return !!entry(commitPath) || forwardPhase(saved) ||
+    !!(old?.isDirectory() && !(old.mode & 0o222) && entry(userdata + ".0118")?.isDirectory());
 }
+const expiryTimer = expiryUnit + ".timer", expiryService = expiryUnit + ".service";
+const expiryInstallFlags = rehearsal ? ["--runtime"] : [];
+const expiryFile = unit => join(journalDir, unit);
+const expiryFragment = unit => {
+  const path = systemctl("show", unit, "-p", "FragmentPath", "--value").stdout?.trim();
+  return path ? real(path) : "";
+};
+const ownExpiryUnit = unit => expiryFragment(unit) === real(expiryFile(unit));
+const timerActive = () => systemctl("is-active", "--quiet", expiryTimer).status === 0;
+const timerEnabled = () => systemctl("is-enabled", expiryTimer).stdout?.trim() === (rehearsal ? "enabled-runtime" : "enabled");
+function cancelExpiry() {
+  if (![expiryTimer, expiryService].some(unit => entry(expiryFile(unit)))) return;
+  let ok = true;
+  if (ownExpiryUnit(expiryTimer)) {
+    ok = systemctl("stop", expiryTimer).status === 0;
+    systemctl("clean", "--what=state", expiryTimer); // remove the Persistent=true stamp where supported
+    ok = systemctl("disable", ...expiryInstallFlags, expiryTimer).status === 0 && ok;
+  }
+  // Do not stop the expiry service: this may be its own rollback callback.
+  if (ownExpiryUnit(expiryService))
+    ok = systemctl("disable", ...expiryInstallFlags, expiryService).status === 0 && ok;
+  if (!ok || timerActive() || timerEnabled()) {
+    log("deadline timer could not be cancelled; its callback checks the durable state under the lock");
+    return;
+  }
+  for (const unit of [expiryTimer, expiryService]) if (entry(expiryFile(unit))) unlinkSync(expiryFile(unit));
+  syncPath(journalDir);
+}
+// Quote unit-file literals, independently of shell syntax. The ExecStart ':'
+// prefix disables systemd's $ expansion; doubled '%' escapes unit specifiers.
+const unitLiteral = value => JSON.stringify(value.replaceAll("%", "%%"));
 function scheduleExpiry(trial) {
-  if (timerActive()) throw new Error("a trial expiry timer already exists");
+  if ([expiryTimer, expiryService].some(unit => expiryFragment(unit) || entry(expiryFile(unit))))
+    throw new Error("trial expiry unit already exists");
   const delay = remainingTrial(trial, getBoot());
   if (delay <= 0) throw new Error("trial deadline already elapsed");
   const forwarded = rehearsal ? Object.keys(LIVE).map(key => "T3U_" + key.replace(/[A-Z]/g, c => "_" + c).toUpperCase())
     .concat(["T3U_BOOT_FILE", "T3U_COOKIE_FILE"]) : ["T3_UPGRADE_COOKIE_FILE"];
-  const envArgs = forwarded.filter(key => process.env[key] !== undefined).map(key => "--setenv=" + key + "=" + process.env[key]);
-  const r = sh("systemd-run", ["--user", "--collect", "--unit=" + expiryUnit, "--on-active=" + delay + "ms",
-    "--timer-property=AccuracySec=1us", "--property=Type=oneshot", "--property=TimeoutStartSec=infinity", "--property=UMask=0077", ...envArgs,
-    "--", process.execPath, fileURLToPath(import.meta.url), ...(rehearsal ? ["--rehearsal"] : []), "--expire", trial.id], 60_000);
-  if (r.status !== 0 || !timerActive()) throw new Error("could not arm the independent trial deadline");
-  log("independent trial deadline armed until " + new Date(trial.expiresAt).toISOString());
+  const assignments = forwarded.filter(key => process.env[key] !== undefined).map(key => "Environment=" + unitLiteral(key + "=" + process.env[key]));
+  const command = [process.execPath, fileURLToPath(import.meta.url), ...(rehearsal ? ["--rehearsal"] : []), "--trial-expired", trial.id];
+  const calendar = new Date(trial.expiresAt).toISOString().replace("T", " ").replace("Z", " UTC");
+  durableBytes(expiryFile(expiryService), Buffer.from([
+    "[Unit]", "Description=T3 0.1.18 trial expiry recovery", "[Service]", "Type=oneshot",
+    "TimeoutStartSec=infinity", "UMask=0077", ...assignments, "ExecStart=:" + command.map(unitLiteral).join(" "), "",
+  ].join("\n")));
+  durableBytes(expiryFile(expiryTimer), Buffer.from([
+    "[Unit]", "Description=T3 0.1.18 trial rollback deadline", "[Timer]", "Unit=" + expiryService,
+    "OnCalendar=" + calendar, "Persistent=true", "OnActiveSec=" + delay + "ms", "AccuracySec=1us",
+    "[Install]", "WantedBy=timers.target", "",
+  ].join("\n")));
+  // Store the definitions in the durable journal and have systemd make its normal
+  // persistent enablement links. Only disposable fixtures use runtime links.
+  if (systemctl("link", ...expiryInstallFlags, expiryFile(expiryService)).status !== 0 ||
+      systemctl("enable", "--now", ...expiryInstallFlags, expiryFile(expiryTimer)).status !== 0 ||
+      !ownExpiryUnit(expiryTimer) || !ownExpiryUnit(expiryService) ||
+      !timerEnabled() || !timerActive()) throw new Error("could not install and arm the independent trial deadline");
+  log("persistent trial deadline armed until " + new Date(trial.expiresAt).toISOString());
 }
 function guardStart() {
   // Leave ordinary first-time installs and unrelated 0.1.17 operation alone.
@@ -442,13 +493,16 @@ function guardStart() {
     const pair = ["old", "real"].includes(t.selected) && t.bin === C.oldTarget ? "old" :
       t.selected === "new" && t.bin === newTarget ? "new" : "mixed";
     const trial = pair === "new" ? readTrial(trialPath) : null;
-    const fenced = !!entry(commitPath);
-    const fence = fenced ? (trial ? readCommit(commitPath, trial) : { stage: "restoring" }) : null;
-    const issue = startupIssue({ pair, phase: saved.phase, trial, fence, boot: getBoot(), timerActive: !fenced && pair === "new" && timerActive() });
+    const fenced = hasForwardBoundary(saved);
+    const fence = fenced ? (trial && entry(commitPath) ? readCommit(commitPath, trial) : { stage: "restoring" }) : null;
+    const issue = startupIssue({ pair, phase: saved.phase, trial, fence, boot: getBoot(), timerActive: !fenced && pair === "new" && timerActive() && timerEnabled() });
     if (issue) throw new Error(issue);
+    if (pair === "new" && !fenced) verifyPrivateProviderAuth(userdata);
+    if (pair === "new" && !checkAuthorization(userdata, { reference: t.old }))
+      throw new Error("candidate environment identity/signing key changed");
     return 0;
   } catch (error) {
-    log("T3 startup refused: " + error.message + ". Continue: " + (entry(commitPath) ? commitCommand : recoveryCommand));
+    log("T3 startup refused: " + error.message + ". Continue: " + (hasForwardBoundary() ? commitCommand : recoveryCommand));
     return 1;
   }
 }
@@ -468,7 +522,7 @@ function note(text) {
   catch (error) { log("desktop recovery note failed: " + error.message); }
 }
 async function startOld() {
-  if (entry(commitPath)) throw new Error("forward-only commit started; the original credentials may be stale");
+  if (hasForwardBoundary()) throw new Error("forward-only commit started; the original credentials may be stale");
   verifyUnitBinding();
   assertPair("old");
   if (rehearsal && process.env.T3U_FAIL_OLD_START === "1") throw new Error("injected rehearsal fault: 0.1.17 start");
@@ -483,7 +537,7 @@ async function startOld() {
 // Recovery trusts topology, not journal contents. When interrupting recovery, the
 // installed signal handler only records the signal; this one flow completes or alerts.
 async function restoreOld(why) {
-  if (entry(commitPath)) {
+  if (hasForwardBoundary()) {
     log("recovery refused: forward-only commit has begun; the originals' credentials may be stale. Continue: " + commitCommand);
     return 2;
   }
@@ -535,6 +589,14 @@ async function restoreOld(why) {
 }
 
 async function rearmPlannedTimer(code) {
+  try {
+    const n = timerStatus(systemctl, plannedTimer), u = timerStatus(systemctl, upgradeTimer);
+    if (n.enabled === "enabled" && n.active === "active" && n.next !== null && n.next > Date.now() &&
+        u.enabled === "disabled" && u.active === "inactive" && u.next === null) {
+      log("restart timers already restored; no timer operation needed");
+      return code;
+    }
+  } catch { /* make and verify the safe state below */ }
   try {
     const normal = systemctl("enable", "--now", plannedTimer);
     const n = timerStatus(systemctl, plannedTimer);
@@ -651,7 +713,7 @@ async function afterTrial(before, after, trial) {
 
 async function expire() {
   // A timer callback that raced a commit or a completed recovery is a no-op.
-  if (entry(commitPath)) { log("trial expiry: forward-only commit already won; no rollback"); return 0; }
+  if (hasForwardBoundary()) { log("trial expiry: forward-only commit already won; no rollback"); return 0; }
   const saved = readTrial(trialPath);
   if (saved.id !== modes[1] || !["trial-starting", "trial", "rollback", "rollback-starting"].includes(readPhase().phase)) {
     log("trial expiry: no matching active trial"); return 0;
@@ -659,11 +721,14 @@ async function expire() {
   const delay = remainingTrial(saved, getBoot());
   if (delay > 0) await sleep(delay);
   log("trial deadline elapsed without COMMIT");
-  return restoreOld("trial expiry");
+  const code = await restoreOld("trial expiry");
+  if (code === 0) await tell("T3 0.1.18 trial expired without VP COMMIT. Automatic rollback restored 0.1.17 on its original userdata.");
+  return code;
 }
 
 async function commit() {
-  if (readPhase().phase === "rolled-back" && !entry(commitPath)) {
+  const savedPhase = phaseOrNull();
+  if (savedPhase?.phase === "rolled-back" && !hasForwardBoundary(savedPhase)) {
     log("COMMIT refused: the original 0.1.17 has already been recovered");
     return 2;
   }
@@ -671,8 +736,22 @@ async function commit() {
   verifyUnitBinding();
   const trial = readTrial(trialPath);
   let fence = entry(commitPath) ? readCommit(commitPath, trial) : null;
-  if (fence?.stage === "ready" && readPhase().phase === "committed") {
+  if (!fence && hasForwardBoundary(savedPhase)) {
+    // One lost record never authorizes starting the original with stale trust.
+    // Rebuild only from the matching receipt in a known forward-only phase.
+    if (!forwardPhase(savedPhase)) throw new Error("forward-only state lacks a verified COMMIT receipt; do not restore 0.1.17");
+    fence = validateCommit(savedPhase.fence, trial);
+    if ((savedPhase.phase === "commit-restoring") !== (fence.stage === "restoring"))
+      throw new Error("forward-only markers disagree; do not restore 0.1.17");
+    durableJson(commitPath, fence);
+  }
+  if (fence?.stage === "restoring" && ["commit-ready", "committed"].includes(savedPhase?.phase))
+    throw new Error("forward-only markers disagree; do not restore 0.1.17");
+  const committedNote = () => note("T3 0.1.18 COMMITTED. Forward only. Read-only originals retained at " + t.old +
+    " for at least seven days (through " + new Date(fence.retainUntil).toISOString() + ").");
+  if (fence?.stage === "ready" && savedPhase?.phase === "committed") {
     cancelExpiry();
+    committedNote();
     log("already committed; no settings, credentials or processes changed");
     return 0;
   }
@@ -683,36 +762,72 @@ async function commit() {
     const min = rehearsal ? Number(process.env.T3U_TRIAL_MIN_MS ?? 0) : 15 * MIN;
     if (monotonicMs() - saved.healthyAt < min) throw new Error("wait for at least 15 minutes of healthy trial observation");
     firstCommit(trial, getBoot()); // fail before stopping if the expiry window has closed
+    protectionPlan(t.old);
     verifyConnectHold(t.old, t.candidate, trial.snapshot, true);
-    if (!checkAuthorization(userdata, { reference: t.old, serving: true, connect: "held" }))
-      throw new Error("trial failed its authorization/Connect hold check before COMMIT");
     formerMainPid = Number(show("MainPID")) || 0;
-    if (!(stopped() || await stopUnit(C.stopMs))) throw new Error("could not prove trial stopped for COMMIT");
-    // Commit and expiry serialize on the flock. Do not lift either hold unless
-    // this forward-only fence was published and verified before the deadline.
-    fence = firstCommit(trial, getBoot());
-    durableJson(commitPath, fence);
-    log("COMMIT accepted; ordinary rollback is disabled");
+    const alreadyStopped = stopped();
+    if (alreadyStopped || ["inactive", "failed", "deactivating"].includes(show("ActiveState"))) {
+      // A stopped or stopping trial has no HTTP endpoint. Only resume a previously authorized
+      // stop, not an unrelated outage. An intent never blocks rollback.
+      readCommit(commitIntentPath, trial);
+    } else {
+      if (!checkAuthorization(userdata, { reference: t.old, serving: true, connect: "held" }))
+        throw new Error("trial failed its authorization/Connect hold check before COMMIT");
+      durableJson(commitIntentPath, firstCommit(trial, getBoot()));
+    }
+    try {
+      if (!(alreadyStopped || await stopUnit(C.stopMs))) throw new Error("could not prove trial stopped for COMMIT");
+      await pauseAt("commit-stopped");
+      protectionPlan(t.old);
+      verifyConnectHold(t.old, t.candidate, trial.snapshot, true);
+      if (!checkAuthorization(userdata, { reference: t.old })) throw new Error("candidate identity changed during COMMIT shutdown");
+      // Complete and verify all slow writes before deciding the winner. The last
+      // clock sample under the common flock decides immediately before the rename.
+      // Until that point a crash leaves only intent, so expiry can still roll back.
+      const staged = { ...firstCommit(trial, getBoot()), continue: commitCommand };
+      durableJson(commitIntentPath, staged);
+      await pauseAt("commit-intent-durable");
+      const sampled = rehearsal && process.env.T3U_COMMIT_CLOCK_FILE ? Number(readFileSync(process.env.T3U_COMMIT_CLOCK_FILE, "utf8")) : monotonicMs();
+      if (!Number.isSafeInteger(sampled)) throw new Error("invalid COMMIT clock sample");
+      firstCommit(trial, getBoot(), sampled);
+      renameSync(commitIntentPath, commitPath);
+      syncPath(journalDir);
+      fence = readCommit(commitPath, trial);
+    } catch (error) {
+      if (entry(commitPath)) throw error;
+      log("COMMIT refused before the forward-only fence: " + error.message);
+      const code = await restoreOld("COMMIT before fence");
+      return code === 0 ? 8 : code;
+    }
+    note("T3 0.1.18 COMMIT is forward-only; it includes a short second restart. Continue: " + commitCommand);
+    log("COMMIT accepted; ordinary rollback is disabled. Performing a short second 0.1.18 restart.");
+    await pauseAt("commit-fenced");
   }
   if (fence.stage === "restoring") {
     formerMainPid = Number(show("MainPID")) || 0;
     if (!(stopped() || await stopUnit(C.stopMs))) throw new Error("could not prove trial stopped before restoring its Connect files");
-    phase("commit-restoring");
+    phase("commit-restoring", { fence, continue: commitCommand });
+    await pauseAt("commit-restoring");
     connectRelease(t.old, t.candidate, trial.snapshot);
     log("Connect files and settings restored byte-exact before restart");
     await pauseAt("commit-files-restored");
     protectOriginal(t.old);
-    phase("commit-ready");
+    await pauseAt("commit-original-protected");
     fence = { ...fence, stage: "ready" };
     durableJson(commitPath, fence);
   }
   assertPair("new");
   verifyUnitBinding();
+  if (!checkAuthorization(userdata, { reference: t.old })) throw new Error("candidate identity changed before forward continuation");
+  phase("commit-ready", { fence, continue: commitCommand });
+  await pauseAt("commit-ready");
   const deadline = Date.now() + C.upMs;
   if (!["active", "activating"].includes(show("ActiveState"))) {
     if (!(await confirmStopped(Math.min(deadline, Date.now() + C.stopMs)))) throw new Error("could not prove the committed T3 unit stopped");
+    if (!checkAuthorization(userdata, { reference: t.old, timeout: left(deadline) })) throw new Error("candidate identity changed before forward restart");
     if (systemctl("start", C.unit).status !== 0) throw new Error("committed 0.1.18 restart failed");
   }
+  await pauseAt("commit-started");
   if (!(await waitVersion(C.expect, deadline)).ok) throw new Error("committed 0.1.18 is not answering");
   verifyUnitBinding();
   let authorized = false;
@@ -724,10 +839,11 @@ async function commit() {
   if (JSON.stringify(holdSnapshot(userdata).settings) !== JSON.stringify(trial.snapshot.settings))
     throw new Error("0.1.18 rewrote settings after the byte-exact restore; verify the version migration before handback");
   log("COMMIT settings still byte-identical after the 0.1.18 restart");
-  phase("committed");
+  await pauseAt("commit-verified");
+  phase("committed", { fence });
+  await pauseAt("commit-recorded");
   cancelExpiry();
-  note("T3 0.1.18 COMMITTED. Forward only. Read-only originals retained at " + t.old +
-    " for at least seven days (through " + new Date(fence.retainUntil).toISOString() + ").");
+  committedNote();
   log("COMMIT verified on 0.1.18; originals remain read-only");
   if (cancelled) return 0;
   if (entry(join(t.old, mainDb + "-wal"))?.size > 0) { log("quick_check skipped: original WAL preserved and nonempty"); return 0; }
@@ -739,9 +855,9 @@ async function commit() {
   return 0;
 }
 
-let rearmNeeded = ["--recover", "--rearm", "--expire", "--commit"].includes(mode);
+let rearmNeeded = ["--recover", "--rearm", "--trial-expired", "--commit"].includes(mode);
 async function run() {
-  let mayHaveStopped = false, healthyTrial = false;
+  let prepared = false, mayHaveStopped = false, healthyTrial = false;
   try {
     const pre = await preflight();
     if (!pre.ok) {
@@ -767,6 +883,7 @@ async function run() {
     await forwardStep("inventory-checked");
     ensureJournal();
     phase("prepared");
+    prepared = true;
     note("T3 upgrade started. To recover the original 0.1.17, run:\n" + recoveryCommand);
     await forwardStep("journaled");
     if (!rehearsal) {
@@ -788,6 +905,8 @@ async function run() {
     await forwardStep("stopped");
 
     let t = assertPair("old");
+    protectionPlan(t.original);
+    verifyPrivateProviderAuth(t.original);
     const snapshot = holdSnapshot(t.original); // post-shutdown credentials, not pre-shutdown token bytes
     const planned = copyPlan(t.original, { exclude: hideConnect });
     const fs = statfsSync(C.home);
@@ -881,7 +1000,14 @@ async function run() {
   } catch (error) {
     if (healthyTrial) { log("post-trial notification interrupted/failed: " + error.message); return 0; }
     const why = cancelled ? "after " + cancelled : error.message;
-    if (!mayHaveStopped) { log("upgrade aborted before stop: " + why); return 8; }
+    if (!mayHaveStopped) {
+      if (prepared) {
+        phase("aborted");
+        note("T3 upgrade aborted before stop. 0.1.17 remains on its original userdata.");
+      }
+      log("upgrade aborted before stop: " + why);
+      return 8;
+    }
     log("ROLLBACK: " + why);
     const code = await restoreOld("rollback (" + why + ")");
     if (code === 0) { await tell("T3 upgrade NOT done: " + why + ". 0.1.17 restarted on the originals."); return 8; }
@@ -903,7 +1029,7 @@ async function main() {
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => {
     if (cancelled) return;
     cancelled = signal;
-    log("received " + signal + (["--recover", "--expire"].includes(mode) ? "; finishing recovery or alerting with " + recoveryCommand :
+    log("received " + signal + (["--recover", "--trial-expired"].includes(mode) ? "; finishing recovery or alerting with " + recoveryCommand :
       mode === "--commit" ? "; finishing commit or alerting with " + commitCommand : "; cancelling forward work only"));
     forwardAbort.abort();
   });
@@ -914,11 +1040,11 @@ async function main() {
       log("RECOVER: " + recoveryCommand);
       code = await restoreOld("manual recovery");
       if (code === 2) rearmNeeded = false;
-    } else if (mode === "--expire") code = await expire();
+    } else if (mode === "--trial-expired") code = await expire();
     else if (mode === "--commit") code = await commit();
     else code = await run();
   } catch (error) {
-    await alert("T3 upgrade failure: " + error.message + ". Continue: " + (entry(commitPath) ? commitCommand : recoveryCommand));
+    await alert("T3 upgrade failure: " + error.message + ". Continue: " + (hasForwardBoundary() ? commitCommand : recoveryCommand));
   } finally {
     if (rearmNeeded && !rehearsal) code = await rearmPlannedTimer(code);
     releaseLock();

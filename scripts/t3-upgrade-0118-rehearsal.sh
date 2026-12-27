@@ -25,6 +25,8 @@ cleanup() {
     if [ -n "$holder" ]; then kill -KILL "$holder" 2>/dev/null; wait "$holder" 2>/dev/null; fi
     if [ -n "$linked" ]; then
         systemctl --user stop "$EXPIRY.timer" "$EXPIRY.service" 2>/dev/null
+        systemctl --user clean --what=state "$EXPIRY.timer" 2>/dev/null
+        systemctl --user disable --runtime "$EXPIRY.timer" "$EXPIRY.service" 2>/dev/null
         systemctl --user stop "$UNIT"
         systemctl --user disable --runtime "$UNIT"
     fi
@@ -98,8 +100,14 @@ prepare() {
     start_old
 }
 finish() {
+    flock -w 45 "$R/backups/.t3-upgrade-0118.lock" true || die 'case still owns the upgrade lock'
     stop_unit
-    if systemctl --user is-active --quiet "$EXPIRY.timer"; then die 'trial timer still armed after case'; fi
+    # rolled-back is durable just before cancellation; wait for that cleanup.
+    for _ in $(seq 1 120); do
+        if ! systemctl --user is-active --quiet "$EXPIRY.timer" && ! systemctl --user is-enabled --quiet "$EXPIRY.timer"; then break; fi
+        sleep .25
+    done
+    if systemctl --user is-active --quiet "$EXPIRY.timer" || systemctl --user is-enabled --quiet "$EXPIRY.timer"; then die 'trial timer still armed after case'; fi
     mv "$R/home" "$D/home"; mv "$R/bin" "$D/bin"; mv "$R/backups" "$D/journal"
     mkdir "$R/backups" || die 'reset scratch lock root'
 }
@@ -181,7 +189,7 @@ pass 'effective T3 unit base/ExecStart and logical userdata path unchanged'
 fixture cookie "$R" "$cookie_file" check || die '0.1.18 rejected the original synthetic browser session'
 grep -Fq 'environment identity unchanged=True; signing key unchanged=True' "$L" &&
     grep -Fq 'same browser session accepted=True; protected API HTTP=200' "$L" &&
-    grep -Fq 'T3 Connect linked: NO' "$L" || die 'script authorization/Connect hold not proved'
+    grep -Fq 'T3 Connect linked: NO' "$L" && grep -Fq 'T3 Connect managed tunnel configured: NO' "$L" || die 'script authorization/Connect hold not proved'
 pass '0.1.18 accepted the original cookie/key and Connect stayed unlinked'
 printf 'synthetic-private-profile\n' > "$U/providers/antigravity/session.fixture"
 node --disable-warning=ExperimentalWarning -e 'const d=new (require("node:sqlite").DatabaseSync)(process.argv[1]); d.exec("INSERT INTO rehearsal_marker VALUES (18)"); d.close()' "$U/statev2.sqlite" || die 'candidate marker write'
@@ -233,7 +241,11 @@ for sig in KILL TERM; do
                 trial)
                     wait_child; [ "$rc" = 0 ] || die 'signal after trial became healthy changed result'; recover_stopped;;
                 journaled)
-                    wait_child; [ "$rc" = 8 ] || die 'expected pre-stop cancellation'; assert_old; again;;
+                    before=$(pid)
+                    wait_child
+                    [ "$rc" = 8 ] && [ "$(jq -r .phase "$R/backups/userdata-0118/phase.json")" = aborted ] || die 'pre-stop cancellation did not leave a terminal aborted journal'
+                    upgrade --guard-start > "$D/guard.log" 2>&1 && [ "$(pid)" = "$before" ] || die 'pre-stop cancellation left a blocking guard or disturbed old T3'
+                    assert_old; again;;
                 *)
                     if [ -n "$fault" ] && [ "$at" != rollback-binary-selected ]; then release "$at"; fi
                     [ "$already_checked" = 1 ] || check_before_start "$L"
@@ -325,12 +337,15 @@ upgrade --run > "$L" 2>&1; rc=$?
 [ "$rc" = 8 ] && grep -q 'symlink inside copied userdata' "$L" || die 'nested link was not refused'
 assert_old; finish
 
-# Real transient timers on the throwaway manager, never the live timers. Scale only
+# Real timers on the throwaway unit, with runtime-only install links. Scale only
 # the rehearsal's durations; production uses exactly 45 minutes. Unit tests also
 # check the literal minute-44/minute-45 policy using a synthetic clock.
 wait_phase() {
     for _ in $(seq 1 700); do
-        [ "$(jq -r '.phase // empty' "$R/backups/userdata-0118/phase.json" 2>/dev/null)" != "$1" ] || return 0
+        if [ "$(jq -r '.phase // empty' "$R/backups/userdata-0118/phase.json" 2>/dev/null)" = "$1" ]; then
+            flock -w 45 "$R/backups/.t3-upgrade-0118.lock" true || die 'expiry did not release the lock after publishing its terminal phase'
+            return 0
+        fi
         sleep .25
     done
     die "timed out waiting for phase $1"
@@ -339,6 +354,8 @@ start_trial() {
     fault=''; T3U_TRIAL_MS=$1 spawn_run stopped,trial
     seed_stopped; release stopped; pause trial "$L"
     systemctl --user is-active --quiet "$EXPIRY.timer" || die 'deadline missing during a live trial'
+    [ "$(systemctl --user is-enabled "$EXPIRY.timer")" = enabled-runtime ] || die 'deadline not installed (runtime-only in rehearsal)'
+    [ "$(systemctl --user show "$EXPIRY.timer" -p Persistent --value)" = yes ] || die 'calendar deadline is not persistent'
 }
 let_trial_run() { release trial; wait_child; [ "$rc" = 0 ] || die 'trial unhealthy'; }
 assert_forward_only() {
@@ -355,14 +372,16 @@ assert_committed() {
 }
 
 prepare trial-no-commit
-start_trial 45000; let_trial_run
+start_trial 90000; let_trial_run
 wait_phase rolled-back
 assert_old; again
-pass 'real dead-man timer rolled back a healthy trial without COMMIT'
+upgrade --commit > "$D/commit-refused.log" 2>&1; rc=$?
+[ "$rc" = 2 ] && grep -q 'already been recovered' "$D/commit-refused.log" && [ ! -e "$R/backups/userdata-0118/commit.json" ] || die 'COMMIT not refused after expiry won'
+pass 'real deadline rolled back without COMMIT; later COMMIT was refused'
 trial_cases=$((trial_cases + 1)); finish
 
 prepare trial-killed-run
-start_trial 45000
+start_trial 90000
 kill -KILL "$child" && wait_child; [ "$rc" = 137 ] || die 'main trial process was not killed'
 check_original
 wait_phase rolled-back
@@ -370,19 +389,47 @@ assert_old; again
 pass 'real independent timer restored 0.1.17 after SIGKILL of the trial process'
 trial_cases=$((trial_cases + 1)); finish
 
+prepare trial-early-reboot
+start_trial 90000; let_trial_run
+stop_unit
+systemctl --user stop "$EXPIRY.timer" || die 'simulate early user manager restart'
+reset_boot
+systemctl --user start "$EXPIRY.timer" && systemctl --user start "$UNIT" || die 'simulated early boot start'
+[ "$(pid)" = 0 ] && [ "$(jq -r .phase "$R/backups/userdata-0118/phase.json")" = trial ] || die 'early boot must wait for the absolute deadline'
+wait_phase rolled-back
+assert_old; again
+pass 'simulated early boot refused the trial until its calendar deadline restored 0.1.17 automatically'
+trial_cases=$((trial_cases + 1)); finish
+
 prepare trial-reboot
 start_trial 120000; let_trial_run
 stop_unit
-systemctl --user stop "$EXPIRY.timer" || die 'simulate loss of transient timer on reboot'
+systemctl --user stop "$EXPIRY.timer" || die 'simulate timer stopped with the user manager'
 reset_boot
 systemctl --user start "$UNIT"
 [ "$(pid)" = 0 ] || die 'boot guard started an expired trial after boot change'
-check_original; recover_stopped
-pass 'simulated reboot denied candidate startup; one --recover restored the original'
+check_original
+# Keep the installed definitions and timer stamp, but discard all active jobs.
+# Re-start the enabled unit as timers.target would after a late boot. Catch-up
+# must occur well before a fresh two-minute OnActiveSec could run; no manual recover.
+expires=$(jq -er .expiresAt "$R/backups/userdata-0118/trial.json") || die 'missing absolute deadline'
+python3 -c 'import sys,time;time.sleep(max(0, int(sys.argv[1])/1000-time.time()+1))' "$expires"
+[ "$(systemctl --user is-enabled "$EXPIRY.timer")" = enabled-runtime ] || die 'simulated shutdown lost installed timer'
+started=$(date +%s)
+systemctl --user start "$EXPIRY.timer" || die 'simulated boot could not load installed timer'
+for _ in $(seq 1 80); do
+    state=$(systemctl --user show "$EXPIRY.service" -p ActiveState --value)
+    [ "$state" != activating ] && [ "$(jq -r .phase "$R/backups/userdata-0118/phase.json")" = trial ] || break
+    sleep .25
+ done
+[ "$(( $(date +%s) - started ))" -lt 25 ] && { [ "$state" = activating ] || [ "$(jq -r .phase "$R/backups/userdata-0118/phase.json")" != trial ]; } || die 'missed calendar elapse did not catch up after simulated reboot'
+wait_phase rolled-back
+assert_old; again
+pass 'simulated late boot blocked 0.1.18; installed calendar timer caught up and automatically restored 0.1.17'
 trial_cases=$((trial_cases + 1)); finish
 
 prepare trial-commit-race
-start_trial 60000; let_trial_run
+start_trial 120000; let_trial_run
 M=$D/commit.log
 T3U_HANG=commit-files-restored T3U_RELEASE_DIR=$G nice -n 10 node "$here/t3-upgrade-0118.mjs" --rehearsal --commit > "$M" 2>&1 &
 child=$!
@@ -399,20 +446,86 @@ assert_committed
 pass 'real deadline service contended with COMMIT; only COMMIT won'
 trial_cases=$((trial_cases + 1)); finish
 
-prepare trial-killed-commit
-start_trial 120000; let_trial_run
-M=$D/commit.log
-T3U_HANG=commit-files-restored T3U_RELEASE_DIR=$G nice -n 10 node "$here/t3-upgrade-0118.mjs" --rehearsal --commit > "$M" 2>&1 &
+prepare trial-late-intent
+start_trial 300000; let_trial_run
+M=$D/commit.log; clock=$D/clock
+T3U_COMMIT_CLOCK_FILE=$clock T3U_HANG=commit-intent-durable T3U_RELEASE_DIR=$G upgrade --commit > "$M" 2>&1 &
 child=$!
-pause commit-files-restored "$M"
-kill -KILL "$child" && wait_child; [ "$rc" = 137 ] || die 'could not kill COMMIT before restart'
-assert_forward_only
-systemctl --user start "$UNIT"
-[ "$(pid)" = 0 ] || die 'startup guard allowed incomplete COMMIT'
-upgrade --commit > "$D/commit-resume.log" 2>&1 || die 'could not resume interrupted COMMIT'
-assert_committed
-pass 'SIGKILL after Connect restoration required exactly one forward continuation: --commit'
+pause commit-intent-durable "$M"
+jq -er .deadline "$R/backups/userdata-0118/trial.json" > "$clock" || die 'fake deadline clock setup'
+release commit-intent-durable
+wait_child
+[ "$rc" = 8 ] && grep -q 'COMMIT refused before the forward-only fence: trial expired' "$M" && [ ! -e "$R/backups/userdata-0118/commit.json" ] || die 'clock crossed deadline during durable intent, but COMMIT was not refused'
+assert_old; again
+pass 'expiry won when the fake clock crossed the deadline during the durable intention write'
 trial_cases=$((trial_cases + 1)); finish
+
+prepare trial-shutdown-identity-drift
+start_trial 300000; let_trial_run
+M=$D/commit.log
+T3U_HANG=commit-stopped T3U_RELEASE_DIR=$G nice -n 10 node "$here/t3-upgrade-0118.mjs" --rehearsal --commit > "$M" 2>&1 &
+child=$!
+pause commit-stopped "$M"
+printf 'synthetic changed signer\n' > "$NEW/secrets/server-signing-key.bin"
+release commit-stopped
+wait_child
+[ "$rc" = 8 ] && grep -q 'identity changed during COMMIT shutdown' "$M" && [ ! -e "$R/backups/userdata-0118/commit.json" ] || die 'COMMIT crossed the fence after shutdown identity drift'
+assert_old; again
+pass 'post-stop identity drift cleanly rolled back without a forward-only fence'
+trial_cases=$((trial_cases + 1)); finish
+
+prepare hardlink-in-omitted-logs
+mkdir -p "$U/logs"
+printf 'synthetic omitted log\n' > "$U/logs/linked.fixture"
+ln "$U/logs/linked.fixture" "$D/external.log" || die 'hardlink fixture'
+before=$(pid)
+upgrade --run > "$L" 2>&1; rc=$?
+[ "$rc" = 8 ] && grep -q 'hard link outside userdata' "$L" && [ "$(pid)" = "$before" ] && [ ! -e "$OLD" ] || die 'hard-link retention check did not refuse before stop'
+assert_old
+pass 'preflight refuses an external hard link even in an omitted log, without stopping 0.1.17'
+trial_cases=$((trial_cases + 1)); finish
+
+prepare managed-oauth-file
+printf 'synthetic OAuth binding\n' > "$U/secrets/provider-auth-synthetic.bin"
+before=$(pid)
+upgrade --run > "$L" 2>&1; rc=$?
+[ "$rc" = 8 ] && grep -q 'OAuth credentials are present' "$L" && [ "$(pid)" = "$before" ] && [ ! -e "$OLD" ] || die 'OAuth inventory refusal did not precede stop'
+assert_old
+pass 'preflight refuses a copied OAuth credential without opening it or stopping 0.1.17'
+trial_cases=$((trial_cases + 1)); finish
+
+for at in commit-stopped commit-intent-durable commit-fenced commit-restoring commit-files-restored commit-original-protected commit-ready commit-started commit-verified commit-recorded; do
+    prepare "trial-killed-$at"
+    start_trial 300000; let_trial_run
+    M=$D/commit.log
+    T3U_HANG=$at T3U_RELEASE_DIR=$G nice -n 10 node "$here/t3-upgrade-0118.mjs" --rehearsal --commit > "$M" 2>&1 &
+    child=$!
+    pause "$at" "$M"
+    kill -KILL "$child" && wait_child; [ "$rc" = 137 ] || die "could not kill COMMIT at $at"
+    case "$at" in
+        commit-fenced) mv "$R/backups/userdata-0118/phase.json" "$D/lost-phase.fixture" || die 'remove the auxiliary phase in fixture';;
+        commit-recorded) mv "$R/backups/userdata-0118/commit.json" "$D/lost-fence.fixture" || die 'remove the forward-only fence in fixture';;
+    esac
+    case "$at" in
+        commit-stopped|commit-intent-durable) [ ! -e "$R/backups/userdata-0118/commit.json" ] || die 'forward-only fence was published too early';;
+        commit-fenced|commit-restoring|commit-files-restored|commit-original-protected)
+            assert_forward_only
+            systemctl --user start "$UNIT"
+            [ "$(pid)" = 0 ] || die 'startup guard allowed incomplete COMMIT';;
+        *) assert_forward_only;;
+    esac
+    before=$(pid)
+    upgrade --commit > "$D/commit-resume.log" 2>&1 || die "could not resume interrupted COMMIT at $at"
+    assert_committed
+    case "$at" in
+        commit-fenced) pass 'lost auxiliary phase recovered from intact forward-only fence';;
+        commit-recorded)
+            [ "$before" = "$(pid)" ] && [ -f "$R/backups/userdata-0118/commit.json" ] || die 'lost COMMIT marker was not repaired without restarting the serving candidate'
+            pass 'lost fence repaired from recorded receipt without restarting the serving candidate';;
+    esac
+    pass "SIGKILL at $at required exactly one continuation: --commit"
+    trial_cases=$((trial_cases + 1)); finish
+ done
 
 # Original stop-proof invariants: a readable holder outside and an unreadable one
 # inside must prevent the only original-directory rename. The documented unreadable
