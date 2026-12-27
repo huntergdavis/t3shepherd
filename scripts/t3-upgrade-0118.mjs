@@ -801,7 +801,7 @@ async function run() {
       await tell(["T3 upgraded " + before.version + " -> " + up.version + " (#594). Rollback: no.", "Checks: " + checks.join("; ") + ".",
         "Originals kept in " + dir + "; working copy " + (bytes / 1e9).toFixed(1) + " GB in " + (manifest.copy.ms / MIN).toFixed(1) + " min. Total " + ((Date.now() - t0) / MIN).toFixed(1) + " min.",
         "Helpers (warning only): " + helpers + ".", "Cut off: " + (busy.map(t => t.threadId).join(" ") || "none") + "."].join("\n"));
-      // quick_check of the ORIGINAL database (its WAL was emptied before the swap).
+      // The original WAL was preserved; skip quick_check if it is nonempty.
       const wal = lstatSync(join(originals, "statev2.sqlite-wal"), { throwIfNoEntry: false });
       if (wal && wal.size > 0) { log("quick_check skipped: the original WAL is not empty"); manifest.quickCheck = "skipped: original WAL not empty"; save(); await pauseAt("quick-checked"); return 0; }
       const qc = sh("nice", ["-n", "19", "ionice", "-c", "3", process.execPath, join(here, "t3-backup-quickcheck.mjs"), join(originals, "statev2.sqlite")], 90 * MIN);

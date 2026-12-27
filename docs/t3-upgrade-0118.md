@@ -1,12 +1,12 @@
-# One-time T3 0.1.18 upgrade, 2026-12-26 23:00 PST (#594)
+# One-time T3 0.1.18 upgrade, 2026-12-27 23:00 PST (#594)
 
 `scripts/t3-upgrade-0118.mjs` is one node file with every live path as a constant. It runs outside T3
 from `packaging/t3shepherd-upgrade-0118.service` (oneshot, `TimeoutStartSec=infinity`), which
-`packaging/t3shepherd-upgrade-0118.timer` fires once at 2026-12-26 23:00 America/Los_Angeles.
+`packaging/t3shepherd-upgrade-0118.timer` fires once at 2026-12-27 23:00 America/Los_Angeles.
 
 The rules: **nothing is deleted**, and **0.1.17 is started only on verified original files**. If recovery cannot prove their identity, it refuses rather than starting on uncertain data.
 
-**The December 26 window was a NO-GO.** The dates and installation steps below describe that plan; this draft and its rehearsal do not authorize a new window.
+**The December 26 window was a NO-GO.** The approved replacement window is December 27 at 23:00 PST; arming still requires the VP's separate written GO.
 
 ## Design: swap, not restore
 
@@ -100,7 +100,7 @@ With `T3_UPGRADE_UP_MINUTES=30` the total is 105 min. After a success, the non-f
 
 Exit codes: 0 upgraded; 10 upgraded but the quick_check of the original database failed (no rollback, loud message); 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable, or rollback failed; 2 refused, locked or bad usage.
 
-## Install (VP)
+## Install (VP) — December 27, 2026 (PST)
 
 Before 22:15, any time:
 
@@ -124,7 +124,7 @@ systemctl --user list-timers --all | grep -E "planned-t3-restart|upgrade-0118"  
 journalctl --user -fu t3shepherd-upgrade-0118.service               # watch
 ```
 
-Undo (abort before 23:00). This re-arms tonight's normal restart:
+Undo (abort before 23:00 PST on December 27, 2026). This re-arms that night's normal restart:
 
 ```sh
 systemctl --user disable --now t3shepherd-upgrade-0118.timer && systemctl --user enable --now t3shepherd-planned-t3-restart.timer
