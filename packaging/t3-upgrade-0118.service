@@ -5,8 +5,8 @@ After=t3shepard-t3.service
 [Service]
 Type=oneshot
 WorkingDirectory=%h/workspace/t3shepard-current
-# One run at a time; every step has its own limit inside the script (worst case about 95 minutes).
-ExecStart=/usr/bin/flock -n %t/t3-upgrade-0118.lock /usr/bin/node scripts/t3-upgrade-0118.mjs --run
+# The script takes its own flock (shared with rehearsals); every step has its own limit (worst case <= 90 min).
+ExecStart=/usr/bin/node scripts/t3-upgrade-0118.mjs --run
 TimeoutStartSec=infinity
 UMask=0077
 NoNewPrivileges=yes

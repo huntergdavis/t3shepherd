@@ -1,17 +1,21 @@
 #!/bin/sh
 # Rehearsal of scripts/t3-upgrade-0118.mjs (#594) against a THROWAWAY user unit: the real 0.1.17 and
-# 0.1.18 binaries, an empty base directory on port 3796, no live unit, link, home or port. Runs three
-# cases and prints the end state of each: (a) success, (b) a failing health check (expected version
-# 0.1.99) that must roll back, (c) a failing backup (an unreadable file in secrets) that must start
-# 0.1.17 again. The Pi smoke is not rehearsed (no provider in an empty T3). Nothing is deleted;
-# the rehearsal directory is left for inspection.
-#   sh scripts/t3-upgrade-0118-rehearsal.sh
+# 0.1.18 binaries, an empty base directory on port 3796, no live unit, link, home, desktop or port.
+# Cases, each with asserted exit code and end state:
+#   (a) success                      exit 0, link 0.1.18, 0.1.18 answering, originals in the backup
+#   (r) manifest recovery line       0.1.17 answering on the originals
+#   (b) failing health check         exit 8, link 0.1.17, 0.1.17 answering, originals back, working set *.failed-0118
+#   (c) failing working copy         exit 8, link 0.1.17, 0.1.17 answering, originals back
+#   (d) unprovable stop (holder)     exit 8, nothing renamed, no new backup folder
+# The Pi turn is not rehearsed (no provider in an empty T3). Nothing is deleted.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 RT=$HOME/.local/share/t3shepard/runtime
 R=$HOME/.local/share/t3shepard/rehearsal-0118-$(date -u +%Y%m%dT%H%M%SZ)
 UNIT=t3-rehearsal-0118.service
 PORT=3796
+URL=http://127.0.0.1:$PORT/.well-known/t3/environment
+if systemctl --user is-active --quiet $UNIT; then echo "$UNIT is already running (another rehearsal?); stop it first"; exit 1; fi
 mkdir -p "$R/home" "$R/bin" "$R/backups" "$R/desktop" ~/.config/systemd/user
 ln -sfn "$RT/t3-0.1.17-linux-x64/t3" "$R/bin/t3"
 cat > ~/.config/systemd/user/$UNIT <<UNIT
@@ -24,32 +28,56 @@ Nice=10
 UNIT
 systemctl --user daemon-reload
 systemctl --user start $UNIT
-for i in $(seq 1 60); do curl -sf http://127.0.0.1:$PORT/.well-known/t3/environment >/dev/null && break; sleep 2; done
+version() { curl -s -m 5 "$URL" | sed -n 's/.*"serverVersion":"\([^"]*\)".*/\1/p'; }
+wait_version() { for i in $(seq 1 90); do [ "$(version)" = "$1" ] && return 0; sleep 2; done; return 1; }
+wait_version 0.1.17 || { echo "throwaway T3 did not start"; exit 1; }
 export T3U_RUNTIME_NEW=$RT/t3-0.1.18-linux-x64 T3U_OLD_TARGET=$RT/t3-0.1.17-linux-x64/t3 T3U_LINK=$R/bin/t3 T3U_HOME=$R/home \
-  T3U_UNIT=$UNIT T3U_DESCRIPTOR=http://127.0.0.1:$PORT/.well-known/t3/environment T3U_BACKUP_ROOT=$R/backups \
-  T3U_DESKTOP=$R/desktop T3U_PI=0 T3U_MIN_FREE=20000000000
-state() {
-  echo "  exit=$1 link=$(readlink "$R/bin/t3" | sed "s#$RT/##") unit=$(systemctl --user is-active $UNIT)" \
-    "version=$(curl -s http://127.0.0.1:$PORT/.well-known/t3/environment | sed -n 's/.*"serverVersion":"\([^"]*\)".*/\1/p')"
-  echo "  userdata: $(ls "$R/home/userdata" | tr '\n' ' ')"
-  echo "  backups: $(ls "$R/backups" | tr '\n' ' ')"
-}
+  T3U_UNIT=$UNIT T3U_DESCRIPTOR=$URL T3U_BACKUP_ROOT=$R/backups T3U_DESKTOP=$R/desktop T3U_PI=0 T3U_MIN_FREE=20000000000
+
+fails=0
+check() { if eval "$2"; then echo "  PASS $1"; else echo "  FAIL $1"; fails=$((fails + 1)); fi; }
 run_case() {
   echo "== $1"
   nice -n 10 node "$here/t3-upgrade-0118.mjs" --rehearsal --run > "$R/case-$2.log" 2>&1
   code=$?
-  grep -E "ROLLBACK|backup (ok|failed)|checks:|rolled back|starting 0.1.17|VP message" "$R/case-$2.log" | sed 's/^/    /' | cut -c1-240
-  state $code
+  grep -E "ROLLBACK|working copy|checks:|rolled back|NOT proven|putting|VP message|originals renamed" "$R/case-$2.log" | sed 's/^/    /' | cut -c1-220
+  echo "  exit=$code link=$(readlink "$R/bin/t3" | sed "s#$RT/##") version=$(version)"
 }
+backups() { ls "$R/backups" | wc -l; }
+
 run_case "(a) success" a
-# Back to 0.1.17 with the manifest's own restore command (also rehearses the manual restore line).
-latest=$(ls -d "$R"/backups/*/ | tail -1)
-sh -c "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1]+"manifest.json","utf8")).recovery)' "$latest")"
-for i in $(seq 1 60); do curl -s http://127.0.0.1:$PORT/.well-known/t3/environment | grep -q 0.1.17 && break; sleep 2; done
-echo "== restored to 0.1.17 with the manifest's recovery command"; state 0
-T3U_HEALTH_EXPECT=0.1.99 T3U_UP_LIMIT_MS=120000 run_case "(b) failing health check (expects 0.1.99 within 2 min)" b
+check "exit 0" '[ $code = 0 ]'; check "link 0.1.18" 'readlink "$R/bin/t3" | grep -q 0.1.18'; check "0.1.18 answering" '[ "$(version)" = 0.1.18 ]'
+A=$(ls -d "$R"/backups/*/ | tail -1)
+check "originals in the backup folder" '[ -f "$A/userdata/statev2.sqlite" ]'
+check "working db in place" '[ -f "$R/home/userdata/statev2.sqlite" ]'
+
+echo "== (r) the manifest's recovery line"
+sh -c "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1]+"manifest.json","utf8")).recovery)' "$A")"
+check "0.1.17 answering after recovery" 'wait_version 0.1.17'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'
+check "0.1.18 working set kept aside" 'ls "$R/home/userdata" | grep -q "statev2.sqlite.failed-0118"'
+
+n=$(backups)
+T3U_HEALTH_EXPECT=0.1.99 T3U_UP_MS=60000 run_case "(b) failing health check (expects 0.1.99 within 1 min)" b
+check "exit 8" '[ $code = 8 ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'; check "0.1.17 answering" '[ "$(version)" = 0.1.17 ]'
+B=$(ls -d "$R"/backups/*/ | tail -1)
+check "originals moved back (backup folder emptied of the db)" '[ ! -e "$B/userdata/statev2.sqlite" ] && [ $(backups) = $((n + 1)) ]'
+check "rolled back per log" 'grep -q "rolled back after version check" "$R/case-b.log"'
+
 mkdir -p "$R/home/userdata/secrets" && echo x > "$R/home/userdata/secrets/unreadable-fixture" && chmod 000 "$R/home/userdata/secrets/unreadable-fixture"
-run_case "(c) failing backup (unreadable file in secrets)" c
-chmod 600 "$R/home/userdata/secrets/unreadable-fixture"
+run_case "(c) failing working copy (unreadable file in secrets)" c
+chmod 600 "$R/home/userdata/secrets/unreadable-fixture" 2>/dev/null
+check "exit 8" '[ $code = 8 ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'; check "0.1.17 answering" 'wait_version 0.1.17'
+check "originals back (secrets fixture in place)" '[ -e "$R/home/userdata/secrets/unreadable-fixture" ]'
+
+n=$(backups)
+sleep 600 3< "$R/home/userdata/statev2.sqlite" &
+holder=$!
+T3U_STOP_MS=20000 run_case "(d) unprovable stop (another process holds statev2.sqlite)" d
+kill $holder 2>/dev/null
+check "exit 8" '[ $code = 8 ]'; check "no new backup folder" '[ $(backups) = $n ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'
+check "0.1.17 answering" 'wait_version 0.1.17'; check "stop not proven per log" 'grep -q "stop NOT proven" "$R/case-d.log"'
+
 systemctl --user stop $UNIT
-echo "== done; throwaway unit stopped. Logs: $R/case-*.log and $R/backups/*/upgrade.log. Remove later: ~/.config/systemd/user/$UNIT and $R"
+echo "== $( [ $fails = 0 ] && echo ALL PASS || echo "$fails FAILED" ); throwaway unit stopped. Logs: $R/case-*.log, $R/backups/*/upgrade.log"
+echo "   Remove later (rehearsal only): ~/.config/systemd/user/$UNIT and $R"
+[ $fails = 0 ]

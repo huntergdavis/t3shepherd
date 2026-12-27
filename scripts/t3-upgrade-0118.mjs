@@ -1,29 +1,33 @@
 #!/usr/bin/env node
-// One-time T3 0.1.17 -> 0.1.18 upgrade for the planned restart of 2026-12-26 23:00 PST (#594).
-// Runs OUTSIDE T3 from its own user unit (packaging/t3-upgrade-0118.service). Rules: nothing is ever
-// deleted, and on any doubt 0.1.17 is started again.
-//   node scripts/t3-upgrade-0118.mjs --preflight   read only (22:15): binary, checksum, free space, paths
-//   node scripts/t3-upgrade-0118.mjs --run         the upgrade (23:00, from the timer)
-//   ... --rehearsal --run                          throwaway unit/dir from T3U_* env (refuses live paths)
-// Limits: preflight ~1 min, idle wait 30, stop 3, backup copy 15, start/version 15, checks ~7 (Pi 6),
-// rollback stop 3+1, copy back 15, start 5: worst ~95 min, downtime worst ~65 min. The backup's full
-// quick_check runs after T3 is up (nice 19, ionice idle, up to 90 min), outside the downtime.
-// Exit: 0 upgraded; 8 not upgraded, 0.1.17 running; 9 T3 down or rollback failed (desktop note + issue
-// comment); 2 refused or bad usage.
+// One-time T3 0.1.17 -> 0.1.18 upgrade, 2026-12-26 23:00 PST (#594). Runs OUTSIDE T3 from its own
+// user unit. SWAP design: after a proven stop the ORIGINAL state files are RENAMED into a new backup
+// folder (instant, bit-exact, WAL included, never touched again) and a working COPY is made for
+// 0.1.18; a rollback renames the working copy aside and the originals back. Nothing is ever deleted;
+// on any doubt 0.1.17 is started again on the original files.
+//   node scripts/t3-upgrade-0118.mjs --preflight          read only (22:15)
+//   node scripts/t3-upgrade-0118.mjs --run                the upgrade (23:00 timer)
+//   node scripts/t3-upgrade-0118.mjs --rehearsal --run    throwaway unit from T3U_* env; live is refused
+// Exit: 0 upgraded; 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable or
+// rollback failed (notify-send + desktop file + issue comment); 2 refused, locked or bad usage.
+// Worst case <= 90 min: preflight 2, idle wait 30, stop 3, swap + working copy 25, up-check 15
+// (version, threads, MCP, Pi all inside it), rollback 10 (stop 3 + kill 1, renames, start 5).
 import { spawnSync } from "node:child_process";
-import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, closeSync,
-  readdirSync, readlinkSync, realpathSync, renameSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { appendFileSync, closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  readlinkSync, realpathSync, renameSync, statSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { readRunningTurns, resolveVpThread, sendToThread } from "../lib/planned-t3-restart-host.mjs";
 
 const HOME = "/home/hunter";
-const LIVE = {
+const MIN = 60_000;
+const LIVE = Object.freeze({
   runtimeNew: HOME + "/.local/share/t3shepard/runtime/t3-0.1.18-linux-x64",
   sums: HOME + "/.local/share/t3shepard/runtime/t3-0.1.18.SHA256SUMS",
   tarball: HOME + "/.local/share/t3shepard/runtime/t3-0.1.18-linux-x64.download/t3-0.1.18-linux-x64.tar.gz",
+  tarballSha256: "f0e117ca1fd9319a6161db432f99db7f51ef26d59e1efdb5dd3001eab97f75b2",
+  binarySha256: "50835c62e81c30aa7b340d45792f1a5c91dfb29b188db2f5bb3f67505f884193", // tar member t3-linux-x64/t3
   oldTarget: HOME + "/.local/share/t3shepard/runtime/t3-0.1.17-linux-x64/t3",
   link: HOME + "/.local/bin/t3",
   home: HOME + "/.local/share/t3shepard/t3",
@@ -32,62 +36,78 @@ const LIVE = {
   backupRoot: HOME + "/.local/share/t3shepard/upgrade-backups",
   desktop: HOME + "/Desktop",
   deskData: HOME + "/.local/share/t3shepard/desk",
-  expect: "0.1.18", healthExpect: "0.1.18", oldVersion: "0.1.17", minFree: 40e9, pi: true, upLimitMs: 15 * 60_000,
+  plannedTimer: "t3shepherd-planned-t3-restart.timer",
+  expect: "0.1.18", healthExpect: "0.1.18", oldVersion: "0.1.17", minFree: 40e9, reserve: 20e9, pi: true,
   piProvider: "pilot-pi", piModel: "opencode-go/iceman-contributor-free", piProject: HOME + "/workspace/t3shepard",
-};
+  idleMs: 30 * MIN, stopMs: 3 * MIN, copyMs: 25 * MIN, upMs: 15 * MIN, rollbackStartMs: 5 * MIN,
+});
 const STATE = ["statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm"];
-const OTHERS = ["settings.json", "server-owner.sqlite", "server-owner.sqlite-journal", "relay-clients", "secrets", "keybindings.json", "model-manifest.json"];
+const ENTRIES = [...STATE, "settings.json", "server-owner.sqlite", "server-owner.sqlite-journal", "relay-clients", "secrets", "keybindings.json", "model-manifest.json"];
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const rehearsal = args.includes("--rehearsal");
 const mode = args.find(arg => arg === "--preflight" || arg === "--run");
+if (!mode || args.some(arg => !["--preflight", "--run", "--rehearsal"].includes(arg))) { console.error("usage: t3-upgrade-0118.mjs [--rehearsal] --preflight|--run"); process.exit(2); }
 
-// Rehearsal: every constant may be overridden by T3U_<NAME>, and none may resolve to a live path.
+// Live mode ignores every override. Rehearsal takes T3U_<NAME> and must not reach anything live.
 const C = { ...LIVE };
+const real = path => { try { return realpathSync(path); } catch { return path; } };
+const realLink = path => join(real(dirname(path)), basename(path));
+const liveOrigin = url => { try { const u = new URL(url); return ["127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0"].includes(u.hostname) && (u.port || (u.protocol === "https:" ? "443" : "80")) === "3773"; } catch { return true; } };
 if (rehearsal) {
   for (const key of Object.keys(LIVE)) {
     const value = process.env["T3U_" + key.replace(/[A-Z]/g, c => "_" + c).toUpperCase()];
     if (value !== undefined) C[key] = typeof LIVE[key] === "number" ? Number(value) : typeof LIVE[key] === "boolean" ? value === "1" : value;
   }
-  const real = path => { try { return realpathSync(path); } catch { return path; } };
-  // The link itself, not its target (both links point at the same 0.1.17 binary).
-  const realLink = path => join(real(dirname(path)), basename(path));
-  if (C.unit === LIVE.unit || realLink(C.link) === realLink(LIVE.link) || real(C.home) === real(LIVE.home) || real(C.backupRoot) === real(LIVE.backupRoot) ||
-      C.descriptor === LIVE.descriptor) { console.error("t3-upgrade-0118: rehearsal refused: a live unit, link, home, backup root or descriptor"); process.exit(2); }
+  const liveHit = C.unit === LIVE.unit || realLink(C.link) === realLink(LIVE.link) || real(C.home) === real(LIVE.home) ||
+    real(join(C.home, "userdata")) === real(join(LIVE.home, "userdata")) || real(C.backupRoot) === real(LIVE.backupRoot) ||
+    liveOrigin(C.descriptor) || real(C.desktop) === real(LIVE.desktop) || (C.pi && real(C.piProject) === real(LIVE.piProject));
+  if (liveHit) { console.error("t3-upgrade-0118: rehearsal refused: it names a live unit, link, home, backup root, desktop, project or port 3773"); process.exit(2); }
 }
-if (!mode) { console.error("usage: t3-upgrade-0118.mjs [--rehearsal] --preflight|--run"); process.exit(2); }
+// ONE lock for every mutating run (live and rehearsal share it).
+const LOCK = (process.env.XDG_RUNTIME_DIR || "/run/user/" + process.getuid()) + "/t3-upgrade-0118.lock";
+if (mode === "--run" && process.env.T3_UPGRADE_0118_LOCKED !== "1") {
+  const locked = spawnSync("/usr/bin/flock", ["-n", LOCK, process.execPath, fileURLToPath(import.meta.url), ...args],
+    { stdio: "inherit", env: { ...process.env, T3_UPGRADE_0118_LOCKED: "1" } });
+  // The script itself exits 0, 2, 8 or 9; flock -n exits 1 when another run holds the lock.
+  if (locked.status === 1) console.error("t3-upgrade-0118: another run holds " + LOCK);
+  process.exit(locked.status === 1 || locked.status === null ? 2 : locked.status);
+}
+
 const userdata = join(C.home, "userdata");
-const sh = (file, argv, timeoutMs = 120_000) => spawnSync(file, argv, { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL" });
-const systemctl = (...argv) => sh("systemctl", ["--user", ...argv], 180_000);
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const sh = (file, argv, timeoutMs) => spawnSync(file, argv, { encoding: "utf8", timeout: Math.max(1_000, timeoutMs), killSignal: "SIGKILL" });
+const systemctl = (...argv) => sh("systemctl", ["--user", ...argv], 60_000);
+const sleep = ms => new Promise(resolve => setTimeout(resolve, Math.max(0, ms)));
+const left = deadline => deadline - Date.now();
 let logFile = null;
 const pending = [];
 function log(line) {
   const text = new Date().toISOString() + " " + (rehearsal ? "[rehearsal] " : "") + line;
   console.log(text);
-  if (logFile) appendFileSync(logFile, text + "\n"); else pending.push(text);
+  try { if (logFile) appendFileSync(logFile, text + "\n"); else pending.push(text); } catch { /* the journal still has it */ }
 }
 
 let lastMigration = null;
-async function descriptorVersion() {
+async function descriptorVersion(deadline) {
+  const timeout = Math.min(10_000, left(deadline));
+  if (timeout <= 0) return "";
   try {
-    const response = await fetch(C.descriptor, { redirect: "error", signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) return "";
+    const response = await fetch(C.descriptor, { redirect: "error", signal: AbortSignal.timeout(timeout) });
+    if (!response.ok || left(deadline) < 0) return "";
     const body = await response.json();
-    // The descriptor also reports the applied database migration (0.1.17: 164).
+    if (left(deadline) < 0) return ""; // a reply after the deadline does not count
     if (Number.isInteger(body.databaseMigration)) lastMigration = body.databaseMigration;
     return String(body.serverVersion ?? "");
   } catch { return ""; }
 }
-// Up = the descriptor answers a version containing `want`, 3 answers in a row, within `limitMs`.
-async function waitVersion(want, limitMs) {
-  const end = Date.now() + limitMs;
+// Up = 3 answers in a row containing `want`, all before `deadline`.
+async function waitVersion(want, deadline) {
   let streak = 0, last = "";
-  while (Date.now() < end) {
-    last = await descriptorVersion();
-    streak = last.includes(want) ? streak + 1 : 0;
+  while (left(deadline) > 0) {
+    last = await descriptorVersion(deadline);
+    streak = last && last.includes(want) ? streak + 1 : 0;
     if (streak >= 3) return { ok: true, version: last };
-    await sleep(5_000);
+    await sleep(Math.min(5_000, left(deadline)));
   }
   return { ok: false, version: last };
 }
@@ -98,237 +118,337 @@ function threadCount() {
     return db.prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_threads WHERE archived_at IS NULL AND deleted_at IS NULL").get().n;
   } finally { db.close(); }
 }
-const freeBytes = path => { const s = statfsSync(path); return s.bavail * s.bsize; };
 const sha256 = path => new Promise((resolve, reject) => {
   const hash = createHash("sha256");
   createReadStream(path).on("data", chunk => hash.update(chunk)).on("end", () => resolve(hash.digest("hex"))).on("error", reject);
 });
+function treeSizes(root) {
+  const out = {};
+  const walk = (path, rel) => {
+    const info = lstatSync(path);
+    if (info.isSymbolicLink()) throw new Error(rel || basename(root) + " is a symlink");
+    if (info.isDirectory()) for (const name of readdirSync(path).sort()) walk(join(path, name), rel + "/" + name);
+    else if (info.isFile()) out[rel] = info.size;
+    else throw new Error((rel || basename(root)) + " is not a regular file");
+  };
+  walk(root, "");
+  return out;
+}
+const bytesOf = sizes => Object.values(sizes).reduce((a, b) => a + b, 0);
+function headerMagic(path) {
+  const fd = openSync(path, "r");
+  try { const b = Buffer.alloc(16); readSync(fd, b, 0, 16, 0); return b.toString("latin1"); } finally { closeSync(fd); }
+}
+const present = name => lstatSync(join(userdata, name), { throwIfNoEntry: false });
 
 async function preflight() {
   const problems = [];
   const version = sh(join(C.runtimeNew, "t3"), ["--version"], 60_000);
   if (version.status !== 0 || !String(version.stdout).includes(C.expect)) problems.push("new binary does not report " + C.expect);
   if (!rehearsal) {
-    const line = existsSync(C.sums) ? readFileSync(C.sums, "utf8").split("\n").find(l => l.endsWith("  t3-0.1.18-linux-x64.tar.gz")) : "";
-    if (!line || !existsSync(C.tarball) || line.split(" ")[0] !== await sha256(C.tarball)) problems.push("tarball checksum does not match SHA256SUMS");
+    const line = existsSync(C.sums) ? readFileSync(C.sums, "utf8").split("\n").find(l => l.endsWith("  t3-0.1.18-linux-x64.tar.gz")) ?? "" : "";
+    if (line.split(" ")[0] !== C.tarballSha256 || !existsSync(C.tarball) || await sha256(C.tarball) !== C.tarballSha256) problems.push("tarball checksum mismatch");
+    if (await sha256(join(C.runtimeNew, "t3")).catch(() => "") !== C.binarySha256) problems.push("new binary sha256 is not the pinned one");
   }
   let target = "";
-  try { target = readlinkSync(C.link); } catch { problems.push("live link " + C.link + " is not a symlink"); }
-  if (target && target !== C.oldTarget) problems.push("live link points to " + target + ", expected " + C.oldTarget);
-  if (!lstatSync(join(userdata, "statev2.sqlite"), { throwIfNoEntry: false })?.isFile()) problems.push("statev2.sqlite missing or not a regular file");
-  mkdirSync(C.backupRoot, { recursive: true, mode: 0o700 });
-  const free = freeBytes(C.backupRoot);
-  if (free < C.minFree) problems.push("only " + (free / 1e9).toFixed(1) + " GB free, need " + (C.minFree / 1e9).toFixed(0) + " GB");
-  return { ok: problems.length === 0, problems, free, target };
+  try { target = readlinkSync(C.link); } catch { problems.push("link " + C.link + " is not a symlink"); }
+  if (target && target !== C.oldTarget) problems.push("link points to " + target + ", expected " + C.oldTarget);
+  let bytes = 0;
+  try {
+    for (const name of ENTRIES) {
+      const info = present(name);
+      if (!info) { if (name === "statev2.sqlite") problems.push("statev2.sqlite missing"); continue; }
+      if (STATE.includes(name) && !info.isFile()) problems.push(name + " is not a regular file");
+      bytes += bytesOf(treeSizes(join(userdata, name)));
+    }
+  } catch (error) { problems.push("state not readable: " + error.message); }
+  try {
+    mkdirSync(C.backupRoot, { recursive: true, mode: 0o700 });
+    if (statSync(C.backupRoot).dev !== statSync(userdata).dev) problems.push("backup root is not on the userdata filesystem (renames would not be atomic)");
+    const fs = statfsSync(userdata), free = fs.bavail * fs.bsize;
+    // One working copy is the only extra space (the originals are renamed, not copied), plus the reserve.
+    const need = Math.max(C.minFree, bytes + C.reserve);
+    if (free < need) problems.push("only " + (free / 1e9).toFixed(1) + " GB free, need " + (need / 1e9).toFixed(1) + " GB (state " + (bytes / 1e9).toFixed(1) + " + " + (C.reserve / 1e9) + " reserve)");
+    return { ok: problems.length === 0, problems, free, target, bytes };
+  } catch (error) { problems.push("free space unreadable: " + error.message); return { ok: false, problems, free: 0, target, bytes }; }
 }
 
-// Stopped = inactive, MainPID 0 and no process holds a database file (/proc scan). Any error = not stopped.
+// Stop proof: inactive (or failed) AND MainPID 0 AND no process of this user holds a state file,
+// compared by device+inode over /proc/*/fd. Processes of other users are skipped (they cannot open
+// these 0600 files). For our own processes any probe error means "not proven", with exceptions the
+// kernel makes unreadable and that cannot be T3: zombies (state Z: no open files at all), and
+// system programs installed under /usr whose command line names nothing of T3 or Pi (non-dumpable or
+// capability-holding session daemons: systemd --user, ssh-agent, kwin_wayland, powerdevil...).
+// The T3 unit's own cgroup must also be empty (see stopped()).
+function unreadableIsSafe(pid) {
+  const stat = readFileSync("/proc/" + pid + "/stat", "utf8");
+  if (stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z")) return true;
+  const cmdline = readFileSync("/proc/" + pid + "/cmdline", "utf8").split("\0");
+  const text = cmdline.join(" ");
+  if (/t3shepard|t3shepherd|\.pi\/|statev2|\/t3\b|node/.test(text)) return false;
+  return cmdline[0].startsWith("/usr/") || text === "(sd-pam)" || readFileSync("/proc/" + pid + "/comm", "utf8").trim() === "(sd-pam)";
+}
 function holders() {
-  const files = new Set(STATE.map(name => join(userdata, name)));
+  const inodes = new Set();
+  for (const name of STATE) { const info = present(name); if (info) inodes.add(info.dev + ":" + info.ino); }
+  const uid = process.getuid();
   let held = 0;
   for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
+    let owner;
+    try { owner = statSync("/proc/" + pid).uid; } catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    if (owner !== uid || Number(pid) === process.pid) continue;
     let fds;
-    try { fds = readdirSync("/proc/" + pid + "/fd"); } catch (error) { if (["ENOENT", "EACCES", "ESRCH"].includes(error.code)) continue; throw error; }
+    try { fds = readdirSync("/proc/" + pid + "/fd"); } catch (error) {
+      if (error.code === "ENOENT") continue;
+      if (error.code === "EACCES" && unreadableIsSafe(pid)) continue;
+      throw error;
+    }
     for (const fd of fds) {
-      try { if (files.has(readlinkSync("/proc/" + pid + "/fd/" + fd))) held++; } catch (error) { if (!["ENOENT", "EACCES", "ESRCH"].includes(error.code)) throw error; }
+      let info;
+      try { info = statSync("/proc/" + pid + "/fd/" + fd); } catch (error) {
+        if (error.code === "ENOENT") continue;
+        if (error.code === "EACCES" && unreadableIsSafe(pid)) break;
+        throw error;
+      }
+      if (inodes.has(info.dev + ":" + info.ino)) held++;
     }
   }
   return held;
 }
-async function stopUnit(limitMs) {
-  systemctl("stop", C.unit);
-  const end = Date.now() + limitMs;
-  while (Date.now() < end) {
-    try {
-      const state = systemctl("is-active", C.unit).stdout.trim();
-      const pid = systemctl("show", C.unit, "-p", "MainPID", "--value").stdout.trim();
-      if ((state === "inactive" || state === "failed") && pid === "0" && holders() === 0) return true;
-    } catch (error) { log("stop check error: " + error.message); }
-    await sleep(2_000);
-  }
-  return false;
+function stopped() {
+  try {
+    const state = systemctl("is-active", C.unit).stdout.trim();
+    const pid = systemctl("show", C.unit, "-p", "MainPID", "--value").stdout.trim();
+    // The unit's cgroup must hold no process (T3 and every child it started are gone).
+    const cgroup = systemctl("show", C.unit, "-p", "ControlGroup", "--value").stdout.trim();
+    const procs = cgroup ? join("/sys/fs/cgroup", cgroup, "cgroup.procs") : "";
+    const cgroupEmpty = !procs || !existsSync(procs) || readFileSync(procs, "utf8").trim() === "";
+    return (state === "inactive" || state === "failed") && pid === "0" && cgroupEmpty && holders() === 0;
+  } catch (error) { log("stop proof error: " + error.message); return false; }
+}
+async function stopUnit(ms) {
+  const deadline = Date.now() + ms;
+  sh("systemctl", ["--user", "stop", C.unit], left(deadline));
+  while (left(deadline) > 0) { if (stopped()) return true; await sleep(2_000); }
+  return stopped();
 }
 function relink(target) {
   const temporary = C.link + ".t3-upgrade-0118";
-  if (existsSync(temporary) || lstatSync(temporary, { throwIfNoEntry: false })) renameSync(temporary, temporary + "." + Date.now()); // never delete
+  if (lstatSync(temporary, { throwIfNoEntry: false })) renameSync(temporary, temporary + "." + Date.now()); // never delete
   symlinkSync(target, temporary);
   renameSync(temporary, C.link);
 }
-function treeSizes(root) {
-  const out = {};
-  const walk = (path, rel) => {
-    const info = lstatSync(path);
-    if (info.isSymbolicLink()) throw new Error(rel + " is a symlink");
-    if (info.isDirectory()) for (const name of readdirSync(path).sort()) walk(join(path, name), rel + "/" + name);
-    else if (info.isFile()) out[rel] = info.size;
-    else throw new Error(rel + " is not a regular file");
-  };
-  walk(root, "");
-  return out;
-}
-function sqliteHeader(path) {
-  const fd = openSync(path, "r");
-  try { const b = Buffer.alloc(100); readSync(fd, b, 0, 100, 0); return b.subarray(0, 16).toString("latin1") + ":" + b.readUInt32BE(40); }
-  finally { closeSync(fd); }
-}
-function backup(dir) {
-  const entries = [];
-  for (const name of [...STATE, ...OTHERS]) {
-    const info = lstatSync(join(userdata, name), { throwIfNoEntry: false });
-    if (!info) { if (name === "statev2.sqlite") throw new Error("statev2.sqlite missing"); continue; }
-    if (info.isSymbolicLink()) throw new Error(name + " is a symlink");
-    if (STATE.includes(name) && !info.isFile()) throw new Error(name + " is not a regular file");
-    entries.push(name);
-  }
-  mkdirSync(join(dir, "userdata"), { mode: 0o700 });
-  let bytes = 0;
-  for (const name of entries) {
-    const copied = sh("cp", ["-a", "--reflink=auto", join(userdata, name), join(dir, "userdata", name)], 15 * 60_000);
-    if (copied.status !== 0) throw new Error("copy of " + name + " failed: " + String(copied.stderr).trim().slice(0, 160));
-    const a = treeSizes(join(userdata, name)), b = treeSizes(join(dir, "userdata", name));
-    if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("copy of " + name + " differs in size");
-    bytes += Object.values(a).reduce((x, y) => x + y, 0);
-  }
-  if (sqliteHeader(join(userdata, "statev2.sqlite")) !== sqliteHeader(join(dir, "userdata", "statev2.sqlite")) ||
-      !sqliteHeader(join(dir, "userdata", "statev2.sqlite")).startsWith("SQLite format 3\0")) throw new Error("database header check failed");
-  return { entries, bytes };
+function aside(path) {
+  let target = path + ".failed-0118";
+  for (let n = 1; lstatSync(target, { throwIfNoEntry: false }); n++) target = path + ".failed-0118." + n;
+  renameSync(path, target);
+  return target;
 }
 function recoveryCommand(dir, oldTarget) {
-  return `systemctl --user stop ${C.unit}; cd ${userdata} && for f in ${STATE.join(" ")}; do [ -e "$f" ] && mv -n "$f" "$f.failed-0118"; done; ` +
-    `cp -a ${join(dir, "userdata")}/. ${userdata}/ && ln -sfn ${oldTarget} ${C.link} && systemctl --user start ${C.unit}`;
+  const names = ENTRIES.join(" ");
+  return `flock -n "\${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/t3-upgrade-0118.lock" sh -c 'set -e; systemctl --user stop ${C.unit}; ` +
+    `[ "$(systemctl --user show ${C.unit} -p MainPID --value)" = 0 ]; cd ${userdata}; ! fuser -s ${STATE.join(" ")} 2>/dev/null; ` +
+    `for f in ${names}; do if [ -e "${dir}/userdata/$f" ]; then if [ -e "$f" ]; then mv -n "$f" "$f.failed-0118.$(date +%s)"; fi; mv -n "${dir}/userdata/$f" "$f"; fi; done; ` +
+    `ln -s ${oldTarget} ${C.link}.recover-$$ && mv -T ${C.link}.recover-$$ ${C.link}; systemctl --user start ${C.unit}'`;
 }
-async function piSmoke() {
-  if (!C.pi) return { ok: true, detail: "not run (rehearsal: no provider configured)" };
-  const r = sh(C.link, ["thread", "start", "--base-dir", C.home, "--provider", C.piProvider, "--model", C.piModel,
-    "--title", "[upgrade 0.1.18 smoke] " + new Date().toISOString(), "--wait", "--json", C.piProject, "Reply with the single word OK."], 6 * 60_000);
-  let json = null;
-  try { json = JSON.parse(String(r.stdout).trim().split("\n").filter(Boolean).pop()); } catch { /* not JSON */ }
-  return { ok: r.status === 0 && json !== null, detail: "exit " + r.status + (json ? ", JSON ok" : ", no JSON") };
+
+// Alerts are independent: one failing never blocks the others.
+async function alert(text) {
+  try { writeFileSync(join(C.desktop, "T3-DOWN-run-this-to-restore-0.1.17.txt"), text + "\n", { mode: 0o600 }); log("desktop note written"); } catch (error) { log("desktop note FAILED: " + error.message); }
+  if (!rehearsal) {
+    try { sh("notify-send", ["-u", "critical", "T3 upgrade 0.1.18: T3 needs attention", "See ~/Desktop/T3-DOWN-run-this-to-restore-0.1.17.txt"], 15_000); } catch (error) { log("notify-send FAILED: " + error.message); }
+    try {
+      const r = sh("/usr/bin/gh", ["issue", "comment", "594", "-R", "huntergdavis/t3shepherd", "--body", "T3 upgrade 0118 (automated): " + text.split("\n")[0].slice(0, 500)], 60_000);
+      log("issue comment " + (r.status === 0 ? "posted" : "FAILED"));
+    } catch (error) { log("issue comment FAILED: " + error.message); }
+  }
 }
-function mcpCall() {
-  const r = spawnSync(process.execPath, [join(here, "team-mcp.mjs")], { encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL",
+async function tell(text) {
+  if (rehearsal) { log("VP message (rehearsal, not sent): " + text.replace(/\n/g, " | ")); return true; }
+  try {
+    const thread = await resolveVpThread({ script: join(here, "team-mcp.mjs"), deskData: C.deskData });
+    if (await sendToThread({ cli: C.link, home: C.home }, thread, text)) { log("VP message sent"); return true; }
+  } catch { /* reported below */ }
+  log("VP message FAILED");
+  return false;
+}
+function mcpCall(deadline) {
+  const r = spawnSync(process.execPath, [join(here, "team-mcp.mjs")], { encoding: "utf8", timeout: Math.max(1_000, Math.min(60_000, left(deadline))), killSignal: "SIGKILL",
     env: { PATH: "/usr/bin:/bin", DESK_DATA: C.deskData, T3_URL: new URL(C.descriptor).origin },
     input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "team_directory", arguments: { role: "VP" } } }) + "\n" });
   try {
     const reply = JSON.parse(String(r.stdout).split("\n").find(line => line.trim()));
-    return !reply.error && !reply.result?.isError && Array.isArray(JSON.parse(reply.result.content[0].text));
+    return left(deadline) > 0 && !reply.error && !reply.result?.isError && Array.isArray(JSON.parse(reply.result.content[0].text));
   } catch { return false; }
 }
-async function tell(text, down) {
-  if (rehearsal) { log("VP message (rehearsal, not sent): " + text.replace(/\n/g, " | ")); return; }
-  if (!down) {
-    try {
-      const thread = await resolveVpThread({ script: join(here, "team-mcp.mjs"), deskData: C.deskData });
-      if (await sendToThread({ cli: C.link, home: C.home }, thread, text)) { log("VP message sent"); return; }
-    } catch { /* fall through to the issue comment */ }
-  }
-  const comment = sh("/usr/bin/gh", ["issue", "comment", "594", "-R", "huntergdavis/t3shepherd", "--body", "T3 upgrade 0118 (automated, no secrets): " + text.split("\n").slice(0, 6).join(" | ")], 60_000);
-  log("issue comment " + (comment.status === 0 ? "posted" : "FAILED"));
-}
-function desktopNote(command) {
-  const path = join(C.desktop, "T3-DOWN-run-this-to-restore-0.1.17.txt");
-  writeFileSync(path, command + "\n", { mode: 0o600 });
-  if (!rehearsal) sh("notify-send", ["-u", "critical", "T3 is down after the 0.1.18 upgrade", "Restore command: " + path], 15_000);
-  log("desktop note written: " + path);
+// One Pi turn with the FREE model; proof is the CLI JSON {runId, status: "completed", reply}.
+function piTurn(deadline) {
+  if (!C.pi) return { ok: true, detail: "not run (rehearsal: no provider)" };
+  const r = sh(C.link, ["thread", "start", "--base-dir", C.home, "--provider", C.piProvider, "--model", C.piModel,
+    "--title", "[upgrade 0.1.18 smoke] " + new Date().toISOString(), "--wait", "--json", C.piProject, "Reply with the single word OK."], Math.min(10 * MIN, left(deadline)));
+  let json = null;
+  try { json = JSON.parse(String(r.stdout).trim()); } catch { /* not JSON */ }
+  const ok = r.status === 0 && left(deadline) > 0 && typeof json?.runId === "string" && json.runId !== "" && json.status === "completed" && /\bok\b/i.test(String(json.reply ?? ""));
+  return { ok, detail: "exit " + r.status + ", run " + (json?.runId || "none") + ", status " + (json?.status ?? "none") };
 }
 
 async function run() {
-  const start = Date.now();
+  const t0 = Date.now();
   const pre = await preflight();
-  if (!pre.ok) { log("preflight failed: " + pre.problems.join("; ") + ". Nothing changed."); await tell("T3 upgrade 0.1.18 NOT done: preflight failed (" + pre.problems.join("; ") + "). Nothing was changed; 0.1.17 keeps running.", false); return 8; }
-  // Idle wait (at most 30 min), same read-only predicate as the planned restart.
+  if (!pre.ok) { log("preflight failed: " + pre.problems.join("; ") + ". Nothing changed."); await tell("T3 upgrade 0.1.18 NOT done: preflight failed (" + pre.problems.join("; ") + "). Nothing was changed; 0.1.17 keeps running."); return 8; }
   let busy = [];
-  for (const end = Date.now() + 30 * 60_000; ;) {
+  for (const end = Date.now() + C.idleMs; ;) {
     try { busy = readRunningTurns(C.home); } catch { busy = [{ threadId: "unknown" }]; }
     if (!busy.length || Date.now() >= end) break;
-    await sleep(60_000);
+    await sleep(Math.min(60_000, end - Date.now()));
   }
-  // The running version, from the descriptor (3 answers in a row within 5 min).
-  const before = await waitVersion(C.oldVersion, 5 * 60_000);
-  const versionBefore = before.version;
-  const migrationBefore = lastMigration;
-  const threadsBefore = threadCount();
-  log("before: version " + versionBefore + ", " + threadsBefore + " live threads, link " + pre.target + ", cut off: " + (busy.map(t => t.threadId).join(" ") || "none"));
-  if (!before.ok) { log("running version is not " + C.oldVersion + "; nothing changed"); await tell("T3 upgrade NOT done: running version " + versionBefore + " is not " + C.oldVersion + ". Nothing changed.", false); return 8; }
-  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-  const dir = join(C.backupRoot, stamp);
-  mkdirSync(dir, { mode: 0o700 });
-  logFile = join(dir, "upgrade.log");
-  for (const line of pending.splice(0)) appendFileSync(logFile, line + "\n");
-  const manifest = { stamp, unit: C.unit, link: C.link, oldTarget: pre.target, versionBefore, migrationBefore, threadsBefore, recovery: recoveryCommand(dir, pre.target) };
-  const saveManifest = () => writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 });
-  saveManifest();
-  const startOld = async why => {
-    log(why + "; starting 0.1.17 again (nothing was switched)");
+  const before = await waitVersion(C.oldVersion, Date.now() + 5 * MIN);
+  if (!before.ok) { log("running version is not " + C.oldVersion + "; nothing changed"); await tell("T3 upgrade NOT done: " + C.oldVersion + " is not answering (" + (before.version || "no answer") + "). Nothing changed."); return 8; }
+  const migrationBefore = lastMigration, threadsBefore = threadCount();
+  log("before: " + before.version + ", migration " + migrationBefore + ", " + threadsBefore + " live threads, cut off: " + (busy.map(t => t.threadId).join(" ") || "none"));
+
+  // Stop with proof. Not proven: start (a no-op if it still runs) and end; nothing was touched.
+  if (!(await stopUnit(C.stopMs))) {
+    log("stop NOT proven; nothing touched");
     systemctl("start", C.unit);
-    const up = await waitVersion(C.oldVersion, 5 * 60_000);
-    manifest.outcome = up.ok ? "not upgraded: " + why : "DOWN: " + why; saveManifest();
-    if (!up.ok) { desktopNote(manifest.recovery); await tell("T3 upgrade 0.1.18 NOT done (" + why + ") and 0.1.17 did NOT come back. Restore: " + manifest.recovery, true); return 9; }
-    await tell("T3 upgrade 0.1.18 NOT done: " + why + ". 0.1.17 is running again (" + up.version + "). Nothing was switched.", false);
+    const up = await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs);
+    if (!up.ok) { await alert("T3 upgrade 0.1.18: stop could not be proven and 0.1.17 is not answering. Nothing was changed. Start it: systemctl --user start " + C.unit); return 9; }
+    await tell("T3 upgrade 0.1.18 NOT done: the stop could not be proven (a process still held the database). Nothing was touched; 0.1.17 is running.");
+    return 8;
+  }
+  log("stopped (proven)");
+
+  // Swap: rename the originals into a new backup folder (same filesystem), then copy a working set.
+  const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+  const dir = join(C.backupRoot, stamp), originals = join(dir, "userdata");
+  const names = ENTRIES.filter(present);
+  const startOld = async (why, moved) => {
+    log(why + "; putting the originals back and starting 0.1.17");
+    let back = true;
+    for (const name of [...moved].reverse()) {
+      try { if (present(name)) aside(join(userdata, name)); renameSync(join(originals, name), join(userdata, name)); }
+      catch (error) { back = false; log("putting " + name + " back FAILED: " + error.message); }
+    }
+    systemctl("start", C.unit);
+    const up = back ? await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs) : { ok: false };
+    if (!up.ok) { await alert("T3 upgrade 0.1.18 NOT done (" + why + ") and 0.1.17 is not answering. " + (moved.length ? "Restore: " + recoveryCommand(dir, pre.target) : "Start it: systemctl --user start " + C.unit)); return 9; }
+    await tell("T3 upgrade 0.1.18 NOT done: " + why + ". 0.1.17 is running on the original files.");
     return 8;
   };
-  // Stop.
-  if (!(await stopUnit(3 * 60_000))) return startOld("T3 did not stop cleanly within 3 min");
-  log("stopped");
-  // Backup.
-  const backupStart = Date.now();
-  let saved;
-  try { saved = backup(dir); } catch (error) { log("backup failed: " + error.message); return startOld("backup failed: " + error.message); }
-  manifest.backup = { ...saved, ms: Date.now() - backupStart }; saveManifest();
-  log("backup ok: " + (saved.bytes / 1e9).toFixed(1) + " GB in " + ((Date.now() - backupStart) / 60_000).toFixed(1) + " min");
-  // Switch and start.
+  const moved = [];
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+    mkdirSync(originals, { mode: 0o700 });
+    logFile = join(dir, "upgrade.log");
+    for (const line of pending.splice(0)) appendFileSync(logFile, line + "\n");
+    for (const name of names) { renameSync(join(userdata, name), join(originals, name)); moved.push(name); }
+  } catch (error) { return startOld("swap failed: " + error.message, moved); }
+  const manifest = { stamp, unit: C.unit, link: C.link, oldTarget: pre.target, versionBefore: before.version, migrationBefore, threadsBefore, originals: names };
+  const save = () => { try { writeFileSync(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { mode: 0o600 }); } catch (error) { log("manifest write FAILED: " + error.message); } };
+  if (!names.every(name => lstatSync(join(originals, name), { throwIfNoEntry: false }))) return startOld("originals not all in the backup folder", moved);
+  manifest.recovery = recoveryCommand(dir, pre.target);
+  save();
+  log("originals renamed into " + dir);
+  const copyDeadline = Date.now() + C.copyMs, copyStart = Date.now();
+  let bytes = 0;
+  try {
+    for (const name of names) {
+      const info = lstatSync(join(originals, name));
+      if (info.isSymbolicLink()) throw new Error(name + " is a symlink");
+      const r = sh("cp", ["-a", "--reflink=auto", join(originals, name), join(userdata, name)], left(copyDeadline));
+      if (r.status !== 0) throw new Error("copy of " + name + " failed: " + (String(r.stderr).trim().slice(0, 160) || "time limit"));
+      const a = treeSizes(join(originals, name)), b = treeSizes(join(userdata, name));
+      if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("working copy of " + name + " differs in size");
+      bytes += bytesOf(a);
+    }
+    if (headerMagic(join(userdata, "statev2.sqlite")) !== "SQLite format 3\0") throw new Error("working database header check failed");
+    if (!rehearsal && await sha256(join(C.runtimeNew, "t3")) !== C.binarySha256) throw new Error("new binary sha256 changed since preflight");
+  } catch (error) { return startOld("working copy failed: " + error.message, moved); }
+  manifest.copy = { bytes, ms: Date.now() - copyStart }; save();
+  log("working copy ok: " + (bytes / 1e9).toFixed(1) + " GB in " + (manifest.copy.ms / MIN).toFixed(1) + " min");
+
+  // Switch, start, bounded up-check (one absolute deadline for every check).
   relink(join(C.runtimeNew, "t3"));
   systemctl("start", C.unit);
-  const upStart = Date.now();
+  const upDeadline = Date.now() + C.upMs, upStart = Date.now();
   const checks = [];
   let failed = "";
-  const up = await waitVersion(C.healthExpect, C.upLimitMs);
-  checks.push("version " + (up.ok ? up.version : "NOT " + C.healthExpect + " (" + (up.version || "no answer") + ")") + " after " + ((Date.now() - upStart) / 60_000).toFixed(1) + " min");
-  manifest.migrationAfter = up.ok ? lastMigration : null;
-  checks.push("DB migration " + migrationBefore + " -> " + (manifest.migrationAfter ?? "unknown") +
-    (manifest.migrationAfter !== null && manifest.migrationAfter !== migrationBefore ? " (migrated: a link-only rollback would not be enough)" : ""));
+  const up = await waitVersion(C.healthExpect, upDeadline);
+  checks.push("version " + (up.ok ? up.version : "NOT " + C.healthExpect + " (" + (up.version || "no answer") + ")") + " after " + ((Date.now() - upStart) / MIN).toFixed(1) + " min");
   if (!up.ok) failed = "version check";
+  manifest.migrationAfter = up.ok ? lastMigration : null;
+  if (up.ok) checks.push("DB migration " + migrationBefore + " -> " + manifest.migrationAfter);
   if (!failed) { let n = -1; try { n = threadCount(); } catch { /* unreadable */ } checks.push("threads " + n + " (before " + threadsBefore + ")"); if (n < threadsBefore) failed = "thread count"; }
-  if (!failed) { const ok = mcpCall(); checks.push("MCP " + (ok ? "ok" : "FAILED")); if (!ok) failed = "MCP call"; }
-  if (!failed) { const pi = await piSmoke(); checks.push("Pi " + (pi.ok ? "ok" : "FAILED") + " (" + pi.detail + ")"); if (!pi.ok) failed = "Pi session"; }
-  log("checks: " + checks.join("; "));
-  manifest.checks = checks;
   if (!failed) {
-    manifest.outcome = "upgraded"; saveManifest();
-    await tell(["T3 upgraded " + versionBefore + " -> " + up.version + " (#594).", "Backup " + (saved.bytes / 1e9).toFixed(1) + " GB in " + (manifest.backup.ms / 60_000).toFixed(1) + " min: " + dir,
-      "Checks: " + checks.join("; ") + ".", "Rollback: no. Cut off: " + (busy.map(t => t.threadId).join(" ") || "none") + ". Total " + ((Date.now() - start) / 60_000).toFixed(1) + " min."].join("\n"), false);
-    // Full quick_check of the BACKUP COPY, outside the downtime, at the lowest priority.
-    const qc = sh("nice", ["-n", "19", "ionice", "-c", "3", process.execPath, join(here, "t3-backup-quickcheck.mjs"), join(dir, "userdata", "statev2.sqlite")], 90 * 60_000);
-    manifest.quickCheck = String(qc.stdout).trim(); saveManifest();
-    log("backup quick_check: " + manifest.quickCheck);
-    await tell("T3 upgrade backup quick_check " + (qc.status === 0 ? "ok" : "FAILED (backup NOT safe to restore)") + ": " + manifest.quickCheck.slice(0, 300), false);
+    // team-mcp gives its descriptor read only 4 s; under load that can miss once, so up to 3 tries.
+    let ok = false, tries = 0;
+    while (!ok && tries < 3 && left(upDeadline) > 0) { tries++; ok = mcpCall(upDeadline); if (!ok) await sleep(Math.min(5_000, left(upDeadline))); }
+    checks.push("MCP " + (ok ? "ok" : "FAILED") + " (" + tries + " tries)"); if (!ok) failed = "MCP call";
+  }
+  if (!failed) { const pi = piTurn(upDeadline); checks.push("Pi " + (pi.ok ? "ok" : "FAILED") + " (" + pi.detail + ")"); if (!pi.ok) failed = "Pi turn"; }
+  if (!failed && left(upDeadline) < 0) failed = "up-check deadline";
+  manifest.checks = checks; save();
+  log("checks: " + checks.join("; "));
+  if (!failed) {
+    manifest.outcome = "upgraded"; save();
+    await tell(["T3 upgraded " + before.version + " -> " + up.version + " (#594). Rollback: no.", "Checks: " + checks.join("; ") + ".",
+      "Originals (bit-exact) kept in " + dir + "; working copy " + (bytes / 1e9).toFixed(1) + " GB in " + (manifest.copy.ms / MIN).toFixed(1) + " min. Total " + ((Date.now() - t0) / MIN).toFixed(1) + " min.",
+      "Cut off: " + (busy.map(t => t.threadId).join(" ") || "none") + "."].join("\n"));
+    // Optional, non-fatal: quick_check of the ORIGINAL database, only if its WAL is empty or absent.
+    const wal = lstatSync(join(originals, "statev2.sqlite-wal"), { throwIfNoEntry: false });
+    if (wal && wal.size > 0) { log("quick_check skipped: the original WAL is not empty"); manifest.quickCheck = "skipped: original WAL not empty"; }
+    else {
+      const qc = sh("nice", ["-n", "19", "ionice", "-c", "3", process.execPath, join(here, "t3-backup-quickcheck.mjs"), join(originals, "statev2.sqlite")], 90 * MIN);
+      manifest.quickCheck = String(qc.stdout).trim();
+      await tell("T3 upgrade: quick_check of the original database " + (qc.status === 0 ? "ok" : "NOT ok") + ": " + manifest.quickCheck.slice(0, 300));
+    }
+    save();
     return 0;
   }
-  // Rollback: rename the new database trio, copy the backup back, relink, start. Nothing is deleted.
+
+  // Rollback: proven stop (KILL and re-prove if needed), working set aside, originals back, relink.
   log("ROLLBACK: " + failed);
-  if (!(await stopUnit(3 * 60_000))) { systemctl("kill", "-s", "KILL", C.unit); await stopUnit(60_000); }
+  let proven = await stopUnit(3 * MIN);
+  if (!proven) { systemctl("kill", "-s", "KILL", C.unit); proven = await stopUnit(1 * MIN); }
+  if (!proven) {
+    manifest.outcome = "ROLLBACK NOT STARTED: stop not provable after KILL (" + failed + ")"; save();
+    await alert("T3 upgrade 0.1.18 FAILED (" + failed + ") and the stop could not be proven, so NOTHING was renamed. Originals are safe in " + dir + ". When T3 is stopped: " + manifest.recovery);
+    return 9;
+  }
   try {
-    for (const name of STATE) if (lstatSync(join(userdata, name), { throwIfNoEntry: false })) {
-      let target = join(userdata, name + ".failed-0118");
-      while (lstatSync(target, { throwIfNoEntry: false })) target += ".1";
-      renameSync(join(userdata, name), target);
+    for (const name of names) {
+      if (present(name)) aside(join(userdata, name));
+      renameSync(join(originals, name), join(userdata, name));
     }
-    const back = sh("cp", ["-a", join(dir, "userdata") + "/.", userdata + "/"], 15 * 60_000);
-    if (back.status !== 0) throw new Error("copy back failed: " + String(back.stderr).trim().slice(0, 160));
     relink(pre.target);
-  } catch (error) { log("rollback step failed: " + error.message); }
+  } catch (error) {
+    manifest.outcome = "ROLLBACK FAILED: " + error.message; save();
+    await alert("T3 upgrade 0.1.18 FAILED (" + failed + ") and the rollback rename failed (" + error.message + "). Restore: " + manifest.recovery);
+    return 9;
+  }
   systemctl("start", C.unit);
-  const old = await waitVersion(C.oldVersion, 5 * 60_000);
-  manifest.outcome = old.ok ? "rolled back after " + failed : "DOWN after a failed rollback (" + failed + ")"; saveManifest();
+  const old = await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs);
+  manifest.outcome = old.ok ? "rolled back after " + failed : "DOWN after the rollback (" + failed + ")"; save();
   log(manifest.outcome);
-  if (!old.ok) { desktopNote(manifest.recovery); await tell("T3 upgrade 0.1.18 FAILED (" + failed + ") and the rollback did NOT bring 0.1.17 back. Restore: " + manifest.recovery, true); return 9; }
-  await tell(["T3 upgrade 0.1.18 FAILED (" + failed + "), ROLLED BACK: " + old.version + " is running.", "Checks: " + checks.join("; ") + ".",
-    "Backup " + (saved.bytes / 1e9).toFixed(1) + " GB in " + (manifest.backup.ms / 60_000).toFixed(1) + " min: " + dir + ". New database kept as *.failed-0118."].join("\n"), false);
+  if (!old.ok) { await alert("T3 upgrade 0.1.18 FAILED (" + failed + "); originals are back but 0.1.17 is not answering. Try: systemctl --user restart " + C.unit); return 9; }
+  await tell(["T3 upgrade 0.1.18 FAILED (" + failed + "), ROLLED BACK: " + old.version + " is running on the original files.", "Checks: " + checks.join("; ") + ".",
+    "The 0.1.18 working set is kept as *.failed-0118 in " + userdata + "."].join("\n"));
   return 8;
 }
 
 if (mode === "--preflight") {
   const pre = await preflight();
-  log("preflight " + (pre.ok ? "OK" : "FAILED: " + pre.problems.join("; ")) + "; free " + (pre.free / 1e9).toFixed(1) + " GB; link " + pre.target);
+  log("preflight " + (pre.ok ? "OK" : "FAILED: " + pre.problems.join("; ")) + "; free " + (pre.free / 1e9).toFixed(1) + " GB; state " + (pre.bytes / 1e9).toFixed(1) + " GB; link " + pre.target);
   process.exitCode = pre.ok ? 0 : 8;
-} else process.exitCode = await run();
+} else {
+  let code;
+  try { code = await run(); }
+  catch (error) {
+    log("UNEXPECTED: " + error.stack);
+    await alert("T3 upgrade 0.1.18: unexpected error (" + String(error.message).slice(0, 200) + "). Check: systemctl --user status " + C.unit + "; journalctl --user -u t3-upgrade-0118.service");
+    code = 9;
+  }
+  // The normal planned-restart timer was stopped for tonight by the installer: start it again on every path.
+  if (!rehearsal) { const r = systemctl("start", C.plannedTimer); log("planned-restart timer " + (r.status === 0 ? "started again" : "could NOT be started again")); }
+  process.exitCode = code;
+}
