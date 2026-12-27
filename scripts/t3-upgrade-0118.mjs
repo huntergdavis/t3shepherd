@@ -9,9 +9,10 @@
 //   node scripts/t3-upgrade-0118.mjs --rehearsal --run    throwaway unit from T3U_* env; live is refused
 // Exit: 0 upgraded; 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable or
 // rollback failed (notify-send + desktop file + issue comment); 2 refused, locked or bad usage.
-// Worst case <= 90 min: preflight 2, idle wait 30, stop 3, WAL checkpoint ~1, swap + working copy 25,
-// up-check 15 (version, threads, MCP, Pi <= 5 min, all inside it), rollback 10 (stop 3 + kill 1,
-// renames, start 5).
+// Worst case (step limits): preflight ~2, idle wait 30, 0.1.17 answering 5, stop 3, WAL checkpoint ~1,
+// working copy 25, up-check 15 (version, threads, MCP, Pi <= 5, all inside it), rollback 9 (stop 3,
+// kill + re-prove 1, renames, start 5) = 90 min (105 with T3_UPGRADE_UP_MINUTES=30). After a success
+// the non-fatal helper check (<= 6 min) and the quick_check run with T3 already up.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
@@ -19,7 +20,7 @@ import { appendFileSync, closeSync, createReadStream, existsSync, lstatSync, mkd
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { readRunningTurns, resolveVpThread, sendToThread } from "../lib/planned-t3-restart-host.mjs";
+import { readHelperStates, readRunningTurns, resolveVpThread, sendToThread } from "../lib/planned-t3-restart-host.mjs";
 
 const HOME = "/home/hunter";
 const MIN = 60_000;
@@ -42,7 +43,7 @@ const LIVE = Object.freeze({
   expect: "0.1.18", healthExpect: "0.1.18", oldVersion: "0.1.17", minFree: 40e9, reserve: 20e9, pi: true,
   piProvider: "pilot-pi", piModel: "opencode-go/iceman-contributor-free", piProject: HOME + "/workspace/t3shepard",
   modelsStore: HOME + "/.pi/agent/models-store.json",
-  idleMs: 30 * MIN, stopMs: 3 * MIN, copyMs: 25 * MIN, upMs: 15 * MIN, rollbackStartMs: 5 * MIN,
+  idleMs: 30 * MIN, stopMs: 3 * MIN, copyMs: 25 * MIN, upMs: 15 * MIN, rollbackStartMs: 5 * MIN, helperMs: 6 * MIN,
 });
 const STATE = ["statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm"];
 const ENTRIES = [...STATE, "settings.json", "server-owner.sqlite", "server-owner.sqlite-journal", "relay-clients", "secrets", "keybindings.json", "model-manifest.json"];
@@ -54,6 +55,13 @@ if (!mode || args.some(arg => !["--preflight", "--run", "--rehearsal"].includes(
 
 // Live mode ignores every override. Rehearsal takes T3U_<NAME> and must not reach anything live.
 const C = { ...LIVE };
+// The one live knob: the up-check limit (start + migration + checks), 15 to 30 minutes, for a slow
+// migration of the 14 GB database. Set T3_UPGRADE_UP_MINUTES in a unit drop-in if the VP chooses so.
+if (process.env.T3_UPGRADE_UP_MINUTES !== undefined) {
+  const minutes = Number(process.env.T3_UPGRADE_UP_MINUTES);
+  if (!Number.isInteger(minutes) || minutes < 15 || minutes > 30) { console.error("t3-upgrade-0118: T3_UPGRADE_UP_MINUTES must be 15..30"); process.exit(2); }
+  C.upMs = minutes * MIN;
+}
 const real = path => { try { return realpathSync(path); } catch { return path; } };
 const realLink = path => join(real(dirname(path)), basename(path));
 const liveOrigin = url => { try { const u = new URL(url); return ["127.0.0.1", "localhost", "[::1]", "::1", "0.0.0.0"].includes(u.hostname) && (u.port || (u.protocol === "https:" ? "443" : "80")) === "3773"; } catch { return true; } };
@@ -428,9 +436,22 @@ async function run() {
   log("checks: " + checks.join("; "));
   if (!failed) {
     manifest.outcome = "upgraded"; save();
+    // Non-fatal: the Desk, the approval watcher and the completion wake reconnected (active unit and a
+    // subscription-alert state written after the restart with no open outage), up to 6 minutes.
+    let helpers = "not checked (rehearsal)";
+    if (!rehearsal) {
+      let states = [];
+      for (const end = Date.now() + C.helperMs; ;) {
+        try { states = await readHelperStates(C.deskData, upStart); } catch { states = [{ name: "helpers", ok: false, reason: "unreadable" }]; }
+        if (states.every(state => state.ok) || Date.now() >= end) break;
+        await sleep(10_000);
+      }
+      helpers = states.map(({ name, ok, reason }) => name + " " + (ok ? "reconnected" : "NOT reconnected (" + reason + ")")).join("; ");
+    }
+    log("helpers (warning only): " + helpers);
     await tell(["T3 upgraded " + before.version + " -> " + up.version + " (#594). Rollback: no.", "Checks: " + checks.join("; ") + ".",
       "Originals (bit-exact) kept in " + dir + "; working copy " + (bytes / 1e9).toFixed(1) + " GB in " + (manifest.copy.ms / MIN).toFixed(1) + " min. Total " + ((Date.now() - t0) / MIN).toFixed(1) + " min.",
-      "Cut off: " + (busy.map(t => t.threadId).join(" ") || "none") + "."].join("\n"));
+      "Helpers (warning only): " + helpers + ".", "Cut off: " + (busy.map(t => t.threadId).join(" ") || "none") + "."].join("\n"));
     // Optional, non-fatal: quick_check of the ORIGINAL database, only if its WAL is empty or absent.
     const wal = lstatSync(join(originals, "statev2.sqlite-wal"), { throwIfNoEntry: false });
     if (wal && wal.size > 0) { log("quick_check skipped: the original WAL is not empty"); manifest.quickCheck = "skipped: original WAL not empty"; }

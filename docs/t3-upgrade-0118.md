@@ -52,7 +52,36 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
 10. **Timers:** the planned-restart timer is re-enabled (`enable --now`) at the end of every path, success or rollback, and this one-shot timer is disabled. The planned-restart unit file is never touched.
 11. **Lock:** every `--run`, live or rehearsal, takes one `flock` (`$XDG_RUNTIME_DIR/t3-upgrade-0118.lock`). The recovery line takes the same lock.
 
-**Worst case ≤ 90 min:** preflight 2, idle 30, stop 3, WAL checkpoint about 1, swap + working copy 25, up-check 15 (Pi ≤ 5 inside it), rollback 10 (stop 3 + kill 1, renames, start 5). The quick_check comes after success, outside this budget.
+**Worst case = 90 min** (sum of the step limits):
+
+| Step | Limit |
+|---|---|
+| preflight (two sha256 checks) | ~2 |
+| idle wait | 30 |
+| 0.1.17 answering | 5 |
+| stop proof | 3 |
+| WAL checkpoint | ~1 |
+| working copy | 25 |
+| up-check (version, threads, MCP, Pi ≤ 5 inside it) | 15 |
+| rollback (stop 3, kill + re-prove 1, renames, start 5) | 9 |
+
+With `T3_UPGRADE_UP_MINUTES=30` the total is 105 min. After a success, the non-fatal helper check (≤ 6 min) and the quick_check run with T3 already up, outside the downtime.
+
+**Expected downtime and the migration risk:**
+- **Rehearsal:** on an empty database the downtime was about 16 s (02:59:25 stopped → 02:59:41 0.1.18 answering, migration 164 → 185). That is **not representative** of the 14.8 GB database.
+- **Live:** the downtime is the working copy (14.8 GB on ext4: roughly 1–5 min, longer under load) plus 0.1.18's start with **21 migrations**. How long those take on 14 GB is **not known**. I have not measured it, and I cannot size the long ones from here.
+- **If 0.1.18 does not answer within the up-check limit:** **automatic rollback** to 0.1.17 on the original files (renames, about 1 min plus start). The migrated working copy is kept as `*.failed-0118`.
+- **If the VP prefers a longer migration window** (decide knowingly: the total becomes 105 min), add before arming:
+
+  ```sh
+  mkdir -p ~/.config/systemd/user/t3shepherd-upgrade-0118.service.d
+  printf '[Service]\nEnvironment=T3_UPGRADE_UP_MINUTES=30\n' > ~/.config/systemd/user/t3shepherd-upgrade-0118.service.d/up.conf
+  systemctl --user daemon-reload
+  ```
+
+  `T3_UPGRADE_UP_MINUTES` is the only setting live mode reads. It accepts 15 to 30 and refuses anything else.
+
+**Helpers (non-fatal):** after a success, the VP message reports whether the Desk, the approval watcher and the completion wake reconnected (active unit, and a subscription-alert state written after the restart with `disconnectedAt: null`, waiting up to 6 min), as a warning. The fatal checks are only version, thread count, MCP call and Pi turn. The quick_check comes after success, outside this budget.
 
 Exit codes: 0 upgraded; 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable, or rollback failed; 2 refused, locked or bad usage.
 
@@ -72,7 +101,7 @@ At 22:15:
 nice -n 10 node scripts/t3-upgrade-0118.mjs --preflight             # must print "preflight OK" (exit 0)
 ```
 
-Only after the VP's GO, one reversible command pair:
+**Only after the VP's written GO at 22:15**, run the reversible command pair. It disables the normal timer, so never run it without a GO:
 
 ```sh
 systemctl --user disable --now t3shepherd-planned-t3-restart.timer && systemctl --user enable --now t3shepherd-upgrade-0118.timer
@@ -80,13 +109,16 @@ systemctl --user list-timers --all | grep -E "planned-t3-restart|upgrade-0118"  
 journalctl --user -fu t3shepherd-upgrade-0118.service               # watch
 ```
 
-Undo (abort before 23:00):
+Undo (abort before 23:00). This re-arms tonight's normal restart:
 
 ```sh
 systemctl --user disable --now t3shepherd-upgrade-0118.timer && systemctl --user enable --now t3shepherd-planned-t3-restart.timer
+systemctl --user list-timers --all | grep -E "planned-t3-restart|upgrade-0118"   # expect t3shepherd-planned-t3-restart at 23:00, no upgrade timer
 ```
 
-Without GO, nothing is changed: the normal planned-restart timer stays armed and does its 23:00 restart on 0.1.17.
+(The units were renamed to `t3shepherd-upgrade-0118.*`; there is no `t3-upgrade-0118.timer`.)
+
+**If the install block is never run** (no GO), there is nothing to do: the normal planned-restart timer stays armed and does its 23:00 restart on 0.1.17. Copying the unit files and running `daemon-reload` arms nothing.
 
 After the run the script itself re-enables the planned-restart timer and disables the one-shot timer. The backup folder stays; the VP decides when to remove it.
 
