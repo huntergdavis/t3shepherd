@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { exitCodes, plannedRestartPolicy, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
 import { helperSpecs } from "../lib/planned-t3-restart-host.mjs";
 import { sameVersion } from "../lib/planned-t3-upgrade.mjs";
-import { excludedEntry, latestManifest, makeBackup, migrationSummary, quickCheckBackup, readSchemaState, restoreBackup, switchLink, updateManifest } from "../lib/planned-t3-upgrade-host.mjs";
+import { backupEntries, latestManifest, makeBackup, migrationSummary, quickCheckBackup, readSchemaState, restoreBackup, switchLink, updateManifest } from "../lib/planned-t3-upgrade-host.mjs";
 import { main, plannedRestartConfig, rollbackMain, upgradeHost } from "../scripts/planned-t3-restart.mjs";
 
 const minute = 60_000;
@@ -236,6 +236,19 @@ function fixture() {
   writeFileSync(join(userdata, "secrets", "key"), "secret-fixture");
   writeFileSync(join(userdata, "logs", "server.trace.ndjson"), "log");
   writeFileSync(join(userdata, "caches", "x"), "cache");
+  mkdirSync(join(userdata, "server-browser"));
+  writeFileSync(join(userdata, "server-browser", "profile"), "browser");
+  mkdirSync(join(userdata, "worktrees"));
+  writeFileSync(join(userdata, "usage-scan-cache-1.json"), "{}");
+  const instance = join(userdata, "providers", "antigravity", "inst");
+  mkdirSync(join(instance, "config"), { recursive: true });
+  mkdirSync(join(instance, "antigravity-acp", "conversations"), { recursive: true });
+  mkdirSync(join(instance, "usage-home"));
+  writeFileSync(join(instance, "config", "a.json"), "{}");
+  writeFileSync(join(instance, "t3-runtime-modes.json"), "{}");
+  writeFileSync(join(instance, "antigravity-acp", "antigravity-oauth-token"), "token-fixture");
+  writeFileSync(join(instance, "antigravity-acp", "conversations", "c1"), "conversation");
+  writeFileSync(join(userdata, "keybindings.json"), "[]");
   mkdirSync(join(root, "runtime-old"));
   mkdirSync(join(root, "runtime-new"));
   writeFileSync(join(root, "runtime-old", "t3"), "old");
@@ -264,8 +277,10 @@ test("#594 upgrade host: backup copies the stopped state (not logs or caches), c
   const result = await makeBackup({ t3Home: f.t3Home, backupDir, oldTarget: join(f.root, "runtime-old", "t3"), oldVersion: "0.1.17",
     newRuntime: join(f.root, "runtime-new"), newVersion: "0.1.18", threadCount: 2, unit: "t3-rehearsal.service", link: f.link, run: fakeRun() });
   const manifest = JSON.parse(readFileSync(result.manifestPath, "utf8"));
-  assert.deepEqual(manifest.entries, ["secrets", "settings.json", "statev2.sqlite", "statev2.sqlite-shm", "statev2.sqlite-wal"]);
-  assert.ok(!existsSync(join(backupDir, "userdata", "logs")) && !existsSync(join(backupDir, "userdata", "caches")));
+  assert.deepEqual(manifest.entries, ["statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "settings.json", "secrets", "keybindings.json",
+    "providers/antigravity/inst/config", "providers/antigravity/inst/t3-runtime-modes.json"], "the server's state only");
+  for (const absent of ["logs", "caches", "server-browser", "worktrees", "usage-scan-cache-1.json", "providers/antigravity/inst/antigravity-acp", "providers/antigravity/inst/usage-home"])
+    assert.ok(!existsSync(join(backupDir, "userdata", absent)), absent + " is not backed up");
   assert.equal(manifest.files.find(file => file.path === "settings.json").sha256.length, 64, "small files are checksummed");
   assert.equal(manifest.files.find(file => file.path === "statev2.sqlite").sha256, undefined, "the database is size-checked only");
   assert.equal(manifest.oldTarget, join(f.root, "runtime-old", "t3"));
@@ -275,9 +290,13 @@ test("#594 upgrade host: backup copies the stopped state (not logs or caches), c
   writeFileSync(join(f.userdata, "statev2.sqlite"), "migrated");
   writeFileSync(join(f.userdata, "statev2.sqlite-wal"), "new-wal");
   writeFileSync(join(f.userdata, "settings.json"), '{"a":2}');
+  writeFileSync(join(f.userdata, "providers", "antigravity", "inst", "config", "a.json"), '{"new":1}');
+  // The provider CLI rotated its token meanwhile: not part of the backup, so never rolled back.
+  writeFileSync(join(f.userdata, "providers", "antigravity", "inst", "antigravity-acp", "antigravity-oauth-token"), "rotated-token");
   const log = [];
   await restoreBackup(result.manifestPath, { run: fakeRun(log), sleep: async () => {} });
-  assert.deepEqual(snapshot(f.userdata), before, "every file restored byte-identically (logs and caches untouched)");
+  const expected = { ...before, ["providers/antigravity/inst/antigravity-acp/antigravity-oauth-token"]: Buffer.from("rotated-token").toString("base64") };
+  assert.deepEqual(snapshot(f.userdata), expected, "every backed-up file restored byte-identically; nothing else touched or deleted");
   assert.equal(readlinkSync(f.link), join(f.root, "runtime-old", "t3"), "link back to the old target");
   assert.deepEqual(log.filter(entry => entry[0] === "systemctl" && ["stop", "start"].includes(entry[2])).map(entry => entry[2] + " " + entry[3]),
     ["stop t3-rehearsal.service", "start t3-rehearsal.service"], "only the manifest's unit");
@@ -307,6 +326,9 @@ test("#594 upgrade host: preflight checks version, link, space and location, rea
   const config = { t3Home: f.t3Home, descriptorUrl: "http://127.0.0.1:3999/.well-known/t3/environment",
     upgrade: { runtime: join(f.root, "runtime-new"), version: "0.1.18", unit: "t3-rehearsal.service", link: f.link, backupDir: join(f.root, "backups", "s") } };
   const effects = { runtimeVersion: async () => "v0.1.18", freeBytes: async () => 1e12, readVersion: async () => "0.1.17" };
+  assert.match((await upgradeHost(config, { ...effects, freeBytes: async () => 20e9 }).preflight()).reason,
+    /would stay free after the 0\.0 GB backup \(minimum 20\.0 GB\)/, "VP rule: 20 GB must stay free after the backup");
+  assert.equal((await upgradeHost(config, { ...effects, freeBytes: async () => 21e9 }).preflight()).ok, true);
   const ok = await upgradeHost(config, effects).preflight();
   assert.equal(ok.ok, true);
   assert.equal(ok.threadCount, 2, "live, not archived");
@@ -318,7 +340,7 @@ test("#594 upgrade host: preflight checks version, link, space and location, rea
   assert.match((await upgradeHost({ ...config, upgrade: { ...config.upgrade, backupDir: join(f.t3Home, "b") } }, effects).preflight()).reason, /inside the T3 home/);
   assert.match((await upgradeHost({ ...config, upgrade: { ...config.upgrade, link: join(f.root, "runtime-old", "t3") } }, effects).preflight()).reason, /not a readable symlink/);
   assert.match((await upgradeHost(config, { ...effects, readVersion: async () => { throw new Error("down"); } }).preflight()).reason, /version is unreadable/);
-  assert.ok(excludedEntry("logs") && excludedEntry("usage-scan-cache-2") && excludedEntry("antigravity-tmp") && !excludedEntry("secrets"));
+  assert.ok(!(await backupEntries(f.userdata)).some(entry => /logs|caches|usage-scan|server-browser|worktrees|antigravity-acp/.test(entry)));
 });
 
 test("#594 manual rollback (scripts/t3-rollback.sh): newest manifest, live refusal, failure exit 9", async () => {

@@ -245,7 +245,7 @@ exactly the restart above. With them, after the same wait for an idle moment
 1. **Preflight, read only.** Before anything is stopped:
    - `<runtime>/t3 --version` must equal the expected version (a leading `v` is ignored);
    - the live link (`T3_RESTART_LIVE_LINK`) must be a readable symlink, and its target is recorded;
-   - the backup directory must not be inside the T3 home, and its filesystem must have free space of at least 1.3 × the bytes to copy;
+   - the backup directory must not be inside the T3 home, and its filesystem must have free space of at least 1.3 × the bytes to copy, **and at least 20 GB must stay free after the backup** (VP disk rule: there is one backup of about 15 GB on a disk with about 63 GB free);
    - the live thread count (not archived, not deleted; read-only SQLite) and the running `serverVersion` are recorded.
 
    **On any failure nothing is switched:** a normal restart on the old runtime follows, and the one message says
@@ -254,8 +254,12 @@ exactly the restart above. With them, after the same wait for an idle moment
    `fuser` finds no process holding `statev2.sqlite`, `-wal` or `-shm` (up to 3 minutes). On a timeout the
    old runtime is started again, untouched (exit 8).
 3. **Backup**, consistent because T3 is stopped.
-   - `cp -a --reflink=auto` of every `userdata` entry except `logs`, `caches`, `providers`, `server-browser`, `tmp`, `*-tmp` and `usage-scan-cache*`.
-   - On this host's ext4 that is a real copy: about 15 GB, a few minutes to about 15 under load.
+   - `cp -a --reflink=auto` of **only what the server needs**: `statev2.sqlite` with `-wal` and `-shm`, `settings.json`, `secrets`, `server-owner.sqlite` (and its journal), `relay-clients`, `model-manifest.json`, `keybindings.json`, and T3's own provider files.
+     - "T3's own provider files" means everything in `providers/<driver>/<instance>/` except the provider CLI's profile directories `antigravity-acp` and `usage-home`. That keeps `config/` and `t3-runtime-modes.json`.
+     - The CLI's profile is excluded because the provider CLI writes it, not the T3 server. It holds the CLI's OAuth token, conversations, brain and binaries (about 1.2 GB), and restoring it would roll back a rotated token.
+     - Not copied: `logs`, `caches`, `usage-scan-cache*`, `server-browser`, worktrees and anything else.
+   - On this host's ext4 that is a real copy of the database (about 14 GB): a few minutes to about 15 under load.
+   - The job creates the backup directory itself and **deletes nothing it did not create**. A failed copy removes only its own partial directory. A rollback replaces only the entries it backed up, plus the new run's `-wal`/`-shm`. A successful run keeps the backup; the VP decides when to remove it. Other backups and old runtimes are never touched.
    - **Verification inside the downtime:** every file's size equals the original, plus the SQLite header (magic, and the schema cookie at offset 40 equal to the original's). The copy is deliberately not opened normally with SQLite: even a read-only open may write `-shm`, which would spoil a byte-identical restore. There is no `VACUUM` or `integrity_check`.
    - `manifest.json` records the paths, sizes, sha256 of files up to 64 MiB (not the database trio), the old link target and version, the thread count, the bytes and the duration.
    - A failed copy deletes the partial backup and starts the old runtime (exit 8).

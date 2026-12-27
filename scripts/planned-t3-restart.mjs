@@ -80,6 +80,7 @@ export function plannedRestartConfig(env) {
 }
 
 const gb = bytes => (bytes / 1e9).toFixed(1) + " GB";
+const minFreeAfterBackup = 20e9;
 const sleep = ms => new Promise(resolvePromise => setTimeout(resolvePromise, ms));
 
 // Upgrade-mode host effects, all on the configured unit, link and T3 home.
@@ -97,6 +98,9 @@ export function upgradeHost(config, effects = {}) {
       for (const name of await backupEntries(userdata)) for (const file of await walk(join(userdata, name))) stateBytes += file.size;
       const free = await fx.freeBytes(up.backupDir);
       if (free < 1.3 * stateBytes) return { ok: false, reason: "backup needs " + gb(1.3 * stateBytes) + " free, " + gb(free) + " available" };
+      // VP disk rule: at least 20 GB must stay free after the one backup.
+      if (free - stateBytes < minFreeAfterBackup)
+        return { ok: false, reason: "only " + gb(free - stateBytes) + " would stay free after the " + gb(stateBytes) + " backup (minimum " + gb(minFreeAfterBackup) + ")" };
       const threadCount = liveThreadCount(config.t3Home);
       const oldVersion = await fx.readVersion().catch(() => "");
       if (!oldVersion) return { ok: false, reason: "the running server's version is unreadable" };
