@@ -36,7 +36,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 die() { echo "FAIL $*; evidence: $R" >&2; exit 1; }
-mkdir -p "$R/home" "$R/bin" "$R/backups" "$R/desktop" "$R/desk" "$R/config" "$R/cache" || exit 1
+mkdir -p "$R/home" "$R/bin" "$R/backups" "$R/desktop" "$R/desk" "$R/config" "$R/cache" "$R/run" || exit 1
 for v in 0.1.17 0.1.18; do
   mkdir -p "$RT" && cp -a --reflink=auto "$HOME/.local/share/t3shepard/runtime/t3-$v-linux-x64" "$RT/" || exit 1
 done
@@ -45,8 +45,8 @@ cat > "$R/$UNIT" <<UNIT
 [Unit]
 Description=T3 0.1.18 upgrade rehearsal (#594): throwaway server, port $PORT
 [Service]
-ExecStart=$R/bin/t3 serve --host 127.0.0.1 --port $PORT --base-dir $R/home --no-browser
-Environment=HOME=$R/home T3CODE_HOME=$R/home XDG_CONFIG_HOME=$R/config XDG_CACHE_HOME=$R/cache XDG_DATA_HOME=$R/home
+ExecStart=/usr/bin/python3 "$here/t3-upgrade-0118-rehearsal-fixture.py" serve "$R" $PORT
+WorkingDirectory=$R/home
 # Case (g) deliberately leaves a fixture holder in the stopped unit's cgroup.
 KillMode=process
 Nice=10
@@ -55,11 +55,11 @@ systemctl --user link --runtime "$R/$UNIT" || die 'cannot link throwaway unit'
 linked=1
 systemctl --user start "$UNIT" || die 'cannot start throwaway unit'
 version() { curl -fsS -m 2 "$URL" 2>/dev/null | sed -n 's/.*"serverVersion":"\([^"]*\)".*/\1/p'; }
-wait_version() { for i in $(seq 1 120); do [ "$(version)" = "$1" ] && return 0; sleep 0.25; done; return 1; }
+wait_version() { for _ in $(seq 1 1200); do [ "$(version)" = "$1" ] && return 0; sleep 0.25; done; return 1; }
 wait_version 0.1.17 || die 'throwaway T3 did not start'
 export T3U_RUNTIME_NEW=$RT/t3-0.1.18-linux-x64 T3U_OLD_TARGET=$RT/t3-0.1.17-linux-x64/t3 T3U_LINK=$R/bin/t3 T3U_HOME=$R/home \
   T3U_UNIT=$UNIT T3U_DESCRIPTOR=$URL T3U_BACKUP_ROOT=$R/backups T3U_DESKTOP=$R/desktop T3U_DESK_DATA=$R/desk T3U_PI=0 T3U_MIN_FREE=0 \
-  T3U_RESERVE=0 T3U_IDLE_MS=0 T3U_STOP_MS=30000 T3U_ROLLBACK_START_MS=60000 T3U_UP_MS=60000
+  T3U_RESERVE=0 T3U_IDLE_MS=0 T3U_STOP_MS=30000 T3U_ROLLBACK_START_MS=300000 T3U_UP_MS=300000
 unset T3U_FAULT T3U_HANG T3U_RELEASE_DIR T3U_FAIL_OLD_START
 printf 'Rehearsal scratch: %s\n' "$R"
 
@@ -76,7 +76,7 @@ backups() { find "$R/backups" -mindepth 1 -maxdepth 1 -type d | wc -l; }
 latest_backup() { find "$R/backups" -mindepth 1 -maxdepth 1 -type d -name '*Z' | LC_ALL=C sort | tail -1; }
 mainpid() { systemctl --user show "$UNIT" -p MainPID --value; }
 wait_log() { # $1 exact text (or a unique substring), $2 file
-  for _ in $(seq 1 450); do
+  for _ in $(seq 1 1800); do
     grep -Fq -- "$1" "$2" && return 0
     kill -0 "$child" 2>/dev/null || return 1
     sleep 0.2

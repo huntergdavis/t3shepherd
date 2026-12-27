@@ -94,6 +94,18 @@ elif command == "registry":
     db.executescript("CREATE TABLE bindings(environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT);"
                      "CREATE TABLE scoped_project_names(id TEXT, environment_id TEXT, title TEXT, repository TEXT, canonical TEXT);")
     db.close()
+elif command == "serve":
+    root, port = Path(args[0]), args[1]
+    cli = str(root / "bin/t3")
+    home = str(root / "home")
+    # Don't inherit the user's service environment, provider credentials, login shell or bus.
+    os.execve(cli, [cli, "serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home, "--no-browser"], {
+        "HOME": home, "SHELL": "/bin/sh", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+        "XDG_DATA_HOME": home, "XDG_CONFIG_HOME": str(root / "config"), "XDG_CACHE_HOME": str(root / "cache"),
+        "XDG_RUNTIME_DIR": str(root / "run"), "DBUS_SESSION_BUS_ADDRESS": f"unix:path={root}/run/bus",
+        "T3CODE_HOME": home, "T3CODE_ENVIRONMENT_LABEL": "T3 upgrade rehearsal", "T3CODE_INSTALL_BIN_DIR": str(root / "bin"),
+        "T3CODE_TELEMETRY_ENABLED": "false", "T3CODE_OTEL_SDK_DISABLED": "true",
+    })
 elif command == "fingerprint":
     fingerprint(Path(args[0]), Path(args[1]) if len(args) == 2 else None)
 elif command == "corrupt":

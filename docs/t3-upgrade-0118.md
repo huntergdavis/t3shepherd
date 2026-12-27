@@ -139,7 +139,7 @@ After the run the script itself re-enables the planned-restart timer and disable
 
 ## Rehearsal
 
-`sh scripts/t3-upgrade-0118-rehearsal.sh` creates a unique directory under `~/workspace/t3shepherd-scratch` and a matching temporary user unit. It uses copies of the real release binaries, synthetic userdata, a scratch Desk registry and a new loopback port. It stops and unlinks only that throwaway unit and retains its logs in scratch.
+`sh scripts/t3-upgrade-0118-rehearsal.sh` creates a unique directory under `~/workspace/t3shepherd-scratch` and a matching temporary user unit. It starts copies of the real release binaries with an allowlisted environment, synthetic userdata, a scratch Desk registry and a new loopback port. It stops and unlinks only that throwaway unit and retains its logs in scratch.
 
 - The script uses `T3U_*` overrides only in rehearsal mode; it refuses the live unit, paths and loopback port 3773. It does not send VP messages or touch the live timer. The Pi turn is skipped because the throwaway server has no provider.
 - On the success path the rehearsal checks migration **164 → 185** and a real, isolated MCP round trip. The working-WAL failure case commits row 18 and SIGKILLs the writer without a checkpoint; restored 0.1.17 must answer with **17 rows, max 17**. Other cases cover unprovable stop, interrupted restore, and failure to start the restored old unit.
