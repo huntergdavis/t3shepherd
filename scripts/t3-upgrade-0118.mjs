@@ -105,7 +105,7 @@ async function waitVersion(want, deadline) {
   let streak = 0, last = "";
   while (left(deadline) > 0) {
     last = await descriptorVersion(deadline);
-    streak = last && last.includes(want) ? streak + 1 : 0;
+    streak = sameVersion(last, want) ? streak + 1 : 0;
     if (streak >= 3) return { ok: true, version: last };
     await sleep(Math.min(5_000, left(deadline)));
   }
@@ -139,12 +139,19 @@ function headerMagic(path) {
   const fd = openSync(path, "r");
   try { const b = Buffer.alloc(16); readSync(fd, b, 0, 16, 0); return b.toString("latin1"); } finally { closeSync(fd); }
 }
+// Exact version compare: strip ANSI, take the first semver ("t3 v0.1.18" -> "0.1.18"), compare
+// equal to the wanted one (a leading "v" there is ignored too). "0.1.180" is not "0.1.18".
+export function versionOf(text) {
+  const plain = String(text ?? "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+  return /\bv?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)\b/.exec(plain)?.[1] ?? "";
+}
+export const sameVersion = (text, want) => { const got = versionOf(text); return got !== "" && got === versionOf(want); };
 const present = name => lstatSync(join(userdata, name), { throwIfNoEntry: false });
 
 async function preflight() {
   const problems = [];
   const version = sh(join(C.runtimeNew, "t3"), ["--version"], 60_000);
-  if (version.status !== 0 || !String(version.stdout).includes(C.expect)) problems.push("new binary does not report " + C.expect);
+  if (version.status !== 0 || !sameVersion(version.stdout, C.expect)) problems.push("new binary reports '" + versionOf(version.stdout) + "', not " + C.expect);
   if (!rehearsal) {
     const line = existsSync(C.sums) ? readFileSync(C.sums, "utf8").split("\n").find(l => l.endsWith("  t3-0.1.18-linux-x64.tar.gz")) ?? "" : "";
     if (line.split(" ")[0] !== C.tarballSha256 || !existsSync(C.tarball) || await sha256(C.tarball) !== C.tarballSha256) problems.push("tarball checksum mismatch");
