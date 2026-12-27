@@ -268,8 +268,12 @@ exactly the restart above. With them, after the same wait for an idle moment
    - the descriptor answers `serverVersion` equal to the expected version within **15 minutes** (the migration of a 14 GB database may take long; the time is reported). A different version, or a `failed` unit, ends the wait.
    - the existing 3 of 12 health.
    - the live thread count is **at least** the recorded one. T3 was stopped in between, so nothing can archive; fewer means loss.
-   - one MCP call: `team_directory` through `scripts/team-mcp.mjs` against the descriptor, the way the job resolves the VP. T3's own MCP endpoint needs a bearer token the host job does not hold.
-   - one Pi session: `t3 thread start --provider <P> --model <M> --title "[planned-restart smoke] <time>" --wait <project> "Reply with the single word OK."`, which must exit 0. The CLI has no archive command, so that thread stays, titled. `T3_RESTART_UPGRADE_PI_CHECK=off` skips it and says so.
+   - one MCP call: `team_directory` through `scripts/team-mcp.mjs` against the descriptor, the way the job resolves the VP. It must answer a well-formed list; an empty one, as in a rehearsal, counts. T3's own MCP endpoint needs a bearer token the host job does not hold.
+   - one Pi session, with a **free model only**.
+     - The model (`<provider>/<id>`, for example `opencode-go/iceman-contributor-free` via the `pilot-pi` provider) must be in `~/.pi/agent/models-store.json` with every cost at 0 (`T3_RESTART_PI_MODELS_STORE` overrides the path).
+     - It runs `t3 thread start --provider <P> --model <M> --title "[planned-restart smoke] <time>" --wait <project> "Reply with the single word OK."`, which must exit 0. A failure rolls back.
+     - If no free model is configured, or `T3_RESTART_UPGRADE_PI_CHECK=off`, no session is started. The check is reported as **FAILED (NOT RUN: <why>)**, but the upgrade is not rolled back for that.
+     - The CLI has no archive command, so the smoke thread stays, titled.
    - helpers reconnected (6 minutes, as above).
    - **Migration record**, read only. `user_version`, `schema_version` and the applied migrations in T3's `effect_sql_migrations` table are read before the stop (live: 164 rows, `user_version` 0, `schema_version` 443) and again once the new version is up. Both go into the manifest's `migration` field, and the message says whether the new version migrated the database, i.e. whether a link-only rollback would have been enough.
 6. **Automatic rollback** on the first failed check:
@@ -332,3 +336,59 @@ It loads the planned-restart env file. A backup of the live T3 needs `T3_RESTART
 - The Pi smoke thread stays in T3: there is no archive command in the CLI.
 - The MCP check uses the t3shepherd `team_directory` tool, not T3's own MCP endpoint.
 - The thread count reads `orchestration_v2_projection_threads`. If 0.1.18 renamed that table, the check fails and rolls back: the copy rehearsal will show it.
+
+### Rehearsal recipe (throwaway unit, empty base directory, port 3799, no live paths)
+
+Run from the deployed checkout (the one that contains this script). Nothing below names the live unit, link, home, port or env file. The VP messages are printed, not sent.
+
+```sh
+R=$HOME/.local/share/t3shepard/rehearsal
+RT=$HOME/.local/share/t3shepard/runtime
+mkdir -p "$R/home" "$R/bin" "$R/state" "$R/backups"
+ln -sfn "$RT/t3-0.1.17-linux-x64/t3" "$R/bin/t3"          # the rehearsal's own "live link", on 0.1.17
+mkdir -p ~/.config/systemd/user
+cat > ~/.config/systemd/user/t3-rehearsal.service <<'UNIT'
+[Unit]
+Description=T3 upgrade rehearsal (#594): throwaway server, empty base dir, port 3799
+[Service]
+ExecStart=%h/.local/share/t3shepard/rehearsal/bin/t3 serve --host 127.0.0.1 --port 3799 --base-dir %h/.local/share/t3shepard/rehearsal/home --no-browser
+Environment=T3CODE_HOME=%h/.local/share/t3shepard/rehearsal/home
+Nice=10
+UNIT
+systemctl --user daemon-reload
+systemctl --user start t3-rehearsal.service
+curl -s http://127.0.0.1:3799/.well-known/t3/environment     # expect "serverVersion" 0.1.17; it creates its own statev2.sqlite
+cat > "$R/rehearsal.env" <<ENV
+T3_RESTART_UPGRADE_RUNTIME=$RT/t3-0.1.18-linux-x64
+T3_RESTART_UPGRADE_VERSION=0.1.18
+T3_RESTART_UNIT=t3-rehearsal.service
+T3_RESTART_LIVE_LINK=$R/bin/t3
+T3_RESTART_T3_HOME=$R/home
+T3_RESTART_DESCRIPTOR_URL=http://127.0.0.1:3799/.well-known/t3/environment
+T3_RESTART_BACKUP_ROOT=$R/backups
+T3_RESTART_STATE_DIR=$R/state
+T3_RESTART_SWITCH_CHECK=/bin/true
+T3_RESTART_UPGRADE_PI_CHECK=off
+ENV
+( set -a; . "$R/rehearsal.env"; set +a; nice -n 10 node scripts/planned-t3-restart.mjs --check )   # read only
+( set -a; . "$R/rehearsal.env"; set +a; nice -n 10 node scripts/planned-t3-restart.mjs ); echo "exit $?"
+```
+
+Expected:
+- exit 0, with two printed `[REHEARSAL]` messages;
+- "Upgrade to 0.1.18: done", the migration verdict, and "Pi session FAILED (NOT RUN: T3_RESTART_UPGRADE_PI_CHECK=off)";
+- `readlink "$R/bin/t3"` shows the 0.1.18 runtime;
+- the descriptor reports 0.1.18;
+- `$R/backups/<stamp>/manifest.json` and `quick_check.json` exist.
+
+Then rehearse the manual rollback and clean up (only the rehearsal's own files):
+
+```sh
+T3_RESTART_ENV_FILE="$R/rehearsal.env" sh scripts/t3-rollback.sh; echo "exit $?"   # expect 0, link back on 0.1.17
+curl -s http://127.0.0.1:3799/.well-known/t3/environment                            # expect 0.1.17
+systemctl --user stop t3-rehearsal.service
+rm ~/.config/systemd/user/t3-rehearsal.service && systemctl --user daemon-reload
+rm -rf "$R"
+```
+
+Not established: whether a second T3 server on the same host shares any per-user state outside its base directory. The rehearsal binds only 127.0.0.1:3799 and its own base directory; watch the live T3 while it runs.

@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { exitCodes, plannedRestartPolicy, runPlannedRestart } from "../lib/planned-t3-restart.mjs";
 import { helperSpecs } from "../lib/planned-t3-restart-host.mjs";
 import { sameVersion } from "../lib/planned-t3-upgrade.mjs";
-import { backupEntries, latestManifest, makeBackup, migrationSummary, quickCheckBackup, readSchemaState, restoreBackup, switchLink, updateManifest } from "../lib/planned-t3-upgrade-host.mjs";
+import { backupEntries, isFreeModel, teamDirectoryCall, latestManifest, makeBackup, migrationSummary, quickCheckBackup, readSchemaState, restoreBackup, switchLink, updateManifest } from "../lib/planned-t3-upgrade-host.mjs";
 import { main, plannedRestartConfig, rollbackMain, upgradeHost } from "../scripts/planned-t3-restart.mjs";
 
 const minute = 60_000;
@@ -445,4 +445,43 @@ test("#594 backup quick_check: runs on the copy at low priority, writes nothing 
   const bad = await quickCheckBackup(join(root, "manifest.json"), { script, run });
   assert.equal(bad.ok, false);
   assert.equal(JSON.parse(readFileSync(join(root, "quick_check.json"), "utf8")).ok, false);
+});
+
+test("#594 upgrade: a Pi smoke that cannot be attempted (no free model) fails the check loudly, not the upgrade", async () => {
+  const w = world({ upgrade: { piCheck: async () => ({ notRun: "opencode-go/paid-model is not a free model in models-store.json; no Pi session was started" }) } });
+  const outcome = await runPlannedRestart(w.deps);
+  assert.equal(outcome.result.upgrade.outcome, "upgraded");
+  assert.ok(!w.names().includes("rollback"));
+  assert.match(message(w), /Pi session FAILED \(NOT RUN: opencode-go\/paid-model is not a free model/);
+});
+
+test("#594 upgrade host: only a free model (every cost 0 in models-store.json) may run the Pi smoke", async t => {
+  const root = mkdtempSync(join(tmpdir(), "t3-models-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = join(root, "models-store.json");
+  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  writeFileSync(store, JSON.stringify({ "opencode-go": { models: [{ id: "iceman-contributor-free", cost: zero },
+    { id: "paid", cost: { ...zero, output: 1.5 } }, { id: "nocost" }] } }));
+  assert.equal(await isFreeModel("opencode-go/iceman-contributor-free", store), true);
+  for (const slug of ["opencode-go/paid", "opencode-go/nocost", "opencode-go/missing", "iceman-contributor-free", "other/iceman-contributor-free"])
+    assert.equal(await isFreeModel(slug, store), false, slug);
+  const cliCalls = [];
+  const config = { t3Home: root, cli: "/fake/t3", descriptorUrl: "http://127.0.0.1:3999/x",
+    upgrade: { runtime: "/r", version: "0.1.18", unit: "u", link: "/l", backupDir: "/b", modelsStore: store,
+      pi: { project: "p", provider: "pilot-pi", model: "opencode-go/paid" } } };
+  const paid = await upgradeHost(config, { run: () => cliCalls.push(1) }).piCheck();
+  assert.match(paid.notRun, /opencode-go\/paid is not a free model/);
+  assert.deepEqual(cliCalls, [], "no Pi session for a paid model");
+});
+
+test("#594 upgrade host: the MCP check accepts any well-formed team_directory list and rejects errors", async t => {
+  const root = mkdtempSync(join(tmpdir(), "t3-mcp-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fake = (reply) => { const path = join(root, Math.random().toString(36).slice(2) + ".mjs");
+    writeFileSync(path, "process.stdin.resume(); process.stdin.on('end', () => console.log(" + JSON.stringify(JSON.stringify(reply)) + "));"); return path; };
+  const list = rows => ({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: JSON.stringify(rows) }] } });
+  assert.equal(await teamDirectoryCall({ script: fake(list([])), deskData: root, timeoutMs: 90_000 }), 0, "an empty directory (a rehearsal) is a working call");
+  assert.equal(await teamDirectoryCall({ script: fake(list([{ role: "VP", thread: "x" }])), deskData: root, timeoutMs: 90_000 }), 1);
+  await assert.rejects(teamDirectoryCall({ script: fake({ jsonrpc: "2.0", id: 1, error: { message: "x" } }), deskData: root, timeoutMs: 90_000 }));
+  await assert.rejects(teamDirectoryCall({ script: fake({ jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ text: "[]" }] } }), deskData: root, timeoutMs: 90_000 }));
 });

@@ -8,6 +8,7 @@ import { healthCheck, sameVersion } from "../lib/planned-t3-upgrade.mjs";
 import {
   backupEntries, freeBytes, inside, latestManifest, liveThreadCount, makeBackup, piSmoke, readManifest, restoreBackup, runtimeVersion,
   stopUnit, switchLink, unitCommand, walk, command, readSchemaState, migrationSummary, updateManifest, quickCheckBackup,
+  isFreeModel, teamDirectoryCall,
 } from "../lib/planned-t3-upgrade-host.mjs";
 import { readlink } from "node:fs/promises";
 import {
@@ -61,6 +62,7 @@ export function plannedRestartConfig(env) {
       unit: env.T3_RESTART_UNIT || live.unit, link: env.T3_RESTART_LIVE_LINK || live.link, backupRoot,
       backupDir: env.T3_RESTART_BACKUP_DIR || join(backupRoot, stamp),
       live: env.T3_RESTART_UPGRADE_LIVE === "1",
+      modelsStore: env.T3_RESTART_PI_MODELS_STORE || join(home, ".pi/agent/models-store.json"),
       pi: env.T3_RESTART_UPGRADE_PI_CHECK === "off" ? null : { project: env.T3_RESTART_UPGRADE_PI_PROJECT || "",
         provider: env.T3_RESTART_UPGRADE_PI_PROVIDER || "", model: env.T3_RESTART_UPGRADE_PI_MODEL || "" },
     };
@@ -114,8 +116,14 @@ export function upgradeHost(config, effects = {}) {
     switchLink: () => switchLink(up.link, join(up.runtime, "t3")),
     start: () => unitCommand("start", up.unit),
     threadCount: () => liveThreadCount(config.t3Home),
-    mcpCheck: () => resolveVpThread({ script: config.teamScript, deskData: config.deskData, t3Url: new URL(config.descriptorUrl).origin }),
-    piCheck: () => up.pi ? piSmoke({ cli: config.cli, cliHome: config.cliHome, ...up.pi }) : { skipped: "T3_RESTART_UPGRADE_PI_CHECK=off" },
+    mcpCheck: () => teamDirectoryCall({ script: config.teamScript, deskData: config.deskData, t3Url: new URL(config.descriptorUrl).origin }),
+    piCheck: async () => {
+      if (!up.pi) return { notRun: "T3_RESTART_UPGRADE_PI_CHECK=off" };
+      // A FREE model only (cost 0 in Pi's models-store.json); never a paid one.
+      const free = await (fx.isFreeModel ?? isFreeModel)(up.pi.model, up.modelsStore).catch(() => false);
+      if (!free) return { notRun: up.pi.model + " is not a free model in " + up.modelsStore + "; no Pi session was started" };
+      return piSmoke({ cli: config.cli, cliHome: config.cliHome, ...up.pi });
+    },
     rollback: manifestPath => restoreBackup(manifestPath, { sleep }),
     schemaAfter: () => readSchemaState(join(userdata, "statev2.sqlite")),
     summarize: migrationSummary,
