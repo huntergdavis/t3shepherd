@@ -62,9 +62,11 @@ holder=$!
 out=$(sh -c "$RECOVER" 2>&1); rc=$?
 kill $holder 2>/dev/null
 echo "  with a holder: rc=$rc: $out" | cut -c1-200
-check "recovery refuses while a process holds the database" '[ $rc != 0 ] && echo "$out" | grep -q "refused"'
+check "recovery refuses while a process holds the database" '[ $rc != 0 ] && echo "$out" | grep -qi "refused"'
 check "nothing renamed by the refused recovery" '[ -f "$A/userdata/statev2.sqlite" ]'
-sh -c "$RECOVER"
+sh -c "$RECOVER" > "$R/recover.log" 2>&1; rc=$?
+check "recovery exit 0" '[ $rc = 0 ]'
+check "unit active after recovery" 'systemctl --user is-active --quiet $UNIT'
 check "0.1.17 answering after recovery" 'wait_version 0.1.17'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'
 check "0.1.18 working set kept aside" 'ls "$R/home/userdata" | grep -q "statev2.sqlite.failed-0118"'
 

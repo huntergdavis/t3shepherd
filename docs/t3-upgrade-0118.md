@@ -20,15 +20,15 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
    1× state is enough, because the originals are renamed rather than copied: the only extra space is one working copy. 2026-12-27 02:36Z: free 65.1 GB, state 14.8 GB → OK.
 2. **Idle wait**, at most 30 minutes, using the planned restart's read-only predicate. 0.1.17 must answer. The live thread count and the descriptor's `databaseMigration` (164) are recorded.
 3. **Stop with proof** (3 min). Every item must hold:
-   - `is-active` is inactive or failed;
+   - `systemctl show` reports `Id` = the expected unit (every query's exit status is checked; a failed query = not proven);
+   - `ActiveState` is inactive or failed;
    - MainPID is 0;
-   - the unit's cgroup is empty;
+   - the unit cgroup reports `populated 0` in `cgroup.events` (covers the whole subtree), or the cgroup is gone;
    - no process of this user holds a state file, compared by **device+inode** over `/proc/*/fd`.
 
    The proof is structural, with no command-line heuristics:
-   - the unit's cgroup subtree must hold no process (`cgroup.procs` of the unit cgroup and every child cgroup);
    - every readable process of this user is checked by inode;
-   - a process whose fds are unreadable (non-dumpable or capability-holding) is accepted only if it is a zombie (no open files), or if its always-readable `/proc/<pid>/cgroup` is **outside** the unit's cgroup subtree **and** its parent chain does not reach the former T3 MainPID;
+   - a process whose fds are unreadable (non-dumpable or capability-holding) is accepted only if it is a zombie whose thread group has no live threads, or if its always-readable `/proc/<pid>/cgroup` is **outside** the unit's cgroup subtree **and** its parent chain does not reach the former T3 MainPID;
    - an unreadable cgroup means not proven.
 
    `--preflight` prints every unreadable pid with how the proof judges it.
@@ -38,29 +38,33 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
    Not proven: start (0.1.17 unchanged) and end, exit 8.
 4. **WAL rule.** With T3 stopped and proven, a non-empty `statev2.sqlite-wal` is folded in with one normal connection running `PRAGMA wal_checkpoint(TRUNCATE)`. The WAL must then be empty (or absent); otherwise 0.1.17 is started again and nothing is renamed (exit 8).
 5. **Swap.**
-   - A new 0700 folder `upgrade-backups/<UTC stamp>/userdata/` is created.
+   - A new 0700 folder `upgrade-backups/<UTC stamp>/userdata/` is created (at run time; preflight creates nothing). The manifest (with the recovery command) and the phase journal are written and fsynced **before the first rename**; if that fails, nothing is renamed.
    - The **originals are renamed** into it: the `statev2.sqlite` trio (WAL empty after step 4), `settings.json`, `server-owner.sqlite` (+ journal), `relay-clients`, `secrets`, `keybindings.json` and `model-manifest.json`. They are never touched again.
-   - The recovery line is written to `manifest.json` only after every original is verifiably there.
-   - A **working copy** is then made back into `userdata` (`cp -a --reflink=auto`, sizes per file, SQLite header magic, a 25-minute shared budget). The binary's sha256 is checked again.
+   - Free space is measured again with T3 stopped (copy size + 20 GB) and the backup folder must be on the same mount.
+   - A **working copy** is then made back into `userdata` (`cp -a --reflink=auto`, sizes per file, SQLite header magic, a 25-minute shared budget). The originals' `-shm` is **not** copied; 0.1.18 builds its own. The binary's sha256 is checked again.
    - Any failure renames the partial working entries aside, renames the originals back, and starts 0.1.17 (exit 8).
-6. **Switch** the link (temp symlink + rename), start, then check against **one absolute 15-minute deadline**; a late reply counts as a failure. The checks:
+6. **Switch** the link (temp symlink + rename), start, then check against **one absolute 15-minute deadline that starts before the link switch**; a late reply counts as a failure. The checks:
    - version contains 0.1.18 (3 answers in a row);
    - DB migration before → after;
    - thread count ≥ before;
    - one MCP call (`team_directory`, up to 3 tries);
-   - one Pi turn with the free model `opencode-go/iceman-contributor-free` via `pilot-pi`, with a 5-minute limit. The CLI JSON must have a non-empty `runId`, `status: "completed"` and a reply containing OK; anything else rolls back.
+   - one Pi turn with the free model `opencode-go/iceman-contributor-free` via `pilot-pi`, with a 5-minute limit. The CLI JSON must have a non-empty `runId`, `status: "completed"` and the reply exactly `OK`; anything else rolls back.
      - Preflight also checks that the model is zero-cost in `~/.pi/agent/models-store.json`.
      - Smoke against the **live 0.1.17** T3, 2026-12-27T02:58Z, an allowed one-off on the free model: `t3 thread start --base-dir … --provider pilot-pi --model opencode-go/iceman-contributor-free --title "[smoke 0.1.18 prep]" --wait --json /home/hunter/workspace/t3shepard "Reply with the single word OK."`.
      - Result: exit 0 in 10 s, with `{"threadId":"mcp:0303151f-…","runId":"run:thread:…:ordinal:1","status":"completed","reply":"OK","error":null}`. The 0.1.18 CLI's `finishRun` prints the same fields.
 7. **Rollback**, one function for every failure after the first rename (a failed check, any exception, or SIGTERM/SIGINT/SIGHUP). A durable `phase` file in the backup folder records swapping/swapped/copied/linked/started/upgraded/rollback/rolled-back. Steps:
    - stop with proof; if needed, KILL and prove again. Not provable after KILL: **nothing is renamed**, exit 9 with alerts.
-   - rename **every** allowlisted name that exists now aside (`<name>.failed-0118[.N]`). That includes sidecars the new server created (`-wal`, `-shm`, `-journal`), not only the names seen before. Originals that never existed stay absent.
-   - rename the originals back (instant);
-   - relink to the recorded 0.1.17 target, start, and require 0.1.17 to answer.
+   - every recorded original must be in the backup folder, and nothing else may be there; otherwise nothing is renamed (exit 9);
+   - rename **every** allowlisted name that exists now aside (`<name>.failed-0118[.N]`, collision-safe). That includes sidecars the new server created (`-wal`, `-shm`, `-journal`), and the whole allowlist, not only the names seen before. Then it verifies no SQLite sidecar is left;
+   - rename exactly the recorded originals back and verify each is in place;
+   - relink to the recorded 0.1.17 target and verify the link;
+   - **only then start**, and require 0.1.17 to answer. A failed rename or relink leaves T3 **stopped**, never started on a fresh database, and alerts with the recovery command.
+   - **Recovery entrypoint:** `node scripts/t3-upgrade-0118.mjs --recover <backup folder>` (also in `manifest.json` and the desktop note). It takes the same lock and runs the same restore with the same stop proof. It refuses (exit 2) if the manifest belongs to another unit or link, and refuses (exit 9) any partial or ambiguous state.
 8. **Alerts**, each independent: a desktop file `~/Desktop/T3-DOWN-run-this-to-restore-0.1.17.txt`, `notify-send`, and `gh issue comment 594`. They fire when T3 is down at the end, when the stop cannot be proven during a rollback, or on any unexpected error after the stop.
 9. **Messages:** one VP message once T3 is up. After a success, a non-fatal `quick_check` of the ORIGINAL database follows (immutable, nice 19, ionice idle), run only if its WAL is empty; otherwise it is skipped with a note.
 10. **Timers:** the planned-restart timer is re-enabled (`enable --now`) at the end of every path, success or rollback, and this one-shot timer is disabled. The planned-restart unit file is never touched.
-11. **Lock:** every `--run`, live or rehearsal, takes one `flock` (`$XDG_RUNTIME_DIR/t3-upgrade-0118.lock`). The recovery line takes the same lock.
+11. **Lock:** every `--run` and `--recover`, live or rehearsal, takes one `flock` (`$XDG_RUNTIME_DIR/t3-upgrade-0118.lock`) on a file the script itself opened. The lock lasts for the process lifetime, with no environment bypass. A live `--run` refused by the lock still re-enables the planned-restart timer.
+12. **Timer state:** after re-enabling, the script checks that the planned-restart timer is `enabled/active`, and alerts if not. That timer has `Persistent=false`, so re-arming after 23:00 does not fire a second restart tonight; its next fire is tomorrow 23:00 PST.
 
 **Worst case = 90 min** (sum of the step limits):
 
@@ -148,7 +152,7 @@ Results, 2026-12-27 02:31-02:35Z (18:31-18:35 PST), **ALL PASS**:
 | (b) failing health check (expect 0.1.99, 1 min) | 8 | rolled back, link → 0.1.17, 0.1.17 answering, originals moved back |
 | (c) failing working copy (unreadable file in `secrets`) | 8 | originals back, link → 0.1.17, 0.1.17 answering |
 | (d) unprovable stop (another process holds `statev2.sqlite`) | 8 | nothing renamed, no new backup folder, 0.1.17 answering |
-| recovery line with a process holding the database | 1 | refused ("a process still holds the database"), nothing renamed |
+| recovery entrypoint with a process holding the database | 9 | refused ("the stop could not be proven"), nothing renamed; without the holder: exit 0, unit active |
 | (b) with a leftover `-wal` injected at rollback | 8 | the `-wal` set aside as `statev2.sqlite-wal.failed-0118`, not left next to the restored DB |
 | injected failure in the working-copy verification | 8 | rolled back, 0.1.17 answering |
 | injected failure in the link step | 8 | rolled back, 0.1.17 answering |
