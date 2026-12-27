@@ -71,12 +71,18 @@ check "0.1.17 answering after recovery" 'wait_version 0.1.17'; check "link 0.1.1
 check "0.1.18 working set kept aside" 'ls "$R/home/userdata" | grep -q "statev2.sqlite.failed-0118"'
 
 n=$(backups)
+# The original gets a marker table with rows 1..17 (committed, checkpointed by the script's WAL rule).
+rows() { node -e 'const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(process.argv[1], { readOnly: true }); const r = d.prepare("SELECT COUNT(*) n, MAX(x) m FROM rehearsal_marker").get(); console.log(r.n + "/" + r.m)' "$1" 2>/dev/null; }
+marker() { node -e 'const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(process.argv[1]); d.exec("PRAGMA busy_timeout=10000; CREATE TABLE IF NOT EXISTS rehearsal_marker(x); DELETE FROM rehearsal_marker"); for (let i = 1; i <= 17; i++) d.exec("INSERT INTO rehearsal_marker VALUES (" + i + ")"); d.close()' "$R/home/userdata/statev2.sqlite"; }
+marker
 T3U_HEALTH_EXPECT=0.1.99 T3U_UP_MS=60000 T3U_FAULT=sidecar run_case "(b) failing health check (expects 0.1.99 within 1 min), a leftover -wal at rollback" b
 check "exit 8" '[ $code = 8 ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'; check "0.1.17 answering" '[ "$(version)" = 0.1.17 ]'
 B=$(ls -d "$R"/backups/*/ | tail -1)
 check "originals moved back (backup folder emptied of the db)" '[ ! -e "$B/userdata/statev2.sqlite" ] && [ $(backups) = $((n + 1)) ]'
 check "rolled back per log" 'grep -q "phase rolled-back" "$R/case-b.log"'
 check "the new server's sidecars were set aside, not left next to the restored DB" 'grep -q "aside: statev2.sqlite-wal.failed-0118" "$R/case-b.log"'
+check "a real working -wal (row 18, no checkpoint) existed at rollback" 'grep -q "left by a killed writer: [1-9]" "$R/case-b.log"'
+check "restored original reads ONLY rows 1..17 (row 18 not replayed)" '[ "$(rows "$R/home/userdata/statev2.sqlite")" = 17/17 ]'
 
 mkdir -p "$R/home/userdata/secrets" && echo x > "$R/home/userdata/secrets/unreadable-fixture" && chmod 000 "$R/home/userdata/secrets/unreadable-fixture"
 run_case "(c) failing working copy (unreadable file in secrets)" c
@@ -91,6 +97,27 @@ T3U_STOP_MS=20000 run_case "(d) unprovable stop (another process holds statev2.s
 kill $holder 2>/dev/null
 check "exit 8" '[ $code = 8 ]'; check "no new backup folder" '[ $(backups) = $n ]'; check "link 0.1.17" 'readlink "$R/bin/t3" | grep -q 0.1.17'
 check "0.1.17 answering" 'wait_version 0.1.17'; check "stop not proven per log" 'grep -q "stop NOT proven" "$R/case-d.log"'
+
+# (R3) SIGKILL of the script right after the swap (before the link / after the start), then the manual line.
+for at in copied started; do
+  echo "== (R3 kill at $at) SIGKILL of the script, then the manual recovery line"
+  marker
+  n=$(backups)
+  T3U_HANG=$at nice -n 10 node "$here/t3-upgrade-0118.mjs" --rehearsal --run > "$R/case-kill-$at.log" 2>&1 &
+  pid=$!
+  for i in $(seq 1 150); do grep -q "hanging at phase $at" "$R/case-kill-$at.log" && break; sleep 2; done
+  kill -9 $pid; wait $pid 2>/dev/null
+  K=$R/backups/$(ls "$R/backups" | tail -1)
+  check "script was SIGKILLed at phase $at, after the first rename" 'grep -q "^$at " "$K/phase" && [ $(backups) = $((n + 1)) ] && [ -f "$K/userdata/statev2.sqlite" ]'
+  RECOVER=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).recovery)' "$K/manifest.json")
+  sh -c "$RECOVER" > "$R/recover-kill-$at.log" 2>&1; rc=$?
+  check "manual line exit 0" '[ $rc = 0 ]'
+  check "0.1.17 answering, link 0.1.17" 'wait_version 0.1.17 && readlink "$R/bin/t3" | grep -q 0.1.17'
+  check "original DB in place (rows 1..17), backup folder emptied of it" '[ "$(rows "$R/home/userdata/statev2.sqlite")" = 17/17 ] && [ ! -e "$K/userdata/statev2.sqlite" ]'
+  check "working set aside" 'ls "$R/home/userdata" | grep -q "statev2.sqlite.failed-0118"'
+  sh -c "$RECOVER" > "$R/recover-kill-$at-again.log" 2>&1; rc=$?
+  check "second manual run refuses (originals no longer in the backup folder), 0.1.17 still answering" '[ $rc != 0 ] && wait_version 0.1.17'
+done
 
 for fault in verify link; do
   T3U_FAULT=$fault run_case "(fault $fault) injected failure after the swap" $fault

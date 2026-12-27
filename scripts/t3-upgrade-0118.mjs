@@ -244,11 +244,7 @@ function unitCgroupEmpty() {
 const statFields = pid => { const s = readFileSync("/proc/" + pid + "/stat", "utf8"); return s.slice(s.lastIndexOf(")") + 2).split(" "); };
 function unreadableIsSafe(pid, cg) {
   const fields = statFields(pid);
-  // A zombie holds no files, unless it is a thread-group leader whose other threads still live.
-  if (fields[0] === "Z") {
-    const threads = Number(/^Threads:\s+(\d+)$/m.exec(readFileSync("/proc/" + pid + "/status", "utf8"))?.[1]);
-    return threads <= 1 ? { safe: true, why: "zombie" } : { safe: false, why: "zombie leader with " + threads + " live threads" };
-  }
+  // VP ruling: every unreadable process (zombies included) must be outside the unit cgroup.
   let path;
   try { path = readFileSync("/proc/" + pid + "/cgroup", "utf8").trim().split("\n").find(line => line.startsWith("0::"))?.slice(3); }
   catch { return { safe: false, why: "cgroup unreadable" }; }
@@ -344,7 +340,12 @@ async function restoreOriginals(dir, originalsList, oldTarget, keep = []) {
   if (!proven) { systemctl("kill", "-s", "KILL", C.unit); proven = await stopUnit(1 * MIN); }
   if (!proven) return { code: 9, why: "the stop could not be proven, so nothing was renamed" };
   // Rehearsal-only: a sidecar the new server might leave behind after a KILL must be set aside too.
-  if (rehearsal && process.env.T3U_FAULT === "sidecar") writeFileSync(join(userdata, "statev2.sqlite-wal"), "leftover frames");
+  // It is a REAL WAL: a writer commits row 18 into the working DB and dies by SIGKILL (no checkpoint).
+  if (rehearsal && process.env.T3U_FAULT === "sidecar") {
+    sh(process.execPath, ["-e", `const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(${JSON.stringify(join(userdata, "statev2.sqlite"))});
+      d.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO rehearsal_marker VALUES (18)"); process.kill(process.pid, "SIGKILL");`], 30_000);
+    log("rehearsal: working -wal left by a killed writer: " + (present("statev2.sqlite-wal")?.size ?? 0) + " bytes");
+  }
   const missing = originalsList.filter(name => !lstatSync(join(originals, name), { throwIfNoEntry: false }));
   if (missing.length) return { code: 9, why: "originals missing from " + originals + ": " + missing.join(" ") + "; nothing was renamed" };
   const extra = readdirSync(originals).filter(name => !originalsList.includes(name));
@@ -470,7 +471,11 @@ async function run() {
   const WORKING = [...ENTRIES, "statev2.sqlite-journal"]; // every name a server can leave in userdata
   let manifest = { stamp, unit: C.unit, link: C.link, oldTarget: pre.target, versionBefore: before.version, migrationBefore, threadsBefore, originals: names };
   const save = () => { try { durableWrite(join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n"); } catch (error) { log("manifest write FAILED: " + error.message); } };
-  const phase = name => { try { durableWrite(join(dir, "phase"), name + " " + new Date().toISOString() + "\n"); } catch (error) { log("phase write FAILED: " + error.message); } log("phase " + name); };
+  const phase = name => {
+    try { durableWrite(join(dir, "phase"), name + " " + new Date().toISOString() + "\n"); } catch (error) { log("phase write FAILED: " + error.message); } log("phase " + name);
+    // Rehearsal-only: block here so the wrapper can SIGKILL this process at a known phase.
+    if (rehearsal && process.env.T3U_HANG === name) { log("rehearsal: hanging at phase " + name); while (true) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000); }
+  };
   const fault = name => { if (rehearsal && process.env.T3U_FAULT === name) throw new Error("injected rehearsal fault: " + name); };
 
   // The one rollback for every failure after the first rename (checks, exceptions, signals).
