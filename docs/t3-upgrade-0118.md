@@ -28,7 +28,7 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
 
    The proof is structural, with no command-line heuristics:
    - every readable process of this user is checked by inode;
-   - a process whose fds are unreadable (non-dumpable or capability-holding) is accepted only if it is a zombie whose thread group has no live threads, or if its always-readable `/proc/<pid>/cgroup` is **outside** the unit's cgroup subtree **and** its parent chain does not reach the former T3 MainPID;
+   - a process whose fds are unreadable (non-dumpable or capability-holding) is accepted only if its always-readable `/proc/<pid>/cgroup` is **outside** the unit's cgroup subtree (VP ruling; zombies included) **and** its parent chain does not reach the former T3 MainPID;
    - an unreadable cgroup means not proven.
 
    `--preflight` prints every unreadable pid with how the proof judges it.
@@ -54,7 +54,7 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
      - Result: exit 0 in 10 s, with `{"threadId":"mcp:0303151f-…","runId":"run:thread:…:ordinal:1","status":"completed","reply":"OK","error":null}`. The 0.1.18 CLI's `finishRun` prints the same fields.
 7. **Rollback**, one function for every failure after the first rename (a failed check, any exception, or SIGTERM/SIGINT/SIGHUP). A durable `phase` file in the backup folder records swapping/swapped/copied/linked/started/upgraded/rollback/rolled-back. Steps:
    - stop with proof; if needed, KILL and prove again. Not provable after KILL: **nothing is renamed**, exit 9 with alerts.
-   - every recorded original must be in the backup folder, and nothing else may be there; otherwise nothing is renamed (exit 9);
+   - every recorded original must be in the backup folder, and nothing else may be there; this is checked FIRST, otherwise nothing is stopped or renamed (exit 9);
    - rename **every** allowlisted name that exists now aside (`<name>.failed-0118[.N]`, collision-safe). That includes sidecars the new server created (`-wal`, `-shm`, `-journal`), and the whole allowlist, not only the names seen before. Then it verifies no SQLite sidecar is left;
    - rename exactly the recorded originals back and verify each is in place;
    - relink to the recorded 0.1.17 target and verify the link;
@@ -158,6 +158,8 @@ Results, 2026-12-27 02:31-02:35Z (18:31-18:35 PST), **ALL PASS**:
 | injected failure in the link step | 8 | rolled back, 0.1.17 answering |
 | (g) non-dumpable `python3` holding `statev2.sqlite` on stdin, **inside** the unit cgroup | 8 | stop not proven ("inside the T3 unit cgroup"), nothing touched |
 | (h) the same holder **outside** the unit cgroup | 0 | accepted structurally (the documented residual risk), upgrade done |
+| (R2) = (b) with a REAL surviving WAL: original rows 1..17; at rollback a writer commits row 18 into the working DB and is SIGKILLed (no checkpoint) | 8 | the working `-wal`/`-shm` set aside; restored original reads **17 rows, max 17** |
+| (R3) SIGKILL of the script at phase `copied` (after the swap, before the link) and at `started` (0.1.18 up), then the manual line from `manifest.json` | – | manual line exit 0, 0.1.17 answering, link 0.1.17, original (17/17) in place, working set aside; a second manual run refuses without stopping anything |
 
 Codex's leftover-WAL fixture, reproduced with the script's rename order: the original has 17 rows and no sidecars; the working copy commits row 18 in its WAL and "dies" without a checkpoint, leaving `-wal` and `-shm`. After the rollback, every present name is set aside and the original is renamed back. The restored database reads **17 rows, max 17**, so row 18 is not replayed.
 

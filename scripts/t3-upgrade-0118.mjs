@@ -335,6 +335,11 @@ function durableWrite(path, text) {
 // place, relinks atomically, and only then starts.
 async function restoreOriginals(dir, originalsList, oldTarget, keep = []) {
   const originals = join(dir, "userdata");
+  // Validate the backup folder FIRST: an invalid or already-used folder stops nothing and renames nothing.
+  const missing = originalsList.filter(name => !lstatSync(join(originals, name), { throwIfNoEntry: false }));
+  if (missing.length) return { code: 9, why: "originals missing from " + originals + ": " + missing.join(" ") + "; nothing was stopped or renamed" };
+  const extra = readdirSync(originals).filter(name => !originalsList.includes(name));
+  if (extra.length) return { code: 9, why: "unexpected entries in " + originals + ": " + extra.join(" ") + "; nothing was stopped or renamed" };
   formerMainPid = Number((() => { try { return show("MainPID"); } catch { return "0"; } })()) || formerMainPid;
   let proven = await stopUnit(3 * MIN);
   if (!proven) { systemctl("kill", "-s", "KILL", C.unit); proven = await stopUnit(1 * MIN); }
@@ -346,10 +351,6 @@ async function restoreOriginals(dir, originalsList, oldTarget, keep = []) {
       d.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO rehearsal_marker VALUES (18)"); process.kill(process.pid, "SIGKILL");`], 30_000);
     log("rehearsal: working -wal left by a killed writer: " + (present("statev2.sqlite-wal")?.size ?? 0) + " bytes");
   }
-  const missing = originalsList.filter(name => !lstatSync(join(originals, name), { throwIfNoEntry: false }));
-  if (missing.length) return { code: 9, why: "originals missing from " + originals + ": " + missing.join(" ") + "; nothing was renamed" };
-  const extra = readdirSync(originals).filter(name => !originalsList.includes(name));
-  if (extra.length) return { code: 9, why: "unexpected entries in " + originals + ": " + extra.join(" ") + "; nothing was renamed" };
   try {
     for (const name of [...ENTRIES, "statev2.sqlite-journal"]) if (!keep.includes(name) && present(name)) log("aside: " + basename(aside(join(userdata, name))));
     const foreign = [...STATE, "statev2.sqlite-journal"].filter(name => !keep.includes(name) && present(name));
