@@ -1,7 +1,7 @@
 [Unit]
-Description=One-time T3 0.1.18 upgrade at 2026-12-27 23:00 PST (#594)
+Description=One-time T3 0.1.18 trial at 2026-12-28 23:00 PST (#594)
 [Timer]
-OnCalendar=2026-12-27 23:00:00 America/Los_Angeles
+OnCalendar=2026-12-28 23:00:00 America/Los_Angeles
 AccuracySec=1s
 Persistent=false
 Unit=t3shepherd-upgrade-0118.service

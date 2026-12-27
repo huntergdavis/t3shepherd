@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { buildWorkingCopy, copyPlan, durableJson, selectLink, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
+import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold } from "../lib/t3-upgrade-connect-hold.mjs";
+import { firstCommit, newTrial, protectOriginal, startupIssue, trialMs } from "../lib/t3-upgrade-trial.mjs";
+import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
+import { acquireRestartLock, plannedTimer, plannedUnit, restartLockPath, unresolvedUpgrade, upgradeTimer, upgradeTimerPreflight } from "../lib/t3-restart-interlock.mjs";
+
+test("effective T3 startup preserves the lexical userdata path and loopback origin", () => {
+  const unit = "fixture-t3.service", home = "/fixture/t3", link = "/fixture/bin/t3";
+  const opts = { unit, home, link, descriptor: "http://127.0.0.1:3796/.well-known/t3/environment" };
+  const effective = (argv = "", env = "T3CODE_HOME=" + home, extra = "") => () => ({ status: 0, stdout:
+    `Id=${unit}\nExecStart={ path=${link} ; argv[]=${link} serve --host 127.0.0.1 --port 3796 ${argv}; ignore_errors=no ; }\n` +
+    `Environment=${env}\nPassEnvironment=\nUnsetEnvironment=\n${extra}` });
+  assert.equal(readUnitBinding(effective(), opts).userdata, home + "/userdata");
+  assert.equal(readUnitBinding(effective("--base-dir " + home, ""), opts).baseArg, home);
+  assert.throws(() => readUnitBinding(effective("--base-dir " + home + ".0118"), opts), /exact configured base/);
+  assert.throws(() => readUnitBinding(effective("", "T3CODE_HOME=" + home + "/userdata.0118"), opts), /exact configured base/);
+  assert.throws(() => readUnitBinding(effective("", undefined, "EnvironmentFiles=/fixture/override\n"), opts), /secondary environment source/);
+  assert.throws(() => readUnitBinding(effective("--dev-url https://example.invalid"), opts), /prevent verifying/);
+});
+
+function temp(t) {
+  const dir = mkdtempSync(join(tmpdir(), "t3-0118-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test("identity checks by value without emitting the synthetic identity or signer bytes", t => {
+  const dir = temp(t), original = join(dir, "original"), candidate = join(dir, "candidate");
+  for (const p of [original, candidate]) {
+    mkdirSync(join(p, "secrets"), { recursive: true });
+    writeFileSync(join(p, "environment-id"), "hidden-fixture-id\n");
+    writeFileSync(join(p, "secrets/server-signing-key.bin"), "hidden-fixture-signing-bytes");
+  }
+  const check = () => spawnSync("/bin/sh", ["scripts/auth-check.sh", "--userdata", candidate, "--reference-userdata", original], { encoding: "utf8" });
+  const same = check();
+  assert.equal(same.status, 0, same.stderr);
+  assert.match(same.stdout, /environment identity unchanged=True; signing key unchanged=True/);
+  assert.doesNotMatch(same.stdout + same.stderr, /hidden-fixture/);
+  writeFileSync(join(candidate, "secrets/server-signing-key.bin"), "other-hidden-fixture-bytes");
+  const changed = check();
+  assert.equal(changed.status, 1);
+  assert.match(changed.stdout, /signing key unchanged=False/);
+  assert.doesNotMatch(changed.stdout + changed.stderr, /hidden-fixture/);
+});
+
+// Reproduce Astra A against the actual publish primitive, without a live T3.
+test("journal loops over partial writes and refuses zero progress or a false write receipt", t => {
+  const path = join(temp(t), "phase.json");
+  let writes = 0;
+  const original = { phase: "stopped", detail: "x".repeat(211) };
+  durableJson(path, original, (fd, bytes, from, count) => {
+    writes++;
+    return writeSync(fd, bytes, from, Math.min(count, 77));
+  });
+  assert.ok(writes > 1);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), original);
+  assert.throws(() => durableJson(path, { phase: "activating" }, () => 0), /progress/);
+  assert.throws(() => durableJson(path, { phase: "activating" }, (fd, _bytes, _from, count) => writeSync(fd, Buffer.alloc(count, 65))), /read-back mismatch/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), original);
+});
+
+test("slot topology handles the missing-selector gap, rejects partial activation and never replaces unexpected objects", t => {
+  const dir = temp(t), u = join(dir, "userdata"), link = join(dir, "t3");
+  const a = "/fixture/t3-0.1.17-linux-x64/t3", b = "/fixture/t3-0.1.18-linux-x64/t3";
+  const layout = () => topology(dir, link, a, b);
+  mkdirSync(u); writeFileSync(join(u, "statev2.sqlite"), "original"); symlinkSync(a, link);
+  const ino = lstatSync(join(u, "statev2.sqlite")).ino;
+  assert.equal(layout().selected, "real");
+  assert.throws(() => selectLink(u, "userdata.0118", null), /unexpected|expected/);
+  renameSync(u, u + ".0117");
+  assert.equal(layout().selected, "missing");
+  selectLink(u, "userdata.0117", null);
+  assert.equal(layout().selected, "old");
+  mkdirSync(u + ".0118.partial");
+  selectLink(u, "userdata.0118", "userdata.0117");
+  assert.throws(layout, /unexpected userdata/);
+  selectLink(u, "userdata.0117", "userdata.0118");
+  assert.equal(lstatSync(join(u, "statev2.sqlite")).ino, ino);
+  assert.equal(readlinkSync(link), a);
+});
+
+test("private copy preserves WAL, holds Connect/Antigravity and restores exact files at commit", async t => {
+  const dir = temp(t), old = join(dir, "userdata.0117"), stage = join(dir, "userdata.0118.partial"), working = join(dir, "userdata.0118");
+  for (const name of ["providers/antigravity", "secrets", "logs"]) mkdirSync(join(old, name), { recursive: true });
+  const settings = '{ "providerInstances": {"agy": {"driver":"antigravity","config":{"enabled":true}}, "codex":{"driver":"codex"}}, "projectSettingsOverrides":{"p":{"providerInstances":{"agy":{"enabled":true}}}} }\n';
+  for (const [name, value] of Object.entries({
+    "statev2.sqlite": "DB", "statev2.sqlite-wal": "original WAL", "statev2.sqlite-shm": "derived", "logs/old.log": "old log",
+    "secrets/cloud-cli-oauth-token.bin": "fake opaque OAuth", "secrets/cloud-link-ed25519-key-pair.bin": "fake original signer",
+    "secrets/server-signing-key.bin": "fake local auth key", "providers/antigravity/profile": "old profile", "settings.json": settings,
+  })) writeFileSync(join(old, name), value);
+  const originalWal = lstatSync(join(old, "statev2.sqlite-wal")).ino;
+  const snapshot = holdSnapshot(old);
+  const plan = copyPlan(old, { exclude: hideConnect, mounts: new Set() });
+  await buildWorkingCopy(old, stage, plan, (a, b) => cpSync(a, b, { recursive: true, preserveTimestamps: true }));
+  verifyWorkingCopy(stage, plan);
+  connectHold(old, stage, snapshot);
+  renameSync(stage, working);
+  assert.equal(readFileSync(join(working, "statev2.sqlite-wal"), "utf8"), "original WAL");
+  assert.notEqual(lstatSync(join(working, "statev2.sqlite-wal")).ino, originalWal);
+  assert.ok(!existsSync(join(working, "statev2.sqlite-shm")) && !existsSync(join(working, "logs")));
+  assert.ok(!existsSync(join(working, "secrets/cloud-cli-oauth-token.bin")));
+  const held = JSON.parse(readFileSync(join(working, "settings.json"), "utf8"));
+  assert.equal(held.providerInstances.agy.enabled, false);
+  assert.equal(held.providerInstances.agy.config.enabled, false);
+  assert.equal(held.projectSettingsOverrides.p.providerInstances.agy.enabled, false);
+  writeFileSync(join(working, "secrets/cloud-link-ed25519-key-pair.bin"), "fake trial signer");
+  writeFileSync(join(working, "providers/antigravity/profile"), "trial profile");
+  assert.equal(readFileSync(join(old, "providers/antigravity/profile"), "utf8"), "old profile");
+  verifyConnectHold(old, working, snapshot, true);
+  writeFileSync(join(working, "secrets/cloud-cli-oauth-token.bin"), "fake broken hold");
+  assert.throws(() => verifyConnectHold(old, working, snapshot, true), /Connect hold/);
+  connectRelease(old, working, snapshot);
+  connectRelease(old, working, snapshot); // stopped COMMIT continuation is idempotent
+  assert.deepEqual(holdSnapshot(working), snapshot);
+  assert.equal(readFileSync(join(working, "settings.json"), "utf8"), settings);
+  assert.equal(readFileSync(join(working, "secrets/cloud-cli-oauth-token.bin"), "utf8"), "fake opaque OAuth");
+  assert.equal(lstatSync(join(old, "statev2.sqlite-wal")).ino, originalWal);
+  assert.throws(() => copyPlan(old, { mounts: new Set([join(old, "providers/antigravity")]) }), /mount or symlink/);
+  symlinkSync("statev2.sqlite", join(old, "bad-link"));
+  assert.throws(() => copyPlan(old, { mounts: new Set() }), /mount or symlink/);
+});
+
+test("minute 44 commit wins, minute 45 cannot commit, and reboot cannot start uncommitted candidate", t => {
+  const boot = "308fa0a7-4bb8-47d2-8863-5f2446c28bb5";
+  const otherBoot = "68aa776f-d370-4c12-848c-f36962404647";
+  const trial = newTrial({}, true, boot, trialMs, 0, 1000);
+  const before = 44 * 60_000;
+  const fence = firstCommit(trial, boot, before, 1000 + before);
+  assert.equal(fence.stage, "restoring");
+  assert.throws(() => firstCommit(trial, boot, trialMs, 1000 + trialMs), /expired/);
+  assert.throws(() => firstCommit(trial, otherBoot, 0, 0), /expired/);
+  const trialStart = { pair: "new", phase: "trial", trial, fence: null, boot, timerActive: true, now: before };
+  assert.equal(startupIssue(trialStart), null);
+  assert.match(startupIssue({ ...trialStart, boot: otherBoot }), /previous boot/);
+  assert.match(startupIssue({ ...trialStart, timerActive: false }), /no bounded/);
+  assert.match(startupIssue({ ...trialStart, fence, phase: "commit-restoring" }), /resume --commit/);
+  assert.equal(startupIssue({ ...trialStart, fence: { ...fence, stage: "ready" }, phase: "commit-ready", timerActive: false, boot: otherBoot }), null);
+  assert.match(startupIssue({ ...trialStart, fence, pair: "old" }), /stale/);
+  const dir = temp(t), original = join(dir, "userdata.0117");
+  mkdirSync(original); writeFileSync(join(original, "statev2.sqlite"), "original");
+  protectOriginal(original);
+  assert.equal(lstatSync(original).mode & 0o222, 0);
+  assert.equal(lstatSync(join(original, "statev2.sqlite")).mode & 0o222, 0);
+  chmodSync(original, 0o700); // permit cleanup of this synthetic fixture
+});
+
+test("normal restart fails closed on killed cutover even after the process lock is free", t => {
+  const dir = temp(t), u = join(dir, "userdata"), link = join(dir, "t3"), b = join(dir, "backups"), j = join(b, "userdata-0118");
+  mkdirSync(u); mkdirSync(j, { recursive: true }); symlinkSync("/fixture/t3-0.1.17-linux-x64/t3", link);
+  durableJson(join(j, "phase.json"), { phase: "stopped" });
+  renameSync(u, u + ".0117");
+  assert.match(unresolvedUpgrade(b, dir, link), /not terminal/);
+  durableJson(join(j, "phase.json"), { phase: "rolled-back" });
+  assert.match(unresolvedUpgrade(b, dir, link), /unresolved/);
+  selectLink(u, "userdata.0117", null);
+  assert.equal(unresolvedUpgrade(b, dir, link), null);
+  writeFileSync(join(j, "phase.json"), "{");
+  assert.match(unresolvedUpgrade(b, dir, link), /unreadable/);
+});
+
+test("upgrade preflight refuses an active/queued normal service and enabled normal timer due within 24h", () => {
+  const start = Date.parse("2026-12-27T23:00:00Z");
+  let status = "inactive", job = "", enabled = "enabled", due = start + 3600_000;
+  const systemctl = (...args) => {
+    const unit = args.find(a => a.endsWith(".timer") || a.endsWith(".service"));
+    const next = unit === plannedTimer ? "@" + due / 1000 : "n/a";
+    return { status: 0, stdout: unit === plannedUnit ?
+      `ActiveState=${status}\nJob=${job}\n` : `LoadState=loaded\nUnitFileState=${unit === plannedTimer ? enabled : "enabled"}\nActiveState=active\nNextElapseUSecRealtime=${next}\n` };
+  };
+  assert.match(upgradeTimerPreflight(systemctl, start).problems[0], /within 24/);
+  due += 24 * 3600_000;
+  assert.deepEqual(upgradeTimerPreflight(systemctl, start).problems, []);
+  enabled = "disabled"; status = "activating";
+  assert.match(upgradeTimerPreflight(systemctl, start).problems[0], /activating/);
+  status = "inactive"; job = "215 /org/fake";
+  assert.match(upgradeTimerPreflight(systemctl, start).problems[0], /queued/);
+});
+
+const target = Date.parse("2026-12-29T07:00:00Z") / 1000;
+function timerFixture(dir, { onlyUpgrade = false, fail, wrongElapse, queued } = {}) {
+  const bin = join(dir, "bin"), file = join(dir, "state.json");
+  mkdirSync(bin);
+  writeFileSync(file, JSON.stringify({ states: { [plannedTimer]: !onlyUpgrade, [upgradeTimer]: onlyUpgrade }, calls: [], fail, wrongElapse, queued }));
+  writeFileSync(join(bin, "date"), `#!/bin/sh\nif [ "$#" = 1 ] && [ "$1" = +%s ]; then echo ${target - 3600}; else exec /usr/bin/date "$@"; fi\n`, { mode: 0o700 });
+  writeFileSync(join(bin, "systemctl"), `#!/usr/bin/python3
+import json,os,sys,time
+p=os.environ['FIXTURE']
+with open(p) as f:s=json.load(f)
+a=[v for v in sys.argv[2:] if v!='--timestamp=unix']; op=a[0]
+u=next((v for v in a if v.endswith(('.timer','.service'))),'')
+yes=s['states'].get(u)
+normal=${JSON.stringify(plannedTimer)}
+due=max(${target}+86400,int(time.time())+3600) if u==normal else ${target}+int(bool(s.get('wrongElapse')))
+n='@'+str(due) if yes else 'n/a'
+rc=0
+if op in ('enable','disable'):
+ if s.get('fail')==op+':'+u:s['fail']=None;rc=1
+ else:s['states'][u]=op=='enable'
+ s['calls'].append([op,u,s['states'].copy()])
+ with open(p,'w') as f:json.dump(s,f)
+elif op=='is-active':print('active' if yes else 'inactive');rc=0 if yes else 3
+elif op=='is-enabled':print('enabled' if yes else 'disabled');rc=0 if yes else 1
+elif op=='show':
+ if u.endswith('.service'):print(('219 /org/fake' if s.get('queued') else '0') if 'Job' in a else 'inactive')
+ elif '--value' in a:print(n)
+ else:
+  print('LoadState=loaded')
+  print('UnitFileState='+('enabled' if yes else 'disabled'))
+  print('ActiveState='+('active' if yes else 'inactive'))
+  print('NextElapseUSecRealtime='+n)
+else:rc=2
+sys.exit(rc)
+`, { mode: 0o700 });
+  return { file, env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, XDG_RUNTIME_DIR: dir, FIXTURE: file } };
+}
+const readTimerFixture = f => JSON.parse(readFileSync(f.file));
+for (const [name, mode, setup, code, armed] of [
+  ["arm success", "--arm", {}, 0, upgradeTimer],
+  ["wrong calendar", "--arm", { wrongElapse: true }, 1, plannedTimer],
+  ["upgrade enable failure", "--arm", { fail: "enable:" + upgradeTimer }, 1, plannedTimer],
+  ["normal disable failure", "--arm", { fail: "disable:" + plannedTimer }, 1, plannedTimer],
+  ["queued normal service", "--arm", { queued: true }, 1, plannedTimer],
+  ["undo success", "--undo", { onlyUpgrade: true }, 0, plannedTimer],
+  ["undo enable failure", "--undo", { onlyUpgrade: true, fail: "enable:" + plannedTimer }, 1, plannedTimer],
+  ["undo disable failure", "--undo", { onlyUpgrade: true, fail: "disable:" + upgradeTimer }, 1, plannedTimer],
+]) test("transactional timer " + name, t => {
+  const f = timerFixture(temp(t), setup);
+  const p = spawnSync("/bin/sh", ["scripts/t3-upgrade-0118-arm.sh", mode], { env: f.env, encoding: "utf8" });
+  const { calls, states } = readTimerFixture(f);
+  assert.equal(p.status, code, p.stderr);
+  assert.equal(calls[0][0], "enable");
+  assert.ok(calls.every(([, , at]) => Object.values(at).some(Boolean)), "never strands both timers");
+  assert.deepEqual(Object.keys(states).filter(k => states[k]), [armed]);
+  assert.match(p.stdout, /planned-t3-restart\.timer/);
+});
+
+test("separate service cleanup rearms after SIGKILL but never rearms for a blocked invocation", t => {
+  const dir = temp(t), f = timerFixture(dir, { onlyUpgrade: true });
+  const run = (mode, env = {}) => spawnSync(process.execPath, ["scripts/t3-upgrade-0118.mjs", mode],
+    { env: { ...f.env, ...env }, encoding: "utf8" });
+  const release = acquireRestartLock(restartLockPath(dir));
+  try {
+    assert.equal(run("--run").status, 2);
+    assert.equal(run("--recover").status, 2);
+    assert.equal(run("--rearm").status, 2);
+    assert.deepEqual(readTimerFixture(f).calls, []);
+  } finally { release(); }
+  assert.equal(run("--rearm", { EXIT_CODE: "exited", EXIT_STATUS: "2" }).status, 0);
+  assert.deepEqual(readTimerFixture(f).calls, []);
+  const killed = run("--rearm", { EXIT_CODE: "killed", EXIT_STATUS: "KILL" });
+  assert.equal(killed.status, 0, killed.stderr);
+  assert.deepEqual(Object.keys(readTimerFixture(f).states).filter(k => readTimerFixture(f).states[k]), [plannedTimer]);
+  assert.match(readFileSync("packaging/t3shepherd-upgrade-0118.service", "utf8"), /^ExecStopPost=.*t3-upgrade-0118\.mjs --rearm$/m);
+});

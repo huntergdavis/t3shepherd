@@ -1,103 +1,116 @@
 #!/usr/bin/env python3
-"""Scratch-only fixtures and independent content fingerprints for the 0.1.18 rehearsal."""
+"""Scratch-only SQLite/WAL fixtures and independent userdata fingerprints."""
 import hashlib
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
+import subprocess
 import sys
+from urllib.request import build_opener, ProxyHandler, Request
 
 
-ENTRIES = (
-    "statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "settings.json",
-    "server-owner.sqlite", "server-owner.sqlite-journal", "relay-clients", "secrets",
-    "keybindings.json", "model-manifest.json",
-)
-MAIN, WAL, SHM = ENTRIES[:3]
+MAIN = "statev2.sqlite"
+SHARED = {Path("providers/antigravity-acp"), Path("usage-home")}
 
 
 def seed(root):
-    for name, content in {"settings.json": "{}", "keybindings.json": "[]", "model-manifest.json": "{}"}.items():
-        dest = root / name
-        if not dest.exists():
-            dest.write_text(content)
-    sqlite3.connect(root / "server-owner.sqlite").close()
-    (root / "server-owner.sqlite-journal").touch()
-    for name in ("relay-clients", "secrets"):
-        (root / name).mkdir(exist_ok=True)
-        (root / name / "crash-matrix-fixture").write_text(name + " fixture\n")
-    assert (root / MAIN).is_file()
+    """One original row in main; the other 16 live only in an uncheckpointed WAL."""
     db = sqlite3.connect(root / MAIN)
     db.executescript("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"
-                     "CREATE TABLE IF NOT EXISTS crash_matrix(x);"
-                     "DELETE FROM crash_matrix; INSERT INTO crash_matrix VALUES (17);")
-    assert (root / WAL).stat().st_size > 0 and (root / SHM).is_file()
-    os._exit(0)  # no SQLite close/checkpoint: preserve a real, nonempty original WAL
+                     "CREATE TABLE IF NOT EXISTS rehearsal_marker(x);"
+                     "DELETE FROM rehearsal_marker; INSERT INTO rehearsal_marker VALUES (1);")
+    assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    db.executemany("INSERT INTO rehearsal_marker VALUES (?)", [(i,) for i in range(2, 18)])
+    db.commit()
+    assert (root / (MAIN + "-wal")).stat().st_size > 0
+    assert (root / (MAIN + "-shm")).is_file()
+    os._exit(0)  # leave the committed WAL, without closing/checkpointing SQLite
 
 
-def fingerprint(root, backup):
-    for name in ENTRIES:
-        # SQLite can regenerate its WAL index. The rehearsal checks it separately before startup.
-        if name == SHM:
+def fingerprint(root):
+    records = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root)
+        # These two deliberately shared scopes are tested separately by refreshing a
+        # synthetic token through the candidate and observing it after rollback.
+        if any(rel == shared or shared in rel.parents for shared in SHARED):
             continue
-        saved = backup / name if backup else None
-        source = saved if saved and saved.exists() else root / name
-        if not source.exists():
-            continue
-        for path in [source, *sorted(source.rglob("*"))]:
-            logical = Path(name) / path.relative_to(source)
-            if path.is_dir():
-                print(f"dir  {logical}")
-            else:
-                with path.open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                print(f"{digest}  {logical}")
+        st = path.lstat()
+        data = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+        if stat.S_ISREG(st.st_mode):
+            with path.open("rb") as stream:
+                data.append(hashlib.file_digest(stream, "sha256").hexdigest())
+        elif path.is_symlink():
+            data.append(os.readlink(path))
+        records[str(rel)] = data
+    print(json.dumps(records, sort_keys=True))
 
 
-def corrupt(case, path):
-    if case == "truncated":
-        path.write_text('{"originals": [')
-        return
-    manifest = json.loads(path.read_text())
-    if case == "empty":
-        manifest["originals"] = []
-    elif case == "missing-main":
-        manifest["originals"].remove(MAIN)
-    elif case == "duplicate":
-        manifest["originals"].append(MAIN)
-    elif case == "traversal":
-        manifest["originals"].append("../" + MAIN)
-    elif case in ("stamp", "unit", "link", "oldTarget"):
-        manifest[case] = "unrelated"
-    elif case == "foreign-inode":
-        manifest["identities"][MAIN]["ino"] = "0"
-    elif case == "wrong-size":
-        manifest["identities"][MAIN]["size"] = "0"
-    elif case == "retag":
-        manifest["stamp"] = path.parent.name
-    elif case == "main-only":
-        manifest["originals"] = [MAIN]
-        manifest["identities"] = {MAIN: manifest["identities"][MAIN]}
-    else:
-        raise ValueError(case)
-    path.write_text(json.dumps(manifest) + "\n")
+def cookie_probe(root, jar, pair):
+    # Loopback-only synthetic browser authorization. Store the cookie out of logs,
+    # never pass it on argv, and use the same origin for all three probes.
+    base = str(root / "home")
+    origin = "http://127.0.0.1:3796"
+    opener = build_opener(ProxyHandler({}))
+
+    def request(path, cookie=None, body=None):
+        headers = {"Origin": origin}
+        if cookie:
+            headers["Cookie"] = cookie
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode() if body is not None else None
+        return opener.open(Request(origin + path, data=data, headers=headers), timeout=30)
+
+    with request("/.well-known/t3/environment") as response:
+        identity = json.load(response)["environmentId"]
+    if pair:
+        cli = root / "bin/t3"
+        result = subprocess.run([str(cli), "auth", "pairing", "create", "--base-dir", base,
+                                 "--label", "synthetic-0118-rehearsal", "--json"], check=True, timeout=45,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd=base,
+                                env={"HOME": base, "PATH": "/usr/bin:/bin", "T3CODE_HOME": base})
+        credential = json.loads(result.stdout)["credential"]
+        with request("/api/auth/browser-session", body={"credential": credential}) as response:
+            assert json.load(response).get("authenticated") is True
+            cookies = SimpleCookie()
+            for header in response.headers.get_all("Set-Cookie", []):
+                cookies.load(header)
+            usable = [item for item in cookies.values() if item.value]
+            assert len(usable) == 1
+            with jar.open("x") as stream:
+                stream.write(usable[0].OutputString(attrs=[]))
+            jar.with_suffix(".identity").write_text(identity)
+    cookie = jar.read_text()
+    assert jar.with_suffix(".identity").read_text() == identity
+    with request("/api/auth/session", cookie=cookie) as response:
+        assert json.load(response).get("authenticated") is True
+    with request("/api/projects", cookie=cookie) as response:
+        assert response.status == 200
 
 
 command, *args = sys.argv[1:]
-if command == "entries":
-    print(*ENTRIES)
-elif command == "seed":
+if command == "seed":
     seed(Path(args[0]))
+elif command == "fingerprint":
+    fingerprint(Path(args[0]))
 elif command == "registry":
-    # Exercise real team_directory, but never read the host's registry or bind a real role.
+    # Real team_directory, but do not open the host's registry or bind a real role.
     db = sqlite3.connect(args[0])
     db.executescript("CREATE TABLE bindings(environment_id TEXT, project TEXT, role TEXT, thread TEXT, until TEXT);"
                      "CREATE TABLE scoped_project_names(id TEXT, environment_id TEXT, title TEXT, repository TEXT, canonical TEXT);")
     db.close()
+elif command == "cookie":
+    cookie_probe(Path(args[0]), Path(args[1]), args[2] == "pair")
 elif command == "serve":
-    root, port = Path(args[0]), args[1]
+    root = Path(args[0])
+    assert args[1] == "--base-dir" and args[3:6] == ["--host", "127.0.0.1", "--port"]
+    home, port = args[2], args[6]
+    assert home == str(root / "home") == os.environ.get("T3CODE_HOME")
     cli = str(root / "bin/t3")
-    home = str(root / "home")
     # Don't inherit the user's service environment, provider credentials, login shell or bus.
     os.execve(cli, [cli, "serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home, "--no-browser"], {
         "HOME": home, "SHELL": "/bin/sh", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
@@ -106,9 +119,5 @@ elif command == "serve":
         "T3CODE_HOME": home, "T3CODE_ENVIRONMENT_LABEL": "T3 upgrade rehearsal", "T3CODE_INSTALL_BIN_DIR": str(root / "bin"),
         "T3CODE_TELEMETRY_ENABLED": "false", "T3CODE_OTEL_SDK_DISABLED": "true",
     })
-elif command == "fingerprint":
-    fingerprint(Path(args[0]), Path(args[1]) if len(args) == 2 else None)
-elif command == "corrupt":
-    corrupt(args[0], Path(args[1]))
 else:
     raise ValueError(command)

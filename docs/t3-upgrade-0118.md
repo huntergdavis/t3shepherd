@@ -1,147 +1,83 @@
-# One-time T3 0.1.18 upgrade, 2026-12-27 23:00 PST (#594)
+# One-time T3 0.1.17 → 0.1.18 upgrade (#594)
 
-`scripts/t3-upgrade-0118.mjs` is one node file with every live path as a constant. It runs outside T3
-from `packaging/t3shepherd-upgrade-0118.service` (oneshot, `TimeoutStartSec=infinity`), which
-`packaging/t3shepherd-upgrade-0118.timer` fires once at 2026-12-27 23:00 America/Los_Angeles.
+**Window: December 28, 2026 at 23:00 PST (December 29 at 07:00 UTC).** December 26 and 27 were NO-GO. December 27 keeps the normal 23:00 restart. The VP's written GO and the owner's no-reauthorization gate are separate requirements. Without both, keep the normal restart armed and leave the upgrade timer disabled.
 
-The rules: **nothing is deleted**, and **0.1.17 is started only on verified original files**. If recovery cannot prove their identity, it refuses rather than starting on uncertain data.
+## What changes on disk
 
-**The December 26 window was a NO-GO.** The approved replacement window is December 27 at 23:00 PST; arming still requires the VP's separate written GO.
+The live base stays `~/.local/share/t3shepard/t3`. Both versions derive the loopback-web cookie name from the configured userdata pathname, so do not change `T3CODE_HOME`, `--base-dir`, or the loopback origin in any unit drop-in. Preflight and both startups verify the effective unit binding before using the same logical `userdata/statev2.sqlite` path. After a proven stop, the script renames the **whole** `userdata` directory to its sibling `userdata.0117` and points `userdata` back to it. It does not checkpoint, rename individual files, or split the original DB from its WAL.
 
-## Design: swap, not restore
+The script builds a private `userdata.0118.partial` on the same filesystem. It copies the stopped directory, including the main DB and original WAL, but not logs or the derived `statev2.sqlite-shm`. It verifies the whole copy, including its SQLite header, and syncs it before publishing it by rename as `userdata.0118`. Source symlinks and mounts in copied data are refused, not followed. The script will not replace an existing candidate or staging directory.
 
-1. **Preflight** (read only). Every item must hold:
-   - the binary reports `0.1.18`;
-   - the tarball sha256 equals both the pinned value and `SHA256SUMS`;
-   - the staged binary's sha256 equals the pinned value of the tarball member `t3-linux-x64/t3`;
-   - `~/.local/bin/t3` points at the 0.1.17 binary;
-   - `statev2.sqlite` is a regular file;
-   - the backup root is on the userdata filesystem, so renames are atomic;
-   - free space ≥ max(40 GB, state + 20 GB).
+**No directories or credential files are shared.** The fully private trial excludes the audited Connect OAuth/link/relay/mint/replay files before the first 0.1.18 start. Its private settings disable Antigravity instances and project reenablement overrides. Local browser sessions, identity, signing keys, and unrelated secrets are preserved. Do not manually enable Connect or Antigravity or open the server browser to refresh logins during trial. External provider homes, worktrees and the Desk's separate Antigravity quota check are unchanged.
 
-   1× state is enough, because the originals are renamed rather than copied: the only extra space is one working copy. 2026-12-27 02:36Z: free 65.1 GB, state 14.8 GB → OK.
-2. **Idle wait**, at most 30 minutes, using the planned restart's read-only predicate. 0.1.17 must answer. The live thread count and the descriptor's `databaseMigration` (164) are recorded.
-3. **Stop with proof** (3 min). Every item must hold:
-   - `systemctl show` reports `Id` = the expected unit (every query's exit status is checked; a failed query = not proven);
-   - `ActiveState` is inactive or failed;
-   - MainPID is 0;
-   - the unit cgroup reports `populated 0` in `cgroup.events` (covers the whole subtree), or the cgroup is gone;
-   - no process of this user holds a state file, compared by **device+inode** over `/proc/*/fd`.
+The activation clock starts **before changing the first selector**: 15 minutes for both selector changes, start, migrations, descriptor/version, thread count, MCP and the zero-cost Pi smoke (up to 5 minutes inside the deadline). `T3_UPGRADE_UP_MINUTES=15..30` is a service setting if the VP chooses a larger window. The **separate 25-minute copy/verification budget** is additional downtime. Preflight requires enough space for the full configured copy plus 20 GB, with a 40 GB floor; this is not the size of the old file allowlist. An empty rehearsal does not predict full-volume copy or migration time.
 
-   The proof is structural, with no command-line heuristics:
-   - every readable process of this user is checked by inode;
-   - a process whose fds are unreadable (non-dumpable or capability-holding) is accepted only if its always-readable `/proc/<pid>/cgroup` is **outside** the unit's cgroup subtree (VP ruling; zombies included) **and** its parent chain does not reach the former T3 MainPID;
-   - an unreadable cgroup means not proven.
+T3 is stopped while **both** the data selector and binary link change; they are not one filesystem transaction. The script verifies the pair before starting either version. The same live flock covers the upgrade, manual recovery, and the entire normal planned restart. State lives in `upgrade-backups/userdata-0118/phase.json`: each update writes and verifies a temporary file, fsyncs it, atomically publishes it, fsyncs the directory and verifies the result. A nonterminal or unreadable phase keeps the normal restart from starting; the journal is not authority for where the originals live.
 
-   `--preflight` prints every unreadable pid with how the proof judges it.
+## Trial, COMMIT and rollback
 
-   **Residual risk:** a foreign process of the same user, outside T3's cgroup and not descended from T3, that opened the database by hand and made itself non-dumpable cannot be seen.
+There are four recognized userdata layouts: an untouched real directory, a missing logical path in the original directory rename gap, and a logical link to either complete slot. In the gap, `userdata.0117` is still the whole original. Recovery refuses unexpected paths and never selects a partial candidate. It proves T3 stopped, selects the original directory and 0.1.17 binary, verifies both, then starts 0.1.17. The new or partial copy is retained. A second recovery on the already-running original does not stop it. A signal during manual recovery lets that same flow finish or writes an alert with the exact recovery command; timer errors append to, rather than replace, recovery alerts.
 
-   Before stopping, write a durable, unsealed recovery intent with the main DB's identity and the manual recovery command. Until the intent is sealed, no files may have moved: recovery requires an empty backup, the 0.1.17 link, and the same regular main DB inode. If 0.1.17 is already answering, recovery is a no-op. Otherwise, recovery proves the stop and records the quiescent state before starting.
+The trial has an independent systemd user timer with a **45-minute deadline starting before activation**. It takes the same lock and restores 0.1.17 if the VP has not committed. The T3 startup guard refuses an unfinished trial after reboot or loss of the timer, and reports the one command to recover. Wait for the VP's explicit decision after observing at least 15 minutes of healthy trial. Without COMMIT, the timer wins at the deadline.
 
-   Not proven: restart 0.1.17 unchanged and end, exit 8 (or alert if it doesn't answer).
-4. **No checkpoint (VP rule, swap design).** Nothing writes the originals: they are only renamed and stay bit-exact, WAL included. The post-upgrade `quick_check` of the original runs only if its WAL is empty or absent, otherwise it is skipped with a note.
-5. **Swap.**
-   - A new 0700 folder `upgrade-backups/<UTC stamp>/userdata/` holds the originals. Preflight creates nothing. After proving the stop and **before the first rename**, the script fsyncs the sealed manifest (allowlisted names and their device, inode, size and mtime) and the phase journal. The main DB must be a regular file. If sealing or journaling fails, nothing is renamed.
-   - The **originals are renamed** into it: the `statev2.sqlite` trio as-is, `settings.json`, `server-owner.sqlite` (+ journal), `relay-clients`, `secrets`, `keybindings.json` and `model-manifest.json`.
-   - Free space is measured again with T3 stopped (copy size + 20 GB) and the backup folder must be on the same mount.
-   - A **working copy** is made back into `userdata` (`cp -a --reflink=auto`, sizes per file, SQLite header magic, a 25-minute shared budget). **Never copy `statev2.sqlite-shm`** or count it in the copy budget: 0.1.18 builds its own WAL index. The original `-shm` stays in the backup alongside the DB and WAL. The new binary's sha256 is checked again.
-   - Any failure renames the partial working entries aside, renames the originals back, and starts 0.1.17 (exit 8).
-6. **Switch** the link (temp symlink + rename), start, then check against **one absolute 15-minute deadline that starts before the link switch**; a late reply counts as a failure. The checks:
-   - version contains 0.1.18 (3 answers in a row);
-   - DB migration before → after;
-   - thread count ≥ before;
-   - one MCP call (`team_directory`, up to 3 tries);
-   - one Pi turn with the free model `opencode-go/iceman-contributor-free` via `pilot-pi`, with a 5-minute limit. The CLI JSON must have a non-empty `runId`, `status: "completed"` and the reply exactly `OK`; anything else rolls back.
-     - Preflight also checks that the model is zero-cost in `~/.pi/agent/models-store.json`.
-     - Smoke against the **live 0.1.17** T3, 2026-12-27T02:58Z, an allowed one-off on the free model: `t3 thread start --base-dir … --provider pilot-pi --model opencode-go/iceman-contributor-free --title "[smoke 0.1.18 prep]" --wait --json /home/hunter/workspace/t3shepard "Reply with the single word OK."`.
-     - Result: exit 0 in 10 s, with `{"threadId":"mcp:0303151f-…","runId":"run:thread:…:ordinal:1","status":"completed","reply":"OK","error":null}`. The 0.1.18 CLI's `finishRun` prints the same fields.
-7. **Rollback**, one control flow for failures after the journaled intent (including SIGTERM/SIGINT/SIGHUP). A durable `phase` file records swapping/swapped/copied/linked/started/upgraded/rollback/rolled-back.
-   - Validate **before stopping or moving anything**. The backup must be a canonical run directory and the manifest must match its stamp, unit, link and old target. Reject missing/malformed manifests, missing main DB, duplicate names, non-allowlisted paths and unexpected backup entries (exit 9). For a sealed manifest every original is matched by identity in the backup or already in `userdata`. A working copy with the right name is not an original. If the main DB is already back, an unrecorded SQLite sidecar also blocks startup.
-   - Stop with proof; if needed, KILL and prove again. Not provable after KILL: **nothing is renamed**, exit 9 with alerts.
-   - Move working counterparts aside (`<name>.failed-0118[.N]`, collision-safe), then restore each original not already in place. Small files first; quarantine foreign SQLite sidecars before restoring the DB trio in order `-shm`, `-wal`, main. An interrupted rollback can resume after any of these renames.
-   - Verify every original in `userdata`, record a durable restore receipt, verify the 0.1.17 link, and check the main DB is still the recorded regular file (inode, size and mtime). **Only then start** and require 0.1.17 to answer. A failed rename or relink leaves T3 stopped and alerts with the recovery command.
-   - **Recovery entrypoint:** `node scripts/t3-upgrade-0118.mjs --recover <canonical backup folder>`, in `manifest.json` and the desktop note. After SIGKILL, rerun this command, not `--run`. Once the verified 0.1.17 is answering on the recorded main DB inode, recovery is a no-op even if SQLite has changed sidecars since start. The receipt is not permission to start on a changed DB.
-8. **Alerts**, each independent: a desktop file `~/Desktop/T3-DOWN-run-this-to-restore-0.1.17.txt`, `notify-send`, and `gh issue comment 594`. They fire when T3 is down at the end, when the stop cannot be proven during a rollback, or on any unexpected error after the stop.
-9. **Messages:** one VP message once T3 is up. After a success, a non-fatal `quick_check` of the ORIGINAL database follows (immutable, nice 19, ionice idle), run only if its WAL is empty; otherwise it is skipped with a note.
-10. **Timers:** the planned-restart timer is re-enabled (`enable --now`) at the end of every path, success or rollback, and this one-shot timer is disabled. The planned-restart unit file is never touched.
-11. **Lock:** live `--run` and `--recover` share one `flock` (`$XDG_RUNTIME_DIR/t3-upgrade-0118.lock`) on a file the script itself opened. The lock lasts for the process lifetime. Rehearsals lock only their own backup root. A live `--run` refused by the lock still re-enables the planned-restart timer.
-12. **Timer state:** after re-enabling, the script checks that the planned-restart timer is `enabled/active`, and alerts if not. That timer has `Persistent=false`, so re-arming after 23:00 does not fire a second restart tonight; its next fire is tomorrow 23:00 PST.
-
-**Worst case ≤ 90 min** (sum of the step limits):
-
-| Step | Limit |
-|---|---|
-| preflight (two sha256 checks) | ~2 |
-| idle wait | 30 |
-| 0.1.17 answering | 5 |
-| stop proof | 3 |
-| working copy | 25 |
-| up-check (version, threads, MCP, Pi ≤ 5 inside it) | 15 |
-| rollback (stop 3, kill + re-prove 1, renames, start 5) | 9 |
-
-With `T3_UPGRADE_UP_MINUTES=30` the total is 105 min. After a success, the non-fatal helper check (≤ 6 min) and the quick_check run with T3 already up, outside the downtime.
-
-**Expected downtime and the migration risk:**
-- **Rehearsal:** on an empty database the downtime was about 16 s (02:59:25 stopped → 02:59:41 0.1.18 answering, migration 164 → 185). That is **not representative** of the 14.8 GB database.
-- **Live:** the downtime is the working copy (14.8 GB on ext4: roughly 1–5 min, longer under load) plus 0.1.18's start with **21 migrations**. How long those take on 14 GB is **not known**. I have not measured it, and I cannot size the long ones from here.
-- **If 0.1.18 does not answer within the up-check limit:** **automatic rollback** to 0.1.17 on the original files (renames, about 1 min plus start). The migrated working copy is kept as `*.failed-0118`.
-- **If the VP prefers a longer migration window** (decide knowingly: the total becomes 105 min), add before arming:
-
-  ```sh
-  mkdir -p ~/.config/systemd/user/t3shepherd-upgrade-0118.service.d
-  printf '[Service]\nEnvironment=T3_UPGRADE_UP_MINUTES=30\n' > ~/.config/systemd/user/t3shepherd-upgrade-0118.service.d/up.conf
-  systemctl --user daemon-reload
-  ```
-
-  `T3_UPGRADE_UP_MINUTES` is the only setting live mode reads. It accepts 15 to 30 and refuses anything else.
-
-**Helpers (non-fatal):** after a success, the VP message reports whether the Desk, the approval watcher and the completion wake reconnected (active unit, and a subscription-alert state written after the restart with `disconnectedAt: null`, waiting up to 6 min), as a warning. The fatal checks are only version, thread count, MCP call and Pi turn. The quick_check comes after success, outside this budget.
-
-Exit codes: 0 upgraded; 10 upgraded but the quick_check of the original database failed (no rollback, loud message); 8 not upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable, or rollback failed; 2 refused, locked or bad usage.
-
-## Install (VP) — December 27, 2026 (PST)
-
-Before 22:15, any time:
+**Return to 0.1.17 on the originals before COMMIT** (also after SIGKILL or a trial reboot):
 
 ```sh
-cd ~/workspace/t3shepard-current                                    # with this merged
+cd ~/workspace/t3shepard-current && node scripts/t3-upgrade-0118.mjs --recover
+```
+
+**COMMIT, only on the VP's explicit word and before expiry:**
+
+```sh
+cd ~/workspace/t3shepard-current && node scripts/t3-upgrade-0118.mjs --commit
+```
+
+COMMIT proves 0.1.18 stopped and publishes a durable forward-only fence before restoring the original Connect files and settings byte-for-byte from the current, quiescent 0.1.17 tree. It preserves trial-only files aside and performs a short second 0.1.18 restart at the same pathname. It verifies the existing authorization and Connect link state, confirms settings bytes, cancels the deadline timer, and leaves the originals read-only for at least seven days (no deletion). If interrupted after the fence, **run the same `--commit` command again**; the startup guard refuses a partially restored configuration. Recovery after that fence refuses to start 0.1.17 because the original token/trust state may be stale. It never points 0.1.17 at the migrated DB.
+
+**Disarm the upgrade and restore the normal nightly timer:**
+
+```sh
+cd ~/workspace/t3shepard-current && sh scripts/t3-upgrade-0118-arm.sh --undo
+```
+
+Recovery also re-arms the normal timer and verifies its future elapse, and the upgrade unit's independent `ExecStopPost` does so after termination, including SIGKILL. A process refused by the flock does not change timers. Re-arming a timer is not permission to restart an unresolved cutover: the planned restart checks the lock and journal first. Both timers use `Persistent=false`. If a controller reports a failure, use the printed state and instructions; do not manually start T3 on an unverified selector pair.
+
+## Install (VP) — December 28, 2026 (PST)
+
+Confirm the integrated SHA is running from `~/workspace/t3shepard-current`, including the normal restart's new interlock, and that the authorization inventory and private-copy session-continuity test passed. The deployed helpers must open the logical path afresh, use RPC, or bind the base/parent directory; a mount pinned directly to `userdata` or the database inode would keep seeing the old copy. Verify helper reconnection afterward. No one should print credential or environment values.
+
+Before the written GO, the approved operator can copy the units without arming anything:
+
+```sh
+cd ~/workspace/t3shepard-current
 cp packaging/t3shepherd-upgrade-0118.service packaging/t3shepherd-upgrade-0118.timer ~/.config/systemd/user/
+mkdir -p ~/.config/systemd/user/t3shepard-t3.service.d
+cp packaging/t3shepherd-upgrade-0118.guard.conf ~/.config/systemd/user/t3shepard-t3.service.d/70-upgrade-0118-guard.conf
 systemctl --user daemon-reload
 ```
 
-At 22:15:
+At the 21:30 review, confirm the private cookie file is supplied through `T3_UPGRADE_COOKIE_FILE` to the upgrade service and the operator's commands. Configure only its pathname in a private service drop-in; never place the cookie value in configuration or logs. The expiry service inherits only that path when it verifies the old instance. The guard drop-in must not change the effective base path or origin.
+
+**Only after the VP's written GO at 22:15 PST on December 28:**
 
 ```sh
-nice -n 10 node scripts/t3-upgrade-0118.mjs --preflight             # must print "preflight OK" (exit 0)
+cd ~/workspace/t3shepard-current
+sh scripts/t3-upgrade-0118-arm.sh --arm
+node scripts/t3-upgrade-0118.mjs --preflight
 ```
 
-**Only after the VP's written GO at 22:15**, run the reversible command pair. It disables the normal timer, so never run it without a GO:
+The arm helper enables the one-shot **first** and verifies that its next elapse is exactly December 28 at 23:00 PST, then disables the normal timer and verifies it has no elapse and its service is neither running nor queued. Undo enables the normal timer **first**. On an error either direction it attempts to restore the normal timer, disables the one-shot, and prints both states; failure to verify that safe state is urgent. `--preflight` is read-only and prints both timers; it rejects an active/activating or queued normal restart, or its enabled timer due within 24 hours. That is why preflight is done **after** the authorized swap, not while tonight's normal timer is still armed. If either command fails, abort and run the `--undo` command above immediately. **Undo before December 28 at 23:00 PST** is the no-upgrade path; during the trial use `--recover` for the selected data/binary pair as well.
+
+The script runs `scripts/auth-check.sh` read-only in preflight, verifies environment identity and signing-key bytes against the original before activation, and checks again within the startup deadline. If the operator supplies `T3_UPGRADE_COOKIE_FILE`, point it to a private owner-owned 0600 file with one cookie of the form `name=value`; never print or send its contents. The checker sends it only to the unchanged loopback origin. Live preflight and COMMIT require the file; a standalone metadata check without it explicitly reports the browser check as skipped.
+
+During TRIAL, recheck the same owner authorization inventory, helper access and timer states. If an authorization is lost and cannot be explained within 15 minutes, recover to 0.1.17 **before COMMIT**. Link/relay and actual provider credential continuity require the operator's gate; neither a green synthetic rehearsal nor an active process clears it. Never roll back ordinary operation after the forward-only fence. The post-COMMIT check of the original DB is immutable and skipped when its preserved WAL is nonempty.
+
+Exit codes: `0` upgraded/recovered or preflight passed; `2` refused by lock or bad usage; `8` preflight refused, no upgrade, or safely rolled back; `9` unverified recovery/state/timers (read the alert); `10` upgraded, original quick-check did not pass.
+
+## Full isolated rehearsal
 
 ```sh
-systemctl --user disable --now t3shepherd-planned-t3-restart.timer && systemctl --user enable --now t3shepherd-upgrade-0118.timer
-systemctl --user list-timers --all | grep -E "planned-t3-restart|upgrade-0118"   # expect only t3shepherd-upgrade-0118 at 23:00
-journalctl --user -fu t3shepherd-upgrade-0118.service               # watch
+sh scripts/t3-upgrade-0118-rehearsal.sh
 ```
 
-Undo (abort before 23:00 PST on December 27, 2026). This re-arms that night's normal restart:
-
-```sh
-systemctl --user disable --now t3shepherd-upgrade-0118.timer && systemctl --user enable --now t3shepherd-planned-t3-restart.timer
-systemctl --user list-timers --all | grep -E "planned-t3-restart|upgrade-0118"   # expect t3shepherd-planned-t3-restart at 23:00, no upgrade timer
-```
-
-(The units were renamed to `t3shepherd-upgrade-0118.*`; there is no `t3-upgrade-0118.timer`.)
-
-**If the install block is never run** (no GO), there is nothing to do: the normal planned-restart timer stays armed and does its 23:00 restart on 0.1.17. Copying the unit files and running `daemon-reload` arms nothing.
-
-After the run the script itself re-enables the planned-restart timer and disables the one-shot timer. The backup folder stays; the VP decides when to remove it.
-
-## Rehearsal
-
-`sh scripts/t3-upgrade-0118-rehearsal.sh` creates a unique directory under `~/workspace/t3shepherd-scratch` and a matching temporary user unit. It starts copies of the real release binaries with an allowlisted environment, synthetic userdata, a scratch Desk registry and a new loopback port. It stops and unlinks only that throwaway unit and retains its logs in scratch.
-
-- The script uses `T3U_*` overrides only in rehearsal mode; it refuses the live unit, paths and loopback port 3773. It does not send VP messages or touch the live timer. The Pi turn is skipped because the throwaway server has no provider.
-- On the success path the rehearsal checks migration **164 → 185** and a real, isolated MCP round trip. The working-WAL failure case commits row 18 and SIGKILLs the writer without a checkpoint; restored 0.1.17 must answer with **17 rows, max 17**. Other cases cover unprovable stop, interrupted restore, and failure to start the restored old unit.
-- The crash matrix sends SIGKILL and SIGTERM at each named boundary: read-only checks, the durable stop intent, the stop and sealed journal, each original rename and copy, link/start, each health check, and each rollback quarantine and restore. Recovery must put 0.1.17 back on its original DB. SHA-256 fingerprints cover the stopped original files, including the WAL, before first rename and again before restored 0.1.17 can modify them. The derived `-shm` is checked separately at the copy boundary. A second recovery must preserve the running PID and do no more moves.
-- The malformed-state cases require exit 9 with no stop, relink or rename. They cover absent/truncated manifests, invalid `originals`, incorrect run binding, foreign inode/size, a missing or non-regular main DB, unrecorded sidecars, and noncanonical run paths.
+The harness uses copied releases, synthetic auth and SQLite/WAL data, a scratch Desk registry, a disposable user unit/deadline timer and loopback port 3796. It never operates on live units/timers or sends a Pi turn. It verifies 164 → 185 and isolated team-directory MCP, a 17-row original whose main file alone contains only one row, and unchanged old bytes and inodes during trial. The crash matrix covers directory rename/link, partial copy, both selectors, start, and automatic/manual recovery with SIGKILL, SIGTERM and injected failures. It checks the same synthetic browser cookie in both versions and after rollback. Additional cases exercise real expiry without COMMIT, main SIGKILL, simulated reboot (timer loss and boot-ID change), expiry racing COMMIT, and COMMIT killed after file restore but before restart. The timer and COMMIT tests scale only rehearsal deadlines. They do not exercise real Connect credentials or a live reboot. Logs identify the scratch path.

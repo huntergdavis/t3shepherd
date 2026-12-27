@@ -1,12 +1,14 @@
 [Unit]
-Description=One-time T3 0.1.17 -> 0.1.18 upgrade (#594), runs outside T3; nothing deleted, 0.1.17 on any doubt
+Description=One-time T3 0.1.17 -> 0.1.18 upgrade (#594), original userdata retained
 # No Wants/Requires/BindsTo/PartOf on t3shepard-t3.service: it must survive stopping T3.
 After=t3shepard-t3.service
 [Service]
 Type=oneshot
 WorkingDirectory=%h/workspace/t3shepard-current
-# The script takes its own flock (shared with rehearsals); every step has its own limit (worst case <= 90 min).
+# The normal planned restart, upgrade and recovery use the same live flock.
 ExecStart=/usr/bin/node scripts/t3-upgrade-0118.mjs --run
+# A separate process restores the timer even when ExecStart was killed. Lock refusals skip rearm.
+ExecStopPost=/usr/bin/node scripts/t3-upgrade-0118.mjs --rearm
 TimeoutStartSec=infinity
 UMask=0077
 NoNewPrivileges=yes

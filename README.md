@@ -2,6 +2,8 @@
 
 A companion workspace for T3 Code, the successor to Dunking Sheep. The owner desk runs alongside the upstream T3 server and standalone Sheep Recall. The [cutover plan](IMPLEMENTATION_AND_CUTOVER.md) describes fleet acceptance and rollback, and the [interface brief](docs/companion-design.md) describes the owner workflows.
 
+The [one-time T3 0.1.18 runbook](docs/t3-upgrade-0118.md) covers the private `userdata` selector, the authorization gate, and the exact trial, COMMIT, undo and recovery commands. Do not arm the upgrade without the VP's written GO.
+
 ## Run the desk
 
 Use Node 22.13 or later. The companion uses Node's standard HTTP and SQLite modules and has no npm runtime dependencies. Start a T3 environment on loopback, then run the companion.

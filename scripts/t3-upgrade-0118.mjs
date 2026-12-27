@@ -1,27 +1,20 @@
 #!/usr/bin/env node
-// One-time T3 0.1.17 -> 0.1.18 upgrade, 2026-12-26 23:00 PST (#594). Runs OUTSIDE T3 from its own
-// user unit. SWAP design: after a proven stop (no checkpoint; nothing writes the originals) the ORIGINAL
-// state files are RENAMED into a new backup folder (instant, never touched again) and a working COPY is made for
-// 0.1.18; a rollback renames the working copy aside and the originals back. Nothing is ever deleted;
-// on any doubt 0.1.17 is started again on the original files.
-//   node scripts/t3-upgrade-0118.mjs --preflight          read only (22:15)
-//   node scripts/t3-upgrade-0118.mjs --run                the upgrade (23:00 timer)
-//   node scripts/t3-upgrade-0118.mjs --rehearsal --run    throwaway unit from T3U_* env; live is refused
-// Exit: 0 upgraded; 10 upgraded but the quick_check of the original (backup) database failed; 8 not
-// upgraded, 0.1.17 running on the originals; 9 T3 down, stop not provable or rollback failed
-// (notify-send + desktop file + issue comment); 2 refused, locked or bad usage.
-// Worst case (step limits): preflight ~2, idle wait 30, 0.1.17 answering 5, stop 3,
-// working copy 25, up-check 15 (version, threads, MCP, Pi <= 5, all inside it), rollback 9 (stop 3,
-// kill + re-prove 1, renames, start 5) = 90 min (105 with T3_UPGRADE_UP_MINUTES=30). After a success
-// the non-fatal helper check (<= 6 min) and the quick_check run with T3 already up.
+// One-time T3 0.1.17 -> 0.1.18 upgrade (#594). Keep the stopped original userdata as
+// userdata.0117; stage a private copy, then select it at the existing logical path.
+// Exit 0 upgraded/recovered, 8 refused or rolled back, 9 needs attention, 10 quick_check failed, 2 usage/lock.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, closeSync, createReadStream, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, writeSync,
-  readlinkSync, realpathSync, renameSync, statSync, statfsSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, createReadStream, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
+  realpathSync, renameSync, statSync, statfsSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { readHelperStates, readRunningTurns, resolveVpThread, sendToThread } from "../lib/planned-t3-restart-host.mjs";
+import { acquireRestartLock, describeTimer, plannedTimer, restartLockPath, timerStatus, unresolvedUpgrade, upgradeJournal, upgradeTimer, upgradeTimerPreflight } from "../lib/t3-restart-interlock.mjs";
+import { buildWorkingCopy, copyPlan, durableJson, entry, mainDb, selectLink, sqliteTrio, syncPath, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
+import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold } from "../lib/t3-upgrade-connect-hold.mjs";
+import { bootIdentity, firstCommit, monotonicMs, newTrial, protectOriginal, readCommit, readTrial, remainingTrial, startupIssue, trialMs } from "../lib/t3-upgrade-trial.mjs";
+import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
 
 const HOME = "/home/hunter";
 const MIN = 60_000;
@@ -39,32 +32,28 @@ const LIVE = Object.freeze({
   backupRoot: HOME + "/.local/share/t3shepard/upgrade-backups",
   desktop: HOME + "/Desktop",
   deskData: HOME + "/.local/share/t3shepard/desk",
-  plannedTimer: "t3shepherd-planned-t3-restart.timer",
-  ownTimer: "t3shepherd-upgrade-0118.timer",
   expect: "0.1.18", healthExpect: "0.1.18", oldVersion: "0.1.17", minFree: 40e9, reserve: 20e9, pi: true,
   piProvider: "pilot-pi", piModel: "opencode-go/iceman-contributor-free", piProject: HOME + "/workspace/t3shepard",
   modelsStore: HOME + "/.pi/agent/models-store.json",
   idleMs: 30 * MIN, stopMs: 3 * MIN, copyMs: 25 * MIN, upMs: 15 * MIN, rollbackStartMs: 5 * MIN, helperMs: 6 * MIN,
 });
-const MAIN_DB = "statev2.sqlite";
-const SHM = MAIN_DB + "-shm";
-const STATE = [MAIN_DB, MAIN_DB + "-wal", SHM];
-const ENTRIES = [...STATE, "settings.json", "server-owner.sqlite", "server-owner.sqlite-journal", "relay-clients", "secrets", "keybindings.json", "model-manifest.json"];
 const here = dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const rehearsal = args.includes("--rehearsal");
-const mode = args.find(arg => arg === "--preflight" || arg === "--run" || arg === "--recover");
-const recoverDir = mode === "--recover" ? args[args.indexOf("--recover") + 1] : undefined;
-if (!mode || args.some((arg, i) => !["--preflight", "--run", "--rehearsal", "--recover"].includes(arg) && !(mode === "--recover" && args[i - 1] === "--recover")) ||
-    (mode === "--recover" && !/^\//.test(recoverDir ?? ""))) {
-  console.error("usage: t3-upgrade-0118.mjs [--rehearsal] --preflight|--run|--recover /abs/backup/folder"); process.exit(2);
+const modes = args.filter(arg => arg !== "--rehearsal");
+const [mode] = modes;
+const argc = mode === "--expire" ? 2 : 1;
+if (modes.length !== argc || args.length !== argc + Number(rehearsal) ||
+    !["--preflight", "--run", "--recover", "--commit", "--expire", "--guard-start", "--rearm"].includes(mode) ||
+    (mode === "--expire" && !/^[a-f0-9-]{36}$/.test(modes[1]))) {
+  console.error("usage: t3-upgrade-0118.mjs [--rehearsal] --preflight|--run|--recover|--commit"); process.exit(2);
 }
 
-// Live mode ignores every override. Rehearsal takes T3U_<NAME> and must not reach anything live.
+// Rehearsal takes T3U_* overrides; it must not reach live state.
 const C = { ...LIVE };
 // The one live knob: the up-check limit (start + migration + checks), 15 to 30 minutes, for a slow
 // migration of the 14 GB database. Set T3_UPGRADE_UP_MINUTES in a unit drop-in if the VP chooses so.
-if (process.env.T3_UPGRADE_UP_MINUTES !== undefined) {
+if (["--run", "--commit", "--preflight"].includes(mode) && process.env.T3_UPGRADE_UP_MINUTES !== undefined) {
   const minutes = Number(process.env.T3_UPGRADE_UP_MINUTES);
   if (!Number.isInteger(minutes) || minutes < 15 || minutes > 30) { console.error("t3-upgrade-0118: T3_UPGRADE_UP_MINUTES must be 15..30"); process.exit(2); }
   C.upMs = minutes * MIN;
@@ -84,30 +73,64 @@ if (rehearsal) {
     liveOrigin(C.descriptor) || real(C.desktop) === real(LIVE.desktop) || (C.pi && real(C.piProject) === real(LIVE.piProject));
   if (liveHit) { console.error("t3-upgrade-0118: rehearsal refused: it names a live unit, link, home, backup root, desktop, project or port 3773"); process.exit(2); }
 }
-// --run and --recover share one live lock. Rehearsal locks only its own backup root.
-// flock(1) locks this process's open file description through an inherited fd until we exit.
-const LOCK = rehearsal ? join(C.backupRoot, ".t3-upgrade-0118.lock") : join(process.env.XDG_RUNTIME_DIR || "/run/user/" + process.getuid(), "t3-upgrade-0118.lock");
-if (mode !== "--preflight") {
-  const fd = openSync(LOCK, "a", 0o600);
-  const locked = spawnSync("/usr/bin/flock", ["-n", "3"], { stdio: ["ignore", "ignore", "ignore", fd] });
-  if (locked.status !== 0) {
-    console.error("t3-upgrade-0118: another run holds " + LOCK + "; refused");
-    if (mode === "--run" && !rehearsal) spawnSync("systemctl", ["--user", "enable", "--now", LIVE.plannedTimer], { timeout: 60_000 });
-    process.exit(2);
-  }
+// ExecStopPost sees the ExecStart service result. A lock/usage refusal hasn't
+// acquired ownership of this upgrade and must not change either timer.
+if (mode === "--rearm" && process.env.EXIT_CODE === "exited" && process.env.EXIT_STATUS === "2") {
+  console.log("t3-upgrade-0118: refused run did not own rearm"); process.exit(0);
+}
+const LOCK = rehearsal ? join(C.backupRoot, ".t3-upgrade-0118.lock") : restartLockPath(process.env.XDG_RUNTIME_DIR);
+let releaseLock;
+if (!["--preflight", "--guard-start"].includes(mode)) {
+  try { releaseLock = acquireRestartLock(LOCK, { wait: mode === "--expire" }); }
+  catch (error) { console.error("t3-upgrade-0118: " + error.message); process.exit(2); }
+  if (!releaseLock) { console.error("t3-upgrade-0118: restart/upgrade lock held; refused"); process.exit(2); }
 }
 
 const userdata = join(C.home, "userdata");
+const newTarget = join(C.runtimeNew, "t3");
+const journalDir = join(C.backupRoot, upgradeJournal);
+const phasePath = join(journalDir, "phase.json");
+const trialPath = join(journalDir, "trial.json");
+const commitPath = join(journalDir, "commit.json");
+const expiryUnit = rehearsal ? C.unit.replace(/\.service$/, "") + "-expiry" : "t3shepherd-upgrade-0118-expiry";
+const getBoot = () => rehearsal && process.env.T3U_BOOT_FILE ? readFileSync(process.env.T3U_BOOT_FILE, "utf8").trim() : bootIdentity();
+const readTopology = () => topology(C.home, C.link, C.oldTarget, newTarget);
 const sh = (file, argv, timeoutMs) => spawnSync(file, argv, { encoding: "utf8", timeout: Math.max(1_000, timeoutMs), killSignal: "SIGKILL" });
+function authorization(path, { reference, serving = false, connect, timeout = 30_000 } = {}) {
+  const args = [join(here, "auth-check.sh"), "--userdata", path];
+  if (reference) args.push("--reference-userdata", reference);
+  if (serving) {
+    args.push("--port", new URL(C.descriptor).port);
+    const cookieFile = rehearsal ? process.env.T3U_COOKIE_FILE : process.env.T3_UPGRADE_COOKIE_FILE;
+    if (cookieFile) args.push("--cookie-file", cookieFile);
+    if (connect) args.push("--connect-state", connect);
+  }
+  const r = sh("/bin/sh", args, timeout);
+  const lines = String(r.stdout ?? "").trim().split("\n");
+  for (const line of lines) if (line) log(line);
+  return { ok: r.status === 0, linked: lines.includes("T3 Connect linked: YES") };
+}
+const checkAuthorization = (...args) => authorization(...args).ok;
 const systemctl = (...argv) => sh("systemctl", ["--user", ...argv], 60_000);
+let originalBinding;
+function verifyUnitBinding() {
+  const binding = readUnitBinding(systemctl, { unit: C.unit, home: C.home, link: C.link, descriptor: C.descriptor,
+    guardScript: fileURLToPath(import.meta.url),
+    rehearsalDriver: rehearsal ? join(here, "t3-upgrade-0118-rehearsal-fixture.py") : undefined });
+  if (originalBinding && JSON.stringify(binding) !== originalBinding) throw new Error("effective T3 unit startup binding changed");
+  originalBinding ??= JSON.stringify(binding);
+  return binding;
+}
 // Forward-path cancellation (Codex F4): a fatal signal only sets `cancelled` and aborts the forward
 // waits; the ONE control flow then runs the rollback. The forward path checks after every await (and
 // yields to deliver pending signals) before any link switch or start.
 let cancelled = null;
 const forwardAbort = new AbortController();
 const sleep = (ms, signal) => new Promise(resolve => {
-  const timer = setTimeout(resolve, Math.max(0, ms));
-  signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  if (signal?.aborted) { resolve(); return; }
+  const finish = () => { clearTimeout(timer); signal?.removeEventListener("abort", finish); resolve(); };
+  const timer = setTimeout(finish, Math.max(0, ms));
+  signal?.addEventListener("abort", finish, { once: true });
 });
 const checkpoint = async () => { await new Promise(resolve => setImmediate(resolve)); if (cancelled) throw new Error("cancelled by " + cancelled); };
 // Rehearsal can pause at more than one boundary: the harness hashes files while stopped and
@@ -164,19 +187,6 @@ const sha256 = path => new Promise((resolve, reject) => {
   const hash = createHash("sha256");
   createReadStream(path).on("data", chunk => hash.update(chunk)).on("end", () => resolve(hash.digest("hex"))).on("error", reject);
 });
-function treeSizes(root) {
-  const out = {};
-  const walk = (path, rel) => {
-    const info = lstatSync(path);
-    if (info.isSymbolicLink()) throw new Error(rel || basename(root) + " is a symlink");
-    if (info.isDirectory()) for (const name of readdirSync(path).sort()) walk(join(path, name), rel + "/" + name);
-    else if (info.isFile()) out[rel] = info.size;
-    else throw new Error((rel || basename(root)) + " is not a regular file");
-  };
-  walk(root, "");
-  return out;
-}
-const bytesOf = sizes => Object.values(sizes).reduce((a, b) => a + b, 0);
 function headerMagic(path) {
   const fd = openSync(path, "r");
   try { const b = Buffer.alloc(16); readSync(fd, b, 0, 16, 0); return b.toString("latin1"); } finally { closeSync(fd); }
@@ -188,10 +198,23 @@ export function versionOf(text) {
   return /\bv?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)\b/.exec(plain)?.[1] ?? "";
 }
 export const sameVersion = (text, want) => { const got = versionOf(text); return got !== "" && got === versionOf(want); };
-const present = name => lstatSync(join(userdata, name), { throwIfNoEntry: false });
-
 async function preflight() {
   const problems = [];
+  try { log("verified logical userdata path: " + verifyUnitBinding().userdata); }
+  catch (error) { problems.push(error.message); }
+  if (!rehearsal) {
+    if (!process.env.T3_UPGRADE_COOKIE_FILE) problems.push("set T3_UPGRADE_COOKIE_FILE to the approved private browser cookie file");
+    try {
+      const { normal, upgrade, problems: conflicts } = upgradeTimerPreflight(systemctl);
+      log(describeTimer(normal));
+      log(describeTimer(upgrade));
+      problems.push(...conflicts);
+    } catch (error) { problems.push("timer preflight: " + error.message); }
+  }
+  try {
+    const reason = unresolvedUpgrade(C.backupRoot, C.home, C.link);
+    if (reason) problems.push(reason + "; run --recover first");
+  } catch (error) { problems.push("upgrade journal: " + error.message); }
   const version = sh(join(C.runtimeNew, "t3"), ["--version"], 60_000);
   if (version.status !== 0 || !sameVersion(version.stdout, C.expect)) problems.push("new binary reports '" + versionOf(version.stdout) + "', not " + C.expect);
   if (!rehearsal) {
@@ -208,30 +231,22 @@ async function preflight() {
     } catch (error) { problems.push("models store unreadable: " + error.message); }
     if (C.piProvider !== "pilot-pi") problems.push("Pi provider must be pilot-pi");
   }
-  let target = "";
-  try { target = readlinkSync(C.link); } catch { problems.push("link " + C.link + " is not a symlink"); }
-  if (target && target !== C.oldTarget) problems.push("link points to " + target + ", expected " + C.oldTarget);
-  let bytes = 0;
+  let bytes = 0, free = 0;
   try {
-    for (const name of ENTRIES) {
-      const info = present(name);
-      if (!info) { if (name === MAIN_DB) problems.push(MAIN_DB + " missing"); continue; }
-      if (STATE.includes(name) && !info.isFile()) problems.push(name + " is not a regular file");
-      const sizes = treeSizes(join(userdata, name));
-      if (name !== SHM) bytes += bytesOf(sizes);
-    }
-  } catch (error) { problems.push("state not readable: " + error.message); }
-  try {
-    // Read only: the nearest existing ancestor of the backup root must be on the userdata filesystem.
-    let anchor = C.backupRoot;
-    while (!existsSync(anchor) && dirname(anchor) !== anchor) anchor = dirname(anchor);
-    if (statSync(anchor).dev !== statSync(userdata).dev) problems.push("backup root is not on the userdata filesystem (renames would not be atomic)");
-    const fs = statfsSync(userdata), free = fs.bavail * fs.bsize;
-    // One working copy is the only extra space (the originals are renamed, not copied), plus the reserve.
+    const layout = readTopology();
+    if (!["real", "old"].includes(layout.selected) || layout.bin !== C.oldTarget ||
+        layout.candidateExists || layout.partialExists) throw new Error("expected the original pair and vacant candidate slots");
+    const plan = copyPlan(layout.original, { exclude: hideConnect });
+    bytes = plan.bytes;
+    holdSnapshot(layout.original); // read/validate only the audited original inputs
+    log("userdata copy is private; Connect files are held out before the candidate starts");
+    const fs = statfsSync(C.home);
+    free = fs.bavail * fs.bsize;
     const need = Math.max(C.minFree, bytes + C.reserve);
-    if (free < need) problems.push("only " + (free / 1e9).toFixed(1) + " GB free, need " + (need / 1e9).toFixed(1) + " GB (state " + (bytes / 1e9).toFixed(1) + " + " + (C.reserve / 1e9) + " reserve)");
-    return { ok: problems.length === 0, problems, free, target, bytes };
-  } catch (error) { problems.push("free space unreadable: " + error.message); return { ok: false, problems, free: 0, target, bytes }; }
+    if (free < need) problems.push("only " + (free / 1e9).toFixed(1) + " GB free, need " + (need / 1e9).toFixed(1) + " GB");
+  } catch (error) { problems.push("userdata preflight: " + error.message); }
+  if (!problems.length && !checkAuthorization(userdata, { serving: true, connect: "inspect" })) problems.push("read-only authorization/Connect preflight failed");
+  return { ok: !problems.length, problems, free, bytes };
 }
 
 // Stop proof (structural, no command-line heuristics):
@@ -289,7 +304,10 @@ function unreadableIsSafe(pid, cg) {
   // VP ruling: every unreadable process (zombies included) must be outside the unit cgroup.
   let path;
   try { path = readFileSync("/proc/" + pid + "/cgroup", "utf8").trim().split("\n").find(line => line.startsWith("0::"))?.slice(3); }
-  catch { return { safe: false, why: "cgroup unreadable" }; }
+  catch (error) {
+    if (error.code === "ENOENT" && !lstatSync("/proc/" + pid, { throwIfNoEntry: false })) throw error; // exited; no remaining fds
+    return { safe: false, why: "cgroup unreadable" };
+  }
   if (!path) return { safe: false, why: "cgroup unknown" };
   const inside = cg.find(unitCg => path === unitCg || path.startsWith(unitCg + "/"));
   if (inside) return { safe: false, why: "inside the T3 unit cgroup " + path };
@@ -303,7 +321,12 @@ function unreadableIsSafe(pid, cg) {
 // Returns the number of holders; throws when the proof cannot be completed.
 function holders(report) {
   const inodes = new Set();
-  for (const name of STATE) { const info = present(name); if (info) inodes.add(info.dev + ":" + info.ino); }
+  for (const dir of [userdata, userdata + ".0117", userdata + ".0118"]) {
+    for (const name of sqliteTrio) {
+      const info = entry(join(dir, name));
+      if (info) inodes.add(info.dev + ":" + info.ino);
+    }
+  }
   const uid = process.getuid(), cg = unitCgroups();
   let held = 0;
   for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) {
@@ -346,205 +369,197 @@ async function stopUnit(ms) {
   while (left(deadline) > 0) { if (stopped()) return true; await sleep(rehearsal ? 250 : 2_000); }
   return stopped();
 }
-function relink(target) {
-  const temporary = C.link + ".t3-upgrade-0118";
-  if (lstatSync(temporary, { throwIfNoEntry: false })) renameSync(temporary, temporary + "." + Date.now()); // never delete
-  symlinkSync(target, temporary);
-  renameSync(temporary, C.link);
+// Re-sample a noisy /proc scan without issuing another stop. An active unit, or
+// inability to prove the stopped state within the existing budget, fails closed.
+async function confirmStopped(deadline, signal) {
+  while (left(deadline) > 0 && !signal?.aborted) {
+    if (stopped()) return true;
+    if (!["inactive", "failed"].includes(show("ActiveState"))) return false;
+    await sleep(Math.min(rehearsal ? 250 : 2000, left(deadline)), signal);
+  }
+  return false;
 }
-function aside(path) {
-  let target = path + ".failed-0118";
-  for (let n = 1; lstatSync(target, { throwIfNoEntry: false }); n++) target = path + ".failed-0118." + n;
-  renameSync(path, target);
-  return target;
-}
-// The manual recovery is ONE locked entrypoint with the same stop proof and checks as the automatic
-// rollback (restoreOriginals below).
 const quote = text => "'" + text.replaceAll("'", "'\\''") + "'";
-const recoveryCommand = dir => "cd " + quote(dirname(here)) + " && node scripts/t3-upgrade-0118.mjs" + (rehearsal ? " --rehearsal" : "") + " --recover " + quote(dir);
+const operatorCommand = "cd " + quote(dirname(here)) + " && node scripts/t3-upgrade-0118.mjs" + (rehearsal ? " --rehearsal" : "");
+const recoveryCommand = operatorCommand + " --recover";
+const commitCommand = operatorCommand + " --commit";
+const desktopNote = join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt");
+const rearmError = "Run: systemctl --user enable --now " + plannedTimer;
 
-// Durable, fsynced write (phase journal and manifest).
-function durableWrite(path, text) {
-  const fd = openSync(path + ".tmp", "w", 0o600);
-  try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(path + ".tmp", path);
-  syncDir(dirname(path));
+function ensureJournal() {
+  mkdirSync(C.backupRoot, { mode: 0o700, recursive: true });
+  if (!entry(journalDir)) { mkdirSync(journalDir, { mode: 0o700 }); syncPath(C.backupRoot); }
+  if (!entry(journalDir)?.isDirectory()) throw new Error("upgrade journal is not a real directory");
 }
-function syncDir(path) {
-  const fd = openSync(path, "r");
-  try { fsyncSync(fd); } finally { closeSync(fd); }
+function phase(name, details = {}) {
+  const journal = phasePath;
+  const now = new Date().toISOString();
+  if (rehearsal && process.env.T3U_FAULT === "journal-" + name) {
+    // Inject a real short first write followed by zero progress. The previous
+    // journal must remain intact, and the next forward operation must not run.
+    let first = true;
+    durableJson(journal, { phase: name, at: now }, (fd, buf, offset, count) => {
+      if (!first) return 0;
+      first = false;
+      return writeSync(fd, buf, offset, Math.min(7, count));
+    });
+  } else durableJson(journal, { phase: name, at: now, ...details });
+  log("phase " + name);
 }
-
-const RESTORE_ORDER = [...ENTRIES.filter(name => !STATE.includes(name)), SHM, MAIN_DB + "-wal", MAIN_DB];
-const DB_WORKING = [...STATE, MAIN_DB + "-journal"];
-const utcStamp = date => date.toISOString().replace(/[-:]/g, "");
-const manifestFile = dir => join(dir, "manifest.json");
-const writeManifest = (dir, manifest) => durableWrite(manifestFile(dir), JSON.stringify(manifest, null, 2) + "\n");
-const lstat = path => lstatSync(path, { bigint: true, throwIfNoEntry: false });
-function identify(path, name) {
-  const info = lstat(path);
-  if (!info) return null;
-  if (!info.isFile() && (STATE.includes(name) || !info.isDirectory())) throw new Error(name + " is not a regular file" + (STATE.includes(name) ? "" : " or directory"));
-  return { kind: info.isFile() ? "file" : "directory", dev: String(info.dev), ino: String(info.ino), size: String(info.size), mtimeNs: String(info.mtimeNs) };
+function readPhase() {
+  if (!entry(phasePath)?.isFile()) throw new Error("missing or invalid upgrade phase");
+  let saved;
+  try { saved = JSON.parse(readFileSync(phasePath, "utf8")); }
+  catch { throw new Error("invalid upgrade phase JSON"); }
+  if (typeof saved?.phase !== "string") throw new Error("invalid upgrade phase");
+  return saved;
 }
-function snapshotOriginals() {
-  const identities = Object.fromEntries(ENTRIES.flatMap(name => {
-    const id = identify(join(userdata, name), name);
-    return id ? [[name, id]] : [];
-  }));
-  if (!identities[MAIN_DB]) throw new Error(MAIN_DB + " is missing");
-  return { originals: Object.keys(identities), identities };
+const timerActive = () => systemctl("is-active", "--quiet", expiryUnit + ".timer").status === 0;
+function cancelExpiry() {
+  if (!entry(trialPath) || !timerActive()) return;
+  const r = systemctl("stop", expiryUnit + ".timer");
+  if (r.status !== 0 || timerActive()) log("deadline timer could not be cancelled; its callback checks the durable state under the lock");
 }
-function matchIdentity(path, name, expected, inodeOnly = false) {
-  const actual = identify(path, name);
-  if (!actual || actual.kind !== expected.kind || actual.dev !== expected.dev || actual.ino !== expected.ino ||
-      (!inodeOnly && actual.kind === "file" && (actual.size !== expected.size || actual.mtimeNs !== expected.mtimeNs)))
-    throw new Error(name + " does not match the recorded original at " + path);
+function scheduleExpiry(trial) {
+  if (timerActive()) throw new Error("a trial expiry timer already exists");
+  const delay = remainingTrial(trial, getBoot());
+  if (delay <= 0) throw new Error("trial deadline already elapsed");
+  const forwarded = rehearsal ? Object.keys(LIVE).map(key => "T3U_" + key.replace(/[A-Z]/g, c => "_" + c).toUpperCase())
+    .concat(["T3U_BOOT_FILE", "T3U_COOKIE_FILE"]) : ["T3_UPGRADE_COOKIE_FILE"];
+  const envArgs = forwarded.filter(key => process.env[key] !== undefined).map(key => "--setenv=" + key + "=" + process.env[key]);
+  const r = sh("systemd-run", ["--user", "--collect", "--unit=" + expiryUnit, "--on-active=" + delay + "ms",
+    "--timer-property=AccuracySec=1us", "--property=Type=oneshot", "--property=TimeoutStartSec=infinity", "--property=UMask=0077", ...envArgs,
+    "--", process.execPath, fileURLToPath(import.meta.url), ...(rehearsal ? ["--rehearsal"] : []), "--expire", trial.id], 60_000);
+  if (r.status !== 0 || !timerActive()) throw new Error("could not arm the independent trial deadline");
+  log("independent trial deadline armed until " + new Date(trial.expiresAt).toISOString());
 }
-function readManifest(dir) {
-  const stamp = basename(dir);
-  if (!/^\d{8}T\d{6}\.\d{3}Z$/.test(stamp) || dir !== join(realpathSync(C.backupRoot), stamp) ||
-      !lstat(dir)?.isDirectory() || realpathSync(dir) !== dir || !lstat(join(dir, "userdata"))?.isDirectory())
-    throw new Error("not a canonical backup run folder");
-  if (!lstat(manifestFile(dir))?.isFile()) throw new Error("manifest.json is missing or not a regular file");
-  const m = JSON.parse(readFileSync(manifestFile(dir), "utf8"));
-  if (m?.stamp !== stamp || m.unit !== C.unit || m.link !== C.link || m.oldTarget !== C.oldTarget || typeof m.sealed !== "boolean")
-    throw new Error("manifest does not belong to this run, unit or link");
-  const names = m.originals;
-  if (!Array.isArray(names) || !names.includes(MAIN_DB) || names.length !== new Set(names).size || names.some(name => !ENTRIES.includes(name)))
-    throw new Error("invalid originals list (must include " + MAIN_DB + " exactly once; allowlisted names only)");
-  const ids = m.identities;
-  if (!ids || typeof ids !== "object" || Array.isArray(ids) || Object.keys(ids).length !== names.length || names.some(name => {
-    const id = ids[name];
-    return !Object.hasOwn(ids, name) || !id || (id.kind !== "file" && (id.kind !== "directory" || STATE.includes(name))) ||
-      ["dev", "ino", "size", "mtimeNs"].some(key => typeof id[key] !== "string" || !(key === "mtimeNs" ? /^-?\d+$/ : /^\d+$/).test(id[key]));
-  })) throw new Error("invalid original identities");
-  return m;
-}
-
-// Both entrypoints validate the same on-disk journal before stopping or moving anything. A valid
-// pre-stop intent authorizes no moves: its backup must be empty and the main DB still be that inode
-// on the old link. Only a fresh, proven-stopped snapshot can seal it and authorize renames/start.
-async function restoreOriginals(dir) {
-  const originals = join(dir, "userdata");
-  const saved = name => join(originals, name), current = name => join(userdata, name);
-  const inBackup = name => lstat(saved(name));
-  const verified = join(dir, "restore-verified");
-  const fail = why => ({ code: 9, why });
-  const waitOld = async () => {
-    const old = await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs);
-    return old.ok ? { code: 8, version: old.version } : fail(C.oldVersion + " is not answering");
-  };
-  let m, pendingNames;
-  const validateLayout = () => {
-    const names = readdirSync(originals);
-    if (names.some(name => !m.originals.includes(name))) throw new Error("unexpected entries in backup userdata");
-    if (names.length && (!m.sealed || !names.includes(MAIN_DB))) throw new Error("backup contains originals without the main DB");
-    if (m.sealed) {
-      for (const name of m.originals) matchIdentity(inBackup(name) ? saved(name) : current(name), name, m.identities[name]);
-      // If the main DB is already in place, there is no safe quarantine step left to run.
-      // Never start it alongside an unrecorded WAL, SHM or rollback journal.
-      if (!names.length && DB_WORKING.some(name => !m.originals.includes(name) && present(name)))
-        throw new Error("unrecorded SQLite sidecar beside the original main DB");
-    } else {
-      if (readlinkSync(C.link) !== C.oldTarget) throw new Error("unsealed intent is not on the old link");
-      matchIdentity(current(MAIN_DB), MAIN_DB, m.identities[MAIN_DB], true);
-    }
-    return RESTORE_ORDER.filter(name => names.includes(name));
-  };
+function guardStart() {
+  // Leave ordinary first-time installs and unrelated 0.1.17 operation alone.
+  if (!entry(journalDir) && !entry(userdata + ".0117") && !entry(userdata + ".0118")) return 0;
   try {
-    m = readManifest(dir);
-    // After a verified start SQLite can rewrite, replace or remove sidecars. A re-run against the
-    // already-running 0.1.17 is a no-op, not permission to start a changed or replacement database.
-    const receipt = lstat(verified);
-    if (receipt && (!m.sealed || readdirSync(originals).length || !receipt.isFile() || readFileSync(verified, "utf8") !== JSON.stringify(m.identities[MAIN_DB])))
-      throw new Error("invalid restore receipt");
-    if ((receipt || !m.sealed) && !readdirSync(originals).length && readlinkSync(C.link) === C.oldTarget) {
-      matchIdentity(current(MAIN_DB), MAIN_DB, m.identities[MAIN_DB], true);
-      if (show("Id") === C.unit && ["active", "activating"].includes(show("ActiveState"))) {
-        const result = await waitOld();
-        if (result.code === 8) log("every original already in place; nothing stopped or set aside");
-        return result;
+    verifyUnitBinding();
+    const t = readTopology(), saved = readPhase();
+    const pair = ["old", "real"].includes(t.selected) && t.bin === C.oldTarget ? "old" :
+      t.selected === "new" && t.bin === newTarget ? "new" : "mixed";
+    const trial = pair === "new" ? readTrial(trialPath) : null;
+    const fenced = !!entry(commitPath);
+    const fence = fenced ? (trial ? readCommit(commitPath, trial) : { stage: "restoring" }) : null;
+    const issue = startupIssue({ pair, phase: saved.phase, trial, fence, boot: getBoot(), timerActive: !fenced && pair === "new" && timerActive() });
+    if (issue) throw new Error(issue);
+    return 0;
+  } catch (error) {
+    log("T3 startup refused: " + error.message + ". Continue: " + (entry(commitPath) ? commitCommand : recoveryCommand));
+    return 1;
+  }
+}
+const fault = name => {
+  if (rehearsal && process.env.T3U_FAULT?.split(",").includes(name)) throw new Error("injected rehearsal fault: " + name);
+};
+const forwardStep = async name => { await pauseAt(name, forwardAbort.signal); await checkpoint(); };
+function assertPair(version) {
+  const t = readTopology();
+  const ok = version === "old" ? ["real", "old"].includes(t.selected) && t.bin === C.oldTarget :
+    t.selected === "new" && t.bin === newTarget;
+  if (!ok) throw new Error("userdata and binary selectors are not the verified " + version + " pair");
+  return t;
+}
+function note(text) {
+  try { writeFileSync(desktopNote, text + "\n", { mode: 0o600 }); }
+  catch (error) { log("desktop recovery note failed: " + error.message); }
+}
+async function startOld() {
+  if (entry(commitPath)) throw new Error("forward-only commit started; the original credentials may be stale");
+  verifyUnitBinding();
+  assertPair("old");
+  if (rehearsal && process.env.T3U_FAIL_OLD_START === "1") throw new Error("injected rehearsal fault: 0.1.17 start");
+  phase("rollback-starting");
+  if (systemctl("start", C.unit).status !== 0) throw new Error("0.1.17 start failed");
+  await pauseAt("rollback-started");
+  if (!(await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs)).ok) throw new Error("0.1.17 is not answering");
+  verifyUnitBinding();
+  if (!checkAuthorization(userdata, { serving: true })) throw new Error("0.1.17 authorization check failed");
+}
+
+// Recovery trusts topology, not journal contents. When interrupting recovery, the
+// installed signal handler only records the signal; this one flow completes or alerts.
+async function restoreOld(why) {
+  if (entry(commitPath)) {
+    log("recovery refused: forward-only commit has begun; the originals' credentials may be stale. Continue: " + commitCommand);
+    return 2;
+  }
+  try {
+    let t = readTopology();  // refuse an unexpected layout before any stop or relink
+    verifyUnitBinding();
+    ensureJournal();
+    if (["real", "old"].includes(t.selected) && t.bin === C.oldTarget && ["active", "activating"].includes(show("ActiveState"))) {
+      if ((await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs)).ok) {
+        if (!checkAuthorization(userdata, { serving: true })) throw new Error("0.1.17 authorization check failed");
+        phase("rolled-back");
+        cancelExpiry();
+        log("0.1.17 already answering on originals; nothing stopped or switched");
+        return 0;
       }
     }
-    pendingNames = validateLayout();
-  } catch (error) { return fail(error.message + "; nothing was stopped or renamed"); }
-
-  try {
+    // A broken journal must not prevent recovery of the positively identified old
+    // slot. Planned restart still fails closed on the nonterminal/invalid journal.
+    try { phase("rollback"); } catch (error) { log("could not record rollback phase: " + error.message); }
+    await pauseAt("rollback");
     formerMainPid = Number(show("MainPID")) || formerMainPid;
-    // Even on the empty-backup path, prove quiescence before authorizing a start.
     let proven = stopped() || await stopUnit(C.stopMs);
-    if (!proven) { systemctl("kill", "-s", "KILL", C.unit); proven = await stopUnit(rehearsal ? C.stopMs : MIN); }
-    if (!proven) return fail("the stop could not be proven, so nothing was renamed");
-    await pauseAt("rollback-stopped");
-    pendingNames = validateLayout();
-    if (!m.sealed) {
-      m = { ...m, ...snapshotOriginals(), sealed: true };
-      writeManifest(dir, m);
+    if (!proven) {
+      systemctl("kill", "-s", "KILL", C.unit);
+      proven = await stopUnit(rehearsal ? C.stopMs : MIN);
     }
-    if (pendingNames.length) {
-      log("to restore: " + pendingNames.join(" "));
-      // A real WAL: the fixture commits row 18 into the working DB and dies by SIGKILL.
-      if (rehearsal && mode === "--run" && ["sidecar", "rollback-matrix"].includes(process.env.T3U_FAULT)) {
-        sh(process.execPath, ["-e", `const { DatabaseSync } = require("node:sqlite"); const d = new DatabaseSync(${JSON.stringify(current(MAIN_DB))});
-          d.exec("PRAGMA wal_autocheckpoint=0; INSERT INTO rehearsal_marker VALUES (18)"); process.kill(process.pid, "SIGKILL");`], 30_000);
-        log("rehearsal: working -wal left by a killed writer: " + (present(MAIN_DB + "-wal")?.size ?? 0) + " bytes");
-        if (process.env.T3U_FAULT === "rollback-matrix") writeFileSync(current(MAIN_DB + "-journal"), "");
-      }
-      const setAside = async name => {
-        if (!present(name)) return;
-        log("aside: " + basename(aside(current(name))));
-        await pauseAt("aside-" + name);
-      };
-      const putBack = async name => {
-        if (rehearsal && mode === "--run" && process.env.T3U_FAULT === "restore-small" && name === "model-manifest.json") throw new Error("injected rehearsal fault: restore of " + name);
-        renameSync(saved(name), current(name));
-        log("restored: " + name);
-        await pauseAt("restored-" + name);
-      };
-      // Small files first. Quarantine *all* foreign SQLite sidecars before putting any DB file back.
-      for (const name of RESTORE_ORDER.filter(name => !STATE.includes(name))) {
-        if (pendingNames.includes(name) || !m.originals.includes(name)) await setAside(name);
-        if (pendingNames.includes(name)) await putBack(name);
-      }
-      for (const name of DB_WORKING) if (pendingNames.includes(name) || !m.originals.includes(name)) await setAside(name);
-      for (const name of RESTORE_ORDER.filter(name => STATE.includes(name) && pendingNames.includes(name))) await putBack(name);
-      if (rehearsal && mode === "--run" && process.env.T3U_FAULT === "restore-after-db") throw new Error("injected rehearsal fault: after the DB trio returned");
-    } else log("every original already in place; nothing set aside");
-    if (validateLayout().length) throw new Error("originals still in backup userdata");
-    // This receipt cannot authorize a start without the strict stopped-state checks above. It only
-    // lets the next recovery recognize an already-running 0.1.17, even if killed during start.
-    syncDir(userdata);
-    syncDir(originals);
-    durableWrite(verified, JSON.stringify(m.identities[MAIN_DB]));
-    await pauseAt("restore-verified");
-    if (readlinkSync(C.link) !== C.oldTarget) relink(C.oldTarget);
-    if (readlinkSync(C.link) !== C.oldTarget) throw new Error("link not back on " + C.oldTarget);
-    await pauseAt("restore-linked");
-    matchIdentity(current(MAIN_DB), MAIN_DB, m.identities[MAIN_DB]);
-    if (rehearsal && process.env.T3U_FAIL_OLD_START === "1") throw new Error("injected rehearsal fault: 0.1.17 start");
-    if (systemctl("start", C.unit).status !== 0) throw new Error("0.1.17 start failed");
-    await pauseAt("restore-started");
-    return waitOld();
-  } catch (error) { return fail("restore stopped (" + error.message + "); the recovery command can resume it"); }
+    if (!proven) throw new Error("cannot prove T3 stopped; no selectors changed");
+    await pauseAt("rollback-stopped");
+    t = readTopology();
+    if (t.selected === "missing" || t.selected === "new") {
+      fault("rollback-data");
+      selectLink(userdata, "userdata.0117", t.selected === "missing" ? null : "userdata.0118");
+    }
+    await pauseAt("rollback-data-selected");
+    fault("rollback-binary");
+    if (!(await confirmStopped(Date.now() + C.stopMs))) throw new Error("lost stop proof before restoring the binary selector");
+    selectLink(C.link, C.oldTarget, t.bin);
+    await pauseAt("rollback-binary-selected");
+    await startOld();
+    phase("rolled-back");
+    cancelExpiry();
+    await pauseAt("rolled-back");
+    note("T3 0.1.17 is running on its original userdata. Candidate files, if any, were retained.");
+    return 0;
+  } catch (error) {
+    await alert("T3 upgrade " + why + " could not restore/verify 0.1.17: " + error.message + ". Recovery: " + recoveryCommand);
+    return 9;
+  }
 }
 
-// Re-enable the normal planned-restart timer (unit file untouched), disable this one-shot, verify.
 async function rearmPlannedTimer(code) {
-  systemctl("enable", "--now", C.plannedTimer);
-  systemctl("disable", C.ownTimer);
-  const enabled = systemctl("is-enabled", C.plannedTimer).stdout.trim(), active = systemctl("is-active", C.plannedTimer).stdout.trim();
-  log("planned-restart timer: " + enabled + "/" + active);
-  if (enabled !== "enabled" || active !== "active") {
-    await alert("T3 upgrade 0118: the normal planned-restart timer could NOT be re-armed (" + enabled + "/" + active + "). Run: systemctl --user enable --now " + C.plannedTimer);
-    return code === 0 ? 9 : code;
+  try {
+    const normal = systemctl("enable", "--now", plannedTimer);
+    const n = timerStatus(systemctl, plannedTimer);
+    const enabled = systemctl("is-enabled", plannedTimer), active = systemctl("is-active", plannedTimer);
+    if (normal.status !== 0 || enabled.status !== 0 || active.status !== 0 ||
+        enabled.stdout.trim() !== "enabled" || active.stdout.trim() !== "active" || n.next === null || n.next <= Date.now())
+      throw new Error("normal timer not verified enabled/active with a future elapse");
+    const own = systemctl("disable", "--now", upgradeTimer);
+    const u = timerStatus(systemctl, upgradeTimer);
+    log(describeTimer(n)); log(describeTimer(u));
+    if (own.status !== 0 || u.enabled !== "disabled" || u.active !== "inactive" || u.next !== null)
+      throw new Error("one-shot not verified disabled/inactive with no elapse");
+  } catch (error) {
+    for (const timer of [plannedTimer, upgradeTimer]) {
+      try { log(describeTimer(timerStatus(systemctl, timer))); } catch { log(timer + ": state unavailable"); }
+    }
+    await alert("T3 upgrade: timer cleanup failed (" + error.message + "). " + rearmError);
+    return code === 0 || code === 8 ? 9 : code;
   }
   return code;
 }
 
 // Alerts are independent: one failing never blocks the others.
 async function alert(text) {
-  try { writeFileSync(join(C.desktop, "T3-DOWN-run-this-to-restore-0.1.17.txt"), text + "\n", { mode: 0o600 }); log("desktop note written"); } catch (error) { log("desktop note FAILED: " + error.message); }
+  try { appendFileSync(join(C.desktop, "T3-DOWN-run-this-to-restore-0.1.17.txt"), new Date().toISOString() + " " + text + "\n", { mode: 0o600 }); log("desktop note appended"); } catch (error) { log("desktop note FAILED: " + error.message); }
   if (!rehearsal) {
     try { const r = sh("notify-send", ["-u", "critical", "T3 upgrade 0.1.18: T3 needs attention", "See ~/Desktop/T3-DOWN-run-this-to-restore-0.1.17.txt"], 15_000); log("notify-send exit " + r.status); } catch (error) { log("notify-send FAILED: " + error.message); }
     try {
@@ -582,264 +597,333 @@ function piTurn(deadline) {
   return { ok, detail: "exit " + r.status + ", run " + (json?.runId || "none") + ", status " + (json?.status ?? "none") };
 }
 
-async function run() {
-  const t0 = Date.now();
-  const pre = await preflight();
-  if (!pre.ok) { log("preflight failed: " + pre.problems.join("; ") + ". Nothing changed."); await tell("T3 upgrade 0.1.18 NOT done: preflight failed (" + pre.problems.join("; ") + "). Nothing was changed; 0.1.17 keeps running."); return 8; }
-  await pauseAt("preflight-checked");
-  let busy = [];
-  for (const end = Date.now() + C.idleMs; ;) {
-    try { busy = readRunningTurns(C.home); } catch { busy = [{ threadId: "unknown" }]; }
-    if (!busy.length || Date.now() >= end) break;
-    await sleep(Math.min(60_000, end - Date.now()));
+async function upCheck(threadsBefore, migrationBefore, deadline) {
+  const checks = [];
+  let failed;
+  const up = await waitVersion(C.healthExpect, deadline, forwardAbort.signal);
+  up.ok ? checks.push("version " + up.version, "DB migration " + migrationBefore + " -> " + lastMigration)
+    : (failed = "version check (last " + (up.version || "no answer") + ")");
+  await forwardStep("version-checked");
+  if (!failed) {
+    const threads = threadCount();
+    checks.push("threads " + threads + " (before " + threadsBefore + ")");
+    if (threads < threadsBefore) failed = "thread count";
+    await forwardStep("threads-checked");
   }
-  await pauseAt("idle-checked");
-  const before = await waitVersion(C.oldVersion, Date.now() + 5 * MIN);
-  if (!before.ok) { log("running version is not " + C.oldVersion + "; nothing changed"); await tell("T3 upgrade NOT done: " + C.oldVersion + " is not answering (" + (before.version || "no answer") + "). Nothing changed."); return 8; }
-  await pauseAt("old-version-checked");
-  const migrationBefore = lastMigration, threadsBefore = threadCount();
-  log("before: " + before.version + ", migration " + migrationBefore + ", " + threadsBefore + " live threads, cut off: " + (busy.map(t => t.threadId).join(" ") || "none"));
-  await pauseAt("inventory-checked");
-
-  // Before stopping anything, publish a no-moves intent bound to the original main DB inode.
-  // This makes the stop -> sealed-journal window recoverable too. Only a sealed journal may swap.
-  const stamp = utcStamp(new Date());
-  mkdirSync(C.backupRoot, { mode: 0o700, recursive: true });
-  const dir = join(realpathSync(C.backupRoot), stamp), originals = join(dir, "userdata");
-  let manifest = { stamp, unit: C.unit, link: C.link, oldTarget: pre.target, versionBefore: before.version, migrationBefore, threadsBefore, sealed: false, recovery: recoveryCommand(dir) };
-  const save = () => { try { writeManifest(dir, manifest); } catch (error) { log("manifest write FAILED: " + error.message); } };
-  const phase = async name => {
-    try { durableWrite(join(dir, "phase"), name + " " + new Date().toISOString() + "\n"); }
-    catch (error) { if (name === "swapping") throw error; log("phase write FAILED: " + error.message); }
-    log("phase " + name);
-    await pauseAt(name, name.startsWith("roll") ? undefined : forwardAbort.signal);
-  };
-  const fault = name => { if (rehearsal && process.env.T3U_FAULT === name) throw new Error("injected rehearsal fault: " + name); };
-
-  // The one rollback for every failure after the journaled intent (checks, exceptions, signals).
-  let rolling = null;
-  const rollback = (why, checks = []) => rolling ??= (async () => {
-    if (cancelled) why = cancelled + " (" + why + ")";
-    log("ROLLBACK: " + why);
-    await phase("rollback");
-    const result = await restoreOriginals(dir);
-    if (result.code === 8) {
-      try { writeManifest(dir, { ...readManifest(dir), outcome: "rolled back after " + why }); }
-      catch (error) { log("could not record rollback outcome: " + error.message); }
+  if (!failed) {
+    let ok = false, tries = 0;
+    while (!ok && tries < 3 && left(deadline) > 0) {
+      tries++;
+      ok = mcpCall(deadline);
+      if (!ok) await sleep(Math.min(5000, left(deadline)), forwardAbort.signal);
+      await checkpoint();
     }
-    await phase(result.code === 8 ? "rolled-back" : "rollback-failed");
-    if (result.code === 8) try { writeFileSync(join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt"), "T3 0.1.18 upgrade ROLLED BACK " + new Date().toISOString() + "; 0.1.17 runs on the original files. Nothing to do.\n", { mode: 0o600 }); } catch { /* informational */ }
-    if (result.code !== 8) {
-      await alert("T3 upgrade 0.1.18 FAILED (" + why + ") and the rollback did not complete: " + result.why + ". Originals: " + originals + ". Recovery (after fixing the cause): " + manifest.recovery);
-      return 9;
-    }
-    await tell(["T3 upgrade 0.1.18 NOT done (" + why + "), ROLLED BACK: " + result.version + " is running on the original files.",
-      ...(checks.length ? ["Checks: " + checks.join("; ") + "."] : []), "The 0.1.18 working set, if any, is kept as *.failed-0118 in " + userdata + "."].join("\n"));
-    return 8;
-  })();
-
-  try {
-    Object.assign(manifest, snapshotOriginals());
-    mkdirSync(dir, { mode: 0o700 });
-    mkdirSync(originals, { mode: 0o700 });
-    syncDir(dirname(dir));
-    logFile = join(dir, "upgrade.log");
-    for (const line of pending.splice(0)) appendFileSync(logFile, line + "\n");
-    writeManifest(dir, manifest);
-    // F2: the recovery instruction exists before any stop or rename.
-    try { writeFileSync(join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt"), "T3 0.1.18 upgrade started " + new Date().toISOString() + ".\nIf T3 is down or not on 0.1.17/0.1.18 after 01:00, restore 0.1.17 on the original files with:\n" + manifest.recovery + "\n(The command is safe to re-run; it resumes a partial restore and refuses an inconsistent one.)\n", { mode: 0o600 }); }
-    catch (error) { log("desktop recovery note FAILED: " + error.message); }
-  } catch (error) {
-    log("backup folder or recovery intent could not be written: " + error.message + "; nothing stopped or renamed");
-    await tell("T3 upgrade 0.1.18 NOT done: the backup folder could not be prepared. Nothing was stopped or renamed.");
-    return 8;
+    checks.push("MCP " + (ok ? "ok" : "FAILED") + " (" + tries + " tries)");
+    if (!ok) failed = "MCP call";
+    await forwardStep("mcp-checked");
   }
-  // From the journaled intent on, fatal signals cancel only the forward path.
-  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => {
-    if (cancelled) return;
-    cancelled = "signal " + signal; log("received " + signal + ": the forward path stops at its next step and rolls back");
-    forwardAbort.abort();
-  });
-  const forwardStep = async name => { await pauseAt(name, forwardAbort.signal); await checkpoint(); };
-  try {
-    await forwardStep("journaled");
+  if (!failed) {
+    const pi = piTurn(deadline);
+    checks.push("Pi " + (pi.ok ? "ok" : "FAILED") + " (" + pi.detail + ")");
+    if (!pi.ok) failed = "Pi turn";
+    await forwardStep("pi-checked");
+  }
+  log("checks: " + checks.join("; "));
+  await forwardStep("checks-complete");
+  if (failed || left(deadline) <= 0) throw new Error(failed || "up-check deadline expired");
+  return { checks, version: up.version };
+}
+
+async function afterTrial(before, after, trial) {
+  if (cancelled) return;
+  let helpers = "not checked (rehearsal)";
+  if (!rehearsal) {
+    try {
+      const states = await readHelperStates(C.deskData);
+      helpers = states.map(({ name, ok, reason }) => name + " " + (ok ? "reconnected" : "NOT reconnected (" + reason + ")")).join("; ");
+    } catch { helpers = "unreadable"; }
+  }
+  log("TRIAL healthy, Connect/Antigravity held; expires " + new Date(trial.expiresAt).toISOString() + "; helpers: " + helpers);
+  await tell("T3 trial " + before.version + " -> " + after.version + " (#594), Connect and Antigravity held. " +
+    "Checks: " + after.checks.join("; ") + ". Helpers: " + helpers + ". Ends " + new Date(trial.expiresAt).toISOString() +
+    " unless the VP commits. Commit: " + commitCommand + ". Recovery: " + recoveryCommand);
+}
+
+async function expire() {
+  // A timer callback that raced a commit or a completed recovery is a no-op.
+  if (entry(commitPath)) { log("trial expiry: forward-only commit already won; no rollback"); return 0; }
+  const saved = readTrial(trialPath);
+  if (saved.id !== modes[1] || !["trial-starting", "trial", "rollback", "rollback-starting"].includes(readPhase().phase)) {
+    log("trial expiry: no matching active trial"); return 0;
+  }
+  const delay = remainingTrial(saved, getBoot());
+  if (delay > 0) await sleep(delay);
+  log("trial deadline elapsed without COMMIT");
+  return restoreOld("trial expiry");
+}
+
+async function commit() {
+  if (readPhase().phase === "rolled-back" && !entry(commitPath)) {
+    log("COMMIT refused: the original 0.1.17 has already been recovered");
+    return 2;
+  }
+  const t = assertPair("new");
+  verifyUnitBinding();
+  const trial = readTrial(trialPath);
+  let fence = entry(commitPath) ? readCommit(commitPath, trial) : null;
+  if (fence?.stage === "ready" && readPhase().phase === "committed") {
+    cancelExpiry();
+    log("already committed; no settings, credentials or processes changed");
+    return 0;
+  }
+  if (!rehearsal && !process.env.T3_UPGRADE_COOKIE_FILE) throw new Error("COMMIT requires T3_UPGRADE_COOKIE_FILE for authorization verification");
+  if (!fence) {
+    const saved = readPhase();
+    if (saved.phase !== "trial" || !Number.isSafeInteger(saved.healthyAt)) throw new Error("no verified healthy trial to commit");
+    const min = rehearsal ? Number(process.env.T3U_TRIAL_MIN_MS ?? 0) : 15 * MIN;
+    if (monotonicMs() - saved.healthyAt < min) throw new Error("wait for at least 15 minutes of healthy trial observation");
+    firstCommit(trial, getBoot()); // fail before stopping if the expiry window has closed
+    verifyConnectHold(t.old, t.candidate, trial.snapshot, true);
+    if (!checkAuthorization(userdata, { reference: t.old, serving: true, connect: "held" }))
+      throw new Error("trial failed its authorization/Connect hold check before COMMIT");
     formerMainPid = Number(show("MainPID")) || 0;
-    // Stop with proof. Not proven: start unchanged and leave the intent unsealed.
-    if (!(await stopUnit(C.stopMs))) {
-      log("stop NOT proven; nothing touched");
-      if (readlinkSync(C.link) !== C.oldTarget) throw new Error("link changed since preflight");
-      matchIdentity(join(userdata, MAIN_DB), MAIN_DB, manifest.identities[MAIN_DB], true);
-      systemctl("start", C.unit);
-      const up = await waitVersion(C.oldVersion, Date.now() + C.rollbackStartMs);
-      if (!up.ok) { await alert("T3 upgrade: stop could not be proven and 0.1.17 is not answering. Nothing was renamed. Recovery: " + manifest.recovery); return 9; }
-      await tell("T3 upgrade NOT done: the stop could not be proven. Nothing was renamed; 0.1.17 is running.");
+    if (!(stopped() || await stopUnit(C.stopMs))) throw new Error("could not prove trial stopped for COMMIT");
+    // Commit and expiry serialize on the flock. Do not lift either hold unless
+    // this forward-only fence was published and verified before the deadline.
+    fence = firstCommit(trial, getBoot());
+    durableJson(commitPath, fence);
+    log("COMMIT accepted; ordinary rollback is disabled");
+  }
+  if (fence.stage === "restoring") {
+    formerMainPid = Number(show("MainPID")) || 0;
+    if (!(stopped() || await stopUnit(C.stopMs))) throw new Error("could not prove trial stopped before restoring its Connect files");
+    phase("commit-restoring");
+    connectRelease(t.old, t.candidate, trial.snapshot);
+    log("Connect files and settings restored byte-exact before restart");
+    await pauseAt("commit-files-restored");
+    protectOriginal(t.old);
+    phase("commit-ready");
+    fence = { ...fence, stage: "ready" };
+    durableJson(commitPath, fence);
+  }
+  assertPair("new");
+  verifyUnitBinding();
+  const deadline = Date.now() + C.upMs;
+  if (!["active", "activating"].includes(show("ActiveState"))) {
+    if (!(await confirmStopped(Math.min(deadline, Date.now() + C.stopMs)))) throw new Error("could not prove the committed T3 unit stopped");
+    if (systemctl("start", C.unit).status !== 0) throw new Error("committed 0.1.18 restart failed");
+  }
+  if (!(await waitVersion(C.expect, deadline)).ok) throw new Error("committed 0.1.18 is not answering");
+  verifyUnitBinding();
+  let authorized = false;
+  do {
+    authorized = checkAuthorization(userdata, { reference: t.old, serving: true, connect: trial.linked ? "linked" : "held", timeout: left(deadline) });
+    if (!authorized && left(deadline) > 0) await sleep(Math.min(5000, left(deadline)));
+  } while (!authorized && left(deadline) > 0);
+  if (!authorized) throw new Error("committed Connect/browser authorization was not verified; do not re-link or roll back");
+  if (JSON.stringify(holdSnapshot(userdata).settings) !== JSON.stringify(trial.snapshot.settings))
+    throw new Error("0.1.18 rewrote settings after the byte-exact restore; verify the version migration before handback");
+  log("COMMIT settings still byte-identical after the 0.1.18 restart");
+  phase("committed");
+  cancelExpiry();
+  note("T3 0.1.18 COMMITTED. Forward only. Read-only originals retained at " + t.old +
+    " for at least seven days (through " + new Date(fence.retainUntil).toISOString() + ").");
+  log("COMMIT verified on 0.1.18; originals remain read-only");
+  if (cancelled) return 0;
+  if (entry(join(t.old, mainDb + "-wal"))?.size > 0) { log("quick_check skipped: original WAL preserved and nonempty"); return 0; }
+  const qc = sh("nice", ["-n", "19", "ionice", "-c", "3", process.execPath, join(here, "t3-backup-quickcheck.mjs"), join(t.old, mainDb)], 90 * MIN);
+  if (qc.status !== 0) {
+    await alert("0.1.18 is committed, but quick_check of the original failed. Do not roll back.");
+    return 10;
+  }
+  return 0;
+}
+
+let rearmNeeded = ["--recover", "--rearm", "--expire", "--commit"].includes(mode);
+async function run() {
+  let mayHaveStopped = false, healthyTrial = false;
+  try {
+    const pre = await preflight();
+    if (!pre.ok) {
+      log("preflight failed: " + pre.problems.join("; ") + "; nothing changed");
       return 8;
     }
-    log("stopped (proven)");
+    rearmNeeded = true;
+    await forwardStep("preflight-checked");
+    let busy = [];
+    for (const end = Date.now() + C.idleMs; ;) {
+      try { busy = readRunningTurns(C.home); } catch { busy = [{ threadId: "unknown" }]; }
+      if (!busy.length || Date.now() >= end) break;
+      await sleep(Math.min(60_000, end - Date.now()), forwardAbort.signal);
+      await checkpoint();
+    }
+    await forwardStep("idle-checked");
+    const before = await waitVersion(C.oldVersion, Date.now() + 5 * MIN, forwardAbort.signal);
+    await forwardStep("old-version-checked");
+    if (!before.ok) { log("0.1.17 is not answering; nothing stopped or switched"); return 8; }
+    const migrationBefore = lastMigration, threadsBefore = threadCount();
+    const oldAuth = authorization(userdata, { serving: true, connect: "inspect" });
+    if (!oldAuth.ok) { log("could not record the existing authorization/link state; nothing changed"); return 8; }
+    await forwardStep("inventory-checked");
+    ensureJournal();
+    phase("prepared");
+    note("T3 upgrade started. To recover the original 0.1.17, run:\n" + recoveryCommand);
+    await forwardStep("journaled");
+    if (!rehearsal) {
+      const { problems } = upgradeTimerPreflight(systemctl);
+      if (problems.length) { phase("aborted"); log(problems.join("; ") + "; nothing stopped or switched"); return 8; }
+    }
+    verifyUnitBinding();
+    assertPair("old");
+    formerMainPid = Number(show("MainPID")) || 0;
+    mayHaveStopped = true;
+    if (!(await stopUnit(C.stopMs))) {
+      // Preserve the existing stop-proof contract: no selector change on an unproved stop.
+      log("stop NOT proven; no selector changed");
+      await startOld();
+      phase("aborted");
+      return 8;
+    }
+    phase("stopped");
     await forwardStep("stopped");
-    matchIdentity(join(userdata, MAIN_DB), MAIN_DB, manifest.identities[MAIN_DB], true);
-    Object.assign(manifest, snapshotOriginals(), { sealed: true });
-    writeManifest(dir, manifest);
-    await forwardStep("sealed");
-    await phase("swapping");
-    await checkpoint();
 
-    // No checkpoint: originals are only renamed, including the WAL and -shm.
-    const names = manifest.originals;
-    for (const name of names) {
-      renameSync(join(userdata, name), join(originals, name));
-      await forwardStep("rename-" + name);
+    let t = assertPair("old");
+    const snapshot = holdSnapshot(t.original); // post-shutdown credentials, not pre-shutdown token bytes
+    const planned = copyPlan(t.original, { exclude: hideConnect });
+    const fs = statfsSync(C.home);
+    if (fs.bavail * fs.bsize < Math.max(C.minFree, planned.bytes + C.reserve)) throw new Error("insufficient space for the stopped userdata copy");
+    if (t.candidateExists || t.partialExists) throw new Error("candidate slot or staging path already exists");
+    if (t.selected === "real") {
+      // This is the only operation on the old tree. Its contents and inode stay
+      // together, including the original WAL. The gap is recoverable from topology.
+      fault("directory-rename");
+      if (entry(t.old)) throw new Error("original slot already exists");
+      renameSync(t.current, t.old);
+      syncPath(C.home);
+      await forwardStep("directory-renamed");
+      fault("initial-data-link");
+      selectLink(t.current, "userdata.0117", null);
+      t = assertPair("old");
     }
-    for (const name of names) matchIdentity(join(originals, name), name, manifest.identities[name]);
-    syncDir(userdata);
-    syncDir(originals);
-    await phase("swapped");
-    await checkpoint();
-    // Re-measure: same mount, and the working copy plus the reserve still fit (stopped state).
-    const copyDeadline = Date.now() + C.copyMs, copyStart = Date.now();
-    let bytes = 0;
-    try {
-      if (statSync(originals).dev !== statSync(userdata).dev) throw new Error("backup folder not on the userdata mount");
-      // -shm is a derived WAL index. Preserve the original by rename, but never copy it.
-      const copyNames = names.filter(name => name !== SHM);
-      let need = 0;
-      for (const name of copyNames) need += bytesOf(treeSizes(join(originals, name)));
-      const fsNow = statfsSync(userdata);
-      if (fsNow.bavail * fsNow.bsize < need + C.reserve) throw new Error("only " + (fsNow.bavail * fsNow.bsize / 1e9).toFixed(1) + " GB free for a " + (need / 1e9).toFixed(1) + " GB copy + " + (C.reserve / 1e9) + " GB reserve");
-      await forwardStep("space-verified");
-      for (const name of copyNames) {
-        const info = lstatSync(join(originals, name));
-        if (info.isSymbolicLink()) throw new Error(name + " is a symlink");
-        const r = sh("cp", ["-a", "--reflink=auto", join(originals, name), join(userdata, name)], left(copyDeadline));
-        if (r.status !== 0) throw new Error("copy of " + name + " failed: " + (String(r.stderr).trim().slice(0, 160) || "time limit"));
-        const a = treeSizes(join(originals, name)), b = treeSizes(join(userdata, name));
-        if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error("working copy of " + name + " differs in size");
-        bytes += bytesOf(a);
-        await forwardStep("copy-" + name);
-      }
-      fault("verify");
-      if (headerMagic(join(userdata, "statev2.sqlite")) !== "SQLite format 3\0") throw new Error("working database header check failed");
-      await checkpoint();
-      // Rehearsal-only: a slow (asynchronous) verify step, so a signal can arrive while it is awaited.
-      if (rehearsal && process.env.T3U_FAULT === "slow-verify") { log("rehearsal: slow verify (30 s)"); await sleep(30_000, forwardAbort.signal); }
-      if (!rehearsal && await sha256(join(C.runtimeNew, "t3")) !== C.binarySha256) throw new Error("new binary sha256 changed since preflight");
-      await checkpoint();
-      if (left(copyDeadline) < 0) throw new Error("copy phase over its time limit");
-      await forwardStep("copy-verified");
-    } catch (error) { return await rollback("working copy failed: " + error.message); }
-    manifest.copy = { bytes, ms: Date.now() - copyStart }; save();
-    await phase("copied");
-    log("working copy ok: " + (bytes / 1e9).toFixed(1) + " GB in " + (manifest.copy.ms / MIN).toFixed(1) + " min");
-    await checkpoint();
-    if (rehearsal && process.env.T3U_FAULT === "rollback-matrix") return await rollback("injected after copying");
+    phase("old-selected");
+    await forwardStep("old-selected");
 
-    // Switch, start, bounded up-check: the clock starts BEFORE the link switch and the start.
-    const upDeadline = Date.now() + C.upMs, upStart = Date.now();
-    fault("link");
+    const plan = copyPlan(t.old, { exclude: hideConnect });
+    const copyDeadline = Date.now() + C.copyMs;
+    phase("copying");
+    await forwardStep("copy-start");
+    fault("copy");
+    await buildWorkingCopy(t.old, t.partial, plan, async (from, to) => {
+      if (left(copyDeadline) <= 0) throw new Error("25-minute copy budget exhausted");
+      const r = sh("cp", ["-a", "--reflink=auto", "--", from, to], left(copyDeadline));
+      if (r.status !== 0) throw new Error("working copy failed for " + basename(from));
+      await forwardStep("copy-entry");
+    });
+    await forwardStep("copy-end");
+    verifyWorkingCopy(t.partial, plan);
+    if (left(copyDeadline) <= 0) throw new Error("25-minute copy budget exhausted during verification");
+    if (headerMagic(join(t.partial, mainDb)) !== "SQLite format 3\0") throw new Error("working DB header is not SQLite");
+    if (!checkAuthorization(t.partial, { reference: t.old, timeout: left(copyDeadline) })) throw new Error("working copy changed environment identity or signing key");
+    connectHold(t.old, t.partial, snapshot);
+    log("Connect/Antigravity held on private copy; original authorization files unchanged");
+    await forwardStep("copy-verified");
+    if (entry(t.candidate)) throw new Error("candidate slot already exists");
+    fault("publish-copy");
+    renameSync(t.partial, t.candidate);
+    syncPath(C.home);
+    phase("copied");
+    await forwardStep("copied");
+    if (!rehearsal && await sha256(newTarget) !== C.binarySha256) throw new Error("new binary digest changed since preflight");
     await checkpoint();
-    relink(join(C.runtimeNew, "t3"));
-    await phase("linked");
+    const duration = rehearsal ? Number(process.env.T3U_TRIAL_MS ?? trialMs) : trialMs;
+    if (!Number.isSafeInteger(duration) || duration <= 0) throw new Error("invalid trial duration");
+    const trial = newTrial(snapshot, oldAuth.linked, getBoot(), duration);
+    durableJson(trialPath, trial);
+    phase("trial-starting");
+    scheduleExpiry(trial);
+    await forwardStep("trial-armed");
+    const upStart = Date.now(); // BEFORE the first activation link change
+    const upDeadline = upStart + C.upMs;
     await checkpoint();
-    if (systemctl("start", C.unit).status !== 0) return await rollback("0.1.18 start failed");
-    await phase("started");
+    if (!(await confirmStopped(Math.min(upDeadline, Date.now() + C.stopMs), forwardAbort.signal))) throw new Error("lost stop proof before activation");
     await checkpoint();
-    const checks = [];
-    let failed = "";
-    const up = await waitVersion(C.healthExpect, upDeadline, forwardAbort.signal);
+    fault("activate-data");
+    selectLink(userdata, "userdata.0118", "userdata.0117");
+    await forwardStep("data-selected");
+    fault("activate-binary");
+    if (!(await confirmStopped(Math.min(upDeadline, Date.now() + C.stopMs), forwardAbort.signal))) throw new Error("lost stop proof before switching the binary");
     await checkpoint();
-    checks.push("version " + (up.ok ? up.version : "NOT " + C.healthExpect + " (" + (up.version || "no answer") + ")") + " after " + ((Date.now() - upStart) / MIN).toFixed(1) + " min");
-    if (!up.ok) failed = "version check";
-    manifest.migrationAfter = up.ok ? lastMigration : null;
-    if (up.ok) checks.push("DB migration " + migrationBefore + " -> " + manifest.migrationAfter);
-    await forwardStep("version-checked");
-    if (!failed) {
-      let n = -1;
-      try { n = threadCount(); } catch { /* unreadable */ }
-      checks.push("threads " + n + " (before " + threadsBefore + ")");
-      if (n < threadsBefore) failed = "thread count";
-      await forwardStep("threads-checked");
-    }
-    if (!failed) {
-      // team-mcp gives its descriptor read only 4 s; under load that can miss once, so up to 3 tries.
-      let ok = false, tries = 0;
-      while (!ok && tries < 3 && left(upDeadline) > 0) { tries++; ok = mcpCall(upDeadline); if (!ok) { await sleep(Math.min(5_000, left(upDeadline)), forwardAbort.signal); await checkpoint(); } }
-      checks.push("MCP " + (ok ? "ok" : "FAILED") + " (" + tries + " tries)"); if (!ok) failed = "MCP call";
-      await forwardStep("mcp-checked");
-    }
+    selectLink(C.link, newTarget, C.oldTarget);
+    await forwardStep("binary-selected");
+    verifyUnitBinding();
+    assertPair("new");
+    if (!(await confirmStopped(Math.min(upDeadline, Date.now() + C.stopMs), forwardAbort.signal))) throw new Error("lost stop proof before starting 0.1.18");
     await checkpoint();
-    if (!failed) {
-      const pi = piTurn(upDeadline);
-      checks.push("Pi " + (pi.ok ? "ok" : "FAILED") + " (" + pi.detail + ")");
-      if (!pi.ok) failed = "Pi turn";
-      await forwardStep("pi-checked");
-    }
-    await checkpoint();
-    if (!failed && left(upDeadline) < 0) failed = "up-check deadline";
-    manifest.checks = checks; save();
-    log("checks: " + checks.join("; "));
-    await forwardStep("checks-complete");
-    if (failed) return await rollback(failed, checks);
-    manifest.outcome = "upgraded"; save();
-    await phase("upgraded");
-    await checkpoint();
-    try { writeFileSync(join(C.desktop, "T3-UPGRADE-0118-IN-PROGRESS.txt"), "T3 0.1.18 upgrade DONE " + new Date().toISOString() + ". Nothing to do. (Running the recovery command now would roll back to 0.1.17; the originals are in " + originals + ".)\n", { mode: 0o600 }); } catch { /* informational */ }
-    for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.removeAllListeners(signal);
-    // Everything below is after a healthy upgrade: nothing here can roll it back.
-    try {
-      // Non-fatal: the Desk, the approval watcher and the completion wake reconnected, up to 6 minutes.
-      let helpers = "not checked (rehearsal)";
-      if (!rehearsal) {
-        let states = [];
-        for (const end = Date.now() + C.helperMs; ;) {
-          try { states = await readHelperStates(C.deskData, upStart); } catch { states = [{ name: "helpers", ok: false, reason: "unreadable" }]; }
-          if (states.every(state => state.ok) || Date.now() >= end) break;
-          await sleep(10_000);
-        }
-        helpers = states.map(({ name, ok, reason }) => name + " " + (ok ? "reconnected" : "NOT reconnected (" + reason + ")")).join("; ");
-      }
-      log("helpers (warning only): " + helpers);
-      await tell(["T3 upgraded " + before.version + " -> " + up.version + " (#594). Rollback: no.", "Checks: " + checks.join("; ") + ".",
-        "Originals kept in " + dir + "; working copy " + (bytes / 1e9).toFixed(1) + " GB in " + (manifest.copy.ms / MIN).toFixed(1) + " min. Total " + ((Date.now() - t0) / MIN).toFixed(1) + " min.",
-        "Helpers (warning only): " + helpers + ".", "Cut off: " + (busy.map(t => t.threadId).join(" ") || "none") + "."].join("\n"));
-      // The original WAL was preserved; skip quick_check if it is nonempty.
-      const wal = lstatSync(join(originals, "statev2.sqlite-wal"), { throwIfNoEntry: false });
-      if (wal && wal.size > 0) { log("quick_check skipped: the original WAL is not empty"); manifest.quickCheck = "skipped: original WAL not empty"; save(); await pauseAt("quick-checked"); return 0; }
-      const qc = sh("nice", ["-n", "19", "ionice", "-c", "3", process.execPath, join(here, "t3-backup-quickcheck.mjs"), join(originals, "statev2.sqlite")], 90 * MIN);
-      manifest.quickCheck = String(qc.stdout).trim(); save();
-      // A failed check does not roll back a healthy upgrade, but the run exits 10 and says so loudly.
-      await tell(qc.status === 0 ? "T3 upgrade: quick_check of the original (backup) database ok: " + manifest.quickCheck.slice(0, 200)
-        : "T3 upgrade: quick_check of the ORIGINAL (backup) database FAILED: " + manifest.quickCheck.slice(0, 300) + ". 0.1.18 is running; the backup in " + dir + " may NOT be safe to roll back to.");
-      await pauseAt("quick-checked");
-      return qc.status === 0 ? 0 : 10;
-    } catch (error) { log("after the upgrade (non-fatal): " + error.message); return 0; }
+    if (left(upDeadline) <= 0) throw new Error("up-check deadline expired before start");
+    fault("new-start");
+    if (systemctl("start", C.unit).status !== 0) throw new Error("0.1.18 start failed");
+    await forwardStep("started");
+    fault("after-start");
+    const after = await upCheck(threadsBefore, migrationBefore, upDeadline);
+    log("logical userdata path unchanged after start: " + verifyUnitBinding().userdata);
+    verifyConnectHold(t.old, userdata, snapshot, true);
+    if (left(upDeadline) <= 0 || !checkAuthorization(userdata, { reference: t.old, serving: true, connect: "held", timeout: left(upDeadline) }))
+      throw new Error("0.1.18 did not pass the read-only authorization/Connect hold check");
+    await forwardStep("authorization-checked");
+    if (left(upDeadline) <= 0) throw new Error("authorization check exceeded the up-check deadline");
+    if (remainingTrial(trial, getBoot()) <= 0) throw new Error("trial deadline elapsed during activation");
+    phase("trial", { healthyAt: monotonicMs() });
+    healthyTrial = true;
+    note("T3 0.1.18 is in TRIAL until " + new Date(trial.expiresAt).toISOString() + ". Recovery: " + recoveryCommand + ". VP-only COMMIT: " + commitCommand);
+    await pauseAt("trial", forwardAbort.signal);
+    await afterTrial(before, after, trial);
+    return 0;
   } catch (error) {
-    log("UNEXPECTED after the first rename: " + error.stack);
-    return await rollback("unexpected error: " + String(error.message).slice(0, 160));
+    if (healthyTrial) { log("post-trial notification interrupted/failed: " + error.message); return 0; }
+    const why = cancelled ? "after " + cancelled : error.message;
+    if (!mayHaveStopped) { log("upgrade aborted before stop: " + why); return 8; }
+    log("ROLLBACK: " + why);
+    const code = await restoreOld("rollback (" + why + ")");
+    if (code === 0) { await tell("T3 upgrade NOT done: " + why + ". 0.1.17 restarted on the originals."); return 8; }
+    return code;
   }
 }
 
-if (mode === "--preflight") {
-  const pre = await preflight();
-  // Informational: processes whose fds this user cannot read, and how the stop proof would judge them.
-  try { const report = []; holders(report); log("unreadable processes (stop proof would accept): " + (report.join("; ") || "none")); }
-  catch (error) { log("stop proof would currently refuse: " + error.message); }
-  log("preflight " + (pre.ok ? "OK" : "FAILED: " + pre.problems.join("; ")) + "; free " + (pre.free / 1e9).toFixed(1) + " GB; state " + (pre.bytes / 1e9).toFixed(1) + " GB; link " + pre.target);
-  process.exitCode = pre.ok ? 0 : 8;
-} else if (mode === "--recover") {
-  log("RECOVER from " + recoverDir);
-  const result = await restoreOriginals(recoverDir);
-  log(result.code === 8 ? "recovered: " + result.version + " running on the original files" : "recover REFUSED or FAILED: " + result.why);
-  process.exitCode = result.code === 8 ? 0 : 9;
-} else {
-  let code;
-  try { code = await run(); }
-  catch (error) {
-    log("UNEXPECTED: " + error.stack);
-    await alert("T3 upgrade 0.1.18: unexpected error (" + String(error.message).slice(0, 200) + "). Check: systemctl --user status " + C.unit + "; journalctl --user -u t3shepherd-upgrade-0118.service");
-    code = 9;
+async function main() {
+  if (mode === "--guard-start") return guardStart();
+  if (mode === "--preflight") {
+    const pre = await preflight();
+    try { const report = []; holders(report); log("unreadable processes: " + (report.join("; ") || "none")); }
+    catch (error) { log("stop proof would currently refuse: " + error.message); }
+    log("preflight " + (pre.ok ? "OK" : "FAILED: " + pre.problems.join("; ")) + "; free " + (pre.free / 1e9).toFixed(1) + " GB; copy " + (pre.bytes / 1e9).toFixed(1) + " GB");
+    return pre.ok ? 0 : 8;
   }
-  // The installer swapped the timers for tonight: re-enable the normal planned-restart timer on every
-  // path (its unit file is not touched) so tomorrow's restart is not lost, and disable this one-shot.
-  if (!rehearsal) code = await rearmPlannedTimer(code);
-  process.exitCode = code;
+  // Installed immediately on acquiring ownership; retain through rollback, manual
+  // recovery, postchecks and timer repair. Only the forward path is cancellable.
+  for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => {
+    if (cancelled) return;
+    cancelled = signal;
+    log("received " + signal + (["--recover", "--expire"].includes(mode) ? "; finishing recovery or alerting with " + recoveryCommand :
+      mode === "--commit" ? "; finishing commit or alerting with " + commitCommand : "; cancelling forward work only"));
+    forwardAbort.abort();
+  });
+  let code = 9;
+  try {
+    if (mode === "--rearm") code = 0;
+    else if (mode === "--recover") {
+      log("RECOVER: " + recoveryCommand);
+      code = await restoreOld("manual recovery");
+      if (code === 2) rearmNeeded = false;
+    } else if (mode === "--expire") code = await expire();
+    else if (mode === "--commit") code = await commit();
+    else code = await run();
+  } catch (error) {
+    await alert("T3 upgrade failure: " + error.message + ". Continue: " + (entry(commitPath) ? commitCommand : recoveryCommand));
+  } finally {
+    if (rearmNeeded && !rehearsal) code = await rearmPlannedTimer(code);
+    releaseLock();
+  }
+  return code;
 }
+
+process.exitCode = await main();
