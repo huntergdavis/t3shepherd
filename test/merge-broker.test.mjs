@@ -636,7 +636,7 @@ function acceptResultAudit(broker, result) {
 
 test("merge refusal reports only the bounded GitHub diagnostics in the result and audit", async t => {
   const expected = {
-    message: "Resource not accessible by integration. " + "m".repeat(260),
+    message: "Resource not accessible by integration. " + "m".repeat(259) + "🙂",
     documentation_url: "https://docs.github.com/" + "d".repeat(276),
     headers: {
       "x-github-request-id": "A".repeat(300),
@@ -646,7 +646,7 @@ test("merge refusal reports only the bounded GitHub diagnostics in the result an
     },
   };
   const { gh, broker, pass, accept } = await setup(t, { mergeResponse: [403, {
-    message: expected.message + " not retained",
+    message: "\u009b1;31m\u202e\u2066Resource\u009dwindow title\u009c\u0085\x1b[0m" + expected.message.slice("Resource".length) + " not retained",
     documentation_url: expected.documentation_url + "not retained",
     errors: ["not retained"],
   }, {
@@ -674,14 +674,15 @@ test("merge refusal reports only the bounded GitHub diagnostics in the result an
 
 test("merge refusal redacts credentials in kept fields and never echoes credential headers", async t => {
   const fakeToken = "ghs_0123456789abcdefghijklmnopqrstuvwxyz";
+  const fakeJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.fixture_signature-";
   const { broker, pass, accept } = await setup(t, { mergeResponse: [403, {
-    message: `Access denied for ${fakeToken} (${TOKEN}).\nAuthorization: Bearer inline-auth-fixture\nCookie: session=inline-cookie-fixture\n${PEM}`,
+    message: `Access denied for ${fakeToken} (${TOKEN}), ${fakeJwt}.\nAuthorization: Bearer inline-auth-fixture\nCookie: session=inline-cookie-fixture\n${PEM}`,
     documentation_url: "https://docs.github.com/",
   }, {
     Authorization: "Bearer header-auth-fixture",
     "Set-Cookie": "session=header-cookie-fixture",
     "X-Api-Key": "header-key-fixture",
-    "X-GitHub-Request-Id": "request-id",
+    "X-GitHub-Request-Id": `request-id ${fakeJwt}`,
     "X-Accepted-GitHub-Permissions": "api_key=inline-key-fixture",
   }] });
   await pass(R1);
@@ -689,13 +690,27 @@ test("merge refusal redacts credentials in kept fields and never echoes credenti
   const result = await accept();
   assert.equal(result.outcome, "merge-failed");
   const expected = {
-    message: "Access denied for [redacted token] ([redacted token]). [redacted credential] [redacted credential] [redacted key]",
+    message: "Access denied for [redacted token] ([redacted token]), [redacted token]. [redacted credential] [redacted credential] [redacted key]",
     documentation_url: "https://docs.github.com/",
-    headers: { "x-github-request-id": "request-id", "x-accepted-github-permissions": "[redacted credential]" },
+    headers: { "x-github-request-id": "request-id [redacted token]", "x-accepted-github-permissions": "[redacted credential]" },
   };
   assert.equal(result.message, `GitHub did not merge (HTTP 403). GitHub response: ${JSON.stringify(expected)}`);
   assert.deepEqual(result.detail, { status: 403, github: expected });
   assert.deepEqual(acceptResultAudit(broker, result), { message: result.message, ...result.detail });
+});
+
+test("a clean merge succeeds with a fetch adapter that uses plain-object headers", async t => {
+  const fetchImpl = async (url, opts) => {
+    const response = await fetch(url, opts);
+    if (opts.method !== "PUT") return response;
+    return { status: response.status, json: () => response.json(), headers: {} };
+  };
+  const { pass, accept } = await setup(t, {}, { fetch: fetchImpl });
+  await pass(R1);
+  await pass(R2);
+  const result = await accept();
+  assert.equal(result.outcome, "merged", JSON.stringify(result));
+  assert.equal(result.mergeSha, MERGE_SHA);
 });
 
 test("a lost merge response is resolved from GitHub's record, and a write-ahead row precedes it", async t => {

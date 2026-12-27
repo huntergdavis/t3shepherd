@@ -25,6 +25,9 @@ node scripts/merge-broker.mjs status --repo R --pr N
 
 A successful `accept` returns `outcome: "merged"` (or `"already-merged"` on a
 rerun) and `mergeSha`.
+A `merge-failed` refusal includes available sanitized GitHub response details
+in the caller output and audit: the message, documentation URL, and four
+allowlisted headers, each capped at 300 characters.
 
 ## Rules enforced before any GitHub call
 
