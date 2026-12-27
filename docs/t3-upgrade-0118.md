@@ -4,7 +4,9 @@
 from `packaging/t3shepherd-upgrade-0118.service` (oneshot, `TimeoutStartSec=infinity`), which
 `packaging/t3shepherd-upgrade-0118.timer` fires once at 2026-12-26 23:00 America/Los_Angeles.
 
-The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on the original files**.
+The rules: **nothing is deleted**, and **0.1.17 is started only on verified original files**. If recovery cannot prove their identity, it refuses rather than starting on uncertain data.
+
+**The December 26 window was a NO-GO.** The dates and installation steps below describe that plan; this draft and its rehearsal do not authorize a new window.
 
 ## Design: swap, not restore
 
@@ -35,13 +37,15 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
 
    **Residual risk:** a foreign process of the same user, outside T3's cgroup and not descended from T3, that opened the database by hand and made itself non-dumpable cannot be seen.
 
-   Not proven: start (0.1.17 unchanged) and end, exit 8.
+   Before stopping, write a durable, unsealed recovery intent with the main DB's identity and the manual recovery command. Until the intent is sealed, no files may have moved: recovery requires an empty backup, the 0.1.17 link, and the same regular main DB inode. If 0.1.17 is already answering, recovery is a no-op. Otherwise, recovery proves the stop and records the quiescent state before starting.
+
+   Not proven: restart 0.1.17 unchanged and end, exit 8 (or alert if it doesn't answer).
 4. **No checkpoint (VP rule, swap design).** Nothing writes the originals: they are only renamed and stay bit-exact, WAL included. The post-upgrade `quick_check` of the original runs only if its WAL is empty or absent, otherwise it is skipped with a note.
 5. **Swap.**
-   - A new 0700 folder `upgrade-backups/<UTC stamp>/userdata/` is created (at run time; preflight creates nothing). The manifest (with the recovery command) and the phase journal are written and fsynced **before the first rename**; if that fails, nothing is renamed.
-   - The **originals are renamed** into it: the `statev2.sqlite` trio (as it is, WAL included), `settings.json`, `server-owner.sqlite` (+ journal), `relay-clients`, `secrets`, `keybindings.json` and `model-manifest.json`. They are never touched again.
+   - A new 0700 folder `upgrade-backups/<UTC stamp>/userdata/` holds the originals. Preflight creates nothing. After proving the stop and **before the first rename**, the script fsyncs the sealed manifest (allowlisted names and their device, inode, size and mtime) and the phase journal. The main DB must be a regular file. If sealing or journaling fails, nothing is renamed.
+   - The **originals are renamed** into it: the `statev2.sqlite` trio as-is, `settings.json`, `server-owner.sqlite` (+ journal), `relay-clients`, `secrets`, `keybindings.json` and `model-manifest.json`.
    - Free space is measured again with T3 stopped (copy size + 20 GB) and the backup folder must be on the same mount.
-   - A **working copy** is then made back into `userdata` (`cp -a --reflink=auto`, sizes per file, SQLite header magic, a 25-minute shared budget). It is a plain copy of the whole trio.1.18 builds its own. The binary's sha256 is checked again.
+   - A **working copy** is made back into `userdata` (`cp -a --reflink=auto`, sizes per file, SQLite header magic, a 25-minute shared budget). **Never copy `statev2.sqlite-shm`** or count it in the copy budget: 0.1.18 builds its own WAL index. The original `-shm` stays in the backup alongside the DB and WAL. The new binary's sha256 is checked again.
    - Any failure renames the partial working entries aside, renames the originals back, and starts 0.1.17 (exit 8).
 6. **Switch** the link (temp symlink + rename), start, then check against **one absolute 15-minute deadline that starts before the link switch**; a late reply counts as a failure. The checks:
    - version contains 0.1.18 (3 answers in a row);
@@ -52,18 +56,16 @@ The rules: **nothing is deleted**, and **on any doubt 0.1.17 is started again on
      - Preflight also checks that the model is zero-cost in `~/.pi/agent/models-store.json`.
      - Smoke against the **live 0.1.17** T3, 2026-12-27T02:58Z, an allowed one-off on the free model: `t3 thread start --base-dir … --provider pilot-pi --model opencode-go/iceman-contributor-free --title "[smoke 0.1.18 prep]" --wait --json /home/hunter/workspace/t3shepard "Reply with the single word OK."`.
      - Result: exit 0 in 10 s, with `{"threadId":"mcp:0303151f-…","runId":"run:thread:…:ordinal:1","status":"completed","reply":"OK","error":null}`. The 0.1.18 CLI's `finishRun` prints the same fields.
-7. **Rollback**, one function for every failure after the first rename (a failed check, any exception, or SIGTERM/SIGINT/SIGHUP). A durable `phase` file in the backup folder records swapping/swapped/copied/linked/started/upgraded/rollback/rolled-back. Steps:
-   - stop with proof; if needed, KILL and prove again. Not provable after KILL: **nothing is renamed**, exit 9 with alerts.
-   - every recorded original must be in the backup folder, and nothing else may be there; this is checked FIRST, otherwise nothing is stopped or renamed (exit 9);
-   - rename **every** allowlisted name that exists now aside (`<name>.failed-0118[.N]`, collision-safe). That includes sidecars the new server created (`-wal`, `-shm`, `-journal`), and the whole allowlist, not only the names seen before. Then it verifies no SQLite sidecar is left;
-   - rename exactly the recorded originals back and verify each is in place;
-   - relink to the recorded 0.1.17 target and verify the link;
-   - **only then start**, and require 0.1.17 to answer. A failed rename or relink leaves T3 **stopped**, never started on a fresh database, and alerts with the recovery command.
-   - **Recovery entrypoint:** `node scripts/t3-upgrade-0118.mjs --recover <backup folder>` (also in `manifest.json` and the desktop note). It takes the same lock and runs the same restore with the same stop proof. It refuses (exit 2) if the manifest belongs to another unit or link, and refuses (exit 9) any partial or ambiguous state.
+7. **Rollback**, one control flow for failures after the journaled intent (including SIGTERM/SIGINT/SIGHUP). A durable `phase` file records swapping/swapped/copied/linked/started/upgraded/rollback/rolled-back.
+   - Validate **before stopping or moving anything**. The backup must be a canonical run directory and the manifest must match its stamp, unit, link and old target. Reject missing/malformed manifests, missing main DB, duplicate names, non-allowlisted paths and unexpected backup entries (exit 9). For a sealed manifest every original is matched by identity in the backup or already in `userdata`. A working copy with the right name is not an original. If the main DB is already back, an unrecorded SQLite sidecar also blocks startup.
+   - Stop with proof; if needed, KILL and prove again. Not provable after KILL: **nothing is renamed**, exit 9 with alerts.
+   - Move working counterparts aside (`<name>.failed-0118[.N]`, collision-safe), then restore each original not already in place. Small files first; quarantine foreign SQLite sidecars before restoring the DB trio in order `-shm`, `-wal`, main. An interrupted rollback can resume after any of these renames.
+   - Verify every original in `userdata`, record a durable restore receipt, verify the 0.1.17 link, and check the main DB is still the recorded regular file (inode, size and mtime). **Only then start** and require 0.1.17 to answer. A failed rename or relink leaves T3 stopped and alerts with the recovery command.
+   - **Recovery entrypoint:** `node scripts/t3-upgrade-0118.mjs --recover <canonical backup folder>`, in `manifest.json` and the desktop note. After SIGKILL, rerun this command, not `--run`. Once the verified 0.1.17 is answering on the recorded main DB inode, recovery is a no-op even if SQLite has changed sidecars since start. The receipt is not permission to start on a changed DB.
 8. **Alerts**, each independent: a desktop file `~/Desktop/T3-DOWN-run-this-to-restore-0.1.17.txt`, `notify-send`, and `gh issue comment 594`. They fire when T3 is down at the end, when the stop cannot be proven during a rollback, or on any unexpected error after the stop.
 9. **Messages:** one VP message once T3 is up. After a success, a non-fatal `quick_check` of the ORIGINAL database follows (immutable, nice 19, ionice idle), run only if its WAL is empty; otherwise it is skipped with a note.
 10. **Timers:** the planned-restart timer is re-enabled (`enable --now`) at the end of every path, success or rollback, and this one-shot timer is disabled. The planned-restart unit file is never touched.
-11. **Lock:** every `--run` and `--recover`, live or rehearsal, takes one `flock` (`$XDG_RUNTIME_DIR/t3-upgrade-0118.lock`) on a file the script itself opened. The lock lasts for the process lifetime, with no environment bypass. A live `--run` refused by the lock still re-enables the planned-restart timer.
+11. **Lock:** live `--run` and `--recover` share one `flock` (`$XDG_RUNTIME_DIR/t3-upgrade-0118.lock`) on a file the script itself opened. The lock lasts for the process lifetime. Rehearsals lock only their own backup root. A live `--run` refused by the lock still re-enables the planned-restart timer.
 12. **Timer state:** after re-enabling, the script checks that the planned-restart timer is `enabled/active`, and alerts if not. That timer has `Persistent=false`, so re-arming after 23:00 does not fire a second restart tonight; its next fire is tomorrow 23:00 PST.
 
 **Worst case ≤ 90 min** (sum of the step limits):
@@ -137,29 +139,9 @@ After the run the script itself re-enables the planned-restart timer and disable
 
 ## Rehearsal
 
-`sh scripts/t3-upgrade-0118-rehearsal.sh` runs against a throwaway unit `t3-rehearsal-0118.service`: the real binaries, an empty base directory, port 3796.
-- With `--rehearsal`, the script takes `T3U_*` overrides. It refuses if any of the unit, link, home, userdata, backup root, desktop or project is live (realpath; a symlinked alias counts), or if the descriptor is any loopback spelling of port 3773. Unset overrides fall back to live values and are therefore refused too.
-- Live mode ignores all overrides.
-- The Pi turn is not rehearsed, because an empty T3 has no provider; the log says "Pi step NOT rehearsed". It was proven separately against the live 0.1.17 T3 (above).
+`sh scripts/t3-upgrade-0118-rehearsal.sh` creates a unique directory under `~/workspace/t3shepherd-scratch` and a matching temporary user unit. It uses copies of the real release binaries, synthetic userdata, a scratch Desk registry and a new loopback port. It stops and unlinks only that throwaway unit and retains its logs in scratch.
 
-Results, 2026-12-27 02:31-02:35Z (18:31-18:35 PST), **ALL PASS**:
-
-| Case | Exit | Asserted end state |
-|---|---|---|
-| (a) success | 0 | link → 0.1.18, 0.1.18 answering, DB migration 164 → 185, originals in the backup folder, working DB in place |
-| (r) the manifest's recovery line | – | 0.1.17 answering, link → 0.1.17, the 0.1.18 working set kept as `*.failed-0118` |
-| (b) failing health check (expect 0.1.99, 1 min) | 8 | rolled back, link → 0.1.17, 0.1.17 answering, originals moved back |
-| (c) failing working copy (unreadable file in `secrets`) | 8 | originals back, link → 0.1.17, 0.1.17 answering |
-| (d) unprovable stop (another process holds `statev2.sqlite`) | 8 | nothing renamed, no new backup folder, 0.1.17 answering |
-| recovery entrypoint with a process holding the database | 9 | refused ("the stop could not be proven"), nothing renamed; without the holder: exit 0, unit active |
-| (b) with a leftover `-wal` injected at rollback | 8 | the `-wal` set aside as `statev2.sqlite-wal.failed-0118`, not left next to the restored DB |
-| injected failure in the working-copy verification | 8 | rolled back, 0.1.17 answering |
-| injected failure in the link step | 8 | rolled back, 0.1.17 answering |
-| (g) non-dumpable `python3` holding `statev2.sqlite` on stdin, **inside** the unit cgroup | 8 | stop not proven ("inside the T3 unit cgroup"), nothing touched |
-| (h) the same holder **outside** the unit cgroup | 0 | accepted structurally (the documented residual risk), upgrade done |
-| (R2) = (b) with a REAL surviving WAL: original rows 1..17; at rollback a writer commits row 18 into the working DB and is SIGKILLed (no checkpoint) | 8 | the working `-wal`/`-shm` set aside; restored original reads **17 rows, max 17** |
-| (R3) SIGKILL of the script at phase `copied` (after the swap, before the link) and at `started` (0.1.18 up), then the manual line from `manifest.json` | – | manual line exit 0, 0.1.17 answering, link 0.1.17, original (17/17) in place, working set aside; a second manual run refuses without stopping anything |
-
-Codex's leftover-WAL fixture, reproduced with the script's rename order: the original has 17 rows and no sidecars; the working copy commits row 18 in its WAL and "dies" without a checkpoint, leaving `-wal` and `-shm`. After the rollback, every present name is set aside and the original is renamed back. The restored database reads **17 rows, max 17**, so row 18 is not replayed.
-
-An earlier run (02:20Z) failed the MCP check once after 0.1.18 had migrated the database. It rolled back to 0.1.17 on the originals correctly, which is how the MCP retry came to be added.
+- The script uses `T3U_*` overrides only in rehearsal mode; it refuses the live unit, paths and loopback port 3773. It does not send VP messages or touch the live timer. The Pi turn is skipped because the throwaway server has no provider.
+- On the success path the rehearsal checks migration **164 → 185** and a real, isolated MCP round trip. The working-WAL failure case commits row 18 and SIGKILLs the writer without a checkpoint; restored 0.1.17 must answer with **17 rows, max 17**. Other cases cover unprovable stop, interrupted restore, and failure to start the restored old unit.
+- The crash matrix sends SIGKILL and SIGTERM at each named boundary: read-only checks, the durable stop intent, the stop and sealed journal, each original rename and copy, link/start, each health check, and each rollback quarantine and restore. Recovery must put 0.1.17 back on its original DB. SHA-256 fingerprints cover the stopped original files, including the WAL, before first rename and again before restored 0.1.17 can modify them. The derived `-shm` is checked separately at the copy boundary. A second recovery must preserve the running PID and do no more moves.
+- The malformed-state cases require exit 9 with no stop, relink or rename. They cover absent/truncated manifests, invalid `originals`, incorrect run binding, foreign inode/size, a missing or non-regular main DB, unrecorded sidecars, and noncanonical run paths.
