@@ -125,48 +125,6 @@ export function compactProviderUsage(config, go, antigravity, now = Date.now(), 
   ].join(" | ");
 }
 
-export function poolradTooltip(refreshedAt, now = Date.now()) {
-  if (refreshedAt === null || refreshedAt === undefined || refreshedAt === "")
-    return "Poolrad progress freshness unknown.";
-  const refreshed = Number(refreshedAt);
-  if (!Number.isFinite(refreshed)) return "Poolrad progress freshness unknown.";
-  return now - refreshed > 60 * 60_000
-    ? "Poolrad progress is stale; last successful refresh " + new Date(refreshed).toISOString() : "";
-}
-
-// The Desk's Poolrad figure is the share of functions with a proven name
-// (docs/readable/names.csv), or an em dash if that figure is unavailable.
-export function compactDeskStatus(config, go, antigravity, poolradNamedPercent, now = Date.now(), pacing = null) {
-  const poolrad = Number.isFinite(poolradNamedPercent) && poolradNamedPercent >= 0 && poolradNamedPercent <= 100
-    ? poolradNamedPercent.toFixed(1) + "% named" : "—";
-  return compactProviderUsage(config, go, antigravity, now, pacing) + " | Poolrad " + poolrad;
-}
-
-// The Poolrad fields of a Desk payload (bootstrap desk or host status). Only
-// the naming fields are used; older payloads yield a dash.
-export function poolradFromPayload(source) {
-  return { namedPercent: source?.poolradNamedPercent, named: source?.poolradNamed,
-    total: source?.poolradTotal, reason: source?.poolradReason, refreshedAt: source?.poolradRefreshedAt };
-}
-
-// The Desk's top-bar text and title for a payload.
-export function compactDeskView(config, go, antigravity, payload, now = Date.now(), pacing = null) {
-  const poolrad = poolradFromPayload(payload);
-  return { text: compactDeskStatus(config, go, antigravity, poolrad.namedPercent, now, pacing), title: poolradStatusTooltip(poolrad, now) };
-}
-
-// Tooltip: "N of 771 functions with a proven name", or why there is no figure, then
-// the freshness note (poolradTooltip) when there is one.
-export function poolradStatusTooltip({ named, total, reason, refreshedAt } = {}, now = Date.now()) {
-  const counted = Number.isInteger(named) && Number.isInteger(total) && total > 0 && named >= 0 && named <= total;
-  const first = counted ? `${named} of ${total} functions with a proven name`
-    : reason === "missing" ? "Poolrad naming progress unavailable: docs/readable/names.csv is not on main yet."
-    : reason === "invalid" ? "Poolrad naming progress unavailable: docs/readable/names.csv on main is not the expected naming ledger."
-    : "Poolrad naming progress has not been read yet.";
-  const freshness = poolradTooltip(refreshedAt, now);
-  return freshness ? first + "\n" + freshness : first;
-}
-
 export function nextProviderReset(config, go, antigravity, now = Date.now()) {
   const windows = [
     ...(config?.providers || []).flatMap(provider => provider.usageLimits?.windows || []),
