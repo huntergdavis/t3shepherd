@@ -19,7 +19,6 @@ import { readQuotaRefusals } from "./lib/quota-refusals.mjs";
 import { cachedGeminiStatus } from "./lib/gemini-status.mjs";
 import { FULL_SHELL_READ_TIMEOUT_MS, SHELL_READ_TIMEOUT_MS } from "./lib/shell-deadlines.mjs";
 import { readPoolradReport } from "./scripts/reports.mjs";
-import { createPoolradProgress } from "./lib/poolrad-progress.mjs";
 import { createDashboardClient, relayDashboardStream } from "./lib/gomodel-dashboard-desk.mjs";
 import { DASHBOARD_CSP, DASHBOARD_PREFIX } from "./lib/gomodel-dashboard-routes.mjs";
 
@@ -270,15 +269,6 @@ const shellThreads = (shell) => [...shell.threads, ...(shell.archivedThreads || 
 const openCodeGoUsage = cachedOpenCodeGoUsage();
 const geminiStatus = cachedGeminiStatus();
 const codexCreditBalance = cachedCodexCreditBalance();
-const poolradProgress = createPoolradProgress({
-  repo: process.env.DESK_POOLRAD_REPO,
-  refreshMs: Number(process.env.DESK_POOLRAD_REFRESH_MS) || undefined,
-  timeoutMs: Number(process.env.DESK_POOLRAD_FETCH_TIMEOUT_MS) || undefined,
-});
-poolradProgress.start();
-// The Desk's Poolrad figure: functions with a proven name (docs/readable/names.csv).
-const poolradFields = (poolrad) => ({ poolradNamedPercent: poolrad.namedPercent, poolradNamed: poolrad.named,
-  poolradTotal: poolrad.total, poolradReason: poolrad.reason, poolradRefreshedAt: poolrad.refreshedAt });
 // The GoModel dashboard sidecar's private socket. The Desk holds no gateway credential.
 const goModelDashboard = createDashboardClient(process.env.DESK_GOMODEL_DASHBOARD_SOCKET);
 
@@ -546,14 +536,12 @@ async function api(req, res, route) {
       },
     };
     const hostOnly = route === "status" && new URL(req.url, "http://desk").searchParams.get("panel") === "host";
-    const poolrad = (hostOnly || route === "bootstrap") ? poolradProgress.snapshot() : null;
     let environment, shell, entries, warmLease;
     if (route === "status") {
       // Status carries no lane identity, so it keeps the plain environment-scoped read.
       environment = await descriptor();
       if (hostOnly) {
-        Object.assign(desk, poolradFields(poolrad));
-        return json(res, { environmentId: environment.environmentId, host: desk.host, ...poolradFields(poolrad) });
+        return json(res, { environmentId: environment.environmentId, host: desk.host });
       }
       Object.assign(desk, await playStatus.read());
       // Status reads only shell.projects below (workspace roots and usage), never a thread row.
@@ -585,7 +573,6 @@ async function api(req, res, route) {
         let after = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
         if (before.environmentId !== bound.environment.environmentId || after.environmentId !== bound.environment.environmentId)
           throw bootstrapStageError("descriptor-after", "T3 environment changed during the project read.", { environmentChanged: true });
-        Object.assign(desk, poolradFields(poolrad));
         if (warmLease) {
           const finalEnvironment = await descriptor().catch(() => { throw bootstrapStageError("descriptor-after", "T3 environment is unavailable."); });
           if (finalEnvironment.environmentId !== bound.environment.environmentId)
@@ -1134,7 +1121,6 @@ server.on("upgrade", (req, socket, head) => {
   socket.once("close", () => upgradedConnections.delete(connection));
 });
 server.on("close", () => {
-  poolradProgress.stop();
   antigravityLifetime.abort();
   warmBootstrap?.stop();
   warmBootstrapAlerts?.stop();
@@ -1160,7 +1146,6 @@ const shutdown = () => {
   shuttingDown = true;
   const lastResortShutdownTimer = setTimeout(() => process.exit(0), 8_000);
   lastResortShutdownTimer.unref();
-  poolradProgress.stop();
   for (const connection of upgradedConnections) connection.close();
   upgradedConnections.clear();
   server.close(finishShutdown);

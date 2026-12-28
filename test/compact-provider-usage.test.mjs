@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { compactDeskStatus, compactProviderUsage, nextProviderReset } from "../public/compact-provider-usage.js";
+import { compactProviderUsage, nextProviderReset } from "../public/compact-provider-usage.js";
 
 test("summarizes reported provider windows without inventing missing values", () => {
   const config = { providers: [
@@ -79,14 +79,9 @@ test("each window expires independently, including a refreshing Gemini cache", (
 });
 
 
-test("the Desk appends Poolrad naming progress to the provider statuses and falls back without changing them", () => {
-  const providers = compactProviderUsage(null, null, null);
-  assert.equal(compactDeskStatus(null, null, null, 469 * 100 / 771), providers + " | Poolrad 60.8% named");
-  assert.equal(compactDeskStatus(null, null, null, 0), providers + " | Poolrad 0.0% named");
-  assert.equal(compactDeskStatus(null, null, null, 100), providers + " | Poolrad 100.0% named");
-  for (const unavailable of [null, undefined, NaN, "46.9", 101, -1]) {
-    assert.equal(compactDeskStatus(null, null, null, unavailable), providers + " | Poolrad —");
-  }
+test("the Desk top bar contains only provider usage", () => {
+  const bar = compactProviderUsage(null, null, null);
+  assert.doesNotMatch(bar, /Poolrad|\|\s*$/);
 });
 
 test("T3 reading present (T3 wins) over pacing fallback", () => {
