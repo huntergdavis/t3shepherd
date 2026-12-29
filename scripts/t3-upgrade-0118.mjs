@@ -15,6 +15,7 @@ import { buildWorkingCopy, copyPlan, durableBytes, durableJson, entry, mainDb, s
 import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold, verifyPrivateProviderAuth } from "../lib/t3-upgrade-connect-hold.mjs";
 import { bootIdentity, firstCommit, monotonicMs, newTrial, protectionPlan, protectOriginal, readCommit, readTrial, remainingTrial, startupIssue, trialMs, validateCommit } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
+import { classifyUnreadableHolder } from "../lib/t3-upgrade-holder-proof.mjs";
 
 const HOME = "/home/hunter";
 const MIN = 60_000;
@@ -309,25 +310,8 @@ function unitCgroupEmpty() {
   }
   return true;
 }
-const statFields = pid => { const s = readFileSync("/proc/" + pid + "/stat", "utf8"); return s.slice(s.lastIndexOf(")") + 2).split(" "); };
 function unreadableIsSafe(pid, cg) {
-  const fields = statFields(pid);
-  // VP ruling: every unreadable process (zombies included) must be outside the unit cgroup.
-  let path;
-  try { path = readFileSync("/proc/" + pid + "/cgroup", "utf8").trim().split("\n").find(line => line.startsWith("0::"))?.slice(3); }
-  catch (error) {
-    if (error.code === "ENOENT" && !lstatSync("/proc/" + pid, { throwIfNoEntry: false })) throw error; // exited; no remaining fds
-    return { safe: false, why: "cgroup unreadable" };
-  }
-  if (!path) return { safe: false, why: "cgroup unknown" };
-  const inside = cg.find(unitCg => path === unitCg || path.startsWith(unitCg + "/"));
-  if (inside) return { safe: false, why: "inside the T3 unit cgroup " + path };
-  // Parent chain, best effort: never a descendant of the former T3 main process.
-  for (let parent = Number(fields[1]), hops = 0; parent > 1 && hops < 64; hops++) {
-    if (formerMainPid && parent === formerMainPid) return { safe: false, why: "descendant of the former T3 main process" };
-    try { parent = Number(statFields(parent)[1]); } catch { break; }
-  }
-  return { safe: true, why: "outside the T3 cgroup (" + path + ")" };
+  return classifyUnreadableHolder(pid, cg, { formerMainPid });
 }
 // Returns the number of holders; throws when the proof cannot be completed.
 function holders(report) {
