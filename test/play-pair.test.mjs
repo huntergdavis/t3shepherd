@@ -1,4 +1,5 @@
 import test from "node:test";
+import {createHash} from "node:crypto";
 import assert from "node:assert/strict";
 import {readPairState} from "../lib/play-worker.mjs";
 import {readPairRuntime} from "../lib/play-runtime.mjs";
@@ -8,6 +9,19 @@ test("comparison is optional and refuses unverified assets", () => {
   assert.equal(readPairRuntime("relative"), null);
   assert.equal(readPairRuntime(import.meta.dirname), null);
 });
+
+// Opt in with a private fixture; never print the loader or WASM on failure.
+test("native43 accepts the unchanged loader and corrected WASM as one pair",
+  {skip: !process.env.PLAY_PAIR_FIXTURE_DIR}, () => {
+    const pair = readPairRuntime(process.env.PLAY_PAIR_FIXTURE_DIR);
+    assert.ok(pair);
+    assert.deepEqual(pair.map(([name, bytes]) => [
+      name, bytes.length, createHash("sha256").update(bytes).digest("hex"),
+    ]), [
+      ["pair/game.mjs", 145255, "1aa5174f216df5c52a00ddf99b827105b18d6dbca25429f59b4077c806616be8"],
+      ["pair/game.wasm", 823433, "652525f91a8ccf2fab9b17f74d1e1e49be07c3b403720f221a12b48761d87b6d"],
+    ]);
+  });
 
 test("paired worker resolves only the pinned DS and follows live party records", () => {
   const heap = new Uint8Array(24 * 1024 * 1024);
