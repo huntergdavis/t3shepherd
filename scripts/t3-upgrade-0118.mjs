@@ -16,6 +16,7 @@ import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHo
 import { bootIdentity, firstCommit, monotonicMs, newTrial, protectionPlan, protectOriginal, readCommit, readTrial, remainingTrial, startupIssue, trialMs, validateCommit } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
 import { classifyUnreadableHolder } from "../lib/t3-upgrade-holder-proof.mjs";
+import { stoppedByProof } from "../lib/t3-upgrade-stop-proof.mjs";
 
 const HOME = "/home/hunter";
 const MIN = 60_000;
@@ -351,11 +352,7 @@ function holders(report) {
   return held;
 }
 function stopped() {
-  try {
-    const state = show("ActiveState");
-    const pid = show("MainPID");
-    return (state === "inactive" || state === "failed") && pid === "0" && unitCgroupEmpty() && holders() === 0;
-  } catch (error) { log("stop proof error: " + error.message); return false; }
+  return stoppedByProof({ show, unitCgroupEmpty, holders, log });
 }
 async function stopUnit(ms) {
   const deadline = Date.now() + ms;

@@ -10,6 +10,7 @@ import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHo
 import { firstCommit, newTrial, protectOriginal, startupIssue, trialMs } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
 import { classifyUnreadableHolder } from "../lib/t3-upgrade-holder-proof.mjs";
+import { stoppedByProof } from "../lib/t3-upgrade-stop-proof.mjs";
 import { acquireRestartLock, plannedTimer, plannedUnit, restartLockPath, unresolvedUpgrade, upgradeTimer, upgradeTimerPreflight } from "../lib/t3-restart-interlock.mjs";
 
 test("effective T3 startup preserves the lexical userdata path and loopback origin", () => {
@@ -405,4 +406,68 @@ test("unreadable-holder classification refuses a descendant of the former MainPI
   });
   assert.equal(verdict.safe, false);
   assert.equal(verdict.why, "descendant of the former T3 main process");
+});
+
+
+test("stopped() post-stop conjunction: only proven inactive/failed+MainPID0+empty cgroup+zero holders passes (synthetic fixture)", () => {
+  const logs = [];
+  const log = (msg) => logs.push(msg);
+  const show = (map) => (prop) => {
+    if (!(prop in map)) throw new Error("unexpected property " + prop);
+    const v = map[prop];
+    if (v instanceof Error) throw v;
+    return v;
+  };
+  const proven = { ActiveState: "inactive", MainPID: "0" };
+  const emptyCgroup = () => true;
+  const noHolders = () => 0;
+
+  // Positive: only the full proven conjunction passes.
+  assert.equal(stoppedByProof({ show: show({ ...proven, ActiveState: "inactive" }), unitCgroupEmpty: emptyCgroup, holders: noHolders, log }), true);
+  assert.equal(stoppedByProof({ show: show({ ...proven, ActiveState: "failed" }), unitCgroupEmpty: emptyCgroup, holders: noHolders, log }), true);
+
+  // Outside-cgroup observation is not completed stop proof: a real holder scan classifies an
+  // outside-cgroup unreadable process as safe (no holder counted), but that observation alone
+  // must not make stopped() true when any other gate fails.
+  const cg = ["/user.slice/user-1000.slice/user@1000.service/app.slice/t3.service"];
+  const outsidePath = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/other.service\n";
+  const stat = (pid, ppid) => `${pid} (cat) S ${ppid} 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0`;
+  const outsideObservation = classifyUnreadableHolder(47, cg, {
+    formerMainPid: 999,
+    readStat: (pid) => stat(pid, 1),
+    readCgroup: () => outsidePath,
+    procExists: () => true,
+  });
+  assert.equal(outsideObservation.safe, true); // observed outside cgroup: not a holder
+  assert.match(outsideObservation.why, /outside the T3 cgroup/);
+  const outsideCgroupObservedNoHolder = () => 0; // real holder scan would count 0 for this safe observation
+  assert.equal(stoppedByProof({ show: show({ ...proven, ActiveState: "active" }), unitCgroupEmpty: emptyCgroup, holders: outsideCgroupObservedNoHolder, log }), false);
+  assert.equal(stoppedByProof({ show: show({ ...proven, MainPID: "1234" }), unitCgroupEmpty: emptyCgroup, holders: outsideCgroupObservedNoHolder, log }), false);
+  assert.equal(stoppedByProof({ show: show(proven), unitCgroupEmpty: () => false, holders: outsideCgroupObservedNoHolder, log }), false);
+  assert.equal(stoppedByProof({ show: show({ ...proven, ActiveState: "unknown" }), unitCgroupEmpty: emptyCgroup, holders: outsideCgroupObservedNoHolder, log }), false);
+
+  // Unavailable/unknown state cannot pass.
+  for (const state of ["unknown", "activating", "deactivating", "maintenance", "reloading", ""]) {
+    assert.equal(stoppedByProof({ show: show({ ActiveState: state, MainPID: "0" }), unitCgroupEmpty: emptyCgroup, holders: noHolders, log }), false, state);
+  }
+  // State probe unavailable (throw) cannot pass.
+  assert.equal(stoppedByProof({ show: show({ ActiveState: new Error("systemctl show ActiveState failed"), MainPID: "0" }), unitCgroupEmpty: emptyCgroup, holders: noHolders, log }), false);
+
+  // Wrong or populated cgroup cannot pass.
+  assert.equal(stoppedByProof({ show: show(proven), unitCgroupEmpty: () => false, holders: noHolders, log }), false);
+  assert.equal(stoppedByProof({ show: show(proven), unitCgroupEmpty: () => { throw new Error("systemctl reports a different unit id"); }, holders: noHolders, log }), false);
+  assert.equal(stoppedByProof({ show: show(proven), unitCgroupEmpty: () => { throw new Error("cgroup.events unreadable"); }, holders: noHolders, log }), false);
+
+  // Remaining holder cannot pass.
+  assert.equal(stoppedByProof({ show: show(proven), unitCgroupEmpty: emptyCgroup, holders: () => 1, log }), false);
+
+  // Thrown probe error cannot pass (fail closed, logged).
+  const before = logs.length;
+  assert.equal(stoppedByProof({ show: () => { throw new Error("dbus unavailable"); }, unitCgroupEmpty: emptyCgroup, holders: noHolders, log }), false);
+  assert.equal(stoppedByProof({ show: show(proven), unitCgroupEmpty: () => { throw new Error("cgroup unreadable"); }, holders: noHolders, log }), false);
+  assert.equal(stoppedByProof({ show: show(proven), unitCgroupEmpty: emptyCgroup, holders: () => { throw new Error("pid 42 unreadable and cgroup unknown"); }, log }), false);
+  assert.equal(stoppedByProof({ show: show({ ActiveState: "inactive", MainPID: new Error("show MainPID failed") }), unitCgroupEmpty: emptyCgroup, holders: noHolders, log }), false);
+  const errorLogs = logs.slice(before);
+  assert.ok(errorLogs.length >= 4);
+  assert.ok(errorLogs.every(m => m.includes("stop proof error:")));
 });
