@@ -11,7 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { readHelperStates, readRunningTurns, resolveVpThread, sendToThread } from "../lib/planned-t3-restart-host.mjs";
 import { acquireRestartLock, describeTimer, plannedTimer, restartLockPath, timerStatus, unresolvedUpgrade, upgradeJournal, upgradeTimer, upgradeTimerPreflight } from "../lib/t3-restart-interlock.mjs";
-import { buildWorkingCopy, copyPlan, durableBytes, durableJson, entry, mainDb, selectLink, sqliteTrio, syncPath, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
+import { assessCopyInputs, buildWorkingCopy, copyPlan, durableBytes, durableJson, entry, formatGiB, mainDb, selectLink, sqliteTrio, syncPath, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
 import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold, verifyPrivateProviderAuth } from "../lib/t3-upgrade-connect-hold.mjs";
 import { bootIdentity, firstCommit, monotonicMs, newTrial, protectionPlan, protectOriginal, readCommit, readTrial, remainingTrial, startupIssue, trialMs, validateCommit } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
@@ -242,21 +242,28 @@ async function preflight() {
     } catch (error) { problems.push("models store unreadable: " + error.message); }
     if (C.piProvider !== "pilot-pi") problems.push("Pi provider must be pilot-pi");
   }
-  let bytes = 0, free = 0;
+  let bytes = null, free = null;
   try {
     const layout = readTopology();
     if (!["real", "old"].includes(layout.selected) || layout.bin !== C.oldTarget ||
         layout.candidateExists || layout.partialExists) throw new Error("expected the original pair and vacant candidate slots");
-    const plan = copyPlan(layout.original, { exclude: hideConnect });
-    bytes = plan.bytes;
-    protectionPlan(layout.original); // validate retention eligibility before stopping anything
-    verifyPrivateProviderAuth(layout.original);
-    holdSnapshot(layout.original); // read/validate only the audited original inputs
-    log("userdata copy is private; Connect files are held out before the candidate starts");
-    const fs = statfsSync(C.home);
-    free = fs.bavail * fs.bsize;
-    const need = Math.max(C.minFree, bytes + C.reserve);
-    if (free < need) problems.push("only " + (free / 1e9).toFixed(1) + " GB free, need " + (need / 1e9).toFixed(1) + " GB");
+    const measured = assessCopyInputs({
+      statfs: () => statfsSync(C.home),
+      plan: () => copyPlan(layout.original, { exclude: hideConnect }),
+    });
+    free = measured.free;
+    bytes = measured.bytes;
+    for (const p of measured.problems) problems.push("userdata preflight: " + p);
+    if (bytes !== null) {
+      protectionPlan(layout.original); // validate retention eligibility before stopping anything
+      verifyPrivateProviderAuth(layout.original);
+      holdSnapshot(layout.original); // read/validate only the audited original inputs
+      log("userdata copy is private; Connect files are held out before the candidate starts");
+    }
+    if (free !== null && bytes !== null) {
+      const need = Math.max(C.minFree, bytes + C.reserve);
+      if (free < need) problems.push("only " + formatGiB(free) + " free, need " + formatGiB(need));
+    }
   } catch (error) { problems.push("userdata preflight: " + error.message); }
   if (!problems.length && !checkAuthorization(userdata, { serving: true, connect: "inspect" })) problems.push("read-only authorization/Connect preflight failed");
   return { ok: !problems.length, problems, free, bytes };
@@ -1013,7 +1020,7 @@ async function main() {
     const pre = await preflight();
     try { const report = []; holders(report); log("unreadable processes: " + (report.join("; ") || "none")); }
     catch (error) { log("stop proof would currently refuse: " + error.message); }
-    log("preflight " + (pre.ok ? "OK" : "FAILED: " + pre.problems.join("; ")) + "; free " + (pre.free / 1e9).toFixed(1) + " GB; copy " + (pre.bytes / 1e9).toFixed(1) + " GB");
+    log("preflight " + (pre.ok ? "OK" : "FAILED: " + pre.problems.join("; ")) + "; free " + formatGiB(pre.free) + "; copy " + formatGiB(pre.bytes));
     return pre.ok ? 0 : 8;
   }
   // Installed immediately on acquiring ownership; retain through rollback, manual

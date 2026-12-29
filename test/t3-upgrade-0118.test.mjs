@@ -5,7 +5,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { buildWorkingCopy, copyPlan, durableJson, selectLink, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
+import { assessCopyInputs, buildWorkingCopy, copyPlan, durableJson, formatGiB, selectLink, topology, verifyWorkingCopy } from "../lib/t3-upgrade-data.mjs";
 import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold, verifyPrivateProviderAuth } from "../lib/t3-upgrade-connect-hold.mjs";
 import { firstCommit, newTrial, protectOriginal, startupIssue, trialMs } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
@@ -146,6 +146,33 @@ test("private copy preserves WAL, holds Connect/Antigravity and restores exact f
   assert.throws(() => copyPlan(old, { mounts: new Set([join(old, "providers/antigravity")]) }), /mount or symlink/);
   symlinkSync("statev2.sqlite", join(old, "bad-link"));
   assert.throws(() => copyPlan(old, { mounts: new Set() }), /mount or symlink/);
+});
+
+test("copy preflight diagnostics: plan failure keeps valid capacity measured and unavailable capacity unknown", () => {
+  const planError = new Error("mount or symlink inside copied userdata: bad-link");
+
+  const validCapacity = assessCopyInputs({
+    statfs: () => ({ bavail: 50, bsize: 1_000_000_000 }),
+    plan: () => { throw planError; },
+  });
+  assert.equal(validCapacity.free, 50_000_000_000);
+  assert.equal(validCapacity.bytes, null);
+  assert.deepEqual(validCapacity.problems, [planError.message]);
+  assert.equal(formatGiB(validCapacity.free), "50.0 GB");
+  assert.equal(formatGiB(validCapacity.bytes), "unknown");
+  assert.equal(formatGiB(0), "0.0 GB");
+
+  const unavailableCapacity = assessCopyInputs({
+    statfs: () => { throw new Error("statfs failed"); },
+    plan: () => { throw planError; },
+  });
+  assert.equal(unavailableCapacity.free, null);
+  assert.equal(unavailableCapacity.bytes, null);
+  assert.deepEqual(unavailableCapacity.problems, [
+    "filesystem capacity unavailable: statfs failed",
+    planError.message,
+  ]);
+  assert.equal(formatGiB(unavailableCapacity.free), "unknown");
 });
 
 test("private trial refuses copied managed OAuth files and enabled native managed OAuth", t => {
