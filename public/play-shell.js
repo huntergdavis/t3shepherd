@@ -1,10 +1,10 @@
 const identity = document.querySelector('meta[name="play-identity"]').content;
 const stage = document.querySelector("#players");
-let current, pending;
+let current, pending, solo;
 
-function createPlayer(restore) {
+function createPlayer(restore, paired = false) {
   const frame = document.createElement("iframe");
-  frame.title = "DOS game";
+  frame.title = paired ? "Side by side" : "DOS game";
   frame.src = "./engine.html";
   frame.allow = "autoplay; fullscreen";
   if (restore) {
@@ -15,7 +15,29 @@ function createPlayer(restore) {
   const instance = {frame, port};
   port.onmessage = ({data}) => {
     if (data?.identity !== identity) return;
-    if (data.type === "connected" && restore && pending?.instance === instance) {
+    if (data.type === "pair" && instance === current && !pending && !solo) {
+      solo = current;
+      solo.frame.inert = true;
+      solo.frame.className = "staged-player";
+      current = createPlayer(false, true);
+      stage.append(current.frame);
+      current.frame.focus();
+    } else if (data.type === "restart" && instance === current && solo) {
+      current.port.close();
+      current.frame.remove();
+      current = createPlayer(false, true);
+      stage.append(current.frame);
+      current.frame.focus();
+    } else if (data.type === "solo" && instance === current && solo) {
+      current.port.close();
+      current.frame.remove();
+      current = solo;
+      solo = null;
+      current.frame.inert = false;
+      current.frame.className = "";
+      current.frame.focus();
+      current.port.postMessage({type:"resume", identity});
+    } else if (data.type === "connected" && restore && pending?.instance === instance) {
       const {archive, revision} = pending;
       if (!archive) return;
       pending.archive = null;
@@ -40,7 +62,7 @@ function createPlayer(restore) {
     }
   };
   frame.addEventListener("load", () => {
-    frame.contentWindow.postMessage({type:"desk-play-connect", identity, restore}, location.origin, [port2]);
+    frame.contentWindow.postMessage({type:"desk-play-connect", identity, restore, paired}, location.origin, [port2]);
   }, {once:true});
   return instance;
 }

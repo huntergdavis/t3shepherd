@@ -1,6 +1,6 @@
 :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #18191d; color: #fff; }
 body { margin: 0; }
-header { position: relative; z-index: 1; padding: .25rem .5rem; background: #101735; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; position: relative; z-index: 1; padding: .25rem .5rem; background: #101735; }
 #play-menu {
   position: relative;
   width: max-content;
@@ -60,6 +60,17 @@ main { display: grid; place-items: center; isolation: isolate; background: #000;
 :focus-visible { outline: 2px solid #9bd6ff; outline-offset: 2px; }
 #game .save-buttons { display: none; }
 .play-engine { width: 100%; height: 100%; }
+#pair-controls:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+#pair, #pair-controls button { font: inherit; padding: .25em .6em; }
+#comparison { font: .88rem ui-monospace, monospace; }
+#comparison[data-match]::before { content: "● "; color: #fd6565; }
+#comparison[data-match=true]::before { color: #58e38c; }
+.paired #game {
+  display: grid; width: 100%; height: auto; min-height: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px;
+}
+.paired canvas { width: 100%; height: auto; image-rendering: pixelated; }
+.paired canvas:last-child { width: min(320px, 40%); grid-column: 1 / -1; justify-self: center; }
 html:has(.play-shell), .play-shell, #players { width: 100%; height: 100%; }
 #players { position: relative; }
 #players > iframe { display: block; width: 100%; height: 100%; border: 0; }

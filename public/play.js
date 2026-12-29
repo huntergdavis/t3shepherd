@@ -9,6 +9,20 @@ const save = document.querySelector("#save");
 const load = document.querySelector("#load");
 const game = document.querySelector("#game");
 const status = document.querySelector("#status");
+const pairButton = document.querySelector("#pair");
+const available = document.querySelector('meta[name="play-pair"]').content === "yes";
+let paired = false;
+pairButton.hidden = !available;
+pairButton.disabled = true;
+pairButton.addEventListener("click", () => {
+  if (!paired) {
+    if (busy || booting || !client) return;
+    disarm();
+    releaseKeys();
+    client.pause();
+  }
+  port.postMessage({type: paired ? "solo" : "pair", identity});
+});
 const assist = document.querySelector("#assist");
 const saveURL = "/desk/api/play/save";
 const request = options => fetch(saveURL, { headers, cache: "no-store",
@@ -31,8 +45,9 @@ const focusGame = () => {
   game.focus({ preventScroll: true });
 };
 function controls() {
-  save.disabled = !client || version === undefined || busy || booting;
-  load.disabled = !client || busy || booting;
+  pairButton.disabled = !paired && (!client || busy || booting);
+  save.disabled = paired || !client || version === undefined || busy || booting;
+  load.disabled = paired || !client || busy || booting;
 }
 
 function disarm() {
@@ -65,7 +80,7 @@ menu.addEventListener("keydown", event => {
   menu.open = false;
   menuToggle.focus({ preventScroll: true });
 });
-const releaseKeys = installGameKeyboard(game, () => client, () => Boolean(client && !busy && !booting));
+const releaseKeys = installGameKeyboard(game, () => client, () => Boolean(!paired && client && !busy && !booting));
 
 async function validArchive(archive) {
   if (!zip(archive)) return false;
@@ -154,10 +169,11 @@ function observeWorker(onWorker) {
   return cleanup;
 }
 
-function beginAssist(worker) {
+function beginAssist(worker, onOutcome = () => {}) {
   if (disarmed || !worker) {
     worker?.postMessage({ name: "desk-play-stop" });
     assist.textContent = "Manual code entry is available.";
+    onOutcome("manual");
     return;
   }
   let seq = 0, pending, stop;
@@ -200,6 +216,7 @@ function beginAssist(worker) {
       game.addEventListener("focusin", showPrompt, {signal:messages.signal});
     },
     onStop(outcome) {
+      onOutcome(outcome);
       disarmed = true;
       messages.abort();
       clearTimeout(wallTimer);
@@ -258,7 +275,15 @@ async function setup(restore) {
   window.emulators.pathPrefix = new URL("./vendor/", location.href).href;
   config = await window.emulators.bundleConfig(media);
   if (!config?.dosboxConf) throw new Error();
-  if (restore) {
+  if (paired) {
+    const {startPair} = await import("./play-pair.js");
+    let pairedWorker, outcome;
+    restoreWorker = observeWorker(value => { pairedWorker = value; });
+    client = await window.emulators.dosboxWorker(media);
+    restoreWorker();
+    beginAssist(pairedWorker, result => { outcome = result; });
+    await startPair({client, worker: pairedWorker, game, identity, focusGame, bootOutcome: () => outcome});
+  } else if (restore) {
     if (!await validArchive(restore.archive)) throw new Error();
     version = restore.revision;
     start(restore.archive, version);
@@ -270,6 +295,7 @@ function boot(restore) {
   void setup(restore).catch(() => {
     restoreWorker?.();
     status.textContent = "Could not start Play with the configured DOS bundle.";
+    if (paired) document.querySelector("#comparison").textContent = "Could not start comparison.";
     if (restore) port.postMessage({type:"restore-failed", identity});
   });
 }
@@ -280,11 +306,26 @@ function connect(event) {
   window.removeEventListener("message", connect);
   port = event.ports[0];
   const restoring = event.data.restore === true;
+  paired = available && event.data.paired === true && !restoring;
+  if (paired) {
+    const restart = document.querySelector("#restart");
+    restart.disabled = false;
+    restart.onclick = () => port.postMessage({type:"restart", identity});
+    pairButton.textContent = "Return to solo";
+    pairButton.disabled = false;
+    menu.hidden = true;
+    document.querySelector("#pair-controls").hidden = false;
+    document.body.classList.add("paired");
+    focusGame();
+  }
   if (restoring) disarm();
   let restorePending = restoring;
   port.onmessage = ({data}) => {
     if (data?.identity !== identity) return;
-    if (data.type === "restore" && restorePending) {
+    if (data.type === "resume" && !paired) {
+      client?.resume();
+      focusGame();
+    } else if (data.type === "restore" && restorePending) {
       restorePending = false;
       boot(data);
     } else if (data.type === "activated" && restoring) {

@@ -55,7 +55,11 @@ try {
     assert.equal(desk.headers.get(name), null, name);
   await desk.text();
   const owner = path => request(path, "owner");
-  for (const path of ["/desk/play/", "/desk/play/engine.html", "/desk/play/game.jsdos", "/desk/play/play-codeword.js", "/desk/play/vendor/wdosbox.wasm"]) {
+  const paired = (await (await owner("/desk/play/engine.html")).text()).includes('name="play-pair" content="yes"');
+  const optional = ["play-pair.js", "play-port.js", "pair/game.mjs", "pair/game.wasm"].map(name => "/desk/play/" + name);
+  if (!paired) for (const path of optional) assert.equal((await owner(path)).status, 404);
+  for (const path of ["/desk/play/", "/desk/play/engine.html", "/desk/play/game.jsdos", "/desk/play/play-codeword.js",
+    "/desk/play/vendor/wdosbox.wasm", ...(paired ? optional : [])]) {
     assert.equal((await request(path, "")).status, 401);
     assert.equal((await request(path, "reader")).status, 403);
     const get = await owner(path), head = await request(path, "owner", "HEAD");
@@ -83,6 +87,7 @@ try {
   const worker = await (await owner("/desk/play/vendor/wdosbox.js")).text();
   assert.match(worker, /desk-play-sample/);
   assert.match(worker, /desk-play-stop/);
+  assert.match(worker, /desk-play-pair/);
   assert.ok(
     worker.includes("var _emscripten_get_now=()=>{const t=performance.now();self.deskPlayObserve?.(HEAPU8,t);return t};"),
     "The served worker must sample when DOSBox reads the clock",
