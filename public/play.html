@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="play-identity" content="__PLAY_IDENTITY__">
+  <meta name="play-pair" content="__PAIR_AVAILABLE__">
   <title>Play · Pool of Radiance</title>
   <link rel="stylesheet" href="./vendor/js-dos.css">
   <link rel="stylesheet" href="./play.css">
@@ -21,6 +22,15 @@
         <p id="assist" role="status"></p>
       </div>
     </details>
+    <button id="pair" hidden>Side by side</button>
+    <div id="pair-controls" hidden>
+      <button id="restart" disabled>Start at menu</button>
+      <button id="slot" disabled>Load A</button>
+      <button id="resync" disabled>Resync</button>
+      <label><input id="continue" type="checkbox" disabled> Go on</label>
+      <button id="download" disabled>Download log</button>
+      <output id="comparison" role="status">Starting…</output>
+    </div>
   </header>
   <main>
     <div id="game" tabindex="0" aria-label="DOS emulator"></div>

@@ -48,6 +48,14 @@ Open **Game menu** for **Quick Save**, **Quick Load** and Play status. Click the
 
 For owner acceptance on Orion, verify the panel boot and codeword or manual fallback, character creation and native roster reselection, all four movement directions, plus save and reload using a disposable in-game save. Confirm the same committed save from another signed-in owner browser and check that a lost upload cannot destroy it. Keep actual media, saves and screenshots out of shared artifacts.
 
+## Side by side (optional)
+
+Provision the matching private r14 `game.mjs` and `game.wasm` together, owned by the Desk account, mode 0600, in `DESK_PLAY_PAIR_DIR` (default: `../../side-by-side` relative to the pinned runtime directory). Only the sizes and SHA-256 values in `lib/play-runtime.mjs` are accepted. The ordinary Play installation works without them. The adapter worker has its own WebAssembly script policy. The classic worker exposes only named state to the comparison; it does not accept guest memory writes.
+
+**Side by side** pauses solo Play. It boots a separate original DOS session from the provisioned bundle, not a Quick Save. Its root files initialize the port's temporary filesystem. Keep the game focused through startup. Title and credits are sampled during DOS playback; its existing prompt assist is DOS-only. These timed screens are not shared keyboard waits. At the main menu, **Go on** continues past a finding, **Load A** sends L then A, and **Resync** copies the current DOS seed and BIOS clock again, not party data. The red image counts raw RGB differences. Seed equality is measured before copying. Input waits use keyboard consumption plus a stable frame and seed, not a guarantee of CPU-instruction lockstep.
+
+**Download log** saves key codes, states and finding images locally. Findings are also recorded in this browser's IndexedDB. Keep these files private. **Start at menu** restarts comparison; **Return to solo** restores the paused session. Neither action keeps comparison game saves. Solo Quick Save and Quick Load are unchanged.
+
 ## Disposable regression checks
 
 With the verified public runtime staged and `TMPDIR` pointed outside the checkout, run `node scripts/verify-play-http.mjs /absolute/runtime`. It covers the Play routes and policy without actual DOS gameplay. The optional `scripts/verify-play-previews.mjs` exercises the relative script, CSS and image paths of a native-shaped preview in both Workspace and direct T3.
