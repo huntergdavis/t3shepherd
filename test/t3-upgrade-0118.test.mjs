@@ -9,6 +9,7 @@ import { buildWorkingCopy, copyPlan, durableJson, selectLink, topology, verifyWo
 import { connectHold, connectRelease, hideConnect, holdSnapshot, verifyConnectHold, verifyPrivateProviderAuth } from "../lib/t3-upgrade-connect-hold.mjs";
 import { firstCommit, newTrial, protectOriginal, startupIssue, trialMs } from "../lib/t3-upgrade-trial.mjs";
 import { readUnitBinding } from "../lib/t3-upgrade-unit-base.mjs";
+import { classifyUnreadableHolder } from "../lib/t3-upgrade-holder-proof.mjs";
 import { acquireRestartLock, plannedTimer, plannedUnit, restartLockPath, unresolvedUpgrade, upgradeTimer, upgradeTimerPreflight } from "../lib/t3-restart-interlock.mjs";
 
 test("effective T3 startup preserves the lexical userdata path and loopback origin", () => {
@@ -334,4 +335,74 @@ test("invalid service-only startup budget is not mistaken for lock contention by
     { env: { ...f.env, T3_UPGRADE_UP_MINUTES: "invalid", EXIT_CODE: "exited", EXIT_STATUS: String(run.status) }, encoding: "utf8" });
   assert.equal(post.status, 0, post.stderr);
   assert.deepEqual(Object.keys(readTimerFixture(f).states).filter(k => readTimerFixture(f).states[k]), [plannedTimer]);
+});
+test("unreadable-holder classification: in-cgroup and missing/unreadable v2 cgroup refuse; outside cgroup is observation only", () => {
+  const unitCgroup = "/user.slice/user-1000.slice/user@1000.service/app.slice/t3.service";
+  const cg = [unitCgroup];
+  const stat = (pid, ppid) => `${pid} (cat) S ${ppid} 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0`;
+  const outside = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/other.service";
+
+  const inside = classifyUnreadableHolder(42, cg, {
+    readStat: () => stat(42, 1),
+    readCgroup: () => "0::" + unitCgroup + "\n",
+    procExists: () => true,
+  });
+  assert.equal(inside.safe, false);
+  assert.match(inside.why, /inside the T3 unit cgroup/);
+
+  const descendant = classifyUnreadableHolder(43, cg, {
+    readStat: () => stat(43, 1),
+    readCgroup: () => "0::" + unitCgroup + "/child\n",
+    procExists: () => true,
+  });
+  assert.equal(descendant.safe, false);
+  assert.match(descendant.why, /inside the T3 unit cgroup/);
+
+  const missingV2 = classifyUnreadableHolder(44, cg, {
+    readStat: () => stat(44, 1),
+    readCgroup: () => "1:name=systemd:/user.slice\n",
+    procExists: () => true,
+  });
+  assert.equal(missingV2.safe, false);
+  assert.equal(missingV2.why, "cgroup unknown");
+
+  const unreadableCgroup = classifyUnreadableHolder(45, cg, {
+    readStat: () => stat(45, 1),
+    readCgroup: () => { const err = new Error("nope"); err.code = "EACCES"; throw err; },
+    procExists: () => true,
+  });
+  assert.equal(unreadableCgroup.safe, false);
+  assert.equal(unreadableCgroup.why, "cgroup unreadable");
+
+  // ENOENT race: cgroup vanished and proc is gone => propagate ENOENT (caller treats as exited).
+  assert.throws(() => classifyUnreadableHolder(46, cg, {
+    readStat: () => stat(46, 1),
+    readCgroup: () => { const err = new Error("gone"); err.code = "ENOENT"; throw err; },
+    procExists: () => false,
+  }), (err) => err.code === "ENOENT");
+
+  // Known outside cgroup with no former ancestor: observation only, not proof of a stop.
+  const observation = classifyUnreadableHolder(47, cg, {
+    formerMainPid: 999,
+    readStat: (pid) => stat(pid, 1),
+    readCgroup: () => outside + "\n",
+    procExists: () => true,
+  });
+  assert.equal(observation.safe, true);
+  assert.equal(observation.why, "outside the T3 cgroup (" + outside.slice(3) + ")");
+});
+
+test("unreadable-holder classification refuses a descendant of the former MainPID", () => {
+  const cg = ["/user.slice/user-1000.slice/user@1000.service/app.slice/t3.service"];
+  const stat = (pid, ppid) => `${pid} (cat) S ${ppid} 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0`;
+  const outside = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/other.service\n";
+  const stats = new Map([[50, stat(50, 49)], [49, stat(49, 777)], [777, stat(777, 1)]]);
+  const verdict = classifyUnreadableHolder(50, cg, {
+    formerMainPid: 777,
+    readStat: (pid) => { const s = stats.get(Number(pid)); if (!s) { const e = new Error("no"); e.code = "ENOENT"; throw e; } return s; },
+    readCgroup: () => outside,
+    procExists: () => true,
+  });
+  assert.equal(verdict.safe, false);
+  assert.equal(verdict.why, "descendant of the former T3 main process");
 });
