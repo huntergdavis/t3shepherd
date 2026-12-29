@@ -25,6 +25,25 @@ test("effective T3 startup preserves the lexical userdata path and loopback orig
   assert.throws(() => readUnitBinding(effective("--dev-url https://example.invalid"), opts), /prevent verifying/);
 });
 
+test("strict activation refuses an effective unit missing its expected ExecCondition guard", () => {
+  const unit = "fixture-t3.service", home = "/fixture/t3", link = "/fixture/bin/t3";
+  const opts = { unit, home, link, descriptor: "http://127.0.0.1:3796/.well-known/t3/environment", guardScript: process.execPath };
+  const base = (extra = "") =>
+    `Id=${unit}\nExecStart={ path=${link} ; argv[]=${link} serve --host 127.0.0.1 --port 3796; ignore_errors=no ; }\n` +
+    `Environment=T3CODE_HOME=${home}\nPassEnvironment=\nUnsetEnvironment=\n${extra}`;
+  const show = (stdout) => () => ({ status: 0, stdout });
+
+  // Omitted guard property (host-observed case): actionable guard-not-installed diagnostic.
+  assert.throws(() => readUnitBinding(show(base()), opts), /missing the required 0.1.18 trial startup guard/);
+  // Present but empty guard: still refused as guard not installed.
+  assert.throws(() => readUnitBinding(show(base("ExecCondition=\n")), opts), /missing the required 0.1.18 trial startup guard/);
+  // Nonempty but incorrect guard: present, still refused, distinguished from not-installed.
+  assert.throws(() => readUnitBinding(show(base("ExecCondition=/usr/bin/false\n")), opts), /ExecCondition does not match the required 0.1.18 trial startup guard/);
+  // Unrelated missing property control: incomplete/wrong unit, not misreported as guard state.
+  const missingExecStart = `Id=${unit}\nEnvironment=T3CODE_HOME=${home}\nPassEnvironment=\nUnsetEnvironment=\nExecCondition=\n`;
+  assert.throws(() => readUnitBinding(show(missingExecStart), opts), /incomplete or wrong effective T3 unit/);
+});
+
 function temp(t) {
   const dir = mkdtempSync(join(tmpdir(), "t3-0118-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
